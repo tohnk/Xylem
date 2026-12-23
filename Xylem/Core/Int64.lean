@@ -17,6 +17,7 @@ inductive TrapReason where
   | divByZero
   | nonFiniteFloat
   | byteOverflow
+  | indexOutOfBounds
   deriving Repr, BEq, DecidableEq
 
 def TrapReason.message : TrapReason -> String
@@ -24,6 +25,7 @@ def TrapReason.message : TrapReason -> String
   | .divByZero => "division by zero"
   | .nonFiniteFloat => "non-finite float"
   | .byteOverflow => "byte overflow"
+  | .indexOutOfBounds => "index out of bounds"
 
 inductive IntResult where
   | ok (val : Int)

@@ -4,11 +4,14 @@ import Xylem.Core.Int64
 namespace Xylem.Core
 
 /-!
-Pure, total Core IR reference interpreter (Milestone 2).
+Pure, total Core IR reference interpreter (Milestone 3).
 - Exhaustively matches every Core IR constructor (zero `_ =>` wildcards).
-- Implements exact trapping `Int`, finite-only `Float` (trapping on `NaN`/`±Inf`),
-  checked `Byte` (`0..255`), Unicode scalar `Char`, tuples, nominal records, ADTs,
-  and uniform closures.
+- Implements exact trapping `Int`, finite-only `Float`, checked `Byte`/`Char`, valid UTF-8
+  `String` (strict RFC 3629 `String.fromUtf8` returning `Result`), contiguous `Array a`
+  with OOB trapping, `Arena a`, tuples, records (including functional semantics for in-place
+  `recordSetInPlace`), ADTs, uniform closures, borrows, `cloneVal`, `dropVal`, `freeShallow`.
+- Layer 3 IO (`Console`/`File`) and Layer 4 `foreign` calls return `.internalError` in the pure
+  evaluator (they are tested via native compiled binaries under `-O3` and `ASan+UBSan`).
 -/
 
 inductive Val where
@@ -17,7 +20,10 @@ inductive Val where
   | float (f : Float)
   | bool (b : Bool)
   | char (c : Char)
+  | string (s : String)
   | unit
+  | array (elems : List Val)
+  | arena (elems : List Val)
   | tuple (elems : List Val)
   | record (monoName : String) (fields : List Val)
   | ctor (monoName : String) (tag : Nat) (fields : List Val)
@@ -31,7 +37,10 @@ def Val.render : Val -> String
   | .bool true => "True"
   | .bool false => "False"
   | .char c => s!"'{c}'"
+  | .string s => s
   | .unit => "()"
+  | .array es => "[" ++ String.intercalate ", " (es.map Val.render) ++ "]"
+  | .arena es => s!"<arena len={es.length}>"
   | .tuple es => "(" ++ String.intercalate ", " (es.map Val.render) ++ ")"
   | .record name fs => s!"{name} \{ {String.intercalate ", " (fs.map Val.render)} }"
   | .ctor name tag fs =>
@@ -82,6 +91,63 @@ private def checkFiniteFloat (f : Float) : EvalResult :=
 private def ordVal (cmp : Int) : Val :=
   let tag := if cmp < 0 then 0 else if cmp == 0 then 1 else 2
   .ctor "Ordering" tag []
+
+/-- Strict RFC 3629 UTF-8 decoder returning either decoded `String` or the exact byte offset
+    of the first invalid sequence (never silently substituting `U+FFFD`). -/
+private def decodeUtf8Strict (bytes : List Nat) : Except Nat String :=
+  let rec go (fuel : Nat) (idx : Nat) (rem : List Nat) (acc : List Char) : Except Nat String :=
+    match fuel with
+    | 0 => .error idx
+    | fuel' + 1 =>
+      match rem with
+      | [] => .ok (String.ofList acc.reverse)
+      | b0 :: r0 =>
+        if b0 <= 0x7F then
+          go fuel' (idx + 1) r0 (Char.ofNat b0 :: acc)
+        else if 0xC2 <= b0 && b0 <= 0xDF then
+          match r0 with
+          | b1 :: r1 =>
+            if 0x80 <= b1 && b1 <= 0xBF then
+              let cp := ((b0 - 0xC0) * 64) + (b1 - 0x80)
+              go fuel' (idx + 2) r1 (Char.ofNat cp :: acc)
+            else .error idx
+          | _ => .error idx
+        else if 0xE0 <= b0 && b0 <= 0xEF then
+          match r0 with
+          | b1 :: b2 :: r2 =>
+            let b1Ok :=
+              if b0 == 0xE0 then 0xA0 <= b1 && b1 <= 0xBF
+              else if b0 == 0xED then 0x80 <= b1 && b1 <= 0x9F -- reject UTF-16 surrogates!
+              else 0x80 <= b1 && b1 <= 0xBF
+            if b1Ok && 0x80 <= b2 && b2 <= 0xBF then
+              let cp := ((b0 - 0xE0) * 4096) + ((b1 - 0x80) * 64) + (b2 - 0x80)
+              go fuel' (idx + 3) r2 (Char.ofNat cp :: acc)
+            else .error idx
+          | _ => .error idx
+        else if 0xF0 <= b0 && b0 <= 0xF4 then
+          match r0 with
+          | b1 :: b2 :: b3 :: r3 =>
+            let b1Ok :=
+              if b0 == 0xF0 then 0x90 <= b1 && b1 <= 0xBF
+              else if b0 == 0xF4 then 0x80 <= b1 && b1 <= 0x8F
+              else 0x80 <= b1 && b1 <= 0xBF
+            if b1Ok && 0x80 <= b2 && b2 <= 0xBF && 0x80 <= b3 && b3 <= 0xBF then
+              let cp := ((b0 - 0xF0) * 262144) + ((b1 - 0x80) * 4096) + ((b2 - 0x80) * 64) + (b3 - 0x80)
+              go fuel' (idx + 4) r3 (Char.ofNat cp :: acc)
+            else .error idx
+          | _ => .error idx
+        else
+          .error idx
+  go (bytes.length + 1) 0 bytes []
+
+private def compareByteLists : List UInt8 -> List UInt8 -> Int
+  | [], [] => 0
+  | [], _ :: _ => -1
+  | _ :: _, [] => 1
+  | a :: as, b :: bs =>
+    if a < b then -1
+    else if a > b then 1
+    else compareByteLists as bs
 
 private def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
   match op with
@@ -137,6 +203,44 @@ private def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
       else
         .ok (.ctor mcName 0 [])
     | _ => .internalError "type error in Core IR charFromInt"
+  | .stringLength =>
+    match v with
+    | .string s => .ok (.int (Int.ofNat s.toUTF8.size))
+    | _ => .internalError "type error in Core IR stringLength"
+  | .stringFromInt =>
+    match v with
+    | .int n => .ok (.string (toString n))
+    | _ => .internalError "type error in Core IR stringFromInt"
+  | .stringFromUtf8 =>
+    let resName := match resTy with | .adt n => n | _ => "Result__Int__String"
+    match v with
+    | .array elems =>
+      let rec toBytes : List Val -> Option (List Nat)
+        | [] => some []
+        | .byte b :: rest =>
+          match toBytes rest with
+          | some bs => some (b :: bs)
+          | none => none
+        | _ => none
+      match toBytes elems with
+      | none => .internalError "non-Byte element in Core IR stringFromUtf8"
+      | some bs =>
+        match decodeUtf8Strict bs with
+        | .ok s => .ok (.ctor resName 1 [.string s])
+        | .error badIdx => .ok (.ctor resName 0 [.int (Int.ofNat badIdx)])
+    | _ => .internalError "type error in Core IR stringFromUtf8"
+  | .arrayLength =>
+    match v with
+    | .array es => .ok (.int (Int.ofNat es.length))
+    | _ => .internalError "type error in Core IR arrayLength"
+  | .arenaNew =>
+    .ok (.arena [])
+  | .arenaLen =>
+    match v with
+    | .arena es => .ok (.int (Int.ofNat es.length))
+    | _ => .internalError "type error in Core IR arenaLen"
+  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose =>
+    .internalError "Layer 3 IO operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
 private def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   match op with
@@ -212,12 +316,64 @@ private def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   | .neqBool => match lhs, rhs with | .bool a, .bool b => .ok (.bool (a != b)) | _, _ => .internalError "type error in neqBool"
   | .eqChar => match lhs, rhs with | .char a, .char b => .ok (.bool (a == b)) | _, _ => .internalError "type error in eqChar"
   | .neqChar => match lhs, rhs with | .char a, .char b => .ok (.bool (a != b)) | _, _ => .internalError "type error in neqChar"
+  | .eqString => match lhs, rhs with | .string a, .string b => .ok (.bool (a == b)) | _, _ => .internalError "type error in eqString"
+  | .neqString => match lhs, rhs with | .string a, .string b => .ok (.bool (a != b)) | _, _ => .internalError "type error in neqString"
   | .eqUnit => match lhs, rhs with | .unit, .unit => .ok (.bool true) | _, _ => .internalError "type error in eqUnit"
   | .neqUnit => match lhs, rhs with | .unit, .unit => .ok (.bool false) | _, _ => .internalError "type error in neqUnit"
   | .lt => match lhs, rhs with | .int a, .int b => .ok (.bool (a < b)) | _, _ => .internalError "type error in lt"
   | .le => match lhs, rhs with | .int a, .int b => .ok (.bool (a <= b)) | _, _ => .internalError "type error in le"
   | .gt => match lhs, rhs with | .int a, .int b => .ok (.bool (a > b)) | _, _ => .internalError "type error in gt"
   | .ge => match lhs, rhs with | .int a, .int b => .ok (.bool (a >= b)) | _, _ => .internalError "type error in ge"
+  | .stringAppend =>
+    match lhs, rhs with
+    | .string a, .string b => .ok (.string (a ++ b))
+    | _, _ => .internalError "type error in stringAppend"
+  | .stringCompare =>
+    match lhs, rhs with
+    | .string a, .string b =>
+      .ok (ordVal (compareByteLists a.toUTF8.toList b.toUTF8.toList))
+    | _, _ => .internalError "type error in stringCompare"
+  | .stringByteAt =>
+    match lhs, rhs with
+    | .string s, .int idx =>
+      let bs := s.toUTF8
+      if idx < 0 || idx >= Int.ofNat bs.size then .trap .indexOutOfBounds
+      else .ok (.byte (bs.get! idx.toNat).toNat)
+    | _, _ => .internalError "type error in stringByteAt"
+  | .arrayGet =>
+    match lhs, rhs with
+    | .array es, .int idx =>
+      if idx < 0 || idx >= Int.ofNat es.length then .trap .indexOutOfBounds
+      else
+        match es[idx.toNat]? with
+        | some v => .ok v
+        | none => .trap .indexOutOfBounds
+    | _, _ => .internalError "type error in arrayGet"
+  | .arrayPush =>
+    match lhs with
+    | .array es => .ok (.array (es ++ [rhs]))
+    | _ => .internalError "type error in arrayPush"
+  | .arrayAppend =>
+    match lhs, rhs with
+    | .array a, .array b => .ok (.array (a ++ b))
+    | _, _ => .internalError "type error in arrayAppend"
+  | .arenaAlloc =>
+    match lhs with
+    | .arena es =>
+      let id := Int.ofNat es.length
+      .ok (.tuple [.arena (es ++ [rhs]), .int id])
+    | _ => .internalError "type error in arenaAlloc"
+  | .arenaGet =>
+    match lhs, rhs with
+    | .arena es, .int idx =>
+      if idx < 0 || idx >= Int.ofNat es.length then .trap .indexOutOfBounds
+      else
+        match es[idx.toNat]? with
+        | some v => .ok v
+        | none => .trap .indexOutOfBounds
+    | _, _ => .internalError "type error in arenaGet"
+  | .consolePrint | .consolePrintInt | .fileWrite =>
+    .internalError "Layer 3 IO operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
 private def evalAtoms (env : ValEnv) (atoms : List Atom) (acc : List Val) :
     Except EvalResult (List Val) :=
@@ -238,6 +394,7 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
   | budget' + 1 =>
     match expr with
     | .atom a => evalAtom env a
+    | .stringLit s => .ok (.string s)
     | .unary op arg resTy =>
       match evalAtom env arg with
       | .ok v => evalUnary op v resTy
@@ -261,6 +418,8 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
           | .ok argVals =>
             let callEnv := (fn.params.map Prod.fst).zip argVals
             evalExpr budget' prog callEnv fn.body
+    | .callForeign cSym _ _ =>
+      .internalError s!"Layer 4 foreign C call `{cSym}` is not supported in the pure Core IR interpreter (compile and run natively)"
     | .makeClosure cloFnName captures _ =>
       match evalAtoms env captures [] with
       | .error res => res
@@ -306,23 +465,87 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
         | none => .internalError s!"record projection index {idx} out of bounds"
       | .ok _ => .internalError "non-record in recordProj"
       | other => other
+    | .recordSetInPlace target monoName idx val _ =>
+      match evalAtom env target with
+      | .ok (.record _ vals) =>
+        match evalAtom env val with
+        | .ok nv =>
+          if idx >= vals.length then .internalError s!"recordSetInPlace index {idx} out of bounds"
+          else .ok (.record monoName (vals.set idx nv))
+        | other => other
+      | .ok _ => .internalError "non-record in recordSetInPlace"
+      | other => other
     | .makeCtor monoName tag fields _ =>
       match evalAtoms env fields [] with
       | .error res => res
-      | .ok vals => .ok (.ctor monoName tag vals)
-    | .ctorTag target _ =>
-      match evalAtom env target with
-      | .ok (.ctor _ tag _) => .ok (.int (Int.ofNat tag))
-      | .ok _ => .internalError "non-ctor in ctorTag"
+      | .ok vals =>
+        match prog.adts.find? (fun a => a.monoName == monoName) with
+        | some madt =>
+          match madt.repr, vals with
+          | .unboxedWrapper _, [v] => .ok v
+          | _, _ => .ok (.ctor monoName tag vals)
+        | none => .ok (.ctor monoName tag vals)
+    | .ctorTag target monoName =>
+      match prog.adts.find? (fun a => a.monoName == monoName) with
+      | some { repr := .unboxedWrapper _, .. } => .ok (.int 0)
+      | _ =>
+        match evalAtom env target with
+        | .ok (.ctor _ tag _) => .ok (.int (Int.ofNat tag))
+        | .ok _ => .internalError "non-ctor in ctorTag"
+        | other => other
+    | .ctorProj target monoName _ idx _ =>
+      match prog.adts.find? (fun a => a.monoName == monoName) with
+      | some { repr := .unboxedWrapper _, .. } => evalAtom env target
+      | _ =>
+        match evalAtom env target with
+        | .ok (.ctor _ _ vals) =>
+          match vals[idx]? with
+          | some v => .ok v
+          | none => .internalError s!"ctor projection index {idx} out of bounds"
+        | .ok _ => .internalError "non-ctor in ctorProj"
+        | other => other
+    | .makeArray elems _ =>
+      match evalAtoms env elems [] with
+      | .error res => res
+      | .ok vals => .ok (.array vals)
+    | .arraySet arr idx val _ =>
+      match evalAtom env arr with
+      | .ok (.array es) =>
+        match evalAtom env idx with
+        | .ok (.int i) =>
+          if i < 0 || i >= Int.ofNat es.length then .trap .indexOutOfBounds
+          else
+            match evalAtom env val with
+            | .ok nv => .ok (.array (es.set i.toNat nv))
+            | other => other
+        | .ok _ => .internalError "non-Int index in arraySet"
+        | other => other
+      | .ok _ => .internalError "non-Array in arraySet"
       | other => other
-    | .ctorProj target _ _ idx _ =>
-      match evalAtom env target with
-      | .ok (.ctor _ _ vals) =>
-        match vals[idx]? with
-        | some v => .ok v
-        | none => .internalError s!"ctor projection index {idx} out of bounds"
-      | .ok _ => .internalError "non-ctor in ctorProj"
+    | .arraySwap arr iAtom jAtom _ =>
+      match evalAtom env arr with
+      | .ok (.array es) =>
+        match evalAtom env iAtom, evalAtom env jAtom with
+        | .ok (.int i), .ok (.int j) =>
+          if i < 0 || i >= Int.ofNat es.length || j < 0 || j >= Int.ofNat es.length then
+            .trap .indexOutOfBounds
+          else
+            match es[i.toNat]?, es[j.toNat]? with
+            | some vi, some vj =>
+              let es1 := es.set i.toNat vj
+              let es2 := es1.set j.toNat vi
+              .ok (.array es2)
+            | _, _ => .trap .indexOutOfBounds
+        | .ok _, .ok _ => .internalError "non-Int index in arraySwap"
+        | .ok _, other => other
+        | other, _ => other
+      | .ok _ => .internalError "non-Array in arraySwap"
       | other => other
+    | .borrowVal target _ => evalAtom env target
+    | .takeOwned target _ => evalAtom env target
+    | .cloneVal target _ => evalAtom env target
+    | .dropVal _ _ => .ok .unit
+    | .freeShallow _ => .ok .unit
     | .letVal name _ rhs body =>
       match evalExpr budget' prog env rhs with
       | .ok v => evalExpr budget' prog ((name, v) :: env) body
@@ -352,7 +575,7 @@ def evalMain (prog : CoreProgram) (budget : Nat := 300000) : EvalResult :=
   | none => .internalError "program has no `main` function"
   | some mainFn =>
     if !mainFn.params.isEmpty then
-      .internalError "`main` must take zero arguments"
+      .internalError "`main` takes parameters (e.g. `Console -> Console`); compile and run natively"
     else
       evalExpr budget prog [] mainFn.body
 

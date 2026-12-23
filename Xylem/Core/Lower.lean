@@ -4,11 +4,11 @@ import Xylem.Core.CoreIr
 namespace Xylem.Core
 
 /-!
-Whole-program monomorphization, closure conversion, nested pattern compilation,
-nested record-update desugaring, `deriving (Eq, Ord)` synthesis, and ANF lowering
-(`TModule → CoreProgram`).
+Whole-program monomorphization, lifetime erasure, closure conversion, nested pattern compilation
+(with speculative borrows + atomic ownership commit), zero-check in-place nested record updates,
+`deriving (Eq, Ord)` synthesis, and ANF lowering (`List TModule → CoreProgram`).
 - Rejects polymorphic recursion explicitly at compile time.
-- Auto-unboxes non-recursive single-constructor single-field ADTs (`.unboxedWrapper`).
+- Auto-unboxes non-linear, non-recursive single-constructor single-field ADTs (`.unboxedWrapper`).
 - Pure and total (zero `partial`).
 -/
 
@@ -16,6 +16,15 @@ structure LowerError where
   span : Span
   message : String
   deriving Repr, BEq
+
+private structure ProgramCtx where
+  entryLayer : Layer
+  entryModuleName : String
+  entryExports : List String
+  adts : List AdtInfo
+  records : List RecordInfo
+  functions : List (TFn × Subst)
+  foreigns : List CoreForeignFn
 
 private def mangleTy : Ty -> String :=
   let rec go (fuel : Nat) (t : Ty) : String :=
@@ -28,7 +37,13 @@ private def mangleTy : Ty -> String :=
       | .float => "Float"
       | .bool => "Bool"
       | .char => "Char"
+      | .string => "String"
       | .unit => "Unit"
+      | .console => "Console"
+      | .file => "File"
+      | .array e => "Arr_" ++ go fuel' e ++ "_E"
+      | .arena e => "Arn_" ++ go fuel' e ++ "_E"
+      | .borrow inner => "Ref_" ++ go fuel' inner
       | .tuple es => "Tup" ++ toString es.length ++ "_" ++ String.intercalate "_" (es.map (go fuel')) ++ "_E"
       | .adt n => n
       | .record n => n
@@ -53,12 +68,12 @@ private structure MonoState where
   records : List MonoRecord
   functions : List CoreFn
   closures : List CoreClosureFn
-  doneFns : List String -- mangled names already specialized or in-progress
-  activeFns : List (String × List Ty) -- `(origFnName, concreteTyArgs)` for poly-recursion check
-  doneTypes : List String -- mangled ADT/record names already registered
-  activeTypes : List String -- cycle detection for recursive ADT representation check
-  doneEqs : List String -- mangled `__eq_*` helpers
-  doneCmps : List String -- mangled `__cmp_*` helpers
+  doneFns : List String
+  activeFns : List (String × List Ty)
+  doneTypes : List String
+  activeTypes : List String
+  doneEqs : List String
+  doneCmps : List String
 
 private def freshName (pfx : String) (st : MonoState) : String × MonoState :=
   (s!"{pfx}_{st.nextTemp}", { st with nextTemp := st.nextTemp + 1 })
@@ -66,14 +81,14 @@ private def freshName (pfx : String) (st : MonoState) : String × MonoState :=
 private def freshClosureName (st : MonoState) : String × MonoState :=
   (s!"clo_{st.nextClosure}", { st with nextClosure := st.nextClosure + 1 })
 
-private def findAdtInfo (tm : TModule) (name : String) : Option AdtInfo :=
-  tm.adts.find? (fun a => a.name == name)
+private def findAdtInfo (pctx : ProgramCtx) (name : String) : Option AdtInfo :=
+  pctx.adts.find? (fun a => a.name == name)
 
-private def findRecordInfo (tm : TModule) (name : String) : Option RecordInfo :=
-  tm.records.find? (fun r => r.name == name)
+private def findRecordInfo (pctx : ProgramCtx) (name : String) : Option RecordInfo :=
+  pctx.records.find? (fun r => r.name == name)
 
-private def findTFn (tm : TModule) (name : String) : Option TFn :=
-  tm.functions.find? (fun f => f.name == name)
+private def findTFn (pctx : ProgramCtx) (name : String) : Option (TFn × Subst) :=
+  pctx.functions.find? (fun (f, _) => f.name == name)
 
 private def findMonoAdt (st : MonoState) (monoName : String) : Option MonoAdt :=
   st.adts.find? (fun a => a.monoName == monoName)
@@ -81,7 +96,7 @@ private def findMonoAdt (st : MonoState) (monoName : String) : Option MonoAdt :=
 private def findMonoRecord (st : MonoState) (monoName : String) : Option MonoRecord :=
   st.records.find? (fun r => r.monoName == monoName)
 
-/-- Check whether `targetMonoName` occurs inside a `Ty` (used to prevent unboxing recursive 1-field ADTs). -/
+/-- Check whether `targetMonoName` occurs inside a `Ty` (prevents unboxing recursive 1-field ADTs). -/
 private def tyMentionsAdt (target : String) : Ty -> Bool :=
   let rec go (fuel : Nat) (t : Ty) : Bool :=
     match fuel with
@@ -90,29 +105,36 @@ private def tyMentionsAdt (target : String) : Ty -> Bool :=
       match t with
       | .adt n => n == target
       | .tuple es => es.any (go fuel')
+      | .array e | .arena e | .borrow e => go fuel' e
       | .fn ps r => ps.any (go fuel') || go fuel' r
-      | .int | .byte | .float | .bool | .char | .unit | .record _ => false
+      | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .record _ => false
   go 48
 
-/-- Check whether a concrete `Ty` satisfies `Eq` under `tm`. -/
-private def checkConcreteEq (tm : TModule) (sp : Span) (t : Ty) (st : MonoState) :
+/-- Check whether a concrete `Ty` satisfies `Eq`. -/
+private def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
     Except LowerError Unit := do
   let rec go (fuel : Nat) (ty : Ty) : Except LowerError Unit := do
     match fuel with
     | 0 => return ()
     | fuel' + 1 =>
       match ty with
-      | .int | .byte | .float | .bool | .char | .unit => return ()
+      | .int | .byte | .float | .bool | .char | .string | .unit => return ()
+      | .borrow inner => go fuel' inner
+      | .array elem => go fuel' elem
+      | .arena _ =>
+        throw { span := sp, message := "`Arena` does not satisfy `Eq`" }
+      | .console | .file =>
+        throw { span := sp, message := "linear IO capability types do not satisfy `Eq`" }
       | .fn _ _ =>
         throw { span := sp, message := "cannot compare function values with `==` or `!=` (does not satisfy `Eq`)" }
       | .tuple es =>
         for e in es do go fuel' e
       | .adt monoName =>
         let baseName := (monoName.splitOn "__").headD monoName
-        match findAdtInfo tm baseName with
+        match findAdtInfo pctx baseName with
         | some adt =>
-          if !adt.hasEq then
-            throw { span := sp, message := s!"type `{adt.name}` does not derive `Eq`" }
+          if !adt.hasEq || adt.isLinear then
+            throw { span := sp, message := s!"type `{adt.displayName}` does not derive `Eq`" }
         | none => pure ()
         if let some madt := findMonoAdt st monoName then
           for c in madt.ctors do
@@ -120,34 +142,45 @@ private def checkConcreteEq (tm : TModule) (sp : Span) (t : Ty) (st : MonoState)
               if fty != ty then go fuel' fty
       | .record monoName =>
         let baseName := (monoName.splitOn "__").headD monoName
-        match findRecordInfo tm baseName with
+        match findRecordInfo pctx baseName with
         | some r =>
-          if !r.hasEq then
-            throw { span := sp, message := s!"record `{r.name}` does not derive `Eq`" }
+          if !r.hasEq || r.isLinear then
+            throw { span := sp, message := s!"record `{r.displayName}` does not derive `Eq`" }
         | none => pure ()
         if let some mrec := findMonoRecord st monoName then
           for (_, fty) in mrec.fields do
             if fty != ty then go fuel' fty
   go 32 t
 
-/-- Resolve an `InferTy` under the module's HM substitution (when `useSubst = true`) +
-    current specialization `tyMap`, registering any referenced monomorphized ADTs & records.
-    When resolving canonical `AdtInfo`/`RecordInfo` field definitions, pass `useSubst = false`
-    so canonical type-parameter IDs (`0, 1, ...`) are never shadowed by unification variables in `tm.subst`. -/
-private def resolveConcreteTy (fuel : Nat) (tm : TModule) (tyMap : List (Nat × Ty))
-    (sp : Span) (t : InferTy) (st : MonoState) (useSubst : Bool := true) :
-    Except LowerError (Ty × MonoState) := do
+/-- Resolve an `InferTy` under the owning module's HM substitution (when `useSubst = true`) +
+    current specialization `tyMap`, erasing lifetimes into `Ty.borrow` and registering any
+    referenced monomorphized ADTs & records. -/
+private def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+    (tyMap : List (Nat × Ty)) (sp : Span) (t : InferTy) (st : MonoState)
+    (useSubst : Bool := true) : Except LowerError (Ty × MonoState) := do
   match fuel with
   | 0 => throw { span := sp, message := "type monomorphization depth limit exceeded" }
   | fuel' + 1 =>
-    let resolved := if useSubst then applySubst tm.subst t else t
+    let resolved := if useSubst then applySubst fnSubst t else t
     match resolved with
     | .int => return (.int, st)
     | .byte => return (.byte, st)
     | .float => return (.float, st)
     | .bool => return (.bool, st)
     | .char => return (.char, st)
+    | .string => return (.string, st)
     | .unit => return (.unit, st)
+    | .console => return (.console, st)
+    | .file => return (.file, st)
+    | .array e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.array ce, s')
+    | .arena e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.arena ce, s')
+    | .borrow _ inner =>
+      let (ci, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp inner st useSubst
+      return (.borrow ci, s')
     | .tVar id =>
       match tyMap.find? (fun (k, _) => k == id) with
       | some (_, ct) => return (ct, st)
@@ -157,7 +190,7 @@ private def resolveConcreteTy (fuel : Nat) (tm : TModule) (tyMap : List (Nat × 
       let mut curSt := st
       let mut ces : List Ty := []
       for e in es do
-        let (ce, s') <- resolveConcreteTy fuel' tm tyMap sp e curSt useSubst
+        let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e curSt useSubst
         ces := ces ++ [ce]
         curSt := s'
       return (.tuple ces, curSt)
@@ -165,20 +198,20 @@ private def resolveConcreteTy (fuel : Nat) (tm : TModule) (tyMap : List (Nat × 
       let mut curSt := st
       let mut cps : List Ty := []
       for p in ps do
-        let (cp, s') <- resolveConcreteTy fuel' tm tyMap sp p curSt useSubst
+        let (cp, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp p curSt useSubst
         cps := cps ++ [cp]
         curSt := s'
-      let (cr, s') <- resolveConcreteTy fuel' tm tyMap sp r curSt useSubst
+      let (cr, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp r curSt useSubst
       return (.fn cps cr, s')
-    | .con name args =>
+    | .con name _lts args =>
       let mut curSt := st
       let mut cargs : List Ty := []
       for a in args do
-        let (ca, s') <- resolveConcreteTy fuel' tm tyMap sp a curSt useSubst
+        let (ca, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp a curSt useSubst
         cargs := cargs ++ [ca]
         curSt := s'
       let monoName := mangleInst name cargs
-      match findAdtInfo tm name with
+      match findAdtInfo pctx name with
       | some adt =>
         if curSt.doneTypes.contains monoName || curSt.activeTypes.contains monoName then
           return (.adt monoName, curSt)
@@ -188,7 +221,7 @@ private def resolveConcreteTy (fuel : Nat) (tm : TModule) (tyMap : List (Nat × 
         for ci in adt.ctors do
           let mut fts : List Ty := []
           for fty in ci.fieldTys do
-            let (cf, s') <- resolveConcreteTy fuel' tm localMap sp fty curSt false
+            let (cf, s') <- resolveConcreteTy fuel' pctx [] localMap sp fty curSt false
             fts := fts ++ [cf]
             curSt := s'
           mctors := mctors ++ [{ name := ci.name, tag := ci.tag, fields := fts }]
@@ -200,7 +233,7 @@ private def resolveConcreteTy (fuel : Nat) (tm : TModule) (tyMap : List (Nat × 
             | [single] =>
               match single.fields with
               | [innerTy] =>
-                if !tyMentionsAdt monoName innerTy then .unboxedWrapper innerTy
+                if !adt.isLinear && !tyMentionsAdt monoName innerTy then .unboxedWrapper innerTy
                 else .boxedTagged
               | _ => .boxedTagged
             | _ => .boxedTagged
@@ -212,7 +245,7 @@ private def resolveConcreteTy (fuel : Nat) (tm : TModule) (tyMap : List (Nat × 
         }
         return (.adt monoName, curSt)
       | none =>
-        match findRecordInfo tm name with
+        match findRecordInfo pctx name with
         | some rinfo =>
           if curSt.doneTypes.contains monoName || curSt.activeTypes.contains monoName then
             return (.record monoName, curSt)
@@ -220,7 +253,7 @@ private def resolveConcreteTy (fuel : Nat) (tm : TModule) (tyMap : List (Nat × 
           let localMap := rinfo.typeParams.zip cargs
           let mut mfields : List (String × Ty) := []
           for (fname, fty) in rinfo.fields do
-            let (cf, s') <- resolveConcreteTy fuel' tm localMap sp fty curSt false
+            let (cf, s') <- resolveConcreteTy fuel' pctx [] localMap sp fty curSt false
             mfields := mfields ++ [(fname, cf)]
             curSt := s'
           let mrec : MonoRecord := { monoName := monoName, fields := mfields }
@@ -234,55 +267,133 @@ private def resolveConcreteTy (fuel : Nat) (tm : TModule) (tyMap : List (Nat × 
           throw { span := sp, message := s!"internal monomorphization error: unknown type `{name}`" }
 
 /-- Ensure `Ordering` ADT is registered in `MonoState`. -/
-private def ensureOrdering (tm : TModule) (sp : Span) (st : MonoState) :
+private def ensureOrdering (pctx : ProgramCtx) (sp : Span) (st : MonoState) :
     Except LowerError (Ty × MonoState) :=
-  resolveConcreteTy 64 tm [] sp (.con "Ordering" []) st
+  resolveConcreteTy 64 pctx [] [] sp (.con "Ordering" [] []) st false
 
-/-- Synthesize a Core IR equality expression between `lhs` and `rhs` of concrete type `ty`,
-    generating memoized `__eq_<mangled>` helpers for composite ADTs/records/tuples. -/
-private def synthesizeEqExpr (fuel : Nat) (tm : TModule) (sp : Span)
+/-- Wrap an atom in `borrowVal` if it is not already borrowed (so `==`/`compare`/`copy` never move). -/
+private def ensureBorrowed (a : Atom) (st : MonoState) :
+    (Atom × (CoreExpr -> CoreExpr)) × MonoState :=
+  match a.ty with
+  | .borrow _ => ((a, id), st)
+  | t =>
+    let (bName, st1) := freshName "_ref" st
+    let bTy := Ty.borrow t
+    ((.var bName bTy, fun k => .letVal bName bTy (.borrowVal a bTy) k), st1)
+
+/-- Synthesize a Core IR equality expression between `lhs` and `rhs` of concrete type `ty`.
+    Non-scalar helpers take `(Ty.borrow ty, Ty.borrow ty)` and are marked `isCompilerGenerated := true`
+    so comparing values never moves or double-drops them. -/
+private def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     (ty : Ty) (lhs rhs : Atom) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   match fuel with
   | 0 => throw { span := sp, message := "structural Eq synthesis depth exceeded" }
   | fuel' + 1 =>
     match ty with
+    | .borrow inner => synthesizeEqExpr fuel' pctx sp inner lhs rhs st
     | .int => return (.binary .eqInt lhs rhs .bool, st)
     | .byte => return (.binary .eqByte lhs rhs .bool, st)
     | .float => return (.binary .eqFloat lhs rhs .bool, st)
     | .bool => return (.binary .eqBool lhs rhs .bool, st)
     | .char => return (.binary .eqChar lhs rhs .bool, st)
     | .unit => return (.binary .eqUnit lhs rhs .bool, st)
-    | .fn _ _ =>
-      throw { span := sp, message := "cannot compare function values with `==` or `!=`" }
-    | .tuple es =>
+    | .string =>
+      let ((bL, wL), st1) := ensureBorrowed lhs st
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.binary .eqString bL bR .bool)), st2)
+    | .console | .file | .arena _ | .fn _ _ =>
+      throw { span := sp, message := s!"type `{ty.render}` does not satisfy `Eq`" }
+    | .array elemTy =>
       let eqFnName := s!"__eq_{mangleTy ty}"
+      let loopFnName := s!"__eq_loop_{mangleTy ty}"
+      let refTy := Ty.borrow ty
       let mut curSt := st
       if !curSt.doneEqs.contains eqFnName then
         curSt := { curSt with doneEqs := eqFnName :: curSt.doneEqs }
         let pA := "a_eq"
         let pB := "b_eq"
-        let aAtom := Atom.var pA ty
-        let bAtom := Atom.var pB ty
+        let aAtom := Atom.var pA refTy
+        let bAtom := Atom.var pB refTy
+        let elemRefTy := Ty.borrow elemTy
+        -- Loop helper: `loop(a, b, idx, len)`
+        let pIdx := "idx_eq"
+        let pLen := "len_eq"
+        let (doneV, s1) := freshName "_done" curSt
+        let (ea, s2) := freshName "_ea" s1
+        let (eb, s3) := freshName "_eb" s2
+        let (ec, s4) := freshName "_ec" s3
+        let (nextI, s5) := freshName "_ni" s4
+        let (eqElem, s6) <- synthesizeEqExpr fuel' pctx sp elemTy (.var ea elemRefTy) (.var eb elemRefTy) s5
+        let loopBody : CoreExpr :=
+          .letVal doneV .bool (.binary .ge (.var pIdx .int) (.var pLen .int) .bool)
+            (.caseBool (.var doneV .bool)
+              (.atom (.boolLit true))
+              (.letVal ea elemRefTy (.binary .arrayGet aAtom (.var pIdx .int) elemRefTy)
+                (.letVal eb elemRefTy (.binary .arrayGet bAtom (.var pIdx .int) elemRefTy)
+                  (.letVal ec .bool eqElem
+                    (.caseBool (.var ec .bool)
+                      (.letVal nextI .int (.binary .add (.var pIdx .int) (.intLit 1) .int)
+                        (.callDirect loopFnName [aAtom, bAtom, .var nextI .int, .var pLen .int] .bool))
+                      (.atom (.boolLit false))
+                      .bool))))
+              .bool)
+        let loopFn : CoreFn :=
+          { name := loopFnName
+          , params := [(pA, refTy), (pB, refTy), (pIdx, .int), (pLen, .int)]
+          , retTy := .bool, body := loopBody, isCompilerGenerated := true }
+        let (la, s7) := freshName "_la" s6
+        let (lb, s8) := freshName "_lb" s7
+        let (sameL, s9) := freshName "_sl" s8
+        let mainBody : CoreExpr :=
+          .letVal la .int (.unary .arrayLength aAtom .int)
+            (.letVal lb .int (.unary .arrayLength bAtom .int)
+              (.letVal sameL .bool (.binary .eqInt (.var la .int) (.var lb .int) .bool)
+                (.caseBool (.var sameL .bool)
+                  (.callDirect loopFnName [aAtom, bAtom, .intLit 0, .var la .int] .bool)
+                  (.atom (.boolLit false))
+                  .bool)))
+        let eqFn : CoreFn :=
+          { name := eqFnName, params := [(pA, refTy), (pB, refTy)]
+          , retTy := .bool, body := mainBody, isCompilerGenerated := true }
+        curSt := { s9 with functions := s9.functions ++ [loopFn, eqFn] }
+      let ((bL, wL), st1) := ensureBorrowed lhs curSt
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.callDirect eqFnName [bL, bR] .bool)), st2)
+    | .tuple es =>
+      let eqFnName := s!"__eq_{mangleTy ty}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st
+      if !curSt.doneEqs.contains eqFnName then
+        curSt := { curSt with doneEqs := eqFnName :: curSt.doneEqs }
+        let pA := "a_eq"
+        let pB := "b_eq"
+        let aAtom := Atom.var pA refTy
+        let bAtom := Atom.var pB refTy
         let mut body : CoreExpr := .atom (.boolLit true)
         let mut idx := es.length
         for ety in es.reverse do
           idx := idx - 1
+          let projTy := if tyNeedsDrop curSt.adts ety then Ty.borrow ety else ety
           let (va, s1) := freshName "_ea" curSt
           let (vb, s2) := freshName "_eb" s1
           let (vc, s3) := freshName "_ec" s2
-          let (eqField, s4) <- synthesizeEqExpr fuel' tm sp ety (.var va ety) (.var vb ety) s3
+          let (eqField, s4) <- synthesizeEqExpr fuel' pctx sp ety (.var va projTy) (.var vb projTy) s3
           body :=
-            .letVal va ety (.tupleProj aAtom idx ety)
-              (.letVal vb ety (.tupleProj bAtom idx ety)
+            .letVal va projTy (.tupleProj aAtom idx projTy)
+              (.letVal vb projTy (.tupleProj bAtom idx projTy)
                 (.letVal vc .bool eqField
                   (.caseBool (.var vc .bool) body (.atom (.boolLit false)) .bool)))
           curSt := s4
         let fn : CoreFn :=
-          { name := eqFnName, params := [(pA, ty), (pB, ty)], retTy := .bool, body := body }
+          { name := eqFnName, params := [(pA, refTy), (pB, refTy)]
+          , retTy := .bool, body := body, isCompilerGenerated := true }
         curSt := { curSt with functions := curSt.functions ++ [fn] }
-      return (.callDirect eqFnName [lhs, rhs] .bool, curSt)
+      let ((bL, wL), st1) := ensureBorrowed lhs curSt
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.callDirect eqFnName [bL, bR] .bool)), st2)
     | .record monoName =>
       let eqFnName := s!"__eq_{monoName}"
+      let refTy := Ty.borrow ty
       let mut curSt := st
       if !curSt.doneEqs.contains eqFnName then
         curSt := { curSt with doneEqs := eqFnName :: curSt.doneEqs }
@@ -292,28 +403,33 @@ private def synthesizeEqExpr (fuel : Nat) (tm : TModule) (sp : Span)
           | none => throw { span := sp, message := s!"internal error: missing mono record `{monoName}`" }
         let pA := "a_eq"
         let pB := "b_eq"
-        let aAtom := Atom.var pA ty
-        let bAtom := Atom.var pB ty
+        let aAtom := Atom.var pA refTy
+        let bAtom := Atom.var pB refTy
         let mut body : CoreExpr := .atom (.boolLit true)
         let mut idx := mrec.fields.length
         for (_, fty) in mrec.fields.reverse do
           idx := idx - 1
+          let projTy := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
           let (va, s1) := freshName "_ra" curSt
           let (vb, s2) := freshName "_rb" s1
           let (vc, s3) := freshName "_rc" s2
-          let (eqField, s4) <- synthesizeEqExpr fuel' tm sp fty (.var va fty) (.var vb fty) s3
+          let (eqField, s4) <- synthesizeEqExpr fuel' pctx sp fty (.var va projTy) (.var vb projTy) s3
           body :=
-            .letVal va fty (.recordProj aAtom monoName idx fty)
-              (.letVal vb fty (.recordProj bAtom monoName idx fty)
+            .letVal va projTy (.recordProj aAtom monoName idx projTy)
+              (.letVal vb projTy (.recordProj bAtom monoName idx projTy)
                 (.letVal vc .bool eqField
                   (.caseBool (.var vc .bool) body (.atom (.boolLit false)) .bool)))
           curSt := s4
         let fn : CoreFn :=
-          { name := eqFnName, params := [(pA, ty), (pB, ty)], retTy := .bool, body := body }
+          { name := eqFnName, params := [(pA, refTy), (pB, refTy)]
+          , retTy := .bool, body := body, isCompilerGenerated := true }
         curSt := { curSt with functions := curSt.functions ++ [fn] }
-      return (.callDirect eqFnName [lhs, rhs] .bool, curSt)
+      let ((bL, wL), st1) := ensureBorrowed lhs curSt
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.callDirect eqFnName [bL, bR] .bool)), st2)
     | .adt monoName =>
       let eqFnName := s!"__eq_{monoName}"
+      let refTy := Ty.borrow ty
       let mut curSt := st
       if !curSt.doneEqs.contains eqFnName then
         curSt := { curSt with doneEqs := eqFnName :: curSt.doneEqs }
@@ -323,8 +439,8 @@ private def synthesizeEqExpr (fuel : Nat) (tm : TModule) (sp : Span)
           | none => throw { span := sp, message := s!"internal error: missing mono ADT `{monoName}`" }
         let pA := "a_eq"
         let pB := "b_eq"
-        let aAtom := Atom.var pA ty
-        let bAtom := Atom.var pB ty
+        let aAtom := Atom.var pA refTy
+        let bAtom := Atom.var pB refTy
         let body <-
           match madt.repr with
           | .fieldlessEnum =>
@@ -336,13 +452,14 @@ private def synthesizeEqExpr (fuel : Nat) (tm : TModule) (sp : Span)
                 (.letVal tb .int (.ctorTag bAtom monoName)
                   (.binary .eqInt (.var ta .int) (.var tb .int) .bool))
           | .unboxedWrapper innerTy =>
+            let projTy := if tyNeedsDrop curSt.adts innerTy then Ty.borrow innerTy else innerTy
             let (fa, s1) := freshName "_ua" curSt
             let (fb, s2) := freshName "_ub" s1
-            let (eqInner, s3) <- synthesizeEqExpr fuel' tm sp innerTy (.var fa innerTy) (.var fb innerTy) s2
+            let (eqInner, s3) <- synthesizeEqExpr fuel' pctx sp innerTy (.var fa projTy) (.var fb projTy) s2
             curSt := s3
             pure <|
-              .letVal fa innerTy (.ctorProj aAtom monoName 0 0 innerTy)
-                (.letVal fb innerTy (.ctorProj bAtom monoName 0 0 innerTy) eqInner)
+              .letVal fa projTy (.ctorProj aAtom monoName 0 0 projTy)
+                (.letVal fb projTy (.ctorProj bAtom monoName 0 0 projTy) eqInner)
           | .boxedTagged =>
             let (ta, s1) := freshName "_ta" curSt
             let (tb, s2) := freshName "_tb" s1
@@ -354,13 +471,14 @@ private def synthesizeEqExpr (fuel : Nat) (tm : TModule) (sp : Span)
               let mut idx := ctor.fields.length
               for fty in ctor.fields.reverse do
                 idx := idx - 1
+                let projTy := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
                 let (fa, sA) := freshName "_fa" curSt
                 let (fb, sB) := freshName "_fb" sA
                 let (fc, sC) := freshName "_fc" sB
-                let (eqF, sD) <- synthesizeEqExpr fuel' tm sp fty (.var fa fty) (.var fb fty) sC
+                let (eqF, sD) <- synthesizeEqExpr fuel' pctx sp fty (.var fa projTy) (.var fb projTy) sC
                 ctorBody :=
-                  .letVal fa fty (.ctorProj aAtom monoName ctor.tag idx fty)
-                    (.letVal fb fty (.ctorProj bAtom monoName ctor.tag idx fty)
+                  .letVal fa projTy (.ctorProj aAtom monoName ctor.tag idx projTy)
+                    (.letVal fb projTy (.ctorProj bAtom monoName ctor.tag idx projTy)
                       (.letVal fc .bool eqF
                         (.caseBool (.var fc .bool) ctorBody (.atom (.boolLit false)) .bool)))
                 curSt := sD
@@ -372,56 +490,71 @@ private def synthesizeEqExpr (fuel : Nat) (tm : TModule) (sp : Span)
                   (.letVal sameTag .bool (.binary .eqInt (.var ta .int) (.var tb .int) .bool)
                     (.caseBool (.var sameTag .bool) switchBody (.atom (.boolLit false)) .bool)))
         let fn : CoreFn :=
-          { name := eqFnName, params := [(pA, ty), (pB, ty)], retTy := .bool, body := body }
+          { name := eqFnName, params := [(pA, refTy), (pB, refTy)]
+          , retTy := .bool, body := body, isCompilerGenerated := true }
         curSt := { curSt with functions := curSt.functions ++ [fn] }
-      return (.callDirect eqFnName [lhs, rhs] .bool, curSt)
+      let ((bL, wL), st1) := ensureBorrowed lhs curSt
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.callDirect eqFnName [bL, bR] .bool)), st2)
 
 /-- Synthesize a Core IR `compare` expression returning `Ordering` (`LT=0, EQ=1, GT=2`). -/
-private def synthesizeCompareExpr (fuel : Nat) (tm : TModule) (sp : Span)
+private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     (ty : Ty) (lhs rhs : Atom) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   match fuel with
   | 0 => throw { span := sp, message := "Ord compare synthesis depth exceeded" }
   | fuel' + 1 =>
-    let (ordTy, st0) <- ensureOrdering tm sp st
+    let (ordTy, st0) <- ensureOrdering pctx sp st
     match ty with
+    | .borrow inner => synthesizeCompareExpr fuel' pctx sp inner lhs rhs st0
     | .int => return (.binary .intCompare lhs rhs ordTy, st0)
     | .byte => return (.binary .byteCompare lhs rhs ordTy, st0)
     | .float => return (.binary .floatCompare lhs rhs ordTy, st0)
     | .bool => return (.binary .boolCompare lhs rhs ordTy, st0)
     | .char => return (.binary .charCompare lhs rhs ordTy, st0)
     | .unit => return (.binary .unitCompare lhs rhs ordTy, st0)
-    | .fn _ _ => throw { span := sp, message := "cannot compare function values with `Ord`" }
+    | .string =>
+      let ((bL, wL), st1) := ensureBorrowed lhs st0
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.binary .stringCompare bL bR ordTy)), st2)
+    | .console | .file | .array _ | .arena _ | .fn _ _ =>
+      throw { span := sp, message := s!"cannot compare `{ty.render}` values with `Ord`" }
     | .tuple es =>
       let cmpFnName := s!"__cmp_{mangleTy ty}"
+      let refTy := Ty.borrow ty
       let mut curSt := st0
       if !curSt.doneCmps.contains cmpFnName then
         curSt := { curSt with doneCmps := cmpFnName :: curSt.doneCmps }
         let pA := "a_cmp"
         let pB := "b_cmp"
-        let aAtom := Atom.var pA ty
-        let bAtom := Atom.var pB ty
-        let mut body : CoreExpr := .makeCtor "Ordering" 1 [] ordTy -- EQ
+        let aAtom := Atom.var pA refTy
+        let bAtom := Atom.var pB refTy
+        let mut body : CoreExpr := .makeCtor "Ordering" 1 [] ordTy
         let mut idx := es.length
         for ety in es.reverse do
           idx := idx - 1
+          let projTy := if tyNeedsDrop curSt.adts ety then Ty.borrow ety else ety
           let (va, s1) := freshName "_ca" curSt
           let (vb, s2) := freshName "_cb" s1
           let (vr, s3) := freshName "_cr" s2
           let (vt, s4) := freshName "_ct" s3
-          let (cmpField, s5) <- synthesizeCompareExpr fuel' tm sp ety (.var va ety) (.var vb ety) s4
+          let (cmpField, s5) <- synthesizeCompareExpr fuel' pctx sp ety (.var va projTy) (.var vb projTy) s4
           body :=
-            .letVal va ety (.tupleProj aAtom idx ety)
-              (.letVal vb ety (.tupleProj bAtom idx ety)
+            .letVal va projTy (.tupleProj aAtom idx projTy)
+              (.letVal vb projTy (.tupleProj bAtom idx projTy)
                 (.letVal vr ordTy cmpField
                   (.letVal vt .int (.ctorTag (.var vr ordTy) "Ordering")
                     (.caseInt (.var vt .int) [(1, body)] (.atom (.var vr ordTy)) ordTy))))
           curSt := s5
         let fn : CoreFn :=
-          { name := cmpFnName, params := [(pA, ty), (pB, ty)], retTy := ordTy, body := body }
+          { name := cmpFnName, params := [(pA, refTy), (pB, refTy)]
+          , retTy := ordTy, body := body, isCompilerGenerated := true }
         curSt := { curSt with functions := curSt.functions ++ [fn] }
-      return (.callDirect cmpFnName [lhs, rhs] ordTy, curSt)
+      let ((bL, wL), st1) := ensureBorrowed lhs curSt
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.callDirect cmpFnName [bL, bR] ordTy)), st2)
     | .record monoName =>
       let cmpFnName := s!"__cmp_{monoName}"
+      let refTy := Ty.borrow ty
       let mut curSt := st0
       if !curSt.doneCmps.contains cmpFnName then
         curSt := { curSt with doneCmps := cmpFnName :: curSt.doneCmps }
@@ -431,30 +564,35 @@ private def synthesizeCompareExpr (fuel : Nat) (tm : TModule) (sp : Span)
           | none => throw { span := sp, message := s!"internal error: missing mono record `{monoName}`" }
         let pA := "a_cmp"
         let pB := "b_cmp"
-        let aAtom := Atom.var pA ty
-        let bAtom := Atom.var pB ty
-        let mut body : CoreExpr := .makeCtor "Ordering" 1 [] ordTy -- EQ
+        let aAtom := Atom.var pA refTy
+        let bAtom := Atom.var pB refTy
+        let mut body : CoreExpr := .makeCtor "Ordering" 1 [] ordTy
         let mut idx := mrec.fields.length
         for (_, fty) in mrec.fields.reverse do
           idx := idx - 1
+          let projTy := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
           let (va, s1) := freshName "_ra" curSt
           let (vb, s2) := freshName "_rb" s1
           let (vr, s3) := freshName "_rr" s2
           let (vt, s4) := freshName "_rt" s3
-          let (cmpField, s5) <- synthesizeCompareExpr fuel' tm sp fty (.var va fty) (.var vb fty) s4
+          let (cmpField, s5) <- synthesizeCompareExpr fuel' pctx sp fty (.var va projTy) (.var vb projTy) s4
           body :=
-            .letVal va fty (.recordProj aAtom monoName idx fty)
-              (.letVal vb fty (.recordProj bAtom monoName idx fty)
+            .letVal va projTy (.recordProj aAtom monoName idx projTy)
+              (.letVal vb projTy (.recordProj bAtom monoName idx projTy)
                 (.letVal vr ordTy cmpField
                   (.letVal vt .int (.ctorTag (.var vr ordTy) "Ordering")
                     (.caseInt (.var vt .int) [(1, body)] (.atom (.var vr ordTy)) ordTy))))
           curSt := s5
         let fn : CoreFn :=
-          { name := cmpFnName, params := [(pA, ty), (pB, ty)], retTy := ordTy, body := body }
+          { name := cmpFnName, params := [(pA, refTy), (pB, refTy)]
+          , retTy := ordTy, body := body, isCompilerGenerated := true }
         curSt := { curSt with functions := curSt.functions ++ [fn] }
-      return (.callDirect cmpFnName [lhs, rhs] ordTy, curSt)
+      let ((bL, wL), st1) := ensureBorrowed lhs curSt
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.callDirect cmpFnName [bL, bR] ordTy)), st2)
     | .adt monoName =>
       let cmpFnName := s!"__cmp_{monoName}"
+      let refTy := Ty.borrow ty
       let mut curSt := st0
       if !curSt.doneCmps.contains cmpFnName then
         curSt := { curSt with doneCmps := cmpFnName :: curSt.doneCmps }
@@ -464,8 +602,8 @@ private def synthesizeCompareExpr (fuel : Nat) (tm : TModule) (sp : Span)
           | none => throw { span := sp, message := s!"internal error: missing mono ADT `{monoName}`" }
         let pA := "a_cmp"
         let pB := "b_cmp"
-        let aAtom := Atom.var pA ty
-        let bAtom := Atom.var pB ty
+        let aAtom := Atom.var pA refTy
+        let bAtom := Atom.var pB refTy
         let body <-
           match madt.repr with
           | .fieldlessEnum =>
@@ -477,13 +615,14 @@ private def synthesizeCompareExpr (fuel : Nat) (tm : TModule) (sp : Span)
                 (.letVal tb .int (.ctorTag bAtom monoName)
                   (.binary .intCompare (.var ta .int) (.var tb .int) ordTy))
           | .unboxedWrapper innerTy =>
+            let projTy := if tyNeedsDrop curSt.adts innerTy then Ty.borrow innerTy else innerTy
             let (fa, s1) := freshName "_ua" curSt
             let (fb, s2) := freshName "_ub" s1
-            let (cmpInner, s3) <- synthesizeCompareExpr fuel' tm sp innerTy (.var fa innerTy) (.var fb innerTy) s2
+            let (cmpInner, s3) <- synthesizeCompareExpr fuel' pctx sp innerTy (.var fa projTy) (.var fb projTy) s2
             curSt := s3
             pure <|
-              .letVal fa innerTy (.ctorProj aAtom monoName 0 0 innerTy)
-                (.letVal fb innerTy (.ctorProj bAtom monoName 0 0 innerTy) cmpInner)
+              .letVal fa projTy (.ctorProj aAtom monoName 0 0 projTy)
+                (.letVal fb projTy (.ctorProj bAtom monoName 0 0 projTy) cmpInner)
           | .boxedTagged =>
             let (ta, s1) := freshName "_ta" curSt
             let (tb, s2) := freshName "_tb" s1
@@ -492,18 +631,19 @@ private def synthesizeCompareExpr (fuel : Nat) (tm : TModule) (sp : Span)
             curSt := s4
             let mut branches : List (Int × CoreExpr) := []
             for ctor in madt.ctors do
-              let mut cbody : CoreExpr := .makeCtor "Ordering" 1 [] ordTy -- EQ
+              let mut cbody : CoreExpr := .makeCtor "Ordering" 1 [] ordTy
               let mut idx := ctor.fields.length
               for fty in ctor.fields.reverse do
                 idx := idx - 1
+                let projTy := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
                 let (fa, sA) := freshName "_fa" curSt
                 let (fb, sB) := freshName "_fb" sA
                 let (fr, sC) := freshName "_fr" sB
                 let (ft, sD) := freshName "_ft" sC
-                let (cmpF, sE) <- synthesizeCompareExpr fuel' tm sp fty (.var fa fty) (.var fb fty) sD
+                let (cmpF, sE) <- synthesizeCompareExpr fuel' pctx sp fty (.var fa projTy) (.var fb projTy) sD
                 cbody :=
-                  .letVal fa fty (.ctorProj aAtom monoName ctor.tag idx fty)
-                    (.letVal fb fty (.ctorProj bAtom monoName ctor.tag idx fty)
+                  .letVal fa projTy (.ctorProj aAtom monoName ctor.tag idx projTy)
+                    (.letVal fb projTy (.ctorProj bAtom monoName ctor.tag idx projTy)
                       (.letVal fr ordTy cmpF
                         (.letVal ft .int (.ctorTag (.var fr ordTy) "Ordering")
                           (.caseInt (.var ft .int) [(1, cbody)] (.atom (.var fr ordTy)) ordTy))))
@@ -518,11 +658,14 @@ private def synthesizeCompareExpr (fuel : Nat) (tm : TModule) (sp : Span)
                     (.letVal tagCmpTag .int (.ctorTag (.var tagCmp ordTy) "Ordering")
                       (.caseInt (.var tagCmpTag .int) [(1, sameTagSwitch)] (.atom (.var tagCmp ordTy)) ordTy))))
         let fn : CoreFn :=
-          { name := cmpFnName, params := [(pA, ty), (pB, ty)], retTy := ordTy, body := body }
+          { name := cmpFnName, params := [(pA, refTy), (pB, refTy)]
+          , retTy := ordTy, body := body, isCompilerGenerated := true }
         curSt := { curSt with functions := curSt.functions ++ [fn] }
-      return (.callDirect cmpFnName [lhs, rhs] ordTy, curSt)
+      let ((bL, wL), st1) := ensureBorrowed lhs curSt
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.callDirect cmpFnName [bL, bR] ordTy)), st2)
 
-/-- Collect free local variables referenced inside a `CoreExpr` (for closure capture conversion). -/
+/-- Exhaustively collect free local variables referenced inside a `CoreExpr` (for closure capture). -/
 private def freeVarsAtom (bound : List String) (acc : List (String × Ty)) : Atom -> List (String × Ty)
   | .var name ty =>
     if bound.contains name || acc.any (fun (n, _) => n == name) then acc
@@ -536,9 +679,10 @@ private def freeVarsCore (fuel : Nat) (bound : List String) (acc : List (String 
   | fuel' + 1 =>
     match e with
     | .atom a => freeVarsAtom bound acc a
+    | .stringLit _ => acc
     | .unary _ a _ => freeVarsAtom bound acc a
     | .binary _ l r _ => freeVarsAtom bound (freeVarsAtom bound acc l) r
-    | .callDirect _ args _ => args.foldl (freeVarsAtom bound) acc
+    | .callDirect _ args _ | .callForeign _ args _ => args.foldl (freeVarsAtom bound) acc
     | .makeClosure _ caps _ => caps.foldl (freeVarsAtom bound) acc
     | .callClosure callee args _ =>
       args.foldl (freeVarsAtom bound) (freeVarsAtom bound acc callee)
@@ -546,9 +690,15 @@ private def freeVarsCore (fuel : Nat) (bound : List String) (acc : List (String 
     | .tupleProj t _ _ => freeVarsAtom bound acc t
     | .makeRecord _ fs _ => fs.foldl (freeVarsAtom bound) acc
     | .recordProj t _ _ _ => freeVarsAtom bound acc t
+    | .recordSetInPlace t _ _ v _ => freeVarsAtom bound (freeVarsAtom bound acc t) v
     | .makeCtor _ _ fs _ => fs.foldl (freeVarsAtom bound) acc
     | .ctorTag t _ => freeVarsAtom bound acc t
     | .ctorProj t _ _ _ _ => freeVarsAtom bound acc t
+    | .makeArray elems _ => elems.foldl (freeVarsAtom bound) acc
+    | .arraySet arr idx val _ => freeVarsAtom bound (freeVarsAtom bound (freeVarsAtom bound acc arr) idx) val
+    | .arraySwap arr i j _ => freeVarsAtom bound (freeVarsAtom bound (freeVarsAtom bound acc arr) i) j
+    | .borrowVal t _ | .takeOwned t _ | .cloneVal t _ | .dropVal t _ | .freeShallow t =>
+      freeVarsAtom bound acc t
     | .letVal name _ rhs body =>
       let acc1 := freeVarsCore fuel' bound acc rhs
       freeVarsCore fuel' (name :: bound) acc1 body
@@ -563,9 +713,9 @@ private def freeVarsCore (fuel : Nat) (bound : List String) (acc : List (String 
     | .trap _ _ => acc
 
 /-- Emit a Core IR expression for a direct call to a built-in qualified operation. -/
-private def lowerBuiltinCall (tm : TModule) (op : BuiltinOp) (args : List Atom) (_retTy : Ty)
+private def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (retTy : Ty)
     (sp : Span) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
-  let mut curSt := st
+  let curSt := st
   match op with
   | .floatAdd =>
     match args with | [a, b] => return (.binary .floatAdd a b .float, curSt)
@@ -601,14 +751,14 @@ private def lowerBuiltinCall (tm : TModule) (op : BuiltinOp) (args : List Atom) 
     match args with | [a, b] => return (.binary .floatGe a b .bool, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Float.ge" }
   | .floatCompare =>
-    let (ordTy, s') <- ensureOrdering tm sp curSt
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .floatCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Float.compare" }
   | .floatFromInt =>
     match args with | [a] => return (.unary .floatFromInt a .float, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Float.fromInt" }
   | .byteFromInt =>
-    let (mbTy, s') <- resolveConcreteTy 64 tm [] sp (.con "Maybe" [.byte]) curSt
+    let (mbTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Maybe" [] [.byte]) curSt false
     match args with | [a] => return (.unary .byteFromInt a mbTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Byte.fromInt" }
   | .byteToInt =>
@@ -621,18 +771,18 @@ private def lowerBuiltinCall (tm : TModule) (op : BuiltinOp) (args : List Atom) 
     match args with | [a, b] => return (.binary .byteSub a b .byte, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Byte.sub" }
   | .byteCompare =>
-    let (ordTy, s') <- ensureOrdering tm sp curSt
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .byteCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Byte.compare" }
   | .charFromInt =>
-    let (mcTy, s') <- resolveConcreteTy 64 tm [] sp (.con "Maybe" [.char]) curSt
+    let (mcTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Maybe" [] [.char]) curSt false
     match args with | [a] => return (.unary .charFromInt a mcTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Char.fromInt" }
   | .charToInt =>
     match args with | [a] => return (.unary .charToInt a .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Char.toInt" }
   | .charCompare =>
-    let (ordTy, s') <- ensureOrdering tm sp curSt
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .charCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Char.compare" }
   | .intQuot =>
@@ -642,148 +792,332 @@ private def lowerBuiltinCall (tm : TModule) (op : BuiltinOp) (args : List Atom) 
     match args with | [a, b] => return (.binary .intRem a b .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Int.rem" }
   | .intCompare =>
-    let (ordTy, s') <- ensureOrdering tm sp curSt
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .intCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Int.compare" }
   | .boolCompare =>
-    let (ordTy, s') <- ensureOrdering tm sp curSt
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .boolCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Bool.compare" }
   | .unitCompare =>
-    let (ordTy, s') <- ensureOrdering tm sp curSt
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .unitCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Unit.compare" }
+  -- String
+  | .stringLength =>
+    match args with | [a] => return (.unary .stringLength a .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.length" }
+  | .stringAppend =>
+    match args with | [a, b] => return (.binary .stringAppend a b .string, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.append" }
+  | .stringFromInt =>
+    match args with | [a] => return (.unary .stringFromInt a .string, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.fromInt" }
+  | .stringCompare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary .stringCompare a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for String.compare" }
+  | .stringByteAt =>
+    match args with | [a, b] => return (.binary .stringByteAt a b .byte, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.byteAt" }
+  | .stringFromUtf8 =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .string]) curSt false
+    match args with | [a] => return (.unary .stringFromUtf8 a resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for String.fromUtf8" }
+  -- Array
+  | .arrayLength =>
+    match args with | [a] => return (.unary .arrayLength a .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.length" }
+  | .arrayGet =>
+    match args with | [a, idx] => return (.binary .arrayGet a idx retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.get" }
+  | .arraySet =>
+    let elemTy := match retTy with | .array e => e | _ => .int
+    match args with | [arr, idx, val] => return (.arraySet arr idx val elemTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.set" }
+  | .arrayPush =>
+    match args with | [arr, val] => return (.binary .arrayPush arr val retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.push" }
+  | .arraySwap =>
+    let elemTy := match retTy with | .array e => e | _ => .int
+    match args with | [arr, i, j] => return (.arraySwap arr i j elemTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.swap" }
+  | .arrayAppend =>
+    match args with | [a, b] => return (.binary .arrayAppend a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.append" }
+  -- Arena
+  | .arenaNew =>
+    match args with | [u] => return (.unary .arenaNew u retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Arena.new" }
+  | .arenaAlloc =>
+    match args with | [a, v] => return (.binary .arenaAlloc a v retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Arena.alloc" }
+  | .arenaGet =>
+    match args with | [a, idx] => return (.binary .arenaGet a idx retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Arena.get" }
+  | .arenaLen =>
+    match args with | [a] => return (.unary .arenaLen a .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Arena.len" }
+  -- Layer 3 Linear IO
+  | .consolePrint =>
+    match args with | [c, s] => return (.binary .consolePrint c s .console, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Console.print" }
+  | .consolePrintInt =>
+    match args with | [c, n] => return (.binary .consolePrintInt c n .console, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Console.printInt" }
+  | .fileOpenWrite =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .file]) curSt false
+    match args with | [p] => return (.unary .fileOpenWrite p resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.openWrite" }
+  | .fileOpenRead =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .file]) curSt false
+    match args with | [p] => return (.unary .fileOpenRead p resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.openRead" }
+  | .fileWrite =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .unit]) curSt false
+    match args with | [f, s] => return (.binary .fileWrite f s retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.write" }
+  | .fileReadAll =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .string]) curSt false
+    match args with | [f] => return (.unary .fileReadAll f retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.readAll" }
+  | .fileClose =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .unit]) curSt false
+    match args with | [f] => return (.unary .fileClose f resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.close" }
 
-/-- Bind an irrefutable `TPat` against a scrutinee `Atom`, extending `RenameEnv` and returning
-    `(wrapper, extendedEnv, st)`. Used for `let` bindings, function params, and lambda params. -/
-private def bindIrrefutablePat (fuel : Nat) (tm : TModule) (tyMap : List (Nat × Ty))
-    (pat : TPat) (scrut : Atom) (env : RenameEnv) (st : MonoState) :
+/-- Pending ownership actions committed atomically once a pattern fully matches. -/
+private structure PatCommit where
+  vars : List (String × String × Ty × Atom) -- `(orig, uniq, varTy, srcAtom)`
+  drops : List (Atom × Ty) -- ignored `.wild` / omitted `..` leaves to deep-drop
+  frees : List Atom -- destructured heap containers to shallow-free
+
+private def applyPatCommit (viaBorrow : Bool) (adts : List MonoAdt) (commit : PatCommit)
+    (body : CoreExpr) (st : MonoState) : CoreExpr × MonoState :=
+  Id.run do
+    let mut cur := body
+    let mut curSt := st
+    if !viaBorrow then
+      -- 3. Shallow-free destructured container shells (outermost last or any order, AFTER all projections)
+      for c in commit.frees.reverse do
+        let (fn, s1) := freshName "_fs" curSt
+        curSt := s1
+        cur := .letVal fn .unit (.freeShallow c) cur
+      -- 2. Deep-drop ignored leaves (`_`, `..`)
+      for (da, dt) in commit.drops.reverse do
+        if tyNeedsDrop adts dt then
+          let (dn, s1) := freshName "_dp" curSt
+          curSt := s1
+          cur := .letVal dn .unit (.dropVal da dt) cur
+    -- 1. Bind leaf pattern variables (transferring ownership via `takeOwned` when owned & heap-owning)
+    for (_, uniq, vty, src) in commit.vars.reverse do
+      let rhs : CoreExpr :=
+        if !viaBorrow && tyNeedsDrop adts vty then .takeOwned src vty
+        else .atom src
+      cur := .letVal uniq vty rhs cur
+    return (cur, curSt)
+
+/-- Bind an irrefutable `TPat` against a scrutinee `Atom` (for `let`, fn params, lambda params),
+    emitting speculative projections followed by atomic commit (`takeOwned` / `dropVal` / `freeShallow`). -/
+private def bindIrrefutablePat (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+    (tyMap : List (Nat × Ty)) (viaBorrow : Bool) (pat : TPat) (scrut : Atom)
+    (env : RenameEnv) (st : MonoState) :
     Except LowerError ((CoreExpr -> CoreExpr) × RenameEnv × MonoState) := do
-  match fuel with
-  | 0 => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "irrefutable pattern lowering depth exceeded" }
-  | fuel' + 1 =>
-    match pat with
-    | .wild _ _ | .unitLit _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ =>
-      return (id, env, st)
-    | .var orig pty sp =>
-      let (cty, st1) <- resolveConcreteTy 64 tm tyMap sp pty st
-      let (uniq, st2) := freshName orig st1
-      return (fun body => .letVal uniq cty (.atom scrut) body, (orig, uniq, cty) :: env, st2)
-    | .tuple elems _ _ =>
-      let mut curEnv := env
-      let mut curSt := st
-      let mut wrap : CoreExpr -> CoreExpr := id
-      let elemTys := match scrut.ty with | .tuple ts => ts | _ => []
-      let mut idx : Nat := 0
-      for (ep, ety) in elems.zip elemTys do
-        let (tmp, s1) := freshName "_tup" curSt
-        let projWrap : CoreExpr -> CoreExpr := fun k => .letVal tmp ety (.tupleProj scrut idx ety) k
-        let (subWrap, nextEnv, s2) <- bindIrrefutablePat fuel' tm tyMap ep (.var tmp ety) curEnv s1
-        let prevW := wrap
-        wrap := fun k => prevW (projWrap (subWrap k))
-        curEnv := nextEnv
-        curSt := s2
-        idx := idx + 1
-      return (wrap, curEnv, curSt)
-    | .ctor _ _ _ args pty sp =>
-      let (cty, st0) <- resolveConcreteTy 64 tm tyMap sp pty st
-      let monoName := match cty with | .adt n => n | _ => ""
-      let madt <-
-        match findMonoAdt st0 monoName with
-        | some a => pure a
-        | none => throw { span := sp, message := s!"internal error: missing mono ADT `{monoName}`" }
-      let ctorInfo <-
-        match madt.ctors with
-        | [c] => pure c
-        | _ => throw { span := sp, message := s!"internal error: non-single-ctor ADT in irrefutable binding `{monoName}`" }
-      let mut curEnv := env
-      let mut curSt := st0
-      let mut wrap : CoreExpr -> CoreExpr := id
-      let mut idx : Nat := 0
-      for (ap, fty) in args.zip ctorInfo.fields do
-        let (tmp, s1) := freshName "_fld" curSt
-        let projWrap : CoreExpr -> CoreExpr :=
-          fun k => .letVal tmp fty (.ctorProj scrut monoName ctorInfo.tag idx fty) k
-        let (subWrap, nextEnv, s2) <- bindIrrefutablePat fuel' tm tyMap ap (.var tmp fty) curEnv s1
-        let prevW := wrap
-        wrap := fun k => prevW (projWrap (subWrap k))
-        curEnv := nextEnv
-        curSt := s2
-        idx := idx + 1
-      return (wrap, curEnv, curSt)
-    | .record _ _ fields pty sp =>
-      let (cty, st0) <- resolveConcreteTy 64 tm tyMap sp pty st
-      let monoName := match cty with | .record n => n | _ => ""
-      let mrec <-
-        match findMonoRecord st0 monoName with
-        | some r => pure r
-        | none => throw { span := sp, message := s!"internal error: missing mono record `{monoName}`" }
-      let mut curEnv := env
-      let mut curSt := st0
-      let mut wrap : CoreExpr -> CoreExpr := id
-      for (_, idx, fpat) in fields do
-        let fty := match mrec.fields[idx]? with | some (_, t) => t | none => .unit
-        let (tmp, s1) := freshName "_rf" curSt
-        let projWrap : CoreExpr -> CoreExpr :=
-          fun k => .letVal tmp fty (.recordProj scrut monoName idx fty) k
-        let (subWrap, nextEnv, s2) <- bindIrrefutablePat fuel' tm tyMap fpat (.var tmp fty) curEnv s1
-        let prevW := wrap
-        wrap := fun k => prevW (projWrap (subWrap k))
-        curEnv := nextEnv
-        curSt := s2
-      return (wrap, curEnv, curSt)
+  let rec walk (f : Nat) (work : List (TPat × Atom)) (commit : PatCommit) (curEnv : RenameEnv)
+      (curSt : MonoState) :
+      Except LowerError ((CoreExpr -> CoreExpr) × PatCommit × RenameEnv × MonoState) := do
+    match f with
+    | 0 => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "irrefutable pattern lowering depth exceeded" }
+    | f' + 1 =>
+      match work with
+      | [] => return (id, commit, curEnv, curSt)
+      | (p, sc) :: rest =>
+        let scUnwrapped := sc.ty.unborrow
+        match p with
+        | .wild _ _ =>
+          let nextCommit :=
+            if !viaBorrow && tyNeedsDrop curSt.adts scUnwrapped then
+              { commit with drops := commit.drops ++ [(sc, scUnwrapped)] }
+            else commit
+          walk f' rest nextCommit curEnv curSt
+        | .unitLit _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ =>
+          walk f' rest commit curEnv curSt
+        | .var orig pty sp =>
+          let (cty, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty curSt
+          let (uniq, s2) := freshName orig s1
+          let nextCommit := { commit with vars := commit.vars ++ [(orig, uniq, cty, sc)] }
+          walk f' rest nextCommit ((orig, uniq, cty) :: curEnv) s2
+        | .tuple elems _ _ =>
+          let elemTys := match scUnwrapped with | .tuple ts => ts | _ => []
+          let mut s := curSt
+          let mut projs : List (String × Ty × Nat) := []
+          let mut subWork : List (TPat × Atom) := []
+          let mut idx : Nat := 0
+          for (ep, ety) in elems.zip elemTys do
+            let pty := if tyNeedsDrop s.adts ety then Ty.borrow ety else ety
+            let (tmp, s1) := freshName "_tup" s
+            s := s1
+            projs := projs ++ [(tmp, pty, idx)]
+            subWork := subWork ++ [(ep, .var tmp pty)]
+            idx := idx + 1
+          let nextCommit :=
+            if !viaBorrow then { commit with frees := commit.frees ++ [sc] } else commit
+          let (wRest, finCommit, finEnv, sEnd) <- walk f' (subWork ++ rest) nextCommit curEnv s
+          let wrap (k : CoreExpr) : CoreExpr :=
+            projs.reverse.foldl (fun acc (tmp, pty, i) => .letVal tmp pty (.tupleProj sc i pty) acc) (wRest k)
+          return (wrap, finCommit, finEnv, sEnd)
+        | .ctor _ _ _ args pty sp =>
+          let (cty, s0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty curSt
+          let monoName := match cty.unborrow with | .adt n => n | _ => ""
+          let madt <-
+            match findMonoAdt s0 monoName with
+            | some a => pure a
+            | none => throw { span := sp, message := s!"internal error: missing mono ADT `{monoName}`" }
+          let ctorInfo <-
+            match madt.ctors with
+            | [c] => pure c
+            | _ => throw { span := sp, message := s!"internal error: non-single-ctor ADT in irrefutable binding `{monoName}`" }
+          match madt.repr with
+          | .unboxedWrapper _ =>
+            -- Unboxed 1-field wrapper: inner value IS `sc` directly (no container shell to free!).
+            match args with
+            | [ap] => walk f' ((ap, sc) :: rest) commit curEnv s0
+            | _ => walk f' rest commit curEnv s0
+          | .fieldlessEnum =>
+            walk f' rest commit curEnv s0
+          | .boxedTagged =>
+            let mut s := s0
+            let mut projs : List (String × Ty × Nat) := []
+            let mut subWork : List (TPat × Atom) := []
+            let mut idx : Nat := 0
+            for (ap, fty) in args.zip ctorInfo.fields do
+              let fpty := if tyNeedsDrop s.adts fty then Ty.borrow fty else fty
+              let (tmp, s1) := freshName "_fld" s
+              s := s1
+              projs := projs ++ [(tmp, fpty, idx)]
+              subWork := subWork ++ [(ap, .var tmp fpty)]
+              idx := idx + 1
+            let nextCommit :=
+              if !viaBorrow then { commit with frees := commit.frees ++ [sc] } else commit
+            let (wRest, finCommit, finEnv, sEnd) <- walk f' (subWork ++ rest) nextCommit curEnv s
+            let wrap (k : CoreExpr) : CoreExpr :=
+              projs.reverse.foldl
+                (fun acc (tmp, fpty, i) => .letVal tmp fpty (.ctorProj sc monoName ctorInfo.tag i fpty) acc)
+                (wRest k)
+            return (wrap, finCommit, finEnv, sEnd)
+        | .record _ _ fields omittedIndices pty sp =>
+          let (cty, s0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty curSt
+          let monoName := match cty.unborrow with | .record n => n | _ => ""
+          let mrec <-
+            match findMonoRecord s0 monoName with
+            | some r => pure r
+            | none => throw { span := sp, message := s!"internal error: missing mono record `{monoName}`" }
+          let mut s := s0
+          let mut projs : List (String × Ty × Nat) := []
+          let mut subWork : List (TPat × Atom) := []
+          for (_, idx, fpat) in fields do
+            let fty := match mrec.fields[idx]? with | some (_, t) => t | none => .unit
+            let fpty := if tyNeedsDrop s.adts fty then Ty.borrow fty else fty
+            let (tmp, s1) := freshName "_rf" s
+            s := s1
+            projs := projs ++ [(tmp, fpty, idx)]
+            subWork := subWork ++ [(fpat, .var tmp fpty)]
+          let mut extraDrops : List (Atom × Ty) := []
+          if !viaBorrow then
+            for oidx in omittedIndices do
+              if let some (_, ofty) := mrec.fields[oidx]? then
+                if tyNeedsDrop s.adts ofty then
+                  let (tmp, s1) := freshName "_om" s
+                  s := s1
+                  projs := projs ++ [(tmp, Ty.borrow ofty, oidx)]
+                  extraDrops := extraDrops ++ [(.var tmp (Ty.borrow ofty), ofty)]
+          let nextCommit :=
+            if !viaBorrow then
+              { commit with drops := commit.drops ++ extraDrops, frees := commit.frees ++ [sc] }
+            else commit
+          let (wRest, finCommit, finEnv, sEnd) <- walk f' (subWork ++ rest) nextCommit curEnv s
+          let wrap (k : CoreExpr) : CoreExpr :=
+            projs.reverse.foldl
+              (fun acc (tmp, fpty, i) => .letVal tmp fpty (.recordProj sc monoName i fpty) acc)
+              (wRest k)
+          return (wrap, finCommit, finEnv, sEnd)
+  let (projWrap, finCommit, finEnv, st1) <- walk fuel [(pat, scrut)] { vars := [], drops := [], frees := [] } env st
+  let adtsSnap := st1.adts
+  let fullWrap (body : CoreExpr) : CoreExpr :=
+    let (committed, _) := applyPatCommit viaBorrow adtsSnap finCommit body st1
+    projWrap committed
+  -- Bump `nextTemp` safely past commit temps used inside `fullWrap`
+  let bumps := finCommit.frees.length + finCommit.drops.length + 2
+  return (fullWrap, finEnv, { st1 with nextTemp := st1.nextTemp + bumps })
 
-/-- Compile a list of `(TPat × Atom)` constraints left-to-right against `onMatch` / `onFail`.
-    Structurally decreases on `fuel` with zero nested mutual recursion. -/
-private def compilePatList (fuel : Nat) (tm : TModule) (tyMap : List (Nat × Ty))
-    (work : List (TPat × Atom)) (env : RenameEnv) (resTy : Ty)
+/-- Compile a list of `(TPat × Atom)` pattern tests left-to-right against `onMatch` / `onFail`.
+    During pattern testing, every projected sub-value has borrowed type (`Ty.borrow`) and NOTHING
+    is freed or dropped; ownership transfer + drops + shallow frees are committed atomically
+    ONLY upon reaching `work == []` (`onMatch`). -/
+private def compilePatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+    (tyMap : List (Nat × Ty)) (viaBorrow : Bool) (work : List (TPat × Atom))
+    (commit : PatCommit) (env : RenameEnv) (resTy : Ty)
     (onMatch : RenameEnv -> MonoState -> Except LowerError (CoreExpr × MonoState))
     (onFail : CoreExpr) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   match fuel with
   | 0 => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "pattern compilation depth exceeded" }
   | fuel' + 1 =>
     match work with
-    | [] => onMatch env st
+    | [] =>
+      let (bodyCore, st1) <- onMatch env st
+      let (committed, st2) := applyPatCommit viaBorrow st1.adts commit bodyCore st1
+      return (committed, st2)
     | (pat, scrut) :: rest =>
+      let scUnwrapped := scrut.ty.unborrow
       match pat with
-      | .wild _ _ | .unitLit _ =>
-        compilePatList fuel' tm tyMap rest env resTy onMatch onFail st
+      | .wild _ _ =>
+        let nextCommit :=
+          if !viaBorrow && tyNeedsDrop st.adts scUnwrapped then
+            { commit with drops := commit.drops ++ [(scrut, scUnwrapped)] }
+          else commit
+        compilePatList fuel' pctx fnSubst tyMap viaBorrow rest nextCommit env resTy onMatch onFail st
+      | .unitLit _ =>
+        compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st
       | .var orig pty sp =>
-        let (cty, st1) <- resolveConcreteTy 64 tm tyMap sp pty st
+        let (cty, st1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty st
         let (uniq, st2) := freshName orig st1
-        let (body, st3) <- compilePatList fuel' tm tyMap rest ((orig, uniq, cty) :: env) resTy onMatch onFail st2
-        return (.letVal uniq cty (.atom scrut) body, st3)
+        let nextCommit := { commit with vars := commit.vars ++ [(orig, uniq, cty, scrut)] }
+        compilePatList fuel' pctx fnSubst tyMap viaBorrow rest nextCommit ((orig, uniq, cty) :: env) resTy onMatch onFail st2
       | .boolLit b _ =>
-        let (matched, st1) <- compilePatList fuel' tm tyMap rest env resTy onMatch onFail st
+        let (matched, st1) <- compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st
         if b then return (.caseBool scrut matched onFail resTy, st1)
         else return (.caseBool scrut onFail matched resTy, st1)
       | .intLit n _ =>
-        let (matched, st1) <- compilePatList fuel' tm tyMap rest env resTy onMatch onFail st
+        let (matched, st1) <- compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st
         return (.caseInt scrut [(n, matched)] onFail resTy, st1)
       | .charLit c _ =>
-        let (matched, st1) <- compilePatList fuel' tm tyMap rest env resTy onMatch onFail st
+        let (matched, st1) <- compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st
         let (cmpV, st2) := freshName "_ch" st1
         return (.letVal cmpV .bool (.binary .eqChar scrut (.charLit c) .bool)
           (.caseBool (.var cmpV .bool) matched onFail resTy), st2)
       | .tuple elems _ _ =>
-        let elemTys := match scrut.ty with | .tuple ts => ts | _ => []
+        let elemTys := match scUnwrapped with | .tuple ts => ts | _ => []
         let mut curSt := st
         let mut projs : List (String × Ty × Nat) := []
         let mut subWork : List (TPat × Atom) := []
         let mut idx : Nat := 0
         for (ep, ety) in elems.zip elemTys do
+          let pty := if tyNeedsDrop curSt.adts ety then Ty.borrow ety else ety
           let (tmp, s1) := freshName "_te" curSt
           curSt := s1
-          projs := projs ++ [(tmp, ety, idx)]
-          subWork := subWork ++ [(ep, .var tmp ety)]
+          projs := projs ++ [(tmp, pty, idx)]
+          subWork := subWork ++ [(ep, .var tmp pty)]
           idx := idx + 1
-        let (inner, stEnd) <- compilePatList fuel' tm tyMap (subWork ++ rest) env resTy onMatch onFail curSt
+        let nextCommit :=
+          if !viaBorrow then { commit with frees := commit.frees ++ [scrut] } else commit
+        let (inner, stEnd) <-
+          compilePatList fuel' pctx fnSubst tyMap viaBorrow (subWork ++ rest) nextCommit env resTy onMatch onFail curSt
         let wrapped := projs.reverse.foldl
-          (fun acc (tmp, ety, i) => .letVal tmp ety (.tupleProj scrut i ety) acc) inner
+          (fun acc (tmp, pty, i) => .letVal tmp pty (.tupleProj scrut i pty) acc) inner
         return (wrapped, stEnd)
-      | .record _ _ fields pty sp =>
-        let (cty, st0) <- resolveConcreteTy 64 tm tyMap sp pty st
-        let monoName := match cty with | .record n => n | _ => ""
+      | .record _ _ fields omittedIndices pty sp =>
+        let (cty, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty st
+        let monoName := match cty.unborrow with | .record n => n | _ => ""
         let mrec <-
           match findMonoRecord st0 monoName with
           | some r => pure r
@@ -793,17 +1127,32 @@ private def compilePatList (fuel : Nat) (tm : TModule) (tyMap : List (Nat × Ty)
         let mut subWork : List (TPat × Atom) := []
         for (_, idx, fpat) in fields do
           let fty := match mrec.fields[idx]? with | some (_, t) => t | none => .unit
+          let fpty := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
           let (tmp, s1) := freshName "_rf" curSt
           curSt := s1
-          projs := projs ++ [(tmp, fty, idx)]
-          subWork := subWork ++ [(fpat, .var tmp fty)]
-        let (inner, stEnd) <- compilePatList fuel' tm tyMap (subWork ++ rest) env resTy onMatch onFail curSt
+          projs := projs ++ [(tmp, fpty, idx)]
+          subWork := subWork ++ [(fpat, .var tmp fpty)]
+        let mut extraDrops : List (Atom × Ty) := []
+        if !viaBorrow then
+          for oidx in omittedIndices do
+            if let some (_, ofty) := mrec.fields[oidx]? then
+              if tyNeedsDrop curSt.adts ofty then
+                let (tmp, s1) := freshName "_om" curSt
+                curSt := s1
+                projs := projs ++ [(tmp, Ty.borrow ofty, oidx)]
+                extraDrops := extraDrops ++ [(.var tmp (Ty.borrow ofty), ofty)]
+        let nextCommit :=
+          if !viaBorrow then
+            { commit with drops := commit.drops ++ extraDrops, frees := commit.frees ++ [scrut] }
+          else commit
+        let (inner, stEnd) <-
+          compilePatList fuel' pctx fnSubst tyMap viaBorrow (subWork ++ rest) nextCommit env resTy onMatch onFail curSt
         let wrapped := projs.reverse.foldl
-          (fun acc (tmp, fty, i) => .letVal tmp fty (.recordProj scrut monoName i fty) acc) inner
+          (fun acc (tmp, fpty, i) => .letVal tmp fpty (.recordProj scrut monoName i fpty) acc) inner
         return (wrapped, stEnd)
       | .ctor cname _ _ args pty sp =>
-        let (cty, st0) <- resolveConcreteTy 64 tm tyMap sp pty st
-        let monoName := match cty with | .adt n => n | _ => ""
+        let (cty, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty st
+        let monoName := match cty.unborrow with | .adt n => n | _ => ""
         let madt <-
           match findMonoAdt st0 monoName with
           | some a => pure a
@@ -812,29 +1161,48 @@ private def compilePatList (fuel : Nat) (tm : TModule) (tyMap : List (Nat × Ty)
           match madt.ctors.find? (fun c => c.name == cname) with
           | some c => pure c
           | none => throw { span := sp, message := s!"internal error: missing ctor `{cname}` in `{monoName}`" }
-        let mut curSt := st0
-        let mut projs : List (String × Ty × Nat) := []
-        let mut subWork : List (TPat × Atom) := []
-        let mut idx : Nat := 0
-        for (ap, fty) in args.zip ctorInfo.fields do
-          let (tmp, s1) := freshName "_cf" curSt
-          curSt := s1
-          projs := projs ++ [(tmp, fty, idx)]
-          subWork := subWork ++ [(ap, .var tmp fty)]
-          idx := idx + 1
-        let (inner, st1) <- compilePatList fuel' tm tyMap (subWork ++ rest) env resTy onMatch onFail curSt
-        let argsMatched := projs.reverse.foldl
-          (fun acc (tmp, fty, i) => .letVal tmp fty (.ctorProj scrut monoName ctorInfo.tag i fty) acc) inner
-        if madt.ctors.length == 1 then
-          return (argsMatched, st1)
-        else
-          let (tagV, st2) := freshName "_tag" st1
-          return (.letVal tagV .int (.ctorTag scrut monoName)
-            (.caseInt (.var tagV .int) [(Int.ofNat ctorInfo.tag, argsMatched)] onFail resTy), st2)
+        match madt.repr with
+        | .unboxedWrapper _ =>
+          -- Unboxed wrapper: inner value IS `scrut` directly; no tag check, no outer container shell.
+          match args with
+          | [ap] => compilePatList fuel' pctx fnSubst tyMap viaBorrow ((ap, scrut) :: rest) commit env resTy onMatch onFail st0
+          | _ => compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st0
+        | .fieldlessEnum =>
+          let (inner, st1) <- compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st0
+          if madt.ctors.length == 1 then
+            return (inner, st1)
+          else
+            let (tagV, st2) := freshName "_tag" st1
+            return (.letVal tagV .int (.ctorTag scrut monoName)
+              (.caseInt (.var tagV .int) [(Int.ofNat ctorInfo.tag, inner)] onFail resTy), st2)
+        | .boxedTagged =>
+          let mut curSt := st0
+          let mut projs : List (String × Ty × Nat) := []
+          let mut subWork : List (TPat × Atom) := []
+          let mut idx : Nat := 0
+          for (ap, fty) in args.zip ctorInfo.fields do
+            let fpty := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
+            let (tmp, s1) := freshName "_cf" curSt
+            curSt := s1
+            projs := projs ++ [(tmp, fpty, idx)]
+            subWork := subWork ++ [(ap, .var tmp fpty)]
+            idx := idx + 1
+          let nextCommit :=
+            if !viaBorrow then { commit with frees := commit.frees ++ [scrut] } else commit
+          let (inner, st1) <-
+            compilePatList fuel' pctx fnSubst tyMap viaBorrow (subWork ++ rest) nextCommit env resTy onMatch onFail curSt
+          let argsMatched := projs.reverse.foldl
+            (fun acc (tmp, fpty, i) => .letVal tmp fpty (.ctorProj scrut monoName ctorInfo.tag i fpty) acc) inner
+          if madt.ctors.length == 1 then
+            return (argsMatched, st1)
+          else
+            let (tagV, st2) := freshName "_tag" st1
+            return (.letVal tagV .int (.ctorTag scrut monoName)
+              (.caseInt (.var tagV .int) [(Int.ofNat ctorInfo.tag, argsMatched)] onFail resTy), st2)
 
 mutual
-  /-- Monomorphize a top-level function `fnName` at concrete `concreteArgs`, detecting polymorphic recursion. -/
-  private def specializeFn (fuel : Nat) (tm : TModule) (fnName : String)
+  /-- Monomorphize a top-level function `fnName` at concrete `concreteArgs`, rejecting polymorphic recursion. -/
+  private def specializeFn (fuel : Nat) (pctx : ProgramCtx) (fnName : String)
       (concreteArgs : List Ty) (sp : Span) (st : MonoState) :
       Except LowerError (String × MonoState) := do
     match fuel with
@@ -843,25 +1211,24 @@ mutual
       let monoName := mangleInst fnName concreteArgs
       if st.doneFns.contains monoName then
         return (monoName, st)
-      -- Detect polymorphic recursion: `fnName` already active on stack with DIFFERENT concrete args!
       if let some (_, prevArgs) := st.activeFns.find? (fun (n, _) => n == fnName) then
         if prevArgs != concreteArgs then
+          let dispName := match findTFn pctx fnName with | some (f, _) => f.displayName | none => fnName
           let prevStr := String.intercalate ", " (prevArgs.map Ty.render)
           let curStr := String.intercalate ", " (concreteArgs.map Ty.render)
-          throw { span := sp, message := s!"polymorphic recursion detected on `{fnName}` (cannot monomorphize `{fnName} [{curStr}]` inside `{fnName} [{prevStr}]`)" }
+          throw { span := sp, message := s!"polymorphic recursion detected on `{dispName}` (cannot monomorphize `{dispName} [{curStr}]` inside `{dispName} [{prevStr}]`)" }
         else
           return (monoName, st)
-      let tf <-
-        match findTFn tm fnName with
-        | some f => pure f
+      let (tf, fnSubst) <-
+        match findTFn pctx fnName with
+        | some pair => pure pair
         | none => throw { span := sp, message := s!"internal error: unknown function `{fnName}`" }
       if tf.quantVars.length != concreteArgs.length then
         throw { span := sp, message := s!"internal error: type-argument count mismatch specializing `{fnName}`" }
       let tyMap := tf.quantVars.zip concreteArgs
-      -- Check Eq constraints on any `eqVars` of this polymorphic function!
       for ev in tf.eqVars do
         if let some (_, ct) := tyMap.find? (fun (k, _) => k == ev) then
-          checkConcreteEq tm sp ct st
+          checkConcreteEq pctx sp ct st
 
       let mut curSt : MonoState :=
         { st with
@@ -872,7 +1239,7 @@ mutual
       let mut env : RenameEnv := []
       let mut paramWrap : CoreExpr -> CoreExpr := id
       for (ppat, pty) in tf.params do
-        let (cpty, s1) <- resolveConcreteTy 64 tm tyMap tf.span pty curSt
+        let (cpty, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap tf.span pty curSt
         let (pname, s2) :=
           match ppat with
           | .var orig _ _ => freshName orig s1
@@ -883,14 +1250,15 @@ mutual
           env := (orig, pname, cpty) :: env
           curSt := s2
         | _ =>
-          let (w, nextEnv, s3) <- bindIrrefutablePat 64 tm tyMap ppat (.var pname cpty) env s2
+          let (w, nextEnv, s3) <-
+            bindIrrefutablePat 64 pctx fnSubst tyMap cpty.isBorrow ppat (.var pname cpty) env s2
           let prevW := paramWrap
           paramWrap := fun k => prevW (w k)
           env := nextEnv
           curSt := s3
-      let (cRetTy, sRet) <- resolveConcreteTy 64 tm tyMap tf.span tf.retTy curSt
+      let (cRetTy, sRet) <- resolveConcreteTy 64 pctx fnSubst tyMap tf.span tf.retTy curSt
       curSt := sRet
-      let (rawBody, sBody) <- lowerExpr fuel' tm tyMap env tf.body curSt
+      let (rawBody, sBody) <- lowerExpr fuel' pctx fnSubst tyMap env tf.body curSt
       let coreFn : CoreFn :=
         { name := monoName, params := coreParams, retTy := cRetTy, body := paramWrap rawBody }
       let finalSt :=
@@ -900,81 +1268,124 @@ mutual
         }
       return (monoName, finalSt)
 
-  /-- Apply a single nested record-update path `(steps, newValAtom)` to `baseAtom`. -/
-  private def lowerSingleRecordUpdate (fuel : Nat) (tm : TModule) (tyMap : List (Nat × Ty))
-      (baseAtom : Atom) (steps : List ResolvedFieldStep) (valAtom : Atom) (sp : Span)
-      (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
+  /-- Apply a single nested record-update path `(steps, newValAtom)` to uniquely owned `baseAtom`
+      using zero-check in-place mutation (`recordSetInPlace`), dropping any replaced heap-owning leaf value! -/
+  private def lowerSingleRecordUpdate (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+      (tyMap : List (Nat × Ty)) (baseAtom : Atom) (steps : List ResolvedFieldStep)
+      (valAtom : Atom) (sp : Span) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
     match fuel with
     | 0 => throw { span := sp, message := "record update nesting too deep" }
     | fuel' + 1 =>
       match steps with
       | [] => return (.atom valAtom, st)
       | step :: rest =>
-        let (recTy, st0) <- resolveConcreteTy 64 tm tyMap sp (.con step.recName step.recArgs) st
+        let (recTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp (.con step.recName [] step.recArgs) st
         let monoName := match recTy with | .record n => n | _ => ""
         let mrec <-
           match findMonoRecord st0 monoName with
           | some r => pure r
           | none => throw { span := sp, message := s!"internal error: missing mono record `{monoName}`" }
-        let mut curSt := st0
-        let mut fieldAtoms : List Atom := []
-        let mut wrap : CoreExpr -> CoreExpr := id
-        let mut idx : Nat := 0
-        for (_, fty) in mrec.fields do
-          if idx == step.fieldIdx then
-            match rest with
-            | [] =>
-              fieldAtoms := fieldAtoms ++ [valAtom]
-            | _ =>
-              let (oldSub, s1) := freshName "_sub" curSt
-              let (newSub, s2) := freshName "_upd" s1
-              let (updExpr, s3) <- lowerSingleRecordUpdate fuel' tm tyMap (.var oldSub fty) rest valAtom sp s2
-              let prevW := wrap
-              wrap := fun k => prevW (.letVal oldSub fty (.recordProj baseAtom monoName idx fty)
-                (.letVal newSub fty updExpr k))
-              fieldAtoms := fieldAtoms ++ [.var newSub fty]
-              curSt := s3
+        let fieldTy := match mrec.fields[step.fieldIdx]? with | some (_, t) => t | none => .unit
+        match rest with
+        | [] =>
+          -- Leaf field update: drop old heap-owning value before overwriting slot in place!
+          if tyNeedsDrop st0.adts fieldTy then
+            let (oldV, s1) := freshName "_oldf" st0
+            let (drpV, s2) := freshName "_drpf" s1
+            let oldRefTy := Ty.borrow fieldTy
+            return (
+              .letVal oldV oldRefTy (.recordProj baseAtom monoName step.fieldIdx oldRefTy)
+                (.letVal drpV .unit (.dropVal (.var oldV oldRefTy) fieldTy)
+                  (.recordSetInPlace baseAtom monoName step.fieldIdx valAtom recTy)),
+              s2)
           else
-            let (kept, s1) := freshName "_keep" curSt
-            let prevW := wrap
-            wrap := fun k => prevW (.letVal kept fty (.recordProj baseAtom monoName idx fty) k)
-            fieldAtoms := fieldAtoms ++ [.var kept fty]
-            curSt := s1
-          idx := idx + 1
-        return (wrap (.makeRecord monoName fieldAtoms recTy), curSt)
+            return (.recordSetInPlace baseAtom monoName step.fieldIdx valAtom recTy, st0)
+        | _ =>
+          -- Intermediate nested record step: borrow sub-record, mutate in place, write pointer back.
+          let subRefTy := Ty.borrow fieldTy
+          let (oldSub, s1) := freshName "_sub" st0
+          let (newSub, s2) := freshName "_upd" s1
+          let (updExpr, s3) <-
+            lowerSingleRecordUpdate fuel' pctx fnSubst tyMap (.var oldSub subRefTy) rest valAtom sp s2
+          return (
+            .letVal oldSub subRefTy (.recordProj baseAtom monoName step.fieldIdx subRefTy)
+              (.letVal newSub fieldTy updExpr
+                (.recordSetInPlace baseAtom monoName step.fieldIdx (.var newSub fieldTy) recTy)),
+            s3)
 
-  private def lowerExpr (fuel : Nat) (tm : TModule) (tyMap : List (Nat × Ty))
-      (env : RenameEnv) (e : TExpr) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
+  private def lowerExpr (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+      (tyMap : List (Nat × Ty)) (env : RenameEnv) (e : TExpr) (st : MonoState) :
+      Except LowerError (CoreExpr × MonoState) := do
     match fuel with
     | 0 => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "internal lowering depth limit exceeded" }
     | fuel' + 1 =>
+      let rec peelLets (pf : Nat) (ce : CoreExpr) : (CoreExpr -> CoreExpr) × CoreExpr :=
+        match pf with
+        | 0 => (id, ce)
+        | pf' + 1 =>
+          match ce with
+          | .letVal n t r b =>
+            let (wB, leaf) := peelLets pf' b
+            (fun k => .letVal n t r (wB k), leaf)
+          | other => (id, other)
+
       let toAtom (sub : TExpr) (curSt : MonoState) :
           Except LowerError ((Atom × (CoreExpr -> CoreExpr)) × MonoState) := do
-        let (coreSub, st1) <- lowerExpr fuel' tm tyMap env sub curSt
-        match coreSub with
-        | .atom a => return ((a, id), st1)
+        let (coreSub, st1) <- lowerExpr fuel' pctx fnSubst tyMap env sub curSt
+        let (letWrap, leaf) := peelLets 256 coreSub
+        match leaf with
+        | .atom a => return ((a, letWrap), st1)
         | other =>
           let (tmp, st2) := freshName "_t" st1
           let t := other.ty
-          return ((.var tmp t, fun k => .letVal tmp t other k), st2)
+          return ((.var tmp t, fun k => letWrap (.letVal tmp t other k)), st2)
+
+      let rec lowerPlaceBorrowed (pf : Nat) (pe : TExpr) (curSt : MonoState) :
+          Except LowerError ((Atom × (CoreExpr -> CoreExpr)) × MonoState) := do
+        match pf with
+        | 0 => toAtom pe curSt
+        | pf' + 1 =>
+          match pe with
+          | .localVar name _ sp =>
+            match lookupRename name env with
+            | some (uniq, ty) =>
+              return ensureBorrowed (.var uniq ty) curSt
+            | none => throw { span := sp, message := s!"internal lowering error: unbound local `{name}`" }
+          | .borrow inner _ _ =>
+            lowerPlaceBorrowed pf' inner curSt
+          | .fieldAccess inner _ recName recArgs _ fieldIdx ty sp =>
+            let (recTy, s0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp (.con recName [] recArgs) curSt
+            let (fTy, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty s0
+            let monoName := match recTy.unborrow with | .record n => n | _ => ""
+            let ((atInner, wInner), s2) <- lowerPlaceBorrowed pf' inner s1
+            let projTy :=
+              if fTy.isBorrow then fTy
+              else if tyNeedsDrop s2.adts fTy then Ty.borrow fTy
+              else fTy
+            let (tmp, s3) := freshName "_bf" s2
+            return ((.var tmp projTy, fun k => wInner (.letVal tmp projTy (.recordProj atInner monoName fieldIdx projTy) k)), s3)
+          | other =>
+            let ((atO, wO), s1) <- toAtom other curSt
+            let ((bO, wB), s2) := ensureBorrowed atO s1
+            return ((bO, fun k => wO (wB k)), s2)
 
       let lowerGuards (gEnv : RenameEnv) (resTy : Ty) (gs : List TGuardBranch)
           (gSt : MonoState) : Except LowerError (CoreExpr × MonoState) := do
         match gs.reverse with
         | [] => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "internal error: empty guard block" }
         | last :: earlier =>
-          let (lastBody, st0) <- lowerExpr fuel' tm tyMap gEnv last.body gSt
+          let (lastBody, st0) <- lowerExpr fuel' pctx fnSubst tyMap gEnv last.body gSt
           let mut acc := lastBody
           let mut curSt := st0
           for g in earlier do
             match g.cond with
             | none =>
-              let (b, st1) <- lowerExpr fuel' tm tyMap gEnv g.body curSt
+              let (b, st1) <- lowerExpr fuel' pctx fnSubst tyMap gEnv g.body curSt
               acc := b
               curSt := st1
             | some condExpr =>
-              let (coreCond, st1) <- lowerExpr fuel' tm tyMap gEnv condExpr curSt
-              let (coreThen, st2) <- lowerExpr fuel' tm tyMap gEnv g.body st1
+              let (coreCond, st1) <- lowerExpr fuel' pctx fnSubst tyMap gEnv condExpr curSt
+              let (coreThen, st2) <- lowerExpr fuel' pctx fnSubst tyMap gEnv g.body st1
               match coreCond with
               | .atom a =>
                 acc := .caseBool a coreThen acc resTy
@@ -990,21 +1401,21 @@ mutual
       | .floatLit f _ => return (.atom (.floatLit f), st)
       | .boolLit b _ => return (.atom (.boolLit b), st)
       | .charLit c _ => return (.atom (.charLit c), st)
+      | .stringLit s _ => return (.stringLit s, st)
       | .unitLit _ => return (.atom .unitLit, st)
       | .localVar name _ sp =>
         match lookupRename name env with
         | some (uniq, ty) => return (.atom (.var uniq ty), st)
         | none => throw { span := sp, message := s!"internal lowering error: unbound local `{name}`" }
       | .topRef fnName instArgs ty sp =>
-        -- First-class function reference (not directly called): wrap in a 0-capture closure!
-        let (fnTy, st0) <- resolveConcreteTy 64 tm tyMap sp ty st
+        let (fnTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         let mut curSt := st0
         let mut cArgs : List Ty := []
         for a in instArgs do
-          let (ca, s') <- resolveConcreteTy 64 tm tyMap sp a curSt
+          let (ca, s') <- resolveConcreteTy 64 pctx fnSubst tyMap sp a curSt
           cArgs := cArgs ++ [ca]
           curSt := s'
-        let (monoFn, st1) <- specializeFn fuel' tm fnName cArgs sp curSt
+        let (monoFn, st1) <- specializeFn fuel' pctx fnName cArgs sp curSt
         match fnTy with
         | .fn paramTys retTy =>
           let (cloName, st2) := freshClosureName st1
@@ -1022,9 +1433,27 @@ mutual
           return (.makeClosure cloName [] fnTy, st3)
         | _ =>
           return (.callDirect monoFn [] fnTy, st1)
-      | .builtinRef op ty sp =>
-        -- Built-in function used as a first-class value: eta-wrap into a 0-capture closure!
-        let (fnTy, st0) <- resolveConcreteTy 64 tm tyMap sp ty st
+      | .foreignRef _ cSymbol ty sp =>
+        let (fnTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
+        match fnTy with
+        | .fn paramTys retTy =>
+          let (cloName, st1) := freshClosureName st0
+          let mut pNames : List (String × Ty) := []
+          let mut sCur := st1
+          for pt in paramTys do
+            let (pn, s') := freshName "_fp" sCur
+            pNames := pNames ++ [(pn, pt)]
+            sCur := s'
+          let argAtoms := pNames.map (fun (n, t) => Atom.var n t)
+          let cloFn : CoreClosureFn :=
+            { name := cloName, captures := [], params := pNames, retTy := retTy
+            , body := .callForeign cSymbol argAtoms retTy }
+          let st2 := { sCur with closures := sCur.closures ++ [cloFn] }
+          return (.makeClosure cloName [] fnTy, st2)
+        | _ =>
+          return (.callForeign cSymbol [] fnTy, st0)
+      | .builtinRef op _instArgs ty sp =>
+        let (fnTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         match fnTy with
         | .fn paramTys retTy =>
           let (cloName, st1) := freshClosureName st0
@@ -1035,27 +1464,27 @@ mutual
             pNames := pNames ++ [(pn, pt)]
             sCur := s'
           let argAtoms := pNames.map (fun (n, t) => Atom.var n t)
-          let (body, st2) <- lowerBuiltinCall tm op argAtoms retTy sp sCur
+          let (body, st2) <- lowerBuiltinCall pctx op argAtoms retTy sp sCur
           let cloFn : CoreClosureFn :=
             { name := cloName, captures := [], params := pNames, retTy := retTy, body := body }
           let st3 := { st2 with closures := st2.closures ++ [cloFn] }
           return (.makeClosure cloName [] fnTy, st3)
         | _ => throw { span := sp, message := "internal error: non-function builtin ref" }
       | .derivedCompareRef typeName _instArgs ty sp =>
-        let (fnTy, st0) <- resolveConcreteTy 64 tm tyMap sp ty st
+        let (fnTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         match fnTy with
         | .fn [tA, tB] retTy =>
           let (cloName, st1) := freshClosureName st0
           let (pa, st2) := freshName "_ca" st1
           let (pb, st3) := freshName "_cb" st2
-          let (body, st4) <- synthesizeCompareExpr 64 tm sp tA (.var pa tA) (.var pb tB) st3
+          let (body, st4) <- synthesizeCompareExpr 64 pctx sp tA (.var pa tA) (.var pb tB) st3
           let cloFn : CoreClosureFn :=
             { name := cloName, captures := [], params := [(pa, tA), (pb, tB)], retTy := retTy, body := body }
           let st5 := { st4 with closures := st4.closures ++ [cloFn] }
           return (.makeClosure cloName [] fnTy, st5)
         | _ => throw { span := sp, message := s!"internal error: malformed derived compare ref for `{typeName}`" }
       | .ctorVal cname _ _ args ty sp =>
-        let (cty, st0) <- resolveConcreteTy 64 tm tyMap sp ty st
+        let (cty, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         let monoName := match cty with | .adt n => n | _ => ""
         let madt <-
           match findMonoAdt st0 monoName with
@@ -1064,7 +1493,7 @@ mutual
         let ctorInfo <-
           match madt.ctors.find? (fun c => c.name == cname) with
           | some c => pure c
-          | none => throw { span := sp, message := s!"internal error: missing ctor `{cname}`" }
+          | none => throw { span := sp, message := s!"internal error: missing ctor `{cname}` in `{monoName}`" }
         let mut curSt := st0
         let mut argAtoms : List Atom := []
         let mut wrap : CoreExpr -> CoreExpr := id
@@ -1076,7 +1505,7 @@ mutual
           curSt := s1
         return (wrap (.makeCtor monoName ctorInfo.tag argAtoms cty), curSt)
       | .tupleLit elems ty sp =>
-        let (cty, st0) <- resolveConcreteTy 64 tm tyMap sp ty st
+        let (cty, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         let mut curSt := st0
         let mut elemAtoms : List Atom := []
         let mut wrap : CoreExpr -> CoreExpr := id
@@ -1087,8 +1516,20 @@ mutual
           wrap := fun k => prevW (wE k)
           curSt := s1
         return (wrap (.makeTuple elemAtoms cty), curSt)
+      | .arrayLit elems elemTy _ sp =>
+        let (cElemTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp elemTy st
+        let mut curSt := st0
+        let mut elemAtoms : List Atom := []
+        let mut wrap : CoreExpr -> CoreExpr := id
+        for el in elems do
+          let ((atE, wE), s1) <- toAtom el curSt
+          elemAtoms := elemAtoms ++ [atE]
+          let prevW := wrap
+          wrap := fun k => prevW (wE k)
+          curSt := s1
+        return (wrap (.makeArray elemAtoms cElemTy), curSt)
       | .recordLit _ _ fields ty sp =>
-        let (cty, st0) <- resolveConcreteTy 64 tm tyMap sp ty st
+        let (cty, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         let monoName := match cty with | .record n => n | _ => ""
         let mut curSt := st0
         let mut fieldAtoms : List Atom := []
@@ -1100,36 +1541,92 @@ mutual
           wrap := fun k => prevW (wF k)
           curSt := s1
         return (wrap (.makeRecord monoName fieldAtoms cty), curSt)
-      | .fieldAccess target recName recArgs _ fieldIdx ty sp =>
-        let (recTy, st0) <- resolveConcreteTy 64 tm tyMap sp (.con recName recArgs) st
-        let (fTy, st1) <- resolveConcreteTy 64 tm tyMap sp ty st0
-        let monoName := match recTy with | .record n => n | _ => ""
-        let ((atTarget, wrap), st2) <- toAtom target st1
-        return (wrap (.recordProj atTarget monoName fieldIdx fTy), st2)
+      | .fieldAccess target viaBorrow recName recArgs _ fieldIdx ty sp =>
+        let (recTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp (.con recName [] recArgs) st
+        let (fTy, st1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st0
+        let monoName := match recTy.unborrow with | .record n => n | _ => ""
+        if !viaBorrow && tyNeedsDrop st1.adts fTy then
+          -- Moving a non-Copy field out of an owned record: extract field, drop sibling heap fields, shallow-free record!
+          let ((atTarget, wrap), st2) <- toAtom target st1
+          let mrec <-
+            match findMonoRecord st2 monoName with
+            | some r => pure r
+            | none => throw { span := sp, message := s!"internal error: missing mono record `{monoName}`" }
+          let (fpName, s3) := freshName "_fp" st2
+          let (resName, s4) := freshName "_fres" s3
+          let (fsName, s5) := freshName "_ffs" s4
+          let mut curSt := s5
+          let mut dropWrap : CoreExpr -> CoreExpr := id
+          let mut idx : Nat := 0
+          for (_, sibTy) in mrec.fields do
+            if idx != fieldIdx && tyNeedsDrop curSt.adts sibTy then
+              let (sf, sA) := freshName "_sf" curSt
+              let (sd, sB) := freshName "_sd" sA
+              let prevW := dropWrap
+              dropWrap := fun k =>
+                prevW (.letVal sf (Ty.borrow sibTy) (.recordProj atTarget monoName idx (Ty.borrow sibTy))
+                  (.letVal sd .unit (.dropVal (.var sf (Ty.borrow sibTy)) sibTy) k))
+              curSt := sB
+            idx := idx + 1
+          let body : CoreExpr :=
+            .letVal fpName (Ty.borrow fTy) (.recordProj atTarget monoName fieldIdx (Ty.borrow fTy))
+              (.letVal resName fTy (.takeOwned (.var fpName (Ty.borrow fTy)) fTy)
+                (dropWrap (.letVal fsName .unit (.freeShallow atTarget) (.atom (.var resName fTy)))))
+          return (wrap body, curSt)
+        else
+          -- Reading a Copy/borrowed field (e.g. `st0.player.pos.x` or `(&u).name`):
+          -- borrow the entire target place chain without moving or freeing intermediate records!
+          let ((atTarget, wrap), st2) <- lowerPlaceBorrowed 64 target st1
+          return (wrap (.recordProj atTarget monoName fieldIdx fTy), st2)
       | .recordUpdate base _ _ updates ty sp =>
-        let (recTy, st0) <- resolveConcreteTy 64 tm tyMap sp ty st
-        let ((atBase, wrapBase), st1) <- toAtom base st0
-        let mut curAtom := atBase
-        let mut wrap := wrapBase
-        let mut curSt := st1
+        let (recTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
+        -- Evaluate ALL update RHS values BEFORE moving/mutating `base` (matches `Ownership.lean`!).
+        let mut curSt := st0
+        let mut valAtoms : List (List ResolvedFieldStep × Atom) := []
+        let mut wrapVals : CoreExpr -> CoreExpr := id
         for (steps, valExpr) in updates do
           let ((atVal, wVal), s1) <- toAtom valExpr curSt
-          let (updExpr, s2) <- lowerSingleRecordUpdate 64 tm tyMap curAtom steps atVal sp s1
+          valAtoms := valAtoms ++ [(steps, atVal)]
+          let prevW := wrapVals
+          wrapVals := fun k => prevW (wVal k)
+          curSt := s1
+        let ((atBase, wrapBase), st1) <- toAtom base curSt
+        let mut curAtom := atBase
+        let mut wrap : CoreExpr -> CoreExpr := fun k => wrapVals (wrapBase k)
+        curSt := st1
+        for (steps, atVal) in valAtoms do
+          let (updExpr, s2) <- lowerSingleRecordUpdate 64 pctx fnSubst tyMap curAtom steps atVal sp curSt
           let (nextVar, s3) := freshName "_ru" s2
           let prevW := wrap
-          wrap := fun k => prevW (wVal (.letVal nextVar recTy updExpr k))
+          wrap := fun k => prevW (.letVal nextVar recTy updExpr k)
           curAtom := .var nextVar recTy
           curSt := s3
         return (wrap (.atom curAtom), curSt)
+      | .borrow target ty sp =>
+        let (bTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
+        let ((atTarget, wrap), st1) <- lowerPlaceBorrowed 64 target st0
+        if atTarget.ty.isBorrow then
+          return (wrap (.atom atTarget), st1)
+        else
+          return (wrap (.borrowVal atTarget bTy), st1)
+      | .copyExpr target srcIsBorrow ty sp =>
+        let (ownedTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
+        let ((atTarget, wrap), st1) <- lowerPlaceBorrowed 64 target st0
+        let _ := srcIsBorrow
+        if !tyNeedsDrop st1.adts ownedTy then
+          -- Copying a scalar/Copy value (or `&Copy`) is a zero-cost identity!
+          return (wrap (.atom atTarget), st1)
+        else
+          return (wrap (.cloneVal atTarget ownedTy), st1)
       | .lambda params body ty sp =>
-        let (fnTy, st0) <- resolveConcreteTy 64 tm tyMap sp ty st
+        let (fnTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         let (cloName, st1) := freshClosureName st0
         let mut curSt := st1
         let mut cloParams : List (String × Ty) := []
         let mut bodyEnv := env
         let mut paramWrap : CoreExpr -> CoreExpr := id
         for (ppat, pty) in params do
-          let (cpty, s1) <- resolveConcreteTy 64 tm tyMap sp pty curSt
+          let (cpty, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty curSt
           let (pname, s2) :=
             match ppat with
             | .var orig _ _ => freshName orig s1
@@ -1140,15 +1637,16 @@ mutual
             bodyEnv := (orig, pname, cpty) :: bodyEnv
             curSt := s2
           | _ =>
-            let (w, nextEnv, s3) <- bindIrrefutablePat 64 tm tyMap ppat (.var pname cpty) bodyEnv s2
+            let (w, nextEnv, s3) <-
+              bindIrrefutablePat 64 pctx fnSubst tyMap cpty.isBorrow ppat (.var pname cpty) bodyEnv s2
             let prevW := paramWrap
             paramWrap := fun k => prevW (w k)
             bodyEnv := nextEnv
             curSt := s3
-        let (rawBody, st2) <- lowerExpr fuel' tm tyMap bodyEnv body curSt
+        let (rawBody, st2) <- lowerExpr fuel' pctx fnSubst tyMap bodyEnv body curSt
         let fullBody := paramWrap rawBody
         let boundNames := cloParams.map Prod.fst
-        let captures := freeVarsCore 2048 boundNames [] fullBody
+        let captures := freeVarsCore 4096 boundNames [] fullBody
         let retTy := match fnTy with | .fn _ r => r | other => other
         let cloFn : CoreClosureFn :=
           { name := cloName, captures := captures, params := cloParams, retTy := retTy, body := fullBody }
@@ -1156,8 +1654,7 @@ mutual
         let st3 := { st2 with closures := st2.closures ++ [cloFn] }
         return (.makeClosure cloName capAtoms fnTy, st3)
       | .call callee args retTy sp =>
-        let (cRet, st0) <- resolveConcreteTy 64 tm tyMap sp retTy st
-        -- Lower all argument expressions left-to-right first
+        let (cRet, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp retTy st
         let mut curSt := st0
         let mut argAtoms : List Atom := []
         let mut wrap : CoreExpr -> CoreExpr := id
@@ -1169,56 +1666,57 @@ mutual
           curSt := s1
         match callee with
         | .topRef fnName instArgs _ fnSp =>
-          -- Direct call to monomorphized top-level function (zero closure overhead!)
           let mut cArgs : List Ty := []
           for a in instArgs do
-            let (ca, s') <- resolveConcreteTy 64 tm tyMap fnSp a curSt
+            let (ca, s') <- resolveConcreteTy 64 pctx fnSubst tyMap fnSp a curSt
             cArgs := cArgs ++ [ca]
             curSt := s'
-          let (monoFn, st1) <- specializeFn fuel' tm fnName cArgs sp curSt
+          let (monoFn, st1) <- specializeFn fuel' pctx fnName cArgs sp curSt
           return (wrap (.callDirect monoFn argAtoms cRet), st1)
-        | .builtinRef op _ _ =>
-          let (bExpr, st1) <- lowerBuiltinCall tm op argAtoms cRet sp curSt
+        | .foreignRef _ cSymbol _ _ =>
+          return (wrap (.callForeign cSymbol argAtoms cRet), curSt)
+        | .builtinRef op _ _ _ =>
+          let (bExpr, st1) <- lowerBuiltinCall pctx op argAtoms cRet sp curSt
           return (wrap bExpr, st1)
         | .derivedCompareRef _ _ _ _ =>
           match argAtoms with
           | [a1, a2] =>
-            let (cmpExpr, st1) <- synthesizeCompareExpr 64 tm sp a1.ty a1 a2 curSt
+            let (cmpExpr, st1) <- synthesizeCompareExpr 64 pctx sp a1.ty a1 a2 curSt
             return (wrap cmpExpr, st1)
           | _ => throw { span := sp, message := "arity mismatch calling derived compare" }
         | otherCallee =>
-          let ((atCallee, wCallee), st1) <- toAtom otherCallee curSt
+          let ((atCallee, wCallee), st1) <- lowerPlaceBorrowed 64 otherCallee curSt
           return (wCallee (wrap (.callClosure atCallee argAtoms cRet)), st1)
       | .unary op arg ty sp =>
-        let (cTy, st0) <- resolveConcreteTy 64 tm tyMap sp ty st
+        let (cTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         let ((aArg, wrap), st1) <- toAtom arg st0
         let cop := match op with | .neg => CoreUnOp.neg | .not => CoreUnOp.not
         return (wrap (.unary cop aArg cTy), st1)
       | .binary .and lhs rhs _ _ _ =>
         let ((aLhs, wrapL), st1) <- toAtom lhs st
-        let (coreRhs, st2) <- lowerExpr fuel' tm tyMap env rhs st1
+        let (coreRhs, st2) <- lowerExpr fuel' pctx fnSubst tyMap env rhs st1
         return (wrapL (.caseBool aLhs coreRhs (.atom (.boolLit false)) .bool), st2)
       | .binary .or lhs rhs _ _ _ =>
         let ((aLhs, wrapL), st1) <- toAtom lhs st
-        let (coreRhs, st2) <- lowerExpr fuel' tm tyMap env rhs st1
+        let (coreRhs, st2) <- lowerExpr fuel' pctx fnSubst tyMap env rhs st1
         return (wrapL (.caseBool aLhs (.atom (.boolLit true)) coreRhs .bool), st2)
       | .binary .eq lhs rhs operandTy _ sp =>
-        let (cOpTy, st0) <- resolveConcreteTy 64 tm tyMap sp operandTy st
-        checkConcreteEq tm sp cOpTy st0
-        let ((aLhs, wrapL), st1) <- toAtom lhs st0
-        let ((aRhs, wrapR), st2) <- toAtom rhs st1
-        let (eqExpr, st3) <- synthesizeEqExpr 64 tm sp cOpTy aLhs aRhs st2
+        let (cOpTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp operandTy st
+        checkConcreteEq pctx sp cOpTy st0
+        let ((aLhs, wrapL), st1) <- lowerPlaceBorrowed 64 lhs st0
+        let ((aRhs, wrapR), st2) <- lowerPlaceBorrowed 64 rhs st1
+        let (eqExpr, st3) <- synthesizeEqExpr 64 pctx sp cOpTy aLhs aRhs st2
         return (wrapL (wrapR eqExpr), st3)
       | .binary .neq lhs rhs operandTy _ sp =>
-        let (cOpTy, st0) <- resolveConcreteTy 64 tm tyMap sp operandTy st
-        checkConcreteEq tm sp cOpTy st0
-        let ((aLhs, wrapL), st1) <- toAtom lhs st0
-        let ((aRhs, wrapR), st2) <- toAtom rhs st1
-        let (eqExpr, st3) <- synthesizeEqExpr 64 tm sp cOpTy aLhs aRhs st2
+        let (cOpTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp operandTy st
+        checkConcreteEq pctx sp cOpTy st0
+        let ((aLhs, wrapL), st1) <- lowerPlaceBorrowed 64 lhs st0
+        let ((aRhs, wrapR), st2) <- lowerPlaceBorrowed 64 rhs st1
+        let (eqExpr, st3) <- synthesizeEqExpr 64 pctx sp cOpTy aLhs aRhs st2
         let (tmp, st4) := freshName "_eq" st3
         return (wrapL (wrapR (.letVal tmp .bool eqExpr (.unary .not (.var tmp .bool) .bool))), st4)
       | .binary op lhs rhs _ resTy sp =>
-        let (cResTy, st0) <- resolveConcreteTy 64 tm tyMap sp resTy st
+        let (cResTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp resTy st
         let cop <-
           match op with
           | .add => pure CoreBinOp.add
@@ -1240,88 +1738,138 @@ mutual
         let mut curSt := st
         let mut wrap : CoreExpr -> CoreExpr := id
         for b in binds do
-          let (coreRhs, st1) <- lowerExpr fuel' tm tyMap curEnv b.rhs curSt
-          let (rhsTy, st2) <- resolveConcreteTy 64 tm tyMap (Span.point { offset := 0, line := 1, col := 1 }) b.patTy st1
+          let (coreRhs, st1) <- lowerExpr fuel' pctx fnSubst tyMap curEnv b.rhs curSt
+          let (rhsTy, st2) <- resolveConcreteTy 64 pctx fnSubst tyMap (Span.point { offset := 0, line := 1, col := 1 }) b.patTy st1
+          let (rhsPrefix, rhsLeaf) :=
+            if rhsTy.isBorrow then peelLets 256 coreRhs else (id, coreRhs)
           match b.pat with
           | .var orig _ _ =>
             let (uniq, s3) := freshName orig st2
             let prevW := wrap
-            wrap := fun k => prevW (.letVal uniq rhsTy coreRhs k)
+            wrap := fun k => prevW (rhsPrefix (.letVal uniq rhsTy rhsLeaf k))
             curEnv := (orig, uniq, rhsTy) :: curEnv
             curSt := s3
           | .wild _ _ | .unitLit _ =>
             let (uniq, s3) := freshName "_ign" st2
             let prevW := wrap
-            wrap := fun k => prevW (.letVal uniq rhsTy coreRhs k)
-            curSt := s3
+            if tyNeedsDrop s3.adts rhsTy then
+              let (drp, s4) := freshName "_drp" s3
+              wrap := fun k => prevW (rhsPrefix (.letVal uniq rhsTy rhsLeaf (.letVal drp .unit (.dropVal (.var uniq rhsTy) rhsTy) k)))
+              curSt := s4
+            else
+              wrap := fun k => prevW (rhsPrefix (.letVal uniq rhsTy rhsLeaf k))
+              curSt := s3
           | pat =>
             let (tmp, s3) := freshName "_let" st2
-            let (patWrap, nextEnv, s4) <- bindIrrefutablePat 64 tm tyMap pat (.var tmp rhsTy) curEnv s3
+            let (patWrap, nextEnv, s4) <-
+              bindIrrefutablePat 64 pctx fnSubst tyMap rhsTy.isBorrow pat (.var tmp rhsTy) curEnv s3
             let prevW := wrap
-            wrap := fun k => prevW (.letVal tmp rhsTy coreRhs (patWrap k))
+            wrap := fun k => prevW (rhsPrefix (.letVal tmp rhsTy rhsLeaf (patWrap k)))
             curEnv := nextEnv
             curSt := s4
-        let (coreBody, stEnd) <- lowerExpr fuel' tm tyMap curEnv body curSt
+        let (coreBody, stEnd) <- lowerExpr fuel' pctx fnSubst tyMap curEnv body curSt
         return (wrap coreBody, stEnd)
       | .caseGuards guards resTy sp =>
-        let (cResTy, st0) <- resolveConcreteTy 64 tm tyMap sp resTy st
+        let (cResTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp resTy st
         lowerGuards env cResTy guards st0
-      | .caseOf scrut _ arms resTy sp =>
-        let (cResTy, st0) <- resolveConcreteTy 64 tm tyMap sp resTy st
+      | .caseOf scrut _ viaBorrow arms resTy sp =>
+        let (cResTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp resTy st
         let ((aScrut, wrapScrut), st1) <- toAtom scrut st0
+        let effBorrow := viaBorrow || aScrut.ty.isBorrow
         let lowerArmBody (arm : TCaseArm) (armEnv : RenameEnv) (s0 : MonoState) :
             Except LowerError (CoreExpr × MonoState) :=
           match arm.body with
-          | some b => lowerExpr fuel' tm tyMap armEnv b s0
+          | some b => lowerExpr fuel' pctx fnSubst tyMap armEnv b s0
           | none => lowerGuards armEnv cResTy arm.guards s0
-        -- Fold arms from last to first (last arm's fallback is unreachable trap by Maranget exhaustiveness)
         let mut curFail : CoreExpr := .trap .intOverflow cResTy
         let mut curSt := st1
         for arm in arms.reverse do
-          let (armExpr, sNext) <- compilePatList 128 tm tyMap [(arm.pat, aScrut)] env cResTy
-            (fun armEnv sA => lowerArmBody arm armEnv sA) curFail curSt
+          let emptyCommit : PatCommit := { vars := [], drops := [], frees := [] }
+          let (armExpr, sNext) <- compilePatList 128 pctx fnSubst tyMap effBorrow [(arm.pat, aScrut)]
+            emptyCommit env cResTy (fun armEnv sA => lowerArmBody arm armEnv sA) curFail curSt
           curFail := armExpr
           curSt := sNext
         return (wrapScrut curFail, curSt)
 end
 
-def lowerModule (tm : TModule) : Except LowerError CoreProgram := do
+/-- Whole-program lowering over a topologically sorted list of `TModule`s (entry module last). -/
+def lowerModules (tmods : List TModule) : Except LowerError CoreProgram := do
+  let entry <-
+    match tmods.getLast? with
+    | some m => pure m
+    | none => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "no modules provided to compiler" }
+
+  let mut allAdts : List AdtInfo := []
+  let mut allRecords : List RecordInfo := []
+  let mut allFns : List (TFn × Subst) := []
+  for tm in tmods do
+    for a in tm.adts do
+      if !allAdts.any (fun x => x.name == a.name) then
+        allAdts := allAdts ++ [a]
+    for r in tm.records do
+      if !allRecords.any (fun x => x.name == r.name) then
+        allRecords := allRecords ++ [r]
+    for f in tm.functions do
+      allFns := allFns ++ [(f, tm.subst)]
+
   let initSt : MonoState :=
-    { nextTemp := 0
-    , nextClosure := 0
-    , adts := []
-    , records := []
-    , functions := []
-    , closures := []
-    , doneFns := []
-    , activeFns := []
-    , doneTypes := []
-    , activeTypes := []
-    , doneEqs := []
-    , doneCmps := []
+    { nextTemp := 0, nextClosure := 0, adts := [], records := []
+    , functions := [], closures := [], doneFns := [], activeFns := []
+    , doneTypes := [], activeTypes := [], doneEqs := [], doneCmps := [] }
+
+  let baseCtx : ProgramCtx :=
+    { entryLayer := entry.layer
+    , entryModuleName := entry.name
+    , entryExports := entry.exports.map ExportItem.name
+    , adts := allAdts
+    , records := allRecords
+    , functions := allFns
+    , foreigns := []
     }
+
+  -- Resolve all Layer 4 `foreign` declarations
   let mut st := initSt
+  let mut coreForeigns : List CoreForeignFn := []
+  for tm in tmods do
+    for fd in tm.foreigns do
+      let mut pts : List Ty := []
+      for pt in fd.paramTys do
+        let (ct, s1) <- resolveConcreteTy 64 baseCtx tm.subst [] fd.span pt st
+        pts := pts ++ [ct]
+        st := s1
+      let (rt, s2) <- resolveConcreteTy 64 baseCtx tm.subst [] fd.span fd.retTy st
+      st := s2
+      if !coreForeigns.any (fun cf => cf.cSymbol == fd.cSymbol) then
+        coreForeigns := coreForeigns ++ [{ cSymbol := fd.cSymbol, paramTys := pts, retTy := rt }]
+
+  let pctx : ProgramCtx := { baseCtx with foreigns := coreForeigns }
+
   -- Specialize `main` (and all transitively reachable polymorphic instantiations) first.
-  match findTFn tm "main" with
-  | some mf =>
+  match findTFn pctx "main" with
+  | some (mf, _) =>
     if !mf.quantVars.isEmpty then
       throw { span := mf.span, message := "`main` cannot be polymorphic" }
-    let (_, st1) <- specializeFn 512 tm "main" [] mf.span st
+    let (_, st1) <- specializeFn 512 pctx "main" [] mf.span st
     st := st1
   | none =>
-    -- Library module without `main`: specialize all monomorphic top-level functions.
-    for f in tm.functions do
+    -- Library module(s) without `main`: specialize all monomorphic top-level functions in entry module.
+    for f in entry.functions do
       if f.quantVars.isEmpty then
-        let (_, st1) <- specializeFn 512 tm f.name [] f.span st
+        let (_, st1) <- specializeFn 512 pctx f.name [] f.span st
         st := st1
+
   return {
-    layer := tm.layer
-    moduleName := tm.name
-    exports := tm.exports
+    layer := pctx.entryLayer
+    moduleName := pctx.entryModuleName
+    exports := pctx.entryExports
     adts := st.adts
     records := st.records
+    foreigns := coreForeigns
     functions := st.functions
     closures := st.closures
   }
+
+def lowerModule (tm : TModule) : Except LowerError CoreProgram :=
+  lowerModules [tm]
 
 end Xylem.Core

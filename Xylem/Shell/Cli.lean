@@ -22,18 +22,41 @@ def runCheckToolchain : IO UInt32 := do
     IO.println s!"clang: {tc.clangPath} ({clangFirst.trimAscii.toString})"
     return 0
 
-private def loadAndCompile (filePath : String) : IO (Except String CoreProgram) := do
-  if !(<- System.FilePath.pathExists filePath) then
-    return .error s!"file not found: {filePath}"
-  let src <- IO.FS.readFile filePath
-  match compileToCore src with
+private def loadAndCompileFiles (filePaths : List String) : IO (Except String CoreProgram) := do
+  if filePaths.isEmpty then
+    return .error "no input `.xy` files specified"
+  let mut sources : List (String × String) := []
+  for fp in filePaths do
+    if !(<- System.FilePath.pathExists fp) then
+      return .error s!"file not found: {fp}"
+    let src <- IO.FS.readFile fp
+    sources := sources ++ [(fp, src)]
+  match compileModulesToCore sources with
   | .ok prog => return .ok prog
   | .error err =>
-    let d : Diag := { severity := .error, file := filePath, span := err.span, message := err.message }
+    let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
     return .error d.format
 
-private def runCheck (filePath : String) : IO UInt32 := do
-  match <- loadAndCompile filePath with
+private structure ParsedArgs where
+  xyFiles : List String
+  cShims : List System.FilePath
+  outPath? : Option String
+
+private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
+  let rec goAll (accXy : List String) (accC : List System.FilePath) (outP : Option String) :
+      List String -> Except String ParsedArgs
+    | [] => .ok { xyFiles := accXy, cShims := accC, outPath? := outP }
+    | "-o" :: p :: tail => goAll accXy accC (some p) tail
+    | "-o" :: [] => .error "missing argument after `-o`"
+    | "--c-shim" :: p :: tail => goAll accXy (accC ++ [(p : System.FilePath)]) outP tail
+    | "--c-shim" :: [] => .error "missing argument after `--c-shim`"
+    | item :: tail =>
+      if item.startsWith "-" then .error s!"unknown flag `{item}`"
+      else goAll (accXy ++ [item]) accC outP tail
+  goAll [] [] none rest
+
+private def runCheck (filePaths : List String) : IO UInt32 := do
+  match <- loadAndCompileFiles filePaths with
   | .error msg =>
     IO.eprintln msg
     return 1
@@ -41,8 +64,8 @@ private def runCheck (filePath : String) : IO UInt32 := do
     IO.println s!"ok: {prog.moduleName} ({prog.layer.name}, {prog.functions.length} fn(s))"
     return 0
 
-private def runEval (filePath : String) : IO UInt32 := do
-  match <- loadAndCompile filePath with
+private def runEval (filePaths : List String) : IO UInt32 := do
+  match <- loadAndCompileFiles filePaths with
   | .error msg =>
     IO.eprintln msg
     return 1
@@ -61,8 +84,8 @@ private def runEval (filePath : String) : IO UInt32 := do
       IO.eprintln s!"internal error: {msg}"
       return 1
 
-private def runEmitLl (filePath : String) (outPath? : Option String) : IO UInt32 := do
-  match <- loadAndCompile filePath with
+private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO UInt32 := do
+  match <- loadAndCompileFiles filePaths with
   | .error msg =>
     IO.eprintln msg
     return 1
@@ -94,10 +117,11 @@ private def runEmitLl (filePath : String) (outPath? : Option String) : IO UInt32
           IO.eprintln err
           return 1
 
-def buildFile (filePath : String) (outBin : System.FilePath)
+def buildFiles (filePaths : List String) (outBin : System.FilePath)
+    (cShims : List System.FilePath := [])
     (extraFlags : Array String := #["-O2"]) : IO (Except String Unit) := do
   let prog <-
-    match <- loadAndCompile filePath with
+    match <- loadAndCompileFiles filePaths with
     | .ok p => pure p
     | .error msg => return .error msg
   let tc <-
@@ -113,18 +137,19 @@ def buildFile (filePath : String) (outBin : System.FilePath)
   match <- verifyLlvmIr tc llPath with
   | .error err => return .error err
   | .ok () => pure ()
-  compileLlvmIr tc llPath ["runtime/xylem_rt.c"] outBin extraFlags
+  compileLlvmIr tc llPath (("runtime/xylem_rt.c" : System.FilePath) :: cShims) outBin extraFlags
 
-private def runBuild (filePath : String) (outBin : String) : IO UInt32 := do
-  match <- buildFile filePath outBin with
+private def runBuild (parsed : ParsedArgs) : IO UInt32 := do
+  let outBin : System.FilePath := parsed.outPath?.getD "out/a.out"
+  match <- buildFiles parsed.xyFiles outBin parsed.cShims with
   | .ok () => return 0
   | .error err =>
     IO.eprintln err
     return 1
 
-private def runExecute (filePath : String) : IO UInt32 := do
-  let outBin : System.FilePath := "out/run_bin"
-  match <- buildFile filePath outBin with
+private def runExecute (parsed : ParsedArgs) : IO UInt32 := do
+  let outBin : System.FilePath := parsed.outPath?.getD "out/run_bin"
+  match <- buildFiles parsed.xyFiles outBin parsed.cShims with
   | .error err =>
     IO.eprintln err
     return 1
@@ -144,20 +169,26 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["check-toolchain"] =>
     runCheckToolchain
-  | ["check", file] =>
-    runCheck file
-  | ["eval", file] =>
-    runEval file
-  | ["emit-ll", file] =>
-    runEmitLl file none
-  | ["emit-ll", file, "-o", outFile] =>
-    runEmitLl file (some outFile)
-  | ["build", file] =>
-    runBuild file "out/a.out"
-  | ["build", file, "-o", outFile] =>
-    runBuild file outFile
-  | ["run", file] =>
-    runExecute file
+  | "check" :: rest =>
+    match parseCliFlags rest with
+    | .error err => IO.eprintln s!"error: {err}"; return 1
+    | .ok p => runCheck p.xyFiles
+  | "eval" :: rest =>
+    match parseCliFlags rest with
+    | .error err => IO.eprintln s!"error: {err}"; return 1
+    | .ok p => runEval p.xyFiles
+  | "emit-ll" :: rest =>
+    match parseCliFlags rest with
+    | .error err => IO.eprintln s!"error: {err}"; return 1
+    | .ok p => runEmitLl p.xyFiles p.outPath?
+  | "build" :: rest =>
+    match parseCliFlags rest with
+    | .error err => IO.eprintln s!"error: {err}"; return 1
+    | .ok p => runBuild p
+  | "run" :: rest =>
+    match parseCliFlags rest with
+    | .error err => IO.eprintln s!"error: {err}"; return 1
+    | .ok p => runExecute p
   | other =>
     IO.eprintln s!"error: unknown arguments: {String.intercalate " " other}"
     IO.eprintln helpText

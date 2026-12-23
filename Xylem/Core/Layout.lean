@@ -3,14 +3,9 @@ import Xylem.Core.Lexer
 namespace Xylem.Core
 
 /-!
-Elm-style off-side indentation pass (Milestone 2).
-Inserts virtual `vOpen`, `vSemi`, and `vClose` tokens for:
-  - `let` binding blocks (closed by `in` or dedent)
-  - `case <expr> of` arm blocks (closed by dedent / enclosing delimiter)
-  - scrutinee-less `case | ...` guard blocks (closed by dedent / enclosing delimiter)
-  - top-level declarations aligned at column 1
-Tracks both `(` ... `)` and `{` ... `}` delimiter frames so multi-line records and
-parenthesized expressions never leak or prematurely terminate layout blocks.
+Elm-style off-side indentation pass (Milestone 3).
+Tracks `( ... )`, `{ ... }`, and `[ ... ]` delimiter frames alongside `let`, `of`,
+and scrutinee-less `case | ...` indentation blocks.
 -/
 
 private inductive BlockKind where
@@ -23,13 +18,14 @@ private inductive LayoutFrame where
   | indented (col : Nat) (kind : BlockKind)
   | paren
   | brace
+  | bracket
   deriving Repr, BEq
 
 private structure LayoutState where
   frames : List LayoutFrame
   pending : Option BlockKind
   prevLine : Nat
-  out : List Token -- reversed accumulator
+  out : List Token
 
 private def emit (st : LayoutState) (tok : Token) : LayoutState :=
   { st with out := tok :: st.out }
@@ -69,13 +65,20 @@ private def closeForRBrace (sp : Span) (frames : List LayoutFrame) (out : List T
     closeForRBrace sp rest (Token.mk .vClose sp :: out)
   | other => (other, out)
 
+private def closeForRBracket (sp : Span) (frames : List LayoutFrame) (out : List Token) :
+    List LayoutFrame × List Token :=
+  match frames with
+  | .bracket :: rest => (rest, out)
+  | .indented _ _ :: rest =>
+    closeForRBracket sp rest (Token.mk .vClose sp :: out)
+  | other => (other, out)
+
 private def closeAllAtEof (sp : Span) (frames : List LayoutFrame) (out : List Token) :
     List Token :=
   match frames with
   | [] => out
   | .indented _ _ :: rest => closeAllAtEof sp rest (Token.mk .vClose sp :: out)
-  | .paren :: rest => closeAllAtEof sp rest out
-  | .brace :: rest => closeAllAtEof sp rest out
+  | .paren :: rest | .brace :: rest | .bracket :: rest => closeAllAtEof sp rest out
 
 private def applyLayoutLoop : List Token -> LayoutState -> List Token
   | [], st => st.out.reverse
@@ -94,7 +97,6 @@ private def applyLayoutLoop : List Token -> LayoutState -> List Token
       let out' := closeAllAtEof sp st1.frames st1.out
       (Token.mk .eof sp :: out').reverse
     | _ =>
-      -- 1. If a block is pending (`let`, `of`, or scrutinee-less `case`), open it on this token.
       let (st1, openedNow) :=
         match st.pending with
         | some k =>
@@ -107,9 +109,9 @@ private def applyLayoutLoop : List Token -> LayoutState -> List Token
             (st', true)
         | none => (st, false)
 
-      -- 2. Handle newline dedent / separator (skipped on block openers and explicit closers).
       let isExplicitCloser :=
-        tok.kind == TokKind.kwIn || tok.kind == TokKind.rParen || tok.kind == TokKind.rBrace
+        tok.kind == TokKind.kwIn || tok.kind == TokKind.rParen
+          || tok.kind == TokKind.rBrace || tok.kind == TokKind.rBracket
       let st2 :=
         if !openedNow && isNewLine && !isExplicitCloser then
           let (frames1, out1) := closeDedent col sp st1.frames st1.out
@@ -120,7 +122,7 @@ private def applyLayoutLoop : List Token -> LayoutState -> List Token
                 Token.mk .vSemi sp :: out1
               else
                 out1
-            | .paren :: _ | .brace :: _ => out1
+            | .paren :: _ | .brace :: _ | .bracket :: _ => out1
             | [] =>
               if col == 1 then
                 Token.mk .vSemi sp :: out1
@@ -130,7 +132,6 @@ private def applyLayoutLoop : List Token -> LayoutState -> List Token
         else
           st1
 
-      -- 3. Handle explicit delimiter / block-closing tokens and block openers.
       let st3 :=
         match tok.kind with
         | .kwIn =>
@@ -145,6 +146,11 @@ private def applyLayoutLoop : List Token -> LayoutState -> List Token
           emit { st2 with frames := .brace :: st2.frames, prevLine := line } tok
         | .rBrace =>
           let (frames', out') := closeForRBrace sp st2.frames st2.out
+          emit { st2 with frames := frames', out := out', prevLine := line } tok
+        | .lBracket =>
+          emit { st2 with frames := .bracket :: st2.frames, prevLine := line } tok
+        | .rBracket =>
+          let (frames', out') := closeForRBracket sp st2.frames st2.out
           emit { st2 with frames := frames', out := out', prevLine := line } tok
         | .kwLet =>
           emit { st2 with pending := some BlockKind.letBlock, prevLine := line } tok

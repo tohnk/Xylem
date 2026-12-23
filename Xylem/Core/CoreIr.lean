@@ -4,13 +4,18 @@ import Xylem.Core.Int64
 namespace Xylem.Core
 
 /-!
-Monomorphic, explicitly typed ANF Core IR for Xylem v1 (Milestone 2).
+Monomorphic, explicitly typed ANF Core IR for Xylem v1 (Milestone 3).
 - Every polymorphic function, ADT, and record has been monomorphized.
+- Lifetimes are erased (`Ty.borrow inner` marks non-owning read-only views so `DropReuse`
+  never drops borrowed values while LLVM lowers `Ty.borrow inner` identically to `inner`).
 - Every lambda and first-class function reference is closure-converted into explicit
   `makeClosure` / `callClosure` with lifted `CoreClosureFn` definitions.
-- Non-recursive single-constructor, single-field ADTs automatically receive `.unboxedWrapper`
+- Non-linear, non-recursive single-constructor single-field ADTs receive `.unboxedWrapper`
   representation (zero allocation, zero tag overhead).
-- Fieldless enums (e.g. `Ordering`, `Color`) receive `.fieldlessEnum` (bare `i32` tag).
+- Fieldless enums receive `.fieldlessEnum` (bare `i32` tag).
+- Supports heap-owning `String`, `Array a`, `Arena a`, Layer 3 linear IO (`Console`, `File`),
+  Layer 4 `foreign` C calls, zero-check in-place record/array mutation, explicit `cloneVal`,
+  and deterministic `dropVal` / `freeShallow` insertion.
 - All passes over Core IR match every constructor exhaustively (no `_ =>` wildcards).
 -/
 
@@ -20,12 +25,26 @@ inductive Ty where
   | float
   | bool
   | char
+  | string
   | unit
+  | console
+  | file
+  | array (elem : Ty)
+  | arena (elem : Ty)
+  | borrow (inner : Ty)
   | tuple (elems : List Ty)
   | adt (monoName : String)
   | record (monoName : String)
   | fn (params : List Ty) (ret : Ty)
   deriving Repr, BEq
+
+def Ty.unborrow : Ty -> Ty
+  | .borrow inner => inner
+  | other => other
+
+def Ty.isBorrow : Ty -> Bool
+  | .borrow _ => true
+  | _ => false
 
 def Ty.render : Ty -> String :=
   let rec go (fuel : Nat) (t : Ty) : String :=
@@ -38,7 +57,13 @@ def Ty.render : Ty -> String :=
       | .float => "Float"
       | .bool => "Bool"
       | .char => "Char"
+      | .string => "String"
       | .unit => "Unit"
+      | .console => "Console"
+      | .file => "File"
+      | .array e => s!"Array ({go fuel' e})"
+      | .arena e => s!"Arena ({go fuel' e})"
+      | .borrow inner => s!"&{go fuel' inner}"
       | .tuple es => "(" ++ String.intercalate ", " (es.map (go fuel')) ++ ")"
       | .adt n => n
       | .record n => n
@@ -71,6 +96,12 @@ structure MonoRecord where
   fields : List (String × Ty)
   deriving Repr, BEq
 
+structure CoreForeignFn where
+  cSymbol : String
+  paramTys : List Ty
+  retTy : Ty
+  deriving Repr, BEq
+
 inductive CoreUnOp where
   | neg
   | not
@@ -82,6 +113,16 @@ inductive CoreUnOp where
   | byteFromInt
   | charToInt
   | charFromInt
+  | stringLength
+  | stringFromInt
+  | stringFromUtf8
+  | arrayLength
+  | arenaNew
+  | arenaLen
+  | fileOpenWrite
+  | fileOpenRead
+  | fileReadAll
+  | fileClose
   deriving Repr, BEq, DecidableEq
 
 inductive CoreBinOp where
@@ -118,15 +159,28 @@ inductive CoreBinOp where
   | neqBool
   | eqChar
   | neqChar
+  | eqString
+  | neqString
   | eqUnit
   | neqUnit
   | lt
   | le
   | gt
   | ge
+  | stringAppend
+  | stringCompare
+  | stringByteAt
+  | arrayGet
+  | arrayPush
+  | arrayAppend
+  | arenaAlloc
+  | arenaGet
+  | consolePrint
+  | consolePrintInt
+  | fileWrite
   deriving Repr, BEq, DecidableEq
 
-/-- Pure atomic values (no computation, no traps). -/
+/-- Pure atomic scalar/variable values (no heap allocation, no traps). -/
 inductive Atom where
   | intLit (val : Int)
   | byteLit (val : Nat)
@@ -149,18 +203,29 @@ def Atom.ty : Atom -> Ty
 /-- Computations in monomorphic ANF Core IR. -/
 inductive CoreExpr where
   | atom (a : Atom)
+  | stringLit (val : String)
   | unary (op : CoreUnOp) (arg : Atom) (ty : Ty)
   | binary (op : CoreBinOp) (lhs : Atom) (rhs : Atom) (ty : Ty)
   | callDirect (fnName : String) (args : List Atom) (retTy : Ty)
+  | callForeign (cSymbol : String) (args : List Atom) (retTy : Ty)
   | makeClosure (cloFnName : String) (captures : List Atom) (fnTy : Ty)
   | callClosure (callee : Atom) (args : List Atom) (retTy : Ty)
   | makeTuple (elems : List Atom) (ty : Ty)
   | tupleProj (target : Atom) (idx : Nat) (ty : Ty)
   | makeRecord (monoName : String) (fields : List Atom) (ty : Ty)
   | recordProj (target : Atom) (monoName : String) (idx : Nat) (ty : Ty)
+  | recordSetInPlace (target : Atom) (monoName : String) (idx : Nat) (val : Atom) (ty : Ty)
   | makeCtor (monoName : String) (tag : Nat) (fields : List Atom) (ty : Ty)
   | ctorTag (target : Atom) (monoName : String)
   | ctorProj (target : Atom) (monoName : String) (tag : Nat) (idx : Nat) (ty : Ty)
+  | makeArray (elems : List Atom) (elemTy : Ty)
+  | arraySet (arr : Atom) (idx : Atom) (val : Atom) (elemTy : Ty)
+  | arraySwap (arr : Atom) (i : Atom) (j : Atom) (elemTy : Ty)
+  | borrowVal (target : Atom) (ty : Ty)
+  | takeOwned (target : Atom) (ty : Ty)
+  | cloneVal (target : Atom) (ty : Ty)
+  | dropVal (target : Atom) (ty : Ty)
+  | freeShallow (target : Atom)
   | letVal (name : String) (ty : Ty) (rhs : CoreExpr) (body : CoreExpr)
   | caseBool (scrut : Atom) (onTrue : CoreExpr) (onFalse : CoreExpr) (ty : Ty)
   | caseInt (scrut : Atom) (branches : List (Int × CoreExpr)) (defaultBranch : CoreExpr) (ty : Ty)
@@ -169,18 +234,29 @@ inductive CoreExpr where
 
 def CoreExpr.ty : CoreExpr -> Ty
   | .atom a => a.ty
+  | .stringLit _ => .string
   | .unary _ _ t => t
   | .binary _ _ _ t => t
   | .callDirect _ _ t => t
+  | .callForeign _ _ t => t
   | .makeClosure _ _ t => t
   | .callClosure _ _ t => t
   | .makeTuple _ t => t
   | .tupleProj _ _ t => t
   | .makeRecord _ _ t => t
   | .recordProj _ _ _ t => t
+  | .recordSetInPlace _ _ _ _ t => t
   | .makeCtor _ _ _ t => t
   | .ctorTag _ _ => .int
   | .ctorProj _ _ _ _ t => t
+  | .makeArray _ et => .array et
+  | .arraySet _ _ _ et => .array et
+  | .arraySwap _ _ _ et => .array et
+  | .borrowVal _ t => t
+  | .takeOwned _ t => t
+  | .cloneVal _ t => t
+  | .dropVal _ _ => .unit
+  | .freeShallow _ => .unit
   | .letVal _ _ _ body => body.ty
   | .caseBool _ _ _ t => t
   | .caseInt _ _ _ t => t
@@ -191,6 +267,7 @@ structure CoreFn where
   params : List (String × Ty)
   retTy : Ty
   body : CoreExpr
+  isCompilerGenerated : Bool := false
   deriving Repr, BEq
 
 /-- Lifted closure body function: takes explicit capture fields + regular params. -/
@@ -208,8 +285,44 @@ structure CoreProgram where
   exports : List String
   adts : List MonoAdt
   records : List MonoRecord
+  foreigns : List CoreForeignFn
   functions : List CoreFn
   closures : List CoreClosureFn
   deriving Repr, BEq
+
+/-- Single source of truth for whether a concrete `Ty` owns heap memory that requires deterministic drop. -/
+def tyNeedsDrop (adts : List MonoAdt) (t : Ty) : Bool :=
+  let rec go (fuel : Nat) (ty : Ty) : Bool :=
+    match fuel with
+    | 0 => false
+    | fuel' + 1 =>
+      match ty with
+      | .int | .byte | .float | .bool | .char | .unit | .console | .file | .borrow _ => false
+      | .string | .array _ | .arena _ | .tuple _ | .record _ | .fn _ _ => true
+      | .adt monoName =>
+        match adts.find? (fun a => a.monoName == monoName) with
+        | some madt =>
+          match madt.repr with
+          | .fieldlessEnum => false
+          | .unboxedWrapper inner => go fuel' inner
+          | .boxedTagged => true
+        | none => true
+  go 32 t
+
+def CoreProgram.needsDrop (prog : CoreProgram) (t : Ty) : Bool :=
+  tyNeedsDrop prog.adts t
+
+/-- True when `t` has an outer heap container struct that needs `freeShallow` upon destructuring. -/
+def tyIsShallowBoxed (adts : List MonoAdt) (t : Ty) : Bool :=
+  match t with
+  | .tuple _ | .record _ => true
+  | .adt monoName =>
+    match adts.find? (fun a => a.monoName == monoName) with
+    | some madt => madt.repr == .boxedTagged
+    | none => false
+  | _ => false
+
+def CoreProgram.isShallowBoxed (prog : CoreProgram) (t : Ty) : Bool :=
+  tyIsShallowBoxed prog.adts t
 
 end Xylem.Core

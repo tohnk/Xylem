@@ -3,10 +3,10 @@ import Xylem.Core.Span
 namespace Xylem.Core
 
 /-!
-Lexer for Xylem v1 (Milestone 2).
+Lexer for Xylem v1 (Milestone 3).
 Pure, total, tracking exact spans. Rejects tabs for unambiguous indentation.
-Supports `data`, `record`, `deriving`, lambdas `\`, braces `{ }`, `..`,
-finite `Float` literals, `Char` literals, and qualified identifiers.
+Adds string literals `"..."`, `[` `]`, `&` borrow, `'a` lifetime, `copy`,
+`linear`, `import`, `as`, `partial`, and `foreign`.
 -/
 
 inductive TokKind where
@@ -17,9 +17,15 @@ inductive TokKind where
   | kwFfi
   | kwModule
   | kwExposing
+  | kwImport
+  | kwAs
   | kwData
   | kwRecord
+  | kwLinear
   | kwDeriving
+  | kwPartial
+  | kwForeign
+  | kwCopy
   | kwLet
   | kwIn
   | kwCase
@@ -31,9 +37,11 @@ inductive TokKind where
   -- Identifiers & literals
   | lowerIdent (name : String)
   | upperIdent (name : String)
+  | lifetime (name : String) -- `'a`, `'b`
   | intLit (val : Nat)
   | floatLit (raw : String) (val : Float)
   | charLit (val : Char)
+  | stringLit (val : String)
   | wildcard
   | hole (label : Option String)
   -- Delimiters & punctuation
@@ -41,11 +49,14 @@ inductive TokKind where
   | rParen
   | lBrace
   | rBrace
+  | lBracket
+  | rBracket
   | comma
   | colon
   | dot
   | dotDot
   | backslash
+  | amp
   | eq
   | arrow
   | pipe
@@ -78,9 +89,15 @@ def TokKind.describe : TokKind -> String
   | .kwFfi => "`ffi`"
   | .kwModule => "`module`"
   | .kwExposing => "`exposing`"
+  | .kwImport => "`import`"
+  | .kwAs => "`as`"
   | .kwData => "`data`"
   | .kwRecord => "`record`"
+  | .kwLinear => "`linear`"
   | .kwDeriving => "`deriving`"
+  | .kwPartial => "`partial`"
+  | .kwForeign => "`foreign`"
+  | .kwCopy => "`copy`"
   | .kwLet => "`let`"
   | .kwIn => "`in`"
   | .kwCase => "`case`"
@@ -91,9 +108,11 @@ def TokKind.describe : TokKind -> String
   | .kwFalse => "`False`"
   | .lowerIdent s => s!"identifier `{s}`"
   | .upperIdent s => s!"type/constructor `{s}`"
+  | .lifetime s => s!"lifetime `'{s}`"
   | .intLit n => s!"integer `{n}`"
   | .floatLit raw _ => s!"float `{raw}`"
   | .charLit c => s!"char `'{c}'`"
+  | .stringLit _ => "string literal"
   | .wildcard => "`_`"
   | .hole none => "`_?`"
   | .hole (some s) => s!"`_?{s}`"
@@ -101,11 +120,14 @@ def TokKind.describe : TokKind -> String
   | .rParen => "`)`"
   | .lBrace => "`{`"
   | .rBrace => "`}`"
+  | .lBracket => "`[`"
+  | .rBracket => "`]`"
   | .comma => "`,`"
   | .colon => "`:`"
   | .dot => "`.`"
   | .dotDot => "`..`"
   | .backslash => "`\\`"
+  | .amp => "`&`"
   | .eq => "`=`"
   | .arrow => "`->`"
   | .pipe => "`|`"
@@ -217,7 +239,6 @@ private def takeHexDigits (cs : List Char) (p : Pos) (val : Nat) (count : Nat) :
         (val, count, cs, p)
   | [] => (val, count, [], p)
 
-/-- Parse a finite decimal float literal from integer digits, fractional digits, and signed exponent. -/
 private def buildFloat (intPart : Nat) (fracDigits : List Nat) (expSign : Int) (expVal : Nat) : Float :=
   let (mantissa, fracLen) :=
     fracDigits.foldl (fun (m, k) d => (m * 10 + d, k + 1)) (intPart, 0)
@@ -243,7 +264,6 @@ private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
     Except LexError (TokKind × List Char × Pos) := do
   let (intVal, intChars, rest1, p2) :=
     takeDecDigitsChars rest0 p1 (firstChar.toNat - '0'.toNat) [firstChar]
-  -- Check for fractional part (`.` followed immediately by a digit)
   let (hasDot, fracDigits, chars2, rest2, p3) :=
     match rest1 with
     | '.' :: d :: r =>
@@ -256,7 +276,6 @@ private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
       else
         (false, [], intChars, rest1, p2)
     | _ => (false, [], intChars, rest1, p2)
-  -- Check for exponent (`e` or `E`)
   match rest2 with
   | 'e' :: r | 'E' :: r =>
     let pe := advancePos p3 'e'
@@ -292,18 +311,18 @@ private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
     else
       .ok (.intLit intVal, rest2, p3)
 
-private def parseCharLit (cs : List Char) (p0 p1 : Pos) :
-    Except LexError (Char × List Char × Pos) :=
+private def parseCharOrLifetime (cs : List Char) (p0 p1 : Pos) :
+    Except LexError (TokKind × List Char × Pos) :=
   match cs with
   | '\\' :: esc :: '\'' :: rest =>
     let p2 := advancePos (advancePos (advancePos p1 '\\') esc) '\''
     match esc with
-    | 'n' => .ok ('\n', rest, p2)
-    | 'r' => .ok ('\r', rest, p2)
-    | 't' => .ok ('\t', rest, p2)
-    | '\\' => .ok ('\\', rest, p2)
-    | '\'' => .ok ('\'', rest, p2)
-    | '0' => .ok (Char.ofNat 0, rest, p2)
+    | 'n' => .ok (.charLit '\n', rest, p2)
+    | 'r' => .ok (.charLit '\r', rest, p2)
+    | 't' => .ok (.charLit '\t', rest, p2)
+    | '\\' => .ok (.charLit '\\', rest, p2)
+    | '\'' => .ok (.charLit '\'', rest, p2)
+    | '0' => .ok (.charLit (Char.ofNat 0), rest, p2)
     | other =>
       .error { span := { startPos := p0, endPos := p2 }, message := s!"unknown character escape `\\{other}`" }
   | c :: '\'' :: rest =>
@@ -311,9 +330,40 @@ private def parseCharLit (cs : List Char) (p0 p1 : Pos) :
       .error { span := { startPos := p0, endPos := advancePos p1 c }, message := "invalid character literal" }
     else
       let p2 := advancePos (advancePos p1 c) '\''
-      .ok (c, rest, p2)
-  | _ =>
-    .error { span := { startPos := p0, endPos := p1 }, message := "unterminated or malformed character literal" }
+      .ok (.charLit c, rest, p2)
+  | c :: rest =>
+    -- Lifetime token `'a`, `'b`, `'arena` (when NOT followed by closing `'`)
+    if 'a' <= c && c <= 'z' then
+      let (ident, rest', p2) := takeIdent rest (advancePos p1 c) [c]
+      .ok (.lifetime ident, rest', p2)
+    else
+      .error { span := { startPos := p0, endPos := p1 }, message := "unterminated or malformed character literal" }
+  | [] =>
+    .error { span := { startPos := p0, endPos := p1 }, message := "unterminated character literal" }
+
+private def parseStringLit (p0 : Pos) : List Char -> Pos -> List Char ->
+    Except LexError (String × List Char × Pos)
+  | [], p, _ =>
+    .error { span := { startPos := p0, endPos := p }, message := "unterminated string literal" }
+  | '"' :: rest, p, acc =>
+    .ok (String.ofList acc.reverse, rest, advancePos p '"')
+  | '\n' :: _, p, _ =>
+    .error { span := { startPos := p0, endPos := p }, message := "unterminated string literal (newline in string)" }
+  | '\\' :: esc :: rest, p, acc =>
+    let p2 := advancePos (advancePos p '\\') esc
+    match esc with
+    | 'n' => parseStringLit p0 rest p2 ('\n' :: acc)
+    | 'r' => parseStringLit p0 rest p2 ('\r' :: acc)
+    | 't' => parseStringLit p0 rest p2 ('\t' :: acc)
+    | '\\' => parseStringLit p0 rest p2 ('\\' :: acc)
+    | '"' => parseStringLit p0 rest p2 ('"' :: acc)
+    | '0' => parseStringLit p0 rest p2 (Char.ofNat 0 :: acc)
+    | other =>
+      .error { span := { startPos := p, endPos := p2 }, message := s!"unknown string escape `\\{other}`" }
+  | ['\\'], p, _ =>
+    .error { span := { startPos := p0, endPos := advancePos p '\\' }, message := "unterminated escape in string literal" }
+  | c :: rest, p, acc =>
+    parseStringLit p0 rest (advancePos p c) (c :: acc)
 
 private def keywordOrLower (s : String) : TokKind :=
   match s with
@@ -323,9 +373,15 @@ private def keywordOrLower (s : String) : TokKind :=
   | "ffi" => .kwFfi
   | "module" => .kwModule
   | "exposing" => .kwExposing
+  | "import" => .kwImport
+  | "as" => .kwAs
   | "data" => .kwData
   | "record" => .kwRecord
+  | "linear" => .kwLinear
   | "deriving" => .kwDeriving
+  | "partial" => .kwPartial
+  | "foreign" => .kwForeign
+  | "copy" => .kwCopy
   | "let" => .kwLet
   | "in" => .kwIn
   | "case" => .kwCase
@@ -408,10 +464,16 @@ private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
         lexLoop fuel' rest' p2 (Token.mk (.intLit val) { startPos := p, endPos := p2 } :: acc)
     | '\'' :: rest =>
       let p1 := advancePos p '\''
-      match parseCharLit rest p p1 with
+      match parseCharOrLifetime rest p p1 with
       | .error e => .error e
-      | .ok (ch, rest', p2) =>
-        lexLoop fuel' rest' p2 (Token.mk (.charLit ch) { startPos := p, endPos := p2 } :: acc)
+      | .ok (tokK, rest', p2) =>
+        lexLoop fuel' rest' p2 (Token.mk tokK { startPos := p, endPos := p2 } :: acc)
+    | '"' :: rest =>
+      let p1 := advancePos p '"'
+      match parseStringLit p rest p1 [] with
+      | .error e => .error e
+      | .ok (strVal, rest', p2) =>
+        lexLoop fuel' rest' p2 (Token.mk (.stringLit strVal) { startPos := p, endPos := p2 } :: acc)
     | c :: rest =>
       let p1 := advancePos p c
       match c with
@@ -419,10 +481,13 @@ private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
       | ')' => lexLoop fuel' rest p1 (Token.mk .rParen { startPos := p, endPos := p1 } :: acc)
       | '{' => lexLoop fuel' rest p1 (Token.mk .lBrace { startPos := p, endPos := p1 } :: acc)
       | '}' => lexLoop fuel' rest p1 (Token.mk .rBrace { startPos := p, endPos := p1 } :: acc)
+      | '[' => lexLoop fuel' rest p1 (Token.mk .lBracket { startPos := p, endPos := p1 } :: acc)
+      | ']' => lexLoop fuel' rest p1 (Token.mk .rBracket { startPos := p, endPos := p1 } :: acc)
       | ',' => lexLoop fuel' rest p1 (Token.mk .comma { startPos := p, endPos := p1 } :: acc)
       | ':' => lexLoop fuel' rest p1 (Token.mk .colon { startPos := p, endPos := p1 } :: acc)
       | '.' => lexLoop fuel' rest p1 (Token.mk .dot { startPos := p, endPos := p1 } :: acc)
       | '\\' => lexLoop fuel' rest p1 (Token.mk .backslash { startPos := p, endPos := p1 } :: acc)
+      | '&' => lexLoop fuel' rest p1 (Token.mk .amp { startPos := p, endPos := p1 } :: acc)
       | '=' => lexLoop fuel' rest p1 (Token.mk .eq { startPos := p, endPos := p1 } :: acc)
       | '|' => lexLoop fuel' rest p1 (Token.mk .pipe { startPos := p, endPos := p1 } :: acc)
       | '+' => lexLoop fuel' rest p1 (Token.mk .plus { startPos := p, endPos := p1 } :: acc)

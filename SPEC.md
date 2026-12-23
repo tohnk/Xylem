@@ -160,7 +160,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 | Layer | Header | Allowed Imports | Purity / Totality | Runtime Traps | Linear IO / `partial` | `foreign` FFI | Verification / Audit |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **1. `core`** | `core module` | `core` | Pure, total | **Forbidden** (upgraded to HOL VCs) | No | No | Separate Isar-HOL proofs (behavioral + trap-freedom) |
-| **2. `pure`** | `pure module` | `core`, `pure` | Pure, total | Allowed (immediate trap) | No | No | Code review + differential/snapshot tests |
+| **2. `pure`** | `pure module` | `core`, `pure` | Pure, total | Allowed (immediate trap) | No | No | Optional lightweight Isar-HOL safety proofs + code review + differential/snapshot tests |
 | **3. `shell`** | `shell module` | `core`, `pure`, `shell`, `ffi` | Effectful via linear tokens; `partial` allowed | Allowed (immediate trap) | Yes | No | Line-by-line IO/TOCTOU/domain-leak audit |
 | **4. `ffi`** | `ffi module` | *(none — strict leaf)* | Unsafe C/OS boundary | Trapping / validated at boundary | No | **Yes** | Adversarial line-by-line audit + sanitizers + diff tests |
 
@@ -224,6 +224,16 @@ Source (.xy)
 12. `opt -passes=verify` → `clang` (+ minimal C/OS runtime shim) → Native Binary
 ```
 
+### Compiler Verification & Internal Layering (Lean 4)
+The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture inside Lean 4:
+- **`Xylem/Core/` (Layer 1):** Pure, total executable compiler core (lexer, parser, 4-layer module graph, Maranget, HM typechecker, ownership/lifetime/linearity checker, totality checker, HOL/Isar kernel, Core IR, lowering, drop insertion, reference interpreter). Zero `sorry`, `admit`, `axiom`, `partial`, `unsafe`, `IO`, `panic!`, `unreachable!`, `@[extern]`.
+- **`Xylem/Pure/` (Layer 2):** Pure, total formatting and textual LLVM IR emission (`Diag`, `LlvmEmit`). Same purity/totality bans.
+- **`Xylem/Shell/` (Layer 3):** Thin CLI & `opt`/`clang` orchestration (`IO`, `partial` permitted; zero `unsafe`/`@[extern]`).
+- **`Xylem/Ffi/` (Layer 4):** Strict leaf for any Lean C FFI stubs (zero `Xylem.*` imports).
+- **`Xylem/Proofs/{Core,Pure}/` (Separate Proof Tree):** CompCert-style **extrinsic** Lean 4 proofs over `Xylem/Core/` (and optional structural/safety proofs over `Xylem/Pure/`). Enforced by `scripts/verify_layers.sh` to contain zero `sorry`/`admit`/`axiom`/`partial`/`unsafe`/`IO` and to never be imported by executable layers.
+- **Proof style:** Extrinsic proofs by default (keeping executable ASTs/IRs plain and non-indexed); intrinsic invariants are permitted situationally where they cleanly prevent invalid states without dependent-type transport friction (e.g., LCF-style opaque `Thm` constructors in the HOL kernel and Lean's required termination obligations).
+- **Explicit TCB:** Lean 4 kernel, `LlvmEmit` → `opt`/`clang`, and `runtime/xylem_rt.c` (validated via differential testing against `Xylem.Core.Eval`, `opt -passes=verify`, `ASan+UBSan`, and deterministic heap/FD leak checks).
+
 ### Core IR & Backend Engineering Invariants
 - **Explicitly typed ANF Core IR:** every subexpression has a concrete type; `|>`, nested record updates, and `deriving` are fully desugared; lifetimes are erased.
 - **Exhaustive compiler passes:** every Lean 4 IR traversal matches all AST/IR constructors explicitly (no catch-all `_ =>` wildcards that can silently drop new constructs).
@@ -238,7 +248,7 @@ Source (.xy)
 
 ## 7. Formal Verification (Layer 1 HOL & Isar)
 
-- **Separate proof files:** Layer 1 (`core`) specifications and proofs live in sibling Isar-style HOL files alongside `core` modules, keeping executable Xylem strictly Hindley–Milner.
+- **Separate proof files:** Layer 1 (`core`) specifications and proofs live in sibling Isar-style HOL files alongside `core` modules (mandatory trap-freedom VCs + behavioral proofs). Layer 2 (`pure`) modules may optionally have sibling proof files for lightweight structural/safety theorems (no mandatory trap-freedom VCs). Executable Xylem stays strictly Hindley–Milner.
 - **Built-in LCF-style HOL kernel:** implemented directly in Lean 4 (no external Isabelle bridge) so HOL semantics match Xylem natively:
   - Exact bounded `Int` with explicit trap preconditions (no silent `1 div 0 = 0`).
   - Finite-only `Float` axioms matching runtime finiteness checks.
@@ -267,5 +277,14 @@ Source (.xy)
   - Multi-module compilation with strict 4-layer (`core`/`pure`/`shell`/`ffi`) DAG & construct enforcement.
 - **Milestone 4 — Totality & Built-in HOL/Isar Verifier:**
   - Structural recursion + explicit `decreases` checker for Layers 1 & 2.
-  - Layer 1 (`core`) HOL exporter and automatic trap-freedom VC generator.
-  - Small LCF-style HOL kernel and Isar proof checker in Lean 4 verifying `core` modules end-to-end.
+  - Layer 1 (`core`) HOL exporter and automatic trap-freedom VC generator (plus optional lightweight safety proofs on Layer 2 `pure` modules).
+  - Small LCF-style HOL kernel and Isar proof checker in Lean 4 verifying `core` modules end-to-end (written in proof-friendly pure recursive style ready for Milestone 5 verification).
+- **Milestone 5 — Verified Compiler Core (CompCert-Style Lean 4 Proofs):**
+  - Extrinsic Lean 4 soundness and semantic-preservation theorems in `Xylem/Proofs/` covering the frozen v1 compiler pipeline up to Core IR and the HOL kernel:
+    - `ModuleGraph` 4-layer DAG, strict-leaf, and topological-order soundness.
+    - `Maranget` exhaustiveness soundness (no well-typed fallthrough).
+    - `TypeCheck` unifier and Core IR type preservation (`Eval` never hits `.internalError`).
+    - `Ownership` soundness (move-once, no escaping local borrows, exact-once linear discharge).
+    - `DropReuse` semantic preservation under `Eval` + heap-balance (no leak / no double-free).
+    - `Lower` semantic preservation (`TModule → CoreProgram`).
+    - `HolKernel` soundness & VC-implies-trap-freedom theorem, plus optional Layer 2 (`Pure`) structural invariants (`Diag`, `LlvmEmit`).

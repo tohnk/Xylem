@@ -77,20 +77,37 @@ Every failure mode belongs to the highest tier it can statically inhabit:
      simpler than or independent of the implementation.
   2. **`pure` (Layer 2 — Spec-Light Pure Logic):** Pure, total, zero IO/FFI, with immediate runtime
      traps for unproved ops. Imports `core` and `pure`. Holds pure formatting, help text, and
-     wire-contract tables where formal behavioral theorems would be tautological.
+     wire-contract tables where full behavioral specs would be tautological; may optionally carry
+     separate lightweight structural/safety proofs (e.g., display safety, unique keys, encoder
+     infallibility) without mandatory trap-freedom VCs.
   3. **`shell` (Layer 3 — Thin IO Orchestration):** Allows `partial` recursion and linear IO
      capabilities; forbids `foreign` declarations. Imports `core`, `pure`, `shell`, and `ffi`.
   4. **`ffi` (Layer 4 — Minimal C/OS FFI):** Strict leaf layer (imports nothing; importable only
      by `shell`). Only layer allowed `foreign` declarations and tiny C/OS shims; validates
      external data at the boundary.
 - **Formal verification & trap upgrading.** Specifications and proofs live in **separate Isar-style
-  HOL files** beside Layer 1 `core` modules, verified by Xylem's own small LCF-style HOL kernel
-  (avoiding Isabelle's silent partiality and UTF-8 warts, with SMT/ATP automation planned later).
-  Potentially trapping operations in `core` automatically generate proof obligations checked
-  against preconditions—upgrading runtime traps into compile-time guarantees with no escape hatch.
-- **Implementation & backend.** Implemented in **Lean 4**, emitting **textual LLVM IR (`.ll`)**
-  validated and compiled via `opt`/`clang` against a minimal C/OS runtime shim—delivering native
-  performance, hardware overflow traps, and `noalias` optimization without C++ `libLLVM` bindings.
+  HOL files** beside Layer 1 `core` modules (mandatory trap-freedom VCs and behavioral proofs) and
+  optionally beside Layer 2 `pure` modules (lightweight structural/safety properties only),
+  verified by Xylem's own small LCF-style HOL kernel (avoiding Isabelle's silent partiality and
+  UTF-8 warts, with SMT/ATP automation planned later). Potentially trapping operations in `core`
+  automatically generate proof obligations checked against preconditions—upgrading runtime traps
+  into compile-time guarantees with no escape hatch.
+- **Verified compiler core & backend.** Implemented and **formally verified in Lean 4**
+  (CompCert-style extrinsic soundness and semantic-preservation theorems across the compiler's
+  Core pipeline up to Core IR and the built-in LCF HOL kernel):
+  - **Extrinsic proofs by default:** executable ASTs, IRs, and passes remain plain, non-indexed
+    data structures to avoid dependent-type transport complexity, using intrinsic invariants only
+    situationally where they cleanly eliminate invalid states (such as LCF-style opaque `Thm`
+    constructors in the HOL kernel and Lean's required termination obligations).
+  - **Separate proof modules (dogfooding):** compiler theorems live in dedicated `Xylem/Proofs/`
+    files separated from executable `Xylem/Core/` and `Xylem/Pure/` code and are never imported by
+    executable layers.
+  - **Explicit TCB & LLVM backend:** emits **textual LLVM IR (`.ll`)** validated and compiled via
+    `opt`/`clang` against a minimal C/OS runtime shim—delivering native performance, hardware
+    overflow traps, and `noalias` optimization without C++ `libLLVM` bindings. The trusted
+    computing base outside Lean proofs (`LlvmEmit` → `opt`/`clang` and `runtime/xylem_rt.c`) is
+    continuously cross-checked via differential testing against the Lean Core IR reference
+    interpreter, `ASan+UBSan`, and leak checks.
 
 ---
 

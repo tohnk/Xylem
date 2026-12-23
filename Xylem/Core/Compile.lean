@@ -99,7 +99,10 @@ def exportModulesToHol (sources : List (String × String)) : Except CompileError
   | none =>
     throw { file := "<input>", span := Span.point { offset := 0, line := 1, col := 1 }, message := "no modules to export to HOL" }
   | some tm =>
-    return exportModuleToHol tm []
+    match exportModuleToHol tm [] with
+    | .ok exp => return exp
+    | .error msg =>
+      throw { file := tm.file, span := Span.point { offset := 0, line := 1, col := 1 }, message := msg }
 
 private def extractProofHeaderName (proofSrc : String) : Option String :=
   let lines := proofSrc.splitOn "\n"

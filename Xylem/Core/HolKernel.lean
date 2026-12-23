@@ -30,7 +30,32 @@ inductive HolTy where
   | adt (name : String) (args : List HolTy)
   | arrow (dom cod : HolTy)
   | tvar (name : String)
-  deriving Repr, BEq
+  deriving Repr
+
+mutual
+  def HolTy.beq : HolTy -> HolTy -> Bool
+    | .bool, .bool => true
+    | .int, .int => true
+    | .byte, .byte => true
+    | .float, .float => true
+    | .char, .char => true
+    | .string, .string => true
+    | .unit, .unit => true
+    | .array a, .array b => HolTy.beq a b
+    | .arena a, .arena b => HolTy.beq a b
+    | .tuple as, .tuple bs => HolTy.beqList as bs
+    | .adt na as, .adt nb bs => na == nb && HolTy.beqList as bs
+    | .arrow d1 c1, .arrow d2 c2 => HolTy.beq d1 d2 && HolTy.beq c1 c2
+    | .tvar n1, .tvar n2 => n1 == n2
+    | _, _ => false
+
+  def HolTy.beqList : List HolTy -> List HolTy -> Bool
+    | [], [] => true
+    | a :: as, b :: bs => HolTy.beq a b && HolTy.beqList as bs
+    | _, _ => false
+end
+
+instance : BEq HolTy := ⟨HolTy.beq⟩
 
 def HolTy.render : HolTy -> String :=
   let rec go (fuel : Nat) (t : HolTy) : String :=
@@ -93,8 +118,11 @@ def HolTerm.neq (a b : HolTerm) : HolTerm := .not (.eq a b)
 def HolTerm.inI64 (t : HolTerm) : HolTerm :=
   .and (.le (.intLit i64Min) t) (.le t (.intLit i64Max))
 
+def HolTerm.byteToInt (t : HolTerm) : HolTerm :=
+  .app (.const "Byte.toInt" (.arrow .byte .int)) t
+
 def HolTerm.inByte (t : HolTerm) : HolTerm :=
-  .and (.le (.intLit 0) t) (.le t (.intLit 255))
+  .and (.le (.intLit 0) (.byteToInt t)) (.le (.byteToInt t) (.intLit 255))
 
 def HolTerm.isFinite (t : HolTerm) : HolTerm :=
   .app (.const "Float.isFinite" (.arrow .float .bool)) t
@@ -591,15 +619,22 @@ def Thm.defUnfold (thy : HolTheory) (fnName : String) (args : List HolTerm) : Ex
     if args.length != defn.params.length then
       .error s!"Thm.defUnfold: `{fnName}` expects {defn.params.length} arg(s), got {args.length}"
     else
-      let tysOk := (defn.params.zip args).all (fun ((_, pty), a) => holTermTy? 128 a == some pty)
-      if !tysOk then
-        .error s!"Thm.defUnfold: argument type mismatch unfolding `{fnName}`"
+      let paramNames := defn.params.map Prod.fst
+      let closedBody := (freeVarNames 128 defn.body).all (fun v => paramNames.contains v)
+      if !closedBody then
+        .error s!"Thm.defUnfold: definition `{fnName}` body has unbound free variable(s)"
+      else if holTermTy? 128 defn.body != some defn.retTy then
+        .error s!"Thm.defUnfold: definition `{fnName}` body type does not match return type"
       else
-        let fnTy := defn.params.foldr (fun (_, pty) acc => HolTy.arrow pty acc) defn.retTy
-        let lhs := HolTerm.mkAppChain (.const fnName fnTy) args
-        let bindings := (defn.params.map Prod.fst).zip args
-        let rhs := substMany bindings defn.body
-        .ok (Thm.mk [] (.eq lhs rhs))
+        let tysOk := (defn.params.zip args).all (fun ((_, pty), a) => holTermTy? 128 a == some pty)
+        if !tysOk then
+          .error s!"Thm.defUnfold: argument type mismatch unfolding `{fnName}`"
+        else
+          let fnTy := defn.params.foldr (fun (_, pty) acc => HolTy.arrow pty acc) defn.retTy
+          let lhs := HolTerm.mkAppChain (.const fnName fnTy) args
+          let bindings := paramNames.zip args
+          let rhs := substMany bindings defn.body
+          .ok (Thm.mk [] (.eq lhs rhs))
 
 /-- Beta reduction `((\v : T. body) arg) = body[v := arg]`. -/
 def Thm.beta (v : String) (vty : HolTy) (body arg : HolTerm) : Except String Thm :=
@@ -734,8 +769,16 @@ def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
         | none => .error s!"Thm.adtInduction: missing induction branch for constructor `{cdef.name}`"
         | some (_, argVars, brThm) =>
           let instFieldTys := cdef.fieldTys.map (substHolTy 32 tyEnv)
+          let argNames := argVars.map Prod.fst
+          let hasDupArgs :=
+            let rec checkDup (seen : List String) : List String -> Bool
+              | [] => false
+              | x :: xs => if seen.contains x then true else checkDup (x :: seen) xs
+            checkDup [] argNames
           if argVars.length != instFieldTys.length then
             .error s!"Thm.adtInduction: branch `{cdef.name}` expects {instFieldTys.length} field(s), got {argVars.length}"
+          else if hasDupArgs then
+            .error s!"Thm.adtInduction: branch `{cdef.name}` has duplicate constructor variable name"
           else if !(argVars.zip instFieldTys).all (fun ((_, vt), ft) => vt == ft) then
             .error s!"Thm.adtInduction: branch `{cdef.name}` field types do not match constructor signature"
           else if argVars.any (fun (an, _) => outerHyps.any (fun h => (freeVarNames 128 h).contains an)) then

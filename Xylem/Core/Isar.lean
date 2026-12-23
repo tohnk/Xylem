@@ -374,8 +374,16 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
                   let cTy := cdef.fieldTys.foldr (fun pt acc => .arrow pt acc) (.adt adt.name [])
                   .ok (.const name cTy, s.advance)
               | none =>
-                -- Built-in HOL predicate/function heads
-                .ok (.const name (.tvar "_builtin"), s.advance)
+                -- Built-in HOL predicate/function heads (explicit allowlist â€” reject unknown identifiers!)
+                let builtinHeads :=
+                  ["inI64", "inByte", "Byte.toInt", "isFinite", "Float.isFinite",
+                   "Float.le", "Float.lt", "Float.add", "Float.sub", "Float.mul", "Float.div",
+                   "Float.neg", "Float.abs", "Float.sqrt", "Float.fromInt",
+                   "Array.length", "Arena.len", "String.length"]
+                if builtinHeads.contains name then
+                  .ok (.const name (.tvar "_builtin"), s.advance)
+                else
+                  .error { file := s.file, line := s.peek.line, message := s!"unknown identifier `{name}`" }
         | _ => .error { file := s.file, line := s.peek.line, message := "expected HOL term" }
 
       let parseApp (s : IPState) : Except VerifyError (HolTerm Ã— IPState) := do
@@ -391,9 +399,12 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
             else .ok (argsAcc.reverse, curS)
         let (args, s2) <- loopApp 16 s1 []
         match head, args with
+        | .const name (.tvar "_builtin"), [] =>
+          .error { file := s.file, line := s.peek.line, message := s!"built-in HOL operator `{name}` requires arguments" }
         | _, [] => return (head, s2)
         | .const "inI64" _, [a] => return (HolTerm.inI64 a, s2)
         | .const "inByte" _, [a] => return (HolTerm.inByte a, s2)
+        | .const "Byte.toInt" _, [a] => return (HolTerm.byteToInt a, s2)
         | .const "isFinite" _, [a] | .const "Float.isFinite" _, [a] => return (HolTerm.isFinite a, s2)
         | .const "Float.le" _, [a, b] => return (HolTerm.floatLe a b, s2)
         | .const "Float.lt" _, [a, b] => return (HolTerm.floatLt a b, s2)
@@ -412,6 +423,8 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
           let ety := match holTermTy? 32 a with | some (.arena e) => e | _ => .int
           return (HolTerm.arnLen ety a, s2)
         | .const "String.length" _, [a] => return (HolTerm.strLen a, s2)
+        | .const name (.tvar "_builtin"), _ =>
+          .error { file := s.file, line := s.peek.line, message := s!"wrong arity for built-in HOL operator `{name}`" }
         | .const cname _, cargs =>
           match lookupCtorInTheory thy cname with
           | some (adt, _) => return (.ctorApp adt.name cname cargs (.adt adt.name []), s2)
@@ -819,7 +832,10 @@ structure VerifiedModuleReport where
 def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String) :
     Except VerifyError VerifiedModuleReport := do
   -- First pass: export theory (without preconditions yet) so parser knows all types/functions/ctors.
-  let baseExport := exportModuleToHol tm []
+  let baseExport <-
+    match exportModuleToHol tm [] with
+    | .ok exp => .ok exp
+    | .error msg => .error { file := tm.file, line := 1, message := msg }
   let isar <- parseIsarFile proofFile baseExport.theory proofSrc
   if isar.moduleName != tm.name then
     throw { file := proofFile, line := 1
@@ -830,24 +846,46 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
     isar.decls.foldlM (fun (acc : List FnPrecond) d =>
       match d with
       | .requiresDecl fnName params prop ln =>
-        match baseExport.theory.findDef fnName with
-        | none =>
-          .error { file := proofFile, line := ln, message := s!"`requires` refers to unknown function `{fnName}`" }
-        | some fnDef =>
-          if params.length != fnDef.params.length then
-            .error { file := proofFile, line := ln
-                   , message := s!"`requires {fnName}` has {params.length} parameter(s), expected {fnDef.params.length}" }
-          else if !(params.zip fnDef.params).all (fun ((_, t1), (_, t2)) => t1 == t2) then
-            .error { file := proofFile, line := ln
-                   , message := s!"`requires {fnName}` parameter types do not match `{fnName}`'s signature" }
-          else if holTermTy? 128 prop != some .bool then
-            .error { file := proofFile, line := ln
-                   , message := s!"`requires {fnName}` precondition must have type Bool" }
-          else .ok (acc ++ [{ fnName := fnName, params := params, prop := prop }])
+        if acc.any (fun p => p.fnName == fnName) then
+          .error { file := proofFile, line := ln, message := s!"duplicate `requires` declaration for function `{fnName}`" }
+        else
+          match baseExport.theory.findDef fnName with
+          | none =>
+            .error { file := proofFile, line := ln, message := s!"`requires` refers to unknown function `{fnName}`" }
+          | some fnDef =>
+            let paramNames := params.map Prod.fst
+            let hasDup := paramNames.foldl (fun (st : Bool Ã— List String) x =>
+              let (dup, seen) := st
+              if seen.contains x then (true, seen) else (dup, x :: seen)) (false, []) |>.1
+            if hasDup then
+              .error { file := proofFile, line := ln
+                     , message := s!"`requires {fnName}` has duplicate parameter names" }
+            else if params.length != fnDef.params.length then
+              .error { file := proofFile, line := ln
+                     , message := s!"`requires {fnName}` has {params.length} parameter(s), expected {fnDef.params.length}" }
+            else if !(params.zip fnDef.params).all (fun ((_, t1), (_, t2)) => t1 == t2) then
+              .error { file := proofFile, line := ln
+                     , message := s!"`requires {fnName}` parameter types do not match `{fnName}`'s signature" }
+            else if holTermTy? 128 prop != some .bool then
+              .error { file := proofFile, line := ln
+                     , message := s!"`requires {fnName}` precondition must have type Bool" }
+            else
+              match freeVarNamesChecked 512 prop with
+              | .error msg => .error { file := proofFile, line := ln, message := msg }
+              | .ok fvs =>
+                match fvs.find? (fun v => !paramNames.contains v) with
+                | some badV =>
+                  .error { file := proofFile, line := ln
+                         , message := s!"`requires {fnName}` contains unbound variable `{badV}`" }
+                | none =>
+                  .ok (acc ++ [{ fnName := fnName, params := params, prop := prop }])
       | _ => .ok acc) []
 
   -- Second pass: export with validated preconditions to produce ALL VCs (trap + decreases + call-site preconds).
-  let fullExport := exportModuleToHol tm preconds
+  let fullExport <-
+    match exportModuleToHol tm preconds with
+    | .ok exp => .ok exp
+    | .error msg => .error { file := tm.file, line := 1, message := msg }
   let thy := fullExport.theory
 
   -- Execute all explicit `obligation`, `discharge_all`, and `theorem` proofs through the LCF kernel!

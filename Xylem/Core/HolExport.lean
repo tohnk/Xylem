@@ -4,18 +4,20 @@ import Xylem.Core.HolKernel
 namespace Xylem.Core
 
 /-!
-Layer 1 (`core`) & Layer 2 (`pure`) HOL Exporter and Automatic Trap-Freedom / Termination /
-Precondition Verification Condition (VC) Generator (SPEC.md Sections 1, 5.3, 7).
+Layer 1 (`core`) & Layer 2 (`pure`) Fail-Closed HOL Exporter and Automatic Trap-Freedom /
+Termination / Precondition Verification Condition (VC) Generator (SPEC.md Sections 1, 5.3, 7).
 - Pure, total, proof-friendly Lean 4 (zero `Id.run`, zero `let mut`, zero `partial`).
+- **Fail-closed:** Every unsupported pattern form, fuel exhaustion, unbound free variable,
+  first-class trapping builtin, first-class `requires`/`decreases` function, or unverified
+  external call returns an explicit `.error` rather than silently mistranslating or dropping VCs.
 - Completely erases read-only lifetimes (`&'a T` → `T`), `&expr` → `expr`, and `copy expr` → `expr`.
-- Exports all ADTs, records, and pure functional definitions into `HolTheory`.
-- For `core` modules, automatically emits a closed HOL `ProofObligation` for EVERY potentially
-  trapping operation (Int overflow, Euclidean div/mod zero & `i64Min / -1`, Byte overflow,
-  Float finiteness, Array/Arena/String bounds), every `decreases` recursive call, and every
-  call-site `requires` precondition—exposing `case`/guard AND short-circuit `&&`/`||` LHS
-  assumptions automatically.
-- For `pure` modules, exports `HolTheory` cleanly with zero mandatory trap VCs so optional
-  lightweight structural/safety theorems can be proved in sibling `.hol` files.
+- Expands ADT `case` catch-all wildcards/variables across all remaining constructors into exact
+  `.matchCtor` terms; translates flat tuple/record destructuring cleanly into `.matchCtor`.
+- Properly shadows and alpha-renames inner binders (`case`, `lambda`, `let` destructuring) against
+  all active outer variables so outer substitutions and path hypotheses can NEVER capture inner
+  variables.
+- Universally quantifies every VC over both function parameters and inner binders (`case`/`lambda`/
+  destructured `let`), closing every emitted `ProofObligation`.
 -/
 
 structure FnPrecond where
@@ -39,510 +41,1135 @@ structure HolModuleExport where
   obligations : List ProofObligation
   deriving Repr
 
-private def stripCanonPrefix (canon : String) : String :=
+/-- Exhaustive classification of whether a `BuiltinOp` can trap at runtime. -/
+def BuiltinOp.canTrap : BuiltinOp -> Bool
+  | .floatAdd | .floatSub | .floatMul | .floatDiv
+  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt
+  | .byteAdd | .byteSub
+  | .intQuot | .intRem
+  | .stringByteAt
+  | .arrayGet | .arraySet | .arraySwap
+  | .arenaGet => true
+  | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare
+  | .byteFromInt | .byteToInt | .byteCompare
+  | .charFromInt | .charToInt | .charCompare
+  | .intCompare | .boolCompare | .unitCompare
+  | .stringLength | .stringAppend | .stringFromInt | .stringCompare | .stringFromUtf8
+  | .arrayLength | .arrayPush | .arrayAppend
+  | .arenaNew | .arenaAlloc | .arenaLen
+  | .consolePrint | .consolePrintInt
+  | .fileOpenWrite | .fileOpenRead | .fileWrite | .fileReadAll | .fileClose => false
+
+/-- Exhaustive expected argument arity for every `BuiltinOp`. -/
+def BuiltinOp.arity : BuiltinOp -> Nat
+  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt
+  | .byteFromInt | .byteToInt | .charFromInt | .charToInt
+  | .stringLength | .stringFromInt | .stringFromUtf8
+  | .arrayLength | .arenaNew | .arenaLen
+  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose => 1
+  | .floatAdd | .floatSub | .floatMul | .floatDiv
+  | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare
+  | .byteAdd | .byteSub | .byteCompare | .charCompare
+  | .intQuot | .intRem | .intCompare | .boolCompare | .unitCompare
+  | .stringAppend | .stringCompare | .stringByteAt
+  | .arrayGet | .arrayPush | .arrayAppend
+  | .arenaAlloc | .arenaGet
+  | .consolePrint | .consolePrintInt | .fileWrite => 2
+  | .arraySet | .arraySwap => 3
+
+def stripCanonPrefix (canon : String) : String :=
   match canon.splitOn "$" with
   | [_, rest] => rest
   | _ => canon
 
-/-- Translate an `InferTy` to a lifetime-erased `HolTy`. -/
-def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : HolTy :=
+/-- Substitute type parameter names in a `HolTy` (for instantiating polymorphic ADT fields). -/
+def substHolTyExport (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) : HolTy :=
   match fuel with
-  | 0 => .unit
+  | 0 => t
+  | fuel' + 1 =>
+    match t with
+    | .tvar n => match env.find? (fun (k, _) => k == n) with | some (_, ty) => ty | none => .tvar n
+    | .array e => .array (substHolTyExport fuel' env e)
+    | .arena e => .arena (substHolTyExport fuel' env e)
+    | .tuple es => .tuple (es.map (substHolTyExport fuel' env))
+    | .adt n args => .adt n (args.map (substHolTyExport fuel' env))
+    | .arrow a b => .arrow (substHolTyExport fuel' env a) (substHolTyExport fuel' env b)
+    | other => other
+
+/-- Translate an `InferTy` to a lifetime-erased `HolTy` (fail-closed on fuel exhaustion). -/
+def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
+  match fuel with
+  | 0 => .error "HOL export: type translation depth exceeded"
   | fuel' + 1 =>
     match applySubst s t with
-    | .int => .int
-    | .byte => .byte
-    | .float => .float
-    | .bool => .bool
-    | .char => .char
-    | .string => .string
-    | .unit => .unit
-    | .console => .adt "Console" []
-    | .file => .adt "File" []
-    | .array e => .array (inferTyToHol fuel' s e)
-    | .arena e => .arena (inferTyToHol fuel' s e)
+    | .int => .ok .int
+    | .byte => .ok .byte
+    | .float => .ok .float
+    | .bool => .ok .bool
+    | .char => .ok .char
+    | .string => .ok .string
+    | .unit => .ok .unit
+    | .console => .ok (.adt "Console" [])
+    | .file => .ok (.adt "File" [])
+    | .array e => do .ok (.array (<- inferTyToHol fuel' s e))
+    | .arena e => do .ok (.arena (<- inferTyToHol fuel' s e))
     | .borrow _ inner => inferTyToHol fuel' s inner -- Lifetimes erased completely!
-    | .tuple es => .tuple (es.map (inferTyToHol fuel' s))
-    | .con name _ args => .adt (stripCanonPrefix name) (args.map (inferTyToHol fuel' s))
-    | .fn ps ret =>
-      let r := inferTyToHol fuel' s ret
-      ps.foldr (fun p acc => .arrow (inferTyToHol fuel' s p) acc) r
-    | .tVar id => .tvar s!"a{id}"
+    | .tuple es => do
+      let hes <- es.mapM (inferTyToHol fuel' s)
+      .ok (.tuple hes)
+    | .con name _ args => do
+      let hargs <- args.mapM (inferTyToHol fuel' s)
+      .ok (.adt (stripCanonPrefix name) hargs)
+    | .fn ps ret => do
+      let r <- inferTyToHol fuel' s ret
+      let hps <- ps.mapM (inferTyToHol fuel' s)
+      .ok (hps.foldr (fun p acc => .arrow p acc) r)
+    | .tVar id => .ok (.tvar s!"a{id}")
 
-private def adtInfoToHol (adt : AdtInfo) : HolAdtDef :=
+/-- Fail-closed free variable collection on `HolTerm` (returns `.error` if fuel exhausted). -/
+def freeVarNamesChecked (fuel : Nat) (t : HolTerm) : Except String (List String) :=
+  match fuel with
+  | 0 => .error "HOL export: free-variable analysis depth exceeded"
+  | fuel' + 1 =>
+    let merge (a b : List String) : List String :=
+      b.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) a
+    match t with
+    | .var n _ => .ok [n]
+    | .const _ _ | .boolLit _ | .intLit _ | .strLit _ | .floatLit _ _ => .ok []
+    | .app f a | .eq f a | .and f a | .or f a | .imp f a
+    | .add f a | .sub f a | .mul f a | .ediv f a | .emod f a | .lt f a | .le f a => do
+      let ff <- freeVarNamesChecked fuel' f
+      let af <- freeVarNamesChecked fuel' a
+      .ok (merge ff af)
+    | .not a | .neg a => freeVarNamesChecked fuel' a
+    | .ite c t1 t2 => do
+      let cf <- freeVarNamesChecked fuel' c
+      let t1f <- freeVarNamesChecked fuel' t1
+      let t2f <- freeVarNamesChecked fuel' t2
+      .ok (merge (merge cf t1f) t2f)
+    | .lam v _ b | .forall v _ b | .exists v _ b => do
+      let bf <- freeVarNamesChecked fuel' b
+      .ok (bf.filter (· != v))
+    | .ctorApp _ _ args _ =>
+      args.foldlM (fun acc a => do
+        let af <- freeVarNamesChecked fuel' a
+        .ok (merge acc af)) []
+    | .matchCtor s _ arms _ => do
+      let sf <- freeVarNamesChecked fuel' s
+      arms.foldlM (fun acc (_, ps, b) => do
+        let pNames := ps.map Prod.fst
+        let bf <- freeVarNamesChecked fuel' b
+        .ok (merge acc (bf.filter (fun v => !pNames.contains v)))) sf
+
+private def adtInfoToHol (adt : AdtInfo) : Except String HolAdtDef := do
   let tvNames := adt.typeParams.map (fun id => s!"a{id}")
-  let ctors := adt.ctors.map fun ci =>
-    { name := ci.name
-    , fieldTys := ci.fieldTys.map (inferTyToHol 64 []) : HolCtorDef }
-  { name := adt.displayName, typeParams := tvNames, ctors := ctors }
+  let ctors <- adt.ctors.mapM fun ci => do
+    let fts <- ci.fieldTys.mapM (inferTyToHol 64 [])
+    .ok ({ name := ci.name, fieldTys := fts } : HolCtorDef)
+  .ok { name := adt.displayName, typeParams := tvNames, ctors := ctors }
 
-private def recordInfoToHol (r : RecordInfo) : HolAdtDef :=
+private def recordInfoToHol (r : RecordInfo) : Except String HolAdtDef := do
   let tvNames := r.typeParams.map (fun id => s!"a{id}")
-  let ctor : HolCtorDef :=
-    { name := r.displayName
-    , fieldTys := r.fields.map (fun (_, fty) => inferTyToHol 64 [] fty) }
-  { name := r.displayName, typeParams := tvNames, ctors := [ctor] }
+  let fts <- r.fields.mapM (fun (_, fty) => inferTyToHol 64 [] fty)
+  let ctor : HolCtorDef := { name := r.displayName, fieldTys := fts }
+  .ok { name := r.displayName, typeParams := tvNames, ctors := [ctor] }
 
-private def patParamInfo (s : Subst) (p : TPat) (ty : InferTy) (idx : Nat) : String × HolTy :=
-  let hty := inferTyToHol 64 s ty
-  match p with
-  | .var name _ _ => (name, hty)
-  | _ => (s!"_p{idx}", hty)
+def dropShadowed (names : List String) (env : List (String × HolTerm)) : List (String × HolTerm) :=
+  env.filter (fun (k, _) => !names.contains k)
+
+def freshBinder (base : String) (used : List String) : String :=
+  let rec go (fuel : Nat) (idx : Nat) : String :=
+    match fuel with
+    | 0 => s!"{base}_{idx}"
+    | fuel' + 1 =>
+      let cand := if idx == 0 then base else s!"{base}_{idx}"
+      if used.contains cand then go fuel' (idx + 1) else cand
+  go (used.length + 4) 0
+
+def paramTypeHypsFor (ps : List (String × HolTy)) : List HolTerm :=
+  ps.filterMap fun (pn, pt) =>
+    match pt with
+    | .int => some (HolTerm.inI64 (.var pn .int))
+    | .float => some (HolTerm.isFinite (.var pn .float))
+    | .byte => some (HolTerm.inByte (.var pn .byte))
+    | _ => none
 
 private def findFnDisplay (tm : TModule) (canonName : String) : String :=
   match tm.functions.find? (fun f => f.name == canonName) with
   | some f => f.displayName
   | none => stripCanonPrefix canonName
 
-/-- Translate a `TExpr` into a pure functional, lifetime-erased `HolTerm`. -/
-def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm)) (e : TExpr) : HolTerm :=
+private def findAdtByDisplay (tm : TModule) (disp : String) : Option AdtInfo :=
+  tm.adts.find? (fun a => a.displayName == disp)
+
+private def findRecordByCanonOrDisplay (tm : TModule) (name : String) : Option RecordInfo :=
+  let disp := stripCanonPrefix name
+  match tm.records.find? (fun r => r.name == name) with
+  | some r => some r
+  | none => tm.records.find? (fun r => r.displayName == disp)
+
+private def hasDupStrings (xs : List String) : Bool :=
+  let rec go (seen : List String) : List String -> Bool
+    | [] => false
+    | x :: rest => if seen.contains x then true else go (x :: seen) rest
+  go [] xs
+
+/-- Collect all variable names bound anywhere in a flat pattern (for initial `used` sets). -/
+private def collectFlatPatVarNames (p : TPat) : List String :=
+  match p with
+  | .var vn _ _ => [vn]
+  | .tuple subPats _ _ =>
+    subPats.foldl (fun acc sp => match sp with | .var vn _ _ => acc ++ [vn] | _ => acc) []
+  | .record _ _ fieldPats _ _ _ =>
+    fieldPats.foldl (fun acc (_, _, sp) => match sp with | .var vn _ _ => acc ++ [vn] | _ => acc) []
+  | _ => []
+
+/-- Extract flat `.var`/`.wild` sub-patterns; reject any nested pattern explicitly. -/
+private def extractFlatSubPats (s : Subst) (subPats : List TPat) :
+    Except String (List (Option String × HolTy)) :=
+  subPats.mapM fun sp =>
+    match sp with
+    | .var vn pty _ => do
+      let hty <- inferTyToHol 64 s pty
+      .ok (some vn, hty)
+    | .wild pty _ => do
+      let hty <- inferTyToHol 64 s pty
+      .ok (none, hty)
+    | _ => .error "HOL export: nested sub-patterns are not supported in verified HOL export"
+
+/-- Extract flat `.var`/`.wild` record field patterns in canonical `RecordInfo.fields` order. -/
+private def extractFlatRecordPats (tm : TModule) (tname : String) (recArgs : List InferTy)
+    (fieldPats : List (String × Nat × TPat)) :
+    Except String (RecordInfo × List (Option String × HolTy)) := do
+  let rinfo <-
+    match findRecordByCanonOrDisplay tm tname with
+    | some r => .ok r
+    | none => .error s!"HOL export: unknown record `{stripCanonPrefix tname}` in pattern"
+  if recArgs.length != rinfo.typeParams.length then
+    .error s!"HOL export: record `{rinfo.displayName}` type-argument arity mismatch"
+  else do
+    let hRecArgs <- recArgs.mapM (inferTyToHol 64 tm.subst)
+    let tyMap := (rinfo.typeParams.map (fun id => s!"a{id}")).zip hRecArgs
+    let entries <- rinfo.fields.mapM fun (fname, fty) => do
+      let rawTy <- inferTyToHol 64 [] fty
+      let instTy := substHolTyExport 32 tyMap rawTy
+      match fieldPats.find? (fun (fn, _, _) => fn == fname) with
+      | none => .ok (none, instTy)
+      | some (_, _, .var vn _ _) => .ok (some vn, instTy)
+      | some (_, _, .wild _ _) => .ok (none, instTy)
+      | some (_, _, _) =>
+        .error s!"HOL export: nested pattern on record field `{rinfo.displayName}.{fname}` is not supported"
+    .ok (rinfo, entries)
+
+/-- Allocate non-colliding HOL binder pairs `(holName, holTy)` and updated `env` for a flat
+    pattern list `(Option surfaceName × HolTy)`, shadowing all bound surface names out of `env`
+    and alpha-renaming any binder that collides with `avoid`. -/
+private def allocFlatBinders (entries : List (Option String × HolTy))
+    (env : List (String × HolTerm)) (avoid : List String) :
+    List (String × HolTy) × List (String × HolTerm) × List String :=
+  entries.foldl
+    (fun (acc : List (String × HolTy) × List (String × HolTerm) × List String) entry =>
+      let (ps, curEnv, used) := acc
+      match entry with
+      | (some vn, hty) =>
+        let hn := freshBinder vn used
+        let nextEnv := (vn, .var hn hty) :: dropShadowed [vn] curEnv
+        (ps ++ [(hn, hty)], nextEnv, hn :: used)
+      | (none, hty) =>
+        let hn := freshBinder "_w" used
+        (ps ++ [(hn, hty)], curEnv, hn :: used))
+    ([], env, avoid)
+
+/-- Validate that a guard list ends in `otherwise` (`cond = none`) and has no earlier `otherwise`. -/
+private def checkGuardsExhaustive (gs : List TGuardBranch) : Except String Unit :=
+  match gs.reverse with
+  | [] => .error "HOL export: empty guard block"
+  | last :: earlier =>
+    match last.cond with
+    | some _ => .error "HOL export: guard block must terminate with `otherwise`"
+    | none =>
+      if earlier.any (fun g => g.cond.isNone) then
+        .error "HOL export: `otherwise` guard may only appear as the final guard"
+      else .ok ()
+
+/-- Split ADT `case` arms into explicit unique `.ctor` arms plus an optional trailing
+    `.wild`/`.var` catch-all arm. Rejects duplicate ctors or misplaced non-ctor arms. -/
+private def splitAdtCaseArms (adtName : String) (arms : List TCaseArm) :
+    Except String (List (String × List TPat × TCaseArm) × Option TCaseArm) :=
+  let rec go (rem : List TCaseArm) (seenCtors : List String)
+      (ctorsAcc : List (String × List TPat × TCaseArm)) :
+      Except String (List (String × List TPat × TCaseArm) × Option TCaseArm) :=
+    match rem with
+    | [] => .ok (ctorsAcc, none)
+    | [last] =>
+      match last.pat with
+      | .ctor cname _ _ subPats _ _ =>
+        if seenCtors.contains cname then
+          .error s!"HOL export: duplicate constructor arm `{cname}` in `case`"
+        else .ok (ctorsAcc ++ [(cname, subPats, last)], none)
+      | .wild _ _ | .var _ _ _ => .ok (ctorsAcc, some last)
+      | _ => .error s!"HOL export: unsupported pattern in ADT `case` on `{adtName}`"
+    | arm :: rest =>
+      match arm.pat with
+      | .ctor cname _ _ subPats _ _ =>
+        if seenCtors.contains cname then
+          .error s!"HOL export: duplicate constructor arm `{cname}` in `case`"
+        else go rest (cname :: seenCtors) (ctorsAcc ++ [(cname, subPats, arm)])
+      | _ =>
+        .error s!"HOL export: non-constructor pattern before final arm in ADT `case` on `{adtName}`"
+  go arms [] []
+
+/-- Verify that a scalar `case` (`Bool`, `Int`, `Char`, `Unit`) is exhaustive on its own,
+    so `texprToHol` and `collectExprVCs` are fail-closed even standalone. -/
+private def checkScalarCaseExhaustive (hScrutTy : HolTy) (arms : List TCaseArm) :
+    Except String Unit :=
+  match arms.reverse with
+  | [] => .error "HOL export: empty scalar `case`"
+  | last :: _ =>
+    match last.pat with
+    | .wild _ _ | .var _ _ _ => .ok ()
+    | .unitLit _ =>
+      if hScrutTy == .unit then .ok ()
+      else .error "HOL export: unit pattern on non-Unit scrutinee"
+    | .boolLit _ _ =>
+      if hScrutTy == .bool then
+        let hasT := arms.any (fun a => match a.pat with | .boolLit true _ => true | _ => false)
+        let hasF := arms.any (fun a => match a.pat with | .boolLit false _ => true | _ => false)
+        if hasT && hasF then .ok ()
+        else .error "HOL export: non-exhaustive `Bool` `case` expression"
+      else .error "HOL export: Bool literal pattern on non-Bool scrutinee"
+    | _ =>
+      .error "HOL export: scalar `case` must terminate with a wildcard or variable arm (or cover both `True`/`False`)"
+
+/-- Translate a `TExpr` into a pure functional, lifetime-erased `HolTerm` (fail-closed!).
+    `used` tracks all active outer binder names so every newly introduced inner binder
+    is alpha-renamed fresh and can NEVER capture free variables inside `env`. -/
+def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
+    (used : List String) (e : TExpr) : Except String HolTerm :=
   match fuel with
-  | 0 => .const "_fuel" .unit
+  | 0 => .error "HOL export: expression translation depth exceeded"
   | fuel' + 1 =>
+    let translateGuards (gEnv : List (String × HolTerm)) (gUsed : List String)
+        (gs : List TGuardBranch) : Except String HolTerm := do
+      checkGuardsExhaustive gs
+      match gs.reverse with
+      | [] => .error "HOL export: empty guard block"
+      | last :: earlier => do
+        let lastH <- texprToHol fuel' tm gEnv gUsed last.body
+        earlier.foldlM (fun acc g => do
+          let bH <- texprToHol fuel' tm gEnv gUsed g.body
+          match g.cond with
+          | some c => do
+            let cH <- texprToHol fuel' tm gEnv gUsed c
+            .ok (.ite cH bH acc)
+          | none => .ok bH) lastH
+    let translateArmBody (armEnv : List (String × HolTerm)) (armUsed : List String)
+        (arm : TCaseArm) : Except String HolTerm :=
+      match arm.body with
+      | some b => texprToHol fuel' tm armEnv armUsed b
+      | none => translateGuards armEnv armUsed arm.guards
     match e with
-    | .intLit n _ => .intLit n
-    | .floatLit f _ => .floatLit (toString f) f
-    | .boolLit b _ => .boolLit b
-    | .charLit c _ => .intLit (Int.ofNat c.toNat)
-    | .stringLit str _ => .strLit str
-    | .unitLit _ => .const "()" .unit
+    | .intLit n _ => .ok (.intLit n)
+    | .floatLit f _ => .ok (.floatLit (toString f) f)
+    | .boolLit b _ => .ok (.boolLit b)
+    | .charLit c _ => .ok (.intLit (Int.ofNat c.toNat))
+    | .stringLit str _ => .ok (.strLit str)
+    | .unitLit _ => .ok (.const "()" .unit)
     | .localVar name ty _ =>
       match env.find? (fun (k, _) => k == name) with
-      | some (_, repl) => repl
-      | none => .var name (inferTyToHol 64 tm.subst ty)
-    | .topRef fnName _ ty _ =>
-      .const (findFnDisplay tm fnName) (inferTyToHol 64 tm.subst ty)
-    | .foreignRef fnName _ ty _ =>
-      .const (stripCanonPrefix fnName) (inferTyToHol 64 tm.subst ty)
-    | .builtinRef op _ ty _ =>
-      .const (toString (repr op)) (inferTyToHol 64 tm.subst ty)
-    | .derivedCompareRef tname _ ty _ =>
-      .const s!"{stripCanonPrefix tname}.compare" (inferTyToHol 64 tm.subst ty)
-    | .borrow target _ _ => texprToHol fuel' tm env target
-    | .copyExpr target _ _ _ => texprToHol fuel' tm env target
-    | .ctorVal cname tname _ args ty _ =>
-      .ctorApp (stripCanonPrefix tname) cname (args.map (texprToHol fuel' tm env)) (inferTyToHol 64 tm.subst ty)
-    | .tupleLit elems ty _ =>
-      .ctorApp "_Tuple" "_Tuple" (elems.map (texprToHol fuel' tm env)) (inferTyToHol 64 tm.subst ty)
-    | .arrayLit elems elemTy _ _ =>
-      let ety := inferTyToHol 64 tm.subst elemTy
-      .ctorApp "_Array" "_Array" (elems.map (texprToHol fuel' tm env)) (.array ety)
-    | .recordLit tname _ fields ty _ =>
+      | some (_, repl) => .ok repl
+      | none => do
+        let hty <- inferTyToHol 64 tm.subst ty
+        .ok (.var name hty)
+    | .topRef fnName _ ty _ => do
+      let hty <- inferTyToHol 64 tm.subst ty
+      .ok (.const (findFnDisplay tm fnName) hty)
+    | .foreignRef fnName _ _ _ =>
+      .error s!"HOL export: foreign function `{stripCanonPrefix fnName}` cannot appear in HOL export"
+    | .builtinRef op _ ty _ => do
+      if op.requiresShellLayer then
+        .error s!"HOL export: shell IO builtin `{repr op}` cannot appear in HOL export"
+      else do
+        let hty <- inferTyToHol 64 tm.subst ty
+        .ok (.const (toString (repr op)) hty)
+    | .derivedCompareRef tname _ ty _ => do
+      let hty <- inferTyToHol 64 tm.subst ty
+      .ok (.const s!"{stripCanonPrefix tname}.compare" hty)
+    | .borrow target _ _ => texprToHol fuel' tm env used target
+    | .copyExpr target _ _ _ => texprToHol fuel' tm env used target
+    | .ctorVal cname tname _ args ty _ => do
+      let hargs <- args.mapM (texprToHol fuel' tm env used)
+      let hty <- inferTyToHol 64 tm.subst ty
+      .ok (.ctorApp (stripCanonPrefix tname) cname hargs hty)
+    | .tupleLit elems ty _ => do
+      let helems <- elems.mapM (texprToHol fuel' tm env used)
+      let hty <- inferTyToHol 64 tm.subst ty
+      .ok (.ctorApp "_Tuple" "_Tuple" helems hty)
+    | .arrayLit elems elemTy _ _ => do
+      let helems <- elems.mapM (texprToHol fuel' tm env used)
+      let ety <- inferTyToHol 64 tm.subst elemTy
+      .ok (.ctorApp "_Array" "_Array" helems (.array ety))
+    | .recordLit tname _ fields ty _ => do
       let dn := stripCanonPrefix tname
-      .ctorApp dn dn (fields.map (fun (_, fe) => texprToHol fuel' tm env fe)) (inferTyToHol 64 tm.subst ty)
-    | .fieldAccess target _ recName _ fieldName _ ty _ =>
-      let tH := texprToHol fuel' tm env target
-      let fty := inferTyToHol 64 tm.subst ty
+      let hfs <- fields.mapM (fun (_, fe) => texprToHol fuel' tm env used fe)
+      let hty <- inferTyToHol 64 tm.subst ty
+      .ok (.ctorApp dn dn hfs hty)
+    | .fieldAccess target _ recName _ fieldName _ ty _ => do
+      let tH <- texprToHol fuel' tm env used target
+      let fty <- inferTyToHol 64 tm.subst ty
       let rty := match holTermTy? 64 tH with | some rt => rt | none => .adt (stripCanonPrefix recName) []
-      .app (.const s!"{stripCanonPrefix recName}.{fieldName}" (.arrow rty fty)) tH
-    | .recordUpdate base recName _ updates ty _ =>
-      let bH := texprToHol fuel' tm env base
-      let rty := inferTyToHol 64 tm.subst ty
-      updates.foldl (fun acc (steps, ve) =>
-        let vH := texprToHol fuel' tm env ve
+      .ok (.app (.const s!"{stripCanonPrefix recName}.{fieldName}" (.arrow rty fty)) tH)
+    | .recordUpdate base recName _ updates ty _ => do
+      let bH <- texprToHol fuel' tm env used base
+      let rty <- inferTyToHol 64 tm.subst ty
+      updates.foldlM (fun acc (steps, ve) => do
+        let vH <- texprToHol fuel' tm env used ve
         let pathStr := String.intercalate "." (steps.map (·.fieldName))
-        let vty := match holTermTy? 64 vH with | some vt => vt | none => .unit
-        .app (.app (.const s!"{stripCanonPrefix recName}.set_{pathStr}" (.arrow rty (.arrow vty rty))) acc) vH) bH
-    | .lambda params body _ _ =>
-      let hParams := (List.range params.length).zip params |>.map fun (i, (p, pty)) => patParamInfo tm.subst p pty i
-      let bH := texprToHol fuel' tm env body
-      hParams.foldr (fun (pn, pt) acc => .lam pn pt acc) bH
-    | .unary op arg _ _ =>
-      let aH := texprToHol fuel' tm env arg
+        let vty <-
+          match holTermTy? 64 vH with
+          | some vt => .ok vt
+          | none => .error s!"HOL export: ill-typed update value for `{stripCanonPrefix recName}.{pathStr}`"
+        .ok (.app (.app (.const s!"{stripCanonPrefix recName}.set_{pathStr}" (.arrow rty (.arrow vty rty))) acc) vH)) bH
+    | .lambda params body ty _ => do
+      -- Capture-avoiding parameter translation via foldlM + wrapper list (structural recursion on fuel).
+      let lamTy <- inferTyToHol 64 tm.subst ty
+      let bodyTy :=
+        let rec peel (n : Nat) (t : HolTy) : HolTy :=
+          match n, t with
+          | 0, _ => t
+          | n' + 1, .arrow _ r => peel n' r
+          | _, _ => t
+        peel params.length lamTy
+      let (wrapsRev, finalEnv, finalUsed) <-
+        ((List.range params.length).zip params).foldlM
+          (fun (acc : List (HolTerm -> HolTerm) × List (String × HolTerm) × List String) (idx, (p, pty)) => do
+            let (ws, curEnv, curUsed) := acc
+            let hty <- inferTyToHol 64 tm.subst pty
+            match p with
+            | .var vn _ _ =>
+              let hn := freshBinder vn curUsed
+              let nextEnv := (vn, .var hn hty) :: dropShadowed [vn] curEnv
+              let w : HolTerm -> HolTerm := fun inner => .lam hn hty inner
+              .ok (w :: ws, nextEnv, hn :: curUsed)
+            | .wild _ _ | .unitLit _ =>
+              let pn := freshBinder s!"_p{idx}" curUsed
+              let w : HolTerm -> HolTerm := fun inner => .lam pn hty inner
+              .ok (w :: ws, curEnv, pn :: curUsed)
+            | .tuple subPats _ _ => do
+              let entries <- extractFlatSubPats tm.subst subPats
+              let pn := freshBinder s!"_p{idx}" curUsed
+              let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+              let w : HolTerm -> HolTerm := fun inner =>
+                let innerTy := match holTermTy? 64 inner with | some t => t | none => bodyTy
+                .lam pn hty (.matchCtor (.var pn hty) "_Tuple" [("_Tuple", hps, inner)] innerTy)
+              .ok (w :: ws, nextEnv, nextUsed)
+            | .record tname rargs fieldPats _ _ _ => do
+              let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+              let pn := freshBinder s!"_p{idx}" curUsed
+              let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+              let w : HolTerm -> HolTerm := fun inner =>
+                let innerTy := match holTermTy? 64 inner with | some t => t | none => bodyTy
+                .lam pn hty (.matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, hps, inner)] innerTy)
+              .ok (w :: ws, nextEnv, nextUsed)
+            | _ => .error "HOL export: unsupported nested/literal lambda parameter pattern")
+          ([], env, used)
+      let bodyH <- texprToHol fuel' tm finalEnv finalUsed body
+      .ok (wrapsRev.foldl (fun acc w => w acc) bodyH)
+    | .unary op arg _ _ => do
+      let aH <- texprToHol fuel' tm env used arg
       match op with
-      | .neg => .neg aH
-      | .not => .not aH
-    | .binary op lhs rhs _ _ _ =>
-      let lH := texprToHol fuel' tm env lhs
-      let rH := texprToHol fuel' tm env rhs
+      | .neg => .ok (.neg aH)
+      | .not => .ok (.not aH)
+    | .binary op lhs rhs _ _ _ => do
+      let lH <- texprToHol fuel' tm env used lhs
+      let rH <- texprToHol fuel' tm env used rhs
       match op with
-      | .add => .add lH rH
-      | .sub => .sub lH rH
-      | .mul => .mul lH rH
-      | .div => .ediv lH rH
-      | .mod => .emod lH rH
-      | .eq => .eq lH rH
-      | .neq => .neq lH rH
-      | .lt => .lt lH rH
-      | .le => .le lH rH
-      | .gt => .gt lH rH
-      | .ge => .ge lH rH
-      | .and => .and lH rH
-      | .or => .or lH rH
-      | .pipe => .app rH lH
-    | .call callee args retTy _ =>
-      let argHs := args.map (texprToHol fuel' tm env)
-      let rty := inferTyToHol 64 tm.subst retTy
+      | .add => .ok (.add lH rH)
+      | .sub => .ok (.sub lH rH)
+      | .mul => .ok (.mul lH rH)
+      | .div => .ok (.ediv lH rH)
+      | .mod => .ok (.emod lH rH)
+      | .eq => .ok (.eq lH rH)
+      | .neq => .ok (.neq lH rH)
+      | .lt => .ok (.lt lH rH)
+      | .le => .ok (.le lH rH)
+      | .gt => .ok (.gt lH rH)
+      | .ge => .ok (.ge lH rH)
+      | .and => .ok (.and lH rH)
+      | .or => .ok (.or lH rH)
+      | .pipe => .error "HOL export: unexpected undesugared `|>` operator"
+    | .call callee args retTy _ => do
+      let argHs <- args.mapM (texprToHol fuel' tm env used)
+      let rty <- inferTyToHol 64 tm.subst retTy
       match callee with
       | .builtinRef op _ _ _ =>
-        match op, argHs with
-        | .floatAdd, [a, b] => .floatAdd a b
-        | .floatSub, [a, b] => .floatSub a b
-        | .floatMul, [a, b] => .floatMul a b
-        | .floatDiv, [a, b] => .floatDiv a b
-        | .floatNeg, [a] => .floatNeg a
-        | .floatAbs, [a] => .floatAbs a
-        | .floatSqrt, [a] => .floatSqrt a
-        | .floatFromInt, [a] => .floatFromInt a
-        | .floatLt, [a, b] => .floatLt a b
-        | .floatLe, [a, b] => .floatLe a b
-        | .floatGt, [a, b] => .floatLt b a
-        | .floatGe, [a, b] => .floatLe b a
-        | .intQuot, [a, b] => .app (.app (.const "Int.quot" (.arrow .int (.arrow .int .int))) a) b
-        | .intRem, [a, b] => .app (.app (.const "Int.rem" (.arrow .int (.arrow .int .int))) a) b
-        | .byteToInt, [a] => .app (.const "Byte.toInt" (.arrow .byte .int)) a
-        | .byteAdd, [a, b] => .add a b
-        | .byteSub, [a, b] => .sub a b
-        | .stringLength, [a] => .strLen a
-        | .stringByteAt, [a, b] => .app (.app (.const "String.byteAt" (.arrow .string (.arrow .int .byte))) a) b
-        | .arrayLength, [a] =>
-          let ety := match holTermTy? 64 a with | some (.array e) => e | _ => .int
-          .arrLen ety a
-        | .arrayGet, [a, i] =>
-          let ety := match holTermTy? 64 a with | some (.array e) => e | _ => rty
-          .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int ety))) a) i
-        | .arenaLen, [a] =>
-          let ety := match holTermTy? 64 a with | some (.arena e) => e | _ => .int
-          .arnLen ety a
-        | .arenaGet, [a, i] =>
-          let ety := match holTermTy? 64 a with | some (.arena e) => e | _ => rty
-          .app (.app (.const "Arena.get" (.arrow (.arena ety) (.arrow .int ety))) a) i
-        | _, _ =>
-          let cH := texprToHol fuel' tm env callee
-          HolTerm.mkAppChain cH argHs
-      | .topRef fnName _ fnTy _ =>
-        let hFnTy := inferTyToHol 64 tm.subst fnTy
-        HolTerm.mkAppChain (.const (findFnDisplay tm fnName) hFnTy) argHs
-      | _ =>
-        let cH := texprToHol fuel' tm env callee
-        HolTerm.mkAppChain cH argHs
-    | .letIn binds body _ _ =>
-      let env' := binds.foldl (fun curEnv b =>
-        let rH := texprToHol fuel' tm curEnv b.rhs
-        match b.pat with
-        | .var vn _ _ => (vn, rH) :: curEnv
-        | _ => curEnv) env
-      texprToHol fuel' tm env' body
-    | .caseGuards guards _ _ =>
-      match guards.reverse with
-      | [] => .const "_emptyGuard" .unit
-      | last :: earlier =>
-        let lastH := texprToHol fuel' tm env last.body
-        earlier.foldl (fun acc g =>
-          let bH := texprToHol fuel' tm env g.body
-          match g.cond with
-          | some c => .ite (texprToHol fuel' tm env c) bH acc
-          | none => bH) lastH
-    | .caseOf scrut scrutTy _ arms resTy _ =>
-      let sH := texprToHol fuel' tm env scrut
-      let hScrutTy := inferTyToHol 64 tm.subst scrutTy
-      let hResTy := inferTyToHol 64 tm.subst resTy
-      let armBodyHol (armEnv : List (String × HolTerm)) (arm : TCaseArm) : HolTerm :=
-        match arm.body with
-        | some b => texprToHol fuel' tm armEnv b
-        | none =>
-          match arm.guards.reverse with
-          | [] => .const "_emptyGuard" hResTy
-          | last :: earlier =>
-            let lastH := texprToHol fuel' tm armEnv last.body
-            earlier.foldl (fun acc g =>
-              let bH := texprToHol fuel' tm armEnv g.body
-              match g.cond with
-              | some c => .ite (texprToHol fuel' tm armEnv c) bH acc
-              | none => bH) lastH
-      -- If every arm is a flat constructor pattern on an ADT, emit native `.matchCtor`!
-      let isPureCtorMatch :=
+        if op.requiresShellLayer then
+          .error s!"HOL export: shell IO builtin `{repr op}` cannot appear in HOL export"
+        else if args.length != op.arity then
+          .error s!"HOL export: arity mismatch calling builtin `{repr op}`"
+        else
+          match op, argHs with
+          | .floatAdd, [a, b] => .ok (.floatAdd a b)
+          | .floatSub, [a, b] => .ok (.floatSub a b)
+          | .floatMul, [a, b] => .ok (.floatMul a b)
+          | .floatDiv, [a, b] => .ok (.floatDiv a b)
+          | .floatNeg, [a] => .ok (.floatNeg a)
+          | .floatAbs, [a] => .ok (.floatAbs a)
+          | .floatSqrt, [a] => .ok (.floatSqrt a)
+          | .floatFromInt, [a] => .ok (.floatFromInt a)
+          | .floatLt, [a, b] => .ok (.floatLt a b)
+          | .floatLe, [a, b] => .ok (.floatLe a b)
+          | .floatGt, [a, b] => .ok (.floatLt b a)
+          | .floatGe, [a, b] => .ok (.floatLe b a)
+          | .intQuot, [a, b] => .ok (.app (.app (.const "Int.quot" (.arrow .int (.arrow .int .int))) a) b)
+          | .intRem, [a, b] => .ok (.app (.app (.const "Int.rem" (.arrow .int (.arrow .int .int))) a) b)
+          | .byteToInt, [a] => .ok (.byteToInt a)
+          | .byteAdd, [a, b] => .ok (.app (.app (.const "Byte.add" (.arrow .byte (.arrow .byte .byte))) a) b)
+          | .byteSub, [a, b] => .ok (.app (.app (.const "Byte.sub" (.arrow .byte (.arrow .byte .byte))) a) b)
+          | .stringLength, [a] => .ok (.strLen a)
+          | .stringByteAt, [a, b] => .ok (.app (.app (.const "String.byteAt" (.arrow .string (.arrow .int .byte))) a) b)
+          | .arrayLength, [a] =>
+            let ety := match holTermTy? 64 a with | some (.array e) => e | _ => .int
+            .ok (.arrLen ety a)
+          | .arrayGet, [a, i] =>
+            let ety := match holTermTy? 64 a with | some (.array e) => e | _ => rty
+            .ok (.app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int ety))) a) i)
+          | .arenaLen, [a] =>
+            let ety := match holTermTy? 64 a with | some (.arena e) => e | _ => .int
+            .ok (.arnLen ety a)
+          | .arenaGet, [a, i] =>
+            let ety := match holTermTy? 64 a with | some (.arena e) => e | _ => rty
+            .ok (.app (.app (.const "Arena.get" (.arrow (.arena ety) (.arrow .int ety))) a) i)
+          | _, _ => do
+            let cH <- texprToHol fuel' tm env used callee
+            .ok (HolTerm.mkAppChain cH argHs)
+      | .topRef fnName _ fnTy _ => do
+        let hFnTy <- inferTyToHol 64 tm.subst fnTy
+        .ok (HolTerm.mkAppChain (.const (findFnDisplay tm fnName) hFnTy) argHs)
+      | _ => do
+        let cH <- texprToHol fuel' tm env used callee
+        .ok (HolTerm.mkAppChain cH argHs)
+    | .letIn binds body ty _ => do
+      let bodyTy <- inferTyToHol 64 tm.subst ty
+      let (wrapsRev, finalEnv, finalUsed) <-
+        binds.foldlM
+          (fun (acc : List (HolTerm -> HolTerm) × List (String × HolTerm) × List String) b => do
+            let (ws, curEnv, curUsed) := acc
+            let rH <- texprToHol fuel' tm curEnv curUsed b.rhs
+            match b.pat with
+            | .var vn _ _ =>
+              .ok (ws, (vn, rH) :: dropShadowed [vn] curEnv, curUsed)
+            | .wild _ _ | .unitLit _ =>
+              .ok (ws, curEnv, curUsed)
+            | .tuple subPats _ _ => do
+              let entries <- extractFlatSubPats tm.subst subPats
+              let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv curUsed
+              let w : HolTerm -> HolTerm := fun inner =>
+                .matchCtor rH "_Tuple" [("_Tuple", hps, inner)] bodyTy
+              .ok (w :: ws, nextEnv, nextUsed)
+            | .record tname rargs fieldPats _ _ _ => do
+              let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+              let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv curUsed
+              let w : HolTerm -> HolTerm := fun inner =>
+                .matchCtor rH rinfo.displayName [(rinfo.displayName, hps, inner)] bodyTy
+              .ok (w :: ws, nextEnv, nextUsed)
+            | _ => .error "HOL export: unsupported destructuring pattern in `let` binding")
+          ([], env, used)
+      let bodyH <- texprToHol fuel' tm finalEnv finalUsed body
+      .ok (wrapsRev.foldl (fun acc w => w acc) bodyH)
+    | .caseGuards guards _ _ => translateGuards env used guards
+    | .caseOf scrut scrutTy _ arms resTy _ => do
+      if arms.isEmpty then
+        .error "HOL export: empty `case` expression"
+      else do
+        let sH <- texprToHol fuel' tm env used scrut
+        let hScrutTy <- inferTyToHol 64 tm.subst scrutTy
+        let hResTy <- inferTyToHol 64 tm.subst resTy
+        -- Case 1: Single-arm irrefutable tuple or record destructuring `case`
+        match arms with
+        | [singleArm] =>
+          match singleArm.pat with
+          | .tuple subPats _ _ => do
+            let entries <- extractFlatSubPats tm.subst subPats
+            let (hps, armEnv, armUsed) := allocFlatBinders entries env used
+            let bH <- translateArmBody armEnv armUsed singleArm
+            return .matchCtor sH "_Tuple" [("_Tuple", hps, bH)] hResTy
+          | .record tname rargs fieldPats _ _ _ => do
+            let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+            let (hps, armEnv, armUsed) := allocFlatBinders entries env used
+            let bH <- translateArmBody armEnv armUsed singleArm
+            return .matchCtor sH rinfo.displayName [(rinfo.displayName, hps, bH)] hResTy
+          | _ => pure ()
+        | _ => pure ()
+        -- Case 2: ADT constructor match (with optional trailing wildcard/variable catch-all expanded over remaining ctors!)
         match hScrutTy with
-        | .adt _ _ =>
-          arms.all fun a =>
-            match a.pat with
-            | .ctor _ _ _ subPats _ _ =>
-              subPats.all (fun sp => match sp with | .var _ _ _ | .wild _ _ => true | _ => false)
-            | _ => false
-        | _ => false
-      if isPureCtorMatch then
-        let adtName := match hScrutTy with | .adt n _ => n | _ => ""
-        let hArms := arms.map fun arm =>
-          match arm.pat with
-          | .ctor cname _ _ subPats _ _ =>
-            let ps := (List.range subPats.length).zip subPats |>.map fun (i, sp) =>
-              match sp with
-              | .var vn pty _ => (vn, inferTyToHol 64 tm.subst pty)
-              | .wild pty _ => (s!"_w{i}", inferTyToHol 64 tm.subst pty)
-              | _ => (s!"_p{i}", .unit)
-            let pNames := ps.map Prod.fst
-            let armEnv := env.filter (fun (k, _) => !pNames.contains k)
-            (cname, ps, armBodyHol armEnv arm)
-          | _ => ("_", [], armBodyHol env arm)
-        .matchCtor sH adtName hArms hResTy
-      else
-        -- General `Bool`/`Int`/`Char`/wildcard `case`: fold arms into nested `ite`!
-        match arms.reverse with
-        | [] => .const "_emptyCase" hResTy
-        | last :: earlier =>
-          let bindArmEnv (arm : TCaseArm) : List (String × HolTerm) :=
-            match arm.pat with
-            | .var vn _ _ => (vn, sH) :: env
-            | _ => env
-          let lastH := armBodyHol (bindArmEnv last) last
-          earlier.foldl (fun acc arm =>
-            let aEnv := bindArmEnv arm
-            let bH := armBodyHol aEnv arm
-            match arm.pat with
-            | .boolLit true _ => .ite sH bH acc
-            | .boolLit false _ => .ite (.not sH) bH acc
-            | .intLit n _ => .ite (.eq sH (.intLit n)) bH acc
-            | .charLit c _ => .ite (.eq sH (.intLit (Int.ofNat c.toNat))) bH acc
-            | .wild _ _ | .var _ _ _ | .unitLit _ => bH
-            | _ => bH) lastH
+        | .adt adtName adtArgs =>
+          let isCtorOrCatchAll :=
+            arms.any (fun a => match a.pat with | .ctor _ _ _ _ _ _ => true | _ => false)
+          if isCtorOrCatchAll then
+            let adtInfo <-
+              match findAdtByDisplay tm adtName with
+              | some info => .ok info
+              | none => .error s!"HOL export: unknown ADT `{adtName}` in `case` expression"
+            if adtArgs.length != adtInfo.typeParams.length then
+              .error s!"HOL export: ADT `{adtName}` type-argument arity mismatch"
+            else do
+              let (ctorArms, catchAll?) <- splitAdtCaseArms adtName arms
+              let tyMap := (adtInfo.typeParams.map (fun id => s!"a{id}")).zip adtArgs
+              let hArms <- adtInfo.ctors.mapM fun cdef => do
+                let rawFieldTys <- cdef.fieldTys.mapM (inferTyToHol 64 [])
+                let instFieldTys := rawFieldTys.map (substHolTyExport 32 tyMap)
+                match ctorArms.find? (fun (cn, _, _) => cn == cdef.name) with
+                | some (_, subPats, arm) =>
+                  if subPats.length != instFieldTys.length then
+                    .error s!"HOL export: arity mismatch on constructor `{cdef.name}`"
+                  else do
+                    let entries <- extractFlatSubPats tm.subst subPats
+                    let typedEntries := (entries.zip instFieldTys).map fun ((on, _), it) => (on, it)
+                    let (hps, armEnv, armUsed) := allocFlatBinders typedEntries env used
+                    let bH <- translateArmBody armEnv armUsed arm
+                    .ok (cdef.name, hps, bH)
+                | none =>
+                  match catchAll? with
+                  | none =>
+                    .error s!"HOL export: non-exhaustive ADT `case` on `{adtName}` (missing `{cdef.name}`)"
+                  | some defArm =>
+                    let dummyEntries := instFieldTys.map (fun it => (none, it))
+                    let (hps, _, armUsed) := allocFlatBinders dummyEntries env used
+                    let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
+                    let defEnv :=
+                      match defArm.pat with
+                      | .var vn _ _ => (vn, ctorTerm) :: dropShadowed [vn] env
+                      | _ => env
+                    let bH <- translateArmBody defEnv armUsed defArm
+                    .ok (cdef.name, hps, bH)
+              return .matchCtor sH adtName hArms hResTy
+          else
+            match arms with
+            | [single] =>
+              match single.pat with
+              | .wild _ _ => translateArmBody env used single
+              | .var vn _ _ => translateArmBody ((vn, sH) :: dropShadowed [vn] env) used single
+              | _ => .error s!"HOL export: unsupported pattern on ADT `{adtName}`"
+            | _ => .error s!"HOL export: unsupported multi-arm non-constructor pattern on ADT `{adtName}`"
+        | _ =>
+          -- Case 3: Scalar `Bool`/`Int`/`Char`/`Unit` `case` (fail-closed exhaustiveness, ZERO silent fallback!)
+          checkScalarCaseExhaustive hScrutTy arms
+          match arms.reverse with
+          | [] => .error "HOL export: empty scalar `case`"
+          | last :: earlier => do
+            let lastEnv <-
+              match last.pat with
+              | .var vn _ _ => .ok ((vn, sH) :: dropShadowed [vn] env)
+              | .wild _ _ | .unitLit _ | .boolLit _ _ => .ok env
+              | _ => .error "HOL export: unsupported pattern in final arm of scalar `case`"
+            let lastH <- translateArmBody lastEnv used last
+            earlier.foldlM (fun acc arm => do
+              let bH <- translateArmBody env used arm
+              match arm.pat with
+              | .boolLit true _ => .ok (.ite sH bH acc)
+              | .boolLit false _ => .ok (.ite (.not sH) bH acc)
+              | .intLit n _ => .ok (.ite (.eq sH (.intLit n)) bH acc)
+              | .charLit c _ => .ok (.ite (.eq sH (.intLit (Int.ofNat c.toNat))) bH acc)
+              | _ => .error "HOL export: unsupported pattern before final arm in scalar `case`") lastH
 
-private structure RawVC where
+structure RawVC where
   kind : String
   span : Span
+  extraBinders : List (String × HolTy)
   hyps : List HolTerm
   prop : HolTerm
+  deriving Repr
 
 /-- Collect all trap-freedom, `decreases`, and call-site precondition VCs across a `TExpr`
-    in a Layer 1 `core` function, tracking exact path assumptions (`case`, guards, `&&`, `||`, `let`). -/
-private def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn)
-    (preconds : List FnPrecond) (env : List (String × HolTerm)) (pathHyps : List HolTerm)
-    (e : TExpr) : List RawVC :=
+    in a Layer 1 `core` function.
+    **Fail-closed & sound:**
+    - Rejects fuel exhaustion, first-class trapping builtins, first-class `requires`/`decreases`
+      functions, external imported function calls without verified contracts, `.foreignRef`,
+      and unsupported patterns.
+    - Alpha-renames all inner binders (`case`, `lambda`, destructured `let`) against `allBinders`
+      so outer substitutions and `pathHyps` can NEVER capture inner variables.
+    - Quantifies every emitted VC over `extraBinders` (`boundVars` beyond top-level params). -/
+def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn)
+    (preconds : List FnPrecond) (env : List (String × HolTerm))
+    (allBinders : List (String × HolTy)) (extraBinders : List (String × HolTy))
+    (pathHyps : List HolTerm) (e : TExpr) : Except String (List RawVC) :=
   match fuel with
-  | 0 => []
+  | 0 => .error "HOL VC generation: expression depth exceeded"
   | fuel' + 1 =>
-    let toH (sub : TExpr) : HolTerm := texprToHol 128 tm env sub
+    let usedNames := allBinders.map Prod.fst
+    let toH (sub : TExpr) : Except String HolTerm := texprToHol 128 tm env usedNames sub
     let mk (kind : String) (sp : Span) (prop : HolTerm) : RawVC :=
-      { kind := kind, span := sp, hyps := pathHyps, prop := prop }
-    let walkList (xs : List TExpr) : List RawVC :=
-      xs.foldl (fun acc x => acc ++ collectExprVCs fuel' tm caller preconds env pathHyps x) []
+      { kind := kind, span := sp, extraBinders := extraBinders, hyps := pathHyps, prop := prop }
+    let walkList (xs : List TExpr) : Except String (List RawVC) :=
+      xs.foldlM (fun acc x => do
+        let vs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps x
+        .ok (acc ++ vs)) []
+    let walkGuards (gEnv : List (String × HolTerm)) (gAll : List (String × HolTy))
+        (gExtra : List (String × HolTy)) (gHyps : List HolTerm) (gs : List TGuardBranch) :
+        Except String (List RawVC) := do
+      checkGuardsExhaustive gs
+      let gUsed := gAll.map Prod.fst
+      let (gVCs, _) <-
+        gs.foldlM
+          (fun (acc : List RawVC × List HolTerm) g => do
+            let (vcs, curHyps) := acc
+            match g.cond with
+            | none => do
+              let bVCs <- collectExprVCs fuel' tm caller preconds gEnv gAll gExtra curHyps g.body
+              .ok (vcs ++ bVCs, curHyps)
+            | some c => do
+              let cH <- texprToHol 128 tm gEnv gUsed c
+              let cVCs <- collectExprVCs fuel' tm caller preconds gEnv gAll gExtra curHyps c
+              let bVCs <- collectExprVCs fuel' tm caller preconds gEnv gAll gExtra (curHyps ++ [cH]) g.body
+              .ok (vcs ++ cVCs ++ bVCs, curHyps ++ [.not cH]))
+          ([], gHyps)
+      .ok gVCs
+    let walkArm (aEnv : List (String × HolTerm)) (aAll : List (String × HolTy))
+        (aExtra : List (String × HolTy)) (aHyps : List HolTerm) (arm : TCaseArm) :
+        Except String (List RawVC) :=
+      match arm.body with
+      | some b => collectExprVCs fuel' tm caller preconds aEnv aAll aExtra aHyps b
+      | none => walkGuards aEnv aAll aExtra aHyps arm.guards
     match e with
     | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .localVar _ _ _ | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _
-    | .derivedCompareRef _ _ _ _ => []
+    | .localVar _ _ _ | .derivedCompareRef _ _ _ _ => .ok []
+    | .foreignRef fnName _ _ _ =>
+      .error s!"HOL VC generation: foreign function `{stripCanonPrefix fnName}` is forbidden in Layer 1 `core`"
+    | .builtinRef op _ _ _ =>
+      if op.requiresShellLayer then
+        .error s!"HOL VC generation: shell IO builtin `{repr op}` is forbidden in Layer 1 `core`"
+      else if op.canTrap then
+        .error s!"HOL VC generation: trapping builtin `{repr op}` cannot be used as a first-class value in Layer 1 `core` (call it directly so its trap VC is checked)"
+      else .ok []
+    | .topRef fnName _ _ _ =>
+      match tm.functions.find? (fun f => f.name == fnName) with
+      | none =>
+        .error s!"HOL VC generation: first-class reference to imported function `{stripCanonPrefix fnName}` is not supported in Layer 1 `core`"
+      | some f =>
+        if preconds.any (fun p => p.fnName == f.displayName) then
+          .error s!"HOL VC generation: function `{f.displayName}` has a `requires` precondition and cannot be used as a first-class value in Layer 1 `core` (call it directly)"
+        else if f.decreases.isSome then
+          .error s!"HOL VC generation: function `{f.displayName}` has a `decreases` measure and cannot be used as a first-class value in Layer 1 `core` (call it directly)"
+        else .ok []
     | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => walkList args
     | .recordLit _ _ fs _ _ => walkList (fs.map Prod.snd)
     | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ =>
-      collectExprVCs fuel' tm caller preconds env pathHyps t
-    | .recordUpdate b _ _ us _ _ =>
-      collectExprVCs fuel' tm caller preconds env pathHyps b ++ walkList (us.map Prod.snd)
-    | .lambda _ body _ _ =>
-      collectExprVCs fuel' tm caller preconds env pathHyps body
-    | .unary op arg _ sp =>
-      let subVCs := collectExprVCs fuel' tm caller preconds env pathHyps arg
+      collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps t
+    | .recordUpdate b _ _ us _ _ => do
+      let bVCs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps b
+      let uVCs <- walkList (us.map Prod.snd)
+      .ok (bVCs ++ uVCs)
+    | .lambda params body _ _ => do
+      let (lEnv, lAll, lExtra, lHyps) <-
+        params.foldlM
+          (fun (acc : List (String × HolTerm) × List (String × HolTy) × List (String × HolTy) × List HolTerm) (p, pty) => do
+            let (curEnv, curAll, curExtra, curHyps) := acc
+            let hty <- inferTyToHol 64 tm.subst pty
+            let used := curAll.map Prod.fst
+            match p with
+            | .var vn _ _ =>
+              let hn := freshBinder vn used
+              let nextEnv := (vn, .var hn hty) :: dropShadowed [vn] curEnv
+              .ok (nextEnv, curAll ++ [(hn, hty)], curExtra ++ [(hn, hty)], curHyps ++ paramTypeHypsFor [(hn, hty)])
+            | .wild _ _ | .unitLit _ =>
+              .ok (curEnv, curAll, curExtra, curHyps)
+            | .tuple subPats _ _ => do
+              let entries <- extractFlatSubPats tm.subst subPats
+              let (hps, nextEnv, _) := allocFlatBinders entries curEnv used
+              .ok (nextEnv, curAll ++ hps, curExtra ++ hps, curHyps ++ paramTypeHypsFor hps)
+            | .record tname rargs fieldPats _ _ _ => do
+              let (_, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+              let (hps, nextEnv, _) := allocFlatBinders entries curEnv used
+              .ok (nextEnv, curAll ++ hps, curExtra ++ hps, curHyps ++ paramTypeHypsFor hps)
+            | _ => .error "HOL VC generation: unsupported lambda parameter pattern")
+          (env, allBinders, extraBinders, pathHyps)
+      collectExprVCs fuel' tm caller preconds lEnv lAll lExtra lHyps body
+    | .unary op arg _ sp => do
+      let subVCs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps arg
       match op with
-      | .neg => subVCs ++ [mk "int_overflow" sp (HolTerm.inI64 (.neg (toH arg)))]
-      | .not => subVCs
-    | .binary .and l r _ _ _ =>
-      -- Short-circuit `&&`: LHS condition is exposed as a path assumption on RHS VCs (SPEC.md Section 1)!
-      let lVCs := collectExprVCs fuel' tm caller preconds env pathHyps l
-      let rVCs := collectExprVCs fuel' tm caller preconds env (pathHyps ++ [toH l]) r
-      lVCs ++ rVCs
-    | .binary .or l r _ _ _ =>
-      -- Short-circuit `||`: negated LHS condition is exposed as a path assumption on RHS VCs!
-      let lVCs := collectExprVCs fuel' tm caller preconds env pathHyps l
-      let rVCs := collectExprVCs fuel' tm caller preconds env (pathHyps ++ [.not (toH l)]) r
-      lVCs ++ rVCs
-    | .binary op l r _ _ sp =>
-      let subVCs :=
-        collectExprVCs fuel' tm caller preconds env pathHyps l
-        ++ collectExprVCs fuel' tm caller preconds env pathHyps r
-      let lH := toH l
-      let rH := toH r
-      let here : List RawVC :=
+      | .neg => do
+        let aH <- toH arg
+        .ok (subVCs ++ [mk "int_overflow" sp (HolTerm.inI64 (.neg aH))])
+      | .not => .ok subVCs
+    | .binary .and l r _ _ _ => do
+      let lVCs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps l
+      let lH <- toH l
+      let rVCs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders (pathHyps ++ [lH]) r
+      .ok (lVCs ++ rVCs)
+    | .binary .or l r _ _ _ => do
+      let lVCs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps l
+      let lH <- toH l
+      let rVCs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders (pathHyps ++ [.not lH]) r
+      .ok (lVCs ++ rVCs)
+    | .binary op l r _ _ sp => do
+      let lVCs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps l
+      let rVCs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps r
+      let lH <- toH l
+      let rH <- toH r
+      let here <-
         match op with
-        | .add => [mk "int_overflow" sp (HolTerm.inI64 (.add lH rH))]
-        | .sub => [mk "int_overflow" sp (HolTerm.inI64 (.sub lH rH))]
-        | .mul => [mk "int_overflow" sp (HolTerm.inI64 (.mul lH rH))]
+        | .add => .ok [mk "int_overflow" sp (HolTerm.inI64 (.add lH rH))]
+        | .sub => .ok [mk "int_overflow" sp (HolTerm.inI64 (.sub lH rH))]
+        | .mul => .ok [mk "int_overflow" sp (HolTerm.inI64 (.mul lH rH))]
         | .div | .mod =>
-          [mk "div_by_zero" sp
+          .ok [mk "div_by_zero" sp
             (.and (.neq rH (.intLit 0))
               (.not (.and (.eq lH (.intLit i64Min)) (.eq rH (.intLit (-1))))))]
-        | .eq | .neq | .lt | .le | .gt | .ge | .and | .or | .pipe => []
-      subVCs ++ here
-    | .call callee args _ sp =>
-      let argVCs := walkList args
-      let argHs := args.map toH
-      let callVCs : List RawVC :=
+        | .eq | .neq | .lt | .le | .gt | .ge | .and | .or => .ok []
+        | .pipe => .error "HOL VC generation: unexpected undesugared `|>` operator"
+      .ok (lVCs ++ rVCs ++ here)
+    | .call callee args _ sp => do
+      let argVCs <- walkList args
+      let argHs <- args.mapM toH
+      let callVCs <-
         match callee with
         | .builtinRef op _ _ _ =>
-          match op, argHs with
-          | .intQuot, [a, b] | .intRem, [a, b] =>
-            [mk "div_by_zero" sp
-              (.and (.neq b (.intLit 0))
-                (.not (.and (.eq a (.intLit i64Min)) (.eq b (.intLit (-1))))))]
-          | .byteAdd, [a, b] =>
-            [mk "byte_overflow" sp (.le (.add a b) (.intLit 255))]
-          | .byteSub, [a, b] =>
-            [mk "byte_overflow" sp (.le b a)]
-          | .floatAdd, [a, b] => [mk "float_finite" sp (.isFinite (.floatAdd a b))]
-          | .floatSub, [a, b] => [mk "float_finite" sp (.isFinite (.floatSub a b))]
-          | .floatMul, [a, b] => [mk "float_finite" sp (.isFinite (.floatMul a b))]
-          | .floatDiv, [a, b] =>
-            [mk "float_finite" sp (.and (.neq b (.floatLit "0.0" 0.0)) (.isFinite (.floatDiv a b)))]
-          | .floatNeg, [a] => [mk "float_finite" sp (.isFinite (.floatNeg a))]
-          | .floatAbs, [a] => [mk "float_finite" sp (.isFinite (.floatAbs a))]
-          | .floatSqrt, [a] =>
-            [mk "float_finite" sp (.and (.floatLe (.floatLit "0.0" 0.0) a) (.isFinite (.floatSqrt a)))]
-          | .floatFromInt, [a] => [mk "float_finite" sp (.isFinite (.floatFromInt a))]
-          | .arrayGet, [arr, idx] | .arraySet, [arr, idx, _] =>
-            let ety := match holTermTy? 64 arr with | some (.array e) => e | _ => .int
-            [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.arrLen ety arr)))]
-          | .arraySwap, [arr, i, j] =>
-            let ety := match holTermTy? 64 arr with | some (.array e) => e | _ => .int
-            [mk "index_bounds" sp
-              (.and (.and (.le (.intLit 0) i) (.lt i (.arrLen ety arr)))
-                    (.and (.le (.intLit 0) j) (.lt j (.arrLen ety arr))))]
-          | .arenaGet, [arn, idx] =>
-            let ety := match holTermTy? 64 arn with | some (.arena e) => e | _ => .int
-            [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.arnLen ety arn)))]
-          | .stringByteAt, [str, idx] =>
-            [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.strLen str)))]
-          | _, _ => []
+          if op.requiresShellLayer then
+            .error s!"HOL VC generation: shell IO builtin `{repr op}` is forbidden in Layer 1 `core`"
+          else if args.length != op.arity then
+            .error s!"HOL VC generation: arity mismatch calling builtin `{repr op}`"
+          else
+            match op, argHs with
+            | .intQuot, [a, b] | .intRem, [a, b] =>
+              .ok [mk "div_by_zero" sp
+                (.and (.neq b (.intLit 0))
+                  (.not (.and (.eq a (.intLit i64Min)) (.eq b (.intLit (-1))))))]
+            | .byteAdd, [a, b] =>
+              .ok [mk "byte_overflow" sp (.le (.add (.byteToInt a) (.byteToInt b)) (.intLit 255))]
+            | .byteSub, [a, b] =>
+              .ok [mk "byte_overflow" sp (.le (.byteToInt b) (.byteToInt a))]
+            | .floatAdd, [a, b] => .ok [mk "float_finite" sp (.isFinite (.floatAdd a b))]
+            | .floatSub, [a, b] => .ok [mk "float_finite" sp (.isFinite (.floatSub a b))]
+            | .floatMul, [a, b] => .ok [mk "float_finite" sp (.isFinite (.floatMul a b))]
+            | .floatDiv, [a, b] =>
+              .ok [mk "float_finite" sp (.and (.neq b (.floatLit "0.0" 0.0)) (.isFinite (.floatDiv a b)))]
+            | .floatNeg, [a] => .ok [mk "float_finite" sp (.isFinite (.floatNeg a))]
+            | .floatAbs, [a] => .ok [mk "float_finite" sp (.isFinite (.floatAbs a))]
+            | .floatSqrt, [a] =>
+              .ok [mk "float_finite" sp (.and (.floatLe (.floatLit "0.0" 0.0) a) (.isFinite (.floatSqrt a)))]
+            | .floatFromInt, [a] => .ok [mk "float_finite" sp (.isFinite (.floatFromInt a))]
+            | .arrayGet, [arr, idx] | .arraySet, [arr, idx, _] =>
+              let ety := match holTermTy? 64 arr with | some (.array e) => e | _ => .int
+              .ok [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.arrLen ety arr)))]
+            | .arraySwap, [arr, i, j] =>
+              let ety := match holTermTy? 64 arr with | some (.array e) => e | _ => .int
+              .ok [mk "index_bounds" sp
+                (.and (.and (.le (.intLit 0) i) (.lt i (.arrLen ety arr)))
+                      (.and (.le (.intLit 0) j) (.lt j (.arrLen ety arr))))]
+            | .arenaGet, [arn, idx] =>
+              let ety := match holTermTy? 64 arn with | some (.arena e) => e | _ => .int
+              .ok [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.arnLen ety arn)))]
+            | .stringByteAt, [str, idx] =>
+              .ok [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.strLen str)))]
+            | op', _ =>
+              if op'.canTrap then
+                .error s!"HOL VC generation: unhandled trapping builtin `{repr op'}`"
+              else .ok []
         | .topRef fnName _ _ _ =>
-          let disp := findFnDisplay tm fnName
-          -- 1. Emit call-site precondition VC if callee has a `requires` contract!
-          let preVCs : List RawVC :=
-            match preconds.find? (fun p => p.fnName == disp) with
-            | none => []
-            | some pc =>
-              let bindings := (pc.params.map Prod.fst).zip argHs
-              [mk s!"precondition_{disp}" sp (substMany bindings pc.prop)]
-          -- 2. Emit `decreases` termination VC if caller & callee both carry `decreases` clauses!
-          let decVCs : List RawVC :=
-            match caller.decreases, tm.functions.find? (fun f => f.name == fnName) with
-            | some callerDec, some calleeFn =>
-              match calleeFn.decreases with
-              | none => []
-              | some calleeDec =>
-                let mCurr := texprToHol 128 tm env callerDec
-                let calleeParams :=
-                  (List.range calleeFn.params.length).zip calleeFn.params |>.map fun (i, (p, pty)) =>
-                    (patParamInfo tm.subst p pty i).1
-                let calleeEnv := calleeParams.zip argHs
-                let mCall := texprToHol 128 tm calleeEnv calleeDec
-                [mk "decreases" sp
-                  (.and (.le (.intLit 0) mCurr)
-                    (.and (.le (.intLit 0) mCall) (.lt mCall mCurr)))]
-            | _, _ => []
-          preVCs ++ decVCs
-        | other => collectExprVCs fuel' tm caller preconds env pathHyps other
-      argVCs ++ callVCs
-    | .letIn binds body _ _ =>
-      let (bindVCs, env', hyps') :=
-        binds.foldl
-          (fun (acc : List RawVC × List (String × HolTerm) × List HolTerm) b =>
-            let (vcs, curEnv, curHyps) := acc
-            let rVCs := collectExprVCs fuel' tm caller preconds curEnv curHyps b.rhs
-            let rH := texprToHol 128 tm curEnv b.rhs
+          match tm.functions.find? (fun f => f.name == fnName) with
+          | none =>
+            .error s!"HOL VC generation: calling imported function `{stripCanonPrefix fnName}` without verified cross-module contract is not supported in Layer 1 `core`"
+          | some calleeFn =>
+            if args.length != calleeFn.params.length then
+              .error s!"HOL VC generation: arity mismatch calling `{calleeFn.displayName}`"
+            else do
+              let disp := calleeFn.displayName
+              let preVCs : List RawVC <-
+                match preconds.find? (fun p => p.fnName == disp) with
+                | none => .ok []
+                | some pc =>
+                  if pc.params.length != argHs.length then
+                    .error s!"HOL VC generation: `requires {disp}` arity mismatch at call site"
+                  else
+                    let bindings := (pc.params.map Prod.fst).zip argHs
+                    .ok [mk s!"precondition_{disp}" sp (substMany bindings pc.prop)]
+              let decVCs <-
+                match caller.decreases, calleeFn.decreases with
+                | some callerDec, some calleeDec => do
+                  let mCurr <- texprToHol 128 tm env usedNames callerDec
+                  let calleeParamNames <-
+                    ((List.range calleeFn.params.length).zip calleeFn.params).mapM fun (i, (p, _)) =>
+                      match p with
+                      | .var vn _ _ => .ok vn
+                      | .wild _ _ | .unitLit _ => .ok s!"_p{i}"
+                      | _ => .error s!"HOL VC generation: destructured parameter in `decreases` callee `{disp}` is not supported"
+                  let calleeEnv := calleeParamNames.zip argHs
+                  let mCall <- texprToHol 128 tm calleeEnv (calleeParamNames ++ usedNames) calleeDec
+                  .ok [mk "decreases" sp
+                    (.and (.le (.intLit 0) mCurr)
+                      (.and (.le (.intLit 0) mCall) (.lt mCall mCurr)))]
+                | _, _ => .ok []
+              .ok (preVCs ++ decVCs)
+        | other =>
+          collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps other
+      .ok (argVCs ++ callVCs)
+    | .letIn binds body _ _ => do
+      let (bindVCs, finalEnv, finalAll, finalExtra, finalHyps) <-
+        binds.foldlM
+          (fun (acc : List RawVC × List (String × HolTerm) × List (String × HolTy) × List (String × HolTy) × List HolTerm) b => do
+            let (vcsAcc, curEnv, curAll, curExtra, curHyps) := acc
+            let rVCs <- collectExprVCs fuel' tm caller preconds curEnv curAll curExtra curHyps b.rhs
+            let rH <- texprToHol 128 tm curEnv (curAll.map Prod.fst) b.rhs
             match b.pat with
-            | .var vn _ _ => (vcs ++ rVCs, (vn, rH) :: curEnv, curHyps)
-            | _ => (vcs ++ rVCs, curEnv, curHyps))
-          ([], env, pathHyps)
-      bindVCs ++ collectExprVCs fuel' tm caller preconds env' hyps' body
-    | .caseGuards guards _ _ =>
-      let (gVCs, _) :=
-        guards.foldl
-          (fun (acc : List RawVC × List HolTerm) g =>
-            let (vcs, curHyps) := acc
-            match g.cond with
-            | none =>
-              (vcs ++ collectExprVCs fuel' tm caller preconds env curHyps g.body, curHyps)
-            | some c =>
-              let cH := texprToHol 128 tm env c
-              let cVCs := collectExprVCs fuel' tm caller preconds env curHyps c
-              let bVCs := collectExprVCs fuel' tm caller preconds env (curHyps ++ [cH]) g.body
-              (vcs ++ cVCs ++ bVCs, curHyps ++ [.not cH]))
-          ([], pathHyps)
-      gVCs
-    | .caseOf scrut _ _ arms _ _ =>
-      let scrutVCs := collectExprVCs fuel' tm caller preconds env pathHyps scrut
-      let sH := toH scrut
-      let (armVCs, _) :=
-        arms.foldl
-          (fun (acc : List RawVC × List HolTerm) (arm : TCaseArm) =>
-            let (vcs, priorNegs) := acc
-            let (matchHyps, nextNegs, armEnv) : List HolTerm × List HolTerm × List (String × HolTerm) :=
-              match arm.pat with
-              | .boolLit true _ => ([sH], priorNegs ++ [HolTerm.not sH], env)
-              | .boolLit false _ => ([HolTerm.not sH], priorNegs ++ [sH], env)
-              | .intLit n _ => ([HolTerm.eq sH (.intLit n)], priorNegs ++ [HolTerm.neq sH (.intLit n)], env)
-              | .charLit c _ =>
-                let cn := Int.ofNat c.toNat
-                ([HolTerm.eq sH (.intLit cn)], priorNegs ++ [HolTerm.neq sH (.intLit cn)], env)
-              | .var vn _ _ => ([], priorNegs, (vn, sH) :: env)
-              | _ => ([], priorNegs, env)
-            let curHyps := pathHyps ++ priorNegs ++ matchHyps
-            let thisVCs :=
-              match arm.body with
-              | some b => collectExprVCs fuel' tm caller preconds armEnv curHyps b
-              | none =>
-                let (gv, _) :=
-                  arm.guards.foldl
-                    (fun (ga : List RawVC × List HolTerm) (g : TGuardBranch) =>
-                      let (gvcs, gh) := ga
-                      match g.cond with
-                      | none =>
-                        (gvcs ++ collectExprVCs fuel' tm caller preconds armEnv gh g.body, gh)
-                      | some c =>
-                        let cH := texprToHol 128 tm armEnv c
-                        let cv := collectExprVCs fuel' tm caller preconds armEnv gh c
-                        let bv := collectExprVCs fuel' tm caller preconds armEnv (gh ++ [cH]) g.body
-                        (gvcs ++ cv ++ bv, gh ++ [HolTerm.not cH]))
-                    ([], curHyps)
-                gv
-            (vcs ++ thisVCs, nextNegs))
-          ([], [])
-      scrutVCs ++ armVCs
+            | .var vn _ _ =>
+              .ok (vcsAcc ++ rVCs, (vn, rH) :: dropShadowed [vn] curEnv, curAll, curExtra, curHyps)
+            | .wild _ _ | .unitLit _ =>
+              .ok (vcsAcc ++ rVCs, curEnv, curAll, curExtra, curHyps)
+            | .tuple subPats _ _ => do
+              let entries <- extractFlatSubPats tm.subst subPats
+              let used := curAll.map Prod.fst
+              let (hps, nextEnv, _) := allocFlatBinders entries curEnv used
+              let pTy <- inferTyToHol 64 tm.subst b.patTy
+              let eqHyp := HolTerm.eq rH (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) pTy)
+              .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ hps, curExtra ++ hps,
+                curHyps ++ paramTypeHypsFor hps ++ [eqHyp])
+            | .record tname rargs fieldPats _ _ _ => do
+              let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+              let used := curAll.map Prod.fst
+              let (hps, nextEnv, _) := allocFlatBinders entries curEnv used
+              let pTy <- inferTyToHol 64 tm.subst b.patTy
+              let eqHyp := HolTerm.eq rH (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) pTy)
+              .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ hps, curExtra ++ hps,
+                curHyps ++ paramTypeHypsFor hps ++ [eqHyp])
+            | _ => .error "HOL VC generation: unsupported destructuring pattern in `let` binding")
+          ([], env, allBinders, extraBinders, pathHyps)
+      let bodyVCs <- collectExprVCs fuel' tm caller preconds finalEnv finalAll finalExtra finalHyps body
+      .ok (bindVCs ++ bodyVCs)
+    | .caseGuards guards _ _ => walkGuards env allBinders extraBinders pathHyps guards
+    | .caseOf scrut scrutTy _ arms _ _ => do
+      if arms.isEmpty then
+        .error "HOL VC generation: empty `case` expression"
+      else do
+        let scrutVCs <- collectExprVCs fuel' tm caller preconds env allBinders extraBinders pathHyps scrut
+        let sH <- toH scrut
+        let hScrutTy <- inferTyToHol 64 tm.subst scrutTy
+        -- Case 1: Single-arm tuple/record destructuring
+        match arms with
+        | [singleArm] =>
+          match singleArm.pat with
+          | .tuple subPats _ _ => do
+            let entries <- extractFlatSubPats tm.subst subPats
+            let (hps, armEnv, _) := allocFlatBinders entries env usedNames
+            let eqHyp := HolTerm.eq sH (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) hScrutTy)
+            let aVCs <- walkArm armEnv (allBinders ++ hps) (extraBinders ++ hps)
+              (pathHyps ++ paramTypeHypsFor hps ++ [eqHyp]) singleArm
+            return scrutVCs ++ aVCs
+          | .record tname rargs fieldPats _ _ _ => do
+            let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+            let (hps, armEnv, _) := allocFlatBinders entries env usedNames
+            let eqHyp := HolTerm.eq sH (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) hScrutTy)
+            let aVCs <- walkArm armEnv (allBinders ++ hps) (extraBinders ++ hps)
+              (pathHyps ++ paramTypeHypsFor hps ++ [eqHyp]) singleArm
+            return scrutVCs ++ aVCs
+          | _ => pure ()
+        | _ => pure ()
+        -- Case 2: ADT constructor match (with optional trailing wildcard/variable catch-all)
+        match hScrutTy with
+        | .adt adtName adtArgs =>
+          let isCtorOrCatchAll :=
+            arms.any (fun a => match a.pat with | .ctor _ _ _ _ _ _ => true | _ => false)
+          if isCtorOrCatchAll then
+            let adtInfo <-
+              match findAdtByDisplay tm adtName with
+              | some info => .ok info
+              | none => .error s!"HOL VC generation: unknown ADT `{adtName}` in `case`"
+            if adtArgs.length != adtInfo.typeParams.length then
+              .error s!"HOL VC generation: ADT `{adtName}` type-argument arity mismatch"
+            else do
+              let (ctorArms, catchAll?) <- splitAdtCaseArms adtName arms
+              let tyMap := (adtInfo.typeParams.map (fun id => s!"a{id}")).zip adtArgs
+              let armVCs <- adtInfo.ctors.foldlM (fun acc cdef => do
+                let rawFieldTys <- cdef.fieldTys.mapM (inferTyToHol 64 [])
+                let instFieldTys := rawFieldTys.map (substHolTyExport 32 tyMap)
+                match ctorArms.find? (fun (cn, _, _) => cn == cdef.name) with
+                | some (_, subPats, arm) =>
+                  if subPats.length != instFieldTys.length then
+                    .error s!"HOL VC generation: arity mismatch on constructor `{cdef.name}`"
+                  else do
+                    let entries <- extractFlatSubPats tm.subst subPats
+                    let typedEntries := (entries.zip instFieldTys).map fun ((on, _), it) => (on, it)
+                    let (hps, armEnv, _) := allocFlatBinders typedEntries env usedNames
+                    let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
+                    let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm]
+                    let vs <- walkArm armEnv (allBinders ++ hps) (extraBinders ++ hps) curHyps arm
+                    .ok (acc ++ vs)
+                | none =>
+                  match catchAll? with
+                  | none =>
+                    .error s!"HOL VC generation: non-exhaustive ADT `case` on `{adtName}` (missing `{cdef.name}`)"
+                  | some defArm =>
+                    let dummyEntries := instFieldTys.map (fun it => (none, it))
+                    let (hps, _, _) := allocFlatBinders dummyEntries env usedNames
+                    let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
+                    let defEnv :=
+                      match defArm.pat with
+                      | .var vn _ _ => (vn, ctorTerm) :: dropShadowed [vn] env
+                      | _ => env
+                    let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm]
+                    let vs <- walkArm defEnv (allBinders ++ hps) (extraBinders ++ hps) curHyps defArm
+                    .ok (acc ++ vs)) []
+              return scrutVCs ++ armVCs
+          else
+            match arms with
+            | [single] =>
+              match single.pat with
+              | .wild _ _ => do
+                let vs <- walkArm env allBinders extraBinders pathHyps single
+                return scrutVCs ++ vs
+              | .var vn _ _ => do
+                let vs <- walkArm ((vn, sH) :: dropShadowed [vn] env) allBinders extraBinders pathHyps single
+                return scrutVCs ++ vs
+              | _ => .error s!"HOL VC generation: unsupported pattern on ADT `{adtName}`"
+            | _ => .error s!"HOL VC generation: unsupported multi-arm non-constructor pattern on ADT `{adtName}`"
+        | _ =>
+          -- Case 3: Scalar `Bool`/`Int`/`Char`/`Unit` `case` (fail-closed exhaustiveness)
+          checkScalarCaseExhaustive hScrutTy arms
+          let totalArms := arms.length
+          let (armVCs, _) <-
+            ((List.range totalArms).zip arms).foldlM
+              (fun (acc : List RawVC × List HolTerm) (idx, arm) => do
+                let (vcsAcc, priorNegs) := acc
+                let isLast := idx + 1 == totalArms
+                let (matchHyps, nextNegs, armEnv) <-
+                  match arm.pat with
+                  | .boolLit true _ => .ok ([sH], priorNegs ++ [HolTerm.not sH], env)
+                  | .boolLit false _ => .ok ([HolTerm.not sH], priorNegs ++ [sH], env)
+                  | .intLit n _ => .ok ([HolTerm.eq sH (.intLit n)], priorNegs ++ [HolTerm.neq sH (.intLit n)], env)
+                  | .charLit c _ =>
+                    let cn := Int.ofNat c.toNat
+                    .ok ([HolTerm.eq sH (.intLit cn)], priorNegs ++ [HolTerm.neq sH (.intLit cn)], env)
+                  | .var vn _ _ =>
+                    if isLast then .ok ([], priorNegs, (vn, sH) :: dropShadowed [vn] env)
+                    else .error "HOL VC generation: variable pattern before final arm in scalar `case`"
+                  | .wild _ _ | .unitLit _ =>
+                    if isLast then .ok ([], priorNegs, env)
+                    else .error "HOL VC generation: wildcard/unit pattern before final arm in scalar `case`"
+                  | _ => .error "HOL VC generation: unsupported pattern in scalar `case`"
+                let curHyps := pathHyps ++ priorNegs ++ matchHyps
+                let thisVCs <- walkArm armEnv allBinders extraBinders curHyps arm
+                .ok (vcsAcc ++ thisVCs, nextNegs))
+              ([], [])
+          .ok (scrutVCs ++ armVCs)
+
+/-- Translate a top-level function's parameters & body into a closed `HolFnDef`
+    (supporting flat var/wild/tuple/record destructuring parameters, fail-closed otherwise). -/
+def exportFnDef (tm : TModule) (f : TFn) : Except String HolFnDef := do
+  let hRet <- inferTyToHol 64 tm.subst f.retTy
+  let initUsed := f.params.foldl (fun acc (p, _) => acc ++ collectFlatPatVarNames p) []
+  let (hParams, wrapsRev, finalEnv, finalUsed) <-
+    ((List.range f.params.length).zip f.params).foldlM
+      (fun (acc : List (String × HolTy) × List (HolTerm -> HolTerm) × List (String × HolTerm) × List String) (idx, (p, pty)) => do
+        let (paramsAcc, ws, curEnv, curUsed) := acc
+        let hty <- inferTyToHol 64 tm.subst pty
+        match p with
+        | .var vn _ _ =>
+          .ok (paramsAcc ++ [(vn, hty)], ws, dropShadowed [vn] curEnv,
+            if curUsed.contains vn then curUsed else vn :: curUsed)
+        | .wild _ _ | .unitLit _ =>
+          let pn := freshBinder s!"_p{idx}" curUsed
+          .ok (paramsAcc ++ [(pn, hty)], ws, dropShadowed [pn] curEnv, pn :: curUsed)
+        | .tuple subPats _ _ => do
+          let entries <- extractFlatSubPats tm.subst subPats
+          let pn := freshBinder s!"_p{idx}" curUsed
+          let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+          let w : HolTerm -> HolTerm := fun inner =>
+            .matchCtor (.var pn hty) "_Tuple" [("_Tuple", hps, inner)] hRet
+          .ok (paramsAcc ++ [(pn, hty)], w :: ws, nextEnv, nextUsed)
+        | .record tname rargs fieldPats _ _ _ => do
+          let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+          let pn := freshBinder s!"_p{idx}" curUsed
+          let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+          let w : HolTerm -> HolTerm := fun inner =>
+            .matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, hps, inner)] hRet
+          .ok (paramsAcc ++ [(pn, hty)], w :: ws, nextEnv, nextUsed)
+        | _ => .error s!"HOL export: unsupported parameter pattern in function `{f.displayName}`")
+      ([], [], [], initUsed)
+  let rawBody <- texprToHol 256 tm finalEnv finalUsed f.body
+  let hBody := wrapsRev.foldl (fun acc w => w acc) rawBody
+  let paramNames := hParams.map Prod.fst
+  if hasDupStrings paramNames then
+    .error s!"HOL export: duplicate parameter name in function `{f.displayName}`"
+  else do
+    let freeInBody <- freeVarNamesChecked 512 hBody
+    match freeInBody.find? (fun v => !paramNames.contains v) with
+    | some badVar =>
+      .error s!"HOL export: internal invariant failure — unbound free variable `{badVar}` in exported body of `{f.displayName}`"
+    | none =>
+      .ok { name := f.displayName, params := hParams, retTy := hRet, body := hBody }
 
 /-- Export a typechecked `TModule` to `HolModuleExport` (`HolTheory` + automatic `ProofObligation`s).
+    **Fail-closed:** returns `.error` if any construct cannot be soundly translated or verified.
     For Layer 1 (`core`), emits all trap-freedom, `decreases`, and call-site precondition VCs.
-    For Layer 2 (`pure`), exports definitions cleanly with zero mandatory VCs. -/
-def exportModuleToHol (tm : TModule) (preconds : List FnPrecond := []) : HolModuleExport :=
-  let holAdts : List HolAdtDef :=
-    tm.adts.map adtInfoToHol ++ tm.records.map recordInfoToHol
-  let holDefs : List HolFnDef :=
-    tm.functions.map fun f =>
-      let hParams :=
-        (List.range f.params.length).zip f.params |>.map fun (i, (p, pty)) =>
-          patParamInfo tm.subst p pty i
-      let hRet := inferTyToHol 64 tm.subst f.retTy
-      let hBody := texprToHol 256 tm [] f.body
-      { name := f.displayName, params := hParams, retTy := hRet, body := hBody }
-  let obligations : List ProofObligation :=
-    if tm.layer != .core then []
+    For Layer 2 (`pure`), exports definitions soundly with zero mandatory VCs. -/
+def exportModuleToHol (tm : TModule) (preconds : List FnPrecond := []) :
+    Except String HolModuleExport := do
+  let holAdts <- do
+    let a <- tm.adts.mapM adtInfoToHol
+    let r <- tm.records.mapM recordInfoToHol
+    .ok (a ++ r)
+  let holDefs <- tm.functions.mapM (exportFnDef tm)
+  let obligations <-
+    if tm.layer != .core then .ok []
     else
-      tm.functions.foldl (fun acc f =>
-        let hParams :=
-          (List.range f.params.length).zip f.params |>.map fun (i, (p, pty)) =>
-            patParamInfo tm.subst p pty i
-        -- Automatic primitive type invariants on function parameters (`inI64`, `isFinite`, `inByte`)
-        let paramTypeHyps : List HolTerm :=
-          hParams.filterMap fun (pn, pt) =>
-            match pt with
-            | .int => some (HolTerm.inI64 (.var pn .int))
-            | .float => some (HolTerm.isFinite (.var pn .float))
-            | .byte => some (HolTerm.inByte (.var pn .byte))
-            | _ => none
-        let preHyps : List HolTerm :=
+      tm.functions.foldlM (fun acc f => do
+        let initUsed := f.params.foldl (fun accU (p, _) => accU ++ collectFlatPatVarNames p) []
+        let (hParams, initExtra, initEnv, paramHyps, _) <-
+          ((List.range f.params.length).zip f.params).foldlM
+            (fun (st : List (String × HolTy) × List (String × HolTy) × List (String × HolTerm) × List HolTerm × List String) (idx, (p, pty)) => do
+              let (paramsAcc, extraAcc, curEnv, hypsAcc, curUsed) := st
+              let hty <- inferTyToHol 64 tm.subst pty
+              match p with
+              | .var vn _ _ =>
+                .ok (paramsAcc ++ [(vn, hty)], extraAcc, dropShadowed [vn] curEnv,
+                  hypsAcc ++ paramTypeHypsFor [(vn, hty)],
+                  if curUsed.contains vn then curUsed else vn :: curUsed)
+              | .wild _ _ | .unitLit _ =>
+                let pn := freshBinder s!"_p{idx}" curUsed
+                .ok (paramsAcc ++ [(pn, hty)], extraAcc, dropShadowed [pn] curEnv,
+                  hypsAcc ++ paramTypeHypsFor [(pn, hty)], pn :: curUsed)
+              | .tuple subPats _ _ => do
+                let entries <- extractFlatSubPats tm.subst subPats
+                let pn := freshBinder s!"_p{idx}" curUsed
+                let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+                let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) hty)
+                .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps, nextEnv,
+                  hypsAcc ++ paramTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp], nextUsed)
+              | .record tname rargs fieldPats _ _ _ => do
+                let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+                let pn := freshBinder s!"_p{idx}" curUsed
+                let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+                let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) hty)
+                .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps, nextEnv,
+                  hypsAcc ++ paramTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp], nextUsed)
+              | _ => .error s!"HOL VC generation: unsupported parameter pattern in `{f.displayName}`")
+            ([], [], [], [], initUsed)
+        let preHyps : List HolTerm <-
           match preconds.find? (fun p => p.fnName == f.displayName) with
-          | none => []
+          | none => .ok []
           | some pc =>
-            let bindings := (pc.params.map Prod.fst).zip (hParams.map (fun (n, t) => .var n t))
-            [substMany bindings pc.prop]
-        let baseHyps := paramTypeHyps ++ preHyps
-        let rawVCs := collectExprVCs 512 tm f preconds [] baseHyps f.body
-        let numbered :=
-          (List.range rawVCs.length).zip rawVCs |>.map fun (idx, rvc) =>
+            if pc.params.length != hParams.length then
+              .error s!"HOL VC generation: `requires {f.displayName}` arity mismatch"
+            else
+              let bindings := (pc.params.map Prod.fst).zip (hParams.map (fun (n, t) => .var n t))
+              .ok [substMany bindings pc.prop]
+        let baseHyps := paramHyps ++ preHyps
+        let rawVCs <- collectExprVCs 512 tm f preconds initEnv (hParams ++ initExtra) initExtra baseHyps f.body
+        let numbered <-
+          ((List.range rawVCs.length).zip rawVCs).mapM fun (idx, rvc) => do
             let vcName := s!"{f.displayName}_{rvc.kind}_{idx + 1}"
-            let closedGoal := HolTerm.mkForalls hParams (HolTerm.mkImps rvc.hyps rvc.prop)
-            { name := vcName, fnName := f.displayName, kind := rvc.kind
-            , span := rvc.span, goal := closedGoal : ProofObligation }
-        acc ++ numbered) []
-  { moduleName := tm.name
-  , layer := tm.layer
-  , theory := { adts := holAdts, defs := holDefs }
-  , obligations := obligations
-  }
+            let closedGoal := HolTerm.mkForalls (hParams ++ rvc.extraBinders) (HolTerm.mkImps rvc.hyps rvc.prop)
+            let strayFvs <- freeVarNamesChecked 512 closedGoal
+            if !strayFvs.isEmpty then
+              .error s!"HOL VC generation: internal invariant failure — unclosed VC `{vcName}` has free vars {strayFvs}"
+            else
+              .ok { name := vcName, fnName := f.displayName, kind := rvc.kind
+                  , span := rvc.span, goal := closedGoal : ProofObligation }
+        .ok (acc ++ numbered)) []
+  .ok { moduleName := tm.name
+      , layer := tm.layer
+      , theory := { adts := holAdts, defs := holDefs }
+      , obligations := obligations }
 
 /-- Pretty-print a `HolModuleExport` for inspection (`xylem export-hol`). -/
 def HolModuleExport.render (exp : HolModuleExport) : String :=

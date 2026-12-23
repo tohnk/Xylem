@@ -1418,6 +1418,151 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "proof OtherMod\n"
     "does not match Xylem module `RealMod`"
 
+  -- === Milestone 5 Soundness Regression Suite (HOL-0-1 .. HOL-0-6 & Kernel Hardening) ===
+
+  -- R13 (HOL-0-1): ADT `case` with wildcard catch-all MUST expand all remaining ctors (never collapse to constant)!
+  let colorWildXy :=
+    "core module ColorWild exposing (Color(..), tag)\n\n" ++
+    "data Color = Red | Blue | Green\n\n" ++
+    "tag : Color -> Int\n" ++
+    "tag c =\n" ++
+    "  case c of\n" ++
+    "    Red -> 1\n" ++
+    "    _ -> 2\n"
+  assertVerifyReject "m5_reject_adt_wildcard_false_thm"
+    colorWildXy
+    "proof ColorWild\ntheorem false_tag : tag Blue = 1\nproof\n  unfold tag\n  by refl\nqed\n"
+    "`refl` failed: `2` ≠ `1`"
+  assertVerifyOk "m5_verify_adt_wildcard_true_thms"
+    colorWildXy
+    "proof ColorWild\ntheorem tag_red : tag Red = 1 by simp [tag]\ntheorem tag_blue : tag Blue = 2 by simp [tag]\ntheorem tag_green : tag Green = 2 by simp [tag]\n"
+    0 3
+
+  -- R14 (HOL-0-2): First-class trapping builtins MUST be rejected in Layer 1 `core`!
+  assertVerifyReject "m5_reject_first_class_int_quot"
+    "core module FcQuot exposing (main)\n\nmain : Int\nmain =\n  let f = Int.quot\n  in f 1 0\n"
+    "proof FcQuot\ndischarge_all by arith\n"
+    "trapping builtin"
+  assertVerifyReject "m5_reject_first_class_array_get"
+    "core module FcArrGet exposing (bad)\n\nbad : &(Array Int) -> Int\nbad a =\n  let f = Array.get\n  in copy (f a 99)\n"
+    "proof FcArrGet\ndischarge_all by arith\n"
+    "trapping builtin"
+  assertVerifyReject "m5_reject_first_class_byte_add"
+    "core module FcByteAdd exposing (bad)\n\nbad : Byte -> Byte -> Byte\nbad a b =\n  let f = Byte.add\n  in f a b\n"
+    "proof FcByteAdd\ndischarge_all by arith\n"
+    "trapping builtin"
+
+  -- R15 (HOL-0-3): Constructor pattern binder shadowing MUST NOT capture outer `let` or outer `requires`!
+  assertVerifyReject "m5_reject_ctor_pattern_shadow_let"
+    "core module ShadowCtor exposing (Box(..), boom)\n\ndata Box = Box Int\n\nboom : Box -> Int\nboom b =\n  let x = 5\n      y = x\n  in case b of\n       Box x -> (10 / x) + y - y\n"
+    "proof ShadowCtor\ndischarge_all by arith\n"
+    "failed to discharge `boom_div_by_zero_1`"
+  assertVerifyReject "m5_reject_ctor_pattern_shadow_param_requires"
+    "core module ShadowParam exposing (Box(..), boom)\n\ndata Box = Box Int\n\nboom : Int -> Box -> Int\nboom x b =\n  let y = x\n  in case b of\n       Box x -> (10 / x) + y - y\n"
+    "proof ShadowParam\nrequires boom (x : Int) (b : Box) : x > 0 /\\ x < 100\ndischarge_all by arith\n"
+    "failed to discharge `boom_div_by_zero_1`"
+
+  -- R16 (HOL-0-4): First-class reference to a `requires`-guarded function MUST be rejected!
+  assertVerifyReject "m5_reject_first_class_requires_bypass"
+    "core module FcPrecond exposing (safeDiv, main)\n\nsafeDiv : Int -> Int -> Int\nsafeDiv a b = a / b\n\nmain : Int\nmain =\n  let g = safeDiv\n  in g 1 0\n"
+    "proof FcPrecond\nrequires safeDiv (a : Int) (b : Int) : b != 0 /\\ ~(a = i64Min /\\ b = -1)\ndischarge_all by arith\n"
+    "has a `requires` precondition and cannot be used as a first-class value"
+
+  -- R17 (HOL-0-5): Lambda parameter shadowing MUST shadow outer `env` and universally quantify!
+  assertVerifyReject "m5_reject_lambda_param_shadow_trap"
+    "core module ShadowLam exposing (main)\n\nmain : Int\nmain =\n  let x = 5\n      f = \\x -> 10 / x\n  in f (x - x)\n"
+    "proof ShadowLam\ndischarge_all by arith\n"
+    "failed to discharge `main_div_by_zero_1`"
+  assertVerifyOk "m5_verify_total_lambda_and_first_class_total_fn"
+    "core module TotalHo exposing (idInt, useTotal)\n\nidInt : Int -> Int\nidInt x = x\n\nuseTotal : Int -> Bool\nuseTotal n =\n  let f = idInt\n      g = \\x -> x == 0\n  in g (f n)\n"
+    "proof TotalHo\ndischarge_all by arith\n"
+    0 0
+
+  -- R18 (HOL-0-6): Flat tuple & record destructuring translate soundly (zero free vars); nested patterns fail closed!
+  let recDestructXy :=
+    "core module RecDestruct exposing (Pair(..), fstRec)\n\n" ++
+    "record Pair = { a : Int, b : Int }\n\n" ++
+    "fstRec : Pair -> Int\n" ++
+    "fstRec p =\n" ++
+    "  let Pair { a, b = _ } = p\n" ++
+    "  in a\n"
+  assertVerifyReject "m5_reject_record_destruct_false_thm"
+    recDestructXy
+    "proof RecDestruct\ntheorem bogus : fstRec (Pair 1 2) = fstRec (Pair 99 2)\nproof\n  unfold fstRec\n  by refl\nqed\n"
+    "`refl` failed: `1` ≠ `99`"
+  assertVerifyOk "m5_verify_record_destruct_true_thm"
+    recDestructXy
+    "proof RecDestruct\ntheorem fst_is_one : fstRec (Pair 1 2) = 1 by simp [fstRec]\n"
+    0 1
+  assertVerifyOk "m5_verify_tuple_destruct_true_thm"
+    "core module TupDestruct exposing (fstPair, main)\n\nfstPair : (Int, Int) -> Int\nfstPair p =\n  let (a, _b) = p\n  in a\n\nmain : Int\nmain = fstPair (1, 2)\n"
+    "proof TupDestruct\ntheorem main_is_one : main = 1\nproof\n  unfold main\n  by simp [fstPair]\nqed\n"
+    0 1
+  assertVerifyReject "m5_reject_nested_tuple_destruct"
+    "core module NestedTup exposing (getA)\n\ngetA : ((Int, Int), Int) -> Int\ngetA t =\n  let ((a, _b), _c) = t\n  in a\n"
+    "proof NestedTup\n"
+    "nested sub-patterns are not supported"
+
+  -- R19: Byte arithmetic VCs (`HolTerm.inByte` / `HolTerm.byteToInt`)
+  let byteArithXy :=
+    "core module SafeByte exposing (safeByteAdd, safeByteSub)\n\n" ++
+    "safeByteAdd : Byte -> Byte -> Byte\n" ++
+    "safeByteAdd a b = Byte.add a b\n\n" ++
+    "safeByteSub : Byte -> Byte -> Byte\n" ++
+    "safeByteSub a b = Byte.sub a b\n"
+  assertVerifyOk "m5_verify_byte_add_sub"
+    byteArithXy
+    "proof SafeByte\nrequires safeByteAdd (a : Byte) (b : Byte) : Byte.toInt a + Byte.toInt b <= 255\nrequires safeByteSub (a : Byte) (b : Byte) : Byte.toInt b <= Byte.toInt a\ndischarge_all by arith\n"
+    2 2
+  assertVerifyReject "m5_reject_unguarded_byte_add"
+    "core module BadByte exposing (badAdd)\n\nbadAdd : Byte -> Byte -> Byte\nbadAdd a b = Byte.add a b\n"
+    "proof BadByte\ndischarge_all by arith\n"
+    "failed to discharge `badAdd_byte_overflow_1`"
+
+  -- R20: Capture-avoiding alpha-renaming when inner binder shadows outer param referenced by `let`
+  let capturePureXy :=
+    "pure module CapAvoidPure exposing (Box(..), combine)\n\n" ++
+    "data Box = Box Int\n\n" ++
+    "combine : Int -> Box -> Int\n" ++
+    "combine x b =\n" ++
+    "  let y = x\n" ++
+    "  in case b of\n" ++
+    "       Box x -> x + y\n"
+  assertVerifyOk "m5_verify_capture_avoiding_pure"
+    capturePureXy
+    "proof CapAvoidPure\ntheorem combine_val : combine 10 (Box 3) = 13 by simp [combine]\n"
+    0 1
+  assertVerifyReject "m5_reject_capture_bug_value"
+    capturePureXy
+    "proof CapAvoidPure\ntheorem bogus_cap : combine 10 (Box 3) = 6 by simp [combine]\n"
+    "arith failed to discharge goal"
+  let captureCoreXy :=
+    "core module CapAvoidCore exposing (Box(..), sameAsOuter)\n\n" ++
+    "data Box = Box Int\n\n" ++
+    "sameAsOuter : Int -> Box -> Bool\n" ++
+    "sameAsOuter x b =\n" ++
+    "  let y = x\n" ++
+    "  in case b of\n" ++
+    "       Box x -> x == y\n"
+  assertVerifyOk "m5_verify_capture_avoiding_core"
+    captureCoreXy
+    "proof CapAvoidCore\ntheorem diff_false : sameAsOuter 10 (Box 3) = False by simp [sameAsOuter]\ntheorem same_true : sameAsOuter 10 (Box 10) = True by simp [sameAsOuter]\n"
+    0 2
+  assertVerifyReject "m5_reject_capture_avoiding_core_bogus"
+    captureCoreXy
+    "proof CapAvoidCore\ntheorem bogus_same : sameAsOuter 10 (Box 3) = True by simp [sameAsOuter]\n"
+    "arith failed to discharge goal"
+
+  -- R21: Isar rejects duplicate `requires` and unbound free variables in `requires`
+  assertVerifyReject "m5_reject_duplicate_requires"
+    "core module DupReq exposing (f)\n\nf : Int -> Int\nf x = x\n"
+    "proof DupReq\nrequires f (x : Int) : x > 0\nrequires f (x : Int) : x < 0\n"
+    "duplicate `requires` declaration"
+  assertVerifyReject "m5_reject_unbound_var_in_requires"
+    "core module UnboundReq exposing (f)\n\nf : Int -> Int\nf x = x\n"
+    "proof UnboundReq\nrequires f (x : Int) : y > 0\n"
+    "unknown identifier `y`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -1428,5 +1573,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4 tests passed (unit + zero-cost/in-place IR checks + 82 rejection + 19 HOL/Isar verification + 45 differential + 2 native shell/FFI x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 tests passed (unit + zero-cost/in-place IR checks + 82 rejection + 40 HOL/Isar verification & soundness regression + 45 differential + 2 native shell/FFI x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

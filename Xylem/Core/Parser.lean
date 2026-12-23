@@ -1053,16 +1053,25 @@ private def parseRecordFieldDecls (fuel : Nat) (st : PState) (acc : List RecordF
       | _ =>
         .error { span := st.peek.span, message := s!"expected record field name, got {st.peek.kind.describe}" }
 
-private def parseParams (fuel : Nat) (st : PState) (acc : List Pat) : PResult (List Pat) :=
+private def parseParamsAndDecreases (fuel : Nat) (st : PState) (acc : List Pat) :
+    PResult (List Pat × Option Expr) :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>
     if st.peek.kind == TokKind.eq then
-      .ok (acc.reverse, { st with pos := st.pos + 1 })
+      .ok ((acc.reverse, none), { st with pos := st.pos + 1 })
+    else if st.peek.kind == TokKind.kwDecreases then
+      let st1 := { st with pos := st.pos + 1 }
+      match parseExpr fuel' st1 with
+      | .error e => .error e
+      | .ok (decExpr, st2) =>
+        match expectTok .eq st2 with
+        | .error e => .error e
+        | .ok (_, st3) => .ok ((acc.reverse, some decExpr), st3)
     else
       match parsePatAtom fuel' st with
       | .error e => .error e
-      | .ok (pat, st1) => parseParams fuel' st1 (pat :: acc)
+      | .ok (pat, st1) => parseParamsAndDecreases fuel' st1 (pat :: acc)
 
 private def parseDataAfterKw (fuel : Nat) (isLinear : Bool) (startSpan : Span) (st : PState) :
     PResult Decl :=
@@ -1165,13 +1174,13 @@ private def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
     match st1.peek.kind with
     | .lowerIdent name =>
       let st2 := { st1 with pos := st1.pos + 1 }
-      match parseParams fuel st2 [] with
+      match parseParamsAndDecreases fuel st2 [] with
       | .error e => .error e
-      | .ok (params, st3) =>
+      | .ok ((params, dec?), st3) =>
         match parseExpr fuel st3 with
         | .error e => .error e
         | .ok (body, st4) =>
-          .ok (.fn { name := name, isPartial := true, params := params, body := body, span := Span.merge tok.span body.span }, st4)
+          .ok (.fn { name := name, isPartial := true, params := params, decreases := dec?, body := body, span := Span.merge tok.span body.span }, st4)
     | _ =>
       .error { span := st1.peek.span, message := s!"expected function name after `partial`, got {st1.peek.kind.describe}" }
   | .lowerIdent name =>
@@ -1183,13 +1192,13 @@ private def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
       | .ok (ty, st3) =>
         .ok (.sig { name := name, ty := ty, span := Span.merge tok.span ty.span }, st3)
     else
-      match parseParams fuel st1 [] with
+      match parseParamsAndDecreases fuel st1 [] with
       | .error e => .error e
-      | .ok (params, st2) =>
+      | .ok ((params, dec?), st2) =>
         match parseExpr fuel st2 with
         | .error e => .error e
         | .ok (body, st3) =>
-          .ok (.fn { name := name, isPartial := false, params := params, body := body, span := Span.merge tok.span body.span }, st3)
+          .ok (.fn { name := name, isPartial := false, params := params, decreases := dec?, body := body, span := Span.merge tok.span body.span }, st3)
   | _ =>
     .error { span := tok.span, message := s!"expected top-level declaration, got {tok.kind.describe}" }
 

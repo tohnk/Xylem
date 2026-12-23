@@ -69,6 +69,8 @@ private def checkLayerConstructs (file : String) (m : Module) : Except ModuleErr
         throw { file := file, span := f.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations (move `{f.name}` to `shell`/`pure`/`core`)" }
       if f.isPartial && !m.layer.allowsLinearIoAndPartial then
         throw { file := file, span := f.span, message := s!"`partial` function `{f.name}` is only allowed in a `shell` module (found in `{m.layer.name}` module `{m.name}`)" }
+      if f.isPartial && f.decreases.isSome then
+        throw { file := file, span := f.span, message := s!"`partial` function `{f.name}` cannot also carry a `decreases` termination measure" }
     | .sig s =>
       if m.layer == .ffi then
         throw { file := file, span := s.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }

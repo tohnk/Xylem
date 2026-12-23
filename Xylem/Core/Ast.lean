@@ -153,6 +153,7 @@ structure FnDecl where
   name : String
   isPartial : Bool
   params : List Pat
+  decreases : Option Expr := none
   body : Expr
   span : Span
   deriving Repr, BEq

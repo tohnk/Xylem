@@ -24,14 +24,16 @@ def Diag.format (d : Diag) : String :=
   s!"{d.file}:{d.span.startPos.line}:{d.span.startPos.col}: {d.severity.label}: {d.message}"
 
 def versionString : String :=
-  "xylem 0.1.0 (milestone-3)"
+  "xylem 0.1.0 (milestone-4)"
 
 def helpText : String :=
   String.intercalate "\n"
     [ "Usage: xylem <command> [args]"
     , ""
     , "Commands:"
-    , "  check <file1.xy> [file2.xy ...]                      Parse, 4-layer check, typecheck, ownership-check, and lower"
+    , "  check <file1.xy> [file2.xy ...]                      Parse, 4-layer check, typecheck, ownership, totality, and lower"
+    , "  verify <file1.xy> [...] --proof <mod.hol>            Verify Layer 1 core / Layer 2 pure obligations & theorems in LCF HOL"
+    , "  export-hol <file1.xy> [file2.xy ...]                 Export HOL theory and automatic trap/termination VCs"
     , "  eval <file1.xy> [file2.xy ...]                       Run Core IR reference interpreter on `main`"
     , "  emit-ll <file1.xy> [...] [-o out.ll]                 Emit and verify LLVM IR (.ll)"
     , "  build <file1.xy> [...] [--c-shim f.c] [-o out]       Compile to a native binary via opt + clang"

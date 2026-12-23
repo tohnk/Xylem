@@ -2,6 +2,9 @@ import Xylem.Core.Parser
 import Xylem.Core.ModuleGraph
 import Xylem.Core.TypeCheck
 import Xylem.Core.Ownership
+import Xylem.Core.Totality
+import Xylem.Core.HolExport
+import Xylem.Core.Isar
 import Xylem.Core.Lower
 import Xylem.Core.DropReuse
 import Xylem.Core.Eval
@@ -9,8 +12,10 @@ import Xylem.Core.Eval
 namespace Xylem.Core
 
 /-!
-Pure Layer 1 end-to-end multi-module frontend + ownership/lifetime + lowering + drop pipeline:
+Pure Layer 1 end-to-end multi-module frontend + ownership/lifetime + totality + HOL/Isar verification
++ lowering + drop pipeline:
 `sources → parse → 4-layer DAG sort → HM typecheck/exhaustiveness → ownership/lifetimes/linearity
+         → unconditional totality check → (optional HOL export / Isar LCF verification)
          → whole-program monomorphization & ANF lowering → deterministic drop insertion`.
 -/
 
@@ -20,18 +25,18 @@ structure CompileError where
   message : String
   deriving Repr, BEq
 
-/-- Compile a set of `(fileName, sourceText)` modules into a single monomorphic `CoreProgram`
-    with deterministic drops inserted. The entry module is the module defining `main` (or the last
-    module in topological order if compiling libraries). -/
-def compileModulesToCore (sources : List (String × String)) : Except CompileError CoreProgram := do
+/-- Parse, 4-layer validate, typecheck, ownership-check, and totality-check a set of
+    `(fileName, sourceText)` modules, returning them in topological order with the entry module last. -/
+def typeCheckModules (sources : List (String × String)) : Except CompileError (List TModule) := do
   -- 1. Parse all files
-  let mut parsed : List (String × Module) := []
-  for (file, src) in sources do
-    match parse src with
-    | .ok m => parsed := parsed ++ [(file, m)]
-    | .error e => throw { file := file, span := e.span, message := e.message }
+  let parsed <-
+    sources.foldlM (fun (acc : List (String × Module)) (item : String × String) =>
+      let (file, src) := item
+      match parse src with
+      | .ok m => .ok (acc ++ [(file, m)])
+      | .error e => .error { file := file, span := e.span, message := e.message }) []
 
-  -- 2. Validate 4-layer import DAG, acyclicity, & per-layer constructs (`partial`, `foreign`)
+  -- 2. Validate 4-layer import DAG, acyclicity, & per-layer constructs (`partial`, `foreign`, `decreases`)
   let sorted <-
     match validateAndSortModules parsed with
     | .ok s => pure s
@@ -45,29 +50,35 @@ def compileModulesToCore (sources : List (String × String)) : Except CompileErr
     | some (_, m) => m.name
     | none => match sorted.getLast? with | some (_, m) => m.name | none => ""
 
-  -- 3. Typecheck + exhaustiveness + ownership/lifetime/linearity in topological order
-  let mut ifaces : List ModuleInterface := []
-  let mut tmods : List TModule := []
-  let mut entryTMod? : Option TModule := none
-  for (file, m) in sorted do
-    let isEntry := m.name == entryModName
-    let (tm, iface) <-
-      match typeCheckModuleWithImports file m isEntry ifaces with
-      | .ok pair => pure pair
-      | .error e => throw { file := e.file, span := e.span, message := e.message }
-    match checkModuleOwnership tm with
-    | .ok () => pure ()
-    | .error e => throw { file := e.file, span := e.span, message := e.message }
-    ifaces := ifaces ++ [iface]
-    if isEntry then
-      entryTMod? := some tm
-    else
-      tmods := tmods ++ [tm]
+  -- 3. Typecheck + exhaustiveness + ownership/lifetime/linearity + unconditional totality
+  let (_, tmods, entryTMod?) <-
+    sorted.foldlM
+      (fun (acc : List ModuleInterface × List TModule × Option TModule) (item : String × Module) =>
+        let (ifaces, tms, entry?) := acc
+        let (file, m) := item
+        let isEntry := m.name == entryModName
+        match typeCheckModuleWithImports file m isEntry ifaces with
+        | .error e => .error { file := e.file, span := e.span, message := e.message }
+        | .ok (tm, iface) =>
+          match checkModuleOwnership tm with
+          | .error e => .error { file := e.file, span := e.span, message := e.message }
+          | .ok () =>
+            match checkModuleTotality tm with
+            | .error e => .error { file := e.file, span := e.span, message := e.message }
+            | .ok () =>
+              if isEntry then .ok (ifaces ++ [iface], tms, some tm)
+              else .ok (ifaces ++ [iface], tms ++ [tm], entry?))
+      ([], [], none)
 
-  let orderedTMods :=
-    match entryTMod? with
+  return match entryTMod? with
     | some em => tmods ++ [em]
     | none => tmods
+
+/-- Compile a set of `(fileName, sourceText)` modules into a single monomorphic `CoreProgram`
+    with deterministic drops inserted. The entry module is the module defining `main` (or the last
+    module in topological order if compiling libraries). -/
+def compileModulesToCore (sources : List (String × String)) : Except CompileError CoreProgram := do
+  let orderedTMods <- typeCheckModules sources
 
   -- 4. Whole-program monomorphization + ANF lowering + in-place reuse
   let rawProg <-
@@ -80,5 +91,47 @@ def compileModulesToCore (sources : List (String × String)) : Except CompileErr
 
 def compileToCore (source : String) : Except CompileError CoreProgram :=
   compileModulesToCore [("<input>", source)]
+
+/-- Export the target (last / entry) module of `sources` to its HOL theory + automatic VCs. -/
+def exportModulesToHol (sources : List (String × String)) : Except CompileError HolModuleExport := do
+  let orderedTMods <- typeCheckModules sources
+  match orderedTMods.getLast? with
+  | none =>
+    throw { file := "<input>", span := Span.point { offset := 0, line := 1, col := 1 }, message := "no modules to export to HOL" }
+  | some tm =>
+    return exportModuleToHol tm []
+
+private def extractProofHeaderName (proofSrc : String) : Option String :=
+  let lines := proofSrc.splitOn "\n"
+  lines.findSome? fun ln =>
+    let trimmed := ln.trimAscii.toString
+    if trimmed.isEmpty || trimmed.startsWith "--" then none
+    else
+      match (trimmed.splitOn " ").filter (fun s => !s.isEmpty) with
+      | "proof" :: modName :: _ => some modName
+      | _ => none
+
+/-- Full Layer 1 (`core`) / optional Layer 2 (`pure`) formal verification pipeline:
+    parse → 4-layer DAG → typecheck → ownership → totality → LCF HOL / Isar proof check. -/
+def verifyModulesWithProof (sources : List (String × String)) (proofFile : String) (proofSrc : String) :
+    Except String VerifiedModuleReport := do
+  let orderedTMods <-
+    match typeCheckModules sources with
+    | .ok tms => .ok tms
+    | .error e =>
+      .error s!"{e.file}:{e.span.startPos.line}:{e.span.startPos.col}: error: {e.message}"
+  let targetMod? :=
+    match extractProofHeaderName proofSrc with
+    | some hdrName =>
+      match orderedTMods.find? (fun tm => tm.name == hdrName) with
+      | some tm => some tm
+      | none => orderedTMods.getLast?
+    | none => orderedTMods.getLast?
+  match targetMod? with
+  | none => .error "no modules to verify"
+  | some tm =>
+    match verifyModuleWithProof tm proofFile proofSrc with
+    | .ok rep => .ok rep
+    | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
 
 end Xylem.Core

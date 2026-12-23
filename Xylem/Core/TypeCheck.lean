@@ -334,11 +334,13 @@ end
 structure TFn where
   name : String -- canonical name (`main` for entry module's `main`, else `Mod$fn`)
   displayName : String
+  isPartial : Bool := false
   quantVars : List Nat
   linearVars : List Nat
   eqVars : List Nat
   params : List (TPat × InferTy)
   retTy : InferTy
+  decreases : Option TExpr := none
   body : TExpr
   span : Span
   deriving Repr
@@ -1954,6 +1956,14 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       { curLayer := m.layer, tenv := tenv, tops := topEnv, imports := impScopes
       , ctorLookup := ctorLookup, recLookup := recLookup, typeLookup := typeLookup
       , exposedImportByName := exposedImportByName }
+    let tdecreases <-
+      match f.decreases with
+      | none => pure none
+      | some decExpr =>
+        let ((tdec, decTy), stDec) <- liftErr (inferExpr 2048 ctx paramLocals decExpr st)
+        let sDec <- liftErr (unify stDec.rigidVars decExpr.span .int decTy stDec.subst)
+        st := { stDec with subst := sDec }
+        pure (some tdec)
     let ((tbody, bodyTy), st1) <- liftErr (inferExpr 2048 ctx paramLocals f.body st)
     st := st1
     let s' <- liftErr (unify st.rigidVars f.body.span retTy bodyTy st.subst)
@@ -1972,9 +1982,9 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         if surf == f.name then (surf, cn, { sc with eqVars := eqVars }) else (surf, cn, sc)
 
     checkedFns := checkedFns ++ [{
-      name := canon, displayName := f.name
+      name := canon, displayName := f.name, isPartial := f.isPartial
       quantVars := qVars, linearVars := linVars, eqVars := eqVars
-      params := typedParams, retTy := retTy, body := tbody, span := f.span
+      params := typedParams, retTy := retTy, decreases := tdecreases, body := tbody, span := f.span
     }]
 
   -- 9. Report any compile-time typed holes.

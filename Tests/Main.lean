@@ -328,7 +328,7 @@ private def testRejections : IO Unit := do
     "does not derive `Ord`"
 
   assertReject "polymorphic_recursion_rejected"
-    "core module PolyRec exposing (main)\n\nbad : a -> Int\nbad x = bad (Just x)\n\nmain : Int\nmain = bad 1\n"
+    "core module PolyRec exposing (main)\n\nbad : Int -> a -> Int\nbad n x decreases n =\n  case n <= 0 of\n    True -> 0\n    False -> bad (n - 1) (Just x)\n\nmain : Int\nmain = bad 3 1\n"
     "polymorphic recursion detected on `bad`"
 
   assertReject "no_partial_app_via_hof"
@@ -528,6 +528,43 @@ private def testRejections : IO Unit := do
     ]
     "unused import `Core.Helper`"
 
+  -- === Milestone 4 rejections: Unconditional Totality Checker ===
+  assertReject "m4_totality_non_structural_no_decreases_core"
+    "core module M exposing (main)\n\ncount : Int -> Int\ncount n =\n  case n <= 0 of\n    True -> 0\n    False -> count (n - 1)\n\nmain : Int\nmain = count 5\n"
+    "requires an explicit `decreases <expr>` clause"
+
+  assertReject "m4_totality_non_structural_no_decreases_pure"
+    "pure module M exposing (main)\n\ncount : Int -> Int\ncount n =\n  case n <= 0 of\n    True -> 0\n    False -> count (n - 1)\n\nmain : Int\nmain = count 5\n"
+    "requires an explicit `decreases <expr>` clause"
+
+  assertReject "m4_totality_non_decreasing_same"
+    "core module M exposing (main)\n\nspin : Int -> Int\nspin n decreases n =\n  case n <= 0 of\n    True -> 0\n    False -> spin n\n\nmain : Int\nmain = spin 5\n"
+    "does not strictly decrease"
+
+  assertReject "m4_totality_non_decreasing_grow"
+    "pure module M exposing (main)\n\ngrow : Int -> Int\ngrow n decreases n =\n  case n <= 0 of\n    True -> 0\n    False -> grow (n + 1)\n\nmain : Int\nmain = grow 5\n"
+    "does not strictly decrease"
+
+  assertReject "m4_totality_unguarded_negative_pure"
+    "pure module M exposing (main)\n\nbadCount : Int -> Int\nbadCount n decreases n =\n  case n == 0 of\n    True -> 0\n    False -> badCount (n - 1)\n\nmain : Int\nmain = badCount 5\n"
+    "must be guarded non-negative"
+
+  assertReject "m4_totality_mutual_no_decreases"
+    "core module M exposing (main)\n\nisEven : Int -> Bool\nisEven n =\n  case n <= 0 of\n    True -> True\n    False -> isOdd (n - 1)\n\nisOdd : Int -> Bool\nisOdd n =\n  case n <= 0 of\n    True -> False\n    False -> isEven (n - 1)\n\nmain : Bool\nmain = isEven 4\n"
+    "mutually recursive function"
+
+  assertReject "m4_totality_non_int_decreases"
+    "core module M exposing (main)\n\nf : Int -> Int\nf n decreases True = n\n\nmain : Int\nmain = f 1\n"
+    "type mismatch"
+
+  assertReject "m4_totality_partial_with_decreases"
+    "shell module M exposing (main)\n\nloop : Int -> Int\npartial loop n decreases n = loop (n - 1)\n\nmain : Int\nmain = 0\n"
+    "cannot also carry a `decreases`"
+
+  assertReject "m4_totality_hof_self_recursion"
+    "core module M exposing (main)\n\napply : (Int -> Int) -> Int -> Int\napply f x = f x\n\nloop : Int -> Int\nloop n decreases n = apply loop n\n\nmain : Int\nmain = loop 1\n"
+    "unapplied higher-order value"
+
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
   runDifferentialCase tc "arith_basic"
@@ -575,7 +612,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok .unit)
 
   runDifferentialCase tc "recursion_and_mutual"
-    "core module Rec exposing (main)\n\nfib : Int -> Int\nfib n =\n  case n of\n    0 -> 0\n    1 -> 1\n    k -> fib (k - 1) + fib (k - 2)\n\nisEven : Int -> Bool\nisEven n =\n  case n of\n    0 -> True\n    k -> isOdd (k - 1)\n\nisOdd : Int -> Bool\nisOdd n =\n  case n of\n    0 -> False\n    k -> isEven (k - 1)\n\nsumTo : Int -> Int -> Int\nsumTo n acc =\n  case n == 0 of\n    True  -> acc\n    False -> sumTo (n - 1) (acc + n)\n\nmain : Int\nmain =\n  let f = fib 15\n      s = sumTo 100 0\n  in case isEven 20 && not (isOdd 20) of\n    True  -> f + s\n    False -> 0\n"
+    "core module Rec exposing (main)\n\nfib : Int -> Int\nfib n decreases n =\n  case n <= 1 of\n    True ->\n      case n <= 0 of\n        True -> 0\n        False -> 1\n    False -> fib (n - 1) + fib (n - 2)\n\nisEven : Int -> Bool\nisEven n decreases n =\n  case n <= 0 of\n    True -> True\n    False -> isOdd (n - 1)\n\nisOdd : Int -> Bool\nisOdd n decreases n =\n  case n <= 0 of\n    True -> False\n    False -> isEven (n - 1)\n\nsumTo : Int -> Int -> Int\nsumTo n acc decreases n =\n  case n <= 0 of\n    True  -> acc\n    False -> sumTo (n - 1) (acc + n)\n\nmain : Int\nmain =\n  let f = fib 15\n      s = sumTo 100 0\n  in case isEven 20 && not (isOdd 20) of\n    True  -> f + s\n    False -> 0\n"
     (.ok (.int (610 + 5050)))
 
   -- === Milestone 2 differential suite (updated for M3 affine ownership & 0-leak verified!) ===
@@ -776,11 +813,11 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- M3.1: `String` ops + strict RFC 3629 `String.fromUtf8` (valid + invalid UTF-8 never U+FFFD!)
   runDifferentialCase tc "m3_string_ops_and_utf8"
     ("pure module StrTest exposing (main)\n\n" ++
-     "mkByte : Int -> Byte\n" ++
-     "mkByte n =\n" ++
+     "mkByte : Byte -> Int -> Byte\n" ++
+     "mkByte fallback n =\n" ++
      "  case Byte.fromInt n of\n" ++
      "    Just b -> b\n" ++
-     "    Nothing -> mkByte 0\n\n" ++
+     "    Nothing -> fallback\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let a = \"hello \"\n" ++
@@ -789,9 +826,10 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      okEq = (c == \"hello 42\") && (c != \"world\")\n" ++
      "      okCmp = (String.compare &\"abc\" &\"abd\" == LT) && (String.compare &c &c == EQ)\n" ++
      "      b0 = Byte.toInt (String.byteAt &c 0)\n" ++
-     "      validUtf8 = [mkByte 72, mkByte 105, mkByte 33]\n" ++
-     "      badUtf8 = [mkByte 65, mkByte 255, mkByte 254]\n" ++
-     "      surrogateUtf8 = [mkByte 237, mkByte 160, mkByte 128]\n" ++
+     "      z = String.byteAt &c 0\n" ++
+     "      validUtf8 = [mkByte z 72, mkByte z 105, mkByte z 33]\n" ++
+     "      badUtf8 = [mkByte z 65, mkByte z 255, mkByte z 254]\n" ++
+     "      surrogateUtf8 = [mkByte z 237, mkByte z 160, mkByte z 128]\n" ++
      "      r1 =\n" ++
      "        case String.fromUtf8 validUtf8 of\n" ++
      "          Ok s -> ifOk s\n" ++
@@ -838,25 +876,25 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     ("pure module ArenaTest exposing (main)\n\n" ++
      "record Node = { label : String, weight : Int, next : Int }\n\n" ++
      "fillArena : Arena Node -> Int -> Int -> Arena Node\n" ++
-     "fillArena arn n prev =\n" ++
-     "  case n == 0 of\n" ++
+     "fillArena arn n prev decreases n =\n" ++
+     "  case n <= 0 of\n" ++
      "    True -> arn\n" ++
      "    False ->\n" ++
      "      let node = Node { label = String.fromInt n, weight = n, next = prev }\n" ++
      "          (arn2, id) = Arena.alloc arn node\n" ++
      "      in fillArena arn2 (n - 1) id\n\n" ++
-     "walkSum : &'a (Arena Node) -> Int -> Int -> Int\n" ++
-     "walkSum arn id acc =\n" ++
-     "  case id < 0 of\n" ++
+     "walkSum : &'a (Arena Node) -> Int -> Int -> Int -> Int\n" ++
+     "walkSum arn id fuel acc decreases fuel =\n" ++
+     "  case fuel <= 0 || id < 0 of\n" ++
      "    True -> acc\n" ++
      "    False ->\n" ++
      "      let n = Arena.get arn id\n" ++
-     "      in walkSum arn n.next (acc + n.weight + String.length n.label)\n\n" ++
+     "      in walkSum arn n.next (fuel - 1) (acc + n.weight + String.length n.label)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let a0 = Arena.new ()\n" ++
      "      a1 = fillArena a0 70 (-1)\n" ++
-     "      total = walkSum &a1 (Arena.len &a1 - 1) 0\n" ++
+     "      total = walkSum &a1 (Arena.len &a1 - 1) (Arena.len &a1) 0\n" ++
      "  in total + Arena.len &a1\n")
     -- sum(1..70) = 2485; digits len(1..9)=9, len(10..70)=61*2=122 => 131; total = 2616; + 70 = 2686
     (.ok (.int 2686))
@@ -1120,14 +1158,275 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     [cShimPath]
     s!"{35 + 100 + 90 + 15}\n"
 
+private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
+    (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
+  match verifyModulesWithProof [(s!"{name}.xy", xySrc)] s!"{name}.hol" holSrc with
+  | .error e =>
+    throw <| IO.userError s!"FAIL [{name}]: expected verification success, got:\n  {e}"
+  | .ok rep =>
+    if rep.obligationsTotal < minObligations then
+      throw <| IO.userError s!"FAIL [{name}]: expected at least {minObligations} obligation(s), got {rep.obligationsTotal}"
+    if rep.layer == .core && rep.obligationsProved != rep.obligationsTotal then
+      throw <| IO.userError s!"FAIL [{name}]: core module proved {rep.obligationsProved}/{rep.obligationsTotal} obligations"
+    if rep.theoremsProved.length < minTheorems then
+      throw <| IO.userError s!"FAIL [{name}]: expected at least {minTheorems} proved theorem(s), got {rep.theoremsProved.length}"
+    -- Independently audit EVERY produced LCF `Thm` has zero undischarged hypotheses!
+    for (tname, th) in rep.theoremsProved do
+      if !th.hyps.isEmpty then
+        throw <| IO.userError s!"FAIL [{name}]: theorem `{tname}` has undischarged hypotheses!"
+
+private def assertVerifyReject (name : String) (xySrc : String) (holSrc : String)
+    (expectedSubstr : String) : IO Unit := do
+  match verifyModulesWithProof [(s!"{name}.xy", xySrc)] s!"{name}.hol" holSrc with
+  | .ok rep =>
+    throw <| IO.userError s!"FAIL [{name}]: expected verification rejection containing `{expectedSubstr}`, but succeeded ({rep.obligationsProved}/{rep.obligationsTotal} obligations)"
+  | .error e =>
+    if !containsSubstr e expectedSubstr then
+      throw <| IO.userError s!"FAIL [{name}]: expected error containing `{expectedSubstr}`, got:\n  {e}"
+
+private def testMilestone4VerificationSuite : IO Unit := do
+  -- === Positive LCF HOL / Isar Verification Tests ===
+
+  -- 1. Safe arithmetic, bounded interval multiplication, call-site preconditions, & Isar commutativity theorem
+  let safeArithXy :=
+    "core module SafeArith exposing (safeAdd, safeMul, combo)\n\n" ++
+    "safeAdd : Int -> Int -> Int\n" ++
+    "safeAdd a b = a + b\n\n" ++
+    "safeMul : Int -> Int -> Int\n" ++
+    "safeMul a b = a * b\n\n" ++
+    "combo : Int -> Int\n" ++
+    "combo x = safeAdd (safeMul x 2) 10\n"
+  let safeArithHol :=
+    "proof SafeArith\n\n" ++
+    "requires safeAdd (a : Int) (b : Int) : -1000000 <= a /\\ a <= 1000000 /\\ -1000000 <= b /\\ b <= 1000000\n" ++
+    "requires safeMul (a : Int) (b : Int) : -1000 <= a /\\ a <= 1000 /\\ -1000 <= b /\\ b <= 1000\n" ++
+    "requires combo (x : Int) : -100 <= x /\\ x <= 100\n\n" ++
+    "discharge_all by simp [safeMul]\n\n" ++
+    "theorem safeAdd_comm : forall (a : Int) (b : Int). safeAdd a b = safeAdd b a\n" ++
+    "proof\n" ++
+    "  fix a : Int\n" ++
+    "  fix b : Int\n" ++
+    "  unfold safeAdd\n" ++
+    "  show a + b = b + a by arith\n" ++
+    "qed\n"
+  assertVerifyOk "m4_verify_safe_arith_and_precond" safeArithXy safeArithHol 4 5
+
+  -- 2. Euclidean division/mod + short-circuit `&&` LHS assumption propagation!
+  let euclidXy :=
+    "core module SafeEuclid exposing (safeDiv, checkedRatio)\n\n" ++
+    "safeDiv : Int -> Int -> Int\n" ++
+    "safeDiv a b = a / b\n\n" ++
+    "checkedRatio : Int -> Int -> Bool\n" ++
+    "checkedRatio a b = (b != 0) && (b != -1) && (a / b >= 0)\n"
+  let euclidHol :=
+    "proof SafeEuclid\n\n" ++
+    "requires safeDiv (a : Int) (b : Int) : b != 0 /\\ ~(a = i64Min /\\ b = -1)\n\n" ++
+    "discharge_all by arith\n"
+  assertVerifyOk "m4_verify_euclid_and_short_circuit" euclidXy euclidHol 2 2
+
+  -- 3. Finite-only Float + Array/String bounds VCs + lifetime erasure (`&Array Int`, `&String`)
+  let floatArrXy :=
+    "core module SafeBounds exposing (safeSqrt, safeNeg, safeGet, safeByteAt)\n\n" ++
+    "safeSqrt : Float -> Float\n" ++
+    "safeSqrt x = Float.sqrt x\n\n" ++
+    "safeNeg : Float -> Float\n" ++
+    "safeNeg x = Float.neg x\n\n" ++
+    "safeGet : &(Array Int) -> Int -> Int\n" ++
+    "safeGet arr idx = copy (Array.get arr idx)\n\n" ++
+    "safeByteAt : &String -> Int -> Byte\n" ++
+    "safeByteAt s idx = String.byteAt s idx\n"
+  let floatArrHol :=
+    "proof SafeBounds\n\n" ++
+    "requires safeSqrt (x : Float) : Float.le 0.0 x\n" ++
+    "requires safeGet (arr : Array Int) (idx : Int) : 0 <= idx /\\ idx < Array.length arr\n" ++
+    "requires safeByteAt (s : String) (idx : Int) : 0 <= idx /\\ idx < String.length s\n\n" ++
+    "discharge_all by arith\n"
+  assertVerifyOk "m4_verify_float_and_array" floatArrXy floatArrHol 4 4
+
+  -- 4. `decreases` termination VCs + inductive overflow invariant + mutual recursion!
+  let decXy :=
+    "core module TotalLoop exposing (sumTo, isEven, isOdd)\n\n" ++
+    "sumTo : Int -> Int -> Int\n" ++
+    "sumTo n acc decreases n =\n" ++
+    "  case n <= 0 of\n" ++
+    "    True -> acc\n" ++
+    "    False -> sumTo (n - 1) (acc + n)\n\n" ++
+    "isEven : Int -> Bool\n" ++
+    "isEven n decreases n =\n" ++
+    "  case n <= 0 of\n" ++
+    "    True -> True\n" ++
+    "    False -> isOdd (n - 1)\n\n" ++
+    "isOdd : Int -> Bool\n" ++
+    "isOdd n decreases n =\n" ++
+    "  case n <= 0 of\n" ++
+    "    True -> False\n" ++
+    "    False -> isEven (n - 1)\n"
+  let decHol :=
+    "proof TotalLoop\n\n" ++
+    "requires sumTo (n : Int) (acc : Int) : 0 <= n /\\ n <= 1000 /\\ 0 <= acc /\\ acc + n * 1000 <= 1000000000\n" ++
+    "requires isEven (n : Int) : 0 <= n\n" ++
+    "requires isOdd (n : Int) : 0 <= n\n\n" ++
+    "discharge_all by arith\n"
+  assertVerifyOk "m4_verify_decreases_and_mutual" decXy decHol 10 10
+
+  -- 5. Structured Isar `cases`, `have`, `exact`, and `unfold` over `absVal`
+  let absXy :=
+    "core module AbsMod exposing (absVal)\n\n" ++
+    "absVal : Int -> Int\n" ++
+    "absVal x =\n" ++
+    "  case x < 0 of\n" ++
+    "    True -> -x\n" ++
+    "    False -> x\n"
+  let absHol :=
+    "proof AbsMod\n\n" ++
+    "requires absVal (x : Int) : x > i64Min\n\n" ++
+    "discharge_all by arith\n\n" ++
+    "theorem absVal_nonneg : forall (x : Int). absVal x >= 0\n" ++
+    "proof\n" ++
+    "  fix x : Int\n" ++
+    "  unfold absVal\n" ++
+    "  cases x < 0\n" ++
+    "    case True =>\n" ++
+    "      have hpos : -x >= 0 by arith\n" ++
+    "      show (if x < 0 then -x else x) >= 0 by arith\n" ++
+    "    case False =>\n" ++
+    "      show (if x < 0 then -x else x) >= 0 by arith\n" ++
+    "qed\n"
+  assertVerifyOk "m4_verify_isar_cases_and_have" absXy absHol 1 2
+
+  -- 6. Automatic structural ADT recursion + LCF structural `induction` theorem!
+  let natXy :=
+    "core module NatProof exposing (MyNat(..), addNat)\n\n" ++
+    "data MyNat = Z | S MyNat\n\n" ++
+    "addNat : MyNat -> MyNat -> MyNat\n" ++
+    "addNat a b =\n" ++
+    "  case a of\n" ++
+    "    Z -> b\n" ++
+    "    S k -> S (addNat k b)\n"
+  let natHol :=
+    "proof NatProof\n\n" ++
+    "theorem addNat_right_zero : forall (n : MyNat). addNat n Z = n\n" ++
+    "proof\n" ++
+    "  induction n\n" ++
+    "    case Z =>\n" ++
+    "      unfold addNat\n" ++
+    "      show Z = Z by refl\n" ++
+    "    case S (k : MyNat) =>\n" ++
+    "      unfold addNat\n" ++
+    "      by simp\n" ++
+    "qed\n\n" ++
+    "theorem addNat_succ_zero_left : forall (k : MyNat). addNat (S Z) k = S k\n" ++
+    "proof\n" ++
+    "  fix k : MyNat\n" ++
+    "  unfold addNat\n" ++
+    "  unfold addNat\n" ++
+    "  show S k = S k by refl\n" ++
+    "qed\n"
+  assertVerifyOk "m4_verify_structural_induction_adt" natXy natHol 0 2
+
+  -- 7. Layer 2 `pure` optional proof file (zero mandatory trap VCs + lightweight theorem!)
+  let pureXy :=
+    "pure module PureHelper exposing (inc, double)\n\n" ++
+    "inc : Int -> Int\n" ++
+    "inc x = x + 1\n\n" ++
+    "double : Int -> Int\n" ++
+    "double x = x + x\n"
+  let pureHol :=
+    "proof PureHelper\n\n" ++
+    "theorem double_inc : forall (x : Int). double (inc x) = inc (inc (double x))\n" ++
+    "proof\n" ++
+    "  fix x : Int\n" ++
+    "  by simp [double, inc]\n" ++
+    "qed\n"
+  match verifyModulesWithProof [("PureHelper.xy", pureXy)] "PureHelper.hol" pureHol with
+  | .error e => throw <| IO.userError s!"FAIL [m4_verify_layer2_pure_optional_proof]: {e}"
+  | .ok rep =>
+    expect "pure module has zero mandatory obligations" (rep.obligationsTotal == 0 && rep.obligationsProved == 0)
+    expect "pure module proved 1 lightweight theorem" (rep.theoremsProved.length == 1)
+
+  -- === Adversarial Soundness Rejection Tests (LCF kernel & VC completeness cannot be cheated!) ===
+
+  -- R1: Undischarged `core` overflow VC (no `requires` & no discharge)
+  assertVerifyReject "m4_reject_undischarged_overflow_vc"
+    "core module BadAdd exposing (add)\n\nadd : Int -> Int -> Int\nadd a b = a + b\n"
+    "proof BadAdd\n"
+    "undischarged Layer 1 `core` proof obligation"
+
+  -- R2: Overflow VC cannot be discharged by `arith` without sufficient bounds
+  assertVerifyReject "m4_reject_unprovable_overflow_vc"
+    "core module BadAdd2 exposing (add)\n\nadd : Int -> Int -> Int\nadd a b = a + b\n"
+    "proof BadAdd2\ndischarge_all by arith\n"
+    "failed to discharge `add_int_overflow_1`"
+
+  -- R3: `a / b` missing `~(a = i64Min /\ b = -1)` guard MUST be rejected!
+  assertVerifyReject "m4_reject_div_missing_i64min_guard"
+    "core module BadDiv exposing (badDiv)\n\nbadDiv : Int -> Int -> Int\nbadDiv a b = a / b\n"
+    "proof BadDiv\nrequires badDiv (a : Int) (b : Int) : b != 0\ndischarge_all by arith\n"
+    "failed to discharge `badDiv_div_by_zero_1`"
+
+  -- R4: Caller violating callee `requires` precondition MUST be rejected!
+  assertVerifyReject "m4_reject_caller_violates_precond"
+    "core module BadCall exposing (safeDiv, caller)\n\nsafeDiv : Int -> Int -> Int\nsafeDiv a b = a / b\n\ncaller : Int -> Int -> Int\ncaller x y = safeDiv x y\n"
+    "proof BadCall\nrequires safeDiv (a : Int) (b : Int) : b != 0 /\\ ~(a = i64Min /\\ b = -1)\ndischarge_all by arith\n"
+    "failed to discharge `caller_precondition_safeDiv_1`"
+
+  -- R5: Off-by-one `Array.get` bounds (`<=` instead of `<`) MUST be rejected!
+  assertVerifyReject "m4_reject_array_oob_vc"
+    "core module BadIdx exposing (badGet)\n\nbadGet : &(Array Int) -> Int -> Int\nbadGet arr i = copy (Array.get arr i)\n"
+    "proof BadIdx\nrequires badGet (arr : Array Int) (i : Int) : 0 <= i /\\ i <= Array.length arr\ndischarge_all by arith\n"
+    "failed to discharge `badGet_index_bounds_1`"
+
+  -- R6: `decreases` missing `0 <= n` precondition MUST fail `decreases` VC!
+  assertVerifyReject "m4_reject_bad_decreases_vc"
+    "core module BadDec exposing (cd)\n\ncd : Int -> Int\ncd n decreases n =\n  case n == 0 of\n    True -> 0\n    False -> cd (n - 1)\n"
+    "proof BadDec\ndischarge_all by arith\n"
+    "failed to discharge"
+
+  -- R7: False arithmetic theorem MUST be rejected!
+  assertVerifyReject "m4_reject_false_theorem_arith"
+    "core module Trivial exposing (idInt)\n\nidInt : Int -> Int\nidInt x = x\n"
+    "proof Trivial\ntheorem bogus : forall (x : Int). x + 1 = x by arith\n"
+    "arith failed to discharge goal"
+
+  -- R8: Subtle false implication (`x > 0 -> x > 1`, counterexample `x = 1`) MUST be rejected!
+  assertVerifyReject "m4_reject_false_theorem_implication"
+    "core module Trivial2 exposing (idInt)\n\nidInt : Int -> Int\nidInt x = x\n"
+    "proof Trivial2\ntheorem bogus2 : forall (x : Int). x > 0 -> x > 1 by arith\n"
+    "arith failed to discharge goal"
+
+  -- R9: Isar `show` with wrong formula MUST be rejected!
+  assertVerifyReject "m4_reject_wrong_show_goal"
+    "core module Trivial3 exposing (idInt)\n\nidInt : Int -> Int\nidInt x = x\n"
+    "proof Trivial3\ntheorem badShow : forall (x : Int). x = x\nproof\n  fix x : Int\n  show x + 1 = x + 1 by arith\nqed\n"
+    "does not match active goal"
+
+  -- R10: Incomplete ADT induction (missing `S` branch) MUST be rejected!
+  assertVerifyReject "m4_reject_missing_induction_branch"
+    natXy
+    "proof NatProof\ntheorem badInd : forall (n : MyNat). addNat n Z = n\nproof\n  induction n\n    case Z =>\n      by simp [addNat]\nqed\n"
+    "missing induction branch for constructor `S`"
+
+  -- R11: Wrong constructor field type in `induction` (`Bool` instead of `MyNat`) MUST be rejected by `Thm.adtInduction`!
+  assertVerifyReject "m4_reject_wrong_induction_field_type"
+    natXy
+    "proof NatProof\ntheorem badIndTy : forall (n : MyNat). 0 = 0\nproof\n  induction n\n    case Z =>\n      by refl\n    case S (k : Bool) =>\n      by refl\nqed\n"
+    "field types do not match constructor signature"
+
+  -- R12: Mismatched proof header `proof OtherMod` MUST be rejected!
+  assertVerifyReject "m4_reject_wrong_proof_header"
+    "core module RealMod exposing (idInt)\n\nidInt : Int -> Int\nidInt x = x\n"
+    "proof OtherMod\n"
+    "does not match Xylem module `RealMod`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
   testRejections
+  testMilestone4VerificationSuite
   let tc <- match <- discoverToolchain with
     | .ok tc => pure tc
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 3 tests passed (unit + zero-cost/in-place IR checks + 73 rejection + 45 differential + 2 native shell/FFI x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4 tests passed (unit + zero-cost/in-place IR checks + 82 rejection + 19 HOL/Isar verification + 45 differential + 2 native shell/FFI x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

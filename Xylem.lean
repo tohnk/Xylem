@@ -10,6 +10,10 @@ import Xylem.Core.ModuleGraph
 import Xylem.Core.Maranget
 import Xylem.Core.TypeCheck
 import Xylem.Core.Ownership
+import Xylem.Core.Totality
+import Xylem.Core.HolKernel
+import Xylem.Core.HolExport
+import Xylem.Core.Isar
 import Xylem.Core.Lower
 import Xylem.Core.DropReuse
 import Xylem.Core.Eval

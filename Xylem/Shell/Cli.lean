@@ -22,7 +22,7 @@ def runCheckToolchain : IO UInt32 := do
     IO.println s!"clang: {tc.clangPath} ({clangFirst.trimAscii.toString})"
     return 0
 
-private def loadAndCompileFiles (filePaths : List String) : IO (Except String CoreProgram) := do
+private def loadSourceFiles (filePaths : List String) : IO (Except String (List (String × String))) := do
   if filePaths.isEmpty then
     return .error "no input `.xy` files specified"
   let mut sources : List (String × String) := []
@@ -31,29 +31,77 @@ private def loadAndCompileFiles (filePaths : List String) : IO (Except String Co
       return .error s!"file not found: {fp}"
     let src <- IO.FS.readFile fp
     sources := sources ++ [(fp, src)]
-  match compileModulesToCore sources with
-  | .ok prog => return .ok prog
-  | .error err =>
-    let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
-    return .error d.format
+  return .ok sources
+
+private def loadAndCompileFiles (filePaths : List String) : IO (Except String CoreProgram) := do
+  match <- loadSourceFiles filePaths with
+  | .error msg => return .error msg
+  | .ok sources =>
+    match compileModulesToCore sources with
+    | .ok prog => return .ok prog
+    | .error err =>
+      let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
+      return .error d.format
 
 private structure ParsedArgs where
   xyFiles : List String
   cShims : List System.FilePath
   outPath? : Option String
+  proofPath? : Option String
 
 private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
-  let rec goAll (accXy : List String) (accC : List System.FilePath) (outP : Option String) :
-      List String -> Except String ParsedArgs
-    | [] => .ok { xyFiles := accXy, cShims := accC, outPath? := outP }
-    | "-o" :: p :: tail => goAll accXy accC (some p) tail
+  let rec goAll (accXy : List String) (accC : List System.FilePath) (outP : Option String)
+      (proofP : Option String) : List String -> Except String ParsedArgs
+    | [] => .ok { xyFiles := accXy, cShims := accC, outPath? := outP, proofPath? := proofP }
+    | "-o" :: p :: tail => goAll accXy accC (some p) proofP tail
     | "-o" :: [] => .error "missing argument after `-o`"
-    | "--c-shim" :: p :: tail => goAll accXy (accC ++ [(p : System.FilePath)]) outP tail
+    | "--c-shim" :: p :: tail => goAll accXy (accC ++ [(p : System.FilePath)]) outP proofP tail
     | "--c-shim" :: [] => .error "missing argument after `--c-shim`"
+    | "--proof" :: p :: tail => goAll accXy accC outP (some p) tail
+    | "--proof" :: [] => .error "missing argument after `--proof`"
     | item :: tail =>
       if item.startsWith "-" then .error s!"unknown flag `{item}`"
-      else goAll (accXy ++ [item]) accC outP tail
-  goAll [] [] none rest
+      else goAll (accXy ++ [item]) accC outP proofP tail
+  goAll [] [] none none rest
+
+private def runExportHol (filePaths : List String) : IO UInt32 := do
+  match <- loadSourceFiles filePaths with
+  | .error msg =>
+    IO.eprintln msg
+    return 1
+  | .ok sources =>
+    match exportModulesToHol sources with
+    | .error err =>
+      let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
+      IO.eprintln d.format
+      return 1
+    | .ok exp =>
+      IO.print exp.render
+      return 0
+
+private def runVerify (parsed : ParsedArgs) : IO UInt32 := do
+  let proofPath <-
+    match parsed.proofPath? with
+    | some p => pure p
+    | none =>
+      IO.eprintln "error: `verify` requires `--proof <file.hol>`"
+      return 1
+  if !(<- System.FilePath.pathExists proofPath) then
+    IO.eprintln s!"error: proof file not found: {proofPath}"
+    return 1
+  match <- loadSourceFiles parsed.xyFiles with
+  | .error msg =>
+    IO.eprintln msg
+    return 1
+  | .ok sources =>
+    let proofSrc <- IO.FS.readFile proofPath
+    match verifyModulesWithProof sources proofPath proofSrc with
+    | .error msg =>
+      IO.eprintln msg
+      return 1
+    | .ok rep =>
+      IO.println s!"verified: {rep.moduleName} ({rep.layer.name}, {rep.obligationsProved}/{rep.obligationsTotal} obligations, {rep.theoremsProved.length} theorem(s))"
+      return 0
 
 private def runCheck (filePaths : List String) : IO UInt32 := do
   match <- loadAndCompileFiles filePaths with
@@ -173,6 +221,14 @@ def main (args : List String) : IO UInt32 := do
     match parseCliFlags rest with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => runCheck p.xyFiles
+  | "verify" :: rest =>
+    match parseCliFlags rest with
+    | .error err => IO.eprintln s!"error: {err}"; return 1
+    | .ok p => runVerify p
+  | "export-hol" :: rest =>
+    match parseCliFlags rest with
+    | .error err => IO.eprintln s!"error: {err}"; return 1
+    | .ok p => runExportHol p.xyFiles
   | "eval" :: rest =>
     match parseCliFlags rest with
     | .error err => IO.eprintln s!"error: {err}"; return 1

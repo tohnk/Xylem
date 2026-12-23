@@ -24,6 +24,7 @@ inductive TokKind where
   | kwLinear
   | kwDeriving
   | kwPartial
+  | kwDecreases
   | kwForeign
   | kwCopy
   | kwLet
@@ -96,6 +97,7 @@ def TokKind.describe : TokKind -> String
   | .kwLinear => "`linear`"
   | .kwDeriving => "`deriving`"
   | .kwPartial => "`partial`"
+  | .kwDecreases => "`decreases`"
   | .kwForeign => "`foreign`"
   | .kwCopy => "`copy`"
   | .kwLet => "`let`"
@@ -380,6 +382,7 @@ private def keywordOrLower (s : String) : TokKind :=
   | "linear" => .kwLinear
   | "deriving" => .kwDeriving
   | "partial" => .kwPartial
+  | "decreases" => .kwDecreases
   | "foreign" => .kwForeign
   | "copy" => .kwCopy
   | "let" => .kwLet

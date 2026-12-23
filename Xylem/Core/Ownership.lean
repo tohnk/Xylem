@@ -612,6 +612,9 @@ def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
     for (pp, _) in f.params do
       let ps <- bindTPatSlots tm.file tenv f.linearVars tm.subst fnScope [] pp
       paramSlots := ps ++ paramSlots
+    if let some decExpr := f.decreases then
+      -- Ghost termination measure: verify borrow/move hygiene on an isolated snapshot of params.
+      let _ <- checkExpr 2048 ctx paramSlots [] [] decExpr
     let (endEnv, retOrigs) <- checkExpr 2048 ctx paramSlots [] [] f.body
     -- 1. Every `linear` parameter must be discharged on all paths.
     checkLinearDischarged tm.file fnScope endEnv

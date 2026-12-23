@@ -21,7 +21,7 @@ structure ModuleError where
   message : String
   deriving Repr, BEq
 
-private def isFfiSafeTy : TyExpr -> Bool
+def isFfiSafeTy : TyExpr -> Bool
   | .con "Int" [] [] _ => true
   | .con "Byte" [] [] _ => true
   | .con "Float" [] [] _ => true
@@ -33,7 +33,7 @@ private def isFfiSafeTy : TyExpr -> Bool
   | .paren inner _ => isFfiSafeTy inner
   | _ => false
 
-private def checkFfiSignature (file : String) (fd : ForeignDecl) : Except ModuleError Unit := do
+def checkFfiSignature (file : String) (fd : ForeignDecl) : Except ModuleError Unit :=
   let rec walk (t : TyExpr) : Except ModuleError Unit :=
     match t with
     | .arrow a b _ => do
@@ -52,89 +52,111 @@ private def checkFfiSignature (file : String) (fd : ForeignDecl) : Except Module
         | _ => .ok ()
   walk fd.ty
 
-private def checkLayerConstructs (file : String) (m : Module) : Except ModuleError Unit := do
+def checkDeclForLayer (file : String) (m : Module) (d : Decl) : Except ModuleError Unit :=
+  match d with
+  | .foreignDecl fd =>
+    if !m.layer.allowsForeign then
+      .error { file := file, span := fd.span, message := s!"`foreign` declaration `{fd.name}` is only allowed in an `ffi` module (found in `{m.layer.name}` module `{m.name}`)" }
+    else
+      checkFfiSignature file fd
+  | .fn f =>
+    if m.layer == .ffi then
+      .error { file := file, span := f.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations (move `{f.name}` to `shell`/`pure`/`core`)" }
+    else if f.isPartial && !m.layer.allowsLinearIoAndPartial then
+      .error { file := file, span := f.span, message := s!"`partial` function `{f.name}` is only allowed in a `shell` module (found in `{m.layer.name}` module `{m.name}`)" }
+    else if f.isPartial && f.decreases.isSome then
+      .error { file := file, span := f.span, message := s!"`partial` function `{f.name}` cannot also carry a `decreases` termination measure" }
+    else .ok ()
+  | .sig s =>
+    if m.layer == .ffi then
+      .error { file := file, span := s.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }
+    else .ok ()
+  | .dataDecl dd =>
+    if m.layer == .ffi then
+      .error { file := file, span := dd.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }
+    else .ok ()
+  | .recordDecl rd =>
+    if m.layer == .ffi then
+      .error { file := file, span := rd.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }
+    else .ok ()
+
+def checkDeclsForLayer (file : String) (m : Module) : List Decl -> Except ModuleError Unit
+  | [] => .ok ()
+  | d :: rest => do
+    checkDeclForLayer file m d
+    checkDeclsForLayer file m rest
+
+def checkLayerConstructs (file : String) (m : Module) : Except ModuleError Unit :=
   if m.layer == .ffi && !m.imports.isEmpty then
     match m.imports with
     | imp :: _ =>
-      throw { file := file, span := imp.span, message := s!"`ffi` module `{m.name}` is a strict leaf layer and may not import `{imp.moduleName}`" }
-    | [] => pure ()
-  for d in m.decls do
-    match d with
-    | .foreignDecl fd =>
-      if !m.layer.allowsForeign then
-        throw { file := file, span := fd.span, message := s!"`foreign` declaration `{fd.name}` is only allowed in an `ffi` module (found in `{m.layer.name}` module `{m.name}`)" }
-      checkFfiSignature file fd
-    | .fn f =>
-      if m.layer == .ffi then
-        throw { file := file, span := f.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations (move `{f.name}` to `shell`/`pure`/`core`)" }
-      if f.isPartial && !m.layer.allowsLinearIoAndPartial then
-        throw { file := file, span := f.span, message := s!"`partial` function `{f.name}` is only allowed in a `shell` module (found in `{m.layer.name}` module `{m.name}`)" }
-      if f.isPartial && f.decreases.isSome then
-        throw { file := file, span := f.span, message := s!"`partial` function `{f.name}` cannot also carry a `decreases` termination measure" }
-    | .sig s =>
-      if m.layer == .ffi then
-        throw { file := file, span := s.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }
-    | .dataDecl dd =>
-      if m.layer == .ffi then
-        throw { file := file, span := dd.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }
-    | .recordDecl rd =>
-      if m.layer == .ffi then
-        throw { file := file, span := rd.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }
+      .error { file := file, span := imp.span, message := s!"`ffi` module `{m.name}` is a strict leaf layer and may not import `{imp.moduleName}`" }
+    | [] => checkDeclsForLayer file m m.decls
+  else
+    checkDeclsForLayer file m m.decls
+
+def checkNoDupAndConstructs (seen : List String) : List (String × Module) -> Except ModuleError Unit
+  | [] => .ok ()
+  | (file, m) :: rest =>
+    if seen.contains m.name then
+      .error { file := file, span := m.span, message := s!"duplicate module `{m.name}`" }
+    else
+      match checkLayerConstructs file m with
+      | .error e => .error e
+      | .ok () => checkNoDupAndConstructs (m.name :: seen) rest
+
+def checkModuleImports (allModules : List (String × Module)) (file : String) (m : Module)
+    (seenAliases : List String) : List ImportDecl -> Except ModuleError Unit
+  | [] => .ok ()
+  | imp :: rest =>
+    if seenAliases.contains imp.aliasName then
+      .error { file := file, span := imp.span, message := s!"duplicate import alias `{imp.aliasName}` in module `{m.name}`" }
+    else
+      match allModules.find? (fun (_, tm) => tm.name == imp.moduleName) with
+      | none =>
+        .error { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
+      | some (_, target) =>
+        if !Layer.canImport m.layer target.layer then
+          .error { file := file, span := imp.span, message := s!"layer violation: `{m.layer.name}` module `{m.name}` cannot import `{target.layer.name}` module `{target.name}`" }
+        else
+          checkModuleImports allModules file m (imp.aliasName :: seenAliases) rest
+
+def checkAllImports (allModules : List (String × Module)) : List (String × Module) -> Except ModuleError Unit
+  | [] => .ok ()
+  | (file, m) :: rest => do
+    checkModuleImports allModules file m [] m.imports
+    checkAllImports allModules rest
+
+def kahnSortLoop (fuel : Nat) (remaining sorted : List (String × Module)) (doneNames : List String) :
+    Except ModuleError (List (String × Module)) :=
+  match fuel with
+  | 0 =>
+    match remaining with
+    | [] => .ok sorted
+    | (file, m) :: _ =>
+      .error { file := file, span := m.span, message := s!"cyclic module import detected involving `{m.name}`" }
+  | fuel' + 1 =>
+    match remaining with
+    | [] => .ok sorted
+    | _ :: _ =>
+      let (ready, waiting) :=
+        remaining.partition fun (_, m) =>
+          m.imports.all (fun imp => doneNames.contains imp.moduleName)
+      match ready with
+      | [] =>
+        match waiting with
+        | (file, m) :: _ =>
+          .error { file := file, span := m.span, message := s!"cyclic module import detected involving `{m.name}`" }
+        | [] => .ok sorted
+      | _ :: _ =>
+        kahnSortLoop fuel' waiting (sorted ++ ready) (doneNames ++ ready.map (fun (_, m) => m.name))
 
 /-- Validate 4-layer boundaries, construct permissions, and acyclicity across a module set,
     returning `(filePath, Module)` pairs sorted in topological dependency order. -/
 def validateAndSortModules (modules : List (String × Module)) :
     Except ModuleError (List (String × Module)) := do
-  -- 1. Check duplicate module names & per-layer constructs
-  let mut seen : List String := []
-  for (file, m) in modules do
-    if seen.contains m.name then
-      throw { file := file, span := m.span, message := s!"duplicate module `{m.name}`" }
-    seen := m.name :: seen
-    checkLayerConstructs file m
-
-  let findMod (name : String) : Option (String × Module) :=
-    modules.find? (fun (_, m) => m.name == name)
-
-  -- 2. Validate every import exists & obeys Layer.canImport
-  for (file, m) in modules do
-    let mut seenAliases : List String := []
-    for imp in m.imports do
-      if seenAliases.contains imp.aliasName then
-        throw { file := file, span := imp.span, message := s!"duplicate import alias `{imp.aliasName}` in module `{m.name}`" }
-      seenAliases := imp.aliasName :: seenAliases
-      match findMod imp.moduleName with
-      | none =>
-        throw { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
-      | some (_, target) =>
-        if !Layer.canImport m.layer target.layer then
-          throw { file := file, span := imp.span, message := s!"layer violation: `{m.layer.name}` module `{m.name}` cannot import `{target.layer.name}` module `{target.name}`" }
-
-  -- 3. Topological sort (Kahn-style iterative peeling, bounded by `modules.length + 1`)
-  let mut remaining := modules
-  let mut sorted : List (String × Module) := []
-  let mut doneNames : List String := []
-  for _ in List.range (modules.length + 1) do
-    if !remaining.isEmpty then
-      let (ready, waiting) :=
-        remaining.partition fun (_, m) =>
-          m.imports.all (fun imp => doneNames.contains imp.moduleName)
-      if ready.isEmpty then
-        match waiting with
-        | (file, m) :: _ =>
-          throw { file := file, span := m.span, message := s!"cyclic module import detected involving `{m.name}`" }
-        | [] => pure ()
-      else
-        sorted := sorted ++ ready
-        doneNames := doneNames ++ ready.map (fun (_, m) => m.name)
-        remaining := waiting
-
-  if !remaining.isEmpty then
-    match remaining with
-    | (file, m) :: _ =>
-      throw { file := file, span := m.span, message := s!"cyclic module import detected involving `{m.name}`" }
-    | [] => pure ()
-
-  return sorted
+  checkNoDupAndConstructs [] modules
+  checkAllImports modules modules
+  kahnSortLoop (modules.length + 1) modules [] []
 
 end Xylem.Core

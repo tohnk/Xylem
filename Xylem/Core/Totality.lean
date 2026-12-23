@@ -39,7 +39,7 @@ def LinExpr.zero : LinExpr := { const := 0, coeffs := [] }
 def LinExpr.ofInt (k : Int) : LinExpr := { const := k, coeffs := [] }
 def LinExpr.ofVar (v : String) : LinExpr := { const := 0, coeffs := [(v, 1)] }
 
-private def addCoeff (v : String) (c : Int) : List (String × Int) -> List (String × Int)
+def addCoeff (v : String) (c : Int) : List (String × Int) -> List (String × Int)
   | [] => if c == 0 then [] else [(v, c)]
   | (k, cur) :: rest =>
     if k == v then
@@ -103,7 +103,7 @@ def substLinExpr (env : List (String × LinExpr)) (e : LinExpr) : Option LinExpr
   go (LinExpr.ofInt e.const) e.coeffs
 
 /-- Path linear constraint `lhs <= 0` or `lhs != 0` collected from enclosing `case`/guards. -/
-private inductive LinCond where
+inductive LinCond where
   | leZero (expr : LinExpr) -- `expr <= 0`
   | neqZero (expr : LinExpr) -- `expr != 0`
   deriving Repr, BEq
@@ -149,33 +149,27 @@ private def extractCondsFromBool (fuel : Nat) (negate : Bool) (e : TExpr) : List
       extractCondsFromBool fuel' (!negate) (.binary .eq l r .int .bool (Span.point { offset := 0, line := 1, col := 1 }))
     | _ => []
 
+/-- One pass of integer disequality tightening (`e <= 0 /\ (e != 0 \/ -e != 0) ==> e + 1 <= 0`). -/
+def tightenLinConds (conds : List LinCond) : List LinCond :=
+  conds.foldl (fun acc c =>
+    match c with
+    | .leZero e =>
+      let hasNeq := conds.any fun c2 =>
+        match c2 with
+        | .neqZero d => d == e || d == e.neg
+        | .leZero _ => false
+      if hasNeq then .leZero (LinExpr.add e (LinExpr.ofInt 1)) :: acc else acc
+    | .neqZero _ => acc) conds
+
 /-- Check whether `target >= 0` (i.e. `-target <= 0`) follows from `conds` via constant check,
     direct linear matching, or integer disequality tightening (`e >= 0 /\ e != 0 => e - 1 >= 0`). -/
-private def provesNonNeg (conds : List LinCond) (target : LinExpr) : Bool :=
+def provesNonNeg (conds : List LinCond) (target : LinExpr) : Bool :=
   let negTarget := target.neg -- want `negTarget <= 0`
   if target.coeffs.isEmpty then
     target.const >= 0
   else
-    -- Tighten any `e <= 0` with `e != 0` to `e + 1 <= 0` (equivalently `-e >= 0 /\ -e != 0 => -e >= 1`).
-    let tightened := conds.foldl (fun acc c =>
-      match c with
-      | .leZero e =>
-        let hasNeq := conds.any fun c2 =>
-          match c2 with
-          | .neqZero d => d == e || d == e.neg
-          | .leZero _ => false
-        if hasNeq then .leZero (LinExpr.add e (LinExpr.ofInt 1)) :: acc else acc
-      | .neqZero _ => acc) conds
     -- Run 2 passes of tightening (handles `n >= 0 /\ n != 0 /\ n != 1 => n >= 2`!)
-    let tightened2 := tightened.foldl (fun acc c =>
-      match c with
-      | .leZero e =>
-        let hasNeq := tightened.any fun c2 =>
-          match c2 with
-          | .neqZero d => d == e || d == e.neg
-          | .leZero _ => false
-        if hasNeq then .leZero (LinExpr.add e (LinExpr.ofInt 1)) :: acc else acc
-      | .neqZero _ => acc) tightened
+    let tightened2 := tightenLinConds (tightenLinConds conds)
     -- Check if any `leZero c` implies `negTarget <= 0`, i.e., `negTarget - c` is a constant `<= 0`.
     let directHit := tightened2.any fun c =>
       match c with

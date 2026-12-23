@@ -28,17 +28,17 @@ structure OwnershipError where
   message : String
   deriving Repr, BEq
 
-private inductive BorrowOrigin where
+inductive BorrowOrigin where
   | localOwner (varName : String) (scopeId : Nat) (varSpan : Span)
   | paramLifetime (ltName : String)
   deriving Repr, BEq
 
-private inductive VarStatus where
+inductive VarStatus where
   | live
   | moved (atSpan : Span)
   deriving Repr, BEq
 
-private structure VarSlot where
+structure VarSlot where
   name : String
   kind : OwnershipKind
   status : VarStatus
@@ -48,19 +48,19 @@ private structure VarSlot where
   isCapturedReadOnly : Bool := false
   deriving Repr
 
-private abbrev OwnEnv := List VarSlot
+abbrev OwnEnv := List VarSlot
 
-private def lookupSlot (name : String) : OwnEnv -> Option VarSlot
+def lookupSlot (name : String) : OwnEnv -> Option VarSlot
   | [] => none
   | s :: rest => if s.name == name then some s else lookupSlot name rest
 
-private def lookupExactSlot (target : VarSlot) : OwnEnv -> Option VarSlot
+def lookupExactSlot (target : VarSlot) : OwnEnv -> Option VarSlot
   | [] => none
   | s :: rest =>
     if s.name == target.name && s.scopeId == target.scopeId && s.span == target.span then some s
     else lookupExactSlot target rest
 
-private def markMoved (name : String) (sp : Span) : OwnEnv -> OwnEnv
+def markMoved (name : String) (sp : Span) : OwnEnv -> OwnEnv
   | [] => []
   | s :: rest =>
     if s.name == name then { s with status := .moved sp } :: rest
@@ -171,17 +171,25 @@ private def collectUsedVars (fuel : Nat) (bound : List String) (e : TExpr) : Lis
               ga ++ cu ++ collectUsedVars fuel' b2 g.body) []
         a ++ au) su
 
+def checkEnvNotBorrowing (file : String) (sp : Span) (slotName : String)
+    (targetOrigin : BorrowOrigin) (liveAfter : List String) : OwnEnv -> Except OwnershipError Unit
+  | [] => .ok ()
+  | s :: rest =>
+    if s.status == .live && s.origins.contains targetOrigin && liveAfter.contains s.name then
+      .error { file := file, span := sp, message := s!"cannot move `{slotName}` while borrow `{s.name}` is still live" }
+    else
+      checkEnvNotBorrowing file sp slotName targetOrigin liveAfter rest
+
 /-- Check whether moving `slot` is blocked by any active borrow in `env` that is still
     referenced in `liveAfter` (NLL) or in `inExprBorrows` (same-expression borrow conflict). -/
-private def checkNotBorrowed (file : String) (sp : Span) (slot : VarSlot)
+def checkNotBorrowed (file : String) (sp : Span) (slot : VarSlot)
     (env : OwnEnv) (liveAfter : List String) (inExprBorrows : List BorrowOrigin) :
-    Except OwnershipError Unit := do
+    Except OwnershipError Unit :=
   let targetOrigin := BorrowOrigin.localOwner slot.name slot.scopeId slot.span
   if inExprBorrows.contains targetOrigin then
-    throw { file := file, span := sp, message := s!"cannot move `{slot.name}` while it is borrowed in the same expression" }
-  for s in env do
-    if s.status == .live && s.origins.contains targetOrigin && liveAfter.contains s.name then
-      throw { file := file, span := sp, message := s!"cannot move `{slot.name}` while borrow `{s.name}` is still live" }
+    .error { file := file, span := sp, message := s!"cannot move `{slot.name}` while it is borrowed in the same expression" }
+  else
+    checkEnvNotBorrowing file sp slot.name targetOrigin liveAfter env
 
 /-- Bind all pattern variables of `pat` into `env` at `scopeId`, rejecting `_` on linear values. -/
 private def bindTPatSlots (file : String) (tenv : TypeEnv) (linVars : List Nat) (s : Subst)
@@ -223,60 +231,77 @@ private def bindTPatSlots (file : String) (tenv : TypeEnv) (linVars : List Nat) 
   go 64 pat
 
 /-- Ensure every `linear` slot declared at `scopeId` has been moved/discharged before scope exit. -/
-private def checkLinearDischarged (file : String) (scopeId : Nat) (env : OwnEnv) :
-    Except OwnershipError Unit := do
-  for slot in env do
+def checkLinearDischarged (file : String) (scopeId : Nat) : OwnEnv -> Except OwnershipError Unit
+  | [] => .ok ()
+  | slot :: rest =>
     if slot.scopeId == scopeId && slot.kind == .linear then
       match slot.status with
       | .live =>
-        throw { file := file, span := slot.span, message := s!"linear value `{slot.name}` must be explicitly discharged before scope exit" }
-      | .moved _ => pure ()
+        .error { file := file, span := slot.span, message := s!"linear value `{slot.name}` must be explicitly discharged before scope exit" }
+      | .moved _ => checkLinearDischarged file scopeId rest
+    else
+      checkLinearDischarged file scopeId rest
 
 /-- Ensure no returned borrow origin references a local variable declared at `scopeId`. -/
-private def checkNoEscapingScopeBorrow (file : String) (sp : Span) (scopeId : Nat)
-    (origins : List BorrowOrigin) : Except OwnershipError Unit := do
-  for o in origins do
+def checkNoEscapingScopeBorrow (file : String) (sp : Span) (scopeId : Nat) :
+    List BorrowOrigin -> Except OwnershipError Unit
+  | [] => .ok ()
+  | o :: rest =>
     match o with
     | .localOwner vname sid _ =>
       if sid == scopeId then
-        throw { file := file, span := sp, message := s!"cannot return borrow referencing local variable `{vname}` (would dangle after scope exit)" }
-    | .paramLifetime _ => pure ()
+        .error { file := file, span := sp, message := s!"cannot return borrow referencing local variable `{vname}` (would dangle after scope exit)" }
+      else
+        checkNoEscapingScopeBorrow file sp scopeId rest
+    | .paramLifetime _ => checkNoEscapingScopeBorrow file sp scopeId rest
+
+def mergeOneSlot (file : String) (sp : Span) (branchEnvs : List OwnEnv) (baseSlot : VarSlot) :
+    Except OwnershipError VarSlot :=
+  let statuses := branchEnvs.map fun benv =>
+    match lookupExactSlot baseSlot benv with
+    | some s => s.status
+    | none => baseSlot.status
+  let anyMoved := statuses.any (fun st => st != .live)
+  let allMoved := statuses.all (fun st => st != .live)
+  if baseSlot.kind == .linear && anyMoved && !allMoved then
+    .error { file := file, span := sp, message := s!"linear value `{baseSlot.name}` is discharged in some branches but left live in others" }
+  else
+    let finalStatus :=
+      if anyMoved then
+        match statuses.find? (fun st => st != .live) with
+        | some st => st
+        | none => .moved sp
+      else
+        .live
+    .ok { baseSlot with status := finalStatus }
+
+def mergeBranchSlots (file : String) (sp : Span) (branchEnvs : List OwnEnv) :
+    OwnEnv -> Except OwnershipError OwnEnv
+  | [] => .ok []
+  | s :: rest =>
+    match mergeOneSlot file sp branchEnvs s with
+    | .error e => .error e
+    | .ok s' =>
+      match mergeBranchSlots file sp branchEnvs rest with
+      | .error e => .error e
+      | .ok rest' => .ok (s' :: rest')
 
 /-- Merge post-branch environments across exhaustive branches (`case` arms / guards).
     Enforces linear branch-agreement (must be discharged in ALL or NONE of the branches). -/
-private def mergeBranchEnvs (file : String) (sp : Span) (baseEnv : OwnEnv)
-    (branchEnvs : List OwnEnv) : Except OwnershipError OwnEnv := do
+def mergeBranchEnvs (file : String) (sp : Span) (baseEnv : OwnEnv)
+    (branchEnvs : List OwnEnv) : Except OwnershipError OwnEnv :=
   match branchEnvs with
-  | [] => return baseEnv
-  | firstEnv :: restEnvs =>
-    let mut merged : OwnEnv := []
-    for baseSlot in baseEnv do
-      let statuses := (firstEnv :: restEnvs).map fun benv =>
-        match lookupExactSlot baseSlot benv with
-        | some s => s.status
-        | none => baseSlot.status
-      let anyMoved := statuses.any (fun st => st != .live)
-      let allMoved := statuses.all (fun st => st != .live)
-      if baseSlot.kind == .linear && anyMoved && !allMoved then
-        throw { file := file, span := sp, message := s!"linear value `{baseSlot.name}` is discharged in some branches but left live in others" }
-      let finalStatus :=
-        if anyMoved then
-          match statuses.find? (fun st => st != .live) with
-          | some st => st
-          | none => .moved sp
-        else
-          .live
-      merged := merged ++ [{ baseSlot with status := finalStatus }]
-    return merged
+  | [] => .ok baseEnv
+  | _ :: _ => mergeBranchSlots file sp branchEnvs baseEnv
 
-private structure OwnCtx where
+structure OwnCtx where
   file : String
   tenv : TypeEnv
   subst : Subst
   linVars : List Nat
   nextScope : Nat
 
-private def isPlaceExpr : TExpr -> Bool
+def isPlaceExpr : TExpr -> Bool
   | .localVar _ _ _ => true
   | .fieldAccess t _ _ _ _ _ _ _ => isPlaceExpr t
   | .borrow t _ _ => isPlaceExpr t
@@ -285,30 +310,30 @@ private def isPlaceExpr : TExpr -> Bool
 /-- Check a place expression in **read-only borrow** mode (used for `&target`, `copy target`,
     `==`/`!=` operands, closure call targets, and reading `Copy` fields). Never moves `target`;
     verifies it is `.live` and returns its `BorrowOrigin`s. -/
-private def checkExprBorrowed (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv)
-    (e : TExpr) : Except OwnershipError (List BorrowOrigin) := do
+def checkExprBorrowed (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv)
+    (e : TExpr) : Except OwnershipError (List BorrowOrigin) :=
   match fuel with
-  | 0 => return []
+  | 0 => .ok []
   | fuel' + 1 =>
     match e with
     | .localVar name _ sp =>
       match lookupSlot name env with
-      | none => return []
+      | none => .ok []
       | some slot =>
         match slot.status with
         | .moved msp =>
-          throw { file := ctx.file, span := sp, message := s!"cannot borrow moved value `{name}` (previously moved at {msp.startPos.line}:{msp.startPos.col})" }
+          .error { file := ctx.file, span := sp, message := s!"cannot borrow moved value `{name}` (previously moved at {msp.startPos.line}:{msp.startPos.col})" }
         | .live =>
           if !slot.origins.isEmpty then
-            return slot.origins
+            .ok slot.origins
           else
-            return [.localOwner name slot.scopeId slot.span]
+            .ok [.localOwner name slot.scopeId slot.span]
     | .fieldAccess target _ _ _ _ _ _ _ =>
       checkExprBorrowed fuel' ctx env target
     | .borrow target _ _ =>
       checkExprBorrowed fuel' ctx env target
     | _ =>
-      return [.localOwner "_temp" ctx.nextScope (Span.point { offset := 0, line := 1, col := 1 })]
+      .ok [.localOwner "_temp" ctx.nextScope (Span.point { offset := 0, line := 1, col := 1 })]
 
 /-- Main ownership & lifetime traversal over a `TExpr`.
     Returns `(updatedEnv, returnedBorrowOrigins)`. -/

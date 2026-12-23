@@ -478,8 +478,9 @@ private def removeHyp (target : HolTerm) (hs : List HolTerm) : List HolTerm :=
 /-! ### Primitive LCF Inference Rules -/
 
 def Thm.assume (p : HolTerm) : Except String Thm :=
-  if holTermTy? 128 p == some .bool then .ok (Thm.mk [p] p)
-  else .error s!"Thm.assume: term is not Bool: {p.render}"
+  match holTermTy? 128 p with
+  | some .bool => .ok (Thm.mk [p] p)
+  | _ => .error s!"Thm.assume: term is not Bool: {p.render}"
 
 def Thm.refl (t : HolTerm) : Except String Thm :=
   if (holTermTy? 128 t).isSome then .ok (Thm.mk [] (.eq t t))
@@ -778,12 +779,12 @@ All derivations operate over exact mathematical integers `Int` (no floating appr
      - Contradiction check: `k <= 0` with `k > 0`, `0 != 0`, `False`, or `P` and `~P` (and `Float.isFinite` rules).
 -/
 
-private structure HolLin where
+structure HolLin where
   const : Int
   terms : List (String × Int) -- keyed by canonical `HolTerm.render` of atomic int subterms
   deriving Repr, BEq
 
-private def holLinAddCoeff (k : String) (c : Int) : List (String × Int) -> List (String × Int)
+def holLinAddCoeff (k : String) (c : Int) : List (String × Int) -> List (String × Int)
   | [] => if c == 0 then [] else [(k, c)]
   | (n, cur) :: rest =>
     if n == k then
@@ -791,26 +792,26 @@ private def holLinAddCoeff (k : String) (c : Int) : List (String × Int) -> List
       if nc == 0 then rest else (n, nc) :: rest
     else (n, cur) :: holLinAddCoeff k c rest
 
-private def holLinAdd (a b : HolLin) : HolLin :=
+def holLinAdd (a b : HolLin) : HolLin :=
   { const := a.const + b.const
   , terms := b.terms.foldl (fun acc (k, c) => holLinAddCoeff k c acc) a.terms }
 
-private def holLinNeg (a : HolLin) : HolLin :=
+def holLinNeg (a : HolLin) : HolLin :=
   { const := -a.const, terms := a.terms.map (fun (k, c) => (k, -c)) }
 
-private def holLinSub (a b : HolLin) : HolLin :=
+def holLinSub (a b : HolLin) : HolLin :=
   holLinAdd a (holLinNeg b)
 
-private def holLinScale (k : Int) (a : HolLin) : HolLin :=
+def holLinScale (k : Int) (a : HolLin) : HolLin :=
   if k == 0 then { const := 0, terms := [] }
   else { const := k * a.const, terms := a.terms.map (fun (n, c) => (n, k * c)) }
 
-private def holLinIsConst (a : HolLin) : Option Int :=
+def holLinIsConst (a : HolLin) : Option Int :=
   if a.terms.isEmpty then some a.const else none
 
 /-- Convert any `HolTerm` of type `Int` into a normalized `HolLin`, treating opaque int terms
     (like `Array.length arr` or `a * b` with two non-constants) as atomic keys. -/
-private def termToHolLin (fuel : Nat) (t : HolTerm) : HolLin :=
+def termToHolLin (fuel : Nat) (t : HolTerm) : HolLin :=
   match fuel with
   | 0 => { const := 0, terms := [(t.render, 1)] }
   | fuel' + 1 =>
@@ -911,7 +912,7 @@ private def addNeqZero (e : HolLin) (f : ArithFacts) : ArithFacts :=
 /-- Find the first binder-free `.ite c t1 t2` inside an atomic formula `t`, returning
     `some (c, t[ite := t1], t[ite := t2])` for classical case-splitting inside `refuteFormulaList`.
     Stops at binders (`.lam`, `.forall`, `.exists`, `.matchCtor`) to guarantee zero capture. -/
-private def splitIteInTerm? (fuel : Nat) (t : HolTerm) : Option (HolTerm × HolTerm × HolTerm) :=
+def splitIteInTerm? (fuel : Nat) (t : HolTerm) : Option (HolTerm × HolTerm × HolTerm) :=
   match fuel with
   | 0 => none
   | fuel' + 1 =>
@@ -937,6 +938,72 @@ private def splitIteInTerm? (fuel : Nat) (t : HolTerm) : Option (HolTerm × HolT
     | .emod a b => split2 a b HolTerm.emod
     | .app f a => split2 f a HolTerm.app
     | _ => none
+
+/-- Sound integer disequality tightening: `e <= 0 /\ (e != 0 \/ -e != 0) ==> e + 1 <= 0`. -/
+def tightenHolLin (les : List HolLin) (neqs : List HolLin) : List HolLin :=
+  les.foldl (fun acc e =>
+    let hitsNeq := neqs.any (fun d => d == e || d == holLinNeg e)
+    if hitsNeq then
+      let tight := holLinAdd e { const := 1, terms := [] }
+      if acc.contains tight then acc else tight :: acc
+    else acc) les
+
+/-- True iff `les` contains an explicit constant contradiction `c <= 0` with `c > 0`. -/
+def hasConstClash (les : List HolLin) : Bool :=
+  les.any fun e =>
+    match holLinIsConst e with
+    | some c => c > 0
+    | none => false
+
+/-- Extract sound single-variable integer interval bounds `[lo, hi]` for `key` from `les`. -/
+def getHolLinBounds (les : List HolLin) (key : String) : Option Int × Option Int :=
+  les.foldl (fun (lo?, hi?) e =>
+    match e.terms with
+    | [(k, c)] =>
+      if k != key then (lo?, hi?)
+      else if c > 0 then
+        -- `c * k + const <= 0` => `k <= (-const) / c` (Euclidean floor)
+        let u := (-e.const) / c
+        let hi' := match hi? with | some h => some (min h u) | none => some u
+        (lo?, hi')
+      else if c < 0 then
+        -- `c * k + const <= 0` with `c < 0` => `(-c) * k >= const` => `k >= ceil(const / -c)`
+        let d := -c
+        let l := (e.const + d - 1) / d
+        let lo' := match lo? with | some lo => some (max lo l) | none => some l
+        (lo', hi?)
+      else (lo?, hi?)
+    | _ => (lo?, hi?)) (none, none)
+
+/-- One step of sound Fourier–Motzkin elimination on variable `v` over `les` (bounded output cap). -/
+def fmElimVar (v : String) (les : List HolLin) : List HolLin :=
+  let pos := les.filter (fun e => match e.terms.find? (·.1 == v) with | some (_, c) => c > 0 | none => false)
+  let neg := les.filter (fun e => match e.terms.find? (·.1 == v) with | some (_, c) => c < 0 | none => false)
+  let rest := les.filter (fun e => !(e.terms.any (·.1 == v)))
+  pos.foldl (fun acc ep =>
+    match ep.terms.find? (·.1 == v) with
+    | some (_, cp) =>
+      neg.foldl (fun acc2 en =>
+        if acc2.length >= 64 then acc2
+        else
+          match en.terms.find? (·.1 == v) with
+          | some (_, cn) =>
+            if cp > 0 && cn < 0 then
+              let comb := holLinAdd (holLinScale (-cn) ep) (holLinScale cp en)
+              if acc2.contains comb then acc2 else comb :: acc2
+            else acc2
+          | none => acc2) acc
+    | none => acc) rest
+
+/-- Iterative Fourier–Motzkin + disequality-tightening refutation loop. -/
+def fmLoop (neqs : List HolLin) : List String -> List HolLin -> Bool
+  | [], cur => hasConstClash cur
+  | v :: vrest, cur =>
+    if hasConstClash cur then true
+    else
+      let tightenedCur := tightenHolLin cur neqs
+      if hasConstClash tightenedCur then true
+      else fmLoop neqs vrest (fmElimVar v tightenedCur)
 
 /-- Extract conjunctive literals from a list of assumed formulas into `ArithFacts`,
     splitting disjunctions via a bounded branch search (`branchFuel`). -/
@@ -973,40 +1040,9 @@ private def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : 
         if floatContradicted then true
         else
           -- 3. Sound linear-integer closure: disequality tightening + bounded interval multiplication + Fourier–Motzkin!
-          let tighten (les : List HolLin) (neqs : List HolLin) : List HolLin :=
-            les.foldl (fun acc e =>
-              let hitsNeq := neqs.any (fun d => d == e || d == holLinNeg e)
-              if hitsNeq then
-                let tight := holLinAdd e { const := 1, terms := [] }
-                if acc.contains tight then acc else tight :: acc
-              else acc) les
-          let les1 := tighten (tighten facts.leZeros facts.neqZeros) facts.neqZeros
-          -- Check for immediate constant contradiction `c <= 0` with `c > 0`
-          let hasConstClash (les : List HolLin) : Bool :=
-            les.any fun e =>
-              match holLinIsConst e with
-              | some c => c > 0
-              | none => false
+          let les1 := tightenHolLin (tightenHolLin facts.leZeros facts.neqZeros) facts.neqZeros
           if hasConstClash les1 then true
           else
-            -- Extract single-variable bounds `[lo, hi]` from `les1` to bound any `mul` atoms cleanly!
-            let getBounds (les : List HolLin) (key : String) : Option Int × Option Int :=
-              les.foldl (fun (lo?, hi?) e =>
-                match e.terms with
-                | [(k, c)] =>
-                  if k != key then (lo?, hi?)
-                  else if c > 0 then
-                    -- `c * k + const <= 0` => `k <= (-const) / c` (floor!)
-                    let u := (-e.const) / c
-                    let hi' := match hi? with | some h => some (min h u) | none => some u
-                    (lo?, hi')
-                  else
-                    -- `c * k + const <= 0` with `c < 0` => `(-c) * k >= const` => `k >= ceil(const / -c)`
-                    let d := -c
-                    let l := (e.const + d - 1) / d
-                    let lo' := match lo? with | some lo => some (max lo l) | none => some l
-                    (lo', hi?)
-                | _ => (lo?, hi?)) (none, none)
             let mulTerms := (facts.posAtoms ++ facts.negAtoms).foldl (fun acc t => acc ++ collectMulTerms 32 t) []
             let lesWithMul := mulTerms.foldl (fun acc (mt, a, b) =>
               let la := termToHolLin 32 a
@@ -1014,8 +1050,8 @@ private def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : 
               match la.terms, lb.terms with
               | [(ka, 1)], [(kb, 1)] =>
                 if la.const == 0 && lb.const == 0 then
-                  let (loA?, hiA?) := getBounds acc ka
-                  let (loB?, hiB?) := getBounds acc kb
+                  let (loA?, hiA?) := getHolLinBounds acc ka
+                  let (loB?, hiB?) := getHolLinBounds acc kb
                   match loA?, hiA?, loB?, hiB? with
                   | some loA, some hiA, some loB, some hiB =>
                     let p1 := loA * loB
@@ -1030,38 +1066,9 @@ private def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : 
                   | _, _, _, _ => acc
                 else acc
               | _, _ => acc) les1
-            -- Sound Fourier–Motzkin variable elimination (bounded iterations & constraint cap)
-            let fmElimVar (v : String) (les : List HolLin) : List HolLin :=
-              let pos := les.filter (fun e => match e.terms.find? (·.1 == v) with | some (_, c) => c > 0 | none => false)
-              let neg := les.filter (fun e => match e.terms.find? (·.1 == v) with | some (_, c) => c < 0 | none => false)
-              let rest := les.filter (fun e => !(e.terms.any (·.1 == v)))
-              let combined := pos.foldl (fun acc ep =>
-                match ep.terms.find? (·.1 == v) with
-                | some (_, cp) =>
-                  neg.foldl (fun acc2 en =>
-                    if acc2.length >= 64 then acc2
-                    else
-                      match en.terms.find? (·.1 == v) with
-                      | some (_, cn) =>
-                        let comb := holLinAdd (holLinScale (-cn) ep) (holLinScale cp en)
-                        if acc2.contains comb then acc2 else comb :: acc2
-                      | none => acc2) acc
-                | none => acc) rest
-              combined
             let allVars := lesWithMul.foldl (fun acc e =>
               e.terms.foldl (fun a (k, _) => if a.contains k then a else k :: a) acc) []
-            let rec fmLoop (vs : List String) (cur : List HolLin) : Bool :=
-              if hasConstClash cur then true
-              else
-                match vs with
-                | [] => false
-                | v :: vrest =>
-                  let tightenedCur := tighten cur facts.neqZeros
-                  if hasConstClash tightenedCur then true
-                  else
-                    let next := fmElimVar v tightenedCur
-                    fmLoop vrest next
-            fmLoop allVars lesWithMul
+            fmLoop facts.neqZeros allVars lesWithMul
     | cur :: rest =>
       match branchFuel with
       | 0 => false

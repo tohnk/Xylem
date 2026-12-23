@@ -60,28 +60,28 @@ structure MarangetOracle where
   /-- Returns the argument column types for a given constructor applied to a column type. -/
   argTysOf : MColTy -> MCtor -> List MColTy
 
-private def replicateWild (n : Nat) : List MPat :=
+def replicateWild (n : Nat) : List MPat :=
   List.replicate n MPat.wild
 
 /-- Specialize a single matrix row against constructor `c` of arity `a`. -/
-private def specializeRow (c : MCtor) : List MPat -> Option (List MPat)
+def specializeRow (c : MCtor) : List MPat -> Option (List MPat)
   | [] => none
   | .wild :: rest => some (replicateWild c.arity ++ rest)
   | .con h args :: rest =>
     if h == c then some (args ++ rest) else none
 
-private def specializeMatrix (c : MCtor) (mat : List (List MPat)) : List (List MPat) :=
+def specializeMatrix (c : MCtor) (mat : List (List MPat)) : List (List MPat) :=
   mat.filterMap (specializeRow c)
 
 /-- Default matrix `D(P)`: keeps rows whose first column is a wildcard. -/
-private def defaultMatrix (mat : List (List MPat)) : List (List MPat) :=
+def defaultMatrix (mat : List (List MPat)) : List (List MPat) :=
   mat.filterMap fun row =>
     match row with
     | .wild :: rest => some rest
     | _ => none
 
 /-- Distinct root constructors appearing in column 0 of `mat`. -/
-private def headCtors (mat : List (List MPat)) : List MCtor :=
+def headCtors (mat : List (List MPat)) : List MCtor :=
   let rec go (acc : List MCtor) : List (List MPat) -> List MCtor
     | [] => acc.reverse
     | row :: rest =>
@@ -92,7 +92,7 @@ private def headCtors (mat : List (List MPat)) : List MCtor :=
   go [] mat
 
 /-- True iff `present` covers every constructor in `sig`. -/
-private def isCompleteSig (sig : CtorSig) (present : List MCtor) : Bool :=
+def isCompleteSig (sig : CtorSig) (present : List MCtor) : Bool :=
   match sig with
   | .infinite => false
   | .finite all => all.all (fun c => present.contains c)
@@ -146,49 +146,51 @@ private def renderWitness (c : MCtor) (args : List String) : String :=
     let pairs := (fnames.zip args).map (fun (f, v) => s!"{f} = {v}")
     s!"{typeName} \{ {String.intercalate ", " pairs} }"
 
-/-- Maranget's `I(P, n)` missing-pattern witness finder.
-    Returns `none` iff `mat` is exhaustive; otherwise returns `some witnessVec`. -/
-def findMissing (fuel : Nat) (oracle : MarangetOracle) (colTys : List MColTy)
-    (mat : List (List MPat)) : Option (List String) :=
-  match fuel with
-  | 0 => none
-  | fuel' + 1 =>
-    match colTys with
-    | [] => if mat.isEmpty then some [] else none
-    | ty :: tyRest =>
-      let present := headCtors mat
-      let sig := oracle.sigOf ty
-      if isCompleteSig sig present then
-        match sig with
-        | .finite all =>
-          let rec tryAll : List MCtor -> Option (List String)
-            | [] => none
-            | c :: rest =>
-              let specMat := specializeMatrix c mat
-              let argTys := oracle.argTysOf ty c
-              match findMissing fuel' oracle (argTys ++ tyRest) specMat with
-              | none => tryAll rest
-              | some wit =>
-                let ar := c.arity
-                let argWits := wit.take ar
-                let tailWits := wit.drop ar
-                some (renderWitness c argWits :: tailWits)
-          tryAll all
-        | .infinite => none
-      else
-        match findMissing fuel' oracle tyRest (defaultMatrix mat) with
-        | none => none
-        | some tailWits =>
+/-! Maranget's `I(P, n)` missing-pattern witness finder. -/
+mutual
+  def findMissingTryAll (fuel' : Nat) (oracle : MarangetOracle) (ty : MColTy)
+      (tyRest : List MColTy) (mat : List (List MPat)) : List MCtor -> Option (List String)
+    | [] => none
+    | c :: rest =>
+      let specMat := specializeMatrix c mat
+      let argTys := oracle.argTysOf ty c
+      match findMissing fuel' oracle (argTys ++ tyRest) specMat with
+      | none => findMissingTryAll fuel' oracle ty tyRest mat rest
+      | some wit =>
+        let ar := c.arity
+        let argWits := wit.take ar
+        let tailWits := wit.drop ar
+        some (renderWitness c argWits :: tailWits)
+
+  def findMissing (fuel : Nat) (oracle : MarangetOracle) (colTys : List MColTy)
+      (mat : List (List MPat)) : Option (List String) :=
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match colTys with
+      | [] => if mat.isEmpty then some [] else none
+      | ty :: tyRest =>
+        let present := headCtors mat
+        let sig := oracle.sigOf ty
+        if isCompleteSig sig present then
           match sig with
-          | .finite all =>
-            match all.find? (fun c => !present.contains c) with
-            | some missingC =>
-              let w := renderWitness missingC (List.replicate missingC.arity "_")
+          | .finite all => findMissingTryAll fuel' oracle ty tyRest mat all
+          | .infinite => none
+        else
+          match findMissing fuel' oracle tyRest (defaultMatrix mat) with
+          | none => none
+          | some tailWits =>
+            match sig with
+            | .finite all =>
+              match all.find? (fun c => !present.contains c) with
+              | some missingC =>
+                let w := renderWitness missingC (List.replicate missingC.arity "_")
+                some (w :: tailWits)
+              | none => some ("_" :: tailWits)
+            | .infinite =>
+              let w := if present.isEmpty then "_" else "_"
               some (w :: tailWits)
-            | none => some ("_" :: tailWits)
-          | .infinite =>
-            let w := if present.isEmpty then "_" else "_"
-            some (w :: tailWits)
+end
 
 /-- Check exhaustiveness and arm redundancy for a `case` expression's pattern list.
     Returns `Except String Unit` with either an unreachable-arm index or a missing-pattern witness. -/

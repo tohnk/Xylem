@@ -55,21 +55,21 @@ inductive EvalResult where
   | internalError (msg : String)
   deriving Repr, BEq
 
-private abbrev ValEnv := List (String × Val)
+abbrev ValEnv := List (String × Val)
 
-private def lookupVal (name : String) : ValEnv -> Option Val
+def lookupVal (name : String) : ValEnv -> Option Val
   | [] => none
   | (k, v) :: rest => if k == name then some v else lookupVal name rest
 
-private def lookupFn (name : String) : List CoreFn -> Option CoreFn
+def lookupFn (name : String) : List CoreFn -> Option CoreFn
   | [] => none
   | f :: rest => if f.name == name then some f else lookupFn name rest
 
-private def lookupClo (name : String) : List CoreClosureFn -> Option CoreClosureFn
+def lookupClo (name : String) : List CoreClosureFn -> Option CoreClosureFn
   | [] => none
   | c :: rest => if c.name == name then some c else lookupClo name rest
 
-private def evalAtom (env : ValEnv) : Atom -> EvalResult
+def evalAtom (env : ValEnv) : Atom -> EvalResult
   | .intLit n => .ok (.int n)
   | .byteLit n => .ok (.byte n)
   | .floatLit f => .ok (.float f)
@@ -81,20 +81,20 @@ private def evalAtom (env : ValEnv) : Atom -> EvalResult
     | some v => .ok v
     | none => .internalError s!"unbound Core IR variable `{name}`"
 
-private def liftIntResult : IntResult -> EvalResult
+def liftIntResult : IntResult -> EvalResult
   | .ok n => .ok (.int n)
   | .trap r => .trap r
 
-private def checkFiniteFloat (f : Float) : EvalResult :=
+def checkFiniteFloat (f : Float) : EvalResult :=
   if f.isNaN || f.isInf then .trap .nonFiniteFloat else .ok (.float f)
 
-private def ordVal (cmp : Int) : Val :=
+def ordVal (cmp : Int) : Val :=
   let tag := if cmp < 0 then 0 else if cmp == 0 then 1 else 2
   .ctor "Ordering" tag []
 
 /-- Strict RFC 3629 UTF-8 decoder returning either decoded `String` or the exact byte offset
     of the first invalid sequence (never silently substituting `U+FFFD`). -/
-private def decodeUtf8Strict (bytes : List Nat) : Except Nat String :=
+def decodeUtf8Strict (bytes : List Nat) : Except Nat String :=
   let rec go (fuel : Nat) (idx : Nat) (rem : List Nat) (acc : List Char) : Except Nat String :=
     match fuel with
     | 0 => .error idx
@@ -149,7 +149,7 @@ private def compareByteLists : List UInt8 -> List UInt8 -> Int
     else if a > b then 1
     else compareByteLists as bs
 
-private def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
+def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
   match op with
   | .neg =>
     match v with
@@ -242,7 +242,7 @@ private def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
   | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose =>
     .internalError "Layer 3 IO operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
-private def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
+def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   match op with
   | .add => match lhs, rhs with | .int a, .int b => liftIntResult (i64Add a b) | _, _ => .internalError "type error in add"
   | .sub => match lhs, rhs with | .int a, .int b => liftIntResult (i64Sub a b) | _, _ => .internalError "type error in sub"
@@ -375,7 +375,7 @@ private def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   | .consolePrint | .consolePrintInt | .fileWrite =>
     .internalError "Layer 3 IO operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
-private def evalAtoms (env : ValEnv) (atoms : List Atom) (acc : List Val) :
+def evalAtoms (env : ValEnv) (atoms : List Atom) (acc : List Val) :
     Except EvalResult (List Val) :=
   match atoms with
   | [] => .ok acc.reverse
@@ -384,7 +384,7 @@ private def evalAtoms (env : ValEnv) (atoms : List Atom) (acc : List Val) :
     | .ok v => evalAtoms env rest (v :: acc)
     | other => .error other
 
-private def findIntBranch (n : Int) : List (Int × CoreExpr) -> Option CoreExpr
+def findIntBranch (n : Int) : List (Int × CoreExpr) -> Option CoreExpr
   | [] => none
   | (k, e) :: rest => if k == n then some e else findIntBranch n rest
 

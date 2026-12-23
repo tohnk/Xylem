@@ -38,7 +38,7 @@ private def formatLlvmBytes (bs : ByteArray) : String :=
   let parts := bs.toList.map hexByte
   "c\"" ++ String.join parts ++ "\\00\""
 
-private def mangleLlvmTy : Ty -> String :=
+def mangleLlvmTy : Ty -> String :=
   let rec go (fuel : Nat) (t : Ty) : String :=
     match fuel with
     | 0 => "X"
@@ -62,66 +62,67 @@ private def mangleLlvmTy : Ty -> String :=
       | .fn ps r => "Fn" ++ toString ps.length ++ "_" ++ String.intercalate "_" (ps.map (go fuel')) ++ "_R_" ++ go fuel' r ++ "_E"
   go 48
 
-private def findMonoAdt (prog : CoreProgram) (monoName : String) : Option MonoAdt :=
+def findMonoAdt (prog : CoreProgram) (monoName : String) : Option MonoAdt :=
   prog.adts.find? (fun a => a.monoName == monoName)
 
-private def findMonoRecord (prog : CoreProgram) (monoName : String) : Option MonoRecord :=
+def findMonoRecord (prog : CoreProgram) (monoName : String) : Option MonoRecord :=
   prog.records.find? (fun r => r.monoName == monoName)
 
-private def llvmTy (prog : CoreProgram) : Ty -> String :=
-  let rec go (fuel : Nat) (t : Ty) : String :=
-    match fuel with
-    | 0 => "ptr"
-    | fuel' + 1 =>
-      match t with
-      | .int => "i64"
-      | .byte => "i8"
-      | .float => "double"
-      | .bool => "i1"
-      | .char => "i32"
-      | .string => "ptr"
-      | .unit => "i8"
-      | .console => "i8"
-      | .file => "ptr"
-      | .array _ => "ptr"
-      | .arena _ => "ptr"
-      | .borrow inner => go fuel' inner
-      | .tuple _ => "ptr"
-      | .record _ => "ptr"
-      | .fn _ _ => "ptr"
-      | .adt monoName =>
-        match findMonoAdt prog monoName with
-        | some madt =>
-          match madt.repr with
-          | .fieldlessEnum => "i32"
-          | .unboxedWrapper inner => go fuel' inner
-          | .boxedTagged => "ptr"
-        | none => "ptr"
-  go 32
+def llvmTyLoop (fuel : Nat) (prog : CoreProgram) (t : Ty) : String :=
+  match fuel with
+  | 0 => "ptr"
+  | fuel' + 1 =>
+    match t with
+    | .int => "i64"
+    | .byte => "i8"
+    | .float => "double"
+    | .bool => "i1"
+    | .char => "i32"
+    | .string => "ptr"
+    | .unit => "i8"
+    | .console => "i8"
+    | .file => "ptr"
+    | .array _ => "ptr"
+    | .arena _ => "ptr"
+    | .borrow inner => llvmTyLoop fuel' prog inner
+    | .tuple _ => "ptr"
+    | .record _ => "ptr"
+    | .fn _ _ => "ptr"
+    | .adt monoName =>
+      match findMonoAdt prog monoName with
+      | some madt =>
+        match madt.repr with
+        | .fieldlessEnum => "i32"
+        | .unboxedWrapper inner => llvmTyLoop fuel' prog inner
+        | .boxedTagged => "ptr"
+      | none => "ptr"
 
-private def llvmStructTy (fieldTys : List String) : String :=
+def llvmTy (prog : CoreProgram) (t : Ty) : String :=
+  llvmTyLoop 32 prog t
+
+def llvmStructTy (fieldTys : List String) : String :=
   if fieldTys.isEmpty then "{ i8 }"
   else "{ " ++ String.intercalate ", " fieldTys ++ " }"
 
-private def llvmFnName (name : String) : String :=
+def llvmFnName (name : String) : String :=
   s!"@xy_fn_{name.replace "$" "_M_"}"
 
-private def llvmCloFnName (name : String) : String :=
+def llvmCloFnName (name : String) : String :=
   s!"@xy_clo_{name}"
 
-private def llvmVtabName (name : String) : String :=
+def llvmVtabName (name : String) : String :=
   s!"@xy_vtab_{name}"
 
-private def llvmDropName (t : Ty) : String :=
+def llvmDropName (t : Ty) : String :=
   s!"@xy_drop_{mangleLlvmTy t.unborrow}"
 
-private def llvmCloneName (t : Ty) : String :=
+def llvmCloneName (t : Ty) : String :=
   s!"@xy_clone_{mangleLlvmTy t.unborrow}"
 
-private def llvmParamName (name : String) : String :=
+def llvmParamName (name : String) : String :=
   s!"%p_{name}"
 
-private def llvmParamAttr (prog : CoreProgram) (t : Ty) : String :=
+def llvmParamAttr (prog : CoreProgram) (t : Ty) : String :=
   let lt := llvmTy prog t
   if lt == "ptr" then
     if t.isBorrow then "ptr readonly"

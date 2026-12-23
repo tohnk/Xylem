@@ -117,7 +117,7 @@ def InferTy.render : InferTy -> String :=
         String.intercalate " -> " (pStrs ++ [go fuel' ret])
   go 64
 
-private def occursInLoop (fuel : Nat) (id : Nat) (s : Subst) (t : InferTy) : Bool :=
+def occursInLoop (fuel : Nat) (id : Nat) (s : Subst) (t : InferTy) : Bool :=
   match fuel with
   | 0 => true
   | fuel' + 1 =>
@@ -129,65 +129,73 @@ private def occursInLoop (fuel : Nat) (id : Nat) (s : Subst) (t : InferTy) : Boo
     | .con _ _ args => args.any (occursInLoop fuel' id s)
     | .fn ps ret => ps.any (occursInLoop fuel' id s) || occursInLoop fuel' id s ret
 
-private def unifyLoop (fuel : Nat) (rigidVars : List Nat) (sp : Span) (t1 t2 : InferTy) (s : Subst) :
-    Except TypeError Subst := do
-  match fuel with
-  | 0 => throw { span := sp, message := "type unification depth limit exceeded" }
-  | fuel' + 1 =>
-    let a := applySubst s t1
-    let b := applySubst s t2
-    match a, b with
-    | .int, .int | .byte, .byte | .float, .float | .bool, .bool | .char, .char
-    | .string, .string | .unit, .unit | .console, .console | .file, .file =>
-      return s
-    | .tVar i, .tVar j =>
-      if i == j then return s
-      else if rigidVars.contains i && rigidVars.contains j then
-        throw { span := sp, message := s!"type mismatch: distinct rigid type parameters `?t{i}` and `?t{j}` cannot be unified" }
-      else if rigidVars.contains i then
-        return (j, .tVar i) :: s
-      else
-        return (i, .tVar j) :: s
-    | .tVar i, other =>
-      if rigidVars.contains i then
-        throw { span := sp, message := s!"type mismatch: rigid type parameter `?t{i}` cannot be unified with `{other.render}`" }
-      if occursInLoop (s.length + 32) i s other then
-        throw { span := sp, message := s!"infinite type: `{a.render}` occurs in `{other.render}`" }
-      return (i, other) :: s
-    | other, .tVar j =>
-      if rigidVars.contains j then
-        throw { span := sp, message := s!"type mismatch: expected `{other.render}`, got rigid type parameter `?t{j}`" }
-      if occursInLoop (s.length + 32) j s other then
-        throw { span := sp, message := s!"infinite type: `{b.render}` occurs in `{other.render}`" }
-      return (j, other) :: s
-    | .array e1, .array e2 => unifyLoop fuel' rigidVars sp e1 e2 s
-    | .arena e1, .arena e2 => unifyLoop fuel' rigidVars sp e1 e2 s
-    | .borrow _ i1, .borrow _ i2 =>
-      -- Lifetime relations are verified in `Ownership.lean`; HM unifies inner borrowed types covariantly.
-      unifyLoop fuel' rigidVars sp i1 i2 s
-    | .tuple es1, .tuple es2 =>
-      if es1.length != es2.length then
-        throw { span := sp, message := s!"tuple arity mismatch: expected `{a.render}`, got `{b.render}`" }
-      let mut cur := s
-      for (x, y) in es1.zip es2 do
-        cur <- unifyLoop fuel' rigidVars sp x y cur
-      return cur
-    | .con n1 _ args1, .con n2 _ args2 =>
-      if n1 != n2 || args1.length != args2.length then
-        throw { span := sp, message := s!"type mismatch: expected `{a.render}`, got `{b.render}`" }
-      let mut cur := s
-      for (x, y) in args1.zip args2 do
-        cur <- unifyLoop fuel' rigidVars sp x y cur
-      return cur
-    | .fn ps1 r1, .fn ps2 r2 =>
-      if ps1.length != ps2.length then
-        throw { span := sp, message := s!"function arity mismatch: expected `{a.render}` ({ps1.length} arg(s)), got `{b.render}` ({ps2.length} arg(s)); Xylem has no implicit partial application" }
-      let mut cur := s
-      for (x, y) in ps1.zip ps2 do
-        cur <- unifyLoop fuel' rigidVars sp x y cur
-      unifyLoop fuel' rigidVars sp r1 r2 cur
-    | _, _ =>
-      throw { span := sp, message := s!"type mismatch: expected `{a.render}`, got `{b.render}`" }
+mutual
+  def unifyListLoop (fuel' : Nat) (rigidVars : List Nat) (sp : Span) :
+      List (InferTy × InferTy) -> Subst -> Except TypeError Subst
+    | [], s => .ok s
+    | (x, y) :: rest, s =>
+      match unifyLoop fuel' rigidVars sp x y s with
+      | .error e => .error e
+      | .ok s' => unifyListLoop fuel' rigidVars sp rest s'
+
+  def unifyLoop (fuel : Nat) (rigidVars : List Nat) (sp : Span) (t1 t2 : InferTy) (s : Subst) :
+      Except TypeError Subst :=
+    match fuel with
+    | 0 => .error { span := sp, message := "type unification depth limit exceeded" }
+    | fuel' + 1 =>
+      let a := applySubst s t1
+      let b := applySubst s t2
+      match a, b with
+      | .int, .int | .byte, .byte | .float, .float | .bool, .bool | .char, .char
+      | .string, .string | .unit, .unit | .console, .console | .file, .file =>
+        .ok s
+      | .tVar i, .tVar j =>
+        if i == j then .ok s
+        else if rigidVars.contains i && rigidVars.contains j then
+          .error { span := sp, message := s!"type mismatch: distinct rigid type parameters `?t{i}` and `?t{j}` cannot be unified" }
+        else if rigidVars.contains i then
+          .ok ((j, .tVar i) :: s)
+        else
+          .ok ((i, .tVar j) :: s)
+      | .tVar i, other =>
+        if rigidVars.contains i then
+          .error { span := sp, message := s!"type mismatch: rigid type parameter `?t{i}` cannot be unified with `{other.render}`" }
+        else if occursInLoop (s.length + 32) i s other then
+          .error { span := sp, message := s!"infinite type: `{a.render}` occurs in `{other.render}`" }
+        else
+          .ok ((i, other) :: s)
+      | other, .tVar j =>
+        if rigidVars.contains j then
+          .error { span := sp, message := s!"type mismatch: expected `{other.render}`, got rigid type parameter `?t{j}`" }
+        else if occursInLoop (s.length + 32) j s other then
+          .error { span := sp, message := s!"infinite type: `{b.render}` occurs in `{other.render}`" }
+        else
+          .ok ((j, other) :: s)
+      | .array e1, .array e2 => unifyLoop fuel' rigidVars sp e1 e2 s
+      | .arena e1, .arena e2 => unifyLoop fuel' rigidVars sp e1 e2 s
+      | .borrow _ i1, .borrow _ i2 =>
+        -- Lifetime relations are verified in `Ownership.lean`; HM unifies inner borrowed types covariantly.
+        unifyLoop fuel' rigidVars sp i1 i2 s
+      | .tuple es1, .tuple es2 =>
+        if es1.length != es2.length then
+          .error { span := sp, message := s!"tuple arity mismatch: expected `{a.render}`, got `{b.render}`" }
+        else
+          unifyListLoop fuel' rigidVars sp (es1.zip es2) s
+      | .con n1 _ args1, .con n2 _ args2 =>
+        if n1 != n2 || args1.length != args2.length then
+          .error { span := sp, message := s!"type mismatch: expected `{a.render}`, got `{b.render}`" }
+        else
+          unifyListLoop fuel' rigidVars sp (args1.zip args2) s
+      | .fn ps1 r1, .fn ps2 r2 =>
+        if ps1.length != ps2.length then
+          .error { span := sp, message := s!"function arity mismatch: expected `{a.render}` ({ps1.length} arg(s)), got `{b.render}` ({ps2.length} arg(s)); Xylem has no implicit partial application" }
+        else
+          match unifyListLoop fuel' rigidVars sp (ps1.zip ps2) s with
+          | .error e => .error e
+          | .ok s' => unifyLoop fuel' rigidVars sp r1 r2 s'
+      | _, _ =>
+        .error { span := sp, message := s!"type mismatch: expected `{a.render}`, got `{b.render}`" }
+end
 
 def unify (rigidVars : List Nat) (sp : Span) (t1 t2 : InferTy) (s : Subst) : Except TypeError Subst :=
   unifyLoop 128 rigidVars sp t1 t2 s

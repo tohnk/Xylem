@@ -17,7 +17,7 @@ structure LowerError where
   message : String
   deriving Repr, BEq
 
-private structure ProgramCtx where
+structure ProgramCtx where
   entryLayer : Layer
   entryModuleName : String
   entryExports : List String
@@ -26,7 +26,7 @@ private structure ProgramCtx where
   functions : List (TFn × Subst)
   foreigns : List CoreForeignFn
 
-private def mangleTy : Ty -> String :=
+def mangleTy : Ty -> String :=
   let rec go (fuel : Nat) (t : Ty) : String :=
     match fuel with
     | 0 => "X"
@@ -50,18 +50,18 @@ private def mangleTy : Ty -> String :=
       | .fn ps r => "Fn" ++ toString ps.length ++ "_" ++ String.intercalate "_" (ps.map (go fuel')) ++ "_R_" ++ go fuel' r ++ "_E"
   go 48
 
-private def mangleInst (base : String) (args : List Ty) : String :=
+def mangleInst (base : String) (args : List Ty) : String :=
   if args.isEmpty then base
   else base ++ "__" ++ String.intercalate "__" (args.map mangleTy)
 
-private abbrev RenameEnv := List (String × String × Ty)
+abbrev RenameEnv := List (String × String × Ty)
 
-private def lookupRename (name : String) : RenameEnv -> Option (String × Ty)
+def lookupRename (name : String) : RenameEnv -> Option (String × Ty)
   | [] => none
   | (orig, unique, ty) :: rest =>
     if orig == name then some (unique, ty) else lookupRename name rest
 
-private structure MonoState where
+structure MonoState where
   nextTemp : Nat
   nextClosure : Nat
   adts : List MonoAdt
@@ -75,29 +75,29 @@ private structure MonoState where
   doneEqs : List String
   doneCmps : List String
 
-private def freshName (pfx : String) (st : MonoState) : String × MonoState :=
+def freshName (pfx : String) (st : MonoState) : String × MonoState :=
   (s!"{pfx}_{st.nextTemp}", { st with nextTemp := st.nextTemp + 1 })
 
-private def freshClosureName (st : MonoState) : String × MonoState :=
+def freshClosureName (st : MonoState) : String × MonoState :=
   (s!"clo_{st.nextClosure}", { st with nextClosure := st.nextClosure + 1 })
 
-private def findAdtInfo (pctx : ProgramCtx) (name : String) : Option AdtInfo :=
+def findAdtInfo (pctx : ProgramCtx) (name : String) : Option AdtInfo :=
   pctx.adts.find? (fun a => a.name == name)
 
-private def findRecordInfo (pctx : ProgramCtx) (name : String) : Option RecordInfo :=
+def findRecordInfo (pctx : ProgramCtx) (name : String) : Option RecordInfo :=
   pctx.records.find? (fun r => r.name == name)
 
-private def findTFn (pctx : ProgramCtx) (name : String) : Option (TFn × Subst) :=
+def findTFn (pctx : ProgramCtx) (name : String) : Option (TFn × Subst) :=
   pctx.functions.find? (fun (f, _) => f.name == name)
 
-private def findMonoAdt (st : MonoState) (monoName : String) : Option MonoAdt :=
+def findMonoAdt (st : MonoState) (monoName : String) : Option MonoAdt :=
   st.adts.find? (fun a => a.monoName == monoName)
 
-private def findMonoRecord (st : MonoState) (monoName : String) : Option MonoRecord :=
+def findMonoRecord (st : MonoState) (monoName : String) : Option MonoRecord :=
   st.records.find? (fun r => r.monoName == monoName)
 
 /-- Check whether `targetMonoName` occurs inside a `Ty` (prevents unboxing recursive 1-field ADTs). -/
-private def tyMentionsAdt (target : String) : Ty -> Bool :=
+def tyMentionsAdt (target : String) : Ty -> Bool :=
   let rec go (fuel : Nat) (t : Ty) : Bool :=
     match fuel with
     | 0 => true
@@ -110,8 +110,24 @@ private def tyMentionsAdt (target : String) : Ty -> Bool :=
       | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .record _ => false
   go 48
 
+/-- Select representation strategy for a monomorphized ADT:
+    fieldless enums get bare integer tags, non-linear non-recursive 1-ctor 1-field ADTs
+    automatically unbox (`.unboxedWrapper`), and all others use `.boxedTagged`. -/
+def chooseAdtRepr (isLinear : Bool) (monoName : String) (mctors : List MonoCtor) : AdtRepr :=
+  if mctors.all (fun c => c.fields.isEmpty) then
+    .fieldlessEnum
+  else
+    match mctors with
+    | [single] =>
+      match single.fields with
+      | [innerTy] =>
+        if !isLinear && !tyMentionsAdt monoName innerTy then .unboxedWrapper innerTy
+        else .boxedTagged
+      | _ => .boxedTagged
+    | _ => .boxedTagged
+
 /-- Check whether a concrete `Ty` satisfies `Eq`. -/
-private def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
+def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
     Except LowerError Unit := do
   let rec go (fuel : Nat) (ty : Ty) : Except LowerError Unit := do
     match fuel with
@@ -155,7 +171,7 @@ private def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoS
 /-- Resolve an `InferTy` under the owning module's HM substitution (when `useSubst = true`) +
     current specialization `tyMap`, erasing lifetimes into `Ty.borrow` and registering any
     referenced monomorphized ADTs & records. -/
-private def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     (tyMap : List (Nat × Ty)) (sp : Span) (t : InferTy) (st : MonoState)
     (useSubst : Bool := true) : Except LowerError (Ty × MonoState) := do
   match fuel with
@@ -225,18 +241,7 @@ private def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
             fts := fts ++ [cf]
             curSt := s'
           mctors := mctors ++ [{ name := ci.name, tag := ci.tag, fields := fts }]
-        let repr : AdtRepr :=
-          if mctors.all (fun c => c.fields.isEmpty) then
-            .fieldlessEnum
-          else
-            match mctors with
-            | [single] =>
-              match single.fields with
-              | [innerTy] =>
-                if !adt.isLinear && !tyMentionsAdt monoName innerTy then .unboxedWrapper innerTy
-                else .boxedTagged
-              | _ => .boxedTagged
-            | _ => .boxedTagged
+        let repr : AdtRepr := chooseAdtRepr adt.isLinear monoName mctors
         let madt : MonoAdt := { monoName := monoName, ctors := mctors, repr := repr }
         curSt := { curSt with
           adts := curSt.adts ++ [madt]
@@ -272,7 +277,7 @@ private def ensureOrdering (pctx : ProgramCtx) (sp : Span) (st : MonoState) :
   resolveConcreteTy 64 pctx [] [] sp (.con "Ordering" [] []) st false
 
 /-- Wrap an atom in `borrowVal` if it is not already borrowed (so `==`/`compare`/`copy` never move). -/
-private def ensureBorrowed (a : Atom) (st : MonoState) :
+def ensureBorrowed (a : Atom) (st : MonoState) :
     (Atom × (CoreExpr -> CoreExpr)) × MonoState :=
   match a.ty with
   | .borrow _ => ((a, id), st)
@@ -713,7 +718,7 @@ private def freeVarsCore (fuel : Nat) (bound : List String) (acc : List (String 
     | .trap _ _ => acc
 
 /-- Emit a Core IR expression for a direct call to a built-in qualified operation. -/
-private def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (retTy : Ty)
+def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (retTy : Ty)
     (sp : Span) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   let curSt := st
   match op with
@@ -887,35 +892,60 @@ private def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List A
                     | _ => throw { span := sp, message := "arity mismatch for File.close" }
 
 /-- Pending ownership actions committed atomically once a pattern fully matches. -/
-private structure PatCommit where
+structure PatCommit where
   vars : List (String × String × Ty × Atom) -- `(orig, uniq, varTy, srcAtom)`
   drops : List (Atom × Ty) -- ignored `.wild` / omitted `..` leaves to deep-drop
   frees : List Atom -- destructured heap containers to shallow-free
 
-private def applyPatCommit (viaBorrow : Bool) (adts : List MonoAdt) (commit : PatCommit)
+def emitCommitFrees (frees : List Atom) (cur : CoreExpr) (st : MonoState) :
+    CoreExpr × MonoState :=
+  match frees with
+  | [] => (cur, st)
+  | c :: rest =>
+    let (fn, s1) := freshName "_fs" st
+    emitCommitFrees rest (.letVal fn .unit (.freeShallow c) cur) s1
+
+def emitCommitDrops (adts : List MonoAdt) (drops : List (Atom × Ty)) (cur : CoreExpr)
+    (st : MonoState) : CoreExpr × MonoState :=
+  match drops with
+  | [] => (cur, st)
+  | (da, dt) :: rest =>
+    if tyNeedsDrop adts dt then
+      let (dn, s1) := freshName "_dp" st
+      emitCommitDrops adts rest (.letVal dn .unit (.dropVal da dt) cur) s1
+    else
+      emitCommitDrops adts rest cur st
+
+def emitCommitVars (viaBorrow : Bool) (adts : List MonoAdt)
+    (vars : List (String × String × Ty × Atom)) (cur : CoreExpr) : CoreExpr :=
+  match vars with
+  | [] => cur
+  | (_, uniq, vty, src) :: rest =>
+    let rhs : CoreExpr :=
+      if !viaBorrow && tyNeedsDrop adts vty then .takeOwned src vty
+      else .atom src
+    emitCommitVars viaBorrow adts rest (.letVal uniq vty rhs cur)
+
+def applyPatCommit (viaBorrow : Bool) (adts : List MonoAdt) (commit : PatCommit)
     (body : CoreExpr) (st : MonoState) : CoreExpr × MonoState :=
-  Id.run do
-    let mut cur := body
-    let mut curSt := st
+  let (cur1, st1) :=
     if !viaBorrow then
-      -- 3. Shallow-free destructured container shells (outermost last or any order, AFTER all projections)
-      for c in commit.frees.reverse do
-        let (fn, s1) := freshName "_fs" curSt
-        curSt := s1
-        cur := .letVal fn .unit (.freeShallow c) cur
-      -- 2. Deep-drop ignored leaves (`_`, `..`)
-      for (da, dt) in commit.drops.reverse do
-        if tyNeedsDrop adts dt then
-          let (dn, s1) := freshName "_dp" curSt
-          curSt := s1
-          cur := .letVal dn .unit (.dropVal da dt) cur
-    -- 1. Bind leaf pattern variables (transferring ownership via `takeOwned` when owned & heap-owning)
-    for (_, uniq, vty, src) in commit.vars.reverse do
-      let rhs : CoreExpr :=
-        if !viaBorrow && tyNeedsDrop adts vty then .takeOwned src vty
-        else .atom src
-      cur := .letVal uniq vty rhs cur
-    return (cur, curSt)
+      let (cF, sF) := emitCommitFrees commit.frees.reverse body st
+      emitCommitDrops adts commit.drops.reverse cF sF
+    else
+      (body, st)
+  (emitCommitVars viaBorrow adts commit.vars.reverse cur1, st1)
+
+/-- Hoist nested leading `letVal` chains from an ANF `CoreExpr`, returning `(wrapper, leaf)`. -/
+def peelLets (pf : Nat) (ce : CoreExpr) : (CoreExpr -> CoreExpr) × CoreExpr :=
+  match pf with
+  | 0 => (id, ce)
+  | pf' + 1 =>
+    match ce with
+    | .letVal n t r b =>
+      let (wB, leaf) := peelLets pf' b
+      (fun k => .letVal n t r (wB k), leaf)
+    | other => (id, other)
 
 /-- Bind an irrefutable `TPat` against a scrutinee `Atom` (for `let`, fn params, lambda params),
     emitting speculative projections followed by atomic commit (`takeOwned` / `dropVal` / `freeShallow`). -/
@@ -1202,7 +1232,7 @@ private def compilePatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
 
 mutual
   /-- Monomorphize a top-level function `fnName` at concrete `concreteArgs`, rejecting polymorphic recursion. -/
-  private def specializeFn (fuel : Nat) (pctx : ProgramCtx) (fnName : String)
+  def specializeFn (fuel : Nat) (pctx : ProgramCtx) (fnName : String)
       (concreteArgs : List Ty) (sp : Span) (st : MonoState) :
       Except LowerError (String × MonoState) := do
     match fuel with
@@ -1270,7 +1300,7 @@ mutual
 
   /-- Apply a single nested record-update path `(steps, newValAtom)` to uniquely owned `baseAtom`
       using zero-check in-place mutation (`recordSetInPlace`), dropping any replaced heap-owning leaf value! -/
-  private def lowerSingleRecordUpdate (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+  def lowerSingleRecordUpdate (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
       (tyMap : List (Nat × Ty)) (baseAtom : Atom) (steps : List ResolvedFieldStep)
       (valAtom : Atom) (sp : Span) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
     match fuel with
@@ -1313,22 +1343,12 @@ mutual
                 (.recordSetInPlace baseAtom monoName step.fieldIdx (.var newSub fieldTy) recTy)),
             s3)
 
-  private def lowerExpr (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+  def lowerExpr (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
       (tyMap : List (Nat × Ty)) (env : RenameEnv) (e : TExpr) (st : MonoState) :
       Except LowerError (CoreExpr × MonoState) := do
     match fuel with
     | 0 => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "internal lowering depth limit exceeded" }
     | fuel' + 1 =>
-      let rec peelLets (pf : Nat) (ce : CoreExpr) : (CoreExpr -> CoreExpr) × CoreExpr :=
-        match pf with
-        | 0 => (id, ce)
-        | pf' + 1 =>
-          match ce with
-          | .letVal n t r b =>
-            let (wB, leaf) := peelLets pf' b
-            (fun k => .letVal n t r (wB k), leaf)
-          | other => (id, other)
-
       let toAtom (sub : TExpr) (curSt : MonoState) :
           Except LowerError ((Atom × (CoreExpr -> CoreExpr)) × MonoState) := do
         let (coreSub, st1) <- lowerExpr fuel' pctx fnSubst tyMap env sub curSt

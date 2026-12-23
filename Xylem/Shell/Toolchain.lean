@@ -1,0 +1,81 @@
+namespace Xylem.Shell
+
+structure Toolchain where
+  optPath : String
+  clangPath : String
+  deriving Repr
+
+private def firstExisting (candidates : List String) : IO (Option String) := do
+  for c in candidates do
+    if (<- System.FilePath.pathExists c) then
+      return some c
+  return none
+
+private def whichInPath (tool : String) : IO (Option String) := do
+  let out <- IO.Process.output { cmd := "/usr/bin/which", args := #[tool] }
+  if out.exitCode == 0 then
+    let trimmed := out.stdout.trimAscii.toString
+    if trimmed.isEmpty then return none else return some trimmed
+  else
+    return none
+
+/-- Discover `opt` and `clang`. Prefers `XYLEM_LLVM_BIN`, then matching Homebrew LLVM
+    (`/opt/homebrew/opt/llvm/bin`), then `$PATH`, then `/usr/bin/clang`. -/
+def discoverToolchain : IO (Except String Toolchain) := do
+  let envDir <- IO.getEnv "XYLEM_LLVM_BIN"
+  let optCandidates : List String :=
+    (match envDir with | some d => [s!"{d}/opt"] | none => [])
+    ++ ["/opt/homebrew/opt/llvm/bin/opt", "/usr/local/opt/llvm/bin/opt"]
+  let clangCandidates : List String :=
+    (match envDir with | some d => [s!"{d}/clang"] | none => [])
+    ++ ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "/usr/bin/clang"]
+
+  let optPath? <- match <- firstExisting optCandidates with
+    | some p => pure (some p)
+    | none => whichInPath "opt"
+  let clangPath? <- match <- firstExisting clangCandidates with
+    | some p => pure (some p)
+    | none => whichInPath "clang"
+
+  match optPath?, clangPath? with
+  | some optPath, some clangPath =>
+    return .ok { optPath, clangPath }
+  | none, _ =>
+    return .error "LLVM `opt` not found (checked XYLEM_LLVM_BIN, /opt/homebrew/opt/llvm/bin, and PATH)"
+  | _, none =>
+    return .error "`clang` not found (checked XYLEM_LLVM_BIN, /opt/homebrew/opt/llvm/bin, /usr/bin/clang, and PATH)"
+
+/-- Environment overrides that clear Lake/Lean loader paths so external `opt`/`clang`
+    binaries load their own `libLLVM` instead of Lean's private toolchain dylib. -/
+def cleanToolEnv : Array (String × Option String) :=
+  #[ ("DYLD_LIBRARY_PATH", none)
+   , ("DYLD_FALLBACK_LIBRARY_PATH", none)
+   , ("LD_LIBRARY_PATH", none)
+   ]
+
+/-- Run an external toolchain binary with Lean's dynamic library search paths cleared. -/
+def runExternalTool (cmd : String) (args : Array String) : IO IO.Process.Output :=
+  IO.Process.output { cmd := cmd, args := args, env := cleanToolEnv }
+
+/-- Verify textual LLVM IR using `opt -passes=verify -disable-output`. -/
+def verifyLlvmIr (tc : Toolchain) (llPath : System.FilePath) : IO (Except String Unit) := do
+  let out <- runExternalTool tc.optPath #["-passes=verify", "-disable-output", llPath.toString]
+  if out.exitCode == 0 then
+    return .ok ()
+  else
+    return .error s!"opt verify failed (exit {out.exitCode}):\n{out.stderr}"
+
+/-- Compile textual LLVM IR together with optional C runtime sources via `clang`. -/
+def compileLlvmIr (tc : Toolchain) (llPath : System.FilePath)
+    (cSources : List System.FilePath) (outBin : System.FilePath) : IO (Except String Unit) := do
+  let args : Array String :=
+    #["-O2", "-Wno-override-module", llPath.toString]
+    ++ (cSources.map (·.toString)).toArray
+    ++ #["-o", outBin.toString]
+  let out <- runExternalTool tc.clangPath args
+  if out.exitCode == 0 then
+    return .ok ()
+  else
+    return .error s!"clang failed (exit {out.exitCode}):\n{out.stderr}"
+
+end Xylem.Shell

@@ -1,0 +1,271 @@
+# Xylem v1 — Language & Compiler Specification
+
+Concrete v1 specification implementing the design philosophy in [THESIS.md](THESIS.md). All v1
+design decisions are locked; ready for Milestone 0 scaffolding and implementation.
+
+---
+
+## 1. Lexical & Block Structure
+
+- **Indentation blocks.** Lightweight Elm-style off-side indentation for `let`/`in`, `case` arms, and guards. No Haskell layout-error rule, no `;;` / `begin..end`, and **no `where` clauses** (local bindings use `let ... in ...` exclusively so reading order matches strict evaluation and ownership order).
+- **Identifiers.**
+  - Values, functions, parameters, type variables, and record fields: `lowerCamelCase`.
+  - Types, constructors, and module segments: `UpperCamelCase`.
+  - Wildcard & unused bindings: unused bindings, parameters, and imports are **hard compile-time errors**. Intentionally ignored affine/`Copy` bindings use `_` or `_name` (leading underscore); `linear` values can never be ignored with `_` or `_name`.
+- **Literals.**
+  - `Int`: decimal (`42`, `1_000_000`) and hex (`0xFF`) literals.
+  - `Float`: decimal with fractional part (`3.14`, `1.0e-5`).
+  - `Char`: single-quoted Unicode scalar (`'a'`, `'\n'`).
+  - `String`: double-quoted valid UTF-8 (`"hello"`).
+  - `Unit`: `()`.
+  - Tuples: `(a, b)` (2+ elements).
+  - Arrays: `[1, 2, 3]` constructs a contiguous owned **`Array a`** (Xylem's primary collection; linked `List a` is an ordinary stdlib ADT `data List a = Nil | Cons a (List a)`).
+- **Operators & fixed precedence.** No user-defined operators, no `infixl`/`infixr` fixity declarations, no operator sections (`(+ 1)`), and no `++` concatenation operator (use named `String.append` / `Array.append` so heap allocations stay explicit). From tightest to loosest:
+  1. Tight prefix `&` (`&x`, `&u.name`, `&(expr)`) and record field access (`u.name`)
+  2. Function application (`f x y`) and `copy x` *(negative arguments use parens `f (-1)` to avoid ambiguity with subtraction `f - 1`)*
+  3. Unary `-` *(prefix `Int` negation)*
+  4. `*`, `/`, `%` *(left-associative, Euclidean `Int`)*
+  5. `+`, `-` *(left-associative, `Int`)*
+  6. `|>` *(left-associative, syntactic data-first pipe — tighter than comparisons so `xs |> Array.length == 0` works directly in guards)*
+  7. `==`, `!=` *(built-in `Eq`)* and `<`, `<=`, `>`, `>=` *(`Int`)* — **non-associative** (`a == b == c` is a syntax error)
+  8. `&&` *(right-associative, short-circuiting `Bool`)*
+  9. `||` *(right-associative, short-circuiting `Bool`)*
+  - Boolean negation is prefix `not` (`not flag`). Short-circuiting `&&` / `||` expose the left-hand condition as an assumption when checking Layer 1 (`core`) VCs on the right-hand side.
+
+---
+
+## 2. Surface Grammar & Core Constructs
+
+### 2.1 Modules, Imports, Exports, & Prelude
+- Every file begins with a layer-tagged module header and an explicit `exposing (...)` list (no wildcard `exposing (..)` on module exports):
+  ```text
+  core module Core.Parser exposing
+    ( Token(..)     -- type + all constructors/fields visible
+    , Parser        -- opaque type (constructors/fields hidden)
+    , parse
+    )
+  ```
+  Valid layer prefixes are `core module`, `pure module`, `shell module`, and `ffi module`.
+- **Imports:** qualified by default (using the last module segment unless aliased with `as`), with optional explicit `exposing (...)` list (no wildcard `exposing (..)` on imports so every identifier has an explicit traceable origin):
+  ```text
+  import Core.Array                       -- qualified as Array.map
+  import Core.Array as Arr                -- aliased as Arr.map
+  import Core.Parser exposing (Token(..)) -- brings Token, Ident, Eof into scope
+  ```
+- **Automatic prelude:** built-in primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Array`, `Unit`, `Arena`) plus core sum types `Bool` (`True`, `False`), `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), and `Result` (`Ok`, `Err`) are automatically in scope without explicit imports.
+
+### 2.2 Type & Value Declarations
+- **Algebraic data types (ADTs) & zero-cost wrappers:** declared with `data` (affine by default) or `linear data` (linear resource/capability). Any non-linear single-constructor, single-field `data` declaration (e.g., `data NodeId = NodeId Int`) automatically compiles with zero wrapper overhead (unboxed to the inner type's LLVM representation) and inherits `Copy` when its inner type is `Copy`; no separate `newtype` keyword exists.
+  ```text
+  data Maybe a = Nothing | Just a
+  data NodeId = NodeId Int
+  linear data File = ...
+  ```
+- **Nominal records & field punning:** declared with `record` (or `linear record` if any field is `linear`). Construction carries the record type name to avoid field-name collisions across types (`User { name = "Ada", age = 30 }`), with Elm-style field punning in both literals and patterns (`User { name, age }`). Updates (`{ u | age = 31 }`) and field accesses (`u.name`) omit the type name since the base expression's type is known.
+  ```text
+  record User =
+    { name : String
+    , age : Int
+    } deriving (Eq)
+  ```
+- **Deriving:**
+  - `deriving (Eq)` opts a type into built-in `==` / `!=` (only valid if all fields satisfy `Eq`; forbidden on functions, linear types, and opaque abstract types without opt-in).
+  - `deriving (Ord)` generates an explicit `MyType.compare` function returning `Ordering` (`LT | EQ | GT`).
+- **Functions & annotations:**
+  - Top-level type signatures are **required** on all `core` functions, all public module exports, and any function using higher-ranked lifetimes.
+  - Private helpers (in `pure`/`shell`) and local `let` bindings / lambdas are HM-inferred.
+  - Non-structural recursion in Layers 1 & 2 requires an explicit `decreases <expr>` clause.
+  - Potentially non-terminating functions require `partial` and are permitted **only in Layer 3 (`shell`)**.
+  - `foreign` declarations are permitted **only in Layer 4 (`ffi`)**.
+
+### 2.3 Expressions & Control Flow
+- **`let ... in ...` & irrefutable destructuring:** introduces local bindings in strict top-to-bottom evaluation order. Patterns in `let` and function parameters allow **strictly irrefutable** (single-constructor) destructuring: tuples (`(k, v)`), nominal records (`User { name, age }`, with `User { name, .. }` ignoring remaining fields only if none of the omitted fields are `linear`), and single-constructor `data` (`NodeId n`). Refutable patterns (multi-constructor ADTs or literals like `Just x` / `0`) are rejected at compile time and must use exhaustive `case`, so `let` can never trap. Desugars to a 1-arm `case`.
+- **`case` expressions & exhaustive guards (single branching construct; no `if`/`then`/`else`):**
+  - **Structural `case`:** `case <expr> of` matches patterns structurally with compile-time exhaustiveness via Maranget's algorithm and zero fall-through between arms. Any arm may attach a self-contained guard block ending in `otherwise` (never falling through to subsequent pattern arms).
+  - **Scrutinee-less `case` (pure guard chains):** `case | c1 -> e1 | c2 -> e2 | otherwise -> e3` branches directly on boolean conditions without needing a dummy scrutinee.
+  - All guard blocks desugar to nested 2-way `case <cond> of True -> ... / False -> ...` in Core IR; there are no `if`, `then`, `else` keywords and no function-equation-level guards.
+- **Explicit lambdas:** `\x y -> expr`. No implicit partial application or currying, no point-free composition operators (`<<`, `>>`, `<|`).
+- **Syntactic data-first `|>`:** desugars directly at parse/elaboration time into the first argument of the target call with zero closure allocation:
+  - `xs |> List.map f` → `List.map xs f`
+  - `arr |> Array.set 0 42` → `Array.set arr 0 42`
+  - `x |> f` → `f x`
+- **Record field updates (Elm-style, including nested paths):**
+  - `{ user | name = "Ada" }`
+  - `{ state | player.score = state.player.score + 1 }`
+  - Semantically produces a new immutable value; compiled to in-place mutation when the base record is uniquely owned (affine).
+- **Borrows (`&`) & explicit `copy`:**
+  - Read-only borrows are created with tight prefix `&` (`&x`, `&user.name`, `&(expr)`), binding tighter than function application so `String.length &s` parses cleanly without extra parentheses.
+  - Reading through `&'a T` requires no `*` deref syntax (`*` remains strictly multiplication): field access (`u.name`) and `case` pattern matching work directly on `&'a T` (binding inner fields as `&'a Field`).
+  - Built-in `copy expr` duplicates a non-linear owned value without moving it (`let s2 = copy s` leaves both `s` and `s2` usable) or turns a borrow `&'a T` into an owned `T` (`let x = copy r`). Applying `copy` to a `linear` value is a compile-time error.
+  - **Lifetime elision in function signatures:** (1) `&T` in a parameter when the return type contains no borrow introduces a fresh anonymous lifetime (`String.length : &String -> Int`); (2) when there is exactly one input borrow and the return type contains `&U`, the output ties to that input (`firstWord : &String -> &String`); (3) functions with 2+ input borrows returning a borrow, and all `record`/`data` declarations, name lifetimes explicitly (`&'a T`).
+- **Layer 3 linear capability threading:** explicit `let` rebinding in v1 (`let (console, line) = Console.readLine console in ...`), permitting `let` to shadow a name once the previous binding is moved on the RHS. Zero special threading syntax in v1 (additive `!token` sugar can be revisited in Milestone 3 if real `shell` code warrants it).
+- **Compile-time typed holes (`_?` / `_?name`):** placeholder expressions that assign a fresh HM type variable, unify normally, and always emit a compile-time error reporting the solved expected type and bindings in scope (never producing a binary). No runtime-trapping `todo` in v1.
+
+---
+
+## 3. Type System & Primitives
+
+- **Hindley–Milner core:** simple types + rank-1 polymorphism (let-generalization for pure values, subject to value restriction if needed). No type classes, no instance resolution, no superclasses, no coherence rules, no numeric defaulting, no GADTs, no HKTs, no dependent types in the executable language.
+- **Monomorphization:** whole-program monomorphization specializes all polymorphic functions before LLVM lowering. Polymorphic recursion is rejected at compile time.
+- **Primitive types:**
+  - `Int`: signed 64-bit integer (`i64`). Operators `+`, `-`, `*`, `/`, `%`, unary `-` operate strictly on `Int` and trap on overflow (Layers 2 & 3) / generate VCs (Layer 1). Signed `/` and `%` use **Euclidean** semantics (`0 <= a % b < |b|` for all `b != 0`, satisfying `a == (a / b) * b + (a % b)`), trapping on `b == 0` and `(Int.min, -1)`. Truncated-toward-zero operations are provided as `Int.quot` and `Int.rem`.
+  - `Byte`: unsigned 8-bit integer (`u8`) for raw binary data, UTF-8 decoding, and C FFI buffers (`Array Byte`). Conversions between `Int` and `Byte` are explicit (`Byte.toInt`, checked `Byte.fromInt : Int -> Maybe Byte`); other fixed-width integer types may be added post-v1 if needed.
+  - `Float` (IEEE 754 `f64` constrained to **finite values only** — no `NaN`, no `±Inf`). Arithmetic uses named functions (`Float.add`, `Float.sub`, `Float.mul`, `Float.div`, etc.). Producing `NaN` or `±Inf` traps in Layers 2 & 3 and emits a finiteness verification condition (VC) in Layer 1 (`core`). Because `Float` is strictly finite, `==` and `Float.compare` are total and well-behaved.
+  - `Bool` (`True | False`), `Char` (valid Unicode scalar value), `Unit` (`()`) — together with `Int`, `Byte`, and `Float`, these are the primitive scalar types.
+  - `String` (valid UTF-8) and `Array a` (owned contiguous array) are heap-owning built-in types.
+  - Arithmetic and ordering operators (`+`, `-`, `*`, `/`, `%`, `<`, `<=`, `>`, `>=`) operate strictly on `Int`; other numeric/ordered types (`Float`, `Byte`, `BigInt`, user types with `deriving (Ord)`) use explicit module functions (`Float.add`, `Float.lt`, `Byte.add`, `MyType.compare`, etc.).
+- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=`. It holds for primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`) and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types, or opaque types without `Eq` with `==` is a compile-time error.
+- **Linearity kinding:**
+  - Unannotated type variables (`a`) default to ordinary **affine** kind (`Affine`), which permits implicit drop.
+  - Functions accepting linear resources annotate the parameter explicitly (`linear a`), checked by a tiny built-in kind check (`Affine <: Linear` subkinding or explicit `linear` polymorphism so affine values can also be passed where `linear a` is accepted, while linear values cannot be passed where affine `a` is required).
+- **Single function arrow (`->`):**
+  - Functions and lambdas may accept `linear` parameters (e.g., `\c line -> Console.print c line`).
+  - Closures **may not capture** `linear` values from an enclosing scope, preserving a single `->` function type throughout the language and stdlib.
+
+---
+
+## 4. Ownership, Lifetimes, & Linearity
+
+### 4.1 Affine Ownership (Default)
+- Every ordinary `data` value has a single owner.
+- Passing a non-`Copy` value across `->` or binding it to another variable **moves** ownership. Using a moved value is a compile-time error.
+- Live owned affine values are dropped deterministically in reverse lexical order at scope exit (or at last use / branch death).
+- Because affine values are guaranteed uniquely owned, the compiler lowers record updates and owned collection operations (`Array.set`, `Array.swap`, etc.) to **in-place mutation** with zero runtime uniqueness checks and zero reference counting.
+
+### 4.2 First-Class Read-Only Lifetimes (`&'a T`)
+- Borrows are strictly read-only (no `&mut`).
+- Lifetimes are **covariant** (`&'long T` usable as `&'short T`) and multiple read-only borrows never conflict with each other.
+- Borrows may be returned from functions and stored inside records/ADTs (enabling zero-copy slices, views, cursors, and AST/graph views into arenas).
+- An owner cannot be moved or dropped while any borrow referencing it is live.
+- Lifetimes exist solely for static memory safety and are **completely erased** before monomorphization and before exporting Layer 1 (`core`) code to the HOL verifier.
+
+### 4.3 Copying Rules
+- **Implicitly `Copy`:** primitive scalars (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`), fieldless enums, non-linear single-constructor single-field `data` wrapping a `Copy` type (e.g., typed scalar arena IDs like `NodeId`), and read-only borrows (`&'a T`).
+- **Explicit `copy` required:** all `record` types (including all-scalar records like `Point` — no `deriving (Copy)` in v1), multi-field/multi-constructor ADTs, and heap-owning built-ins (`String`, `Array`). Allocations and bulk struct copies are never hidden behind implicit copies.
+
+### 4.4 Arenas (No RC in v1)
+- No Perceus runtime and no `Rc` in v1.
+- Graphs, DAGs, ASTs, and string interners use affine arenas (`Arena a`) yielding typed scalar IDs and `&'a` borrows tied to the arena's lifetime.
+
+### 4.5 Linear Resources (`linear data` / `linear record`)
+- Values of `linear data` and `linear record` types (`File`, `Console`, `Tx`, etc.) **cannot** be implicitly dropped or duplicated.
+- Every control-flow path (including all `case` arms and guard branches) must consume each live linear value **exactly once** via a discharging operation (`File.close`, `Tx.commit` / `Tx.rollback`, or returning it to the caller).
+
+---
+
+## 5. 4-Layer Architecture, Totality, & Safety Semantics
+
+### 5.1 Compiler-Enforced Module Layers
+
+| Layer | Header | Allowed Imports | Purity / Totality | Runtime Traps | Linear IO / `partial` | `foreign` FFI | Verification / Audit |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. `core`** | `core module` | `core` | Pure, total | **Forbidden** (upgraded to HOL VCs) | No | No | Separate Isar-HOL proofs (behavioral + trap-freedom) |
+| **2. `pure`** | `pure module` | `core`, `pure` | Pure, total | Allowed (immediate trap) | No | No | Code review + differential/snapshot tests |
+| **3. `shell`** | `shell module` | `core`, `pure`, `shell`, `ffi` | Effectful via linear tokens; `partial` allowed | Allowed (immediate trap) | Yes | No | Line-by-line IO/TOCTOU/domain-leak audit |
+| **4. `ffi`** | `ffi module` | *(none — strict leaf)* | Unsafe C/OS boundary | Trapping / validated at boundary | No | **Yes** | Adversarial line-by-line audit + sanitizers + diff tests |
+
+- Cycles in the module import graph are rejected at compile time.
+- **FFI boundary contract (`ffi` layer):**
+  - Only primitive C-safe types (`Int`, `Byte`, `Bool`, `Char`, `Float`, raw byte/string pointer+length views) cross `foreign` declarations.
+  - External bytes decoded into `String` must be validated as UTF-8 and return `Result` on malformed input — never silently substituting `U+FFFD`.
+
+### 5.2 Totality (Layers 1 & 2)
+- Every recursive function in `core` and `pure` must terminate:
+  - Direct structural recursion on a strictly smaller ADT subterm is accepted automatically.
+  - Non-structural recursion (and mutual recursion) requires an explicit well-founded `decreases` measure.
+- Functions marked `partial` bypass totality checking and are legal only in `shell`.
+
+### 5.3 Trap Catalog & Layer 1 Verification Conditions
+The following operations **never** produce undefined behavior or silent sentinel values:
+1. Signed `Int` overflow (`+`, `-`, `*`, unary `-`, `Int.min / -1`, `Int.min % -1`)
+2. Integer division or modulo by zero
+3. Invalid bit shifts (negative or `>= bitWidth`)
+4. Out-of-bounds `Array` / slice indexing
+5. `Float` operations producing `NaN` or `±Inf`
+6. Failed explicit assertions
+7. Stack or heap exhaustion *(runtime-only resource limit)*
+
+- **In `pure` and `shell` (Layers 2 & 3):** conditions 1–6 trap immediately at runtime (abort cleanly).
+- **In `core` (Layer 1):** conditions 1–6 automatically emit formal proof obligations (VCs) that must be discharged against function preconditions in the module's HOL spec file. There is no escape hatch in `core` — unproved pure functions that may trap belong in `pure`.
+
+---
+
+## 6. Compiler Pipeline & Core IR
+
+The Xylem compiler is implemented in **Lean 4** (following the same clean layered architecture internally) and compiles via textual LLVM IR (`.ll`) with zero `libLLVM` C++ FFI dependencies.
+
+```text
+Source (.xy)
+  │
+  ▼
+1. Lexer & Indentation Tokenizer (off-side virtual tokens)
+  ▼
+2. Parser → Surface AST (with exact source spans)
+  ▼
+3. Name Resolution & 4-Layer Import/Construct Checker
+  ▼
+4. HM Type Checker & Constraint Solver (Eq, linear kinds, signature checks)
+  ▼
+5. Exhaustiveness Checker (Maranget for case; otherwise-check for guards)
+  ▼
+6. Ownership, Read-Only Lifetime (&'a), & Linearity Checker
+  ▼
+7. Totality Checker (structural / decreases for Layers 1 & 2)
+  ▼
+8. Desugaring & Lifetime Erasure → Typed Core IR (ANF)
+  ├──► (Layer 1 core modules) HOL Exporter + VC Generator → Built-in HOL/Isar Verifier
+  ▼
+9. Whole-Program Monomorphization (rejects polymorphic recursion)
+  ▼
+10. Drop Insertion & In-Place Reuse Lowering → Low IR
+  ▼
+11. Textual LLVM IR (.ll) Emitter
+  ▼
+12. `opt -passes=verify` → `clang` (+ minimal C/OS runtime shim) → Native Binary
+```
+
+### Core IR & Backend Engineering Invariants
+- **Explicitly typed ANF Core IR:** every subexpression has a concrete type; `|>`, nested record updates, and `deriving` are fully desugared; lifetimes are erased.
+- **Exhaustive compiler passes:** every Lean 4 IR traversal matches all AST/IR constructors explicitly (no catch-all `_ =>` wildcards that can silently drop new constructs).
+- **LLVM IR codegen targets:**
+  - Hardware overflow intrinsics (`llvm.sadd.with.overflow.i64`, etc.) branching directly to `@xylem_trap` on overflow.
+  - Explicit finiteness check (`llvm.is.fpclass` / NaN+Inf check) branching to `@xylem_trap` on `Float` operations.
+  - `noalias` metadata on uniquely owned affine pointers and non-escaping read-only borrows.
+  - Tail-call emission (`tail` / `musttail` where ABI permits) for self-recursive loops.
+- **Validation & testing:** generated `.ll` is always verified by `opt -passes=verify`; C/OS runtime shim and compiled binaries are tested under both `-O3` and ASan+UBSan, plus differential testing against an independent Lean 4 Core IR reference interpreter.
+
+---
+
+## 7. Formal Verification (Layer 1 HOL & Isar)
+
+- **Separate proof files:** Layer 1 (`core`) specifications and proofs live in sibling Isar-style HOL files alongside `core` modules, keeping executable Xylem strictly Hindley–Milner.
+- **Built-in LCF-style HOL kernel:** implemented directly in Lean 4 (no external Isabelle bridge) so HOL semantics match Xylem natively:
+  - Exact bounded `Int` with explicit trap preconditions (no silent `1 div 0 = 0`).
+  - Finite-only `Float` axioms matching runtime finiteness checks.
+  - Native valid-UTF-8 `String` model (no `char list` mismatch).
+- **Proof obligations:** every `core` function exports its pure functional translation (with lifetimes erased) plus automatic VCs for every potentially trapping operation and `decreases` termination measure.
+- **Automation roadmap:** manual/structured Isar proofs in Milestone 4; Sledgehammer-style SMT/ATP proof search and reconstruction as a post-v1 milestone.
+
+---
+
+## 8. Staged Lean 4 Compiler Milestones
+
+- **Milestone 0 — Repo & Lean 4 Scaffolding:**
+  - Initialize `git` and Lean 4 Lake project with clean internal layered module boundaries and `verify_layers.sh`.
+  - Verify local toolchain (`lake`/`lean`, `opt`, `clang`).
+  - Establish test runner scaffolding (unit tests, golden `.ll` checks, end-to-end compile+run tests).
+- **Milestone 1 — Minimal End-to-End Spine:**
+  - `lex → parse → HM check → Core IR → Core IR reference interpreter → textual LLVM IR (.ll) → opt -passes=verify → clang → run`.
+  - Scope: single module, `Int` & `Bool`, Euclidean trapping arithmetic (`+`, `-`, `*`, `/`, `%`, comparisons), top-level functions, recursion, `let`/`in`, `case` on `Bool` + scrutinee-less `otherwise` guards, minimal `@xylem_trap` runtime shim.
+  - Differential testing: compare compiled binary exit/output against the Lean 4 Core IR interpreter.
+- **Milestone 2 — Data, Surface Language, & Monomorphization:**
+  - ADTs (`data`), records + nested updates, `case` + Maranget exhaustiveness, self-contained `otherwise` guards, syntactic data-first `|>`, explicit lambdas, finite-only `Float`, `deriving (Eq, Ord)`, and whole-program monomorphization (with polymorphic-recursion rejection).
+- **Milestone 3 — Ownership, Lifetimes, Linear IO, & 4 Layers:**
+  - Affine move checking, deterministic drop insertion, in-place record/array reuse.
+  - Read-only lifetimes (`&'a T`), `Arena a`, explicit `copy`.
+  - `linear data` resources, linear kinding (`linear a`), closure no-linear-capture check, minimal C/OS IO runtime shim (`Console`, `File`).
+  - Multi-module compilation with strict 4-layer (`core`/`pure`/`shell`/`ffi`) DAG & construct enforcement.
+- **Milestone 4 — Totality & Built-in HOL/Isar Verifier:**
+  - Structural recursion + explicit `decreases` checker for Layers 1 & 2.
+  - Layer 1 (`core`) HOL exporter and automatic trap-freedom VC generator.
+  - Small LCF-style HOL kernel and Isar proof checker in Lean 4 verifying `core` modules end-to-end.

@@ -24,4 +24,8 @@ theorem Layer.pure_layers_forbid_foreign (l : Layer)
     (h : l = .core ∨ l = .pure) : Layer.allowsForeign l = false := by
   rcases h with rfl | rfl <;> rfl
 
+instance : LawfulBEq Layer where
+  eq_of_beq {a b} h := by cases a <;> cases b <;> first | rfl | cases h
+  rfl {a} := by cases a <;> rfl
+
 end Xylem.Core

@@ -1,0 +1,1786 @@
+import Xylem.Core.Eval
+
+namespace Xylem.Core
+
+/-!
+Extrinsic Lean 4 operational semantics & safety proofs for the Core IR reference interpreter
+(`Xylem/Core/Eval.lean`):
+- `evalExpr_budget_monotone`: fundamental CompCert fueled-semantics monotonicity (results other than
+  `.outOfSteps` are preserved under any larger evaluation budget).
+- `evalExpr_env_congr`: environment agreement on a predicate `P` covering all variable atoms in `e`
+  yields identical evaluation results.
+- `decodeUtf8Strict_*`: strict RFC 3629 UTF-8 validation proofs (rejects lone continuations,
+  `0xF5..0xFF`, and UTF-16 surrogates `0xED 0xA0..0xBF` — zero silent `U+FFFD` replacement).
+- `evalUnary_int_no_internalError` & `evalBinary_int_no_internalError`: well-typed primitive
+  operations never return `.internalError` (only `.ok` or a clean `.trap`).
+-/
+
+/-- Predicate asserting that every variable reference in an `Atom` satisfies `P`. -/
+def AtomVars (P : String -> Prop) : Atom -> Prop
+  | .var name _ => P name
+  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => True
+
+def AtomsVars (P : String -> Prop) (atoms : List Atom) : Prop :=
+  ∀ a ∈ atoms, AtomVars P a
+
+/-! Predicate asserting that every variable atom (free or bound reference) in a `CoreExpr` satisfies `P`. -/
+mutual
+  def ExprBranchesVars (P : String -> Prop) : List (Int × CoreExpr) -> Prop
+    | [] => True
+    | (_, e) :: rest => ExprVars P e ∧ ExprBranchesVars P rest
+
+  def ExprVars (P : String -> Prop) : CoreExpr -> Prop
+    | .atom a => AtomVars P a
+    | .stringLit _ => True
+    | .unary _ a _ => AtomVars P a
+    | .binary _ l r _ => AtomVars P l ∧ AtomVars P r
+    | .callDirect _ args _ => AtomsVars P args
+    | .callForeign _ args _ => AtomsVars P args
+    | .makeClosure _ caps _ => AtomsVars P caps
+    | .callClosure cal args _ => AtomVars P cal ∧ AtomsVars P args
+    | .makeTuple es _ => AtomsVars P es
+    | .tupleProj t _ _ => AtomVars P t
+    | .makeRecord _ fs _ => AtomsVars P fs
+    | .recordProj t _ _ _ => AtomVars P t
+    | .recordSetInPlace t _ _ v _ => AtomVars P t ∧ AtomVars P v
+    | .makeCtor _ _ fs _ => AtomsVars P fs
+    | .ctorTag t _ => AtomVars P t
+    | .ctorProj t _ _ _ _ => AtomVars P t
+    | .makeArray es _ => AtomsVars P es
+    | .arraySet a i v _ => AtomVars P a ∧ AtomVars P i ∧ AtomVars P v
+    | .arraySwap a i j _ => AtomVars P a ∧ AtomVars P i ∧ AtomVars P j
+    | .borrowVal t _ => AtomVars P t
+    | .takeOwned t _ => AtomVars P t
+    | .cloneVal t _ => AtomVars P t
+    | .dropVal t _ => AtomVars P t
+    | .freeShallow t => AtomVars P t
+    | .letVal _ _ rhs body => ExprVars P rhs ∧ ExprVars P body
+    | .caseBool s t f _ => AtomVars P s ∧ ExprVars P t ∧ ExprVars P f
+    | .caseInt s brs defBr _ => AtomVars P s ∧ ExprBranchesVars P brs ∧ ExprVars P defBr
+    | .trap _ _ => True
+end
+
+theorem findIntBranch_vars {P : String -> Prop} {n : Int} {brs : List (Int × CoreExpr)} {e : CoreExpr}
+    (hBrs : ExprBranchesVars P brs) (hFind : findIntBranch n brs = some e) :
+    ExprVars P e := by
+  induction brs with
+  | nil => simp [findIntBranch] at hFind
+  | cons kv rest ih =>
+    rcases kv with ⟨k, br⟩
+    unfold findIntBranch at hFind
+    split at hFind
+    · simp only [Option.some.injEq] at hFind
+      subst hFind
+      exact hBrs.1
+    · exact ih hBrs.2 hFind
+
+/-- Two value environments agree on every variable name satisfying `P`. -/
+def EnvEquiv (P : String -> Prop) (env1 env2 : ValEnv) : Prop :=
+  ∀ name, P name → lookupVal name env1 = lookupVal name env2
+
+theorem EnvEquiv.refl (P : String -> Prop) (env : ValEnv) : EnvEquiv P env env :=
+  fun _ _ => rfl
+
+theorem EnvEquiv.cons {P : String -> Prop} {env1 env2 : ValEnv} (h : EnvEquiv P env1 env2)
+    (name : String) (v : Val) :
+    EnvEquiv P ((name, v) :: env1) ((name, v) :: env2) := by
+  intro n hn
+  unfold lookupVal
+  split
+  · rfl
+  · exact h n hn
+
+theorem EnvEquiv.cons_ignored_right {P : String -> Prop} {env1 env2 : ValEnv}
+    (h : EnvEquiv P env1 env2) {name : String} (hNotP : ¬P name) (v : Val) :
+    EnvEquiv P env1 ((name, v) :: env2) := by
+  intro n hn
+  have hne : (name == n) = false := beq_false_of_ne (fun heq => hNotP (heq ▸ hn))
+  rw [h n hn]
+  simp [lookupVal, hne]
+
+theorem evalAtom_envEquiv {P : String -> Prop} {env1 env2 : ValEnv} {a : Atom}
+    (hEnv : EnvEquiv P env1 env2) (hA : AtomVars P a) :
+    evalAtom env1 a = evalAtom env2 a := by
+  cases a with
+  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => rfl
+  | var name _ =>
+    simp only [evalAtom, hEnv name hA]
+
+theorem evalAtoms_envEquiv {P : String -> Prop} {env1 env2 : ValEnv} {atoms : List Atom}
+    {acc : List Val} (hEnv : EnvEquiv P env1 env2) (hAs : AtomsVars P atoms) :
+    evalAtoms env1 atoms acc = evalAtoms env2 atoms acc := by
+  induction atoms generalizing acc with
+  | nil => rfl
+  | cons a rest ih =>
+    unfold evalAtoms
+    have hA : AtomVars P a := hAs a (List.Mem.head _)
+    have hRest : AtomsVars P rest := fun x hx => hAs x (List.Mem.tail _ hx)
+    rw [evalAtom_envEquiv hEnv hA]
+    cases evalAtom env2 a with
+    | ok v => exact ih hRest
+    | trap _ | outOfSteps | internalError _ => rfl
+
+/-- **Environment Congruence:** Evaluating `e` under two environments agreeing on `P`
+    (with `ExprVars P e`) produces the exact same `EvalResult`. -/
+theorem evalExpr_env_congr {P : String -> Prop} (budget : Nat) (prog : CoreProgram)
+    {env1 env2 : ValEnv} {e : CoreExpr}
+    (hEnv : EnvEquiv P env1 env2) (hVars : ExprVars P e) :
+    evalExpr budget prog env1 e = evalExpr budget prog env2 e := by
+  induction budget generalizing env1 env2 e with
+  | zero => rfl
+  | succ b' ih =>
+    cases e with
+    | atom a => exact evalAtom_envEquiv hEnv hVars
+    | stringLit _ => rfl
+    | unary op a ty =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars]
+    | binary op l r ty =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars.1, evalAtom_envEquiv hEnv hVars.2]
+    | callDirect fn args ty =>
+      simp only [evalExpr, evalAtoms_envEquiv hEnv hVars]
+    | callForeign cSym args ty => rfl
+    | makeClosure clo caps ty =>
+      simp only [evalExpr, evalAtoms_envEquiv hEnv hVars]
+    | callClosure cal args ty =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars.1, evalAtoms_envEquiv hEnv hVars.2]
+    | makeTuple es ty =>
+      simp only [evalExpr, evalAtoms_envEquiv hEnv hVars]
+    | tupleProj t idx ty =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars]
+    | makeRecord mn fs ty =>
+      simp only [evalExpr, evalAtoms_envEquiv hEnv hVars]
+    | recordProj t mn idx ty =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars]
+    | recordSetInPlace t mn idx v ty =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars.1, evalAtom_envEquiv hEnv hVars.2]
+    | makeCtor mn tag fs ty =>
+      simp only [evalExpr, evalAtoms_envEquiv hEnv hVars]
+    | ctorTag t mn =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars]
+    | ctorProj t mn tag idx ty =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars]
+    | makeArray es et =>
+      simp only [evalExpr, evalAtoms_envEquiv hEnv hVars]
+    | arraySet a i v et =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars.1, evalAtom_envEquiv hEnv hVars.2.1,
+                 evalAtom_envEquiv hEnv hVars.2.2]
+    | arraySwap a i j et =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars.1, evalAtom_envEquiv hEnv hVars.2.1,
+                 evalAtom_envEquiv hEnv hVars.2.2]
+    | borrowVal t ty => exact evalAtom_envEquiv hEnv hVars
+    | takeOwned t ty => exact evalAtom_envEquiv hEnv hVars
+    | cloneVal t ty => exact evalAtom_envEquiv hEnv hVars
+    | dropVal _ _ => rfl
+    | freeShallow _ => rfl
+    | trap _ _ => rfl
+    | letVal name ty rhs body =>
+      simp only [evalExpr]
+      rw [ih hEnv hVars.1]
+      cases evalExpr b' prog env2 rhs with
+      | ok v => exact ih (hEnv.cons name v) hVars.2
+      | trap _ | outOfSteps | internalError _ => rfl
+    | caseBool s onT onF ty =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars.1]
+      cases evalAtom env2 s with
+      | ok val =>
+        cases val with
+        | bool b =>
+          cases b
+          · exact ih hEnv hVars.2.2
+          · exact ih hEnv hVars.2.1
+        | _ => rfl
+      | trap _ | outOfSteps | internalError _ => rfl
+    | caseInt s brs defBr ty =>
+      simp only [evalExpr, evalAtom_envEquiv hEnv hVars.1]
+      cases evalAtom env2 s with
+      | ok val =>
+        cases val with
+        | int n =>
+          dsimp only
+          cases hfind : findIntBranch n brs with
+          | none => exact ih hEnv hVars.2.2
+          | some br => exact ih hEnv (findIntBranch_vars hVars.2.1 hfind)
+        | _ => rfl
+      | trap _ | outOfSteps | internalError _ => rfl
+
+/-- **CompCert-Style Budget Monotonicity:**
+    Any non-`.outOfSteps` evaluation result at budget `b1` is identical at every budget `b2 ≥ b1`. -/
+theorem evalExpr_budget_monotone {b1 b2 : Nat} {prog : CoreProgram} {env : ValEnv}
+    {e : CoreExpr} {res : EvalResult}
+    (hle : b1 ≤ b2) (hNe : res ≠ .outOfSteps) (h : evalExpr b1 prog env e = res) :
+    evalExpr b2 prog env e = res := by
+  induction b1 generalizing b2 env e res with
+  | zero =>
+    simp [evalExpr] at h
+    exact absurd h.symm hNe
+  | succ b1' ih =>
+    cases b2 with
+    | zero => omega
+    | succ b2' =>
+      have hle' : b1' ≤ b2' := Nat.le_of_succ_le_succ hle
+      cases e with
+      | atom _ | stringLit _ | unary _ _ _ | binary _ _ _ _ | callForeign _ _ _
+      | makeClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _ | makeRecord _ _ _
+      | recordProj _ _ _ _ | recordSetInPlace _ _ _ _ _ | makeCtor _ _ _ _ | ctorTag _ _
+      | ctorProj _ _ _ _ _ | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _
+      | borrowVal _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _ | trap _ _ =>
+        exact h
+      | callDirect fnName args retTy =>
+        simp only [evalExpr] at h ⊢
+        cases hfn : lookupFn fnName prog.functions with
+        | none => simp [hfn] at h ⊢; exact h
+        | some fn =>
+          simp only [hfn] at h ⊢
+          by_cases har : (args.length != fn.params.length) = true
+          · simp only [har] at h ⊢; exact h
+          · simp only [har] at h ⊢
+            cases hat : evalAtoms env args [] with
+            | error er => simp [hat] at h ⊢; exact h
+            | ok argVals =>
+              simp only [hat] at h ⊢
+              exact ih hle' hNe h
+      | callClosure callee args retTy =>
+        simp only [evalExpr] at h ⊢
+        cases hc : evalAtom env callee with
+        | ok v =>
+          simp only [hc] at h ⊢
+          cases v with
+          | closure cloName capVals =>
+            simp only at h ⊢
+            cases hclo : lookupClo cloName prog.closures with
+            | none => simp [hclo] at h ⊢; exact h
+            | some clo =>
+              simp only [hclo] at h ⊢
+              by_cases har : (args.length != clo.params.length) = true
+              · simp only [har] at h ⊢; exact h
+              · simp only [har] at h ⊢
+                cases hat : evalAtoms env args [] with
+                | error er => simp [hat] at h ⊢; exact h
+                | ok argVals =>
+                  simp only [hat] at h ⊢
+                  exact ih hle' hNe h
+          | _ => exact h
+        | trap _ | outOfSteps | internalError _ => simp [hc] at h ⊢; exact h
+      | letVal name ty rhs body =>
+        simp only [evalExpr] at h ⊢
+        cases hr : evalExpr b1' prog env rhs with
+        | ok v =>
+          simp only [hr] at h
+          have hr2 : evalExpr b2' prog env rhs = .ok v := ih hle' (by simp) hr
+          rw [hr2]
+          exact ih hle' hNe h
+        | trap r =>
+          simp only [hr] at h
+          subst h
+          have hr2 : evalExpr b2' prog env rhs = .trap r := ih hle' (by simp) hr
+          rw [hr2]
+        | internalError m =>
+          simp only [hr] at h
+          subst h
+          have hr2 : evalExpr b2' prog env rhs = .internalError m := ih hle' (by simp) hr
+          rw [hr2]
+        | outOfSteps =>
+          simp only [hr] at h
+          exact absurd h.symm hNe
+      | caseBool scrut onT onF ty =>
+        simp only [evalExpr] at h ⊢
+        cases hs : evalAtom env scrut with
+        | ok v =>
+          simp only [hs] at h ⊢
+          cases v with
+          | bool b =>
+            cases b
+            · exact ih hle' hNe h
+            · exact ih hle' hNe h
+          | _ => exact h
+        | trap _ | outOfSteps | internalError _ => simp [hs] at h ⊢; exact h
+      | caseInt scrut brs defBr ty =>
+        simp only [evalExpr] at h ⊢
+        cases hs : evalAtom env scrut with
+        | ok v =>
+          simp only [hs] at h ⊢
+          cases v with
+          | int n =>
+            simp only at h ⊢
+            cases hf : findIntBranch n brs with
+            | none => simp only [hf] at h ⊢; exact ih hle' hNe h
+            | some br => simp only [hf] at h ⊢; exact ih hle' hNe h
+          | _ => exact h
+        | trap _ | outOfSteps | internalError _ => simp [hs] at h ⊢; exact h
+
+/-! ### RFC 3629 Strict UTF-8 Validation Soundness (No Silent `U+FFFD` Replacement) -/
+
+theorem decodeUtf8Strict_empty : decodeUtf8Strict [] = .ok "" := rfl
+
+theorem decodeUtf8Strict_rejects_lone_continuation {b : Nat} {rest : List Nat}
+    (hlo : 0x80 ≤ b) (hhi : b ≤ 0xBF) :
+    decodeUtf8Strict (b :: rest) = .error 0 := by
+  unfold decodeUtf8Strict decodeUtf8Strict.go
+  have h1 : ¬(b ≤ 0x7F) := by omega
+  have h2 : ¬(0xC2 ≤ b ∧ b ≤ 0xDF) := by omega
+  have h3 : ¬(0xE0 ≤ b ∧ b ≤ 0xEF) := by omega
+  have h4 : ¬(0xF0 ≤ b ∧ b ≤ 0xF4) := by omega
+  simp [h1, h2, h3, h4]
+
+theorem decodeUtf8Strict_rejects_high_invalid {b : Nat} {rest : List Nat}
+    (hhi : 0xF5 ≤ b) :
+    decodeUtf8Strict (b :: rest) = .error 0 := by
+  unfold decodeUtf8Strict decodeUtf8Strict.go
+  have h1 : ¬(b ≤ 0x7F) := by omega
+  have h2 : ¬(0xC2 ≤ b ∧ b ≤ 0xDF) := by omega
+  have h3 : ¬(0xE0 ≤ b ∧ b ≤ 0xEF) := by omega
+  have h4 : ¬(0xF0 ≤ b ∧ b ≤ 0xF4) := by omega
+  simp [h1, h2, h3, h4]
+
+theorem decodeUtf8Strict_rejects_utf16_surrogate {b1 b2 : Nat} {rest : List Nat}
+    (hSurr : 0xA0 ≤ b1) :
+    decodeUtf8Strict (0xED :: b1 :: b2 :: rest) = .error 0 := by
+  unfold decodeUtf8Strict decodeUtf8Strict.go
+  have hnot : ¬(0x80 ≤ b1 ∧ b1 ≤ 0x9F) := by omega
+  simp [hnot]
+
+/-! ### Well-Typed Primitive Operations Never Produce `.internalError` -/
+
+theorem evalBinary_int_arith_no_internalError (op : CoreBinOp) (a b : Int)
+    (hOp : op = .add ∨ op = .sub ∨ op = .mul ∨ op = .div ∨ op = .mod ∨ op = .intQuot ∨ op = .intRem) :
+    ∀ msg, evalBinary op (.int a) (.int b) ≠ .internalError msg := by
+  intro msg
+  rcases hOp with rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · simp only [evalBinary]; cases i64Add a b <;> simp [liftIntResult]
+  · simp only [evalBinary]; cases i64Sub a b <;> simp [liftIntResult]
+  · simp only [evalBinary]; cases i64Mul a b <;> simp [liftIntResult]
+  · simp only [evalBinary]; cases i64EDiv a b <;> simp [liftIntResult]
+  · simp only [evalBinary]; cases i64EMod a b <;> simp [liftIntResult]
+  · simp only [evalBinary]
+    split
+    · simp
+    · split
+      · simp
+      · cases checkedI64 (Int.tdiv a b) <;> simp [liftIntResult]
+  · simp only [evalBinary]
+    split
+    · simp
+    · split
+      · simp
+      · cases checkedI64 (Int.tmod a b) <;> simp [liftIntResult]
+
+/-! ### Core IR Type Soundness (Progress + Preservation: Pure Well-Typed Core IR Never Hits `.internalError`) -/
+
+/-- Strip any outer read-only borrow wrappers (matching lifetime erasure in `Eval`). -/
+def stripBorrows : Ty -> Ty
+  | .borrow inner => stripBorrows inner
+  | other => other
+
+@[simp] theorem stripBorrows_borrow (t : Ty) : stripBorrows (.borrow t) = stripBorrows t := rfl
+
+@[simp] theorem stripBorrows_idem : ∀ (t : Ty), stripBorrows (stripBorrows t) = stripBorrows t
+  | .borrow inner => stripBorrows_idem inner
+  | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file
+  | .array _ | .arena _ | .tuple _ | .adt _ | .record _ | .fn _ _ => rfl
+
+/-! Runtime value typing for `Eval.Val` under a `CoreProgram`, faithfully modeling lifetime erasure
+    and `.unboxedWrapper` representation. -/
+mutual
+  inductive ValHasTyCore (prog : CoreProgram) : Val -> Ty -> Prop where
+    | int (n : Int) : ValHasTyCore prog (.int n) .int
+    | byte (n : Nat) : ValHasTyCore prog (.byte n) .byte
+    | float (f : Float) : ValHasTyCore prog (.float f) .float
+    | bool (b : Bool) : ValHasTyCore prog (.bool b) .bool
+    | char (c : Char) : ValHasTyCore prog (.char c) .char
+    | string (s : String) : ValHasTyCore prog (.string s) .string
+    | unit : ValHasTyCore prog .unit .unit
+    | array (es : List Val) (elem : Ty) :
+        (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
+        ValHasTyCore prog (.array es) (.array elem)
+    | arena (es : List Val) (elem : Ty) :
+        (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
+        ValHasTyCore prog (.arena es) (.arena elem)
+    | tuple (es : List Val) (ts : List Ty) :
+        ListValHasTy prog es ts ->
+        ValHasTyCore prog (.tuple es) (.tuple ts)
+    | record (mn : String) (mrec : MonoRecord) (fs : List Val) :
+        prog.records.find? (fun r => r.monoName == mn) = some mrec ->
+        ListValHasTy prog fs (mrec.fields.map Prod.snd) ->
+        ValHasTyCore prog (.record mn fs) (.record mn)
+    | ctorRegistered (mn : String) (madt : MonoAdt) (c : MonoCtor) (tag : Nat) (fs : List Val) :
+        prog.adts.find? (fun a => a.monoName == mn) = some madt ->
+        (∀ inner, madt.repr ≠ .unboxedWrapper inner) ->
+        c ∈ madt.ctors ->
+        c.tag = tag ->
+        ListValHasTy prog fs c.fields ->
+        ValHasTyCore prog (.ctor mn tag fs) (.adt mn)
+    | ctorBuiltin (mn : String) (tag : Nat) (fs : List Val) :
+        prog.adts.find? (fun a => a.monoName == mn) = none ->
+        ValHasTyCore prog (.ctor mn tag fs) (.adt mn)
+    | ctorUnboxed (mn : String) (madt : MonoAdt) (inner : Ty) (v : Val) :
+        prog.adts.find? (fun a => a.monoName == mn) = some madt ->
+        madt.repr = .unboxedWrapper inner ->
+        ValHasTyCore prog v (stripBorrows inner) ->
+        ValHasTyCore prog v (.adt mn)
+    | closure (cloName : String) (clo : CoreClosureFn) (caps : List Val) :
+        lookupClo cloName prog.closures = some clo ->
+        ListValHasTy prog caps (clo.captures.map Prod.snd) ->
+        ValHasTyCore prog (.closure cloName caps) (.fn (clo.params.map Prod.snd) clo.retTy)
+
+  inductive ListValHasTy (prog : CoreProgram) : List Val -> List Ty -> Prop where
+    | nil : ListValHasTy prog [] []
+    | cons {v : Val} {vs : List Val} {t : Ty} {ts : List Ty} :
+        ValHasTyCore prog v (stripBorrows t) ->
+        ListValHasTy prog vs ts ->
+        ListValHasTy prog (v :: vs) (t :: ts)
+end
+
+/-- `ValHasTy prog v t` holds when `v` has runtime type `stripBorrows t` (invariant under borrows). -/
+def ValHasTy (prog : CoreProgram) (v : Val) (t : Ty) : Prop :=
+  ValHasTyCore prog v (stripBorrows t)
+
+/-- Outcome typing predicate: `.ok v` satisfies `ValHasTy prog v ty`, traps/OOS are allowed,
+    and `.internalError` is impossible (`False`). -/
+def ResultHasTy (prog : CoreProgram) (r : EvalResult) (ty : Ty) : Prop :=
+  match r with
+  | .ok v => ValHasTy prog v ty
+  | .trap _ => True
+  | .outOfSteps => True
+  | .internalError _ => False
+
+@[simp] theorem resultHasTy_ok (prog : CoreProgram) (v : Val) (ty : Ty) :
+    ResultHasTy prog (.ok v) ty = ValHasTy prog v ty := rfl
+@[simp] theorem resultHasTy_trap (prog : CoreProgram) (r : TrapReason) (ty : Ty) :
+    ResultHasTy prog (.trap r) ty = True := rfl
+@[simp] theorem resultHasTy_oos (prog : CoreProgram) (ty : Ty) :
+    ResultHasTy prog .outOfSteps ty = True := rfl
+@[simp] theorem resultHasTy_err (prog : CoreProgram) (m : String) (ty : Ty) :
+    ResultHasTy prog (.internalError m) ty = False := rfl
+
+theorem resultHasTy_liftIntResult {prog : CoreProgram} {r : IntResult} {ty : Ty}
+    (hTy : stripBorrows ty = .int) :
+    ResultHasTy prog (liftIntResult r) ty := by
+  cases r with
+  | ok n => simp only [liftIntResult, resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .int n
+  | trap _ => trivial
+
+theorem resultHasTy_checkFiniteFloat {prog : CoreProgram} {f : Float} {ty : Ty}
+    (hTy : stripBorrows ty = .float) :
+    ResultHasTy prog (checkFiniteFloat f) ty := by
+  unfold checkFiniteFloat
+  split
+  · trivial
+  · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .float f
+
+theorem listValHasTy_length {prog : CoreProgram} {vs : List Val} {ts : List Ty}
+    (h : ListValHasTy prog vs ts) : vs.length = ts.length := by
+  induction vs generalizing ts with
+  | nil => cases h; rfl
+  | cons v vs ih =>
+    cases h with
+    | cons _ hrest => simp [ih hrest]
+
+theorem listValHasTy_getElem {prog : CoreProgram} {vs : List Val} {ts : List Ty}
+    {idx : Nat} {t : Ty}
+    (h : ListValHasTy prog vs ts) (ht : ts[idx]? = some t) :
+    ∃ v, vs[idx]? = some v ∧ ValHasTy prog v t := by
+  induction vs generalizing ts idx with
+  | nil => cases h; simp at ht
+  | cons v vs ih =>
+    cases h with
+    | cons hv hrest =>
+      cases idx with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at ht ⊢
+        subst ht
+        exact ⟨v, rfl, hv⟩
+      | succ i =>
+        simp only [List.getElem?_cons_succ] at ht ⊢
+        exact ih hrest ht
+
+theorem listValHasTy_set {prog : CoreProgram} {vs : List Val} {ts : List Ty}
+    {idx : Nat} {v : Val} {t : Ty}
+    (h : ListValHasTy prog vs ts) (ht : ts[idx]? = some t) (hv : ValHasTy prog v t) :
+    ListValHasTy prog (vs.set idx v) ts := by
+  induction vs generalizing ts idx with
+  | nil => cases h; simp at ht
+  | cons v0 vs ih =>
+    cases h with
+    | cons hv0 hrest =>
+      cases idx with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at ht
+        subst ht
+        exact .cons hv hrest
+      | succ i =>
+        simp only [List.getElem?_cons_succ] at ht
+        exact .cons hv0 (ih hrest ht)
+
+theorem mem_set_or {α : Type} {xs : List α} {idx : Nat} {x y : α}
+    (h : y ∈ xs.set idx x) : y = x ∨ y ∈ xs := by
+  induction xs generalizing idx with
+  | nil => simp at h
+  | cons a rest ih =>
+    cases idx with
+    | zero =>
+      simp only [List.set_cons_zero, List.mem_cons] at h
+      rcases h with rfl | hm
+      · exact Or.inl rfl
+      · exact Or.inr (List.Mem.tail _ hm)
+    | succ i =>
+      simp only [List.set_cons_succ, List.mem_cons] at h
+      rcases h with rfl | hm
+      · exact Or.inr (List.Mem.head _)
+      · rcases ih hm with rfl | hm'
+        · exact Or.inl rfl
+        · exact Or.inr (List.Mem.tail _ hm')
+
+/-- Static typing environment for Core IR variables. -/
+abbrev TyEnv := List (String × Ty)
+
+def lookupTy (name : String) : TyEnv -> Option Ty
+  | [] => none
+  | (k, t) :: rest => if k == name then some t else lookupTy name rest
+
+/-- Runtime environment `env` satisfies static typing environment `Γ`. -/
+def EnvHasTy (prog : CoreProgram) (env : ValEnv) (Γ : TyEnv) : Prop :=
+  ∀ name t, lookupTy name Γ = some t -> ∃ v, lookupVal name env = some v ∧ ValHasTy prog v t
+
+theorem envHasTy_nil (prog : CoreProgram) : EnvHasTy prog [] [] := by
+  intro _ _ h; simp [lookupTy] at h
+
+theorem envHasTy_cons {prog : CoreProgram} {env : ValEnv} {Γ : TyEnv}
+    {name : String} {v : Val} {t : Ty}
+    (hEnv : EnvHasTy prog env Γ) (hv : ValHasTy prog v t) :
+    EnvHasTy prog ((name, v) :: env) ((name, t) :: Γ) := by
+  intro x tx hLook
+  unfold lookupTy at hLook
+  unfold lookupVal
+  split at hLook
+  · rename_i heq
+    simp only [heq, ↓reduceIte, Option.some.injEq] at hLook ⊢
+    subst hLook
+    exact ⟨v, rfl, hv⟩
+  · rename_i hne
+    simp only [hne]
+    exact hEnv x tx hLook
+
+theorem envHasTy_zip_params {prog : CoreProgram} {params : List (String × Ty)} {vals : List Val}
+    (hVals : ListValHasTy prog vals (params.map Prod.snd)) :
+    EnvHasTy prog ((params.map Prod.fst).zip vals) params := by
+  induction params generalizing vals with
+  | nil =>
+    cases hVals
+    exact envHasTy_nil prog
+  | cons p rest ih =>
+    rcases p with ⟨n, t⟩
+    cases hVals with
+    | cons hv hrest =>
+      simp only [List.map_cons, List.zip_cons_cons]
+      exact envHasTy_cons (ih hrest) hv
+
+theorem lookupTy_append (x : String) (Γ1 Γ2 : TyEnv) :
+    lookupTy x (Γ1 ++ Γ2) = match lookupTy x Γ1 with | some t => some t | none => lookupTy x Γ2 := by
+  induction Γ1 with
+  | nil => rfl
+  | cons p rest ih =>
+    rcases p with ⟨k, t⟩
+    simp only [List.cons_append, lookupTy]
+    split
+    · rfl
+    · exact ih
+
+theorem lookupVal_append (x : String) (e1 e2 : ValEnv) :
+    lookupVal x (e1 ++ e2) = match lookupVal x e1 with | some v => some v | none => lookupVal x e2 := by
+  induction e1 with
+  | nil => rfl
+  | cons p rest ih =>
+    rcases p with ⟨k, v⟩
+    simp only [List.cons_append, lookupVal]
+    split
+    · rfl
+    · exact ih
+
+theorem lookupVal_none_of_lookupTy_none {x : String} {env : ValEnv} {Γ : TyEnv}
+    (hNames : env.map Prod.fst = Γ.map Prod.fst) (hNone : lookupTy x Γ = none) :
+    lookupVal x env = none := by
+  induction env generalizing Γ with
+  | nil => rfl
+  | cons p rest ih =>
+    cases Γ with
+    | nil => simp at hNames
+    | cons g grest =>
+      rcases p with ⟨k1, v1⟩
+      rcases g with ⟨k2, t2⟩
+      simp only [List.map_cons, List.cons.injEq] at hNames
+      rcases hNames with ⟨rfl, hRest⟩
+      simp only [lookupTy] at hNone
+      simp only [lookupVal]
+      split at hNone
+      · cases hNone
+      · rename_i hne
+        simp only [hne]
+        exact ih hRest hNone
+
+theorem envHasTy_append {prog : CoreProgram} {env1 env2 : ValEnv} {Γ1 Γ2 : TyEnv}
+    (h1 : EnvHasTy prog env1 Γ1) (h2 : EnvHasTy prog env2 Γ2)
+    (hNames : env1.map Prod.fst = Γ1.map Prod.fst) :
+    EnvHasTy prog (env1 ++ env2) (Γ1 ++ Γ2) := by
+  intro x tx hLook
+  rw [lookupTy_append] at hLook
+  rw [lookupVal_append]
+  cases hL1 : lookupTy x Γ1 with
+  | some t1 =>
+    simp only [hL1, Option.some.injEq] at hLook
+    subst hLook
+    rcases h1 x t1 hL1 with ⟨v, hv, hvt⟩
+    simp only [hv]
+    exact ⟨v, rfl, hvt⟩
+  | none =>
+    simp only [hL1] at hLook
+    have hvNone := lookupVal_none_of_lookupTy_none hNames hL1
+    simp only [hvNone]
+    exact h2 x tx hLook
+
+/-- Static typing for Core IR `Atom`s. -/
+def AtomHasTy (Γ : TyEnv) : Atom -> Ty -> Prop
+  | .intLit _, t => stripBorrows t = .int
+  | .byteLit _, t => stripBorrows t = .byte
+  | .floatLit _, t => stripBorrows t = .float
+  | .boolLit _, t => stripBorrows t = .bool
+  | .charLit _, t => stripBorrows t = .char
+  | .unitLit, t => stripBorrows t = .unit
+  | .var name _, t => ∃ t0, lookupTy name Γ = some t0 ∧ stripBorrows t0 = stripBorrows t
+
+theorem evalAtom_type_sound {prog : CoreProgram} {env : ValEnv} {Γ : TyEnv} {a : Atom} {t : Ty}
+    (hEnv : EnvHasTy prog env Γ) (hA : AtomHasTy Γ a t) :
+    ∃ v, evalAtom env a = .ok v ∧ ValHasTy prog v t := by
+  cases a with
+  | intLit n => exact ⟨.int n, rfl, by unfold ValHasTy; rw [hA]; exact .int n⟩
+  | byteLit n => exact ⟨.byte n, rfl, by unfold ValHasTy; rw [hA]; exact .byte n⟩
+  | floatLit f => exact ⟨.float f, rfl, by unfold ValHasTy; rw [hA]; exact .float f⟩
+  | boolLit b => exact ⟨.bool b, rfl, by unfold ValHasTy; rw [hA]; exact .bool b⟩
+  | charLit c => exact ⟨.char c, rfl, by unfold ValHasTy; rw [hA]; exact .char c⟩
+  | unitLit => exact ⟨.unit, rfl, by unfold ValHasTy; rw [hA]; exact .unit⟩
+  | var name _ =>
+    rcases hA with ⟨t0, hLook, hEq⟩
+    rcases hEnv name t0 hLook with ⟨v, hvLook, hvTy⟩
+    refine ⟨v, by simp [evalAtom, hvLook], ?_⟩
+    unfold ValHasTy at hvTy ⊢
+    rw [← hEq]
+    exact hvTy
+
+inductive ListAtomHasTy (Γ : TyEnv) : List Atom -> List Ty -> Prop where
+  | nil : ListAtomHasTy Γ [] []
+  | cons {a : Atom} {as : List Atom} {t : Ty} {ts : List Ty} :
+      AtomHasTy Γ a t ->
+      ListAtomHasTy Γ as ts ->
+      ListAtomHasTy Γ (a :: as) (t :: ts)
+
+theorem listAtomHasTy_length {Γ : TyEnv} {as : List Atom} {ts : List Ty}
+    (h : ListAtomHasTy Γ as ts) : as.length = ts.length := by
+  induction h with
+  | nil => rfl
+  | cons _ _ ih => simp [ih]
+
+theorem evalAtoms_type_sound {prog : CoreProgram} {env : ValEnv} {Γ : TyEnv}
+    {as : List Atom} {ts : List Ty}
+    (hEnv : EnvHasTy prog env Γ) (hAs : ListAtomHasTy Γ as ts) :
+    ∃ vs, evalAtoms env as [] = .ok vs ∧ ListValHasTy prog vs ts := by
+  have hGen : ∀ acc accTs, ListValHasTy prog acc.reverse accTs ->
+      ∃ vs, evalAtoms env as acc = .ok vs ∧ ListValHasTy prog vs (accTs ++ ts) := by
+    induction hAs with
+    | nil =>
+      intro acc accTs hAcc
+      exact ⟨acc.reverse, rfl, by simpa using hAcc⟩
+    | cons ha hrest ih =>
+      rename_i a as0 t0 ts0
+      intro acc accTs hAcc
+      rcases evalAtom_type_sound hEnv ha with ⟨v, hvEval, hvTy⟩
+      have hNextAcc : ListValHasTy prog (v :: acc).reverse (accTs ++ [t0]) := by
+        simp only [List.reverse_cons]
+        have hAppend : ∀ (l1 : List Val) (t1 : List Ty),
+            ListValHasTy prog l1 t1 ->
+            ListValHasTy prog (l1 ++ [v]) (t1 ++ [t0]) := by
+          intro l1
+          induction l1 with
+          | nil => intro t1 hl; cases hl; exact .cons hvTy .nil
+          | cons x xs ihx =>
+            intro t1 hl
+            cases hl with
+            | cons hx hr => exact .cons hx (ihx _ hr)
+        exact hAppend _ _ hAcc
+      rcases ih (v :: acc) (accTs ++ [t0]) hNextAcc with ⟨vs, hEval, hVs⟩
+      refine ⟨vs, ?_, ?_⟩
+      · unfold evalAtoms; rw [hvEval]; exact hEval
+      · simpa [List.append_assoc] using hVs
+  rcases hGen [] [] .nil with ⟨vs, hEv, hVs⟩
+  exact ⟨vs, hEv, by simpa using hVs⟩
+
+/-- Helper asserting a built-in ADT (if registered in `prog.adts`) has a specific non-unboxed constructor shape. -/
+def AdtHasCtor (prog : CoreProgram) (mn : String) (tag : Nat) (fields : List Ty) : Prop :=
+  ∀ madt, prog.adts.find? (fun a => a.monoName == mn) = some madt ->
+    (∀ inner, madt.repr ≠ .unboxedWrapper inner) ∧
+    ∃ c ∈ madt.ctors, c.tag = tag ∧ c.fields = fields
+
+theorem valHasTy_ctor_of_adtHasCtor {prog : CoreProgram} {mn : String} {tag : Nat}
+    {fs : List Val} {fts : List Ty}
+    (hAdt : AdtHasCtor prog mn tag fts) (hFs : ListValHasTy prog fs fts) :
+    ValHasTy prog (.ctor mn tag fs) (.adt mn) := by
+  unfold ValHasTy; simp only [stripBorrows]
+  cases hFind : prog.adts.find? (fun a => a.monoName == mn) with
+  | none => exact .ctorBuiltin mn tag fs hFind
+  | some madt =>
+    rcases hAdt madt hFind with ⟨hNotUnbox, c, hcIn, hcTag, hcFields⟩
+    exact .ctorRegistered mn madt c tag fs hFind hNotUnbox hcIn hcTag (hcFields ▸ hFs)
+
+/-- `Ordering` constructor validity for `ordVal`. -/
+def OrderingValid (prog : CoreProgram) : Prop :=
+  AdtHasCtor prog "Ordering" 0 [] ∧
+  AdtHasCtor prog "Ordering" 1 [] ∧
+  AdtHasCtor prog "Ordering" 2 []
+
+theorem valHasTy_ordVal {prog : CoreProgram} (hOrd : OrderingValid prog) (cmp : Int) :
+    ValHasTy prog (ordVal cmp) (.adt "Ordering") := by
+  unfold ordVal
+  split
+  · exact valHasTy_ctor_of_adtHasCtor hOrd.1 .nil
+  · split
+    · exact valHasTy_ctor_of_adtHasCtor hOrd.2.1 .nil
+    · exact valHasTy_ctor_of_adtHasCtor hOrd.2.2 .nil
+
+/-- Static typing for pure Core IR unary operators (all 16 non-IO unary ops). -/
+def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop :=
+  match op with
+  | .neg => stripBorrows argTy = .int ∧ stripBorrows resTy = .int
+  | .not => stripBorrows argTy = .bool ∧ stripBorrows resTy = .bool
+  | .floatNeg | .floatAbs | .floatSqrt => stripBorrows argTy = .float ∧ stripBorrows resTy = .float
+  | .floatFromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .float
+  | .byteToInt => stripBorrows argTy = .byte ∧ stripBorrows resTy = .int
+  | .byteFromInt =>
+    stripBorrows argTy = .int ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.byte]
+  | .charToInt => stripBorrows argTy = .char ∧ stripBorrows resTy = .int
+  | .charFromInt =>
+    stripBorrows argTy = .int ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.char]
+  | .stringLength => stripBorrows argTy = .string ∧ stripBorrows resTy = .int
+  | .stringFromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .string
+  | .stringFromUtf8 =>
+    (∃ e, stripBorrows argTy = .array e ∧ stripBorrows e = .byte) ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [.int] ∧ AdtHasCtor prog mn 1 [.string]
+  | .arrayLength => (∃ e, stripBorrows argTy = .array e) ∧ stripBorrows resTy = .int
+  | .arenaNew => ∃ e, stripBorrows resTy = .arena e
+  | .arenaLen => (∃ e, stripBorrows argTy = .arena e) ∧ stripBorrows resTy = .int
+  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose => False
+
+theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {argTy resTy : Ty}
+    (hv : ValHasTy prog v argTy) (hOp : PureUnOpHasTy prog op argTy resTy) :
+    ResultHasTy prog (evalUnary op v resTy) resTy := by
+  unfold ValHasTy at hv
+  cases op with
+  | neg =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int n => exact resultHasTy_liftIntResult hR
+  | not =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | bool b => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .bool (!b)
+  | floatNeg =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float f => exact resultHasTy_checkFiniteFloat hR
+  | floatAbs =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float f => exact resultHasTy_checkFiniteFloat hR
+  | floatSqrt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float f =>
+      simp only [evalUnary]; split
+      · trivial
+      · exact resultHasTy_checkFiniteFloat hR
+  | floatFromInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int n => exact resultHasTy_checkFiniteFloat hR
+  | byteToInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | byte n => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat n)
+  | byteFromInt =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | int n =>
+      simp only [evalUnary]; split
+      · exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.byte n.toNat) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | charToInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | char c => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat c.toNat)
+  | charFromInt =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | int n =>
+      simp only [evalUnary]; split
+      · exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.char (Char.ofNat n.toNat)) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | stringLength =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | string s => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat s.toUTF8.size)
+  | stringFromInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int n => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string (toString n)
+  | stringFromUtf8 =>
+    rcases hOp with ⟨⟨e, hA, hE⟩, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | array es _ hElems =>
+      have hBytes : ∃ bs, evalUnary.toBytes es = some bs := by
+        induction es with
+        | nil => exact ⟨[], rfl⟩
+        | cons x xs ih =>
+          have hx := hElems x (List.Mem.head _)
+          rw [hE] at hx
+          cases hx with
+          | byte b =>
+            rcases ih (fun y hy => hElems y (List.Mem.tail _ hy)) with ⟨bs, hbs⟩
+            exact ⟨b :: bs, by simp [evalUnary.toBytes, hbs]⟩
+      rcases hBytes with ⟨bs, hbs⟩
+      simp only [evalUnary, hbs]
+      cases decodeUtf8Strict bs with
+      | ok s => exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.string s) .nil)
+      | error idx => exact valHasTy_ctor_of_adtHasCtor h0 (.cons (.int (Int.ofNat idx)) .nil)
+  | arrayLength =>
+    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | array es _ _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat es.length)
+  | arenaNew =>
+    rcases hOp with ⟨e, hR⟩
+    exact by
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .arena [] e (fun _ h => by cases h)
+  | arenaLen =>
+    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | arena es _ _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat es.length)
+  | fileOpenWrite | fileOpenRead | fileReadAll | fileClose => exact False.elim hOp
+
+/-- Static typing for pure Core IR binary operators (all 46 non-IO binary ops). -/
+def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty) : Prop :=
+  match op with
+  | .add | .sub | .mul | .div | .mod | .intQuot | .intRem =>
+    stripBorrows lhsTy = .int ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = .int
+  | .intCompare =>
+    stripBorrows lhsTy = .int ∧ stripBorrows rhsTy = .int ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .floatAdd | .floatSub | .floatMul | .floatDiv =>
+    stripBorrows lhsTy = .float ∧ stripBorrows rhsTy = .float ∧ stripBorrows resTy = .float
+  | .floatLt | .floatLe | .floatGt | .floatGe | .eqFloat | .neqFloat =>
+    stripBorrows lhsTy = .float ∧ stripBorrows rhsTy = .float ∧ stripBorrows resTy = .bool
+  | .floatCompare =>
+    stripBorrows lhsTy = .float ∧ stripBorrows rhsTy = .float ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .byteAdd | .byteSub =>
+    stripBorrows lhsTy = .byte ∧ stripBorrows rhsTy = .byte ∧ stripBorrows resTy = .byte
+  | .byteCompare =>
+    stripBorrows lhsTy = .byte ∧ stripBorrows rhsTy = .byte ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .charCompare =>
+    stripBorrows lhsTy = .char ∧ stripBorrows rhsTy = .char ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .boolCompare =>
+    stripBorrows lhsTy = .bool ∧ stripBorrows rhsTy = .bool ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .unitCompare =>
+    stripBorrows lhsTy = .unit ∧ stripBorrows rhsTy = .unit ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .eqInt | .neqInt | .lt | .le | .gt | .ge =>
+    stripBorrows lhsTy = .int ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = .bool
+  | .eqByte | .neqByte =>
+    stripBorrows lhsTy = .byte ∧ stripBorrows rhsTy = .byte ∧ stripBorrows resTy = .bool
+  | .eqBool | .neqBool =>
+    stripBorrows lhsTy = .bool ∧ stripBorrows rhsTy = .bool ∧ stripBorrows resTy = .bool
+  | .eqChar | .neqChar =>
+    stripBorrows lhsTy = .char ∧ stripBorrows rhsTy = .char ∧ stripBorrows resTy = .bool
+  | .eqString | .neqString =>
+    stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .string ∧ stripBorrows resTy = .bool
+  | .eqUnit | .neqUnit =>
+    stripBorrows lhsTy = .unit ∧ stripBorrows rhsTy = .unit ∧ stripBorrows resTy = .bool
+  | .stringAppend =>
+    stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .string ∧ stripBorrows resTy = .string
+  | .stringCompare =>
+    stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .string ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .stringByteAt =>
+    stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = .byte
+  | .arrayGet =>
+    ∃ e, stripBorrows lhsTy = .array e ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = stripBorrows e
+  | .arrayPush =>
+    ∃ e, stripBorrows lhsTy = .array e ∧ stripBorrows rhsTy = stripBorrows e ∧ stripBorrows resTy = .array e
+  | .arrayAppend =>
+    ∃ e1 e2 e3, stripBorrows lhsTy = .array e1 ∧ stripBorrows rhsTy = .array e2 ∧
+      stripBorrows resTy = .array e3 ∧ stripBorrows e1 = stripBorrows e3 ∧ stripBorrows e2 = stripBorrows e3
+  | .arenaAlloc =>
+    ∃ e, stripBorrows lhsTy = .arena e ∧ stripBorrows rhsTy = stripBorrows e ∧
+      stripBorrows resTy = .tuple [.arena e, .int]
+  | .arenaGet =>
+    ∃ e, stripBorrows lhsTy = .arena e ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = stripBorrows e
+  | .consolePrint | .consolePrintInt | .fileWrite => False
+
+theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val}
+    {lhsTy rhsTy resTy : Ty}
+    (hL : ValHasTy prog lv lhsTy) (hR : ValHasTy prog rv rhsTy)
+    (hOp : PureBinOpHasTy prog op lhsTy rhsTy resTy) :
+    ResultHasTy prog (evalBinary op lv rv) resTy := by
+  unfold ValHasTy at hL hR
+  cases op with
+  | add | sub | mul | div | mod =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact resultHasTy_liftIntResult hRes
+  | intQuot | intRem =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary]
+    split
+    · trivial
+    · split
+      · trivial
+      · exact resultHasTy_liftIntResult hRes
+  | intCompare =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | int a =>
+      cases hR with
+      | int b =>
+        have h := valHasTy_ordVal hOrd (if a < b then -1 else if a == b then 0 else 1)
+        simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy at h ⊢; rw [hRes]; simpa [stripBorrows] using h
+  | floatAdd | floatSub | floatMul | floatDiv =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact resultHasTy_checkFiniteFloat hRes
+  | floatLt | floatLe | floatGt | floatGe | eqFloat | neqFloat =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | floatCompare =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
+  | byteAdd =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary]; split
+    · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _
+    · trivial
+  | byteSub =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary]; split
+    · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _
+    · trivial
+  | byteCompare =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
+  | charCompare =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
+  | boolCompare =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
+  | unitCompare =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
+  | eqInt | neqInt | lt | le | gt | ge =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | eqByte | neqByte =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | eqBool | neqBool =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | eqChar | neqChar =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | eqString | neqString =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | eqUnit | neqUnit =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | stringAppend =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .string _
+  | stringCompare =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
+  | stringByteAt =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary]; split
+    · trivial
+    · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _
+  | arrayGet =>
+    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | array es _ hElems =>
+      cases hR with
+      | int idx =>
+        simp only [evalBinary]; split
+        · trivial
+        · cases hget : es[idx.toNat]? with
+          | none => trivial
+          | some v =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+            exact hElems v (List.mem_of_getElem? hget)
+  | arrayPush =>
+    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | array es _ hElems =>
+      simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+      apply ValHasTyCore.array
+      intro v hv
+      rcases List.mem_append.mp hv with hm | hm
+      · exact hElems v hm
+      · simp only [List.mem_singleton] at hm; subst hm; exact hR
+  | arrayAppend =>
+    rcases hOp with ⟨e1, e2, e3, hLt, hRt, hRes, he1, he2⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | array es1 _ hElems1 =>
+      cases hR with
+      | array es2 _ hElems2 =>
+        simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        apply ValHasTyCore.array
+        intro v hv
+        rcases List.mem_append.mp hv with hm | hm
+        · rw [← he1]; exact hElems1 v hm
+        · rw [← he2]; exact hElems2 v hm
+  | arenaAlloc =>
+    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | arena es _ hElems =>
+      simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+      refine .tuple _ _ (.cons ?_ (.cons (.int _) .nil))
+      apply ValHasTyCore.arena
+      intro v hv
+      rcases List.mem_append.mp hv with hm | hm
+      · exact hElems v hm
+      · simp only [List.mem_singleton] at hm; subst hm; exact hR
+  | arenaGet =>
+    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | arena es _ hElems =>
+      cases hR with
+      | int idx =>
+        simp only [evalBinary]; split
+        · trivial
+        · cases hget : es[idx.toNat]? with
+          | none => trivial
+          | some v =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+            exact hElems v (List.mem_of_getElem? hget)
+  | consolePrint | consolePrintInt | fileWrite => exact False.elim hOp
+
+/-- Tag refinement context tracking proven ADT tags from `ctorTag` + `caseInt` branches. -/
+structure TagCtx where
+  knownTags : List (String × String × Nat)       -- `(x, mn, tag)` known in `env`
+  tagVars : List (String × String × String)      -- `(tagVar, x, mn)` bound by `let tagVar = ctorTag x mn`
+
+/-- Runtime environment `env` honors every refinement in `tctx`. -/
+def EnvMatchesTagCtx (prog : CoreProgram) (env : ValEnv) (tctx : TagCtx) : Prop :=
+  (∀ x mn tag, (x, mn, tag) ∈ tctx.knownTags ->
+    ∃ fs, lookupVal x env = some (.ctor mn tag fs)) ∧
+  (∀ tv x mn, (tv, x, mn) ∈ tctx.tagVars ->
+    ∀ k : Int, lookupVal tv env = some (.int k) -> 0 ≤ k ->
+    (∀ madt, prog.adts.find? (fun a => a.monoName == mn) = some madt ->
+      ∀ inner, madt.repr ≠ .unboxedWrapper inner) ->
+    ∃ fs, lookupVal x env = some (.ctor mn k.toNat fs))
+
+def TagCtx.empty : TagCtx := { knownTags := [], tagVars := [] }
+
+theorem envMatchesTagCtx_empty (prog : CoreProgram) (env : ValEnv) :
+    EnvMatchesTagCtx prog env TagCtx.empty :=
+  ⟨(fun _ _ _ h => by cases h), (fun _ _ _ h => by cases h)⟩
+
+def TagCtx.killVar (tctx : TagCtx) (name : String) : TagCtx :=
+  { knownTags := tctx.knownTags.filter (fun (x, _, _) => x != name)
+  , tagVars := tctx.tagVars.filter (fun (tv, x, _) => tv != name && x != name) }
+
+theorem envMatchesTagCtx_cons_kill {prog : CoreProgram} {env : ValEnv} {tctx : TagCtx}
+    (h : EnvMatchesTagCtx prog env tctx) (name : String) (v : Val) :
+    EnvMatchesTagCtx prog ((name, v) :: env) (tctx.killVar name) := by
+  constructor
+  · intro x mn tag hx
+    rcases List.mem_filter.mp hx with ⟨hxIn, hNe⟩
+    have hNe' : (name == x) = false := by
+      have : x ≠ name := by intro heq; subst heq; simp at hNe
+      exact beq_false_of_ne (Ne.symm this)
+    simpa [lookupVal, hNe'] using h.1 x mn tag hxIn
+  · intro tv x mn htv k hk hge hNotUnbox
+    rcases List.mem_filter.mp htv with ⟨htvIn, hNeBoth⟩
+    rcases Bool.and_eq_true_iff.mp hNeBoth with ⟨hTvNe, hXNe⟩
+    have hTvNe' : (name == tv) = false := by
+      have : tv ≠ name := by intro heq; subst heq; simp at hTvNe
+      exact beq_false_of_ne (Ne.symm this)
+    have hXNe' : (name == x) = false := by
+      have : x ≠ name := by intro heq; subst heq; simp at hXNe
+      exact beq_false_of_ne (Ne.symm this)
+    simp only [lookupVal, hTvNe', Bool.false_eq_true, ↓reduceIte] at hk
+    simpa [lookupVal, hXNe'] using h.2 tv x mn htvIn k hk hge hNotUnbox
+
+/-- Extract newly proven `(x, mn, k.toNat)` tag facts when entering a `caseInt` branch `scrut == k`. -/
+def TagCtx.refineBranch (prog : CoreProgram) (tctx : TagCtx) (scrut : Atom) (k : Int) : TagCtx :=
+  match scrut with
+  | .var tv _ =>
+    if 0 ≤ k then
+      let added := tctx.tagVars.filterMap fun (tv', x, mn) =>
+        if tv' == tv then
+          match prog.adts.find? (fun a => a.monoName == mn) with
+          | some { repr := .unboxedWrapper _, .. } => none
+          | _ => some (x, mn, k.toNat)
+        else none
+      { tctx with knownTags := added ++ tctx.knownTags }
+    else tctx
+  | _ => tctx
+
+/-! Exhaustive static typing judgment for pure Core IR expressions (excludes Layer 3 IO & Layer 4 FFI). -/
+inductive PureExprHasTy (prog : CoreProgram) : TyEnv -> TagCtx -> CoreExpr -> Ty -> Prop where
+  | atom {Γ tctx a ty} :
+      AtomHasTy Γ a ty ->
+      PureExprHasTy prog Γ tctx (.atom a) ty
+  | stringLit {Γ tctx s} :
+      PureExprHasTy prog Γ tctx (.stringLit s) .string
+  | unary {Γ tctx op arg argTy resTy} :
+      AtomHasTy Γ arg argTy ->
+      PureUnOpHasTy prog op argTy resTy ->
+      PureExprHasTy prog Γ tctx (.unary op arg resTy) resTy
+  | binary {Γ tctx op lhs rhs lhsTy rhsTy resTy} :
+      AtomHasTy Γ lhs lhsTy ->
+      AtomHasTy Γ rhs rhsTy ->
+      PureBinOpHasTy prog op lhsTy rhsTy resTy ->
+      PureExprHasTy prog Γ tctx (.binary op lhs rhs resTy) resTy
+  | callDirect {Γ tctx fnName fn args retTy} :
+      lookupFn fnName prog.functions = some fn ->
+      ListAtomHasTy Γ args (fn.params.map Prod.snd) ->
+      stripBorrows fn.retTy = stripBorrows retTy ->
+      PureExprHasTy prog Γ tctx (.callDirect fnName args retTy) retTy
+  | makeClosure {Γ tctx cloName clo caps fnTy} :
+      lookupClo cloName prog.closures = some clo ->
+      ListAtomHasTy Γ caps (clo.captures.map Prod.snd) ->
+      stripBorrows fnTy = .fn (clo.params.map Prod.snd) clo.retTy ->
+      PureExprHasTy prog Γ tctx (.makeClosure cloName caps fnTy) fnTy
+  | callClosure {Γ tctx callee args paramTys retTy outTy} :
+      AtomHasTy Γ callee (.fn paramTys retTy) ->
+      ListAtomHasTy Γ args paramTys ->
+      stripBorrows retTy = stripBorrows outTy ->
+      PureExprHasTy prog Γ tctx (.callClosure callee args outTy) outTy
+  | makeTuple {Γ tctx elems ts ty} :
+      ListAtomHasTy Γ elems ts ->
+      stripBorrows ty = .tuple ts ->
+      PureExprHasTy prog Γ tctx (.makeTuple elems ty) ty
+  | tupleProj {Γ tctx target ts idx ty tElem} :
+      AtomHasTy Γ target (.tuple ts) ->
+      ts[idx]? = some tElem ->
+      stripBorrows tElem = stripBorrows ty ->
+      PureExprHasTy prog Γ tctx (.tupleProj target idx ty) ty
+  | makeRecord {Γ tctx mn mrec fields ty} :
+      prog.records.find? (fun r => r.monoName == mn) = some mrec ->
+      ListAtomHasTy Γ fields (mrec.fields.map Prod.snd) ->
+      stripBorrows ty = .record mn ->
+      PureExprHasTy prog Γ tctx (.makeRecord mn fields ty) ty
+  | recordProj {Γ tctx target mn mrec idx ty fname fty} :
+      AtomHasTy Γ target (.record mn) ->
+      prog.records.find? (fun r => r.monoName == mn) = some mrec ->
+      mrec.fields[idx]? = some (fname, fty) ->
+      stripBorrows fty = stripBorrows ty ->
+      PureExprHasTy prog Γ tctx (.recordProj target mn idx ty) ty
+  | recordSetInPlace {Γ tctx target mn mrec idx val fname fty ty} :
+      AtomHasTy Γ target (.record mn) ->
+      prog.records.find? (fun r => r.monoName == mn) = some mrec ->
+      mrec.fields[idx]? = some (fname, fty) ->
+      AtomHasTy Γ val fty ->
+      stripBorrows ty = .record mn ->
+      PureExprHasTy prog Γ tctx (.recordSetInPlace target mn idx val ty) ty
+  | makeCtorRegistered {Γ tctx mn madt c tag fields ty} :
+      prog.adts.find? (fun a => a.monoName == mn) = some madt ->
+      (∀ inner, madt.repr ≠ .unboxedWrapper inner) ->
+      c ∈ madt.ctors ->
+      c.tag = tag ->
+      ListAtomHasTy Γ fields c.fields ->
+      stripBorrows ty = .adt mn ->
+      PureExprHasTy prog Γ tctx (.makeCtor mn tag fields ty) ty
+  | makeCtorUnboxed {Γ tctx mn madt inner tag a ty} :
+      prog.adts.find? (fun a => a.monoName == mn) = some madt ->
+      madt.repr = .unboxedWrapper inner ->
+      AtomHasTy Γ a inner ->
+      stripBorrows ty = .adt mn ->
+      PureExprHasTy prog Γ tctx (.makeCtor mn tag [a] ty) ty
+  | ctorTag {Γ tctx target mn} :
+      AtomHasTy Γ target (.adt mn) ->
+      PureExprHasTy prog Γ tctx (.ctorTag target mn) .int
+  | ctorProjUnboxed {Γ tctx target mn madt inner tag idx ty} :
+      AtomHasTy Γ target (.adt mn) ->
+      prog.adts.find? (fun a => a.monoName == mn) = some madt ->
+      madt.repr = .unboxedWrapper inner ->
+      stripBorrows inner = stripBorrows ty ->
+      PureExprHasTy prog Γ tctx (.ctorProj target mn tag idx ty) ty
+  | ctorProjBoxed {Γ tctx x xTy mn madt tag idx ty} :
+      AtomHasTy Γ (.var x xTy) (.adt mn) ->
+      (x, mn, tag) ∈ tctx.knownTags ->
+      prog.adts.find? (fun a => a.monoName == mn) = some madt ->
+      (∀ inner, madt.repr ≠ .unboxedWrapper inner) ->
+      (∀ c ∈ madt.ctors, c.tag = tag -> ∃ fty, c.fields[idx]? = some fty ∧ stripBorrows fty = stripBorrows ty) ->
+      PureExprHasTy prog Γ tctx (.ctorProj (.var x xTy) mn tag idx ty) ty
+  | makeArray {Γ tctx elems elemTy} :
+      (∀ a ∈ elems, AtomHasTy Γ a elemTy) ->
+      PureExprHasTy prog Γ tctx (.makeArray elems elemTy) (.array elemTy)
+  | arraySet {Γ tctx arr idx val elemTy} :
+      AtomHasTy Γ arr (.array elemTy) ->
+      AtomHasTy Γ idx .int ->
+      AtomHasTy Γ val elemTy ->
+      PureExprHasTy prog Γ tctx (.arraySet arr idx val elemTy) (.array elemTy)
+  | arraySwap {Γ tctx arr i j elemTy} :
+      AtomHasTy Γ arr (.array elemTy) ->
+      AtomHasTy Γ i .int ->
+      AtomHasTy Γ j .int ->
+      PureExprHasTy prog Γ tctx (.arraySwap arr i j elemTy) (.array elemTy)
+  | borrowVal {Γ tctx target ty} :
+      AtomHasTy Γ target ty ->
+      PureExprHasTy prog Γ tctx (.borrowVal target ty) ty
+  | takeOwned {Γ tctx target ty} :
+      AtomHasTy Γ target ty ->
+      PureExprHasTy prog Γ tctx (.takeOwned target ty) ty
+  | cloneVal {Γ tctx target ty} :
+      AtomHasTy Γ target ty ->
+      PureExprHasTy prog Γ tctx (.cloneVal target ty) ty
+  | dropVal {Γ tctx target t} :
+      PureExprHasTy prog Γ tctx (.dropVal target t) .unit
+  | freeShallow {Γ tctx target} :
+      PureExprHasTy prog Γ tctx (.freeShallow target) .unit
+  | letVal {Γ tctx name ty rhs body resTy} :
+      PureExprHasTy prog Γ tctx rhs ty ->
+      PureExprHasTy prog ((name, ty) :: Γ) (tctx.killVar name) body resTy ->
+      PureExprHasTy prog Γ tctx (.letVal name ty rhs body) resTy
+  | letCtorTag {Γ tctx name x xTy mn body resTy} :
+      AtomHasTy Γ (.var x xTy) (.adt mn) ->
+      name ≠ x ->
+      PureExprHasTy prog ((name, .int) :: Γ)
+        { (tctx.killVar name) with tagVars := (name, x, mn) :: (tctx.killVar name).tagVars }
+        body resTy ->
+      PureExprHasTy prog Γ tctx (.letVal name .int (.ctorTag (.var x xTy) mn) body) resTy
+  | caseBool {Γ tctx scrut onT onF resTy} :
+      AtomHasTy Γ scrut .bool ->
+      PureExprHasTy prog Γ tctx onT resTy ->
+      PureExprHasTy prog Γ tctx onF resTy ->
+      PureExprHasTy prog Γ tctx (.caseBool scrut onT onF resTy) resTy
+  | caseInt {Γ tctx scrut branches defBr resTy} :
+      AtomHasTy Γ scrut .int ->
+      (∀ k br, (k, br) ∈ branches ->
+        PureExprHasTy prog Γ (tctx.refineBranch prog scrut k) br resTy) ->
+      PureExprHasTy prog Γ tctx defBr resTy ->
+      PureExprHasTy prog Γ tctx (.caseInt scrut branches defBr resTy) resTy
+  | trap {Γ tctx reason ty} :
+      PureExprHasTy prog Γ tctx (.trap reason ty) ty
+
+/-- A pure `CoreProgram` is well-typed when every top-level function and closure body
+    is well-typed under its parameter (and capture) types. -/
+def PureProgWellTyped (prog : CoreProgram) : Prop :=
+  (∀ fn ∈ prog.functions, PureExprHasTy prog fn.params TagCtx.empty fn.body fn.retTy) ∧
+  (∀ clo ∈ prog.closures, PureExprHasTy prog (clo.params ++ clo.captures) TagCtx.empty clo.body clo.retTy)
+
+theorem lookupFn_mem {name : String} {fns : List CoreFn} {fn : CoreFn}
+    (h : lookupFn name fns = some fn) : fn ∈ fns := by
+  induction fns with
+  | nil => simp [lookupFn] at h
+  | cons f rest ih =>
+    unfold lookupFn at h
+    split at h
+    · simp only [Option.some.injEq] at h; subst h; exact List.Mem.head _
+    · exact List.Mem.tail _ (ih h)
+
+theorem lookupClo_mem {name : String} {clos : List CoreClosureFn} {clo : CoreClosureFn}
+    (h : lookupClo name clos = some clo) : clo ∈ clos := by
+  induction clos with
+  | nil => simp [lookupClo] at h
+  | cons c rest ih =>
+    unfold lookupClo at h
+    split at h
+    · simp only [Option.some.injEq] at h; subst h; exact List.Mem.head _
+    · exact List.Mem.tail _ (ih h)
+
+theorem findIntBranch_mem {n : Int} {brs : List (Int × CoreExpr)} {e : CoreExpr}
+    (h : findIntBranch n brs = some e) : (n, e) ∈ brs := by
+  induction brs with
+  | nil => simp [findIntBranch] at h
+  | cons kv rest ih =>
+    rcases kv with ⟨k, br⟩
+    unfold findIntBranch at h
+    split at h
+    · rename_i heq
+      have hkeq : k = n := beq_iff_eq.mp heq
+      simp only [Option.some.injEq] at h
+      subst hkeq; subst h
+      exact List.Mem.head _
+    · exact List.Mem.tail _ (ih h)
+
+theorem evalAtoms_array_sound {prog : CoreProgram} {env : ValEnv} {Γ : TyEnv}
+    {elems : List Atom} {elemTy : Ty}
+    (hEnv : EnvHasTy prog env Γ) (hElems : ∀ a ∈ elems, AtomHasTy Γ a elemTy) :
+    ∃ vs, evalAtoms env elems [] = .ok vs ∧ ∀ v ∈ vs, ValHasTy prog v elemTy := by
+  have hGen : ∀ acc, (∀ v ∈ acc, ValHasTy prog v elemTy) ->
+      ∃ vs, evalAtoms env elems acc = .ok vs ∧ ∀ v ∈ vs, ValHasTy prog v elemTy := by
+    induction elems with
+    | nil =>
+      intro acc hAcc
+      refine ⟨acc.reverse, rfl, fun v hv => hAcc v (List.mem_reverse.mp hv)⟩
+    | cons a rest ih =>
+      intro acc hAcc
+      rcases evalAtom_type_sound hEnv (hElems a (List.Mem.head _)) with ⟨v, hvEval, hvTy⟩
+      have hAcc' : ∀ u ∈ v :: acc, ValHasTy prog u elemTy := by
+        intro u hu
+        cases hu with
+        | head => exact hvTy
+        | tail _ ht => exact hAcc u ht
+      rcases ih (fun x hx => hElems x (List.Mem.tail _ hx)) (v :: acc) hAcc' with ⟨vs, hEv, hVs⟩
+      exact ⟨vs, by unfold evalAtoms; rw [hvEval]; exact hEv, hVs⟩
+  exact hGen [] (fun _ h => by cases h)
+
+/-- **Core IR Type Soundness (`evalExpr_type_sound`):**
+    Under a pure well-typed `CoreProgram`, evaluating any well-typed `CoreExpr` NEVER produces
+    `.internalError`, and whenever it yields `.ok v`, `ValHasTy prog v ty` holds! -/
+theorem evalExpr_type_sound
+    (prog : CoreProgram) (hProg : PureProgWellTyped prog)
+    (budget : Nat) (Γ : TyEnv) (tctx : TagCtx) (env : ValEnv) (e : CoreExpr) (ty : Ty)
+    (hEnv : EnvHasTy prog env Γ)
+    (hTags : EnvMatchesTagCtx prog env tctx)
+    (hExpr : PureExprHasTy prog Γ tctx e ty) :
+    ResultHasTy prog (evalExpr budget prog env e) ty := by
+  induction budget generalizing Γ tctx env e ty with
+  | zero => simp [evalExpr]
+  | succ b' ih =>
+    cases hExpr with
+    | atom hA =>
+      rcases evalAtom_type_sound hEnv hA with ⟨v, hvEval, hvTy⟩
+      simp only [evalExpr, hvEval, resultHasTy_ok]; exact hvTy
+    | stringLit =>
+      exact ValHasTyCore.string _
+    | unary hA hOp =>
+      rcases evalAtom_type_sound hEnv hA with ⟨v, hvEval, hvTy⟩
+      simp only [evalExpr, hvEval]
+      exact evalUnary_type_sound hvTy hOp
+    | binary hL hR hOp =>
+      rcases evalAtom_type_sound hEnv hL with ⟨lv, hlvEval, hlvTy⟩
+      rcases evalAtom_type_sound hEnv hR with ⟨rv, hrvEval, hrvTy⟩
+      simp only [evalExpr, hlvEval, hrvEval]
+      exact evalBinary_type_sound hlvTy hrvTy hOp
+    | callDirect hLook hArgs hRet =>
+      rename_i fnName fn args
+      rcases evalAtoms_type_sound hEnv hArgs with ⟨argVals, hArgEv, hArgTys⟩
+      have hLen : args.length = fn.params.length := by
+        have := listAtomHasTy_length hArgs; simpa using this
+      simp only [evalExpr, hLook, hLen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hArgEv]
+      have hBody := hProg.1 fn (lookupFn_mem hLook)
+      have hRes := ih fn.params TagCtx.empty _ fn.body fn.retTy
+        (envHasTy_zip_params hArgTys) (envMatchesTagCtx_empty prog _) hBody
+      cases hEv : evalExpr b' prog ((fn.params.map Prod.fst).zip argVals) fn.body with
+      | ok v =>
+        simp only [hEv, resultHasTy_ok] at hRes ⊢
+        unfold ValHasTy at hRes ⊢; rw [← hRet]; exact hRes
+      | trap _ | outOfSteps => trivial
+      | internalError _ => simp [hEv] at hRes
+    | makeClosure hLook hCaps hFnTy =>
+      rcases evalAtoms_type_sound hEnv hCaps with ⟨capVals, hCapEv, hCapTys⟩
+      simp only [evalExpr, hCapEv, resultHasTy_ok]
+      unfold ValHasTy; rw [hFnTy]
+      exact .closure _ _ capVals hLook hCapTys
+    | callClosure hCal hArgs hRet =>
+      rename_i callee args paramTys retTy
+      rcases evalAtom_type_sound hEnv hCal with ⟨cv, hcvEval, hcvTy⟩
+      unfold ValHasTy at hcvTy; simp only [stripBorrows] at hcvTy
+      cases hcvTy with
+      | closure cloName clo capVals hCloLook hCapTys =>
+        rcases evalAtoms_type_sound hEnv hArgs with ⟨argVals, hArgEv, hArgTys⟩
+        have hLen : args.length = clo.params.length := by
+          have := listAtomHasTy_length hArgs; simpa using this
+        simp only [evalExpr, hcvEval, hCloLook, hLen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hArgEv]
+        have hLenZip : ((clo.params.map Prod.fst).zip argVals).map Prod.fst = clo.params.map Prod.fst := by
+          have hValLen : argVals.length = clo.params.length := by
+            have := listValHasTy_length hArgTys; simpa using this
+          have hMapZip : ∀ (ks : List String) (vs : List Val),
+              ks.length = vs.length -> (ks.zip vs).map Prod.fst = ks := by
+            intro ks; induction ks with
+            | nil => intro vs _; simp
+            | cons k rk ihk =>
+              intro vs hkl
+              cases vs with
+              | nil => simp at hkl
+              | cons v rv =>
+                simp only [List.zip_cons_cons, List.map_cons, List.cons.injEq, true_and]
+                exact ihk rv (by simpa using hkl)
+          exact hMapZip _ _ (by simp [hValLen])
+        have hCallEnv : EnvHasTy prog
+            (((clo.params.map Prod.fst).zip argVals) ++ ((clo.captures.map Prod.fst).zip capVals))
+            (clo.params ++ clo.captures) :=
+          envHasTy_append (envHasTy_zip_params hArgTys) (envHasTy_zip_params hCapTys) hLenZip
+        have hBody := hProg.2 clo (lookupClo_mem hCloLook)
+        have hRes := ih (clo.params ++ clo.captures) TagCtx.empty _ clo.body clo.retTy
+          hCallEnv (envMatchesTagCtx_empty prog _) hBody
+        cases hEv : evalExpr b' prog _ clo.body with
+        | ok v =>
+          simp only [hEv, resultHasTy_ok] at hRes ⊢
+          unfold ValHasTy at hRes ⊢; rw [← hRet]; exact hRes
+        | trap _ | outOfSteps => trivial
+        | internalError _ => simp [hEv] at hRes
+    | makeTuple hElems hTy =>
+      rcases evalAtoms_type_sound hEnv hElems with ⟨vals, hEv, hVs⟩
+      simp only [evalExpr, hEv, resultHasTy_ok]
+      unfold ValHasTy; rw [hTy]; exact .tuple vals _ hVs
+    | tupleProj hT hGet hEq =>
+      rcases evalAtom_type_sound hEnv hT with ⟨tv, htvEv, htvTy⟩
+      unfold ValHasTy at htvTy; simp only [stripBorrows] at htvTy
+      cases htvTy with
+      | tuple vals _ hVs =>
+        rcases listValHasTy_getElem hVs hGet with ⟨v, hvGet, hvTy⟩
+        simp only [evalExpr, htvEv, hvGet, resultHasTy_ok]
+        unfold ValHasTy at hvTy ⊢; rw [← hEq]; exact hvTy
+    | makeRecord hFind hFs hTy =>
+      rcases evalAtoms_type_sound hEnv hFs with ⟨vals, hEv, hVs⟩
+      simp only [evalExpr, hEv, resultHasTy_ok]
+      unfold ValHasTy; rw [hTy]; exact .record _ _ vals hFind hVs
+    | recordProj hT hFind hGet hEq =>
+      rename_i target mn mrec idx fname fty
+      rcases evalAtom_type_sound hEnv hT with ⟨rv, hrvEv, hrvTy⟩
+      unfold ValHasTy at hrvTy; simp only [stripBorrows] at hrvTy
+      cases hrvTy with
+      | record _ mrec' vals hFind' hVs =>
+        rw [hFind] at hFind'; injection hFind' with hm; subst hm
+        have hMapGet : (mrec.fields.map Prod.snd)[idx]? = some fty := by
+          simp [List.getElem?_map, hGet]
+        rcases listValHasTy_getElem hVs hMapGet with ⟨v, hvGet, hvTy⟩
+        simp only [evalExpr, hrvEv, hvGet, resultHasTy_ok]
+        unfold ValHasTy at hvTy ⊢; rw [← hEq]; exact hvTy
+    | recordSetInPlace hT hFind hGet hVal hTy =>
+      rename_i target mn mrec idx val fname fty
+      rcases evalAtom_type_sound hEnv hT with ⟨rv, hrvEv, hrvTy⟩
+      rcases evalAtom_type_sound hEnv hVal with ⟨nv, hnvEv, hnvTy⟩
+      unfold ValHasTy at hrvTy; simp only [stripBorrows] at hrvTy
+      cases hrvTy with
+      | record _ mrec' vals hFind' hVs =>
+        rw [hFind] at hFind'; injection hFind' with hm; subst hm
+        have hMapGet : (mrec.fields.map Prod.snd)[idx]? = some fty := by
+          simp [List.getElem?_map, hGet]
+        have hLenVals : vals.length = mrec.fields.length := by
+          have := listValHasTy_length hVs; simpa using this
+        have hIdxLt : idx < vals.length := by
+          rw [hLenVals]
+          cases hlt : decide (idx < mrec.fields.length) with
+          | true => exact of_decide_eq_true hlt
+          | false =>
+            have hge : mrec.fields.length ≤ idx := Nat.le_of_not_lt (of_decide_eq_false hlt)
+            simp [List.getElem?_eq_none hge] at hGet
+        have hNotGe : ¬(idx ≥ vals.length) := Nat.not_le.mpr hIdxLt
+        simp only [evalExpr, hrvEv, hnvEv, hNotGe, ↓reduceIte, resultHasTy_ok]
+        unfold ValHasTy; rw [hTy]
+        exact .record mn mrec (vals.set idx nv) hFind (listValHasTy_set hVs hMapGet hnvTy)
+    | makeCtorRegistered hFind hNotUnbox hcIn hcTag hFs hTy =>
+      rename_i mn madt c tag fields
+      rcases evalAtoms_type_sound hEnv hFs with ⟨vals, hEv, hVs⟩
+      simp only [evalExpr, hEv, hFind]
+      cases hRepr : madt.repr with
+      | unboxedWrapper inner => exact absurd hRepr (hNotUnbox inner)
+      | fieldlessEnum =>
+        simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]
+        exact .ctorRegistered _ _ _ _ vals hFind hNotUnbox hcIn hcTag hVs
+      | boxedTagged =>
+        simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]
+        exact .ctorRegistered _ _ _ _ vals hFind hNotUnbox hcIn hcTag hVs
+    | makeCtorUnboxed hFind hRepr hA hTy =>
+      rename_i mn madt inner tag a
+      rcases evalAtom_type_sound hEnv hA with ⟨v, hvEv, hvTy⟩
+      have hAs : evalAtoms env [a] [] = .ok [v] := by simp [evalAtoms, hvEv]
+      simp only [evalExpr, hAs, hFind, hRepr, resultHasTy_ok]
+      unfold ValHasTy; rw [hTy]
+      exact .ctorUnboxed _ _ _ v hFind hRepr hvTy
+    | ctorTag hT =>
+      rename_i target mn
+      rcases evalAtom_type_sound hEnv hT with ⟨tv, htvEv, htvTy⟩
+      simp only [evalExpr]
+      cases hFind : prog.adts.find? (fun a => a.monoName == mn) with
+      | none =>
+        unfold ValHasTy at htvTy; simp only [stripBorrows] at htvTy
+        cases htvTy with
+        | ctorRegistered _ _ _ _ _ hF => rw [hFind] at hF; cases hF
+        | ctorUnboxed _ _ _ _ hF => rw [hFind] at hF; cases hF
+        | ctorBuiltin _ tag fs _ =>
+          simp only [htvEv, resultHasTy_ok]; exact ValHasTyCore.int (Int.ofNat tag)
+      | some madt =>
+        rcases madt with ⟨mName, mCtors, mRepr⟩
+        cases mRepr with
+        | unboxedWrapper inner =>
+          simp only [resultHasTy_ok]; exact ValHasTyCore.int 0
+        | fieldlessEnum | boxedTagged =>
+          unfold ValHasTy at htvTy; simp only [stripBorrows] at htvTy
+          cases htvTy with
+          | ctorRegistered _ _ _ tag _ _ =>
+            simp only [htvEv, resultHasTy_ok]; exact ValHasTyCore.int (Int.ofNat tag)
+          | ctorBuiltin _ _ _ hF => rw [hFind] at hF; cases hF
+          | ctorUnboxed _ _ _ _ hF hR =>
+            rw [hFind] at hF; injection hF with hm; subst hm; cases hR
+    | ctorProjUnboxed hT hFind hRepr hEq =>
+      rename_i target mn madt inner tag idx
+      rcases madt with ⟨mName, mCtors, mRepr⟩
+      dsimp only at hRepr; subst hRepr
+      rcases evalAtom_type_sound hEnv hT with ⟨tv, htvEv, htvTy⟩
+      simp only [evalExpr, hFind, htvEv, resultHasTy_ok]
+      unfold ValHasTy at htvTy ⊢; simp only [stripBorrows] at htvTy
+      cases htvTy with
+      | ctorRegistered _ _ _ _ _ hF hNU =>
+        rw [hFind] at hF; injection hF with hm; subst hm; exact absurd rfl (hNU inner)
+      | ctorBuiltin _ _ _ hF => rw [hFind] at hF; cases hF
+      | ctorUnboxed _ _ inner' _ hF hR hvInner =>
+        rw [hFind] at hF; injection hF with hm; subst hm
+        injection hR with hi; subst hi
+        rw [← hEq]; exact hvInner
+    | ctorProjBoxed hT hKnown hFind hNotUnbox hFieldTy =>
+      rename_i x xTy mn madt tag idx
+      rcases madt with ⟨mName, mCtors, mRepr⟩
+      rcases hTags.1 x mn tag hKnown with ⟨fs, hLookX⟩
+      rcases evalAtom_type_sound hEnv hT with ⟨tv, htvEv, htvTy⟩
+      simp only [evalAtom, hLookX] at htvEv
+      injection htvEv with htvEq; subst htvEq
+      unfold ValHasTy at htvTy; simp only [stripBorrows] at htvTy
+      cases htvTy with
+      | ctorBuiltin _ _ _ hF => rw [hFind] at hF; cases hF
+      | ctorUnboxed _ _ _ _ hF hR =>
+        rw [hFind] at hF; injection hF with hm; subst hm; exact absurd hR (hNotUnbox _)
+      | ctorRegistered _ madt' c _ _ hF _ hcIn hcTag hFs =>
+        rw [hFind] at hF; injection hF with hm; subst hm
+        rcases hFieldTy c hcIn hcTag with ⟨fty, hFtyGet, hFtyEq⟩
+        rcases listValHasTy_getElem hFs hFtyGet with ⟨fv, hfvGet, hfvTy⟩
+        simp only [evalExpr, hFind]
+        cases mRepr with
+        | unboxedWrapper inner => exact absurd rfl (hNotUnbox inner)
+        | fieldlessEnum | boxedTagged =>
+          simp only [evalAtom, hLookX, hfvGet, resultHasTy_ok]
+          unfold ValHasTy at hfvTy ⊢; rw [← hFtyEq]; exact hfvTy
+    | makeArray hElems =>
+      rcases evalAtoms_array_sound hEnv hElems with ⟨vs, hEv, hVs⟩
+      simp only [evalExpr, hEv, resultHasTy_ok]
+      exact ValHasTyCore.array vs _ hVs
+    | arraySet hArr hIdx hVal =>
+      rcases evalAtom_type_sound hEnv hArr with ⟨av, havEv, havTy⟩
+      rcases evalAtom_type_sound hEnv hIdx with ⟨iv, hivEv, hivTy⟩
+      rcases evalAtom_type_sound hEnv hVal with ⟨nv, hnvEv, hnvTy⟩
+      unfold ValHasTy at havTy hivTy; simp only [stripBorrows] at havTy hivTy
+      cases havTy with
+      | array es _ hElems =>
+        cases hivTy with
+        | int i =>
+          simp only [evalExpr, havEv, hivEv]; split
+          · trivial
+          · simp only [hnvEv, resultHasTy_ok]
+            apply ValHasTyCore.array
+            intro u hu
+            rcases mem_set_or hu with rfl | hm
+            · exact hnvTy
+            · exact hElems u hm
+    | arraySwap hArr hI hJ =>
+      rcases evalAtom_type_sound hEnv hArr with ⟨av, havEv, havTy⟩
+      rcases evalAtom_type_sound hEnv hI with ⟨iv, hivEv, hivTy⟩
+      rcases evalAtom_type_sound hEnv hJ with ⟨jv, hjvEv, hjvTy⟩
+      unfold ValHasTy at havTy hivTy hjvTy; simp only [stripBorrows] at havTy hivTy hjvTy
+      cases havTy with
+      | array es _ hElems =>
+        cases hivTy with
+        | int i =>
+          cases hjvTy with
+          | int j =>
+            simp only [evalExpr, havEv, hivEv, hjvEv]; split
+            · trivial
+            · cases hgi : es[i.toNat]? with
+              | none => trivial
+              | some vi =>
+                cases hgj : es[j.toNat]? with
+                | none => trivial
+                | some vj =>
+                  simp only [resultHasTy_ok]
+                  apply ValHasTyCore.array
+                  intro u hu
+                  rcases mem_set_or hu with rfl | hm1
+                  · exact hElems _ (List.mem_of_getElem? hgi)
+                  · rcases mem_set_or hm1 with rfl | hm2
+                    · exact hElems _ (List.mem_of_getElem? hgj)
+                    · exact hElems u hm2
+    | borrowVal hT | takeOwned hT | cloneVal hT =>
+      rcases evalAtom_type_sound hEnv hT with ⟨v, hvEv, hvTy⟩
+      simp only [evalExpr, hvEv, resultHasTy_ok]; exact hvTy
+    | dropVal | freeShallow =>
+      exact ValHasTyCore.unit
+    | letVal hRhs hBody =>
+      rename_i name tyRhs rhs body
+      simp only [evalExpr]
+      have hR := ih Γ tctx env rhs tyRhs hEnv hTags hRhs
+      cases hEv : evalExpr b' prog env rhs with
+      | ok v =>
+        simp only [hEv, resultHasTy_ok] at hR
+        exact ih ((name, tyRhs) :: Γ) (tctx.killVar name) ((name, v) :: env) body ty
+          (envHasTy_cons hEnv hR) (envMatchesTagCtx_cons_kill hTags name v) hBody
+      | trap _ | outOfSteps => trivial
+      | internalError _ => simp [hEv] at hR
+    | letCtorTag hX hNe hBody =>
+      rename_i name x xTy mn body
+      simp only [evalExpr]
+      have hTagExpr : PureExprHasTy prog Γ tctx (.ctorTag (.var x xTy) mn) .int := .ctorTag hX
+      have hR := ih Γ tctx env (.ctorTag (.var x xTy) mn) .int hEnv hTags hTagExpr
+      cases hEv : evalExpr b' prog env (.ctorTag (.var x xTy) mn) with
+      | ok v =>
+        simp only [hEv, resultHasTy_ok] at hR
+        have hTags' : EnvMatchesTagCtx prog ((name, v) :: env)
+            { (tctx.killVar name) with tagVars := (name, x, mn) :: (tctx.killVar name).tagVars } := by
+          have hKill := envMatchesTagCtx_cons_kill hTags name v
+          refine ⟨hKill.1, ?_⟩
+          intro tv x' mn' htv k hk hge hNotUnbox
+          cases htv with
+          | tail _ ht => exact hKill.2 tv x' mn' ht k hk hge hNotUnbox
+          | head =>
+            simp only [lookupVal, beq_self_eq_true, ↓reduceIte, Option.some.injEq] at hk
+            subst hk
+            have hXNe : (name == x) = false := beq_false_of_ne hNe
+            simp only [lookupVal, hXNe, Bool.false_eq_true, ↓reduceIte]
+            cases b' with
+            | zero => simp [evalExpr] at hEv
+            | succ b'' =>
+              simp only [evalExpr] at hEv
+              cases hFind : prog.adts.find? (fun a => a.monoName == mn) with
+              | none =>
+                simp only [hFind, evalAtom] at hEv
+                cases hLx : lookupVal x env with
+                | none => simp [hLx] at hEv
+                | some xv =>
+                  simp only [hLx] at hEv
+                  cases xv with
+                  | ctor mn0 tg0 fs0 =>
+                    simp only [EvalResult.ok.injEq, Val.int.injEq] at hEv
+                    subst hEv
+                    rcases evalAtom_type_sound hEnv hX with ⟨tv0, htv0Ev, htv0Ty⟩
+                    simp only [evalAtom, hLx, EvalResult.ok.injEq] at htv0Ev
+                    subst htv0Ev
+                    unfold ValHasTy at htv0Ty; simp only [stripBorrows] at htv0Ty
+                    cases htv0Ty with
+                    | ctorRegistered _ _ _ _ _ hF => rw [hFind] at hF; cases hF
+                    | ctorUnboxed _ _ _ _ hF => rw [hFind] at hF; cases hF
+                    | ctorBuiltin _ _ _ _ => exact ⟨fs0, by simp⟩
+                  | _ => simp at hEv
+              | some madt =>
+                rcases madt with ⟨mName, mCtors, mRepr⟩
+                simp only [hFind] at hEv
+                cases mRepr with
+                | unboxedWrapper inner => exact absurd rfl (hNotUnbox _ hFind inner)
+                | fieldlessEnum | boxedTagged =>
+                  simp only [evalAtom] at hEv
+                  cases hLx : lookupVal x env with
+                  | none => simp [hLx] at hEv
+                  | some xv =>
+                    simp only [hLx] at hEv
+                    cases xv with
+                    | ctor mn0 tg0 fs0 =>
+                      simp only [EvalResult.ok.injEq, Val.int.injEq] at hEv
+                      subst hEv
+                      rcases evalAtom_type_sound hEnv hX with ⟨tv0, htv0Ev, htv0Ty⟩
+                      simp only [evalAtom, hLx, EvalResult.ok.injEq] at htv0Ev
+                      subst htv0Ev
+                      unfold ValHasTy at htv0Ty; simp only [stripBorrows] at htv0Ty
+                      cases htv0Ty with
+                      | ctorBuiltin _ _ _ hF => rw [hFind] at hF; cases hF
+                      | ctorUnboxed _ _ _ _ hF hR0 =>
+                        rw [hFind] at hF; injection hF with hm; subst hm; cases hR0
+                      | ctorRegistered _ _ _ _ _ _ _ _ _ _ => exact ⟨fs0, by simp⟩
+                    | _ => simp at hEv
+        exact ih ((name, .int) :: Γ) _ ((name, v) :: env) body ty
+          (envHasTy_cons hEnv hR) hTags' hBody
+      | trap _ | outOfSteps => trivial
+      | internalError _ => simp [hEv] at hR
+    | caseBool hS hT hF =>
+      rcases evalAtom_type_sound hEnv hS with ⟨sv, hsvEv, hsvTy⟩
+      unfold ValHasTy at hsvTy; simp only [stripBorrows] at hsvTy
+      cases hsvTy with
+      | bool b =>
+        simp only [evalExpr, hsvEv]
+        cases b
+        · exact ih Γ tctx env _ _ hEnv hTags hF
+        · exact ih Γ tctx env _ _ hEnv hTags hT
+    | caseInt hS hBrs hDef =>
+      rename_i scrut branches defBr
+      rcases evalAtom_type_sound hEnv hS with ⟨sv, hsvEv, hsvTy⟩
+      unfold ValHasTy at hsvTy; simp only [stripBorrows] at hsvTy
+      cases hsvTy with
+      | int n =>
+        simp only [evalExpr, hsvEv]
+        cases hf : findIntBranch n branches with
+        | none => exact ih Γ tctx env defBr ty hEnv hTags hDef
+        | some br =>
+          have hRefTags : EnvMatchesTagCtx prog env (tctx.refineBranch prog scrut n) := by
+            unfold TagCtx.refineBranch
+            cases scrut with
+            | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => exact hTags
+            | var tv tvTy =>
+              dsimp only
+              split
+              · rename_i hNonNeg
+                refine ⟨?_, hTags.2⟩
+                intro x mn tag hx
+                rcases List.mem_append.mp hx with hAdd | hOld
+                · rcases List.mem_filterMap.mp hAdd with ⟨⟨tv', x', mn'⟩, hMemTV, hFM⟩
+                  dsimp only at hFM
+                  split at hFM
+                  · rename_i hTvEq
+                    have hEqTv : tv' = tv := beq_iff_eq.mp hTvEq
+                    subst hEqTv
+                    have hLookTv : lookupVal tv' env = some (.int n) := by
+                      cases hLk : lookupVal tv' env with
+                      | none => simp [evalAtom, hLk] at hsvEv
+                      | some v =>
+                        simp only [evalAtom, hLk, EvalResult.ok.injEq] at hsvEv
+                        subst hsvEv; rfl
+                    cases hFind : prog.adts.find? (fun a => a.monoName == mn') with
+                    | none =>
+                      simp only [hFind, Option.some.injEq, Prod.mk.injEq] at hFM
+                      rcases hFM with ⟨rfl, rfl, rfl⟩
+                      exact hTags.2 tv' x' mn' hMemTV n hLookTv hNonNeg (fun _ hF => by rw [hFind] at hF; cases hF)
+                    | some madt =>
+                      rcases madt with ⟨mName, mCtors, mRepr⟩
+                      simp only [hFind] at hFM
+                      cases mRepr with
+                      | unboxedWrapper inner => simp at hFM
+                      | fieldlessEnum | boxedTagged =>
+                        simp only [Option.some.injEq, Prod.mk.injEq] at hFM
+                        rcases hFM with ⟨rfl, rfl, rfl⟩
+                        exact hTags.2 tv' x' mn' hMemTV n hLookTv hNonNeg
+                          (fun madt' hF inner hRU => by
+                            rw [hFind] at hF; injection hF with hm; subst hm; cases hRU)
+                  · cases hFM
+                · exact hTags.1 x mn tag hOld
+              · exact hTags
+          exact ih Γ (tctx.refineBranch prog scrut n) env br ty hEnv hRefTags
+            (hBrs n br (findIntBranch_mem hf))
+    | trap => trivial
+
+/-- **Top-Level Core IR Type Soundness (`evalMain_type_sound`):**
+    Any pure well-typed `CoreProgram` whose zero-arg `main` has return type `retTy`
+    NEVER returns `.internalError` from `evalMain`, and any `.ok v` satisfies `ValHasTy prog v retTy`. -/
+theorem evalMain_type_sound (prog : CoreProgram) (hProg : PureProgWellTyped prog)
+    (mainFn : CoreFn) (hMain : lookupFn "main" prog.functions = some mainFn)
+    (hNoParams : mainFn.params = []) (budget : Nat) :
+    ResultHasTy prog (evalMain prog budget) mainFn.retTy := by
+  unfold evalMain
+  simp only [hMain, hNoParams, List.isEmpty_nil, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  have hBody := hProg.1 mainFn (lookupFn_mem hMain)
+  rw [hNoParams] at hBody
+  exact evalExpr_type_sound prog hProg budget [] TagCtx.empty [] mainFn.body mainFn.retTy
+    (envHasTy_nil prog) (envMatchesTagCtx_empty prog []) hBody
+
+end Xylem.Core

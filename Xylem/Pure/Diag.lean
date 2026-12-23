@@ -24,7 +24,7 @@ def Diag.format (d : Diag) : String :=
   s!"{d.file}:{d.span.startPos.line}:{d.span.startPos.col}: {d.severity.label}: {d.message}"
 
 def versionString : String :=
-  "xylem 0.1.0 (milestone-4)"
+  "xylem 0.1.0 (milestone-5)"
 
 def helpText : String :=
   String.intercalate "\n"

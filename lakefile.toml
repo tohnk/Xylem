@@ -1,10 +1,14 @@
 name = "xylem"
 version = "0.1.0"
-defaultTargets = ["xylem"]
+defaultTargets = ["xylem", "XylemProofs"]
 testDriver = "xylem_test"
 
 [[lean_lib]]
 name = "Xylem"
+
+[[lean_lib]]
+name = "XylemProofs"
+roots = ["Xylem.Proofs"]
 
 [[lean_lib]]
 name = "Tests"

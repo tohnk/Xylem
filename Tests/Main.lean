@@ -51,6 +51,60 @@ private def testUnitCore : IO Unit := do
   expect "add i64Max + 1 traps" (i64Add i64Max 1 == .trap .intOverflow)
   expect "neg i64Min traps" (i64Neg i64Min == .trap .intOverflow)
 
+  -- HOL kernel primitive soundness checks (C3-1-1 .. C3-1-8, C3-1-19)
+  expect "C3-1-1 var vs const key distinct"
+    (match holTermKeyChecked 1024 (.var "c" .int), holTermKeyChecked 1024 (.const "c" .int) with
+     | .ok k1, .ok k2 => k1 != k2 | _, _ => false)
+  expect "C3-1-1 add vs var key distinct"
+    (match holTermKeyChecked 1024 (.add (.var "a" .int) (.var "b" .int)), holTermKeyChecked 1024 (.var "(a + b)" .int) with
+     | .ok k1, .ok k2 => k1 != k2 | _, _ => false)
+  let badBoxThy : HolTheory :=
+    { adts := [{ name := "Box", typeParams := [], ctors := [{ name := "Box", fieldTys := [.int] }] }]
+    , defs := [] }
+  let illMatch := HolTerm.matchCtor
+    (.ctorApp "Box" "Box" [.boolLit true] (.adt "Box" []))
+    "Box" [("Box", [("x", .int)], .var "x" .int)] .int
+  expect "C3-1-2 matchReduce rejects ill-typed ctor arg"
+    (match Thm.matchReduce badBoxThy illMatch with | .error _ => true | .ok _ => false)
+  let rec nestNot (n : Nat) (t : HolTerm) : HolTerm :=
+    match n with | 0 => t | k + 1 => .not (nestNot k t)
+  let deepForall := HolTerm.forall "x" .bool (nestNot 1030 (.var "x" .bool))
+  expect "C3-1-3 forallElim rejects depth-exceeded substitution"
+    (match Thm.assume deepForall with
+     | .error _ => true
+     | .ok th => match Thm.forallElim (.boolLit true) th with | .error _ => true | .ok _ => false)
+  let deepNotX := nestNot 1030 (.var "x" .bool)
+  let eqXY := match Thm.assume (.eq (.var "x" .bool) (.var "y" .bool)) with | .ok t => t | .error _ => Thm.truthIntro
+  expect "C3-1-4 rewriteTerm rejects depth-exceeded congruence"
+    (match Thm.rewriteTerm eqXY deepNotX (nestNot 1030 (.var "y" .bool)) with | .error _ => true | .ok _ => false)
+  let hugeInt : Int := 10 ^ 400
+  expect "C3-1-6 arithDecide rejects Float.fromInt outside i64"
+    (match Thm.arithDecide [] (.isFinite (.floatFromInt (.intLit hugeInt))) with | .error _ => true | .ok _ => false)
+  expect "C3-1-6 arithDecide accepts Float.fromInt inside i64"
+    (match Thm.arithDecide [] (.isFinite (.floatFromInt (.intLit 42))) with | .ok _ => true | .error _ => false)
+  expect "C3-1-7 alphaEq compares float value not raw string"
+    (match alphaEqChecked 1024 (.floatLit "1.0" 1.0) (.floatLit "1.0" 2.0) with | .ok false => true | _ => false)
+  expect "C3-1-7 alphaEq treats -0.0 == 0.0"
+    (match alphaEqChecked 1024 (.floatLit "-0.0" (-0.0)) (.floatLit "0.0" 0.0) with | .ok true => true | _ => false)
+  expect "C3-1-7 refl rejects NaN floatLit"
+    (match Thm.refl (.floatLit "NaN" (0.0 / 0.0)) with | .error _ => true | .ok _ => false)
+  expect "C3-1-7 refl rejects Inf floatLit"
+    (match Thm.refl (.floatLit "Inf" (1.0 / 0.0)) with | .error _ => true | .ok _ => false)
+  let mixedVarOk :=
+    match Thm.assume (.eq (.var "x" .int) (.var "x" .int)), Thm.assume (.eq (.var "x" .bool) (.var "x" .bool)) with
+    | .ok t1, .ok t2 =>
+      match Thm.conjIntro t1 t2 with | .error _ => true | .ok _ => false
+    | _, _ => false
+  expect "C3-1-8 conjIntro rejects mixed-type free var x" mixedVarOk
+  let negAdtThy : HolTheory :=
+    { adts := [{ name := "Bad", typeParams := []
+               , ctors := [{ name := "Mk", fieldTys := [.arrow (.adt "Bad" []) .int] }] }]
+    , defs := [] }
+  expect "C3-1-19 adtInduction rejects non-strictly-positive ADT"
+    (match Thm.adtInduction negAdtThy "Bad" [] "b" (.boolLit true) []
+        [("Mk", [("f", .arrow (.adt "Bad" []) .int)], Thm.truthIntro)] with
+     | .error _ => true | .ok _ => false)
+
 private def assertReject (name : String) (src : String) (expectedSubstr : String) : IO Unit := do
   match compileToCore src with
   | .ok _ =>
@@ -564,6 +618,31 @@ private def testRejections : IO Unit := do
   assertReject "m4_totality_hof_self_recursion"
     "core module M exposing (main)\n\napply : (Int -> Int) -> Int -> Int\napply f x = f x\n\nloop : Int -> Int\nloop n decreases n = apply loop n\n\nmain : Int\nmain = loop 1\n"
     "unapplied higher-order value"
+
+  -- === Milestone 5 Audit Batch 1 Rejections (Totality shadowing, self-call decreases, strict positivity) ===
+  assertReject "m5_totality_structural_shadow_loop"
+    "core module M exposing (main)\n\ndata MyNat = Z | S MyNat\n\nloop : MyNat -> Int\nloop n =\n  case n of\n    Z -> 0\n    S k ->\n      let k = S k\n      in loop k\n\nmain : Int\nmain = loop (S Z)\n"
+    "requires an explicit `decreases <expr>` clause"
+
+  assertReject "m5_totality_div_decrease_shadow_loop"
+    "pure module M exposing (main)\n\nloop : Int -> Int\nloop n decreases n =\n  case n <= 1 of\n    True -> 0\n    False ->\n      let n = n * 2\n      in loop (n / 2)\n\nmain : Int\nmain = loop 4\n"
+    "cannot statically verify `decreases` measure"
+
+  assertReject "m5_totality_linear_alias_shadow_loop"
+    "pure module M exposing (main)\n\nloop : Int -> Int\nloop n decreases n =\n  case n <= 0 of\n    True -> 0\n    False ->\n      let n = n + 1\n      in loop (n - 1)\n\nmain : Int\nmain = loop 4\n"
+    "cannot statically verify `decreases` measure"
+
+  assertReject "m5_totality_self_call_in_decreases"
+    "core module M exposing (main)\n\nbad : Int -> Int\nbad n decreases (bad n) =\n  case n <= 0 of\n    True -> 0\n    False -> bad (n - 1)\n\nmain : Int\nmain = bad 1\n"
+    "cannot call recursive function"
+
+  assertReject "m5_strict_positivity_negative_adt"
+    "core module M exposing (main)\n\ndata Bad = Mk (Bad -> Int)\n\nmain : Int\nmain = 0\n"
+    "violates strict positivity"
+
+  assertReject "m5_strict_positivity_negative_record"
+    "core module M exposing (main)\n\nrecord BadR = { f : BadR -> Int }\n\nmain : Int\nmain = 0\n"
+    "violates strict positivity"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -1562,6 +1641,139 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "core module UnboundReq exposing (f)\n\nf : Int -> Int\nf x = x\n"
     "proof UnboundReq\nrequires f (x : Int) : y > 0\n"
     "unknown identifier `y`"
+
+  -- R22 (C3-1-1): Var vs 0-arg Const key collision in arithDecide MUST NOT discharge `1 / 0`!
+  assertVerifyReject "m5_reject_render_clash_var_vs_const"
+    ("core module RenderClash exposing (c0, getC0, bad)\n\n" ++
+     "c0 : Int\nc0 = 0\n\n" ++
+     "getC0 : Int -> Int\ngetC0 _ = c0\n\n" ++
+     "bad : Int -> Int\nbad c0 =\n  case c0 - getC0 0 of\n    0 -> 1\n    _ -> 1 / 0\n")
+    "proof RenderClash\ndischarge_all by simp [getC0]\n"
+    "failed to discharge"
+
+  -- R23 (C3-1-5): ADT induction eigenvariable clashing with free var in goal MUST be rejected!
+  -- Counterexample to false theorem: r = Z, n = S (S Z) => neither Z nor S Z!
+  assertVerifyReject "m5_reject_induction_eigenvariable_goal_clash"
+    natXy
+    ("proof NatProof\n" ++
+     "theorem bogus_ind : forall (r : MyNat) (n : MyNat). n = Z \\/ n = S r\n" ++
+     "proof\n" ++
+     "  fix r : MyNat\n" ++
+     "  induction n\n" ++
+     "    case Z =>\n" ++
+     "      by arith\n" ++
+     "    case S (r : MyNat) =>\n" ++
+     "      by arith\n" ++
+     "qed\n")
+    "clashes with free variable in induction goal"
+
+  -- R24 (C3-1-9): Unfolding `requires`-guarded recursive `decreases` fn outside its precondition MUST be rejected!
+  let reqRecXy :=
+    "core module ReqRec exposing (down)\n\n" ++
+    "down : Int -> Int\n" ++
+    "down x decreases x =\n" ++
+    "  case x == 0 of\n" ++
+    "    True -> 0\n" ++
+    "    False -> down (x - 1)\n"
+  assertVerifyReject "m5_reject_unconditional_unfold_guarded_rec"
+    reqRecXy
+    ("proof ReqRec\n" ++
+     "requires down (x : Int) : 0 <= x\n" ++
+     "discharge_all by arith\n" ++
+     "theorem bogus_neg : forall (y : Int). y = down (-1 - 1) -> down (-1) = y\n" ++
+     "proof\n" ++
+     "  fix y : Int\n" ++
+     "  assume h : y = down (-1 - 1)\n" ++
+     "  unfold down\n" ++
+     "  by arith\n" ++
+     "qed\n")
+    "arith failed to discharge goal: (0 <= -1)"
+  assertVerifyOk "m5_verify_guarded_rec_unfold_inside_precond"
+    reqRecXy
+    ("proof ReqRec\n" ++
+     "requires down (x : Int) : 0 <= x\n" ++
+     "discharge_all by arith\n" ++
+     "theorem down_zero : down 0 = 0\n" ++
+     "proof\n" ++
+     "  unfold down\n" ++
+     "  by arith\n" ++
+     "qed\n")
+    2 3
+
+  -- R25 (C3-1-10): `requires main` MUST be rejected!
+  assertVerifyReject "m5_reject_requires_main"
+    "core module MainReq exposing (main)\n\nmain : Int -> Int\nmain x = 10 / x\n"
+    "proof MainReq\nrequires main (x : Int) : x != 0\ndischarge_all by arith\n"
+    "entry point `main` cannot carry an unproved `requires`"
+
+  -- R25b (C3-1-17): Shadowed `decreases` loops in `core` MUST ALSO fail HOL `decreases` VCs!
+  assertVerifyReject "m5_reject_core_shadow_alias_decreases_vc"
+    ("core module ShadowDecCore exposing (loop)\n\n" ++
+     "loop : Int -> Int\n" ++
+     "loop n decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> 0\n" ++
+     "    False ->\n" ++
+     "      let n = n + 1\n" ++
+     "      in loop (n - 1)\n")
+    "proof ShadowDecCore\nrequires loop (n : Int) : 0 <= n /\\ n <= 100\ndischarge_all by arith\n"
+    "failed to discharge"
+
+  -- R26 (C3-1-13): Char literal pattern match in `core` exports distinctly & verifies!
+  let charCoreXy :=
+    "core module CharMatch exposing (isA)\n\n" ++
+    "isA : Char -> Int\n" ++
+    "isA c =\n" ++
+    "  case c of\n" ++
+    "    'a' -> 1\n" ++
+    "    _ -> 2\n"
+  assertVerifyOk "m5_verify_char_match_true"
+    charCoreXy
+    "proof CharMatch\ntheorem a_is_1 : isA 'a' = 1 by simp [isA]\ntheorem b_is_2 : isA 'b' = 2 by simp [isA]\n"
+    0 2
+  assertVerifyReject "m5_reject_char_match_false"
+    charCoreXy
+    "proof CharMatch\ntheorem bogus_char : isA 'b' = 1 by simp [isA]\n"
+    "arith failed to discharge goal"
+
+  -- R27 (C3-1-12): Colliding ADT `displayName` across modules MUST be rejected by HOL exporter!
+  let dupAdtModA :=
+    "core module ModA exposing (Tag(..), mkA)\n\ndata Tag = TagA Int\n\nmkA : Int -> Tag\nmkA n = TagA n\n"
+  let dupAdtModB :=
+    "core module ModB exposing (Tag(..), useBoth)\nimport ModA\n\ndata Tag = TagB Int\n\nuseBoth : Int -> Tag\nuseBoth n =\n  let _ = ModA.mkA n\n  in TagB n\n"
+  match verifyModulesWithProof [("ModA.xy", dupAdtModA), ("ModB.xy", dupAdtModB)] "ModB.hol" "proof ModB\n" with
+  | .ok _ => throw <| IO.userError "FAIL [m5_reject_colliding_adt_display_name]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e "ambiguous colliding ADT/record display name" then
+      throw <| IO.userError s!"FAIL [m5_reject_colliding_adt_display_name]: unexpected error: {e}"
+
+  -- R28 (C3-1-20, C3-1-21, C3-1-22): Isar negative/scientific floats, Inf rejection, dup obligation/theorem, `fix` capture
+  assertVerifyOk "m5_verify_isar_neg_and_sci_float"
+    "core module FloatLitMod exposing (f)\n\nf : Float -> Float\nf x = x\n"
+    "proof FloatLitMod\ntheorem fl_ok : Float.isFinite (-1.5) /\\ Float.isFinite (1.25e-2) by arith\n"
+    0 1
+  assertVerifyReject "m5_reject_isar_inf_float_literal"
+    "core module FloatInfMod exposing (idF)\n\nidF : Float -> Float\nidF x = x\n"
+    "proof FloatInfMod\ntheorem bogus_inf : Float.isFinite 1.0e400 by arith\n"
+    "not finite"
+  assertVerifyReject "m5_reject_duplicate_theorem"
+    "core module DupThm exposing (f)\n\nf : Int -> Int\nf x = x\n"
+    "proof DupThm\ntheorem t1 : 1 = 1 by refl\ntheorem t1 : 2 = 2 by refl\n"
+    "duplicate `theorem` name `t1`"
+  assertVerifyReject "m5_reject_duplicate_obligation"
+    "core module DupObl exposing (f)\n\nf : Int -> Int\nf x = x + 1\n"
+    "proof DupObl\nrequires f (x : Int) : 0 <= x /\\ x <= 10\nobligation f_int_overflow_1 : by arith\nobligation f_int_overflow_1 : by arith\n"
+    "duplicate `obligation` proof"
+  assertVerifyReject "m5_reject_fix_rename_capture"
+    "core module FixCap exposing (f)\n\nf : Int -> Int\nf x = x\n"
+    ("proof FixCap\n" ++
+     "theorem bogus_fix : forall (x : Int) (y : Int). x = y\n" ++
+     "proof\n" ++
+     "  fix y : Int\n" ++
+     "  fix y : Int\n" ++
+     "  by refl\n" ++
+     "qed\n")
+    "clashes with existing free variable"
 
 def main : IO UInt32 := do
   testUnitCore

@@ -144,101 +144,267 @@ theorem evalHolLin_isConst (val : String -> Int) {e : HolLin} {c : Int}
   | cons _ _ =>
     simp [ht] at h
 
-/-! ### 2. Soundness of `termToHolLin` -/
+/-! ### 2. Soundness of `termToHolLinChecked` & Key Injectivity Witnesses -/
 
-/-- Exact integer semantics of a `HolTerm` under opaque-atom valuation `val`. -/
-def evalIntHolTerm (fuel : Nat) (val : String -> Int) (t : HolTerm) : Int :=
+/-- Exact integer semantics of a `HolTerm` under injective-key opaque-atom valuation `val`. -/
+def evalIntHolTermChecked (fuel : Nat) (val : String -> Int) (t : HolTerm) : Except String Int :=
   match fuel with
-  | 0 => val t.render
+  | 0 => .error "HOL kernel: linear arithmetic term depth exceeded"
   | fuel' + 1 =>
     match t with
-    | .intLit n => n
-    | .neg a => -evalIntHolTerm fuel' val a
-    | .add a b => evalIntHolTerm fuel' val a + evalIntHolTerm fuel' val b
-    | .sub a b => evalIntHolTerm fuel' val a - evalIntHolTerm fuel' val b
-    | .mul a b =>
-      let la := termToHolLin fuel' a
-      let lb := termToHolLin fuel' b
+    | .intLit n => .ok n
+    | .neg a => do .ok (-(<- evalIntHolTermChecked fuel' val a))
+    | .add a b => do .ok ((<- evalIntHolTermChecked fuel' val a) + (<- evalIntHolTermChecked fuel' val b))
+    | .sub a b => do .ok ((<- evalIntHolTermChecked fuel' val a) - (<- evalIntHolTermChecked fuel' val b))
+    | .mul a b => do
+      let la <- termToHolLinChecked fuel' a
+      let lb <- termToHolLinChecked fuel' b
       match holLinIsConst la, holLinIsConst lb with
-      | some _, _ | _, some _ => evalIntHolTerm fuel' val a * evalIntHolTerm fuel' val b
-      | none, none => val t.render
-    | .ediv a b =>
-      let la := termToHolLin fuel' a
-      let lb := termToHolLin fuel' b
+      | some _, _ | _, some _ => do
+        .ok ((<- evalIntHolTermChecked fuel' val a) * (<- evalIntHolTermChecked fuel' val b))
+      | none, none => do .ok (val (<- holTermKeyChecked 1024 t))
+    | .ediv a b => do
+      let la <- termToHolLinChecked fuel' a
+      let lb <- termToHolLinChecked fuel' b
       match holLinIsConst la, holLinIsConst lb with
-      | some ca, some cb => if cb != 0 then ca / cb else val t.render
-      | _, _ => val t.render
-    | .emod a b =>
-      let la := termToHolLin fuel' a
-      let lb := termToHolLin fuel' b
+      | some ca, some cb =>
+        if cb != 0 then .ok (ca / cb) else do .ok (val (<- holTermKeyChecked 1024 t))
+      | _, _ => do .ok (val (<- holTermKeyChecked 1024 t))
+    | .emod a b => do
+      let la <- termToHolLinChecked fuel' a
+      let lb <- termToHolLinChecked fuel' b
       match holLinIsConst la, holLinIsConst lb with
-      | some ca, some cb => if cb != 0 then ca % cb else val t.render
-      | _, _ => val t.render
-    | _ => val t.render
+      | some ca, some cb =>
+        if cb != 0 then .ok (ca % cb) else do .ok (val (<- holTermKeyChecked 1024 t))
+      | _, _ => do .ok (val (<- holTermKeyChecked 1024 t))
+    | other => do .ok (val (<- holTermKeyChecked 1024 other))
 
-theorem termToHolLin_sound (fuel : Nat) (val : String -> Int) (t : HolTerm) :
-    evalHolLin val (termToHolLin fuel t) = evalIntHolTerm fuel val t := by
-  induction fuel generalizing t with
-  | zero =>
-    simp [termToHolLin, evalIntHolTerm, evalHolLin, evalLinTerms]
+theorem termToHolLinChecked_sound (fuel : Nat) (val : String -> Int) (t : HolTerm) (lin : HolLin)
+    (hOk : termToHolLinChecked fuel t = .ok lin) :
+    evalIntHolTermChecked fuel val t = .ok (evalHolLin val lin) := by
+  induction fuel generalizing t lin with
+  | zero => simp [termToHolLinChecked] at hOk
   | succ fuel' ih =>
     cases t with
-    | intLit n => simp [termToHolLin, evalIntHolTerm, evalHolLin, evalLinTerms]
+    | intLit n =>
+      simp only [termToHolLinChecked, Except.ok.injEq] at hOk
+      subst hOk
+      simp [evalIntHolTermChecked, evalHolLin, evalLinTerms]
     | neg a =>
-      simp only [termToHolLin, evalIntHolTerm]
-      rw [evalHolLin_neg, ih a]
+      simp only [termToHolLinChecked, bind, Except.bind] at hOk
+      cases ha : termToHolLinChecked fuel' a with
+      | error e => simp [ha] at hOk
+      | ok la =>
+        simp only [ha, Except.ok.injEq] at hOk
+        subst hOk
+        simp only [evalIntHolTermChecked, bind, Except.bind, ih a la ha, evalHolLin_neg]
     | add a b =>
-      simp only [termToHolLin, evalIntHolTerm]
-      rw [evalHolLin_add, ih a, ih b]
+      simp only [termToHolLinChecked, bind, Except.bind] at hOk
+      cases ha : termToHolLinChecked fuel' a with
+      | error e => simp [ha] at hOk
+      | ok la =>
+        simp only [ha] at hOk
+        cases hb : termToHolLinChecked fuel' b with
+        | error e => simp [hb] at hOk
+        | ok lb =>
+          simp only [hb, Except.ok.injEq] at hOk
+          subst hOk
+          simp only [evalIntHolTermChecked, bind, Except.bind, ih a la ha, ih b lb hb, evalHolLin_add]
     | sub a b =>
-      simp only [termToHolLin, evalIntHolTerm]
-      rw [evalHolLin_sub, ih a, ih b]
+      simp only [termToHolLinChecked, bind, Except.bind] at hOk
+      cases ha : termToHolLinChecked fuel' a with
+      | error e => simp [ha] at hOk
+      | ok la =>
+        simp only [ha] at hOk
+        cases hb : termToHolLinChecked fuel' b with
+        | error e => simp [hb] at hOk
+        | ok lb =>
+          simp only [hb, Except.ok.injEq] at hOk
+          subst hOk
+          simp only [evalIntHolTermChecked, bind, Except.bind, ih a la ha, ih b lb hb, evalHolLin_sub]
     | mul a b =>
-      simp only [termToHolLin, evalIntHolTerm]
-      cases hca : holLinIsConst (termToHolLin fuel' a) with
-      | some ca =>
-        have hA : evalIntHolTerm fuel' val a = ca := by
-          rw [← ih a]; exact evalHolLin_isConst val hca
-        cases hcb : holLinIsConst (termToHolLin fuel' b) with
-        | some cb =>
-          have hB : evalIntHolTerm fuel' val b = cb := by
-            rw [← ih b]; exact evalHolLin_isConst val hcb
-          simp [evalHolLin, evalLinTerms, hA, hB]
-        | none =>
-          rw [evalHolLin_scale, ih b, hA]
-      | none =>
-        cases hcb : holLinIsConst (termToHolLin fuel' b) with
-        | some cb =>
-          have hB : evalIntHolTerm fuel' val b = cb := by
-            rw [← ih b]; exact evalHolLin_isConst val hcb
-          rw [evalHolLin_scale, ih a, hB, Int.mul_comm]
-        | none =>
-          simp [evalHolLin, evalLinTerms]
+      simp only [termToHolLinChecked, bind, Except.bind] at hOk
+      cases ha : termToHolLinChecked fuel' a with
+      | error e => simp [ha] at hOk
+      | ok la =>
+        simp only [ha] at hOk
+        cases hb : termToHolLinChecked fuel' b with
+        | error e => simp [hb] at hOk
+        | ok lb =>
+          simp only [hb] at hOk
+          simp only [evalIntHolTermChecked, bind, Except.bind, ha, hb]
+          cases hca : holLinIsConst la with
+          | some ca =>
+            have hA : evalHolLin val la = ca := evalHolLin_isConst val hca
+            cases hcb : holLinIsConst lb with
+            | some cb =>
+              have hB : evalHolLin val lb = cb := evalHolLin_isConst val hcb
+              simp only [hca, hcb, Except.ok.injEq] at hOk
+              subst hOk
+              rw [ih a la ha, ih b lb hb]
+              simp only [hA, hB]
+              simp [evalHolLin, evalLinTerms]
+            | none =>
+              simp only [hca, hcb, Except.ok.injEq] at hOk
+              subst hOk
+              rw [ih a la ha, ih b lb hb]
+              simp only [hA, evalHolLin_scale]
+          | none =>
+            cases hcb : holLinIsConst lb with
+            | some cb =>
+              have hB : evalHolLin val lb = cb := evalHolLin_isConst val hcb
+              simp only [hca, hcb, Except.ok.injEq] at hOk
+              subst hOk
+              rw [ih a la ha, ih b lb hb]
+              simp only [hB, evalHolLin_scale, Int.mul_comm]
+            | none =>
+              simp only [hca, hcb] at hOk
+              cases hk : holTermKeyChecked 1024 (.mul a b) with
+              | error e => simp [hk] at hOk
+              | ok k =>
+                simp only [hk, Except.ok.injEq] at hOk
+                subst hOk
+                simp [evalHolLin, evalLinTerms]
     | ediv a b =>
-      simp only [termToHolLin, evalIntHolTerm]
-      cases holLinIsConst (termToHolLin fuel' a) with
-      | none => simp [evalHolLin, evalLinTerms]
-      | some ca =>
-        cases holLinIsConst (termToHolLin fuel' b) with
-        | none => simp [evalHolLin, evalLinTerms]
-        | some cb =>
-          by_cases hcb : cb = 0
-          · subst hcb; simp [evalHolLin, evalLinTerms]
-          · have hne : (cb != 0) = true := bne_iff_ne.mpr hcb
-            simp [hne, evalHolLin, evalLinTerms]
+      simp only [termToHolLinChecked, bind, Except.bind] at hOk
+      cases ha : termToHolLinChecked fuel' a with
+      | error e => simp [ha] at hOk
+      | ok la =>
+        simp only [ha] at hOk
+        cases hb : termToHolLinChecked fuel' b with
+        | error e => simp [hb] at hOk
+        | ok lb =>
+          simp only [hb] at hOk
+          simp only [evalIntHolTermChecked, bind, Except.bind, ha, hb]
+          cases hca : holLinIsConst la with
+          | none =>
+            simp only [hca] at hOk
+            cases hk : holTermKeyChecked 1024 (.ediv a b) with
+            | error e => simp [hk] at hOk
+            | ok k =>
+              simp only [hk, Except.ok.injEq] at hOk
+              subst hOk
+              simp [evalHolLin, evalLinTerms]
+          | some ca =>
+            cases hcb : holLinIsConst lb with
+            | none =>
+              simp only [hca, hcb] at hOk
+              cases hk : holTermKeyChecked 1024 (.ediv a b) with
+              | error e => simp [hk] at hOk
+              | ok k =>
+                simp only [hk, Except.ok.injEq] at hOk
+                subst hOk
+                simp [evalHolLin, evalLinTerms]
+            | some cb =>
+              simp only [hca, hcb] at hOk
+              by_cases hcb0 : cb = 0
+              · subst hcb0
+                simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hOk ⊢
+                cases hk : holTermKeyChecked 1024 (.ediv a b) with
+                | error e => simp [hk] at hOk
+                | ok k =>
+                  simp only [hk, Except.ok.injEq] at hOk
+                  subst hOk
+                  simp [evalHolLin, evalLinTerms]
+              · have hne : (cb != 0) = true := bne_iff_ne.mpr hcb0
+                simp only [hne, ↓reduceIte, Except.ok.injEq] at hOk ⊢
+                subst hOk
+                simp [evalHolLin, evalLinTerms]
     | emod a b =>
-      simp only [termToHolLin, evalIntHolTerm]
-      cases holLinIsConst (termToHolLin fuel' a) with
-      | none => simp [evalHolLin, evalLinTerms]
-      | some ca =>
-        cases holLinIsConst (termToHolLin fuel' b) with
-        | none => simp [evalHolLin, evalLinTerms]
-        | some cb =>
-          by_cases hcb : cb = 0
-          · subst hcb; simp [evalHolLin, evalLinTerms]
-          · have hne : (cb != 0) = true := bne_iff_ne.mpr hcb
-            simp [hne, evalHolLin, evalLinTerms]
-    | _ => simp [termToHolLin, evalIntHolTerm, evalHolLin, evalLinTerms]
+      simp only [termToHolLinChecked, bind, Except.bind] at hOk
+      cases ha : termToHolLinChecked fuel' a with
+      | error e => simp [ha] at hOk
+      | ok la =>
+        simp only [ha] at hOk
+        cases hb : termToHolLinChecked fuel' b with
+        | error e => simp [hb] at hOk
+        | ok lb =>
+          simp only [hb] at hOk
+          simp only [evalIntHolTermChecked, bind, Except.bind, ha, hb]
+          cases hca : holLinIsConst la with
+          | none =>
+            simp only [hca] at hOk
+            cases hk : holTermKeyChecked 1024 (.emod a b) with
+            | error e => simp [hk] at hOk
+            | ok k =>
+              simp only [hk, Except.ok.injEq] at hOk
+              subst hOk
+              simp [evalHolLin, evalLinTerms]
+          | some ca =>
+            cases hcb : holLinIsConst lb with
+            | none =>
+              simp only [hca, hcb] at hOk
+              cases hk : holTermKeyChecked 1024 (.emod a b) with
+              | error e => simp [hk] at hOk
+              | ok k =>
+                simp only [hk, Except.ok.injEq] at hOk
+                subst hOk
+                simp [evalHolLin, evalLinTerms]
+            | some cb =>
+              simp only [hca, hcb] at hOk
+              by_cases hcb0 : cb = 0
+              · subst hcb0
+                simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hOk ⊢
+                cases hk : holTermKeyChecked 1024 (.emod a b) with
+                | error e => simp [hk] at hOk
+                | ok k =>
+                  simp only [hk, Except.ok.injEq] at hOk
+                  subst hOk
+                  simp [evalHolLin, evalLinTerms]
+              · have hne : (cb != 0) = true := bne_iff_ne.mpr hcb0
+                simp only [hne, ↓reduceIte, Except.ok.injEq] at hOk ⊢
+                subst hOk
+                simp [evalHolLin, evalLinTerms]
+    | _ =>
+      simp only [termToHolLinChecked, bind, Except.bind] at hOk
+      split at hOk
+      · cases hOk
+      · rename_i k hk
+        simp only [Except.ok.injEq] at hOk
+        subst hOk
+        simp [evalIntHolTermChecked, bind, Except.bind, hk, evalHolLin, evalLinTerms]
+
+/-- Discriminating witness for `C3-1-1`: `.var "c0" .int` and `.const "c0" .int` produce
+    strictly distinct `holTermKeyChecked` keys (cannot collide in `HolLin`). -/
+theorem holTermKeyChecked_var_ne_const_witness :
+    holTermKeyChecked 8 (.var "c0" .int) ≠ holTermKeyChecked 8 (.const "c0" .int) := by
+  have h1 : holTermKeyChecked 8 (.var "c0" .int) = .ok "v(2:c0,I)" := rfl
+  have h2 : holTermKeyChecked 8 (.const "c0" .int) = .ok "c(2:c0,I)" := rfl
+  rw [h1, h2]
+  intro hEq
+  injection hEq with hStr
+  revert hStr
+  decide
+
+/-- Fail-closed fuel-0 guarantees (prevent `C3-1-3` / `C3-1-4` truncation exploits). -/
+theorem holTermKeyChecked_fuel_zero_err (t : HolTerm) :
+    ∃ msg, holTermKeyChecked 0 t = .error msg := ⟨_, rfl⟩
+
+theorem freeVarTypesChecked_fuel_zero_err (t : HolTerm) :
+    ∃ msg, freeVarTypesChecked 0 t = .error msg := ⟨_, rfl⟩
+
+theorem substTermChecked_fuel_zero_err (target : String) (repl t : HolTerm) :
+    ∃ msg, substTermChecked 0 target repl t = .error msg := ⟨_, rfl⟩
+
+theorem alphaEqChecked_fuel_zero_err (t1 t2 : HolTerm) :
+    ∃ msg, alphaEqChecked 0 t1 t2 = .error msg := ⟨_, rfl⟩
+
+theorem holTermTyInChecked_fuel_zero_err (thy? : Option HolTheory) (t : HolTerm) :
+    ∃ msg, holTermTyInChecked 0 thy? t = .error msg := ⟨_, rfl⟩
+
+/-- Discriminating negative witness (`C3-1-19`): `data Bad = Mk (Bad -> Int)` fails strict positivity. -/
+theorem adtIsStrictlyPositive_rejects_negative :
+    adtIsStrictlyPositive "Bad"
+      { name := "Bad", typeParams := []
+      , ctors := [{ name := "Mk", fieldTys := [.arrow (.adt "Bad" []) .int] }] } = false := by
+  decide
+
+/-- Non-vacuity positive witness (`C3-1-19`): `data MyNat = Z | S MyNat` satisfies strict positivity. -/
+theorem adtIsStrictlyPositive_accepts_nat :
+    adtIsStrictlyPositive "MyNat"
+      { name := "MyNat", typeParams := []
+      , ctors := [{ name := "Z", fieldTys := [] }, { name := "S", fieldTys := [.adt "MyNat" []] }] } = true := by
+  decide
 
 /-! ### 3. Soundness of Disequality Tightening, Interval Bounds, Interval Mul, & Fourier–Motzkin -/
 
@@ -585,40 +751,69 @@ theorem fmLoop_sound (val : String -> Int) (neqs : List HolLin) (vars : List Str
 
 theorem Thm.forallIntro_sideCondition {v : String} {vty : HolTy} {th thOut : Thm}
     (h : Thm.forallIntro v vty th = .ok thOut) :
-    ∀ hp ∈ th.hyps, v ∉ freeVarNames 128 hp := by
+    holTermWellTyped none (.forall v vty th.concl) = .ok .bool ∧
+    ∃ hypFvs, checkConsistentVarTypes 1024 th.hyps = .ok hypFvs ∧
+      ∀ ty, (v, ty) ∉ hypFvs := by
   unfold Thm.forallIntro at h
-  split at h
-  · cases h
-  · rename_i hNot
-    intro hp hmem hv
-    apply hNot
-    exact List.any_eq_true.mpr ⟨hp, hmem, List.contains_iff_mem.mpr hv⟩
+  simp only [bind, Except.bind] at h
+  cases hTy : holTermWellTyped none (.forall v vty th.concl) with
+  | error e => simp [hTy] at h
+  | ok cty =>
+    simp only [hTy] at h
+    split at h
+    · cases h
+    · rename_i hEqBool
+      have hc : cty = .bool := by
+        cases cty <;> simp [bne, BEq.beq, HolTy.beq] at hEqBool ⊢
+      subst hc
+      cases hFvs : checkConsistentVarTypes 1024 th.hyps with
+      | error e => simp [hFvs] at h
+      | ok hypFvs =>
+        simp only [hFvs] at h
+        split at h
+        · cases h
+        · rename_i hNoV
+          refine ⟨rfl, hypFvs, rfl, ?_⟩
+          intro ty hMem
+          apply hNoV
+          exact List.any_eq_true.mpr ⟨(v, ty), hMem, beq_self_eq_true v⟩
 
 theorem Thm.assume_ok {p : HolTerm} {th : Thm} (h : Thm.assume p = .ok th) :
-    th.hyps = [p] ∧ th.concl = p ∧ holTermTy? 128 p = some .bool := by
+    th.hyps = [p] ∧ th.concl = p ∧ holTermWellTyped none p = .ok .bool := by
   unfold Thm.assume at h
-  cases hty : holTermTy? 128 p with
-  | none => simp [hty] at h
-  | some ty =>
-    cases ty with
-    | bool =>
-      simp only [hty, Except.ok.injEq] at h
+  simp only [bind, Except.bind] at h
+  cases hty : holTermWellTyped none p with
+  | error e => simp [hty] at h
+  | ok ty =>
+    simp only [hty] at h
+    split at h
+    · rename_i hBool
+      simp only [Except.ok.injEq] at h
       subst h
+      have htb : ty = .bool := by
+        cases ty <;> simp [BEq.beq, HolTy.beq] at hBool ⊢
+      subst htb
       exact ⟨rfl, rfl, rfl⟩
-    | int | byte | float | char | string | unit | array _ | arena _ | tuple _ | adt _ _ | arrow _ _ | tvar _ =>
-      simp [hty] at h
+    · cases h
 
 theorem Thm.impIntro_discharges {p : HolTerm} {th thOut : Thm}
     (h : Thm.impIntro p th = .ok thOut) :
-    thOut.concl = .imp p th.concl ∧ ∀ hp ∈ thOut.hyps, hp ∈ th.hyps := by
+    thOut.concl = .imp p th.concl ∧
+    (∀ hp ∈ thOut.hyps, hp ∈ th.hyps ∧ alphaEq 1024 hp p = false) := by
   unfold Thm.impIntro at h
+  simp only [bind, Except.bind] at h
   split at h
-  · simp only [Except.ok.injEq] at h
-    subst h
-    refine ⟨rfl, ?_⟩
-    intro hp hmem
-    exact (List.mem_filter.mp hmem).1
   · cases h
+  · split at h
+    · cases h
+    · split at h
+      · cases h
+      · simp only [Except.ok.injEq] at h
+        subst h
+        refine ⟨rfl, ?_⟩
+        intro hp hmem
+        have hf := List.mem_filter.mp hmem
+        exact ⟨hf.1, by simpa using hf.2⟩
 
 /-! ### 5. Layer 1 (`core`) VC-Implies-Trap-Freedom Bridge (`HolExport` → `Int64` & `Eval`) -/
 

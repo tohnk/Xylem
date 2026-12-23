@@ -21,19 +21,19 @@ theorem inferTyToHol_fuel_zero_err (s : Subst) (t : InferTy) :
   ⟨_, rfl⟩
 
 theorem freeVarNamesChecked_fuel_zero_err (t : HolTerm) :
-    ∃ msg, freeVarNamesChecked 0 t = .error msg :=
-  ⟨_, rfl⟩
+    ∃ msg, freeVarNamesChecked 0 t = .error msg := by
+  simp [freeVarNamesChecked, freeVarTypesChecked, bind, Except.bind]
 
 theorem texprToHol_fuel_zero_err (tm : TModule) (env : List (String × HolTerm))
     (used : List String) (e : TExpr) :
     ∃ msg, texprToHol 0 tm env used e = .error msg :=
   ⟨_, rfl⟩
 
-theorem collectExprVCs_fuel_zero_err (tm : TModule) (caller : TFn)
+theorem collectExprVCs_fuel_zero_err (tm : TModule) (caller : TFn) (callerDecH : Option HolTerm)
     (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders extraBinders : List (String × HolTy))
     (pathHyps : List HolTerm) (e : TExpr) :
-    ∃ msg, collectExprVCs 0 tm caller preconds env allBinders extraBinders pathHyps e = .error msg :=
+    ∃ msg, collectExprVCs 0 tm caller callerDecH preconds env allBinders extraBinders pathHyps e = .error msg :=
   ⟨_, rfl⟩
 
 /-! ### 2. Lifetime & Copy Erasure + Fail-Closed Unsupported Forms -/
@@ -54,71 +54,71 @@ theorem texprToHol_rejects_foreign (fuel : Nat) (tm : TModule) (env : List (Stri
   ⟨_, rfl⟩
 
 theorem collectExprVCs_rejects_foreign (fuel : Nat) (tm : TModule) (caller : TFn)
-    (preconds : List FnPrecond) (env : List (String × HolTerm))
+    (callerDecH : Option HolTerm) (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders extraBinders : List (String × HolTy)) (pathHyps : List HolTerm)
     (fnName cSym : String) (ty : InferTy) (sp : Span) :
     ∃ msg,
-      collectExprVCs (fuel + 1) tm caller preconds env allBinders extraBinders pathHyps
+      collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.foreignRef fnName cSym ty sp) = .error msg :=
   ⟨_, rfl⟩
 
 theorem collectExprVCs_rejects_shell_builtin (fuel : Nat) (tm : TModule) (caller : TFn)
-    (preconds : List FnPrecond) (env : List (String × HolTerm))
+    (callerDecH : Option HolTerm) (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders extraBinders : List (String × HolTy)) (pathHyps : List HolTerm)
     (op : BuiltinOp) (ts : List InferTy) (ty : InferTy) (sp : Span)
     (hShell : op.requiresShellLayer = true) :
     ∃ msg,
-      collectExprVCs (fuel + 1) tm caller preconds env allBinders extraBinders pathHyps
+      collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.builtinRef op ts ty sp) = .error msg := by
   simp [collectExprVCs, hShell]
 
 /-- First-class reference to ANY trapping builtin (`Int.quot`, `Array.get`, `Byte.add`, etc.)
     is ALWAYS rejected by `collectExprVCs` (prevents `HOL-0-2`). -/
 theorem collectExprVCs_rejects_first_class_trapping_builtin (fuel : Nat) (tm : TModule)
-    (caller : TFn) (preconds : List FnPrecond) (env : List (String × HolTerm))
+    (caller : TFn) (callerDecH : Option HolTerm) (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders extraBinders : List (String × HolTy)) (pathHyps : List HolTerm)
     (op : BuiltinOp) (ts : List InferTy) (ty : InferTy) (sp : Span)
     (hTrap : op.canTrap = true) :
     ∃ msg,
-      collectExprVCs (fuel + 1) tm caller preconds env allBinders extraBinders pathHyps
+      collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.builtinRef op ts ty sp) = .error msg := by
   cases hShell : op.requiresShellLayer <;> simp [collectExprVCs, hShell, hTrap]
 
 /-- First-class reference to ANY local function carrying a `requires` precondition
     is ALWAYS rejected by `collectExprVCs` (prevents `HOL-0-4`). -/
 theorem collectExprVCs_rejects_first_class_requires_fn (fuel : Nat) (tm : TModule)
-    (caller : TFn) (preconds : List FnPrecond) (env : List (String × HolTerm))
+    (caller : TFn) (callerDecH : Option HolTerm) (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders extraBinders : List (String × HolTy)) (pathHyps : List HolTerm)
     (fnName : String) (f : TFn) (ts : List InferTy) (ty : InferTy) (sp : Span)
     (hFind : tm.functions.find? (fun g => g.name == fnName) = some f)
     (hPre : preconds.any (fun p => p.fnName == f.displayName) = true) :
     ∃ msg,
-      collectExprVCs (fuel + 1) tm caller preconds env allBinders extraBinders pathHyps
+      collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.topRef fnName ts ty sp) = .error msg := by
   simp [collectExprVCs, hFind, hPre]
 
 /-- First-class reference to ANY local function carrying a `decreases` measure
     is ALWAYS rejected by `collectExprVCs`. -/
 theorem collectExprVCs_rejects_first_class_decreases_fn (fuel : Nat) (tm : TModule)
-    (caller : TFn) (preconds : List FnPrecond) (env : List (String × HolTerm))
+    (caller : TFn) (callerDecH : Option HolTerm) (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders extraBinders : List (String × HolTy)) (pathHyps : List HolTerm)
     (fnName : String) (f : TFn) (ts : List InferTy) (ty : InferTy) (sp : Span)
     (hFind : tm.functions.find? (fun g => g.name == fnName) = some f)
     (hDec : f.decreases.isSome = true) :
     ∃ msg,
-      collectExprVCs (fuel + 1) tm caller preconds env allBinders extraBinders pathHyps
+      collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.topRef fnName ts ty sp) = .error msg := by
   cases hPre : preconds.any (fun p => p.fnName == f.displayName) <;>
     simp [collectExprVCs, hFind, hPre, hDec]
 
 /-- First-class reference to any external/imported function is ALWAYS rejected in Layer 1. -/
 theorem collectExprVCs_rejects_imported_first_class_fn (fuel : Nat) (tm : TModule)
-    (caller : TFn) (preconds : List FnPrecond) (env : List (String × HolTerm))
+    (caller : TFn) (callerDecH : Option HolTerm) (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders extraBinders : List (String × HolTy)) (pathHyps : List HolTerm)
     (fnName : String) (ts : List InferTy) (ty : InferTy) (sp : Span)
     (hNone : tm.functions.find? (fun g => g.name == fnName) = none) :
     ∃ msg,
-      collectExprVCs (fuel + 1) tm caller preconds env allBinders extraBinders pathHyps
+      collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.topRef fnName ts ty sp) = .error msg := by
   simp [collectExprVCs, hNone]
 
@@ -131,32 +131,35 @@ theorem dropShadowed_removes (names : List String) (env : List (String × HolTer
   exact hMem.2
 
 theorem holTerm_inByte_well_typed (n : Nat) (t : HolTerm)
-    (ht : holTermTy? n t = some .byte) :
-    holTermTy? (n + 3) (HolTerm.inByte t) = some .bool := by
+    (ht : holTermTyInChecked n none t = .ok .byte) :
+    holTermTyInChecked (n + 3) none (HolTerm.inByte t) = .ok .bool := by
   cases n with
-  | zero => simp [holTermTy?] at ht
+  | zero => simp [holTermTyInChecked] at ht
   | succ n' =>
-    have hConst : holTermTy? (n' + 1) (.const "Byte.toInt" (.arrow .byte .int)) = some (.arrow .byte .int) := rfl
-    have hByte : holTermTy? (n' + 2) (HolTerm.byteToInt t) = some .int := by
+    have hConst : holTermTyInChecked (n' + 1) none (.const "Byte.toInt" (.arrow .byte .int)) = .ok (.arrow .byte .int) := rfl
+    have hByte : holTermTyInChecked (n' + 2) none (HolTerm.byteToInt t) = .ok .int := by
       unfold HolTerm.byteToInt
-      rw [holTermTy?, hConst, ht]
-      rfl
-    have hInt0 : holTermTy? (n' + 2) (.intLit 0) = some .int := rfl
-    have hInt255 : holTermTy? (n' + 2) (.intLit 255) = some .int := rfl
-    have hLe1 : holTermTy? (n' + 3) (.le (.intLit 0) (HolTerm.byteToInt t)) = some .bool := by
-      rw [holTermTy?, hInt0, hByte]
-    have hLe2 : holTermTy? (n' + 3) (.le (HolTerm.byteToInt t) (.intLit 255)) = some .bool := by
-      rw [holTermTy?, hByte, hInt255]
+      rw [holTermTyInChecked]
+      simp [bind, Except.bind, hConst, ht, BEq.beq, HolTy.beq]
+    have hInt0 : holTermTyInChecked (n' + 2) none (.intLit 0) = .ok .int := rfl
+    have hInt255 : holTermTyInChecked (n' + 2) none (.intLit 255) = .ok .int := rfl
+    have hLe1 : holTermTyInChecked (n' + 3) none (.le (.intLit 0) (HolTerm.byteToInt t)) = .ok .bool := by
+      rw [holTermTyInChecked]
+      simp [bind, Except.bind, hInt0, hByte, BEq.beq, HolTy.beq]
+    have hLe2 : holTermTyInChecked (n' + 3) none (.le (HolTerm.byteToInt t) (.intLit 255)) = .ok .bool := by
+      rw [holTermTyInChecked]
+      simp [bind, Except.bind, hByte, hInt255, BEq.beq, HolTy.beq]
     unfold HolTerm.inByte
-    rw [holTermTy?, hLe1, hLe2]
+    rw [holTermTyInChecked]
+    simp [bind, Except.bind, hLe1, hLe2, BEq.beq, HolTy.beq]
 
 /-! ### 4. Closedness of Exported Definitions & Proof Obligations -/
 
 /-- Every successfully exported `HolFnDef` has zero unbound free variables outside its
     parameter list (directly rules out `HOL-0-6`-style free-variable leaks). -/
-theorem exportFnDef_body_closed (tm : TModule) (f : TFn) (d : HolFnDef)
-    (hOk : exportFnDef tm f = .ok d) :
-    ∃ fvs, freeVarNamesChecked 512 d.body = .ok fvs ∧
+theorem exportFnDef_body_closed (tm : TModule) (preconds : List FnPrecond) (f : TFn) (d : HolFnDef)
+    (hOk : exportFnDef tm preconds f = .ok d) :
+    ∃ fvs, freeVarNamesChecked 1024 d.body = .ok fvs ∧
       ∀ v ∈ fvs, v ∈ d.params.map Prod.fst := by
   unfold exportFnDef at hOk
   simp only [bind, Except.bind] at hOk
@@ -174,12 +177,17 @@ theorem exportFnDef_body_closed (tm : TModule) (f : TFn) (d : HolFnDef)
             split at hOk
             · simp at hOk
             · rename_i hFind
-              simp only [Except.ok.injEq] at hOk
-              subst hOk
-              refine ⟨fvs, hFvs, ?_⟩
-              intro v hv
-              have hFalse := List.find?_eq_none.mp hFind v hv
-              simpa using hFalse
+              all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
+              all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
+              all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
+              all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
+              all_goals
+                simp only [Except.ok.injEq] at hOk
+                subst hOk
+                refine ⟨fvs, hFvs, ?_⟩
+                intro v hv
+                have hFalse := List.find?_eq_none.mp hFind v hv
+                simpa using hFalse
 
 /-- Helper: if `mapM` succeeds and every item satisfies `P`, then every output satisfies `P`. -/
 private theorem mapM_except_all {α β ε : Type} (f : α -> Except ε β) (P : β -> Prop)
@@ -229,97 +237,67 @@ private theorem foldlM_except_all {α β ε : Type}
     (zero unbound free variables in `vc.goal`). -/
 theorem exportModuleToHol_obligations_closed (tm : TModule) (preconds : List FnPrecond)
     (exp : HolModuleExport) (hOk : exportModuleToHol tm preconds = .ok exp) :
-    ∀ vc ∈ exp.obligations, freeVarNamesChecked 512 vc.goal = .ok [] := by
+    ∀ vc ∈ exp.obligations, freeVarNamesChecked 1024 vc.goal = .ok [] := by
   unfold exportModuleToHol at hOk
   simp only [bind, Except.bind] at hOk
   split at hOk
-  · simp at hOk
+  · cases hOk
   · split at hOk
     · simp at hOk
     · split at hOk
       · simp at hOk
       · split at hOk
-        · simp only [Except.ok.injEq] at hOk
-          subst hOk
-          intro _ h; cases h
+        · simp at hOk
         · split at hOk
-          · simp at hOk
-          · rename_i _ _ _ _ _ _ _ _ obls hObls
-            simp only [Except.ok.injEq] at hOk
+          · simp only [Except.ok.injEq] at hOk
             subst hOk
-            refine foldlM_except_all _ (fun vc => freeVarNamesChecked 512 vc.goal = .ok [])
-              ?_ tm.functions [] obls (by intro _ h; cases h) hObls
-            intro acc f acc' hAcc hStep
-            split at hStep
-            · cases hStep
-            · rename_i st hSt
-              rcases st with ⟨hParams, initExtra, initEnv, paramHyps, _⟩
-              cases hFind : preconds.find? (fun p => p.fnName == f.displayName)
-              · simp only [hFind] at hStep
-                split at hStep
-                · cases hStep
-                · split at hStep
-                  · cases hStep
-                  · rename_i _ _ _ numbered hNum
-                    simp only [Except.ok.injEq] at hStep
-                    subst hStep
-                    have hNumClosed :
-                        ∀ vc ∈ numbered, freeVarNamesChecked 512 vc.goal = .ok [] := by
-                      refine mapM_except_all _ (fun vc => freeVarNamesChecked 512 vc.goal = .ok [])
-                        ?_ _ numbered hNum
-                      intro pair vc hItem
-                      try simp only [bind, Except.bind] at hItem
-                      split at hItem
-                      · cases hItem
-                      · rename_i strayFvs hFvs
-                        split at hItem
-                        · cases hItem
-                        · rename_i hNotNonEmpty
-                          simp only [Except.ok.injEq] at hItem
-                          subst hItem
-                          have hEmpty : strayFvs = [] := by
-                            cases strayFvs with
-                            | nil => rfl
-                            | cons _ _ => simp at hNotNonEmpty
-                          simpa [hEmpty] using hFvs
-                    intro vc hMem
-                    rcases List.mem_append.mp hMem with hLeft | hRight
-                    · exact hAcc vc hLeft
-                    · exact hNumClosed vc hRight
-              · rename_i pc
-                simp only [hFind] at hStep
-                split at hStep
-                · cases hStep
-                · split at hStep
-                  · cases hStep
-                  · split at hStep
-                    · cases hStep
-                    · rename_i _ _ _ _ numbered hNum
-                      simp only [Except.ok.injEq] at hStep
-                      subst hStep
-                      have hNumClosed :
-                          ∀ vc ∈ numbered, freeVarNamesChecked 512 vc.goal = .ok [] := by
-                        refine mapM_except_all _ (fun vc => freeVarNamesChecked 512 vc.goal = .ok [])
-                          ?_ _ numbered hNum
-                        intro pair vc hItem
-                        try simp only [bind, Except.bind] at hItem
-                        split at hItem
-                        · cases hItem
-                        · rename_i strayFvs hFvs
-                          split at hItem
-                          · cases hItem
-                          · rename_i hNotNonEmpty
-                            simp only [Except.ok.injEq] at hItem
-                            subst hItem
-                            have hEmpty : strayFvs = [] := by
-                              cases strayFvs with
-                              | nil => rfl
-                              | cons _ _ => simp at hNotNonEmpty
-                            simpa [hEmpty] using hFvs
-                      intro vc hMem
-                      rcases List.mem_append.mp hMem with hLeft | hRight
-                      · exact hAcc vc hLeft
-                      · exact hNumClosed vc hRight
+            intro _ h; cases h
+          · split at hOk
+            · simp at hOk
+            · rename_i _ _ _ _ _ _ _ _ _ obls hObls
+              simp only [Except.ok.injEq] at hOk
+              subst hOk
+              refine foldlM_except_all _ (fun vc => freeVarNamesChecked 1024 vc.goal = .ok [])
+                ?_ tm.functions [] obls (by intro _ h; cases h) hObls
+              intro acc f acc' hAcc hStep
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+              all_goals
+                rename_i numbered hNum
+                simp only [Except.ok.injEq] at hStep
+                subst hStep
+                have hNumClosed :
+                    ∀ vc ∈ numbered, freeVarNamesChecked 1024 vc.goal = .ok [] := by
+                  refine mapM_except_all _ (fun vc => freeVarNamesChecked 1024 vc.goal = .ok [])
+                    ?_ _ numbered hNum
+                  intro pair vc hItem
+                  try simp only [bind, Except.bind] at hItem
+                  split at hItem
+                  · cases hItem
+                  · rename_i strayFvs hFvs
+                    split at hItem
+                    · cases hItem
+                    · rename_i hNotNonEmpty
+                      simp only [Except.ok.injEq] at hItem
+                      subst hItem
+                      have hEmpty : strayFvs = [] := by
+                        cases strayFvs with
+                        | nil => rfl
+                        | cons _ _ => simp at hNotNonEmpty
+                      simpa [hEmpty] using hFvs
+                intro vc hMem
+                rcases List.mem_append.mp hMem with hLeft | hRight
+                · exact hAcc vc hLeft
+                · exact hNumClosed vc hRight
 
 /-- Layer 2 (`pure`) modules export with zero mandatory obligations. -/
 theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : List FnPrecond)
@@ -335,14 +313,16 @@ theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : Lis
     · rfl
   simp only [hNe, ↓reduceIte, bind, Except.bind] at hOk
   split at hOk
-  · simp at hOk
+  · cases hOk
   · split at hOk
     · simp at hOk
     · split at hOk
       · simp at hOk
-      · simp only [Except.ok.injEq] at hOk
-        subst hOk
-        rfl
+      · split at hOk
+        · simp at hOk
+        · simp only [Except.ok.injEq] at hOk
+          subst hOk
+          rfl
 
 /-! ### 5. Semantic Soundness of `BuiltinOp.canTrap` Against `Eval.lean` -/
 

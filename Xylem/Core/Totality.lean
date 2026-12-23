@@ -7,20 +7,16 @@ Totality Checker for Layers 1 (`core`), 2 (`pure`), and non-`partial` Layer 3 (`
 (SPEC.md Section 5.2).
 Written in proof-friendly pure recursive style (zero `Id.run`, zero `let mut`, zero `partial`).
 
-Checks every non-`partial` function in a `TModule`:
-  1. Non-recursive functions (not in any call-graph cycle) are immediately total.
-  2. Single-function self-recursive functions without `decreases` must decrease structurally
-     on a single ADT/tuple/record parameter (every recursive call passes a strict syntactic
-     subterm of that parameter, with no higher-order self-reference escaping).
-  3. Non-structural recursive functions and mutually recursive SCCs require explicit
-     `decreases <expr>` clauses (`Int`-typed).
-     - Blatantly non-decreasing measures (e.g. `f n` or `f (n + 1)`) are rejected immediately
-       in all layers.
-     - In `pure` / `shell` (no mandatory HOL precondition proofs), every recursive call must
-       statically satisfy both strict decrease (`m_call < m_curr`) and non-negativity
-       (`0 <= m_call`) from local path conditions (`case` patterns, guards, `&&`/`||`).
-     - In `core` (Layer 1), exact termination VCs (`0 <= m_curr /\ 0 <= m_call /\ m_call < m_curr`)
-       are additionally exported by `HolExport.lean` for formal discharge against `requires`.
+Soundness invariants enforced:
+  1. Fail-closed call-site collection (`collectCallSites` returns `Except TotalityError`,
+     never silently returning `[]` on fuel exhaustion).
+  2. Strict binder shadowing: every `let`, `case`, and `lambda` pattern removes all shadowed
+     variable names from `subterms`, `aliases`, and `conds`, and records them in `shadowed`
+     so outer provenance/assumptions can NEVER leak onto shadowed inner bindings.
+  3. Termination measures (`f.decreases`) are scanned for call sites and forbidden from calling
+     `f` or any function in `f`'s SCC (eliminating circular `decreases (f x)` unsoundness!).
+  4. `callerDec` always refers to `caller`'s unshadowed original parameters (never rewritten by
+     inner `let` aliases!).
 -/
 
 structure TotalityError where
@@ -52,8 +48,7 @@ def LinExpr.add (a b : LinExpr) : LinExpr :=
   , coeffs := b.coeffs.foldl (fun acc (v, c) => addCoeff v c acc) a.coeffs }
 
 def LinExpr.neg (a : LinExpr) : LinExpr :=
-  { const := -a.const
-  , coeffs := a.coeffs.map (fun (v, c) => (v, -c)) }
+  { const := -a.const, coeffs := a.coeffs.map (fun (v, c) => (v, -c)) }
 
 def LinExpr.sub (a b : LinExpr) : LinExpr :=
   LinExpr.add a (LinExpr.neg b)
@@ -104,9 +99,15 @@ def substLinExpr (env : List (String × LinExpr)) (e : LinExpr) : Option LinExpr
 
 /-- Path linear constraint `lhs <= 0` or `lhs != 0` collected from enclosing `case`/guards. -/
 inductive LinCond where
-  | leZero (expr : LinExpr) -- `expr <= 0`
-  | neqZero (expr : LinExpr) -- `expr != 0`
+  | leZero (expr : LinExpr)
+  | neqZero (expr : LinExpr)
   deriving Repr, BEq
+
+private def linExprMentionsAny (names : List String) (e : LinExpr) : Bool :=
+  e.coeffs.any (fun (v, _) => names.contains v)
+
+private def linCondMentionsAny (names : List String) : LinCond -> Bool
+  | .leZero e | .neqZero e => linExprMentionsAny names e
 
 private def extractCondsFromBool (fuel : Nat) (negate : Bool) (e : TExpr) : List LinCond :=
   match fuel with
@@ -123,14 +124,12 @@ private def extractCondsFromBool (fuel : Nat) (negate : Bool) (e : TExpr) : List
     | .binary .lt l r _ _ _ =>
       match texprToLin? 32 l, texprToLin? 32 r with
       | some la, some rb =>
-        -- `l < r` <=> `l - r + 1 <= 0`; negated `!(l < r)` <=> `r - l <= 0`
         if !negate then [.leZero (LinExpr.add (LinExpr.sub la rb) (LinExpr.ofInt 1))]
         else [.leZero (LinExpr.sub rb la)]
       | _, _ => []
     | .binary .le l r _ _ _ =>
       match texprToLin? 32 l, texprToLin? 32 r with
       | some la, some rb =>
-        -- `l <= r` <=> `l - r <= 0`; negated `!(l <= r)` <=> `r - l + 1 <= 0`
         if !negate then [.leZero (LinExpr.sub la rb)]
         else [.leZero (LinExpr.add (LinExpr.sub rb la) (LinExpr.ofInt 1))]
       | _, _ => []
@@ -162,15 +161,13 @@ def tightenLinConds (conds : List LinCond) : List LinCond :=
     | .neqZero _ => acc) conds
 
 /-- Check whether `target >= 0` (i.e. `-target <= 0`) follows from `conds` via constant check,
-    direct linear matching, or integer disequality tightening (`e >= 0 /\ e != 0 => e - 1 >= 0`). -/
+    direct linear matching, or integer disequality tightening. -/
 def provesNonNeg (conds : List LinCond) (target : LinExpr) : Bool :=
-  let negTarget := target.neg -- want `negTarget <= 0`
+  let negTarget := target.neg
   if target.coeffs.isEmpty then
     target.const >= 0
   else
-    -- Run 2 passes of tightening (handles `n >= 0 /\ n != 0 /\ n != 1 => n >= 2`!)
     let tightened2 := tightenLinConds (tightenLinConds conds)
-    -- Check if any `leZero c` implies `negTarget <= 0`, i.e., `negTarget - c` is a constant `<= 0`.
     let directHit := tightened2.any fun c =>
       match c with
       | .leZero ce =>
@@ -179,7 +176,6 @@ def provesNonNeg (conds : List LinCond) (target : LinExpr) : Bool :=
       | .neqZero _ => false
     if directHit then true
     else
-      -- Also check pairwise sum of two `leZero` constraints (`c1 <= 0 /\ c2 <= 0 => c1 + c2 <= 0`).
       tightened2.any fun c1 =>
         match c1 with
         | .leZero e1 =>
@@ -203,6 +199,30 @@ private def unwrapBorrowVar : TExpr -> Option String
   | .borrow inner _ _ => unwrapBorrowVar inner
   | _ => none
 
+private def collectTotPatNames (fuel : Nat) (p : TPat) : Except String (List String) :=
+  match fuel with
+  | 0 => .error "totality checker: pattern nesting depth exceeded"
+  | fuel' + 1 =>
+    match p with
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => .ok []
+    | .var v _ _ => .ok [v]
+    | .tuple es _ _ =>
+      es.foldlM (fun acc sub => do .ok (acc ++ (<- collectTotPatNames fuel' sub))) []
+    | .ctor _ _ _ args _ _ =>
+      args.foldlM (fun acc sub => do .ok (acc ++ (<- collectTotPatNames fuel' sub))) []
+    | .record _ _ fs _ _ _ =>
+      fs.foldlM (fun acc (_, _, sub) => do .ok (acc ++ (<- collectTotPatNames fuel' sub))) []
+
+private def dropSubterms (names : List String) (sub : SubtermMap) : SubtermMap :=
+  sub.filter (fun (v, _, _) => !names.contains v)
+
+private def dropAliases (names : List String) (als : List (String × LinExpr)) :
+    List (String × LinExpr) :=
+  als.filter (fun (v, e) => !names.contains v && !linExprMentionsAny names e)
+
+private def dropConds (names : List String) (conds : List LinCond) : List LinCond :=
+  conds.filter (fun c => !linCondMentionsAny names c)
+
 private def bindPatSubterms (fuel : Nat) (root : String) (strictNow : Bool) (p : TPat) : SubtermMap :=
   match fuel with
   | 0 => []
@@ -224,99 +244,129 @@ private structure CallSite where
   subterms : SubtermMap
   conds : List LinCond
   aliases : List (String × LinExpr)
+  shadowed : List String
   span : Span
 
-/-- Pure recursive collector of all calls/references to local functions along with their
-    exact structural subterm context, linear path conditions, and `let` linear aliases. -/
-private def collectCallSites (fuel : Nat) (localNames : List String)
+/-- Fail-closed pure recursive collector of all calls/references to local functions along with
+    shadowing-safe structural subterm context, linear path conditions, and `let` aliases. -/
+private def collectCallSites (fuel : Nat) (file : String) (localNames : List String)
     (subterms : SubtermMap) (conds : List LinCond) (aliases : List (String × LinExpr))
-    (e : TExpr) : List CallSite :=
+    (shadowed : List String) (e : TExpr) : Except TotalityError (List CallSite) :=
   match fuel with
-  | 0 => []
+  | 0 =>
+    .error { file := file, span := Span.point { offset := 0, line := 1, col := 1 }
+           , message := "totality checker: expression depth exceeded" }
   | fuel' + 1 =>
-    let walkList (xs : List TExpr) : List CallSite :=
-      xs.foldl (fun acc x => acc ++ collectCallSites fuel' localNames subterms conds aliases x) []
+    let liftPat (sp : Span) (r : Except String (List String)) : Except TotalityError (List String) :=
+      match r with | .ok xs => .ok xs | .error m => .error { file := file, span := sp, message := m }
+    let walkList (xs : List TExpr) : Except TotalityError (List CallSite) :=
+      xs.foldlM (fun acc x => do
+        .ok (acc ++ (<- collectCallSites fuel' file localNames subterms conds aliases shadowed x))) []
     match e with
     | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .localVar _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => []
+    | .localVar _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => .ok []
     | .topRef fnName _ _ sp =>
       if localNames.contains fnName then
-        [{ callee := fnName, args := [], isHigherOrderRef := true
-         , subterms := subterms, conds := conds, aliases := aliases, span := sp }]
-      else []
+        .ok [{ callee := fnName, args := [], isHigherOrderRef := true
+             , subterms := subterms, conds := conds, aliases := aliases
+             , shadowed := shadowed, span := sp }]
+      else .ok []
     | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => walkList args
     | .recordLit _ _ fs _ _ => walkList (fs.map Prod.snd)
     | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ =>
-      collectCallSites fuel' localNames subterms conds aliases t
-    | .recordUpdate b _ _ us _ _ =>
-      collectCallSites fuel' localNames subterms conds aliases b ++ walkList (us.map Prod.snd)
-    | .lambda _ body _ _ =>
-      collectCallSites fuel' localNames subterms [] aliases body
-    | .binary .and l r _ _ _ =>
-      let cL := collectCallSites fuel' localNames subterms conds aliases l
+      collectCallSites fuel' file localNames subterms conds aliases shadowed t
+    | .recordUpdate b _ _ us _ _ => do
+      let bcs <- collectCallSites fuel' file localNames subterms conds aliases shadowed b
+      let ucs <- walkList (us.map Prod.snd)
+      .ok (bcs ++ ucs)
+    | .lambda params body _ sp => do
+      -- Shadow all lambda parameter names out of `subterms` and `aliases`, and clear `conds`!
+      let pNames <- params.foldlM (fun acc (p, _) => do
+        .ok (acc ++ (<- liftPat sp (collectTotPatNames 64 p)))) []
+      collectCallSites fuel' file localNames
+        (dropSubterms pNames subterms) [] (dropAliases pNames aliases) (pNames ++ shadowed) body
+    | .binary .and l r _ _ _ => do
+      let cL <- collectCallSites fuel' file localNames subterms conds aliases shadowed l
       let condsR := extractCondsFromBool 32 false l ++ conds
-      let cR := collectCallSites fuel' localNames subterms condsR aliases r
-      cL ++ cR
-    | .binary .or l r _ _ _ =>
-      let cL := collectCallSites fuel' localNames subterms conds aliases l
+      let cR <- collectCallSites fuel' file localNames subterms condsR aliases shadowed r
+      .ok (cL ++ cR)
+    | .binary .or l r _ _ _ => do
+      let cL <- collectCallSites fuel' file localNames subterms conds aliases shadowed l
       let condsR := extractCondsFromBool 32 true l ++ conds
-      let cR := collectCallSites fuel' localNames subterms condsR aliases r
-      cL ++ cR
-    | .binary _ l r _ _ _ =>
-      collectCallSites fuel' localNames subterms conds aliases l
-      ++ collectCallSites fuel' localNames subterms conds aliases r
-    | .call callee args _ sp =>
-      let argCalls := walkList args
+      let cR <- collectCallSites fuel' file localNames subterms condsR aliases shadowed r
+      .ok (cL ++ cR)
+    | .binary _ l r _ _ _ => do
+      let cL <- collectCallSites fuel' file localNames subterms conds aliases shadowed l
+      let cR <- collectCallSites fuel' file localNames subterms conds aliases shadowed r
+      .ok (cL ++ cR)
+    | .call callee args _ sp => do
+      let argCalls <- walkList args
       match callee with
       | .topRef fnName _ _ _ =>
         let thisCall :=
           if localNames.contains fnName then
             [{ callee := fnName, args := args, isHigherOrderRef := false
-             , subterms := subterms, conds := conds, aliases := aliases, span := sp }]
+             , subterms := subterms, conds := conds, aliases := aliases
+             , shadowed := shadowed, span := sp }]
           else []
-        thisCall ++ argCalls
-      | other =>
-        collectCallSites fuel' localNames subterms conds aliases other ++ argCalls
-    | .letIn binds body _ _ =>
-      let (accCalls, finSub, finAls) :=
-        binds.foldl
-          (fun (acc, sub, als) b =>
-            let rhsCalls := collectCallSites fuel' localNames sub conds als b.rhs
-            let sub' :=
+        .ok (thisCall ++ argCalls)
+      | other => do
+        let oCalls <- collectCallSites fuel' file localNames subterms conds aliases shadowed other
+        .ok (oCalls ++ argCalls)
+    | .letIn binds body _ sp => do
+      let (accCalls, finSub, finConds, finAls, finShad) <-
+        binds.foldlM
+          (fun (st : List CallSite × SubtermMap × List LinCond × List (String × LinExpr) × List String) b => do
+            let (acc, sub, curConds, als, shad) := st
+            let rhsCalls <- collectCallSites fuel' file localNames sub curConds als shad b.rhs
+            let pNames <- liftPat sp (collectTotPatNames 64 b.pat)
+            -- First evaluate provenance of `b.rhs` under PRE-shadowing `sub`/`als`,
+            -- then strictly purge all `pNames` before adding the new bindings!
+            let rhsSub? :=
               match unwrapBorrowVar b.rhs with
-              | some v =>
-                match lookupSubterm v sub with
-                | some (root, strict) => bindPatSubterms 32 root strict b.pat ++ sub
-                | none => sub
-              | none => sub
+              | some v => lookupSubterm v sub
+              | none => none
+            let rhsLin? :=
+              match texprToLin? 32 b.rhs with
+              | some rawLin => substLinExpr als rawLin
+              | none => none
+            let subDropped := dropSubterms pNames sub
+            let alsDropped := dropAliases pNames als
+            let condsDropped := dropConds pNames curConds
+            let shad' := pNames ++ shad
+            let sub' :=
+              match rhsSub? with
+              | some (root, strict) => bindPatSubterms 32 root strict b.pat ++ subDropped
+              | none => subDropped
             let als' :=
-              match b.pat with
-              | .var vn _ _ =>
-                match texprToLin? 32 b.rhs with
-                | some rawLin =>
-                  match substLinExpr als rawLin with
-                  | some resolvedLin => (vn, resolvedLin) :: als
-                  | none => als
-                | none => als
-              | _ => als
-            (acc ++ rhsCalls, sub', als'))
-          ([], subterms, aliases)
-      accCalls ++ collectCallSites fuel' localNames finSub conds finAls body
-    | .caseGuards guards _ _ =>
-      let (accCalls, _) :=
-        guards.foldl
-          (fun (acc, curConds) g =>
+              match b.pat, rhsLin? with
+              | .var vn _ _, some resolvedLin =>
+                -- Only keep alias if resolved expression doesn't self-reference a newly shadowed name!
+                if linExprMentionsAny pNames resolvedLin then alsDropped
+                else (vn, resolvedLin) :: alsDropped
+              | _, _ => alsDropped
+            .ok (acc ++ rhsCalls, sub', condsDropped, als', shad'))
+          ([], subterms, conds, aliases, shadowed)
+      let bodyCalls <- collectCallSites fuel' file localNames finSub finConds finAls finShad body
+      .ok (accCalls ++ bodyCalls)
+    | .caseGuards guards _ _ => do
+      let (accCalls, _) <-
+        guards.foldlM
+          (fun (st : List CallSite × List LinCond) g => do
+            let (acc, curConds) := st
             match g.cond with
-            | none =>
-              (acc ++ collectCallSites fuel' localNames subterms curConds aliases g.body, curConds)
-            | some c =>
-              let cc := collectCallSites fuel' localNames subterms curConds aliases c
-              let bc := collectCallSites fuel' localNames subterms (extractCondsFromBool 32 false c ++ curConds) aliases g.body
-              (acc ++ cc ++ bc, extractCondsFromBool 32 true c ++ curConds))
+            | none => do
+              let bc <- collectCallSites fuel' file localNames subterms curConds aliases shadowed g.body
+              .ok (acc ++ bc, curConds)
+            | some c => do
+              let cc <- collectCallSites fuel' file localNames subterms curConds aliases shadowed c
+              let bc <- collectCallSites fuel' file localNames subterms
+                (extractCondsFromBool 32 false c ++ curConds) aliases shadowed g.body
+              .ok (acc ++ cc ++ bc, extractCondsFromBool 32 true c ++ curConds))
           ([], conds)
-      accCalls
-    | .caseOf scrut _ _ arms _ _ =>
-      let scrutCalls := collectCallSites fuel' localNames subterms conds aliases scrut
+      .ok accCalls
+    | .caseOf scrut _ _ arms _ sp => do
+      let scrutCalls <- collectCallSites fuel' file localNames subterms conds aliases shadowed scrut
       let scrutSub? :=
         match unwrapBorrowVar scrut with
         | some v => lookupSubterm v subterms
@@ -325,52 +375,60 @@ private def collectCallSites (fuel : Nat) (localNames : List String)
         match texprToLin? 32 scrut with
         | some rawL => substLinExpr aliases rawL
         | none => none
-      let (armAllCalls, _) :=
-        arms.foldl
-          (fun (accPair : List CallSite × List LinCond) (arm : TCaseArm) =>
+      let (armAllCalls, _) <-
+        arms.foldlM
+          (fun (accPair : List CallSite × List LinCond) (arm : TCaseArm) => do
             let (acc, priorNegConds) := accPair
+            let pNames <- liftPat sp (collectTotPatNames 64 arm.pat)
+            let baseSub := dropSubterms pNames subterms
+            let baseAls := dropAliases pNames aliases
             let armSub :=
               match scrutSub? with
-              | some (root, strict) => bindPatSubterms 32 root strict arm.pat ++ subterms
-              | none => subterms
+              | some (root, strict) => bindPatSubterms 32 root strict arm.pat ++ baseSub
+              | none => baseSub
             let (armMatchConds, nextNegConds, armAliases) :=
               match arm.pat with
               | .boolLit true _ =>
-                (extractCondsFromBool 32 false scrut, extractCondsFromBool 32 true scrut ++ priorNegConds, aliases)
+                (extractCondsFromBool 32 false scrut, extractCondsFromBool 32 true scrut ++ priorNegConds, baseAls)
               | .boolLit false _ =>
-                (extractCondsFromBool 32 true scrut, extractCondsFromBool 32 false scrut ++ priorNegConds, aliases)
+                (extractCondsFromBool 32 true scrut, extractCondsFromBool 32 false scrut ++ priorNegConds, baseAls)
               | .intLit k _ =>
                 match scrutLin? with
                 | some sl =>
                   let diff := LinExpr.sub sl (LinExpr.ofInt k)
-                  ([LinCond.leZero diff, LinCond.leZero diff.neg], LinCond.neqZero diff :: priorNegConds, aliases)
-                | none => ([], priorNegConds, aliases)
+                  ([LinCond.leZero diff, LinCond.leZero diff.neg], LinCond.neqZero diff :: priorNegConds, baseAls)
+                | none => ([], priorNegConds, baseAls)
               | .var vn _ _ =>
                 match scrutLin? with
-                | some sl => ([], priorNegConds, (vn, sl) :: aliases)
-                | none => ([], priorNegConds, aliases)
-              | _ => ([], priorNegConds, aliases)
-            let armConds := armMatchConds ++ priorNegConds ++ conds
-            let armCalls :=
+                | some sl =>
+                  let als' := if linExprMentionsAny pNames sl then baseAls else (vn, sl) :: baseAls
+                  ([], priorNegConds, als')
+                | none => ([], priorNegConds, baseAls)
+              | _ => ([], priorNegConds, baseAls)
+            let armConds := dropConds pNames (armMatchConds ++ priorNegConds ++ conds)
+            let armShad := pNames ++ shadowed
+            let armCalls <-
               match arm.body with
-              | some b => collectCallSites fuel' localNames armSub armConds armAliases b
-              | none =>
-                let (gCalls, _) :=
-                  arm.guards.foldl
-                    (fun (gPair : List CallSite × List LinCond) (g : TGuardBranch) =>
+              | some b => collectCallSites fuel' file localNames armSub armConds armAliases armShad b
+              | none => do
+                let (gCalls, _) <-
+                  arm.guards.foldlM
+                    (fun (gPair : List CallSite × List LinCond) (g : TGuardBranch) => do
                       let (ga, cg) := gPair
                       match g.cond with
-                      | none =>
-                        (ga ++ collectCallSites fuel' localNames armSub cg armAliases g.body, cg)
-                      | some c =>
-                        let cc := collectCallSites fuel' localNames armSub cg armAliases c
-                        let bc := collectCallSites fuel' localNames armSub (extractCondsFromBool 32 false c ++ cg) armAliases g.body
-                        (ga ++ cc ++ bc, extractCondsFromBool 32 true c ++ cg))
-                    (([], armConds) : List CallSite × List LinCond)
-                gCalls
-            (acc ++ armCalls, nextNegConds))
-          (([], []) : List CallSite × List LinCond)
-      scrutCalls ++ armAllCalls
+                      | none => do
+                        let bc <- collectCallSites fuel' file localNames armSub cg armAliases armShad g.body
+                        .ok (ga ++ bc, cg)
+                      | some c => do
+                        let cc <- collectCallSites fuel' file localNames armSub cg armAliases armShad c
+                        let bc <- collectCallSites fuel' file localNames armSub
+                          (extractCondsFromBool 32 false c ++ cg) armAliases armShad g.body
+                        .ok (ga ++ cc ++ bc, extractCondsFromBool 32 true c ++ cg))
+                    ([], armConds)
+                .ok gCalls
+            .ok (acc ++ armCalls, nextNegConds))
+          ([], [])
+      .ok (scrutCalls ++ armAllCalls)
 
 /-- Pure recursive graph reachability over a bounded list of local functions. -/
 private def reachableFrom (edges : List (String × List String)) (start : String) : List String :=
@@ -425,10 +483,8 @@ private def hasStructuralWitness (f : TFn) (calls : List CallSite) : Bool :=
     isStructuralOnParam f.name idx pname calls
 
 /-- Verify a single recursive call under explicit `decreases` measures `callerDec` and `calleeDec`.
-    In `strictLowerBound = true` (`pure`/`shell`), requires proving both `m_call < m_curr` and
-    `0 <= m_call` from local path conditions. In `core` (`strictLowerBound = false`), rejects
-    blatantly non-decreasing measures immediately and delegates full well-foundedness + preconditions
-    to the Layer 1 HOL VC generator. -/
+    Note: `callerDec` always refers to `caller`'s original unshadowed parameters (NEVER rewritten
+    by inner shadowed `cs.aliases`!). -/
 private def checkDecreasesCall (file : String) (caller : TFn) (callee : TFn)
     (callerDec calleeDec : TExpr) (cs : CallSite) (strictLowerBound : Bool) :
     Except TotalityError Unit := do
@@ -436,34 +492,46 @@ private def checkDecreasesCall (file : String) (caller : TFn) (callee : TFn)
     throw { file := file, span := cs.span
           , message := s!"recursive function `{caller.displayName}` cannot reference `{callee.displayName}` as an unapplied higher-order value (cannot verify termination measure)" }
   match texprToLin? 32 callerDec, texprToLin? 32 calleeDec with
-  | some mCurrRaw, some mCalleeRaw =>
-    let mCurr := match substLinExpr cs.aliases mCurrRaw with | some m => m | none => mCurrRaw
-    -- Build parameter substitution `calleeParam_i := arg_i` (resolved through caller aliases)
+  | some mCurr, some mCalleeRaw =>
+    -- Build parameter substitution `calleeParam_i := arg_i` (resolved through caller aliases,
+    -- rejecting any shadowed arg variable whose alias was lost!).
     let paramBindings := (extractParamNames callee.params).filterMap fun (idx, pname) =>
       match cs.args[idx]? with
       | some argE =>
         match texprToLin? 32 argE with
         | some rawA =>
           match substLinExpr cs.aliases rawA with
-          | some resolvedA => some (pname, resolvedA)
-          | none => some (pname, rawA)
+          | some resolvedA =>
+            if linExprMentionsAny cs.shadowed resolvedA then none
+            else some (pname, resolvedA)
+          | none => none
         | none => none
       | none => none
-    -- Check for integer division by constant `>= 2` when `decreases x` (e.g. `f (x / 2)`)
+    -- Check for integer division by constant `>= 2` when `decreases x` (ONLY if `fp` is NOT shadowed!)
     let isDivDecrease : Bool :=
       match calleeDec, callerDec with
       | .localVar cp _ _, .localVar fp _ _ =>
-        match (extractParamNames callee.params).find? (fun (_, n) => n == cp) with
-        | some (idx, _) =>
-          match cs.args[idx]? with
-          | some (.binary .div (.localVar av _ _) (.intLit d _) _ _ _) =>
-            av == fp && decide (d >= 2) &&
-            (!strictLowerBound || provesNonNeg cs.conds (LinExpr.sub (LinExpr.ofVar fp) (LinExpr.ofInt 1)))
-          | _ => false
-        | none => false
+        if cs.shadowed.contains fp then false
+        else
+          match (extractParamNames callee.params).find? (fun (_, n) => n == cp) with
+          | some (idx, _) =>
+            match cs.args[idx]? with
+            | some (.binary .div (.localVar av _ _) (.intLit d _) _ _ _) =>
+              av == fp && decide (d >= 2) &&
+              (!strictLowerBound || provesNonNeg cs.conds (LinExpr.sub (LinExpr.ofVar fp) (LinExpr.ofInt 1)))
+            | _ => false
+          | none => false
       | _, _ => false
     if isDivDecrease then
       return ()
+    -- Ensure EVERY variable in `mCalleeRaw` was actually bound in `paramBindings`!
+    let allCalleeVarsBound :=
+      mCalleeRaw.coeffs.all (fun (v, _) => paramBindings.any (fun (k, _) => k == v))
+    if !allCalleeVarsBound then
+      if strictLowerBound then
+        throw { file := file, span := cs.span
+              , message := s!"cannot statically verify `decreases` measure on recursive call to `{callee.displayName}` from `{caller.displayName}`" }
+      else return ()
     match substLinExpr paramBindings mCalleeRaw with
     | none =>
       if strictLowerBound then
@@ -471,11 +539,9 @@ private def checkDecreasesCall (file : String) (caller : TFn) (callee : TFn)
               , message := s!"cannot statically verify `decreases` measure on recursive call to `{callee.displayName}` from `{caller.displayName}`" }
       else return ()
     | some mCall =>
-      -- Check `mCurr - mCall >= 1` (strict decrease!)
       let delta := LinExpr.sub mCurr mCall
       let strictDec := provesNonNeg cs.conds (LinExpr.sub delta (LinExpr.ofInt 1))
       if !strictDec then
-        -- Check if blatantly non-decreasing (`mCurr - mCall <= 0` unconditionally)
         if delta.coeffs.isEmpty && delta.const <= 0 then
           throw { file := file, span := cs.span
                 , message := s!"`decreases` measure does not strictly decrease on call to `{callee.displayName}` from `{caller.displayName}`" }
@@ -484,7 +550,6 @@ private def checkDecreasesCall (file : String) (caller : TFn) (callee : TFn)
                 , message := s!"cannot statically verify strict decrease of `decreases` measure on call to `{callee.displayName}` from `{caller.displayName}`" }
         else return ()
       else if strictLowerBound then
-        -- In `pure`/`shell`, require `0 <= mCall` (or `1 <= mCurr`) from local path conditions!
         let nonNeg := provesNonNeg cs.conds mCall || provesNonNeg cs.conds (LinExpr.sub mCurr (LinExpr.ofInt 1))
         if !nonNeg then
           throw { file := file, span := cs.span
@@ -500,28 +565,39 @@ private def checkDecreasesCall (file : String) (caller : TFn) (callee : TFn)
 /-- Verify totality for every non-`partial` function in a `TModule`. -/
 def checkModuleTotality (tm : TModule) : Except TotalityError Unit := do
   let localNames := tm.functions.map TFn.name
-  let fnCallData : List (TFn × List CallSite) :=
-    tm.functions.map fun f =>
-      let calls := collectCallSites 2048 localNames (initSubterms f.params) [] [] f.body
-      (f, calls)
+  let fnCallData : List (TFn × List CallSite × List CallSite) <-
+    tm.functions.mapM fun f => do
+      let bodyCalls <- collectCallSites 2048 tm.file localNames (initSubterms f.params) [] [] [] f.body
+      let decCalls <-
+        match f.decreases with
+        | none => .ok []
+        | some decExpr =>
+          collectCallSites 2048 tm.file localNames (initSubterms f.params) [] [] [] decExpr
+      .ok (f, bodyCalls, decCalls)
   let edges : List (String × List String) :=
-    fnCallData.map fun (f, calls) =>
-      let targets := calls.foldl (fun acc c => if acc.contains c.callee then acc else c.callee :: acc) []
+    fnCallData.map fun (f, calls, decCalls) =>
+      let allCs := calls ++ decCalls
+      let targets := allCs.foldl (fun acc c => if acc.contains c.callee then acc else c.callee :: acc) []
       (f.name, targets)
   let findFn (name : String) : Option TFn :=
     tm.functions.find? (fun f => f.name == name)
 
   let strictLowerBound := tm.layer != .core
 
-  let rec checkAll : List (TFn × List CallSite) -> Except TotalityError Unit
+  let rec checkAll : List (TFn × List CallSite × List CallSite) -> Except TotalityError Unit
     | [] => .ok ()
-    | (f, calls) :: rest => do
+    | (f, calls, decCalls) :: rest => do
       if !f.isPartial then
         let reach := reachableFrom edges f.name
+        -- Forbid ANY function's `decreases` measure from calling itself or any function in its SCC!
+        let sccNames := localNames.filter fun g =>
+          g == f.name || (reach.contains g && (reachableFrom edges g).contains f.name)
+        match decCalls.find? (fun cs => sccNames.contains cs.callee || (reachableFrom edges cs.callee).contains f.name) with
+        | some badDecCall =>
+          throw { file := tm.file, span := badDecCall.span
+                , message := s!"`decreases` measure of `{f.displayName}` cannot call recursive function `{badDecCall.callee}` in the same recursion cycle" }
+        | none => pure ()
         if reach.contains f.name then
-          -- Compute SCC members: all `g` mutually reachable with `f`.
-          let sccNames := localNames.filter fun g =>
-            g == f.name || (reach.contains g && (reachableFrom edges g).contains f.name)
           let isMutual := sccNames.length > 1
           if !isMutual && f.decreases.isNone && hasStructuralWitness f calls then
             pure ()

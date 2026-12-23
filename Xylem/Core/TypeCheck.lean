@@ -1802,10 +1802,39 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
   tenv := { adts := preludeTypeEnv.adts ++ importedAdts ++ localAdts, records := importedRecs ++ localRecords }
 
-  -- 5. Validate `linear` field containment & `deriving (Eq, Ord)` on local types.
+  -- 5. Validate strict positivity, `linear` field containment, & `deriving (Eq, Ord)` on local types.
+  let localTypeNames : List String :=
+    localAdts.map AdtInfo.name ++ localRecords.map RecordInfo.name
+  let rec mentionsLocalTy (fuel : Nat) (visited : List String) (t : InferTy) : Bool :=
+    match fuel with
+    | 0 => true -- conservative fail-closed
+    | fuel' + 1 =>
+      match t with
+      | .con n _ args =>
+        if localTypeNames.contains n then true
+        else args.any (mentionsLocalTy fuel' visited)
+      | .array e | .arena e | .borrow _ e => mentionsLocalTy fuel' visited e
+      | .tuple es => es.any (mentionsLocalTy fuel' visited)
+      | .fn ps r => ps.any (mentionsLocalTy fuel' visited) || mentionsLocalTy fuel' visited r
+      | _ => false
+  let rec checkStrictPositivity (fuel : Nat) (t : InferTy) : Bool :=
+    match fuel with
+    | 0 => false -- conservative fail-closed
+    | fuel' + 1 =>
+      match t with
+      | .fn ps r =>
+        ps.all (fun p => !mentionsLocalTy 64 [] p) && checkStrictPositivity fuel' r
+      | .array e | .arena e | .borrow _ e => checkStrictPositivity fuel' e
+      | .tuple es => es.all (checkStrictPositivity fuel')
+      | .con _ _ args => args.all (checkStrictPositivity fuel')
+      | _ => true
   for dd in dataDecls do
     let canon := qualifyName m.name false dd.name
     if let some adt := tenv.findAdt canon then
+      for ci in adt.ctors do
+        for fty in ci.fieldTys do
+          if !checkStrictPositivity 64 fty then
+            throw { file := file, span := dd.span, message := s!"`data {adt.displayName}` constructor `{ci.name}` violates strict positivity (recursive type cannot appear in function parameter position)" }
       if adt.isLinear && (adt.hasEq || adt.hasOrd) then
         throw { file := file, span := dd.span, message := s!"linear type `{adt.displayName}` cannot derive `Eq` or `Ord`" }
       if !adt.isLinear then
@@ -1827,6 +1856,9 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   for rd in recordDecls do
     let canon := qualifyName m.name false rd.name
     if let some rinfo := tenv.findRecord canon then
+      for (fn, fty) in rinfo.fields do
+        if !checkStrictPositivity 64 fty then
+          throw { file := file, span := rd.span, message := s!"`record {rinfo.displayName}` field `{fn}` violates strict positivity (recursive type cannot appear in function parameter position)" }
       if rinfo.isLinear && (rinfo.hasEq || rinfo.hasOrd) then
         throw { file := file, span := rd.span, message := s!"linear record `{rinfo.displayName}` cannot derive `Eq` or `Ord`" }
       if !rinfo.isLinear then

@@ -32,6 +32,7 @@ private inductive ITokKind where
   | intLit (n : Int)
   | floatLit (raw : String) (val : Float)
   | strLit (s : String)
+  | charLit (c : Char)
   | lParen | rParen | lBracket | rBracket
   | colon | dot | comma | arrow | fatArrow
   | eq | neq | lt | le | gt | ge
@@ -74,11 +75,17 @@ private def takeStrLit (cs : List Char) (acc : List Char) : Option (String × Li
   | c :: rest => takeStrLit rest (c :: acc)
   | [] => none
 
-private def buildFloatLit (intStr fracStr : String) : Float :=
+private def buildFloatLit (intStr fracStr : String) (expSign : Int) (expVal : Nat) : Option Float :=
   let intVal := intStr.toNat?.getD 0
   let fracDigits := fracStr.toList.map (fun c => c.toNat - '0'.toNat)
   let (mantissa, fracLen) := fracDigits.foldl (fun (m, k) d => (m * 10 + d, k + 1)) (intVal, 0)
-  Float.ofScientific mantissa true fracLen
+  if mantissa > 0 && expVal > 400 then none
+  else
+    let totalExp : Int := expSign * (Int.ofNat expVal) - (Int.ofNat fracLen)
+    let f :=
+      if totalExp >= 0 then Float.ofScientific mantissa false totalExp.toNat
+      else Float.ofScientific mantissa true (-totalExp).toNat
+    if f.isNaN || f.isInf then none else some f
 
 private def lexIsar (src : String) : Except VerifyError (List ITok) :=
   let rec go (fuel : Nat) (line : Nat) (cs : List Char) (acc : List ITok) :
@@ -118,19 +125,53 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
         match takeStrLit rest [] with
         | some (s, r') => go fuel' line r' (ITok.mk (.strLit s) line :: acc)
         | none => .error { file := "<proof>", line := line, message := "unterminated string literal in proof" }
+      | '\'' :: '\\' :: ec :: '\'' :: rest =>
+        let ch := match ec with | 'n' => '\n' | 't' => '\t' | 'r' => '\r' | '0' => Char.ofNat 0 | other => other
+        go fuel' line rest (ITok.mk (.charLit ch) line :: acc)
+      | '\'' :: c :: '\'' :: rest =>
+        if c == '\n' || c == '\'' || c == '\\' then
+          .error { file := "<proof>", line := line, message := "invalid char literal in proof" }
+        else
+          go fuel' line rest (ITok.mk (.charLit c) line :: acc)
+      | '\'' :: _ =>
+        .error { file := "<proof>", line := line, message := "unterminated or invalid char literal in proof" }
       | c :: rest =>
         if isDig c then
           let (numStr, r1) := takeWhileChars isDig (c :: rest) []
-          match r1 with
-          | '.' :: d :: r2 =>
-            if isDig d then
-              let (fracStr, r3) := takeWhileChars isDig (d :: r2) []
+          let (hasDot, fracStr, r2) :=
+            match r1 with
+            | '.' :: d :: r' =>
+              if isDig d then
+                let (fs, r3) := takeWhileChars isDig (d :: r') []
+                (true, fs, r3)
+              else (false, "", r1)
+            | _ => (false, "", r1)
+          match r2 with
+          | 'e' :: re | 'E' :: re =>
+            let (expSign, signStr, rAfterSign) :=
+              match re with
+              | '+' :: r' => (1, "+", r')
+              | '-' :: r' => (-1, "-", r')
+              | _ => (1, "", re)
+            match rAfterSign with
+            | d :: r' =>
+              if isDig d then
+                let (expStr, rFinal) := takeWhileChars isDig (d :: r') []
+                let raw := if hasDot then s!"{numStr}.{fracStr}e{signStr}{expStr}" else s!"{numStr}e{signStr}{expStr}"
+                match buildFloatLit numStr fracStr expSign (expStr.toNat?.getD 0) with
+                | some fv => go fuel' line rFinal (ITok.mk (.floatLit raw fv) line :: acc)
+                | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
+              else
+                .error { file := "<proof>", line := line, message := "expected exponent digits in float literal" }
+            | [] => .error { file := "<proof>", line := line, message := "expected exponent digits in float literal" }
+          | _ =>
+            if hasDot then
               let raw := s!"{numStr}.{fracStr}"
-              go fuel' line r3 (ITok.mk (.floatLit raw (buildFloatLit numStr fracStr)) line :: acc)
+              match buildFloatLit numStr fracStr 1 0 with
+              | some fv => go fuel' line r2 (ITok.mk (.floatLit raw fv) line :: acc)
+              | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
             else
               go fuel' line r1 (ITok.mk (.intLit (Int.ofNat (numStr.toNat?.getD 0))) line :: acc)
-          | _ =>
-            go fuel' line r1 (ITok.mk (.intLit (Int.ofNat (numStr.toNat?.getD 0))) line :: acc)
         else if isIdStart c then
           let (s, r1) := takeWhileChars isIdCont (c :: rest) []
           -- Strip trailing `.` (so `forall (x : Int). ...` keeps `.` separate!)
@@ -306,7 +347,7 @@ private def lookupCtorInTheory (thy : HolTheory) (cname : String) : Option (HolA
 
 private def isTermStart (st : IPState) : Bool :=
   match st.peek.kind with
-  | .intLit _ | .floatLit _ _ | .strLit _ | .lParen => true
+  | .intLit _ | .floatLit _ _ | .strLit _ | .charLit _ | .lParen => true
   | .ident s =>
     !(["proof", "qed", "by", "fix", "assume", "have", "unfold", "cases", "case",
        "induction", "show", "theorem", "obligation", "requires", "discharge_all",
@@ -349,6 +390,7 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
         | .intLit n => .ok (.intLit n, s.advance)
         | .floatLit raw fv => .ok (.floatLit raw fv, s.advance)
         | .strLit str => .ok (.strLit str, s.advance)
+        | .charLit ch => .ok (.charLit ch, s.advance)
         | .lParen => do
           let (e, s1) <- parseHolTerm fuel' thy varEnv s.advance
           let (_, s2) <- expectKind .rParen "`)`" s1
@@ -417,11 +459,13 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
         | .const "Float.sqrt" _, [a] => return (HolTerm.floatSqrt a, s2)
         | .const "Float.fromInt" _, [a] => return (HolTerm.floatFromInt a, s2)
         | .const "Array.length" _, [a] =>
-          let ety := match holTermTy? 32 a with | some (.array e) => e | _ => .int
-          return (HolTerm.arrLen ety a, s2)
+          match holTermTy? 1024 a with
+          | some (.array ety) => return (HolTerm.arrLen ety a, s2)
+          | _ => .error { file := s.file, line := s.peek.line, message := "`Array.length` expects an Array argument" }
         | .const "Arena.len" _, [a] =>
-          let ety := match holTermTy? 32 a with | some (.arena e) => e | _ => .int
-          return (HolTerm.arnLen ety a, s2)
+          match holTermTy? 1024 a with
+          | some (.arena ety) => return (HolTerm.arnLen ety a, s2)
+          | _ => .error { file := s.file, line := s.peek.line, message := "`Arena.len` expects an Arena argument" }
         | .const "String.length" _, [a] => return (HolTerm.strLen a, s2)
         | .const name (.tvar "_builtin"), _ =>
           .error { file := s.file, line := s.peek.line, message := s!"wrong arity for built-in HOL operator `{name}`" }
@@ -436,6 +480,7 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
           let (a, s1) <- parseApp s.advance
           match a with
           | .intLit n => return (.intLit (-n), s1)
+          | .floatLit raw fv => return (.floatLit s!"-{raw}" (-fv), s1)
           | _ => return (.neg a, s1)
         else parseApp s
 
@@ -693,22 +738,22 @@ private def runTactic (file : String) (line : Nat) (thy : HolTheory)
   | .refl =>
     match goal with
     | .eq l r =>
-      if alphaEq 128 l r then liftK (Thm.refl l)
+      if alphaEq 1024 l r then liftK (Thm.refl l)
       else .error { file := file, line := line, message := s!"`refl` failed: `{l.render}` ≠ `{r.render}`" }
     | _ => .error { file := file, line := line, message := s!"`refl` expects an equality goal, got `{goal.render}`" }
   | .assumption =>
-    match hyps.find? (fun h => alphaEq 128 h goal) with
+    match hyps.find? (fun h => alphaEq 1024 h goal) with
     | some h => liftK (Thm.assume h)
     | none => .error { file := file, line := line, message := s!"`assumption` failed: goal `{goal.render}` not in hypotheses" }
   | .exact name =>
     match namedHyps.find? (fun (k, _) => k == name) with
     | some (_, h) =>
-      if alphaEq 128 h goal then liftK (Thm.assume h)
+      if alphaEq 1024 h goal then liftK (Thm.assume h)
       else .error { file := file, line := line, message := s!"`exact {name}` failed: hypothesis `{h.render}` does not match `{goal.render}`" }
     | none =>
       match provedThms.find? (fun (k, _) => k == name) with
       | some (_, th) =>
-        if alphaEq 128 th.concl goal then .ok th
+        if alphaEq 1024 th.concl goal then .ok th
         else .error { file := file, line := line, message := s!"`exact {name}` failed: theorem `{th.concl.render}` does not match `{goal.render}`" }
       | none => .error { file := file, line := line, message := s!"unknown hypothesis or theorem `{name}`" }
   | .arith => liftK (tacticArith hyps goal)
@@ -744,15 +789,20 @@ mutual
             if origTy != vTy then
               .error { file := file, line := ln, message := s!"`fix {vName} : {vTy.render}` does not match expected type `{origTy.render}`" }
             else do
-              let instBody :=
-                if origV == vName then body else substTerm 128 origV (.var vName vTy) body
+              let instBody <-
+                if origV == vName then .ok body
+                else do
+                  let bfvs <- liftK ln (freeVarNamesChecked 1024 body)
+                  if bfvs.contains vName then
+                    .error { file := file, line := ln, message := s!"`fix {vName}` clashes with existing free variable `{vName}` in goal" }
+                  else liftK ln (substTermChecked 1024 origV (.var vName vTy) body)
               let thBody <- checkIsarSteps fuel' file ln thy namedHyps provedThms rest instBody
               liftK ln (Thm.forallIntro vName vTy thBody)
           | _ => .error { file := file, line := ln, message := s!"`fix {vName}` expects a `forall` goal, got `{goal.render}`" }
         | .assume hName prop ln =>
           match goal with
           | .imp ant con =>
-            if !alphaEq 128 ant prop then
+            if !alphaEq 1024 ant prop then
               .error { file := file, line := ln, message := s!"`assume {hName}` formula `{prop.render}` does not match implication antecedent `{ant.render}`" }
             else do
               let thCon <- checkIsarSteps fuel' file ln thy (namedHyps ++ [(hName, ant)]) provedThms rest con
@@ -761,16 +811,16 @@ mutual
         | .haveStep hName prop subProof ln => do
           let thHave <- checkIsarProof fuel' file thy namedHyps provedThms subProof prop
           let thRest <- checkIsarSteps fuel' file ln thy (namedHyps ++ [(hName, prop)]) provedThms rest goal
-          -- Sound cut elimination via `impIntro` + `mp` inside the LCF kernel!
           let thImp <- liftK ln (Thm.impIntro prop thRest)
           liftK ln (Thm.mp thImp thHave)
         | .unfold fnNames ln => do
           let (g1, thUnf) <- liftK ln (unfoldTermWithProof 32 thy fnNames goal)
-          let (g2, thRed) <- liftK ln (reduceTermWithProof 32 g1)
+          let (g2, thRed) <- liftK ln (reduceTermWithProof 32 thy g1)
           let thFwd <- liftK ln (Thm.trans thUnf thRed)
           let thBack <- liftK ln (Thm.sym thFwd)
           let thRest <- checkIsarSteps fuel' file ln thy namedHyps provedThms rest g2
-          liftK ln (Thm.eqMp thBack thRest)
+          let thRaw <- liftK ln (Thm.eqMp thBack thRest)
+          liftK ln (dischargeExtraHyps (namedHyps.map Prod.snd) thRaw)
         | .cases cond onT onF ln =>
           if !rest.isEmpty then
             .error { file := file, line := ln, message := "unreachable steps after terminal `cases`" }
@@ -785,18 +835,25 @@ mutual
             match goal with
             | .forall origV (.adt adtName adtArgs) body => do
               let adtTy := HolTy.adt adtName adtArgs
-              let body' := if origV == vName then body else substTerm 128 origV (.var vName adtTy) body
+              let body' <-
+                if origV == vName then .ok body
+                else do
+                  let bfvs <- liftK ln (freeVarNamesChecked 1024 body)
+                  if bfvs.contains vName then
+                    .error { file := file, line := ln, message := s!"`induction {vName}` clashes with existing free variable `{vName}` in goal" }
+                  else liftK ln (substTermChecked 1024 origV (.var vName adtTy) body)
               let outerHyps := namedHyps.map Prod.snd
               let provedBranches <-
                 branches.foldlM
                   (fun (acc : List (String × List (String × HolTy) × Thm)) br => do
                     let (cname, cParams, bSteps) := br
                     let ctorTerm := HolTerm.ctorApp adtName cname (cParams.map (fun (n, t) => .var n t)) adtTy
-                    let branchGoal := substTerm 128 vName ctorTerm body'
-                    let indHyps : List (String × HolTerm) :=
-                      cParams.filterMap fun (pn, pt) =>
-                        if pt == adtTy then some (s!"ih_{pn}", substTerm 128 vName (.var pn pt) body')
-                        else none
+                    let branchGoal <- liftK ln (substTermChecked 1024 vName ctorTerm body')
+                    let indHyps <- cParams.foldlM (fun iAcc (pn, pt) =>
+                      if pt == adtTy then do
+                        let ih <- liftK ln (substTermChecked 1024 vName (.var pn pt) body')
+                        .ok (iAcc ++ [(s!"ih_{pn}", ih)])
+                      else .ok iAcc) []
                     let thBr <- checkIsarSteps fuel' file ln thy (namedHyps ++ indHyps) provedThms bSteps branchGoal
                     pure (acc ++ [(cname, cParams, thBr)]))
                   []
@@ -804,7 +861,7 @@ mutual
             | _ =>
               .error { file := file, line := ln, message := s!"`induction {vName}` expects a `forall ({vName} : <ADT>). ...` goal, got `{goal.render}`" }
         | .showStep target pr ln =>
-          if !alphaEq 128 target goal then
+          if !alphaEq 1024 target goal then
             .error { file := file, line := ln, message := s!"`show` goal `{target.render}` does not match active goal `{goal.render}`" }
           else if !rest.isEmpty then
             .error { file := file, line := ln, message := "unexpected steps after `show`" }
@@ -846,7 +903,9 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
     isar.decls.foldlM (fun (acc : List FnPrecond) d =>
       match d with
       | .requiresDecl fnName params prop ln =>
-        if acc.any (fun p => p.fnName == fnName) then
+        if fnName == "main" then
+          .error { file := proofFile, line := ln, message := "entry point `main` cannot carry an unproved `requires` precondition" }
+        else if acc.any (fun p => p.fnName == fnName) then
           .error { file := proofFile, line := ln, message := s!"duplicate `requires` declaration for function `{fnName}`" }
         else
           match baseExport.theory.findDef fnName with
@@ -866,11 +925,11 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
             else if !(params.zip fnDef.params).all (fun ((_, t1), (_, t2)) => t1 == t2) then
               .error { file := proofFile, line := ln
                      , message := s!"`requires {fnName}` parameter types do not match `{fnName}`'s signature" }
-            else if holTermTy? 128 prop != some .bool then
+            else if holTermTy? 1024 prop != some .bool then
               .error { file := proofFile, line := ln
                      , message := s!"`requires {fnName}` precondition must have type Bool" }
             else
-              match freeVarNamesChecked 512 prop with
+              match freeVarNamesChecked 1024 prop with
               | .error msg => .error { file := proofFile, line := ln, message := msg }
               | .ok fvs =>
                 match fvs.find? (fun v => !paramNames.contains v) with
@@ -887,6 +946,11 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
     | .ok exp => .ok exp
     | .error msg => .error { file := tm.file, line := 1, message := msg }
   let thy := fullExport.theory
+  -- Helper: prevent a function from unfolding itself while discharging its own `decreases` VC!
+  let thyForVc (vc : ProofObligation) : HolTheory :=
+    if vc.kind == "decreases" then
+      { thy with defs := thy.defs.filter (fun d => d.name != vc.fnName) }
+    else thy
 
   -- Execute all explicit `obligation`, `discharge_all`, and `theorem` proofs through the LCF kernel!
   let (dischargedVCs, provedThms) <-
@@ -896,15 +960,18 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
         match d with
         | .requiresDecl _ _ _ _ => .ok state
         | .obligationDecl vcName pr ln =>
-          match fullExport.obligations.find? (fun vc => vc.name == vcName) with
-          | none =>
-            .error { file := proofFile, line := ln, message := s!"unknown obligation `{vcName}` in module `{tm.name}`" }
-          | some vc => do
-            let th <- checkIsarProof 128 proofFile thy [] doneThms pr vc.goal
-            if !th.hyps.isEmpty || !alphaEq 128 th.concl vc.goal then
-              .error { file := proofFile, line := ln, message := s!"obligation `{vcName}` proof did not discharge exact goal" }
-            else
-              .ok (doneVCs ++ [(vcName, th)], doneThms ++ [(vcName, th)])
+          if doneVCs.any (fun (n, _) => n == vcName) then
+            .error { file := proofFile, line := ln, message := s!"duplicate `obligation` proof for `{vcName}`" }
+          else
+            match fullExport.obligations.find? (fun vc => vc.name == vcName) with
+            | none =>
+              .error { file := proofFile, line := ln, message := s!"unknown obligation `{vcName}` in module `{tm.name}`" }
+            | some vc => do
+              let th <- checkIsarProof 128 proofFile (thyForVc vc) [] doneThms pr vc.goal
+              if !th.hyps.isEmpty || !alphaEq 1024 th.concl vc.goal then
+                .error { file := proofFile, line := ln, message := s!"obligation `{vcName}` proof did not discharge exact goal" }
+              else
+                .ok (doneVCs ++ [(vcName, th)], doneThms ++ [(vcName, th)])
         | .dischargeAllDecl tac ln =>
           fullExport.obligations.foldlM
             (fun (stInner : List (String × Thm) × List (String × Thm)) vc =>
@@ -912,22 +979,25 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
               if dVCs.any (fun (n, _) => n == vc.name) then .ok stInner
               else do
                 let th <-
-                  match runTactic proofFile ln thy [] dThms tac vc.goal with
+                  match runTactic proofFile ln (thyForVc vc) [] dThms tac vc.goal with
                   | .ok t => .ok t
                   | .error e =>
                     .error { file := proofFile, line := ln
                            , message := s!"failed to discharge `{vc.name}` [{vc.kind}] at {tm.file}:{vc.span.startPos.line}:{vc.span.startPos.col}: {e.message}" }
-                if !th.hyps.isEmpty || !alphaEq 128 th.concl vc.goal then
+                if !th.hyps.isEmpty || !alphaEq 1024 th.concl vc.goal then
                   .error { file := proofFile, line := ln, message := s!"internal LCF check failed for `{vc.name}`" }
                 else
                   .ok (dVCs ++ [(vc.name, th)], dThms ++ [(vc.name, th)]))
             state
-        | .theoremDecl tname goal pr ln => do
-          let th <- checkIsarProof 128 proofFile thy [] doneThms pr goal
-          if !th.hyps.isEmpty || !alphaEq 128 th.concl goal then
-            .error { file := proofFile, line := ln, message := s!"theorem `{tname}` proof did not discharge exact goal" }
-          else
-            .ok (doneVCs, doneThms ++ [(tname, th)]))
+        | .theoremDecl tname goal pr ln =>
+          if doneThms.any (fun (n, _) => n == tname) then
+            .error { file := proofFile, line := ln, message := s!"duplicate `theorem` name `{tname}`" }
+          else do
+            let th <- checkIsarProof 128 proofFile thy [] doneThms pr goal
+            if !th.hyps.isEmpty || !alphaEq 1024 th.concl goal then
+              .error { file := proofFile, line := ln, message := s!"theorem `{tname}` proof did not discharge exact goal" }
+            else
+              .ok (doneVCs, doneThms ++ [(tname, th)]))
       ([], [])
 
   -- Enforce completeness for Layer 1 (`core`): EVERY generated VC MUST be discharged!

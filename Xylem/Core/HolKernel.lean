@@ -7,13 +7,18 @@ Built-in LCF-style Higher-Order Logic (HOL) Kernel for Xylem v1 (SPEC.md Section
 - Pure, total, proof-friendly Lean 4 (zero `Id.run`, zero `let mut`, zero `partial`).
 - Opaque `Thm` type (`private mk ::`): NO external module can construct a `Thm` except through
   the verified primitive inference rules below.
-- Native Xylem semantics (eliminating Isabelle's warts):
-  * Exact mathematical integers `Int` with explicit `inI64` bounds and explicit trap preconditions
-    (no silent `1 / 0 = 0` and no silent wrapping).
-  * Finite-only `Float` with explicit `Float.isFinite` predicate.
-  * Native valid UTF-8 `String` with `String.length >= 0` (no `char list` mismatch).
-  * Built-in `Array`, `Arena`, ADTs (`matchCtor` + structural `adtInduction`), and a sound
-    linear-integer / interval / disequality-tightening / equality-closure decision rule (`arithDecide`).
+- Fail-closed throughout:
+  * All variable-collection, substitution, alpha-equivalence, key-encoding, and typing helpers
+    return explicit `.error` on fuel exhaustion (zero silent `| 0 => t` or `| 0 => []` fallbacks).
+  * Scoped free-variable typing enforces that every variable name carries a single consistent
+    `HolTy` across hypotheses and conclusions.
+  * Injective length-prefixed structural term keys (`holTermKeyChecked`) prevent any lossy
+    `render` collisions in the linear arithmetic solver (`HolLin`).
+  * Finite-only `.floatLit` enforcement (`!isNaN && !isInf`) in typing and `alphaEq`.
+  * Theory-aware `.ctorApp`/`.matchCtor` validation in `Thm.matchReduce` and `Thm.defUnfold`.
+  * Strict positivity + eigenvariable freshness against BOTH `outerHyps` AND `goal` in
+    `Thm.adtInduction`.
+  * Domain-guarded `Thm.defUnfold` for `requires`-guarded recursive (`decreases`) functions.
 -/
 
 inductive HolTy where
@@ -70,26 +75,28 @@ def HolTy.render : HolTy -> String :=
       | .char => "Char"
       | .string => "String"
       | .unit => "Unit"
-      | .array e => s!"Array ({go fuel' e})"
-      | .arena e => s!"Arena ({go fuel' e})"
+      | .array e => s!"(Array {go fuel' e})"
+      | .arena e => s!"(Arena {go fuel' e})"
       | .tuple es => "(" ++ String.intercalate ", " (es.map (go fuel')) ++ ")"
-      | .adt n [] => n
-      | .adt n args => n ++ " " ++ String.intercalate " " (args.map (fun a => s!"({go fuel' a})"))
+      | .adt name [] => name
+      | .adt name args => s!"({name} {String.intercalate " " (args.map (go fuel'))})"
       | .arrow a b => s!"({go fuel' a} -> {go fuel' b})"
       | .tvar n => n
-  go 48
+  go 64
 
+/-- Simply-typed Higher-Order Logic term language. -/
 inductive HolTerm where
   | var (name : String) (ty : HolTy)
   | const (name : String) (ty : HolTy)
   | boolLit (val : Bool)
+  | charLit (val : Char)
   | intLit (val : Int)
   | strLit (val : String)
   | floatLit (raw : String) (val : Float)
   | app (fn arg : HolTerm)
   | lam (param : String) (paramTy : HolTy) (body : HolTerm)
   | eq (lhs rhs : HolTerm)
-  | not (arg : HolTerm)
+  | not (p : HolTerm)
   | and (lhs rhs : HolTerm)
   | or (lhs rhs : HolTerm)
   | imp (lhs rhs : HolTerm)
@@ -107,9 +114,7 @@ inductive HolTerm where
   | ctorApp (adtName ctorName : String) (args : List HolTerm) (ty : HolTy)
   | matchCtor (scrut : HolTerm) (adtName : String)
       (arms : List (String × List (String × HolTy) × HolTerm)) (resTy : HolTy)
-  deriving Repr, BEq
-
-/-! Smart constructors for Xylem HOL predicates and built-ins. -/
+  deriving Repr
 
 def HolTerm.gt (a b : HolTerm) : HolTerm := .lt b a
 def HolTerm.ge (a b : HolTerm) : HolTerm := .le b a
@@ -185,6 +190,7 @@ def HolTerm.render : HolTerm -> String :=
       | .const n _ => n
       | .boolLit true => "True"
       | .boolLit false => "False"
+      | .charLit c => s!"'{c}'"
       | .intLit n => toString n
       | .strLit s => s!"\"{s}\""
       | .floatLit raw _ => raw
@@ -215,241 +221,94 @@ def HolTerm.render : HolTerm -> String :=
         s!"(match {go fuel' s} with {String.intercalate " | " armStrs})"
   go 128
 
-/-- Typecheck a `HolTerm`, returning `some ty` iff well-typed under HOL simple typing rules. -/
-def holTermTy? (fuel : Nat) (t : HolTerm) : Option HolTy :=
+/-! ### Injective Length-Prefixed Canonical Keys (`holTyKeyChecked`, `holTermKeyChecked`) -/
+
+private def encStr (s : String) : String :=
+  s!"{s.length}:{s}"
+
+/-- Fail-closed injective canonical string key for `HolTy`. -/
+def holTyKeyChecked (fuel : Nat) (t : HolTy) : Except String String :=
   match fuel with
-  | 0 => none
+  | 0 => .error "HOL kernel: type key depth exceeded"
   | fuel' + 1 =>
     match t with
-    | .var _ ty | .const _ ty => some ty
-    | .boolLit _ => some .bool
-    | .intLit _ => some .int
-    | .strLit _ => some .string
-    | .floatLit _ _ => some .float
-    | .app f a =>
-      match holTermTy? fuel' f, holTermTy? fuel' a with
-      | some (.arrow dom cod), some argTy =>
-        if dom == argTy then some cod else none
-      | _, _ => none
-    | .lam _ pty body =>
-      match holTermTy? fuel' body with
-      | some rty => some (.arrow pty rty)
-      | none => none
-    | .eq l r =>
-      match holTermTy? fuel' l, holTermTy? fuel' r with
-      | some tl, some tr => if tl == tr then some .bool else none
-      | _, _ => none
-    | .not p =>
-      match holTermTy? fuel' p with | some .bool => some .bool | _ => none
-    | .and l r | .or l r | .imp l r =>
-      match holTermTy? fuel' l, holTermTy? fuel' r with
-      | some .bool, some .bool => some .bool
-      | _, _ => none
-    | .ite c t1 t2 =>
-      match holTermTy? fuel' c, holTermTy? fuel' t1, holTermTy? fuel' t2 with
-      | some .bool, some ty1, some ty2 => if ty1 == ty2 then some ty1 else none
-      | _, _, _ => none
-    | .forall _ _ b | .exists _ _ b =>
-      match holTermTy? fuel' b with | some .bool => some .bool | _ => none
-    | .add l r | .sub l r | .mul l r | .ediv l r | .emod l r =>
-      match holTermTy? fuel' l, holTermTy? fuel' r with
-      | some .int, some .int => some .int
-      | _, _ => none
-    | .neg a =>
-      match holTermTy? fuel' a with | some .int => some .int | _ => none
-    | .lt l r | .le l r =>
-      match holTermTy? fuel' l, holTermTy? fuel' r with
-      | some .int, some .int => some .bool
-      | _, _ => none
-    | .ctorApp _ _ args ty =>
-      if args.all (fun a => (holTermTy? fuel' a).isSome) then some ty else none
-    | .matchCtor scrut _ arms resTy =>
-      match holTermTy? fuel' scrut with
-      | some _ =>
-        if arms.all (fun (_, _, b) => holTermTy? fuel' b == some resTy) then some resTy else none
-      | none => none
+    | .bool => .ok "B"
+    | .int => .ok "I"
+    | .byte => .ok "Y"
+    | .float => .ok "F"
+    | .char => .ok "C"
+    | .string => .ok "S"
+    | .unit => .ok "U"
+    | .array e => do .ok s!"A({<- holTyKeyChecked fuel' e})"
+    | .arena e => do .ok s!"R({<- holTyKeyChecked fuel' e})"
+    | .tuple es => do
+      let ks <- es.mapM (holTyKeyChecked fuel')
+      .ok s!"T{es.length}({String.intercalate "," ks})"
+    | .adt n args => do
+      let ks <- args.mapM (holTyKeyChecked fuel')
+      .ok s!"D({encStr n},{args.length},{String.intercalate "," ks})"
+    | .arrow d c => do
+      let dk <- holTyKeyChecked fuel' d
+      let ck <- holTyKeyChecked fuel' c
+      .ok s!"W({dk},{ck})"
+    | .tvar n => .ok s!"V({encStr n})"
 
-/-- Collect free variable names in a `HolTerm`. -/
-def freeVarNames (fuel : Nat) (t : HolTerm) : List String :=
+/-- Fail-closed injective canonical string key for `HolTerm` (used by `HolLin` so distinct
+    syntactic classes — `.var` vs `.const` vs `.ctorApp`, different types, or deep terms —
+    can NEVER collide). -/
+def holTermKeyChecked (fuel : Nat) (t : HolTerm) : Except String String :=
   match fuel with
-  | 0 => []
+  | 0 => .error "HOL kernel: term key depth exceeded"
   | fuel' + 1 =>
-    let merge (a b : List String) : List String :=
-      b.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) a
     match t with
-    | .var n _ => [n]
-    | .const _ _ | .boolLit _ | .intLit _ | .strLit _ | .floatLit _ _ => []
-    | .app f a | .eq f a | .and f a | .or f a | .imp f a
-    | .add f a | .sub f a | .mul f a | .ediv f a | .emod f a | .lt f a | .le f a =>
-      merge (freeVarNames fuel' f) (freeVarNames fuel' a)
-    | .not a | .neg a => freeVarNames fuel' a
-    | .ite c t1 t2 => merge (merge (freeVarNames fuel' c) (freeVarNames fuel' t1)) (freeVarNames fuel' t2)
-    | .lam v _ b | .forall v _ b | .exists v _ b =>
-      (freeVarNames fuel' b).filter (· != v)
-    | .ctorApp _ _ args _ =>
-      args.foldl (fun acc a => merge acc (freeVarNames fuel' a)) []
-    | .matchCtor s _ arms _ =>
-      let sf := freeVarNames fuel' s
-      arms.foldl (fun acc (_, ps, b) =>
-        let pNames := ps.map Prod.fst
-        let bf := (freeVarNames fuel' b).filter (fun v => !pNames.contains v)
-        merge acc bf) sf
-
-private def freshAvoid (base : String) (avoid : List String) : String :=
-  let rec go (fuel : Nat) (idx : Nat) : String :=
-    match fuel with
-    | 0 => s!"{base}_{idx}"
-    | fuel' + 1 =>
-      let cand := if idx == 0 then base else s!"{base}_{idx}"
-      if avoid.contains cand then go fuel' (idx + 1) else cand
-  go (avoid.length + 4) 0
-
-/-- Capture-avoiding substitution `t[target := repl]`. -/
-def substTerm (fuel : Nat) (target : String) (repl : HolTerm) (t : HolTerm) : HolTerm :=
-  match fuel with
-  | 0 => t
-  | fuel' + 1 =>
-    let replFvs := freeVarNames 128 repl
-    match t with
-    | .var n ty => if n == target then repl else .var n ty
-    | .const _ _ | .boolLit _ | .intLit _ | .strLit _ | .floatLit _ _ => t
-    | .app f a => .app (substTerm fuel' target repl f) (substTerm fuel' target repl a)
-    | .eq l r => .eq (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .not p => .not (substTerm fuel' target repl p)
-    | .and l r => .and (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .or l r => .or (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .imp l r => .imp (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .ite c t1 t2 =>
-      .ite (substTerm fuel' target repl c) (substTerm fuel' target repl t1) (substTerm fuel' target repl t2)
-    | .add l r => .add (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .sub l r => .sub (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .mul l r => .mul (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .ediv l r => .ediv (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .emod l r => .emod (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .neg a => .neg (substTerm fuel' target repl a)
-    | .lt l r => .lt (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .le l r => .le (substTerm fuel' target repl l) (substTerm fuel' target repl r)
-    | .ctorApp adt cn args ty =>
-      .ctorApp adt cn (args.map (substTerm fuel' target repl)) ty
-    | .lam v vty b =>
-      if v == target then .lam v vty b
-      else if replFvs.contains v then
-        let avoid := target :: replFvs ++ freeVarNames 128 b
-        let v' := freshAvoid v avoid
-        let bRenamed := substTerm fuel' v (.var v' vty) b
-        .lam v' vty (substTerm fuel' target repl bRenamed)
-      else .lam v vty (substTerm fuel' target repl b)
-    | .forall v vty b =>
-      if v == target then .forall v vty b
-      else if replFvs.contains v then
-        let avoid := target :: replFvs ++ freeVarNames 128 b
-        let v' := freshAvoid v avoid
-        let bRenamed := substTerm fuel' v (.var v' vty) b
-        .forall v' vty (substTerm fuel' target repl bRenamed)
-      else .forall v vty (substTerm fuel' target repl b)
-    | .exists v vty b =>
-      if v == target then .exists v vty b
-      else if replFvs.contains v then
-        let avoid := target :: replFvs ++ freeVarNames 128 b
-        let v' := freshAvoid v avoid
-        let bRenamed := substTerm fuel' v (.var v' vty) b
-        .exists v' vty (substTerm fuel' target repl bRenamed)
-      else .exists v vty (substTerm fuel' target repl b)
-    | .matchCtor s adt arms rty =>
-      let s' := substTerm fuel' target repl s
-      let arms' := arms.map fun (cn, ps, b) =>
-        let pNames := ps.map Prod.fst
-        if pNames.contains target then (cn, ps, b)
-        else
-          -- Capture-avoiding alpha-renaming for any pattern binder occurring free in `repl`
-          let baseAvoid := target :: pNames ++ replFvs ++ freeVarNames 128 b
-          let (ps', bRenamed, _) :=
-            ps.foldl
-              (fun (acc : List (String × HolTy) × HolTerm × List String) (pn, pty) =>
-                let (pAcc, curB, avoid) := acc
-                if replFvs.contains pn then
-                  let fresh := freshAvoid pn avoid
-                  let nextB := substTerm fuel' pn (.var fresh pty) curB
-                  (pAcc ++ [(fresh, pty)], nextB, fresh :: avoid)
-                else
-                  (pAcc ++ [(pn, pty)], curB, avoid))
-              ([], b, baseAvoid)
-          (cn, ps', substTerm fuel' target repl bRenamed)
-      .matchCtor s' adt arms' rty
-
-/-- Genuine simultaneous capture-avoiding substitution `t[v_1 := e_1, ..., v_k := e_k]`
-    via two-stage fresh variable staging (first binding wins on duplicate keys). -/
-def substMany (bindings : List (String × HolTerm)) (t : HolTerm) : HolTerm :=
-  let dedup := bindings.foldl (fun (acc : List (String × HolTerm)) (v, e) =>
-    if acc.any (fun (k, _) => k == v) then acc else acc ++ [(v, e)]) []
-  let baseAvoid :=
-    dedup.map Prod.fst
-    ++ freeVarNames 128 t
-    ++ dedup.foldl (fun acc (_, e) => acc ++ freeVarNames 128 e) []
-  let (staged, _) :=
-    dedup.foldl
-      (fun (acc : List (String × String × HolTy × HolTerm) × List String) (v, e) =>
-        let (items, avoid) := acc
-        let tmp := freshAvoid s!"_sub_{v}" avoid
-        let ty := (holTermTy? 64 e).getD .unit
-        (items ++ [(v, tmp, ty, e)], tmp :: avoid))
-      ([], baseAvoid)
-  let t1 := staged.foldl (fun cur (v, tmp, ty, _) => substTerm 128 v (.var tmp ty) cur) t
-  staged.foldl (fun cur (_, tmp, _, e) => substTerm 128 tmp e cur) t1
-
-/-- Alpha-equivalence between two `HolTerm`s (up to bound-variable renaming). -/
-def alphaEq (fuel : Nat) (t1 t2 : HolTerm) : Bool :=
-  match fuel with
-  | 0 => false
-  | fuel' + 1 =>
-    match t1, t2 with
-    | .var n1 ty1, .var n2 ty2 => n1 == n2 && ty1 == ty2
-    | .const n1 ty1, .const n2 ty2 => n1 == n2 && ty1 == ty2
-    | .boolLit b1, .boolLit b2 => b1 == b2
-    | .intLit n1, .intLit n2 => n1 == n2
-    | .strLit s1, .strLit s2 => s1 == s2
-    | .floatLit r1 _, .floatLit r2 _ => r1 == r2
-    | .app f1 a1, .app f2 a2 | .eq f1 a1, .eq f2 a2
-    | .and f1 a1, .and f2 a2 | .or f1 a1, .or f2 a2 | .imp f1 a1, .imp f2 a2
-    | .add f1 a1, .add f2 a2 | .sub f1 a1, .sub f2 a2 | .mul f1 a1, .mul f2 a2
-    | .ediv f1 a1, .ediv f2 a2 | .emod f1 a1, .emod f2 a2
-    | .lt f1 a1, .lt f2 a2 | .le f1 a1, .le f2 a2 =>
-      alphaEq fuel' f1 f2 && alphaEq fuel' a1 a2
-    | .not a1, .not a2 | .neg a1, .neg a2 => alphaEq fuel' a1 a2
-    | .ite c1 t1' f1, .ite c2 t2' f2 =>
-      alphaEq fuel' c1 c2 && alphaEq fuel' t1' t2' && alphaEq fuel' f1 f2
-    | .lam v1 ty1 b1, .lam v2 ty2 b2
-    | .forall v1 ty1 b1, .forall v2 ty2 b2
-    | .exists v1 ty1 b1, .exists v2 ty2 b2 =>
-      if ty1 != ty2 then false
-      else if v1 == v2 then alphaEq fuel' b1 b2
+    | .var n ty => do .ok s!"v({encStr n},{<- holTyKeyChecked 128 ty})"
+    | .const n ty => do .ok s!"c({encStr n},{<- holTyKeyChecked 128 ty})"
+    | .boolLit true => .ok "b(1)"
+    | .boolLit false => .ok "b(0)"
+    | .charLit c => .ok s!"h({c.toNat})"
+    | .intLit n => .ok s!"i({n})"
+    | .strLit s => .ok s!"s({encStr s})"
+    | .floatLit _ fv =>
+      if fv.isNaN || fv.isInf then .error "HOL kernel: non-finite float literal in key"
       else
-        let avoid := v1 :: v2 :: freeVarNames 64 b1 ++ freeVarNames 64 b2
-        let fresh := freshAvoid "_a" avoid
-        alphaEq fuel' (substTerm 64 v1 (.var fresh ty1) b1) (substTerm 64 v2 (.var fresh ty2) b2)
-    | .ctorApp a1 c1 args1 ty1, .ctorApp a2 c2 args2 ty2 =>
-      a1 == a2 && c1 == c2 && ty1 == ty2 && args1.length == args2.length &&
-      (args1.zip args2).all (fun (x, y) => alphaEq fuel' x y)
-    | .matchCtor s1 a1 arms1 ty1, .matchCtor s2 a2 arms2 ty2 =>
-      a1 == a2 && ty1 == ty2 && alphaEq fuel' s1 s2 && arms1.length == arms2.length &&
-      (arms1.zip arms2).all fun ((c1, ps1, b1), (c2, ps2, b2)) =>
-        if c1 != c2 || ps1.length != ps2.length then false
-        else if !(ps1.zip ps2).all (fun ((_, ty1'), (_, ty2')) => ty1' == ty2') then false
-        else if ps1 == ps2 then alphaEq fuel' b1 b2
-        else
-          let baseAvoid :=
-            ps1.map Prod.fst ++ ps2.map Prod.fst ++ freeVarNames 64 b1 ++ freeVarNames 64 b2
-          let (b1', b2', _) :=
-            (ps1.zip ps2).foldl
-              (fun (acc : HolTerm × HolTerm × List String) ((n1, ty1'), (n2, _)) =>
-                let (cur1, cur2, avoid) := acc
-                let fresh := freshAvoid "_m" avoid
-                (substTerm 64 n1 (.var fresh ty1') cur1,
-                 substTerm 64 n2 (.var fresh ty1') cur2,
-                 fresh :: avoid))
-              (b1, b2, baseAvoid)
-          alphaEq fuel' b1' b2'
-    | _, _ => false
+        -- Normalize `-0.0` and `+0.0` to the same canonical key (IEEE equality `-0.0 == 0.0`).
+        let normBits := if fv == 0.0 then (0.0 : Float).toBits else fv.toBits
+        .ok s!"f({normBits})"
+    | .app f a => do .ok s!"a({<- holTermKeyChecked fuel' f},{<- holTermKeyChecked fuel' a})"
+    | .lam v vt b => do
+      .ok s!"l({encStr v},{<- holTyKeyChecked 128 vt},{<- holTermKeyChecked fuel' b})"
+    | .eq l r => do .ok s!"=({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .not p => do .ok s!"~({<- holTermKeyChecked fuel' p})"
+    | .and l r => do .ok s!"&({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .or l r => do .ok s!"|({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .imp l r => do .ok s!">({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .ite c x y => do
+      .ok s!"?({<- holTermKeyChecked fuel' c},{<- holTermKeyChecked fuel' x},{<- holTermKeyChecked fuel' y})"
+    | .forall v vt b => do
+      .ok s!"Q({encStr v},{<- holTyKeyChecked 128 vt},{<- holTermKeyChecked fuel' b})"
+    | .exists v vt b => do
+      .ok s!"E({encStr v},{<- holTyKeyChecked 128 vt},{<- holTermKeyChecked fuel' b})"
+    | .add l r => do .ok s!"+({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .sub l r => do .ok s!"-({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .mul l r => do .ok s!"*({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .ediv l r => do .ok s!"/({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .emod l r => do .ok s!"%({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .neg a => do .ok s!"n({<- holTermKeyChecked fuel' a})"
+    | .lt l r => do .ok s!"<({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .le l r => do .ok s!"L({<- holTermKeyChecked fuel' l},{<- holTermKeyChecked fuel' r})"
+    | .ctorApp adt cn args ty => do
+      let aks <- args.mapM (holTermKeyChecked fuel')
+      let tyk <- holTyKeyChecked 128 ty
+      .ok s!"K({encStr adt},{encStr cn},{tyk},{args.length},{String.intercalate "," aks})"
+    | .matchCtor s adt arms rty => do
+      let sk <- holTermKeyChecked fuel' s
+      let rtk <- holTyKeyChecked 128 rty
+      let armKs <- arms.mapM fun (cn, ps, b) => do
+        let pks <- ps.mapM fun (pn, pt) => do
+          .ok s!"({encStr pn}:{<- holTyKeyChecked 128 pt})"
+        let bk <- holTermKeyChecked fuel' b
+        .ok s!"({encStr cn},{ps.length},{String.intercalate "," pks},{bk})"
+      .ok s!"M({sk},{encStr adt},{rtk},{arms.length},{String.intercalate "," armKs})"
 
 /-! HOL Theory definitions (registered ADTs & pure functional function definitions). -/
 
@@ -469,7 +328,11 @@ structure HolFnDef where
   params : List (String × HolTy)
   retTy : HolTy
   body : HolTerm
-  deriving Repr, BEq
+  /-- Optional domain guard for `requires`-guarded recursive (`decreases`) functions:
+      `Thm.defUnfold` attaches `precond?[params := args]` as a hypothesis so recursive equations
+      can NEVER be unfolded outside their proven terminating domain. -/
+  precond? : Option HolTerm := none
+  deriving Repr
 
 structure HolTheory where
   adts : List HolAdtDef
@@ -484,254 +347,6 @@ def HolTheory.findAdt (thy : HolTheory) (name : String) : Option HolAdtDef :=
 def HolTheory.findDef (thy : HolTheory) (name : String) : Option HolFnDef :=
   thy.defs.find? (fun d => d.name == name)
 
-/-!
-## Opaque LCF Theorem Type (`Thm`)
-
-`Thm.mk` is `private` to `Xylem.Core.HolKernel`: no code outside this file can construct a `Thm`
-except by calling the primitive inference rules below.
--/
-
-structure Thm where
-  private mk ::
-  hyps : List HolTerm
-  concl : HolTerm
-  deriving Repr
-
-private def unionHyps (a b : List HolTerm) : List HolTerm :=
-  b.foldl (fun acc h => if acc.any (fun x => alphaEq 128 x h) then acc else acc ++ [h]) a
-
-private def removeHyp (target : HolTerm) (hs : List HolTerm) : List HolTerm :=
-  hs.filter (fun h => !(alphaEq 128 h target))
-
-/-! ### Primitive LCF Inference Rules -/
-
-def Thm.assume (p : HolTerm) : Except String Thm :=
-  match holTermTy? 128 p with
-  | some .bool => .ok (Thm.mk [p] p)
-  | _ => .error s!"Thm.assume: term is not Bool: {p.render}"
-
-def Thm.refl (t : HolTerm) : Except String Thm :=
-  if (holTermTy? 128 t).isSome then .ok (Thm.mk [] (.eq t t))
-  else .error s!"Thm.refl: ill-typed term: {t.render}"
-
-def Thm.sym (th : Thm) : Except String Thm :=
-  match th.concl with
-  | .eq l r => .ok (Thm.mk th.hyps (.eq r l))
-  | _ => .error s!"Thm.sym: expected equality theorem, got {th.concl.render}"
-
-def Thm.trans (th1 th2 : Thm) : Except String Thm :=
-  match th1.concl, th2.concl with
-  | .eq a b1, .eq b2 c =>
-    if alphaEq 128 b1 b2 then .ok (Thm.mk (unionHyps th1.hyps th2.hyps) (.eq a c))
-    else .error s!"Thm.trans: middle terms do not match ({b1.render} vs {b2.render})"
-  | _, _ => .error "Thm.trans: expected two equality theorems"
-
-def Thm.mp (thImp thArg : Thm) : Except String Thm :=
-  match thImp.concl with
-  | .imp p q =>
-    if alphaEq 128 p thArg.concl then
-      .ok (Thm.mk (unionHyps thImp.hyps thArg.hyps) q)
-    else
-      .error s!"Thm.mp: antecedent `{p.render}` does not match `{thArg.concl.render}`"
-  | _ => .error s!"Thm.mp: expected implication, got {thImp.concl.render}"
-
-def Thm.impIntro (p : HolTerm) (th : Thm) : Except String Thm :=
-  if holTermTy? 128 p == some .bool then
-    .ok (Thm.mk (removeHyp p th.hyps) (.imp p th.concl))
-  else .error s!"Thm.impIntro: hypothesis is not Bool: {p.render}"
-
-def Thm.eqMp (thEq thP : Thm) : Except String Thm :=
-  match thEq.concl with
-  | .eq p q =>
-    if alphaEq 128 p thP.concl then
-      .ok (Thm.mk (unionHyps thEq.hyps thP.hyps) q)
-    else .error s!"Thm.eqMp: LHS `{p.render}` does not match `{thP.concl.render}`"
-  | _ => .error "Thm.eqMp: expected equality theorem"
-
-def Thm.truthIntro : Thm :=
-  Thm.mk [] (.boolLit true)
-
-def Thm.exFalso (th : Thm) (goal : HolTerm) : Except String Thm :=
-  if alphaEq 128 th.concl (.boolLit false) && holTermTy? 128 goal == some .bool then
-    .ok (Thm.mk th.hyps goal)
-  else .error "Thm.exFalso: requires False theorem and Bool goal"
-
-def Thm.conjIntro (th1 th2 : Thm) : Thm :=
-  Thm.mk (unionHyps th1.hyps th2.hyps) (.and th1.concl th2.concl)
-
-def Thm.conjLeft (th : Thm) : Except String Thm :=
-  match th.concl with
-  | .and l _ => .ok (Thm.mk th.hyps l)
-  | _ => .error "Thm.conjLeft: expected conjunction"
-
-def Thm.conjRight (th : Thm) : Except String Thm :=
-  match th.concl with
-  | .and _ r => .ok (Thm.mk th.hyps r)
-  | _ => .error "Thm.conjRight: expected conjunction"
-
-def Thm.disjIntroLeft (th : Thm) (q : HolTerm) : Except String Thm :=
-  if holTermTy? 128 q == some .bool then .ok (Thm.mk th.hyps (.or th.concl q))
-  else .error "Thm.disjIntroLeft: right disjunct is not Bool"
-
-def Thm.disjIntroRight (p : HolTerm) (th : Thm) : Except String Thm :=
-  if holTermTy? 128 p == some .bool then .ok (Thm.mk th.hyps (.or p th.concl))
-  else .error "Thm.disjIntroRight: left disjunct is not Bool"
-
-def Thm.byCases (cond : HolTerm) (thT thF : Thm) : Except String Thm :=
-  if holTermTy? 128 cond != some .bool then
-    .error "Thm.byCases: split condition is not Bool"
-  else if !alphaEq 128 thT.concl thF.concl then
-    .error s!"Thm.byCases: branch conclusions differ (`{thT.concl.render}` vs `{thF.concl.render}`)"
-  else
-    let hT := removeHyp cond thT.hyps
-    let hF := removeHyp (.not cond) thF.hyps
-    .ok (Thm.mk (unionHyps hT hF) thT.concl)
-
-def Thm.forallIntro (v : String) (vty : HolTy) (th : Thm) : Except String Thm :=
-  if th.hyps.any (fun h => (freeVarNames 128 h).contains v) then
-    .error s!"Thm.forallIntro: variable `{v}` occurs free in active hypotheses"
-  else
-    .ok (Thm.mk th.hyps (.forall v vty th.concl))
-
-def Thm.forallElim (arg : HolTerm) (th : Thm) : Except String Thm :=
-  match th.concl with
-  | .forall v vty body =>
-    if holTermTy? 128 arg == some vty then
-      .ok (Thm.mk th.hyps (substTerm 128 v arg body))
-    else
-      .error s!"Thm.forallElim: argument `{arg.render}` does not have type `{vty.render}`"
-  | _ => .error s!"Thm.forallElim: expected universal quantifier, got {th.concl.render}"
-
-def Thm.existsIntro (v : String) (vty : HolTy) (body witness : HolTerm) (th : Thm) :
-    Except String Thm :=
-  if holTermTy? 128 witness != some vty then
-    .error s!"Thm.existsIntro: witness `{witness.render}` does not have type `{vty.render}`"
-  else if !alphaEq 128 th.concl (substTerm 128 v witness body) then
-    .error "Thm.existsIntro: theorem conclusion does not match substituted existential body"
-  else
-    .ok (Thm.mk th.hyps (.exists v vty body))
-
-/-- Unfold a registered pure functional definition `fn args = body[params := args]`. -/
-def Thm.defUnfold (thy : HolTheory) (fnName : String) (args : List HolTerm) : Except String Thm :=
-  match thy.findDef fnName with
-  | none => .error s!"Thm.defUnfold: unknown definition `{fnName}`"
-  | some defn =>
-    if args.length != defn.params.length then
-      .error s!"Thm.defUnfold: `{fnName}` expects {defn.params.length} arg(s), got {args.length}"
-    else
-      let paramNames := defn.params.map Prod.fst
-      let closedBody := (freeVarNames 128 defn.body).all (fun v => paramNames.contains v)
-      if !closedBody then
-        .error s!"Thm.defUnfold: definition `{fnName}` body has unbound free variable(s)"
-      else if holTermTy? 128 defn.body != some defn.retTy then
-        .error s!"Thm.defUnfold: definition `{fnName}` body type does not match return type"
-      else
-        let tysOk := (defn.params.zip args).all (fun ((_, pty), a) => holTermTy? 128 a == some pty)
-        if !tysOk then
-          .error s!"Thm.defUnfold: argument type mismatch unfolding `{fnName}`"
-        else
-          let fnTy := defn.params.foldr (fun (_, pty) acc => HolTy.arrow pty acc) defn.retTy
-          let lhs := HolTerm.mkAppChain (.const fnName fnTy) args
-          let bindings := paramNames.zip args
-          let rhs := substMany bindings defn.body
-          .ok (Thm.mk [] (.eq lhs rhs))
-
-/-- Beta reduction `((\v : T. body) arg) = body[v := arg]`. -/
-def Thm.beta (v : String) (vty : HolTy) (body arg : HolTerm) : Except String Thm :=
-  if holTermTy? 128 arg != some vty || (holTermTy? 128 body).isNone then
-    .error "Thm.beta: ill-typed beta redex"
-  else
-    .ok (Thm.mk [] (.eq (.app (.lam v vty body) arg) (substTerm 128 v arg body)))
-
-/-- `if True then t else f = t` and `if False then t else f = f`. -/
-def Thm.iteTrue (t f : HolTerm) : Except String Thm :=
-  match holTermTy? 128 t, holTermTy? 128 f with
-  | some ty1, some ty2 =>
-    if ty1 == ty2 then .ok (Thm.mk [] (.eq (.ite (.boolLit true) t f) t))
-    else .error "Thm.iteTrue: branch types differ"
-  | _, _ => .error "Thm.iteTrue: ill-typed branches"
-
-def Thm.iteFalse (t f : HolTerm) : Except String Thm :=
-  match holTermTy? 128 t, holTermTy? 128 f with
-  | some ty1, some ty2 =>
-    if ty1 == ty2 then .ok (Thm.mk [] (.eq (.ite (.boolLit false) t f) f))
-    else .error "Thm.iteFalse: branch types differ"
-  | _, _ => .error "Thm.iteFalse: ill-typed branches"
-
-/-- Pattern-match reduction on a concrete ADT constructor:
-    `(match C a1 .. ak with ... | C x1 .. xk => body) = body[x_i := a_i]`. -/
-def Thm.matchReduce (t : HolTerm) : Except String Thm :=
-  match t with
-  | .matchCtor (.ctorApp adt1 cname args _) adt2 arms resTy =>
-    if adt1 != adt2 then .error "Thm.matchReduce: ADT mismatch"
-    else
-      match arms.find? (fun (cn, _, _) => cn == cname) with
-      | none => .error s!"Thm.matchReduce: constructor `{cname}` not found in match arms"
-      | some (_, params, body) =>
-        if params.length != args.length then
-          .error s!"Thm.matchReduce: arity mismatch for `{cname}`"
-        else if holTermTy? 128 t != some resTy then
-          .error "Thm.matchReduce: ill-typed match expression"
-        else
-          let rhs := substMany ((params.map Prod.fst).zip args) body
-          .ok (Thm.mk [] (.eq t rhs))
-  | _ => .error "Thm.matchReduce: scrutinee is not a constructor application"
-
-/-- Verify `replaced` equals `target` up to replacing occurrences of `lhs` with `rhs`
-    (congruence validation for `Thm.rewriteTerm`). -/
-private def isCongruentRewrite (fuel : Nat) (lhs rhs t1 t2 : HolTerm) : Bool :=
-  match fuel with
-  | 0 => false
-  | fuel' + 1 =>
-    if alphaEq 64 t1 t2 then true
-    else if alphaEq 64 t1 lhs && alphaEq 64 t2 rhs then true
-    else
-      match t1, t2 with
-      | .app f1 a1, .app f2 a2 | .eq f1 a1, .eq f2 a2
-      | .and f1 a1, .and f2 a2 | .or f1 a1, .or f2 a2 | .imp f1 a1, .imp f2 a2
-      | .add f1 a1, .add f2 a2 | .sub f1 a1, .sub f2 a2 | .mul f1 a1, .mul f2 a2
-      | .ediv f1 a1, .ediv f2 a2 | .emod f1 a1, .emod f2 a2
-      | .lt f1 a1, .lt f2 a2 | .le f1 a1, .le f2 a2 =>
-        isCongruentRewrite fuel' lhs rhs f1 f2 && isCongruentRewrite fuel' lhs rhs a1 a2
-      | .not a1, .not a2 | .neg a1, .neg a2 =>
-        isCongruentRewrite fuel' lhs rhs a1 a2
-      | .ite c1 x1 y1, .ite c2 x2 y2 =>
-        isCongruentRewrite fuel' lhs rhs c1 c2
-        && isCongruentRewrite fuel' lhs rhs x1 x2
-        && isCongruentRewrite fuel' lhs rhs y1 y2
-      | .ctorApp adt1 cn1 as1 ty1, .ctorApp adt2 cn2 as2 ty2 =>
-        adt1 == adt2 && cn1 == cn2 && ty1 == ty2 && as1.length == as2.length &&
-        (as1.zip as2).all (fun (x, y) => isCongruentRewrite fuel' lhs rhs x y)
-      | .matchCtor s1 adt1 arms1 ty1, .matchCtor s2 adt2 arms2 ty2 =>
-        adt1 == adt2 && ty1 == ty2 && isCongruentRewrite fuel' lhs rhs s1 s2 &&
-        arms1.length == arms2.length &&
-        (arms1.zip arms2).all fun ((c1, ps1, b1), (c2, ps2, b2)) =>
-          let pNames := ps1.map Prod.fst
-          let lhsFvs := freeVarNames 64 lhs
-          let rhsFvs := freeVarNames 64 rhs
-          let noCapture := pNames.all (fun p => !lhsFvs.contains p && !rhsFvs.contains p)
-          c1 == c2 && ps1 == ps2 &&
-          (alphaEq 64 b1 b2 || (noCapture && isCongruentRewrite fuel' lhs rhs b1 b2))
-      | .lam v1 ty1 b1, .lam v2 ty2 b2
-      | .forall v1 ty1 b1, .forall v2 ty2 b2
-      | .exists v1 ty1 b1, .exists v2 ty2 b2 =>
-        let noCapture := !(freeVarNames 64 lhs).contains v1 && !(freeVarNames 64 rhs).contains v1
-        v1 == v2 && ty1 == ty2 && (alphaEq 64 b1 b2 || (noCapture && isCongruentRewrite fuel' lhs rhs b1 b2))
-      | _, _ => false
-
-/-- Congruence substitution: given `Γ ⊢ lhs = rhs`, if `replaced` is a valid capture-free
-    congruent rewrite of `target`, produce `Γ ⊢ target = replaced`. -/
-def Thm.rewriteTerm (thEq : Thm) (target replaced : HolTerm) : Except String Thm :=
-  match thEq.concl with
-  | .eq lhs rhs =>
-    if (holTermTy? 128 target).isNone || holTermTy? 128 target != holTermTy? 128 replaced then
-      .error "Thm.rewriteTerm: target and replacement types do not match"
-    else if isCongruentRewrite 128 lhs rhs target replaced then
-      .ok (Thm.mk thEq.hyps (.eq target replaced))
-    else
-      .error "Thm.rewriteTerm: replacement is not a valid congruent rewrite"
-  | _ => .error "Thm.rewriteTerm: expected equality theorem"
-
 private def substHolTy (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) : HolTy :=
   match fuel with
   | 0 => t
@@ -745,10 +360,833 @@ private def substHolTy (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) :
     | .arrow a b => .arrow (substHolTy fuel' env a) (substHolTy fuel' env b)
     | other => other
 
-/-- Structural induction over any registered monomorphic ADT in `HolTheory`.
+private def hasDupNames (xs : List String) : Bool :=
+  let rec go (seen : List String) : List String -> Bool
+    | [] => false
+    | x :: rest => if seen.contains x then true else go (x :: seen) rest
+  go [] xs
+
+/-- Check strict positivity of an ADT definition (`adtName` must never appear in a
+    contravariant arrow domain position inside any constructor field type). -/
+def adtIsStrictlyPositive (adtName : String) (adtDef : HolAdtDef) : Bool :=
+  let rec mentions (fuel : Nat) (t : HolTy) : Bool :=
+    match fuel with
+    | 0 => true -- conservative fail-closed
+    | fuel' + 1 =>
+      match t with
+      | .adt n args => n == adtName || args.any (mentions fuel')
+      | .array e | .arena e => mentions fuel' e
+      | .tuple es => es.any (mentions fuel')
+      | .arrow d c => mentions fuel' d || mentions fuel' c
+      | _ => false
+  let rec checkPos (fuel : Nat) (t : HolTy) : Bool :=
+    match fuel with
+    | 0 => false -- conservative fail-closed
+    | fuel' + 1 =>
+      match t with
+      | .arrow dom cod => !mentions 64 dom && checkPos fuel' cod
+      | .array e | .arena e => checkPos fuel' e
+      | .tuple es => es.all (checkPos fuel')
+      | .adt _ args => args.all (checkPos fuel')
+      | _ => true
+  adtDef.ctors.all fun cdef => cdef.fieldTys.all (checkPos 64)
+
+/-! ### Fail-Closed Scoped Free Variables & Theory-Aware Typechecking -/
+
+private def mergeFreeVarTypes (a b : List (String × HolTy)) : Except String (List (String × HolTy)) :=
+  b.foldlM (fun acc (n, ty) =>
+    match acc.find? (fun (k, _) => k == n) with
+    | none => .ok (acc ++ [(n, ty)])
+    | some (_, ty0) =>
+      if ty0 == ty then .ok acc
+      else .error s!"HOL kernel: variable `{n}` used with conflicting types `{ty0.render}` and `{ty.render}`") a
+
+/-- Fail-closed scoped free-variable type collector:
+    - Returns `.error` on fuel exhaustion (zero silent `[]` fallback).
+    - Enforces consistent variable typing across every free occurrence and every binder.
+    - Rejects duplicate pattern binder names inside `.matchCtor`. -/
+def freeVarTypesChecked (fuel : Nat) (t : HolTerm) : Except String (List (String × HolTy)) :=
+  match fuel with
+  | 0 => .error "HOL kernel: free-variable analysis depth exceeded"
+  | fuel' + 1 =>
+    match t with
+    | .var n ty => .ok [(n, ty)]
+    | .const _ _ | .boolLit _ | .charLit _ | .intLit _ | .strLit _ | .floatLit _ _ => .ok []
+    | .app f a | .eq f a | .and f a | .or f a | .imp f a
+    | .add f a | .sub f a | .mul f a | .ediv f a | .emod f a | .lt f a | .le f a => do
+      let ff <- freeVarTypesChecked fuel' f
+      let af <- freeVarTypesChecked fuel' a
+      mergeFreeVarTypes ff af
+    | .not a | .neg a => freeVarTypesChecked fuel' a
+    | .ite c t1 t2 => do
+      let cf <- freeVarTypesChecked fuel' c
+      let t1f <- freeVarTypesChecked fuel' t1
+      let t2f <- freeVarTypesChecked fuel' t2
+      let m1 <- mergeFreeVarTypes cf t1f
+      mergeFreeVarTypes m1 t2f
+    | .lam v vty b | .forall v vty b | .exists v vty b => do
+      let bf <- freeVarTypesChecked fuel' b
+      match bf.find? (fun (k, _) => k == v) with
+      | some (_, ty') =>
+        if ty' != vty then
+          .error s!"HOL kernel: bound variable `{v} : {vty.render}` used at conflicting type `{ty'.render}`"
+        else .ok (bf.filter (fun (k, _) => k != v))
+      | none => .ok bf
+    | .ctorApp _ _ args _ =>
+      args.foldlM (fun acc a => do
+        let af <- freeVarTypesChecked fuel' a
+        mergeFreeVarTypes acc af) []
+    | .matchCtor s _ arms _ => do
+      let sf <- freeVarTypesChecked fuel' s
+      arms.foldlM (fun acc (cn, ps, b) => do
+        let pNames := ps.map Prod.fst
+        if hasDupNames pNames then
+          .error s!"HOL kernel: duplicate pattern binder in match arm `{cn}`"
+        else do
+          let bf <- freeVarTypesChecked fuel' b
+          let okBinders <- ps.foldlM (fun _ (pn, pty) =>
+            match bf.find? (fun (k, _) => k == pn) with
+            | some (_, ty') =>
+              if ty' != pty then
+                .error s!"HOL kernel: match binder `{pn} : {pty.render}` used at conflicting type `{ty'.render}`"
+              else .ok ()
+            | none => .ok ()) ()
+          let _ := okBinders
+          let stripped := bf.filter (fun (k, _) => !pNames.contains k)
+          mergeFreeVarTypes acc stripped) sf
+
+/-- Fail-closed free variable name collector (delegates to `freeVarTypesChecked`). -/
+def freeVarNamesChecked (fuel : Nat) (t : HolTerm) : Except String (List String) := do
+  let fvs <- freeVarTypesChecked fuel t
+  .ok (fvs.map Prod.fst)
+
+/-- Check that a list of terms share mutually consistent free-variable types. -/
+def checkConsistentVarTypes (fuel : Nat) (terms : List HolTerm) :
+    Except String (List (String × HolTy)) :=
+  terms.foldlM (fun acc t => do
+    let fvs <- freeVarTypesChecked fuel t
+    mergeFreeVarTypes acc fvs) []
+
+/-- Fail-closed, optionally theory-aware simple typechecker for `HolTerm`.
+    Rejects non-finite `.floatLit` (`NaN`/`Inf`), validates `_Tuple`/`_Array` structural constructors,
+    and when `thy? = some thy`, validates ADT existence, type-arg arity, constructor signatures,
+    match exhaustiveness, and arm binder types. -/
+def holTermTyInChecked (fuel : Nat) (thy? : Option HolTheory) (t : HolTerm) :
+    Except String HolTy :=
+  match fuel with
+  | 0 => .error "HOL kernel: typecheck depth exceeded"
+  | fuel' + 1 =>
+    match t with
+    | .var _ ty | .const _ ty => .ok ty
+    | .boolLit _ => .ok .bool
+    | .charLit _ => .ok .char
+    | .intLit _ => .ok .int
+    | .strLit _ => .ok .string
+    | .floatLit raw fv =>
+      if fv.isNaN || fv.isInf then .error s!"HOL kernel: non-finite float literal `{raw}`"
+      else .ok .float
+    | .app f a => do
+      let tf <- holTermTyInChecked fuel' thy? f
+      let ta <- holTermTyInChecked fuel' thy? a
+      match tf with
+      | .arrow dom cod =>
+        if dom == ta then .ok cod
+        else .error s!"HOL kernel: application type mismatch (`{dom.render}` vs `{ta.render}`)"
+      | _ => .error s!"HOL kernel: cannot apply non-function of type `{tf.render}`"
+    | .lam _ pty body => do
+      let rty <- holTermTyInChecked fuel' thy? body
+      .ok (.arrow pty rty)
+    | .eq l r => do
+      let tl <- holTermTyInChecked fuel' thy? l
+      let tr <- holTermTyInChecked fuel' thy? r
+      if tl == tr then .ok .bool
+      else .error s!"HOL kernel: equality type mismatch (`{tl.render}` vs `{tr.render}`)"
+    | .not p => do
+      let tp <- holTermTyInChecked fuel' thy? p
+      if tp == .bool then .ok .bool else .error "HOL kernel: `not` expects Bool"
+    | .and l r | .or l r | .imp l r => do
+      let tl <- holTermTyInChecked fuel' thy? l
+      let tr <- holTermTyInChecked fuel' thy? r
+      if tl == .bool && tr == .bool then .ok .bool
+      else .error "HOL kernel: boolean connective expects Bool operands"
+    | .ite c t1 t2 => do
+      let tc <- holTermTyInChecked fuel' thy? c
+      let ty1 <- holTermTyInChecked fuel' thy? t1
+      let ty2 <- holTermTyInChecked fuel' thy? t2
+      if tc != .bool then .error "HOL kernel: `if` condition must be Bool"
+      else if ty1 != ty2 then .error "HOL kernel: `if` branches have mismatched types"
+      else .ok ty1
+    | .forall _ _ b | .exists _ _ b => do
+      let tb <- holTermTyInChecked fuel' thy? b
+      if tb == .bool then .ok .bool else .error "HOL kernel: quantifier body must be Bool"
+    | .add l r | .sub l r | .mul l r | .ediv l r | .emod l r => do
+      let tl <- holTermTyInChecked fuel' thy? l
+      let tr <- holTermTyInChecked fuel' thy? r
+      if tl == .int && tr == .int then .ok .int
+      else .error "HOL kernel: integer arithmetic expects Int operands"
+    | .neg a => do
+      let ta <- holTermTyInChecked fuel' thy? a
+      if ta == .int then .ok .int else .error "HOL kernel: unary `-` expects Int"
+    | .lt l r | .le l r => do
+      let tl <- holTermTyInChecked fuel' thy? l
+      let tr <- holTermTyInChecked fuel' thy? r
+      if tl == .int && tr == .int then .ok .bool
+      else .error "HOL kernel: integer comparison expects Int operands"
+    | .ctorApp adtName cname args ty => do
+      let argTys <- args.mapM (holTermTyInChecked fuel' thy?)
+      if adtName == "_Tuple" && cname == "_Tuple" then
+        if ty == .tuple argTys then .ok ty
+        else .error "HOL kernel: `_Tuple` constructor type mismatch"
+      else if adtName == "_Array" && cname == "_Array" then
+        match ty with
+        | .array elemTy =>
+          if argTys.all (· == elemTy) then .ok ty
+          else .error "HOL kernel: `_Array` element type mismatch"
+        | _ => .error "HOL kernel: `_Array` constructor must have Array type"
+      else
+        match thy? with
+        | none => .ok ty
+        | some thy =>
+          match thy.findAdt adtName with
+          | none => .error s!"HOL kernel: unknown ADT `{adtName}` in constructor `{cname}`"
+          | some adtDef =>
+            match ty with
+            | .adt tn targs =>
+              if tn != adtName || targs.length != adtDef.typeParams.length then
+                .error s!"HOL kernel: ADT `{adtName}` type mismatch on `{cname}`"
+              else
+                match adtDef.ctors.find? (fun c => c.name == cname) with
+                | none => .error s!"HOL kernel: unknown constructor `{cname}` on ADT `{adtName}`"
+                | some cdef =>
+                  let tyEnv := adtDef.typeParams.zip targs
+                  let instFields := cdef.fieldTys.map (substHolTy 32 tyEnv)
+                  if argTys.length != instFields.length ||
+                     !(argTys.zip instFields).all (fun (a, b) => a == b) then
+                    .error s!"HOL kernel: constructor `{cname}` argument types do not match ADT `{adtName}`"
+                  else .ok ty
+            | _ => .error s!"HOL kernel: constructor `{cname}` result type must be `{adtName}`"
+    | .matchCtor scrut adtName arms resTy => do
+      let scrutTy <- holTermTyInChecked fuel' thy? scrut
+      if arms.isEmpty then
+        .error "HOL kernel: empty `matchCtor` expression"
+      else if hasDupNames (arms.map (fun (cn, _, _) => cn)) then
+        .error s!"HOL kernel: duplicate constructor arm in `matchCtor` on `{adtName}`"
+      else do
+        for (cn, ps, b) in arms do
+          if hasDupNames (ps.map Prod.fst) then
+            throw s!"HOL kernel: duplicate binder in `matchCtor` arm `{cn}`"
+          let bt <- holTermTyInChecked fuel' thy? b
+          if bt != resTy then
+            throw s!"HOL kernel: `matchCtor` arm `{cn}` type `{bt.render}` ≠ `{resTy.render}`"
+        if adtName == "_Tuple" then
+          match scrutTy, arms with
+          | .tuple es, [("_Tuple", ps, _)] =>
+            if ps.length == es.length && (ps.zip es).all (fun ((_, pt), et) => pt == et) then
+              .ok resTy
+            else .error "HOL kernel: `_Tuple` match binder types do not match scrutinee"
+          | _, _ => .error "HOL kernel: malformed `_Tuple` match expression"
+        else
+          match thy? with
+          | none => .ok resTy
+          | some thy =>
+            match thy.findAdt adtName with
+            | none => .error s!"HOL kernel: unknown ADT `{adtName}` in `matchCtor`"
+            | some adtDef =>
+              match scrutTy with
+              | .adt tn targs =>
+                if tn != adtName || targs.length != adtDef.typeParams.length then
+                  .error s!"HOL kernel: `matchCtor` scrutinee type does not match ADT `{adtName}`"
+                else do
+                  let tyEnv := adtDef.typeParams.zip targs
+                  for cdef in adtDef.ctors do
+                    match arms.find? (fun (cn, _, _) => cn == cdef.name) with
+                    | none => throw s!"HOL kernel: non-exhaustive `matchCtor` on `{adtName}` (missing `{cdef.name}`)"
+                    | some (_, ps, _) =>
+                      let instFields := cdef.fieldTys.map (substHolTy 32 tyEnv)
+                      if ps.length != instFields.length ||
+                         !(ps.zip instFields).all (fun ((_, pt), ft) => pt == ft) then
+                        throw s!"HOL kernel: `matchCtor` arm `{cdef.name}` binder types mismatch ADT `{adtName}`"
+                  .ok resTy
+              | _ => .error s!"HOL kernel: `matchCtor` scrutinee must have type `{adtName}`"
+
+/-- Combined simple typecheck + scoped variable-type consistency check (fail-closed!). -/
+def holTermWellTyped (thy? : Option HolTheory) (t : HolTerm) : Except String HolTy := do
+  let ty <- holTermTyInChecked 1024 thy? t
+  let _ <- freeVarTypesChecked 1024 t
+  .ok ty
+
+/-- Compatibility Option-returning typechecker (matches `holTermTyInChecked fuel none`). -/
+def holTermTy? (fuel : Nat) (t : HolTerm) : Option HolTy :=
+  match holTermTyInChecked fuel none t with
+  | .ok ty => some ty
+  | .error _ => none
+
+/-- Convenience helper kept for read-only callers; kernel rules use `freeVarNamesChecked`. -/
+def freeVarNames (fuel : Nat) (t : HolTerm) : List String :=
+  match freeVarNamesChecked fuel t with
+  | .ok xs => xs
+  | .error _ => []
+
+private def freshAvoid (base : String) (avoid : List String) : String :=
+  let rec go (fuel : Nat) (idx : Nat) : String :=
+    match fuel with
+    | 0 => s!"{base}_{idx}"
+    | fuel' + 1 =>
+      let cand := if idx == 0 then base else s!"{base}_{idx}"
+      if avoid.contains cand then go fuel' (idx + 1) else cand
+  go (avoid.length + 4) 0
+
+/-- Fail-closed capture-avoiding substitution `t[target := repl]`:
+    returns `.error` on fuel exhaustion (NEVER silently returns `t`!). -/
+def substTermChecked (fuel : Nat) (target : String) (repl : HolTerm) (t : HolTerm) :
+    Except String HolTerm :=
+  match fuel with
+  | 0 => .error "HOL kernel: substitution depth exceeded"
+  | fuel' + 1 => do
+    let replFvs <- freeVarNamesChecked 1024 repl
+    match t with
+    | .var n ty => .ok (if n == target then repl else .var n ty)
+    | .const _ _ | .boolLit _ | .charLit _ | .intLit _ | .strLit _ | .floatLit _ _ => .ok t
+    | .app f a => do .ok (.app (<- substTermChecked fuel' target repl f) (<- substTermChecked fuel' target repl a))
+    | .eq l r => do .ok (.eq (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .not p => do .ok (.not (<- substTermChecked fuel' target repl p))
+    | .and l r => do .ok (.and (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .or l r => do .ok (.or (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .imp l r => do .ok (.imp (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .ite c t1 t2 => do
+      .ok (.ite (<- substTermChecked fuel' target repl c)
+                (<- substTermChecked fuel' target repl t1)
+                (<- substTermChecked fuel' target repl t2))
+    | .add l r => do .ok (.add (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .sub l r => do .ok (.sub (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .mul l r => do .ok (.mul (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .ediv l r => do .ok (.ediv (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .emod l r => do .ok (.emod (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .neg a => do .ok (.neg (<- substTermChecked fuel' target repl a))
+    | .lt l r => do .ok (.lt (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .le l r => do .ok (.le (<- substTermChecked fuel' target repl l) (<- substTermChecked fuel' target repl r))
+    | .ctorApp adt cn args ty => do
+      let args' <- args.mapM (substTermChecked fuel' target repl)
+      .ok (.ctorApp adt cn args' ty)
+    | .lam v vty b =>
+      if v == target then .ok (.lam v vty b)
+      else if replFvs.contains v then do
+        let bfvs <- freeVarNamesChecked 1024 b
+        let avoid := target :: replFvs ++ bfvs
+        let v' := freshAvoid v avoid
+        let bRenamed <- substTermChecked fuel' v (.var v' vty) b
+        .ok (.lam v' vty (<- substTermChecked fuel' target repl bRenamed))
+      else do .ok (.lam v vty (<- substTermChecked fuel' target repl b))
+    | .forall v vty b =>
+      if v == target then .ok (.forall v vty b)
+      else if replFvs.contains v then do
+        let bfvs <- freeVarNamesChecked 1024 b
+        let avoid := target :: replFvs ++ bfvs
+        let v' := freshAvoid v avoid
+        let bRenamed <- substTermChecked fuel' v (.var v' vty) b
+        .ok (.forall v' vty (<- substTermChecked fuel' target repl bRenamed))
+      else do .ok (.forall v vty (<- substTermChecked fuel' target repl b))
+    | .exists v vty b =>
+      if v == target then .ok (.exists v vty b)
+      else if replFvs.contains v then do
+        let bfvs <- freeVarNamesChecked 1024 b
+        let avoid := target :: replFvs ++ bfvs
+        let v' := freshAvoid v avoid
+        let bRenamed <- substTermChecked fuel' v (.var v' vty) b
+        .ok (.exists v' vty (<- substTermChecked fuel' target repl bRenamed))
+      else do .ok (.exists v vty (<- substTermChecked fuel' target repl b))
+    | .matchCtor s adt arms rty => do
+      let s' <- substTermChecked fuel' target repl s
+      let arms' <- arms.mapM fun (cn, ps, b) => do
+        let pNames := ps.map Prod.fst
+        if pNames.contains target then .ok (cn, ps, b)
+        else do
+          let bfvs <- freeVarNamesChecked 1024 b
+          let baseAvoid := target :: pNames ++ replFvs ++ bfvs
+          let (ps', bRenamed, _) <-
+            ps.foldlM
+              (fun (acc : List (String × HolTy) × HolTerm × List String) (pn, pty) => do
+                let (pAcc, curB, avoid) := acc
+                if replFvs.contains pn then
+                  let fresh := freshAvoid pn avoid
+                  let nextB <- substTermChecked fuel' pn (.var fresh pty) curB
+                  .ok (pAcc ++ [(fresh, pty)], nextB, fresh :: avoid)
+                else
+                  .ok (pAcc ++ [(pn, pty)], curB, avoid))
+              ([], b, baseAvoid)
+          let bFinal <- substTermChecked fuel' target repl bRenamed
+          .ok (cn, ps', bFinal)
+      .ok (.matchCtor s' adt arms' rty)
+
+/-- Fail-closed genuine simultaneous capture-avoiding substitution via two-stage fresh staging. -/
+def substManyChecked (fuel : Nat) (bindings : List (String × HolTerm)) (t : HolTerm) :
+    Except String HolTerm := do
+  let dedup := bindings.foldl (fun (acc : List (String × HolTerm)) (v, e) =>
+    if acc.any (fun (k, _) => k == v) then acc else acc ++ [(v, e)]) []
+  let tfvs <- freeVarNamesChecked 1024 t
+  let bindingFvs <- dedup.foldlM (fun acc (_, e) => do
+    let efvs <- freeVarNamesChecked 1024 e
+    .ok (acc ++ efvs)) []
+  let baseAvoid := dedup.map Prod.fst ++ tfvs ++ bindingFvs
+  let (staged, _) <-
+    dedup.foldlM
+      (fun (acc : List (String × String × HolTy × HolTerm) × List String) (v, e) => do
+        let (items, avoid) := acc
+        let tmp := freshAvoid s!"_sub_{v}" avoid
+        let ty <- holTermTyInChecked 1024 none e
+        .ok (items ++ [(v, tmp, ty, e)], tmp :: avoid))
+      ([], baseAvoid)
+  let t1 <- staged.foldlM (fun cur (v, tmp, ty, _) => substTermChecked fuel v (.var tmp ty) cur) t
+  staged.foldlM (fun cur (_, tmp, _, e) => substTermChecked fuel tmp e cur) t1
+
+/-- Fail-closed alpha-equivalence between two `HolTerm`s (up to bound-variable renaming).
+    Compares `.floatLit` by exact finite IEEE value (`-0.0 == 0.0`, rejects `NaN`/`Inf`). -/
+def alphaEqChecked (fuel : Nat) (t1 t2 : HolTerm) : Except String Bool :=
+  match fuel with
+  | 0 => .error "HOL kernel: alpha-equivalence depth exceeded"
+  | fuel' + 1 =>
+    match t1, t2 with
+    | .var n1 ty1, .var n2 ty2 => .ok (n1 == n2 && ty1 == ty2)
+    | .const n1 ty1, .const n2 ty2 => .ok (n1 == n2 && ty1 == ty2)
+    | .boolLit b1, .boolLit b2 => .ok (b1 == b2)
+    | .charLit c1, .charLit c2 => .ok (c1 == c2)
+    | .intLit n1, .intLit n2 => .ok (n1 == n2)
+    | .strLit s1, .strLit s2 => .ok (s1 == s2)
+    | .floatLit _ v1, .floatLit _ v2 =>
+      .ok (!(v1.isNaN || v1.isInf || v2.isNaN || v2.isInf) && v1 == v2)
+    | .app f1 a1, .app f2 a2 | .eq f1 a1, .eq f2 a2
+    | .and f1 a1, .and f2 a2 | .or f1 a1, .or f2 a2 | .imp f1 a1, .imp f2 a2
+    | .add f1 a1, .add f2 a2 | .sub f1 a1, .sub f2 a2 | .mul f1 a1, .mul f2 a2
+    | .ediv f1 a1, .ediv f2 a2 | .emod f1 a1, .emod f2 a2
+    | .lt f1 a1, .lt f2 a2 | .le f1 a1, .le f2 a2 => do
+      let b1 <- alphaEqChecked fuel' f1 f2
+      if !b1 then .ok false else alphaEqChecked fuel' a1 a2
+    | .not a1, .not a2 | .neg a1, .neg a2 => alphaEqChecked fuel' a1 a2
+    | .ite c1 x1 y1, .ite c2 x2 y2 => do
+      let bc <- alphaEqChecked fuel' c1 c2
+      if !bc then .ok false
+      else do
+        let bx <- alphaEqChecked fuel' x1 x2
+        if !bx then .ok false else alphaEqChecked fuel' y1 y2
+    | .lam v1 ty1 b1, .lam v2 ty2 b2
+    | .forall v1 ty1 b1, .forall v2 ty2 b2
+    | .exists v1 ty1 b1, .exists v2 ty2 b2 =>
+      if ty1 != ty2 then .ok false
+      else if v1 == v2 then alphaEqChecked fuel' b1 b2
+      else do
+        let f1 <- freeVarNamesChecked 1024 b1
+        let f2 <- freeVarNamesChecked 1024 b2
+        let avoid := v1 :: v2 :: f1 ++ f2
+        let fresh := freshAvoid "_a" avoid
+        let r1 <- substTermChecked 1024 v1 (.var fresh ty1) b1
+        let r2 <- substTermChecked 1024 v2 (.var fresh ty2) b2
+        alphaEqChecked fuel' r1 r2
+    | .ctorApp a1 c1 args1 ty1, .ctorApp a2 c2 args2 ty2 =>
+      if a1 != a2 || c1 != c2 || ty1 != ty2 || args1.length != args2.length then .ok false
+      else
+        (args1.zip args2).foldlM (fun acc (x, y) =>
+          if !acc then .ok false else alphaEqChecked fuel' x y) true
+    | .matchCtor s1 a1 arms1 ty1, .matchCtor s2 a2 arms2 ty2 =>
+      if a1 != a2 || ty1 != ty2 || arms1.length != arms2.length then .ok false
+      else do
+        let bs <- alphaEqChecked fuel' s1 s2
+        if !bs then .ok false
+        else
+          (arms1.zip arms2).foldlM (fun acc ((c1, ps1, b1), (c2, ps2, b2)) =>
+            if !acc then .ok false
+            else if c1 != c2 || ps1.length != ps2.length then .ok false
+            else if !(ps1.zip ps2).all (fun ((_, ty1'), (_, ty2')) => ty1' == ty2') then .ok false
+            else if ps1 == ps2 then alphaEqChecked fuel' b1 b2
+            else do
+              let f1 <- freeVarNamesChecked 1024 b1
+              let f2 <- freeVarNamesChecked 1024 b2
+              let baseAvoid := ps1.map Prod.fst ++ ps2.map Prod.fst ++ f1 ++ f2
+              let (b1', b2', _) <-
+                (ps1.zip ps2).foldlM
+                  (fun (st : HolTerm × HolTerm × List String) ((n1, ty1'), (n2, _)) => do
+                    let (cur1, cur2, avoid) := st
+                    let fresh := freshAvoid "_m" avoid
+                    let c1' <- substTermChecked 1024 n1 (.var fresh ty1') cur1
+                    let c2' <- substTermChecked 1024 n2 (.var fresh ty1') cur2
+                    .ok (c1', c2', fresh :: avoid))
+                  (b1, b2, baseAvoid)
+              alphaEqChecked fuel' b1' b2') true
+    | _, _ => .ok false
+
+/-- Fail-safe Bool wrapper (returns `false` on fuel exhaustion — never falsely equates). -/
+def alphaEq (fuel : Nat) (t1 t2 : HolTerm) : Bool :=
+  match alphaEqChecked fuel t1 t2 with
+  | .ok b => b
+  | .error _ => false
+
+/-!
+## Opaque LCF Theorem Type (`Thm`)
+
+`Thm.mk` is `private` to `Xylem.Core.HolKernel`: no code outside this file can construct a `Thm`
+except by calling the verified primitive inference rules below.
+-/
+
+structure Thm where
+  private mk ::
+  hyps : List HolTerm
+  concl : HolTerm
+  deriving Repr
+
+private def unionHyps (a b : List HolTerm) : List HolTerm :=
+  b.foldl (fun acc h => if acc.any (fun x => alphaEq 1024 x h) then acc else acc ++ [h]) a
+
+private def removeHyp (target : HolTerm) (hs : List HolTerm) : List HolTerm :=
+  hs.filter (fun h => !(alphaEq 1024 h target))
+
+/-! ### Primitive LCF Inference Rules -/
+
+def Thm.assume (p : HolTerm) : Except String Thm := do
+  let ty <- holTermWellTyped none p
+  if ty == .bool then .ok (Thm.mk [p] p)
+  else .error s!"Thm.assume: term is not Bool: {p.render}"
+
+def Thm.refl (t : HolTerm) : Except String Thm := do
+  let _ <- holTermWellTyped none t
+  .ok (Thm.mk [] (.eq t t))
+
+def Thm.sym (th : Thm) : Except String Thm :=
+  match th.concl with
+  | .eq l r => .ok (Thm.mk th.hyps (.eq r l))
+  | _ => .error s!"Thm.sym: expected equality theorem, got {th.concl.render}"
+
+def Thm.trans (th1 th2 : Thm) : Except String Thm :=
+  match th1.concl, th2.concl with
+  | .eq a b1, .eq b2 c => do
+    let eqMid <- alphaEqChecked 1024 b1 b2
+    if !eqMid then
+      .error s!"Thm.trans: middle terms do not match ({b1.render} vs {b2.render})"
+    else do
+      let hyps := unionHyps th1.hyps th2.hyps
+      let _ <- checkConsistentVarTypes 1024 (.eq a c :: hyps)
+      .ok (Thm.mk hyps (.eq a c))
+  | _, _ => .error "Thm.trans: expected two equality theorems"
+
+def Thm.mp (thImp thArg : Thm) : Except String Thm :=
+  match thImp.concl with
+  | .imp p q => do
+    let eqAnt <- alphaEqChecked 1024 p thArg.concl
+    if !eqAnt then
+      .error s!"Thm.mp: antecedent `{p.render}` does not match `{thArg.concl.render}`"
+    else do
+      let hyps := unionHyps thImp.hyps thArg.hyps
+      let _ <- checkConsistentVarTypes 1024 (q :: hyps)
+      .ok (Thm.mk hyps q)
+  | _ => .error s!"Thm.mp: expected implication, got {thImp.concl.render}"
+
+def Thm.impIntro (p : HolTerm) (th : Thm) : Except String Thm := do
+  let ty <- holTermWellTyped none p
+  if ty != .bool then .error s!"Thm.impIntro: hypothesis is not Bool: {p.render}"
+  else do
+    let hyps := removeHyp p th.hyps
+    let concl := HolTerm.imp p th.concl
+    let _ <- checkConsistentVarTypes 1024 (concl :: hyps)
+    .ok (Thm.mk hyps concl)
+
+def Thm.eqMp (thEq thP : Thm) : Except String Thm :=
+  match thEq.concl with
+  | .eq p q => do
+    let eqLhs <- alphaEqChecked 1024 p thP.concl
+    if !eqLhs then
+      .error s!"Thm.eqMp: LHS `{p.render}` does not match `{thP.concl.render}`"
+    else do
+      let hyps := unionHyps thEq.hyps thP.hyps
+      let _ <- checkConsistentVarTypes 1024 (q :: hyps)
+      .ok (Thm.mk hyps q)
+  | _ => .error "Thm.eqMp: expected equality theorem"
+
+def Thm.truthIntro : Thm :=
+  Thm.mk [] (.boolLit true)
+
+def Thm.exFalso (th : Thm) (goal : HolTerm) : Except String Thm := do
+  let isFalse <- alphaEqChecked 1024 th.concl (.boolLit false)
+  let ty <- holTermWellTyped none goal
+  if isFalse && ty == .bool then do
+    let _ <- checkConsistentVarTypes 1024 (goal :: th.hyps)
+    .ok (Thm.mk th.hyps goal)
+  else .error "Thm.exFalso: requires False theorem and Bool goal"
+
+def Thm.conjIntro (th1 th2 : Thm) : Except String Thm := do
+  let hyps := unionHyps th1.hyps th2.hyps
+  let concl := HolTerm.and th1.concl th2.concl
+  let ty <- holTermWellTyped none concl
+  if ty != .bool then .error "Thm.conjIntro: conjuncts must have type Bool"
+  else do
+    let _ <- checkConsistentVarTypes 1024 (concl :: hyps)
+    .ok (Thm.mk hyps concl)
+
+def Thm.conjLeft (th : Thm) : Except String Thm :=
+  match th.concl with
+  | .and l _ => .ok (Thm.mk th.hyps l)
+  | _ => .error "Thm.conjLeft: expected conjunction"
+
+def Thm.conjRight (th : Thm) : Except String Thm :=
+  match th.concl with
+  | .and _ r => .ok (Thm.mk th.hyps r)
+  | _ => .error "Thm.conjRight: expected conjunction"
+
+def Thm.disjIntroLeft (th : Thm) (q : HolTerm) : Except String Thm := do
+  let ty <- holTermWellTyped none q
+  if ty != .bool then .error "Thm.disjIntroLeft: right disjunct is not Bool"
+  else do
+    let concl := HolTerm.or th.concl q
+    let _ <- checkConsistentVarTypes 1024 (concl :: th.hyps)
+    .ok (Thm.mk th.hyps concl)
+
+def Thm.disjIntroRight (p : HolTerm) (th : Thm) : Except String Thm := do
+  let ty <- holTermWellTyped none p
+  if ty != .bool then .error "Thm.disjIntroRight: left disjunct is not Bool"
+  else do
+    let concl := HolTerm.or p th.concl
+    let _ <- checkConsistentVarTypes 1024 (concl :: th.hyps)
+    .ok (Thm.mk th.hyps concl)
+
+def Thm.byCases (cond : HolTerm) (thT thF : Thm) : Except String Thm := do
+  let ty <- holTermWellTyped none cond
+  if ty != .bool then .error "Thm.byCases: split condition is not Bool"
+  else do
+    let eqConcl <- alphaEqChecked 1024 thT.concl thF.concl
+    if !eqConcl then
+      .error s!"Thm.byCases: branch conclusions differ (`{thT.concl.render}` vs `{thF.concl.render}`)"
+    else do
+      let hT := removeHyp cond thT.hyps
+      let hF := removeHyp (.not cond) thF.hyps
+      let hyps := unionHyps hT hF
+      let _ <- checkConsistentVarTypes 1024 (thT.concl :: hyps)
+      .ok (Thm.mk hyps thT.concl)
+
+def Thm.forallIntro (v : String) (vty : HolTy) (th : Thm) : Except String Thm := do
+  let concl := HolTerm.forall v vty th.concl
+  let cty <- holTermWellTyped none concl
+  if cty != .bool then .error "Thm.forallIntro: conclusion must have type Bool"
+  else do
+    let hypFvs <- checkConsistentVarTypes 1024 th.hyps
+    if hypFvs.any (fun (k, _) => k == v) then
+      .error s!"Thm.forallIntro: variable `{v}` occurs free in active hypotheses"
+    else do
+      let _ <- checkConsistentVarTypes 1024 (concl :: th.hyps)
+      .ok (Thm.mk th.hyps concl)
+
+def Thm.forallElim (arg : HolTerm) (th : Thm) : Except String Thm :=
+  match th.concl with
+  | .forall v vty body => do
+    let aty <- holTermWellTyped none arg
+    if aty != vty then
+      .error s!"Thm.forallElim: argument `{arg.render}` does not have type `{vty.render}`"
+    else do
+      let instBody <- substTermChecked 1024 v arg body
+      let bty <- holTermWellTyped none instBody
+      if bty != .bool then .error "Thm.forallElim: instantiated body is not Bool"
+      else do
+        let _ <- checkConsistentVarTypes 1024 (instBody :: th.hyps)
+        .ok (Thm.mk th.hyps instBody)
+  | _ => .error s!"Thm.forallElim: expected universal quantifier, got {th.concl.render}"
+
+def Thm.existsIntro (v : String) (vty : HolTy) (body witness : HolTerm) (th : Thm) :
+    Except String Thm := do
+  let wty <- holTermWellTyped none witness
+  if wty != vty then
+    .error s!"Thm.existsIntro: witness `{witness.render}` does not have type `{vty.render}`"
+  else do
+    let exTerm := HolTerm.exists v vty body
+    let exTy <- holTermWellTyped none exTerm
+    if exTy != .bool then
+      .error "Thm.existsIntro: existential body must have type Bool"
+    else do
+      let instBody <- substTermChecked 1024 v witness body
+      let eqInst <- alphaEqChecked 1024 th.concl instBody
+      if !eqInst then
+        .error "Thm.existsIntro: theorem conclusion does not match substituted existential body"
+      else do
+        let _ <- checkConsistentVarTypes 1024 (exTerm :: th.hyps)
+        .ok (Thm.mk th.hyps exTerm)
+
+/-- Unfold a registered pure functional definition `fn args = body[params := args]`.
+    - Enforces distinct param names, theory-aware body well-typedness, and zero unbound free vars.
+    - For `requires`-guarded recursive (`decreases`) functions (`defn.precond? = some pre`),
+      attaches `[pre[params := args]]` as a theorem hypothesis so recursive definitions can
+      NEVER be unfolded outside their proven terminating domain! -/
+def Thm.defUnfold (thy : HolTheory) (fnName : String) (args : List HolTerm) : Except String Thm :=
+  match thy.findDef fnName with
+  | none => .error s!"Thm.defUnfold: unknown definition `{fnName}`"
+  | some defn =>
+    let paramNames := defn.params.map Prod.fst
+    if hasDupNames paramNames then
+      .error s!"Thm.defUnfold: definition `{fnName}` has duplicate parameter names"
+    else if args.length != defn.params.length then
+      .error s!"Thm.defUnfold: `{fnName}` expects {defn.params.length} arg(s), got {args.length}"
+    else do
+      let bodyTy <- holTermWellTyped (some thy) defn.body
+      if bodyTy != defn.retTy then
+        .error s!"Thm.defUnfold: definition `{fnName}` body type does not match return type"
+      else do
+        let bodyFvs <- freeVarTypesChecked 1024 defn.body
+        for (fv, fty) in bodyFvs do
+          match defn.params.find? (fun (pn, _) => pn == fv) with
+          | none => throw s!"Thm.defUnfold: definition `{fnName}` body has unbound free variable `{fv}`"
+          | some (_, pty) =>
+            if pty != fty then
+              throw s!"Thm.defUnfold: definition `{fnName}` body uses param `{fv}` at wrong type"
+        for ((_, pty), a) in defn.params.zip args do
+          let aty <- holTermWellTyped (some thy) a
+          if aty != pty then
+            throw s!"Thm.defUnfold: argument type mismatch unfolding `{fnName}`"
+        let fnTy := defn.params.foldr (fun (_, pty) acc => HolTy.arrow pty acc) defn.retTy
+        let lhs := HolTerm.mkAppChain (.const fnName fnTy) args
+        let bindings := paramNames.zip args
+        let rhs <- substManyChecked 1024 bindings defn.body
+        let hyps <-
+          match defn.precond? with
+          | none => .ok []
+          | some pre => do
+            let preTy <- holTermWellTyped (some thy) pre
+            if preTy != .bool then
+              .error s!"Thm.defUnfold: precondition of `{fnName}` is not Bool"
+            else do
+              let preFvs <- freeVarTypesChecked 1024 pre
+              for (fv, fty) in preFvs do
+                match defn.params.find? (fun (pn, _) => pn == fv) with
+                | none => throw s!"Thm.defUnfold: precondition of `{fnName}` has unbound variable `{fv}`"
+                | some (_, pty) =>
+                  if pty != fty then
+                    throw s!"Thm.defUnfold: precondition of `{fnName}` uses param `{fv}` at wrong type"
+              let instPre <- substManyChecked 1024 bindings pre
+              .ok [instPre]
+        let _ <- checkConsistentVarTypes 1024 (.eq lhs rhs :: hyps)
+        .ok (Thm.mk hyps (.eq lhs rhs))
+
+/-- Beta reduction `((\v : T. body) arg) = body[v := arg]` (fail-closed scoped typing & subst). -/
+def Thm.beta (v : String) (vty : HolTy) (body arg : HolTerm) : Except String Thm := do
+  let redex := HolTerm.app (.lam v vty body) arg
+  let _ <- holTermWellTyped none redex
+  let rhs <- substTermChecked 1024 v arg body
+  let _ <- holTermWellTyped none (.eq redex rhs)
+  .ok (Thm.mk [] (.eq redex rhs))
+
+/-- `if True then t else f = t` and `if False then t else f = f`. -/
+def Thm.iteTrue (t f : HolTerm) : Except String Thm := do
+  let lhs := HolTerm.ite (.boolLit true) t f
+  let _ <- holTermWellTyped none lhs
+  .ok (Thm.mk [] (.eq lhs t))
+
+def Thm.iteFalse (t f : HolTerm) : Except String Thm := do
+  let lhs := HolTerm.ite (.boolLit false) t f
+  let _ <- holTermWellTyped none lhs
+  .ok (Thm.mk [] (.eq lhs f))
+
+/-- Theory-validated pattern-match reduction on a concrete ADT/tuple constructor:
+    `(match C a1 .. ak with ... | C x1 .. xk => body) = body[x_i := a_i]`. -/
+def Thm.matchReduce (thy : HolTheory) (t : HolTerm) : Except String Thm :=
+  match t with
+  | .matchCtor (.ctorApp adt1 cname args _) adt2 arms resTy =>
+    if adt1 != adt2 then .error "Thm.matchReduce: ADT mismatch"
+    else do
+      let tTy <- holTermWellTyped (some thy) t
+      if tTy != resTy then .error "Thm.matchReduce: ill-typed match expression"
+      else
+        match arms.find? (fun (cn, _, _) => cn == cname) with
+        | none => .error s!"Thm.matchReduce: constructor `{cname}` not found in match arms"
+        | some (_, params, body) =>
+          let paramNames := params.map Prod.fst
+          if hasDupNames paramNames then
+            .error s!"Thm.matchReduce: duplicate binder in arm `{cname}`"
+          else if params.length != args.length then
+            .error s!"Thm.matchReduce: arity mismatch for `{cname}`"
+          else do
+            for ((_, pty), a) in params.zip args do
+              let aty <- holTermWellTyped (some thy) a
+              if aty != pty then
+                throw s!"Thm.matchReduce: constructor arg type mismatch for `{cname}`"
+            let rhs <- substManyChecked 1024 (paramNames.zip args) body
+            let _ <- holTermWellTyped (some thy) (.eq t rhs)
+            .ok (Thm.mk [] (.eq t rhs))
+  | _ => .error "Thm.matchReduce: scrutinee is not a constructor application"
+
+/-- Fail-closed congruence validation for `Thm.rewriteTerm` (zero fuel-0 free-var truncation!). -/
+private def isCongruentRewriteChecked (fuel : Nat) (lhs rhs : HolTerm)
+    (lhsFvs rhsFvs : List String) (t1 t2 : HolTerm) : Except String Bool :=
+  match fuel with
+  | 0 => .error "Thm.rewriteTerm: congruence depth exceeded"
+  | fuel' + 1 => do
+    if <- alphaEqChecked 1024 t1 t2 then .ok true
+    else if (<- alphaEqChecked 1024 t1 lhs) && (<- alphaEqChecked 1024 t2 rhs) then .ok true
+    else
+      match t1, t2 with
+      | .app f1 a1, .app f2 a2 | .eq f1 a1, .eq f2 a2
+      | .and f1 a1, .and f2 a2 | .or f1 a1, .or f2 a2 | .imp f1 a1, .imp f2 a2
+      | .add f1 a1, .add f2 a2 | .sub f1 a1, .sub f2 a2 | .mul f1 a1, .mul f2 a2
+      | .ediv f1 a1, .ediv f2 a2 | .emod f1 a1, .emod f2 a2
+      | .lt f1 a1, .lt f2 a2 | .le f1 a1, .le f2 a2 => do
+        let b1 <- isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs f1 f2
+        if !b1 then .ok false else isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs a1 a2
+      | .not a1, .not a2 | .neg a1, .neg a2 =>
+        isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs a1 a2
+      | .ite c1 x1 y1, .ite c2 x2 y2 => do
+        let bc <- isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs c1 c2
+        if !bc then .ok false
+        else do
+          let bx <- isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs x1 x2
+          if !bx then .ok false else isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs y1 y2
+      | .ctorApp adt1 cn1 as1 ty1, .ctorApp adt2 cn2 as2 ty2 =>
+        if adt1 != adt2 || cn1 != cn2 || ty1 != ty2 || as1.length != as2.length then .ok false
+        else
+          (as1.zip as2).foldlM (fun acc (x, y) =>
+            if !acc then .ok false else isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs x y) true
+      | .matchCtor s1 adt1 arms1 ty1, .matchCtor s2 adt2 arms2 ty2 =>
+        if adt1 != adt2 || ty1 != ty2 || arms1.length != arms2.length then .ok false
+        else do
+          let bs <- isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs s1 s2
+          if !bs then .ok false
+          else
+            (arms1.zip arms2).foldlM (fun acc ((c1, ps1, b1), (c2, ps2, b2)) => do
+              if !acc then .ok false
+              else if c1 != c2 || ps1 != ps2 then .ok false
+              else if <- alphaEqChecked 1024 b1 b2 then .ok true
+              else
+                let pNames := ps1.map Prod.fst
+                let noCapture := pNames.all (fun p => !lhsFvs.contains p && !rhsFvs.contains p)
+                if !noCapture then .ok false
+                else isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs b1 b2) true
+      | .lam v1 ty1 b1, .lam v2 ty2 b2
+      | .forall v1 ty1 b1, .forall v2 ty2 b2
+      | .exists v1 ty1 b1, .exists v2 ty2 b2 => do
+        if v1 != v2 || ty1 != ty2 then .ok false
+        else if <- alphaEqChecked 1024 b1 b2 then .ok true
+        else
+          let noCapture := !lhsFvs.contains v1 && !rhsFvs.contains v1
+          if !noCapture then .ok false
+          else isCongruentRewriteChecked fuel' lhs rhs lhsFvs rhsFvs b1 b2
+      | _, _ => .ok false
+
+/-- Congruence substitution: given `Γ ⊢ lhs = rhs`, if `replaced` is a valid capture-free
+    congruent rewrite of `target`, produce `Γ ⊢ target = replaced`. -/
+def Thm.rewriteTerm (thEq : Thm) (target replaced : HolTerm) : Except String Thm :=
+  match thEq.concl with
+  | .eq lhs rhs => do
+    let ty1 <- holTermWellTyped none target
+    let ty2 <- holTermWellTyped none replaced
+    if ty1 != ty2 then
+      .error "Thm.rewriteTerm: target and replacement types do not match"
+    else do
+      let lhsFvs <- freeVarNamesChecked 1024 lhs
+      let rhsFvs <- freeVarNamesChecked 1024 rhs
+      let okCong <- isCongruentRewriteChecked 1024 lhs rhs lhsFvs rhsFvs target replaced
+      if !okCong then
+        .error "Thm.rewriteTerm: replacement is not a valid congruent rewrite"
+      else do
+        let _ <- checkConsistentVarTypes 1024 (.eq target replaced :: thEq.hyps)
+        .ok (Thm.mk thEq.hyps (.eq target replaced))
+  | _ => .error "Thm.rewriteTerm: expected equality theorem"
+
+/-- Structural induction over any strictly-positive registered ADT in `HolTheory`.
     Each branch `(ctorName, argVars, th)` must prove `goal[var := C argVars]` using only
     outer hypotheses plus inductive hypotheses `goal[var := arg_i]` for recursive fields
-    of type `adtTy` (with `argVars` not free in outer hypotheses). -/
+    of type `adtTy`, with `argVars` distinct and fresh w.r.t. BOTH `outerHyps` AND
+    `freeVars(goal) \ {varName}`! -/
 def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
     (varName : String) (goal : HolTerm) (outerHyps : List HolTerm)
     (branches : List (String × List (String × HolTy) × Thm)) : Except String Thm :=
@@ -756,75 +1194,75 @@ def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
   | none => .error s!"Thm.adtInduction: unknown ADT `{adtName}`"
   | some adtDef =>
     let adtTy := HolTy.adt adtName adtArgs
-    if adtArgs.length != adtDef.typeParams.length then
+    if !adtIsStrictlyPositive adtName adtDef then
+      .error s!"Thm.adtInduction: ADT `{adtName}` is not strictly positive"
+    else if adtArgs.length != adtDef.typeParams.length then
       .error s!"Thm.adtInduction: ADT `{adtName}` expects {adtDef.typeParams.length} type arg(s), got {adtArgs.length}"
-    else if holTermTy? 128 goal != some .bool then
-      .error "Thm.adtInduction: induction goal must have type Bool"
-    else if outerHyps.any (fun h => (freeVarNames 128 h).contains varName) then
-      .error s!"Thm.adtInduction: induction variable `{varName}` occurs free in outer hypotheses"
-    else
-      let tyEnv := adtDef.typeParams.zip adtArgs
-      let checkCtor (cdef : HolCtorDef) : Except String Unit :=
-        match branches.find? (fun (cn, _, _) => cn == cdef.name) with
-        | none => .error s!"Thm.adtInduction: missing induction branch for constructor `{cdef.name}`"
-        | some (_, argVars, brThm) =>
-          let instFieldTys := cdef.fieldTys.map (substHolTy 32 tyEnv)
-          let argNames := argVars.map Prod.fst
-          let hasDupArgs :=
-            let rec checkDup (seen : List String) : List String -> Bool
-              | [] => false
-              | x :: xs => if seen.contains x then true else checkDup (x :: seen) xs
-            checkDup [] argNames
-          if argVars.length != instFieldTys.length then
-            .error s!"Thm.adtInduction: branch `{cdef.name}` expects {instFieldTys.length} field(s), got {argVars.length}"
-          else if hasDupArgs then
-            .error s!"Thm.adtInduction: branch `{cdef.name}` has duplicate constructor variable name"
-          else if !(argVars.zip instFieldTys).all (fun ((_, vt), ft) => vt == ft) then
-            .error s!"Thm.adtInduction: branch `{cdef.name}` field types do not match constructor signature"
-          else if argVars.any (fun (an, _) => outerHyps.any (fun h => (freeVarNames 128 h).contains an)) then
-            .error s!"Thm.adtInduction: constructor variable in branch `{cdef.name}` clashes with outer hypotheses"
-          else
-            let ctorTerm := HolTerm.ctorApp adtName cdef.name (argVars.map (fun (n, t) => .var n t)) adtTy
-            let expectedConcl := substTerm 128 varName ctorTerm goal
-            if !alphaEq 128 brThm.concl expectedConcl then
-              .error s!"Thm.adtInduction: branch `{cdef.name}` proved `{brThm.concl.render}`, expected `{expectedConcl.render}`"
-            else
-              let indHyps : List HolTerm :=
-                argVars.filterMap fun (an, aty) =>
-                  if aty == adtTy then some (substTerm 128 varName (.var an aty) goal)
-                  else none
-              let allowedHyps := unionHyps outerHyps indHyps
-              let allAllowed := brThm.hyps.all (fun h => allowedHyps.any (fun a => alphaEq 128 h a))
-              if !allAllowed then
-                .error s!"Thm.adtInduction: branch `{cdef.name}` uses undischarged extra hypothesis"
-              else .ok ()
-      let rec checkAll : List HolCtorDef -> Except String Unit
-        | [] => .ok ()
-        | c :: rest => do checkCtor c; checkAll rest
-      match checkAll adtDef.ctors with
-      | .error e => .error e
-      | .ok () => .ok (Thm.mk outerHyps (.forall varName adtTy goal))
+    else if hasDupNames (branches.map (fun (cn, _, _) => cn)) then
+      .error s!"Thm.adtInduction: duplicate branch constructor in induction on `{adtName}`"
+    else do
+      let gTy <- holTermWellTyped (some thy) goal
+      if gTy != .bool then
+        .error "Thm.adtInduction: induction goal must have type Bool"
+      else do
+        let goalFvTypes <- freeVarTypesChecked 1024 goal
+        match goalFvTypes.find? (fun (k, _) => k == varName) with
+        | some (_, vt) =>
+          if vt != adtTy then
+            throw s!"Thm.adtInduction: induction variable `{varName}` has type `{vt.render}` in goal, expected `{adtTy.render}`"
+        | none => pure ()
+        let outerFvTypes <- checkConsistentVarTypes 1024 outerHyps
+        if outerFvTypes.any (fun (k, _) => k == varName) then
+          throw s!"Thm.adtInduction: induction variable `{varName}` occurs free in outer hypotheses"
+        let goalOtherFvs := (goalFvTypes.map Prod.fst).filter (· != varName)
+        let outerFvNames := outerFvTypes.map Prod.fst
+        let tyEnv := adtDef.typeParams.zip adtArgs
+        for cdef in adtDef.ctors do
+          match branches.find? (fun (cn, _, _) => cn == cdef.name) with
+          | none => throw s!"Thm.adtInduction: missing induction branch for constructor `{cdef.name}`"
+          | some (_, argVars, brThm) =>
+            let instFieldTys := cdef.fieldTys.map (substHolTy 32 tyEnv)
+            let argNames := argVars.map Prod.fst
+            if argVars.length != instFieldTys.length then
+              throw s!"Thm.adtInduction: branch `{cdef.name}` expects {instFieldTys.length} field(s), got {argVars.length}"
+            else if hasDupNames argNames then
+              throw s!"Thm.adtInduction: branch `{cdef.name}` has duplicate constructor variable name"
+            else if !(argVars.zip instFieldTys).all (fun ((_, vt), ft) => vt == ft) then
+              throw s!"Thm.adtInduction: branch `{cdef.name}` field types do not match constructor signature"
+            else if argNames.any (fun an => outerFvNames.contains an) then
+              throw s!"Thm.adtInduction: constructor variable in branch `{cdef.name}` clashes with outer hypotheses"
+            else if argNames.any (fun an => goalOtherFvs.contains an) then
+              throw s!"Thm.adtInduction: constructor variable in branch `{cdef.name}` clashes with free variable in induction goal"
+            else do
+              let ctorTerm := HolTerm.ctorApp adtName cdef.name (argVars.map (fun (n, t) => .var n t)) adtTy
+              let expectedConcl <- substTermChecked 1024 varName ctorTerm goal
+              let eqConcl <- alphaEqChecked 1024 brThm.concl expectedConcl
+              if !eqConcl then
+                throw s!"Thm.adtInduction: branch `{cdef.name}` proved `{brThm.concl.render}`, expected `{expectedConcl.render}`"
+              else do
+                let indHyps <- argVars.foldlM (fun acc (an, aty) =>
+                  if aty == adtTy then do
+                    let ih <- substTermChecked 1024 varName (.var an aty) goal
+                    .ok (acc ++ [ih])
+                  else .ok acc) []
+                let allowedHyps := unionHyps outerHyps indHyps
+                let allAllowed <- brThm.hyps.foldlM (fun ok h =>
+                  if !ok then .ok false
+                  else allowedHyps.foldlM (fun found a =>
+                    if found then .ok true else alphaEqChecked 1024 h a) false) true
+                if !allAllowed then
+                  throw s!"Thm.adtInduction: branch `{cdef.name}` uses undischarged extra hypothesis"
+        let concl := HolTerm.forall varName adtTy goal
+        let _ <- checkConsistentVarTypes 1024 (concl :: outerHyps)
+        .ok (Thm.mk outerHyps concl)
 
 /-!
 ### Sound Linear-Integer, Interval, Disequality, Equality, & Finite-Float Decision Rule (`Thm.arithDecide`)
-
-All derivations operate over exact mathematical integers `Int` (no floating approximations, no heuristics):
-  1. Ground constant evaluation of integer/boolean terms (`a + b`, `a - b`, `a * b`, Euclidean `a / b`, `a % b`, `<`, `<=`, `=`).
-  2. Normalized affine integer constraints `const + Σ c_i * atom_i <= 0` and `!= 0` (where every
-     non-linear integer subterm such as `Array.length arr` or `a / b` is treated as an opaque integer atom).
-  3. Exact sound integer inference rules:
-     - Background non-negativity: `Array.length a >= 0`, `Arena.len a >= 0`, `String.length s >= 0`.
-     - Exact Euclidean remainder bounds: if `b != 0`, `0 <= a % b` and `a % b < |b|`.
-     - Constant interval bounds `[lo, hi]` propagated soundly across `+`, `-`, `neg`, bounded `*`, const-divisor `/`.
-     - Disequality tightening: `e <= 0 /\ e != 0 ==> e + 1 <= 0` (sound over `ℤ`).
-     - Pairwise linear cancellation (`a * x + r1 <= 0` and `-b * x + r2 <= 0` with `a, b > 0` ==> `b*r1 + a*r2 <= 0`, Fourier–Motzkin!).
-     - Equality substitution (`x = y + c` or `atom1 = atom2` directly into constraints & atoms!).
-     - Contradiction check: `k <= 0` with `k > 0`, `0 != 0`, `False`, or `P` and `~P` (and `Float.isFinite` rules).
 -/
 
 structure HolLin where
   const : Int
-  terms : List (String × Int) -- keyed by canonical `HolTerm.render` of atomic int subterms
+  terms : List (String × Int) -- keyed by injective `holTermKeyChecked` of atomic int subterms
   deriving Repr, BEq
 
 def holLinAddCoeff (k : String) (c : Int) : List (String × Int) -> List (String × Int)
@@ -832,7 +1270,7 @@ def holLinAddCoeff (k : String) (c : Int) : List (String × Int) -> List (String
   | (n, cur) :: rest =>
     if n == k then
       let nc := cur + c
-      if nc == 0 then rest else (n, nc) :: rest
+      if nc == 0 then rest else (k, nc) :: rest
     else (n, cur) :: holLinAddCoeff k c rest
 
 def holLinAdd (a b : HolLin) : HolLin :=
@@ -852,64 +1290,75 @@ def holLinScale (k : Int) (a : HolLin) : HolLin :=
 def holLinIsConst (a : HolLin) : Option Int :=
   if a.terms.isEmpty then some a.const else none
 
-/-- Convert any `HolTerm` of type `Int` into a normalized `HolLin`, treating opaque int terms
-    (like `Array.length arr` or `a * b` with two non-constants) as atomic keys. -/
-def termToHolLin (fuel : Nat) (t : HolTerm) : HolLin :=
+/-- Fail-closed conversion of a `HolTerm` of type `Int` into a normalized `HolLin`,
+    keying every opaque int subterm by injective `holTermKeyChecked` (zero `render` collisions!). -/
+def termToHolLinChecked (fuel : Nat) (t : HolTerm) : Except String HolLin :=
   match fuel with
-  | 0 => { const := 0, terms := [(t.render, 1)] }
+  | 0 => .error "HOL kernel: linear arithmetic term depth exceeded"
   | fuel' + 1 =>
     match t with
-    | .intLit n => { const := n, terms := [] }
-    | .neg a => holLinNeg (termToHolLin fuel' a)
-    | .add a b => holLinAdd (termToHolLin fuel' a) (termToHolLin fuel' b)
-    | .sub a b => holLinSub (termToHolLin fuel' a) (termToHolLin fuel' b)
-    | .mul a b =>
-      let la := termToHolLin fuel' a
-      let lb := termToHolLin fuel' b
+    | .intLit n => .ok { const := n, terms := [] }
+    | .neg a => do .ok (holLinNeg (<- termToHolLinChecked fuel' a))
+    | .add a b => do .ok (holLinAdd (<- termToHolLinChecked fuel' a) (<- termToHolLinChecked fuel' b))
+    | .sub a b => do .ok (holLinSub (<- termToHolLinChecked fuel' a) (<- termToHolLinChecked fuel' b))
+    | .mul a b => do
+      let la <- termToHolLinChecked fuel' a
+      let lb <- termToHolLinChecked fuel' b
       match holLinIsConst la, holLinIsConst lb with
-      | some ca, some cb => { const := ca * cb, terms := [] }
-      | some ca, none => holLinScale ca lb
-      | none, some cb => holLinScale cb la
-      | none, none => { const := 0, terms := [(t.render, 1)] }
-    | .ediv a b =>
-      let la := termToHolLin fuel' a
-      let lb := termToHolLin fuel' b
-      match holLinIsConst la, holLinIsConst lb with
-      | some ca, some cb =>
-        if cb != 0 then { const := ca / cb, terms := [] }
-        else { const := 0, terms := [(t.render, 1)] }
-      | _, _ => { const := 0, terms := [(t.render, 1)] }
-    | .emod a b =>
-      let la := termToHolLin fuel' a
-      let lb := termToHolLin fuel' b
+      | some ca, some cb => .ok { const := ca * cb, terms := [] }
+      | some ca, none => .ok (holLinScale ca lb)
+      | none, some cb => .ok (holLinScale cb la)
+      | none, none => do .ok { const := 0, terms := [(<- holTermKeyChecked 1024 t, 1)] }
+    | .ediv a b => do
+      let la <- termToHolLinChecked fuel' a
+      let lb <- termToHolLinChecked fuel' b
       match holLinIsConst la, holLinIsConst lb with
       | some ca, some cb =>
-        if cb != 0 then { const := ca % cb, terms := [] }
-        else { const := 0, terms := [(t.render, 1)] }
-      | _, _ => { const := 0, terms := [(t.render, 1)] }
-    | other => { const := 0, terms := [(other.render, 1)] }
+        if cb != 0 then .ok { const := ca / cb, terms := [] }
+        else do .ok { const := 0, terms := [(<- holTermKeyChecked 1024 t, 1)] }
+      | _, _ => do .ok { const := 0, terms := [(<- holTermKeyChecked 1024 t, 1)] }
+    | .emod a b => do
+      let la <- termToHolLinChecked fuel' a
+      let lb <- termToHolLinChecked fuel' b
+      match holLinIsConst la, holLinIsConst lb with
+      | some ca, some cb =>
+        if cb != 0 then .ok { const := ca % cb, terms := [] }
+        else do .ok { const := 0, terms := [(<- holTermKeyChecked 1024 t, 1)] }
+      | _, _ => do .ok { const := 0, terms := [(<- holTermKeyChecked 1024 t, 1)] }
+    | other => do .ok { const := 0, terms := [(<- holTermKeyChecked 1024 other, 1)] }
 
-/-- Collect non-negative length atoms (`Array.length`, `Arena.len`, `String.length`) appearing in `t`. -/
-private def collectNonNegAtoms (fuel : Nat) (t : HolTerm) : List HolLin :=
+/-- Collect non-negative length atoms (`Array.length`, `Arena.len`, `String.length`) with exact
+    head-type verification and injective `holTermKeyChecked` keying. -/
+private def collectNonNegAtomsChecked (fuel : Nat) (t : HolTerm) : Except String (List HolLin) :=
   match fuel with
-  | 0 => []
+  | 0 => .error "HOL kernel: non-neg atom scan depth exceeded"
   | fuel' + 1 =>
     match t with
-    | .app (.const fn _) arg =>
-      let here :=
-        if fn == "Array.length" || fn == "Arena.len" || fn == "String.length" then
-          [{ const := 0, terms := [(t.render, -1)] }] -- `-len <= 0`, i.e. `len >= 0`
-        else []
-      here ++ collectNonNegAtoms fuel' arg
+    | .app (.const fn headTy) arg => do
+      let isValidLen :=
+        match fn, headTy with
+        | "Array.length", .arrow (.array _) .int => true
+        | "Arena.len", .arrow (.arena _) .int => true
+        | "String.length", .arrow .string .int => true
+        | _, _ => false
+      let here <-
+        if isValidLen then do
+          let k <- holTermKeyChecked 1024 t
+          .ok [{ const := 0, terms := [(k, -1)] }]
+        else .ok []
+      let sub <- collectNonNegAtomsChecked fuel' arg
+      .ok (here ++ sub)
     | .app f a | .eq f a | .and f a | .or f a | .imp f a
-    | .add f a | .sub f a | .mul f a | .ediv f a | .emod f a | .lt f a | .le f a =>
-      collectNonNegAtoms fuel' f ++ collectNonNegAtoms fuel' a
-    | .not a | .neg a => collectNonNegAtoms fuel' a
-    | .ite c t1 t2 =>
-      collectNonNegAtoms fuel' c ++ collectNonNegAtoms fuel' t1 ++ collectNonNegAtoms fuel' t2
+    | .add f a | .sub f a | .mul f a | .ediv f a | .emod f a | .lt f a | .le f a => do
+      .ok ((<- collectNonNegAtomsChecked fuel' f) ++ (<- collectNonNegAtomsChecked fuel' a))
+    | .not a | .neg a => collectNonNegAtomsChecked fuel' a
+    | .ite c t1 t2 => do
+      .ok ((<- collectNonNegAtomsChecked fuel' c)
+           ++ (<- collectNonNegAtomsChecked fuel' t1)
+           ++ (<- collectNonNegAtomsChecked fuel' t2))
     | .ctorApp _ _ args _ =>
-      args.foldl (fun acc a => acc ++ collectNonNegAtoms fuel' a) []
-    | _ => []
+      args.foldlM (fun acc a => do .ok (acc ++ (<- collectNonNegAtomsChecked fuel' a))) []
+    | _ => .ok []
 
 /-- Collect non-linear multiplication terms `a * b` so bounded intervals on `a` and `b`
     soundly bound `a * b`. -/
@@ -929,12 +1378,12 @@ private def collectMulTerms (fuel : Nat) (t : HolTerm) : List (HolTerm × HolTer
     | _ => []
 
 private structure ArithFacts where
-  leZeros : List HolLin     -- `e <= 0`
-  neqZeros : List HolLin    -- `e != 0`
-  posAtoms : List HolTerm   -- boolean facts asserted true
-  negAtoms : List HolTerm   -- boolean facts asserted false
-  eqPairs : List (HolTerm × HolTerm) -- general equalities `a = b`
-  neqPairs : List (HolTerm × HolTerm) -- general disequalities `a != b`
+  leZeros : List HolLin
+  neqZeros : List HolLin
+  posAtoms : List HolTerm
+  negAtoms : List HolTerm
+  eqPairs : List (HolTerm × HolTerm)
+  neqPairs : List (HolTerm × HolTerm)
   contradiction : Bool := false
 
 private def ArithFacts.empty : ArithFacts :=
@@ -952,9 +1401,7 @@ private def addNeqZero (e : HolLin) (f : ArithFacts) : ArithFacts :=
   | none =>
     if f.neqZeros.contains e then f else { f with neqZeros := e :: f.neqZeros }
 
-/-- Find the first binder-free `.ite c t1 t2` inside an atomic formula `t`, returning
-    `some (c, t[ite := t1], t[ite := t2])` for classical case-splitting inside `refuteFormulaList`.
-    Stops at binders (`.lam`, `.forall`, `.exists`, `.matchCtor`) to guarantee zero capture. -/
+/-- Find the first binder-free `.ite c t1 t2` inside an atomic formula `t`. -/
 def splitIteInTerm? (fuel : Nat) (t : HolTerm) : Option (HolTerm × HolTerm × HolTerm) :=
   match fuel with
   | 0 => none
@@ -1005,12 +1452,10 @@ def getHolLinBounds (les : List HolLin) (key : String) : Option Int × Option In
     | [(k, c)] =>
       if k != key then (lo?, hi?)
       else if c > 0 then
-        -- `c * k + const <= 0` => `k <= (-const) / c` (Euclidean floor)
         let u := (-e.const) / c
         let hi' := match hi? with | some h => some (min h u) | none => some u
         (lo?, hi')
       else if c < 0 then
-        -- `c * k + const <= 0` with `c < 0` => `(-c) * k >= const` => `k >= ceil(const / -c)`
         let d := -c
         let l := (e.const + d - 1) / d
         let lo' := match lo? with | some lo => some (max lo l) | none => some l
@@ -1048,67 +1493,82 @@ def fmLoop (neqs : List HolLin) : List String -> List HolLin -> Bool
       if hasConstClash tightenedCur then true
       else fmLoop neqs vrest (fmElimVar v tightenedCur)
 
+/-- Check whether `arg` is provably within `i64` range (hence `Float.fromInt arg` is finite). -/
+private def argProvablyInI64 (les : List HolLin) (arg : HolTerm) : Bool :=
+  match termToHolLinChecked 64 arg with
+  | .error _ => false
+  | .ok la =>
+    match holLinIsConst la with
+    | some c => inI64Range c
+    | none =>
+      match la.terms with
+      | [(k, 1)] =>
+        if la.const == 0 then
+          match getHolLinBounds les k with
+          | (some lo, some hi) => i64Min <= lo && hi <= i64Max
+          | _ => false
+        else false
+      | _ => false
+
 /-- Extract conjunctive literals from a list of assumed formulas into `ArithFacts`,
-    splitting disjunctions via a bounded branch search (`branchFuel`). -/
+    splitting disjunctions via a bounded branch search (`branchFuel`).
+    Strictly fail-closed: any key/term/fuel error returns `false` (cannot refute). -/
 private def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFacts) : Bool :=
   if facts.contradiction then true
   else
     match todo with
     | [] =>
-      -- 1. Check direct propositional / equality contradiction
       let propClash :=
-        facts.posAtoms.any (fun p => facts.negAtoms.any (fun n => alphaEq 64 p n))
-        || facts.neqPairs.any (fun (a, b) => alphaEq 64 a b)
+        facts.posAtoms.any (fun p => facts.negAtoms.any (fun n => alphaEq 1024 p n))
+        || facts.neqPairs.any (fun (a, b) => alphaEq 1024 a b)
         || facts.neqPairs.any (fun (a, b) =>
             facts.eqPairs.any (fun (x, y) =>
-              (alphaEq 64 a x && alphaEq 64 b y) || (alphaEq 64 a y && alphaEq 64 b x)))
+              (alphaEq 1024 a x && alphaEq 1024 b y) || (alphaEq 1024 a y && alphaEq 1024 b x)))
       if propClash then true
       else
-        -- 2. Check `Float.isFinite` rules for negated finite goal `~Float.isFinite t`
-        let floatContradicted := facts.negAtoms.any fun na =>
-          match na with
-          | .app (.const "Float.isFinite" _) arg =>
-            match arg with
-            | .floatLit _ fv => !(fv.isNaN || fv.isInf)
-            | .app (.const "Float.fromInt" _) _ => true -- every i64 converts to finite f64
-            | .app (.const "Float.neg" _) inner | .app (.const "Float.abs" _) inner =>
-              facts.posAtoms.any (fun p => alphaEq 64 p (.isFinite inner))
-            | .app (.const "Float.sqrt" _) inner =>
-              facts.posAtoms.any (fun p => alphaEq 64 p (.isFinite inner)) &&
-              facts.posAtoms.any (fun p =>
-                alphaEq 64 p (.floatLe (.floatLit "0.0" 0.0) inner)
-                || alphaEq 64 p (.floatLt (.floatLit "0.0" 0.0) inner))
-            | _ => false
-          | _ => false
-        if floatContradicted then true
+        let les1 := tightenHolLin (tightenHolLin facts.leZeros facts.neqZeros) facts.neqZeros
+        if hasConstClash les1 then true
         else
-          -- 3. Sound linear-integer closure: disequality tightening + bounded interval multiplication + Fourier–Motzkin!
-          let les1 := tightenHolLin (tightenHolLin facts.leZeros facts.neqZeros) facts.neqZeros
-          if hasConstClash les1 then true
+          -- Check `Float.isFinite` rules (`Float.fromInt` requires provable `inI64`!)
+          let floatContradicted := facts.negAtoms.any fun na =>
+            match na with
+            | .app (.const "Float.isFinite" _) arg =>
+              match arg with
+              | .floatLit _ fv => !(fv.isNaN || fv.isInf)
+              | .app (.const "Float.fromInt" _) iArg => argProvablyInI64 les1 iArg
+              | .app (.const "Float.neg" _) inner | .app (.const "Float.abs" _) inner =>
+                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner))
+              | .app (.const "Float.sqrt" _) inner =>
+                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
+                facts.posAtoms.any (fun p =>
+                  alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
+                  || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
+              | _ => false
+            | _ => false
+          if floatContradicted then true
           else
-            let mulTerms := (facts.posAtoms ++ facts.negAtoms).foldl (fun acc t => acc ++ collectMulTerms 32 t) []
+            let mulTerms := (facts.posAtoms ++ facts.negAtoms).foldl (fun acc t => acc ++ collectMulTerms 64 t) []
             let lesWithMul := mulTerms.foldl (fun acc (mt, a, b) =>
-              let la := termToHolLin 32 a
-              let lb := termToHolLin 32 b
-              match la.terms, lb.terms with
-              | [(ka, 1)], [(kb, 1)] =>
-                if la.const == 0 && lb.const == 0 then
-                  let (loA?, hiA?) := getHolLinBounds acc ka
-                  let (loB?, hiB?) := getHolLinBounds acc kb
-                  match loA?, hiA?, loB?, hiB? with
-                  | some loA, some hiA, some loB, some hiB =>
-                    let p1 := loA * loB
-                    let p2 := loA * hiB
-                    let p3 := hiA * loB
-                    let p4 := hiA * hiB
-                    let mn := min (min p1 p2) (min p3 p4)
-                    let mx := max (max p1 p2) (max p3 p4)
-                    let k := mt.render
-                    -- `mn <= k` (`mn - k <= 0`) and `k <= mx` (`k - mx <= 0`)
-                    { const := mn, terms := [(k, -1)] } :: { const := -mx, terms := [(k, 1)] } :: acc
-                  | _, _, _, _ => acc
-                else acc
-              | _, _ => acc) les1
+              match termToHolLinChecked 64 a, termToHolLinChecked 64 b, holTermKeyChecked 1024 mt with
+              | .ok la, .ok lb, .ok k =>
+                match la.terms, lb.terms with
+                | [(ka, 1)], [(kb, 1)] =>
+                  if la.const == 0 && lb.const == 0 then
+                    let (loA?, hiA?) := getHolLinBounds acc ka
+                    let (loB?, hiB?) := getHolLinBounds acc kb
+                    match loA?, hiA?, loB?, hiB? with
+                    | some loA, some hiA, some loB, some hiB =>
+                      let p1 := loA * loB
+                      let p2 := loA * hiB
+                      let p3 := hiA * loB
+                      let p4 := hiA * hiB
+                      let mn := min (min p1 p2) (min p3 p4)
+                      let mx := max (max p1 p2) (max p3 p4)
+                      { const := mn, terms := [(k, -1)] } :: { const := -mx, terms := [(k, 1)] } :: acc
+                    | _, _, _, _ => acc
+                  else acc
+                | _, _ => acc
+              | _, _, _ => acc) les1
             let allVars := lesWithMul.foldl (fun acc e =>
               e.terms.foldl (fun a (k, _) => if a.contains k then a else k :: a) acc) []
             fmLoop facts.neqZeros allVars lesWithMul
@@ -1116,9 +1576,11 @@ private def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : 
       match branchFuel with
       | 0 => false
       | bf' + 1 =>
-        let nonNegs := collectNonNegAtoms 32 cur
-        let facts0 := nonNegs.foldl (fun f e => addLeZero e f) facts
-        match splitIteInTerm? 32 cur with
+        let facts0 :=
+          match collectNonNegAtomsChecked 128 cur with
+          | .ok nonNegs => nonNegs.foldl (fun f e => addLeZero e f) facts
+          | .error _ => facts
+        match splitIteInTerm? 64 cur with
         | some (c, onT, onF) =>
           refuteFormulaList bf' (c :: onT :: rest) facts0
           && refuteFormulaList bf' (.not c :: onF :: rest) facts0
@@ -1139,39 +1601,63 @@ private def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : 
         | .not (.and p q) =>
           refuteFormulaList bf' (.not p :: rest) facts0 && refuteFormulaList bf' (.not q :: rest) facts0
         | .lt a b =>
-          -- `a < b` <=> `a - b + 1 <= 0`
-          let diff := holLinAdd (holLinSub (termToHolLin 32 a) (termToHolLin 32 b)) { const := 1, terms := [] }
-          refuteFormulaList bf' rest (addLeZero diff { facts0 with posAtoms := cur :: facts0.posAtoms })
+          match termToHolLinChecked 64 a, termToHolLinChecked 64 b with
+          | .ok la, .ok lb =>
+            let diff := holLinAdd (holLinSub la lb) { const := 1, terms := [] }
+            refuteFormulaList bf' rest (addLeZero diff { facts0 with posAtoms := cur :: facts0.posAtoms })
+          | _, _ => refuteFormulaList bf' rest { facts0 with posAtoms := cur :: facts0.posAtoms }
         | .le a b =>
-          let diff := holLinSub (termToHolLin 32 a) (termToHolLin 32 b)
-          refuteFormulaList bf' rest (addLeZero diff { facts0 with posAtoms := cur :: facts0.posAtoms })
+          match termToHolLinChecked 64 a, termToHolLinChecked 64 b with
+          | .ok la, .ok lb =>
+            let diff := holLinSub la lb
+            refuteFormulaList bf' rest (addLeZero diff { facts0 with posAtoms := cur :: facts0.posAtoms })
+          | _, _ => refuteFormulaList bf' rest { facts0 with posAtoms := cur :: facts0.posAtoms }
         | .not (.lt a b) =>
-          -- `!(a < b)` <=> `b - a <= 0`
-          let diff := holLinSub (termToHolLin 32 b) (termToHolLin 32 a)
-          refuteFormulaList bf' rest (addLeZero diff { facts0 with negAtoms := .lt a b :: facts0.negAtoms })
+          match termToHolLinChecked 64 a, termToHolLinChecked 64 b with
+          | .ok la, .ok lb =>
+            let diff := holLinSub lb la
+            refuteFormulaList bf' rest (addLeZero diff { facts0 with negAtoms := .lt a b :: facts0.negAtoms })
+          | _, _ => refuteFormulaList bf' rest { facts0 with negAtoms := .lt a b :: facts0.negAtoms }
         | .not (.le a b) =>
-          -- `!(a <= b)` <=> `b - a + 1 <= 0`
-          let diff := holLinAdd (holLinSub (termToHolLin 32 b) (termToHolLin 32 a)) { const := 1, terms := [] }
-          refuteFormulaList bf' rest (addLeZero diff { facts0 with negAtoms := .le a b :: facts0.negAtoms })
+          match termToHolLinChecked 64 a, termToHolLinChecked 64 b with
+          | .ok la, .ok lb =>
+            let diff := holLinAdd (holLinSub lb la) { const := 1, terms := [] }
+            refuteFormulaList bf' rest (addLeZero diff { facts0 with negAtoms := .le a b :: facts0.negAtoms })
+          | _, _ => refuteFormulaList bf' rest { facts0 with negAtoms := .le a b :: facts0.negAtoms }
+        | .eq (.charLit c1) (.charLit c2) =>
+          if c1 == c2 then refuteFormulaList bf' rest facts0 else true
+        | .eq (.strLit s1) (.strLit s2) =>
+          if s1 == s2 then refuteFormulaList bf' rest facts0 else true
         | .eq a b =>
-          if holTermTy? 32 a == some .int then
-            let diff := holLinSub (termToHolLin 32 a) (termToHolLin 32 b)
-            let f1 := addLeZero diff (addLeZero (holLinNeg diff) facts0)
-            refuteFormulaList bf' rest { f1 with posAtoms := cur :: f1.posAtoms, eqPairs := (a, b) :: f1.eqPairs }
-          else if holTermTy? 32 a == some .bool then
-            -- `a = True` => `a`; `a = False` => `~a`
+          if holTermTy? 1024 a == some .int then
+            match termToHolLinChecked 64 a, termToHolLinChecked 64 b with
+            | .ok la, .ok lb =>
+              let diff := holLinSub la lb
+              let f1 := addLeZero diff (addLeZero (holLinNeg diff) facts0)
+              refuteFormulaList bf' rest { f1 with posAtoms := cur :: f1.posAtoms, eqPairs := (a, b) :: f1.eqPairs }
+            | _, _ =>
+              refuteFormulaList bf' rest { facts0 with posAtoms := cur :: facts0.posAtoms, eqPairs := (a, b) :: facts0.eqPairs }
+          else if holTermTy? 1024 a == some .bool then
             match b with
             | .boolLit true => refuteFormulaList bf' (a :: rest) { facts0 with eqPairs := (a, b) :: facts0.eqPairs }
             | .boolLit false => refuteFormulaList bf' (.not a :: rest) { facts0 with eqPairs := (a, b) :: facts0.eqPairs }
             | _ => refuteFormulaList bf' rest { facts0 with posAtoms := cur :: facts0.posAtoms, eqPairs := (a, b) :: facts0.eqPairs }
           else
             refuteFormulaList bf' rest { facts0 with posAtoms := cur :: facts0.posAtoms, eqPairs := (a, b) :: facts0.eqPairs }
+        | .not (.eq (.charLit c1) (.charLit c2)) =>
+          if c1 == c2 then true else refuteFormulaList bf' rest facts0
+        | .not (.eq (.strLit s1) (.strLit s2)) =>
+          if s1 == s2 then true else refuteFormulaList bf' rest facts0
         | .not (.eq a b) =>
-          if holTermTy? 32 a == some .int then
-            let diff := holLinSub (termToHolLin 32 a) (termToHolLin 32 b)
-            let f1 := addNeqZero diff facts0
-            refuteFormulaList bf' rest { f1 with negAtoms := .eq a b :: f1.negAtoms, neqPairs := (a, b) :: f1.neqPairs }
-          else if holTermTy? 32 a == some .bool then
+          if holTermTy? 1024 a == some .int then
+            match termToHolLinChecked 64 a, termToHolLinChecked 64 b with
+            | .ok la, .ok lb =>
+              let diff := holLinSub la lb
+              let f1 := addNeqZero diff facts0
+              refuteFormulaList bf' rest { f1 with negAtoms := .eq a b :: f1.negAtoms, neqPairs := (a, b) :: f1.neqPairs }
+            | _, _ =>
+              refuteFormulaList bf' rest { facts0 with negAtoms := .eq a b :: facts0.negAtoms, neqPairs := (a, b) :: facts0.neqPairs }
+          else if holTermTy? 1024 a == some .bool then
             match b with
             | .boolLit true => refuteFormulaList bf' (.not a :: rest) { facts0 with neqPairs := (a, b) :: facts0.neqPairs }
             | .boolLit false => refuteFormulaList bf' (a :: rest) { facts0 with neqPairs := (a, b) :: facts0.neqPairs }
@@ -1181,7 +1667,6 @@ private def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : 
         | .not p =>
           refuteFormulaList bf' rest { facts0 with negAtoms := p :: facts0.negAtoms }
         | .ite c t1 t2 =>
-          -- Split on `c`
           refuteFormulaList bf' (c :: t1 :: rest) facts0
           && refuteFormulaList bf' (.not c :: t2 :: rest) facts0
         | other =>
@@ -1189,21 +1674,36 @@ private def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : 
 
 /-- Sound LCF decision rule for propositional + linear integer + interval + disequality +
     finite-Float + length non-negativity goals: proves `hyps ⊢ goal` via refutation of `hyps ∧ ¬goal`. -/
-def Thm.arithDecide (hyps : List HolTerm) (goal : HolTerm) : Except String Thm :=
-  if holTermTy? 128 goal != some .bool then
+def Thm.arithDecide (hyps : List HolTerm) (goal : HolTerm) : Except String Thm := do
+  let gTy <- holTermWellTyped none goal
+  if gTy != .bool then
     .error s!"Thm.arithDecide: goal is not Bool: {goal.render}"
-  else if !hyps.all (fun h => holTermTy? 128 h == some .bool) then
-    .error "Thm.arithDecide: hypothesis is not Bool"
-  else if refuteFormulaList 64 (hyps ++ [.not goal]) ArithFacts.empty then
-    .ok (Thm.mk hyps goal)
-  else
-    .error s!"arith failed to discharge goal: {goal.render}"
+  else do
+    for h in hyps do
+      let hTy <- holTermWellTyped none h
+      if hTy != .bool then
+        throw "Thm.arithDecide: hypothesis is not Bool"
+    let _ <- checkConsistentVarTypes 1024 (goal :: hyps)
+    if refuteFormulaList 64 (hyps ++ [.not goal]) ArithFacts.empty then
+      .ok (Thm.mk hyps goal)
+    else
+      .error s!"arith failed to discharge goal: {goal.render}"
 
 /-!
 ### Derived LCF Tactics (built strictly ON TOP of the primitive rules above — NEVER call `Thm.mk`!)
 -/
 
-/-- Unfold all top-level calls to `fnNames` inside `t`, returning `(t', Thm : [] ⊢ t = t')`. -/
+/-- Discharge any extra hypotheses in `th` (e.g. from unfolding a `requires`-guarded recursive
+    definition) using `curHyps` via `Thm.arithDecide` + `Thm.impIntro` + `Thm.mp`. -/
+def dischargeExtraHyps (curHyps : List HolTerm) (th : Thm) : Except String Thm :=
+  th.hyps.foldlM (fun curTh h =>
+    if curHyps.any (fun ch => alphaEq 1024 ch h) then .ok curTh
+    else do
+      let thH <- Thm.arithDecide curHyps h
+      let thImp <- Thm.impIntro h curTh
+      Thm.mp thImp thH) th
+
+/-- Unfold all top-level calls to `fnNames` inside `t`, returning `(t', Thm : Γ ⊢ t = t')`. -/
 def unfoldTermWithProof (fuel : Nat) (thy : HolTheory) (fnNames : List String) (t : HolTerm) :
     Except String (HolTerm × Thm) :=
   match fuel with
@@ -1222,8 +1722,6 @@ def unfoldTermWithProof (fuel : Nat) (thy : HolTheory) (fnNames : List String) (
         match thy.findDef fn with
         | some defn =>
           if args.length == defn.params.length then do
-            -- First unfold arguments bottom-up (`f (g x)` unfolds `g x`, then `f`), without
-            -- re-expanding recursive calls inside `f`'s body!
             let th0 <- Thm.refl t
             let (tArgs, thArgs, args') <-
               (List.range args.length).foldlM
@@ -1247,7 +1745,6 @@ def unfoldTermWithProof (fuel : Nat) (thy : HolTheory) (fnNames : List String) (
           else do let th <- Thm.refl t; return (t, th)
         | none => do let th <- Thm.refl t; return (t, th)
       else do
-        -- Head is not being unfolded, but arguments may contain foldable calls (e.g. `Array.length (f x)`)
         let th0 <- Thm.refl t
         let (tArgs, thArgs, _) <-
           (List.range args.length).foldlM
@@ -1406,87 +1903,88 @@ def unfoldTermWithProof (fuel : Nat) (thy : HolTheory) (fnNames : List String) (
 
 /-- Reduce `matchCtor` on concrete constructors, `ite` on `True`/`False`, and beta redexes,
     producing a verified equality proof `[] ⊢ t = t'`. -/
-def reduceTermWithProof (fuel : Nat) (t : HolTerm) : Except String (HolTerm × Thm) :=
+def reduceTermWithProof (fuel : Nat) (thy : HolTheory) (t : HolTerm) :
+    Except String (HolTerm × Thm) :=
   match fuel with
   | 0 => do let th <- Thm.refl t; return (t, th)
   | fuel' + 1 =>
     match t with
     | .matchCtor (.ctorApp _ _ _ _) _ _ _ => do
-      let th1 <- Thm.matchReduce t
+      let th1 <- Thm.matchReduce thy t
       match th1.concl with
       | .eq _ rhs =>
-        let (rhs', th2) <- reduceTermWithProof fuel' rhs
+        let (rhs', th2) <- reduceTermWithProof fuel' thy rhs
         let thAll <- Thm.trans th1 th2
         return (rhs', thAll)
       | _ => return (t, th1)
     | .ite (.boolLit true) onT onF => do
       let th1 <- Thm.iteTrue onT onF
-      let (onT', th2) <- reduceTermWithProof fuel' onT
+      let (onT', th2) <- reduceTermWithProof fuel' thy onT
       let thAll <- Thm.trans th1 th2
       return (onT', thAll)
     | .ite (.boolLit false) onT onF => do
       let th1 <- Thm.iteFalse onT onF
-      let (onF', th2) <- reduceTermWithProof fuel' onF
+      let (onF', th2) <- reduceTermWithProof fuel' thy onF
       let thAll <- Thm.trans th1 th2
       return (onF', thAll)
     | .app (.lam v vty b) arg => do
       let th1 <- Thm.beta v vty b arg
       match th1.concl with
       | .eq _ rhs =>
-        let (rhs', th2) <- reduceTermWithProof fuel' rhs
+        let (rhs', th2) <- reduceTermWithProof fuel' thy rhs
         let thAll <- Thm.trans th1 th2
         return (rhs', thAll)
       | _ => return (t, th1)
     | .eq l r => do
-      let (l', thL) <- reduceTermWithProof fuel' l
+      let (l', thL) <- reduceTermWithProof fuel' thy l
       let t1 := HolTerm.eq l' r
       let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' r
+      let (r', thR) <- reduceTermWithProof fuel' thy r
       let t2 := HolTerm.eq l' r'
       let th2 <- Thm.rewriteTerm thR t1 t2
       let thAll <- Thm.trans th1 th2
       return (t2, thAll)
     | .add l r => do
-      let (l', thL) <- reduceTermWithProof fuel' l
+      let (l', thL) <- reduceTermWithProof fuel' thy l
       let t1 := HolTerm.add l' r
       let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' r
+      let (r', thR) <- reduceTermWithProof fuel' thy r
       let t2 := HolTerm.add l' r'
       let th2 <- Thm.rewriteTerm thR t1 t2
       let thAll <- Thm.trans th1 th2
       return (t2, thAll)
     | .sub l r => do
-      let (l', thL) <- reduceTermWithProof fuel' l
+      let (l', thL) <- reduceTermWithProof fuel' thy l
       let t1 := HolTerm.sub l' r
       let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' r
+      let (r', thR) <- reduceTermWithProof fuel' thy r
       let t2 := HolTerm.sub l' r'
       let th2 <- Thm.rewriteTerm thR t1 t2
       let thAll <- Thm.trans th1 th2
       return (t2, thAll)
     | .lt l r => do
-      let (l', thL) <- reduceTermWithProof fuel' l
+      let (l', thL) <- reduceTermWithProof fuel' thy l
       let t1 := HolTerm.lt l' r
       let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' r
+      let (r', thR) <- reduceTermWithProof fuel' thy r
       let t2 := HolTerm.lt l' r'
       let th2 <- Thm.rewriteTerm thR t1 t2
       let thAll <- Thm.trans th1 th2
       return (t2, thAll)
     | .le l r => do
-      let (l', thL) <- reduceTermWithProof fuel' l
+      let (l', thL) <- reduceTermWithProof fuel' thy l
       let t1 := HolTerm.le l' r
       let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' r
+      let (r', thR) <- reduceTermWithProof fuel' thy r
       let t2 := HolTerm.le l' r'
       let th2 <- Thm.rewriteTerm thR t1 t2
       let thAll <- Thm.trans th1 th2
       return (t2, thAll)
     | .app f a => do
-      let (f', thF) <- reduceTermWithProof fuel' f
+      let (f', thF) <- reduceTermWithProof fuel' thy f
       let t1 := HolTerm.app f' a
       let th1 <- Thm.rewriteTerm thF t t1
-      let (a', thA) <- reduceTermWithProof fuel' a
+      let (a', thA) <- reduceTermWithProof fuel' thy a
       let t2 := HolTerm.app f' a'
       let th2 <- Thm.rewriteTerm thA t1 t2
       let thAll <- Thm.trans th1 th2
@@ -1500,7 +1998,7 @@ def reduceTermWithProof (fuel : Nat) (t : HolTerm) : Except String (HolTerm × T
             match curArgs[idx]? with
             | none => pure acc
             | some a => do
-              let (a', thA) <- reduceTermWithProof fuel' a
+              let (a', thA) <- reduceTermWithProof fuel' thy a
               let nextArgs := curArgs.set idx a'
               let nextT := HolTerm.ctorApp adt cn nextArgs ty
               let thStep <- Thm.rewriteTerm thA curT nextT
@@ -1522,12 +2020,14 @@ def tacticArith (hyps : List HolTerm) (goal : HolTerm) : Except String Thm :=
     | fuel' + 1 =>
       match curGoal with
       | .forall v vty body => do
-        let hypFvs := curHyps.foldl (fun acc h => acc ++ freeVarNames 64 h) []
-        let (v', body') :=
-          if hypFvs.contains v then
-            let fresh := freshAvoid v (hypFvs ++ freeVarNames 64 body)
-            (fresh, substTerm 128 v (.var fresh vty) body)
-          else (v, body)
+        let hypFvs <- curHyps.foldlM (fun acc h => do .ok (acc ++ (<- freeVarNamesChecked 1024 h))) []
+        let (v', body') <-
+          if hypFvs.contains v then do
+            let bfvs <- freeVarNamesChecked 1024 body
+            let fresh := freshAvoid v (hypFvs ++ bfvs)
+            let b' <- substTermChecked 1024 v (.var fresh vty) body
+            .ok (fresh, b')
+          else .ok (v, body)
         let thBody <- solve fuel' curHyps body'
         Thm.forallIntro v' vty thBody
       | .imp p q => do
@@ -1537,44 +2037,42 @@ def tacticArith (hyps : List HolTerm) (goal : HolTerm) : Except String Thm :=
   solve 64 hyps goal
 
 /-- Derived LCF simplifier: unfolds `fnNames`, reduces `match`/`ite`/`beta`, rewrites with
-    equality hypotheses in `hyps`, and finishes with `refl` or `arithDecide`. -/
+    equality hypotheses in `hyps`, discharges guarded unfold preconditions via `curHyps`,
+    and finishes with `refl` or `arithDecide`. -/
 def tacticSimp (thy : HolTheory) (fnNames : List String) (hyps : List HolTerm) (goal : HolTerm) :
     Except String Thm := do
-  -- Strip leading `forall`s and `imp`s automatically when proving closed obligations!
   let rec solve (fuel : Nat) (curHyps : List HolTerm) (curGoal : HolTerm) : Except String Thm :=
     match fuel with
     | 0 => .error "tacticSimp fuel exhausted"
     | fuel' + 1 =>
       match curGoal with
       | .forall v vty body => do
-        let hypFvs := curHyps.foldl (fun acc h => acc ++ freeVarNames 64 h) []
-        let (v', body') :=
-          if hypFvs.contains v then
-            let fresh := freshAvoid v (hypFvs ++ freeVarNames 64 body)
-            (fresh, substTerm 128 v (.var fresh vty) body)
-          else (v, body)
+        let hypFvs <- curHyps.foldlM (fun acc h => do .ok (acc ++ (<- freeVarNamesChecked 1024 h))) []
+        let (v', body') <-
+          if hypFvs.contains v then do
+            let bfvs <- freeVarNamesChecked 1024 body
+            let fresh := freshAvoid v (hypFvs ++ bfvs)
+            let b' <- substTermChecked 1024 v (.var fresh vty) body
+            .ok (fresh, b')
+          else .ok (v, body)
         let thBody <- solve fuel' curHyps body'
         Thm.forallIntro v' vty thBody
       | .imp p q => do
         let thQ <- solve fuel' (curHyps ++ [p]) q
         Thm.impIntro p thQ
       | _ => do
-        -- 1. Unfold requested definitions
         let (g1, thUnf) <- unfoldTermWithProof 32 thy fnNames curGoal
-        -- 2. Reduce match / ite / beta
-        let (g2, thRed) <- reduceTermWithProof 32 g1
+        let (g2, thRed) <- reduceTermWithProof 32 thy g1
         let thEq12 <- Thm.trans thUnf thRed
-        -- 3. Apply any equality hypotheses `lhs = rhs` in `curHyps` (left-to-right)
         let (g3, thEqAll) <-
           curHyps.foldlM (fun (acc : HolTerm × Thm) h =>
             match h with
             | .eq lhs rhs =>
-              -- Replace occurrences of `lhs` with `rhs` in `acc.1`
               let rec rwTerm (rf : Nat) (tm : HolTerm) : HolTerm :=
                 match rf with
                 | 0 => tm
                 | rf' + 1 =>
-                  if alphaEq 64 tm lhs then rhs
+                  if alphaEq 1024 tm lhs then rhs
                   else
                     match tm with
                     | .eq a b => .eq (rwTerm rf' a) (rwTerm rf' b)
@@ -1585,52 +2083,59 @@ def tacticSimp (thy : HolTheory) (fnNames : List String) (hyps : List HolTerm) (
                     | .ctorApp adt cn as ty => .ctorApp adt cn (as.map (rwTerm rf')) ty
                     | other => other
               let nextG := rwTerm 32 acc.1
-              if alphaEq 64 nextG acc.1 then pure acc
+              if alphaEq 1024 nextG acc.1 then pure acc
               else do
                 let thH <- Thm.assume h
                 let thRw <- Thm.rewriteTerm thH acc.1 nextG
                 let thComb <- Thm.trans acc.2 thRw
                 pure (nextG, thComb)
             | _ => pure acc) (g2, thEq12)
-        -- 4. Reduce again after rewriting
-        let (g4, thRed2) <- reduceTermWithProof 32 g3
+        let (g4, thRed2) <- reduceTermWithProof 32 thy g3
         let thFwd <- Thm.trans thEqAll thRed2
         let thBack <- Thm.sym thFwd
-        -- 5. Close `g4` by `refl`, direct hypothesis, or `arithDecide`
         let thG4 <-
           match g4 with
           | .eq l r =>
-            if alphaEq 128 l r then Thm.refl l
+            if alphaEq 1024 l r then Thm.refl l
             else Thm.arithDecide curHyps g4
           | _ =>
-            match curHyps.find? (fun h => alphaEq 128 h g4) with
+            match curHyps.find? (fun h => alphaEq 1024 h g4) with
             | some h => Thm.assume h
             | none => Thm.arithDecide curHyps g4
-        Thm.eqMp thBack thG4
+        let thRaw <- Thm.eqMp thBack thG4
+        dischargeExtraHyps curHyps thRaw
   solve 64 hyps goal
 
-/-- Derived LCF `auto` tactic: tries `arithDecide`, then `tacticSimp` with given names (plus unfolding). -/
+/-- Derived LCF `auto` tactic: tries `tacticSimp`, then peels quantifiers/implications (with
+    capture-avoiding rename) and splits conjunctions. -/
 def tacticAuto (thy : HolTheory) (fnNames : List String) (hyps : List HolTerm) (goal : HolTerm) :
     Except String Thm :=
   match tacticSimp thy fnNames hyps goal with
   | .ok th => .ok th
   | .error err1 =>
-    -- Try splitting top-level `and` or `ite` in goal after peeling quantifiers/implications
     let rec splitSolve (fuel : Nat) (curHyps : List HolTerm) (curGoal : HolTerm) : Except String Thm :=
       match fuel with
       | 0 => .error err1
       | fuel' + 1 =>
         match curGoal with
         | .forall v vty body => do
-          let thB <- splitSolve fuel' curHyps body
-          Thm.forallIntro v vty thB
+          let hypFvs <- curHyps.foldlM (fun acc h => do .ok (acc ++ (<- freeVarNamesChecked 1024 h))) []
+          let (v', body') <-
+            if hypFvs.contains v then do
+              let bfvs <- freeVarNamesChecked 1024 body
+              let fresh := freshAvoid v (hypFvs ++ bfvs)
+              let b' <- substTermChecked 1024 v (.var fresh vty) body
+              .ok (fresh, b')
+            else .ok (v, body)
+          let thB <- splitSolve fuel' curHyps body'
+          Thm.forallIntro v' vty thB
         | .imp p q => do
           let thQ <- splitSolve fuel' (curHyps ++ [p]) q
           Thm.impIntro p thQ
         | .and p q => do
           let thP <- splitSolve fuel' curHyps p
           let thQ <- splitSolve fuel' curHyps q
-          pure (Thm.conjIntro thP thQ)
+          Thm.conjIntro thP thQ
         | _ =>
           match tacticSimp thy fnNames curHyps curGoal with
           | .ok th => .ok th

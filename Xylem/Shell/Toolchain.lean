@@ -67,9 +67,11 @@ def verifyLlvmIr (tc : Toolchain) (llPath : System.FilePath) : IO (Except String
 
 /-- Compile textual LLVM IR together with optional C runtime sources via `clang`. -/
 def compileLlvmIr (tc : Toolchain) (llPath : System.FilePath)
-    (cSources : List System.FilePath) (outBin : System.FilePath) : IO (Except String Unit) := do
+    (cSources : List System.FilePath) (outBin : System.FilePath)
+    (extraFlags : Array String := #["-O2"]) : IO (Except String Unit) := do
   let args : Array String :=
-    #["-O2", "-Wno-override-module", llPath.toString]
+    extraFlags
+    ++ #["-Wno-override-module", llPath.toString]
     ++ (cSources.map (·.toString)).toArray
     ++ #["-o", outBin.toString]
   let out <- runExternalTool tc.clangPath args

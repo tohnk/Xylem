@@ -1,3 +1,6 @@
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -11,4 +14,16 @@ void xylem_trap(const char *msg) {
     }
     fflush(stderr);
     abort();
+}
+
+void xylem_print_i64(int64_t val) {
+    printf("%" PRId64 "\n", val);
+}
+
+void xylem_print_bool(bool val) {
+    printf("%s\n", val ? "True" : "False");
+}
+
+void xylem_print_unit(void) {
+    printf("()\n");
 }

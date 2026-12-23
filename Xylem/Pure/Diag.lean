@@ -24,16 +24,21 @@ def Diag.format (d : Diag) : String :=
   s!"{d.file}:{d.span.startPos.line}:{d.span.startPos.col}: {d.severity.label}: {d.message}"
 
 def versionString : String :=
-  "xylem 0.1.0 (milestone-0)"
+  "xylem 0.1.0 (milestone-1)"
 
 def helpText : String :=
   String.intercalate "\n"
-    [ "Usage: xylem <command>"
+    [ "Usage: xylem <command> [args]"
     , ""
     , "Commands:"
-    , "  check-toolchain   Verify local opt/clang LLVM toolchain"
-    , "  --version         Print compiler version"
-    , "  --help            Show this help message"
+    , "  check <file.xy>             Parse, typecheck, and lower to Core IR"
+    , "  eval <file.xy>              Run Core IR reference interpreter on `main`"
+    , "  emit-ll <file.xy> [-o out]  Emit and verify LLVM IR (.ll)"
+    , "  build <file.xy> [-o out]    Compile to a native binary via opt + clang"
+    , "  run <file.xy>               Compile into out/ and execute"
+    , "  check-toolchain             Verify local opt/clang LLVM toolchain"
+    , "  --version                   Print compiler version"
+    , "  --help                      Show this help message"
     ]
 
 end Xylem.Pure

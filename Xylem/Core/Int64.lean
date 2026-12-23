@@ -15,11 +15,15 @@ def inI64Range (n : Int) : Bool :=
 inductive TrapReason where
   | intOverflow
   | divByZero
+  | nonFiniteFloat
+  | byteOverflow
   deriving Repr, BEq, DecidableEq
 
 def TrapReason.message : TrapReason -> String
   | .intOverflow => "integer overflow"
   | .divByZero => "division by zero"
+  | .nonFiniteFloat => "non-finite float"
+  | .byteOverflow => "byte overflow"
 
 inductive IntResult where
   | ok (val : Int)

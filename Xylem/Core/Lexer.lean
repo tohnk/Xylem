@@ -3,9 +3,10 @@ import Xylem.Core.Span
 namespace Xylem.Core
 
 /-!
-Lexer for Xylem v1 (Milestone 1).
-Pure, total (structurally bounded by remaining input characters), tracking exact spans.
-Rejects tab characters so indentation column math is unambiguous.
+Lexer for Xylem v1 (Milestone 2).
+Pure, total, tracking exact spans. Rejects tabs for unambiguous indentation.
+Supports `data`, `record`, `deriving`, lambdas `\`, braces `{ }`, `..`,
+finite `Float` literals, `Char` literals, and qualified identifiers.
 -/
 
 inductive TokKind where
@@ -16,6 +17,9 @@ inductive TokKind where
   | kwFfi
   | kwModule
   | kwExposing
+  | kwData
+  | kwRecord
+  | kwDeriving
   | kwLet
   | kwIn
   | kwCase
@@ -28,14 +32,20 @@ inductive TokKind where
   | lowerIdent (name : String)
   | upperIdent (name : String)
   | intLit (val : Nat)
+  | floatLit (raw : String) (val : Float)
+  | charLit (val : Char)
   | wildcard
   | hole (label : Option String)
   -- Delimiters & punctuation
   | lParen
   | rParen
+  | lBrace
+  | rBrace
   | comma
   | colon
   | dot
+  | dotDot
+  | backslash
   | eq
   | arrow
   | pipe
@@ -59,7 +69,7 @@ inductive TokKind where
   | vSemi
   | vClose
   | eof
-  deriving Repr, BEq, DecidableEq
+  deriving Repr, BEq
 
 def TokKind.describe : TokKind -> String
   | .kwCore => "`core`"
@@ -68,6 +78,9 @@ def TokKind.describe : TokKind -> String
   | .kwFfi => "`ffi`"
   | .kwModule => "`module`"
   | .kwExposing => "`exposing`"
+  | .kwData => "`data`"
+  | .kwRecord => "`record`"
+  | .kwDeriving => "`deriving`"
   | .kwLet => "`let`"
   | .kwIn => "`in`"
   | .kwCase => "`case`"
@@ -79,14 +92,20 @@ def TokKind.describe : TokKind -> String
   | .lowerIdent s => s!"identifier `{s}`"
   | .upperIdent s => s!"type/constructor `{s}`"
   | .intLit n => s!"integer `{n}`"
+  | .floatLit raw _ => s!"float `{raw}`"
+  | .charLit c => s!"char `'{c}'`"
   | .wildcard => "`_`"
   | .hole none => "`_?`"
   | .hole (some s) => s!"`_?{s}`"
   | .lParen => "`(`"
   | .rParen => "`)`"
+  | .lBrace => "`{`"
+  | .rBrace => "`}`"
   | .comma => "`,`"
   | .colon => "`:`"
   | .dot => "`.`"
+  | .dotDot => "`..`"
+  | .backslash => "`\\`"
   | .eq => "`=`"
   | .arrow => "`->`"
   | .pipe => "`|`"
@@ -173,17 +192,17 @@ private def takeIdent (cs : List Char) (p : Pos) (acc : List Char) :
   | [] =>
     (String.ofList acc.reverse, [], p)
 
-private def takeDecDigits (cs : List Char) (p : Pos) (val : Nat) :
-    Nat × List Char × Pos :=
+private def takeDecDigitsChars (cs : List Char) (p : Pos) (val : Nat) (chars : List Char) :
+    Nat × List Char × List Char × Pos :=
   match cs with
   | c :: rest =>
     if isDigit c then
-      takeDecDigits rest (advancePos p c) (val * 10 + (c.toNat - '0'.toNat))
+      takeDecDigitsChars rest (advancePos p c) (val * 10 + (c.toNat - '0'.toNat)) (c :: chars)
     else if c == '_' then
-      takeDecDigits rest (advancePos p c) val
+      takeDecDigitsChars rest (advancePos p c) val chars
     else
-      (val, cs, p)
-  | [] => (val, [], p)
+      (val, chars, cs, p)
+  | [] => (val, chars, [], p)
 
 private def takeHexDigits (cs : List Char) (p : Pos) (val : Nat) (count : Nat) :
     Nat × Nat × List Char × Pos :=
@@ -198,6 +217,104 @@ private def takeHexDigits (cs : List Char) (p : Pos) (val : Nat) (count : Nat) :
         (val, count, cs, p)
   | [] => (val, count, [], p)
 
+/-- Parse a finite decimal float literal from integer digits, fractional digits, and signed exponent. -/
+private def buildFloat (intPart : Nat) (fracDigits : List Nat) (expSign : Int) (expVal : Nat) : Float :=
+  let (mantissa, fracLen) :=
+    fracDigits.foldl (fun (m, k) d => (m * 10 + d, k + 1)) (intPart, 0)
+  let totalExp : Int := expSign * (Int.ofNat expVal) - (Int.ofNat fracLen)
+  if totalExp >= 0 then
+    Float.ofScientific mantissa false totalExp.toNat
+  else
+    Float.ofScientific mantissa true (-totalExp).toNat
+
+private def takeFracDigits (cs : List Char) (p : Pos) (acc : List Nat) (chars : List Char) :
+    List Nat × List Char × List Char × Pos :=
+  match cs with
+  | c :: rest =>
+    if isDigit c then
+      takeFracDigits rest (advancePos p c) ((c.toNat - '0'.toNat) :: acc) (c :: chars)
+    else if c == '_' then
+      takeFracDigits rest (advancePos p c) acc chars
+    else
+      (acc.reverse, chars, cs, p)
+  | [] => (acc.reverse, chars, [], p)
+
+private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
+    Except LexError (TokKind × List Char × Pos) := do
+  let (intVal, intChars, rest1, p2) :=
+    takeDecDigitsChars rest0 p1 (firstChar.toNat - '0'.toNat) [firstChar]
+  -- Check for fractional part (`.` followed immediately by a digit)
+  let (hasDot, fracDigits, chars2, rest2, p3) :=
+    match rest1 with
+    | '.' :: d :: r =>
+      if isDigit d then
+        let pd := advancePos p2 '.'
+        let pd1 := advancePos pd d
+        let (fdigs, fchars, r', p') :=
+          takeFracDigits r pd1 [d.toNat - '0'.toNat] (d :: '.' :: intChars)
+        (true, fdigs, fchars, r', p')
+      else
+        (false, [], intChars, rest1, p2)
+    | _ => (false, [], intChars, rest1, p2)
+  -- Check for exponent (`e` or `E`)
+  match rest2 with
+  | 'e' :: r | 'E' :: r =>
+    let pe := advancePos p3 'e'
+    let (expSign, chars3, rAfterSign, pSign) :=
+      match r with
+      | '+' :: r' => (1, '+' :: 'e' :: chars2, r', advancePos pe '+')
+      | '-' :: r' => (-1, '-' :: 'e' :: chars2, r', advancePos pe '-')
+      | _ => (1, 'e' :: chars2, r, pe)
+    match rAfterSign with
+    | d :: r' =>
+      if isDigit d then
+        let pd := advancePos pSign d
+        let (expVal, expChars, rFinal, pFinal) :=
+          takeDecDigitsChars r' pd (d.toNat - '0'.toNat) (d :: chars3)
+        let raw := String.ofList expChars.reverse
+        let f := buildFloat intVal fracDigits expSign expVal
+        if f.isNaN || f.isInf then
+          .error { span := { startPos := p0, endPos := pFinal }, message := s!"float literal `{raw}` is not finite" }
+        else
+          .ok (.floatLit raw f, rFinal, pFinal)
+      else
+        .error { span := { startPos := p0, endPos := pSign }, message := "expected exponent digits in float literal" }
+    | [] =>
+      .error { span := { startPos := p0, endPos := pSign }, message := "expected exponent digits in float literal" }
+  | _ =>
+    if hasDot then
+      let raw := String.ofList chars2.reverse
+      let f := buildFloat intVal fracDigits 1 0
+      if f.isNaN || f.isInf then
+        .error { span := { startPos := p0, endPos := p3 }, message := s!"float literal `{raw}` is not finite" }
+      else
+        .ok (.floatLit raw f, rest2, p3)
+    else
+      .ok (.intLit intVal, rest2, p3)
+
+private def parseCharLit (cs : List Char) (p0 p1 : Pos) :
+    Except LexError (Char × List Char × Pos) :=
+  match cs with
+  | '\\' :: esc :: '\'' :: rest =>
+    let p2 := advancePos (advancePos (advancePos p1 '\\') esc) '\''
+    match esc with
+    | 'n' => .ok ('\n', rest, p2)
+    | 'r' => .ok ('\r', rest, p2)
+    | 't' => .ok ('\t', rest, p2)
+    | '\\' => .ok ('\\', rest, p2)
+    | '\'' => .ok ('\'', rest, p2)
+    | '0' => .ok (Char.ofNat 0, rest, p2)
+    | other =>
+      .error { span := { startPos := p0, endPos := p2 }, message := s!"unknown character escape `\\{other}`" }
+  | c :: '\'' :: rest =>
+    if c == '\n' || c == '\'' then
+      .error { span := { startPos := p0, endPos := advancePos p1 c }, message := "invalid character literal" }
+    else
+      let p2 := advancePos (advancePos p1 c) '\''
+      .ok (c, rest, p2)
+  | _ =>
+    .error { span := { startPos := p0, endPos := p1 }, message := "unterminated or malformed character literal" }
+
 private def keywordOrLower (s : String) : TokKind :=
   match s with
   | "core" => .kwCore
@@ -206,6 +323,9 @@ private def keywordOrLower (s : String) : TokKind :=
   | "ffi" => .kwFfi
   | "module" => .kwModule
   | "exposing" => .kwExposing
+  | "data" => .kwData
+  | "record" => .kwRecord
+  | "deriving" => .kwDeriving
   | "let" => .kwLet
   | "in" => .kwIn
   | "case" => .kwCase
@@ -252,6 +372,9 @@ private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
       let (lbl, rest', p2) := takeIdent rest p1 []
       let kind := if lbl.isEmpty then TokKind.hole none else TokKind.hole (some lbl)
       lexLoop fuel' rest' p2 (Token.mk kind { startPos := p, endPos := p2 } :: acc)
+    | '.' :: '.' :: rest =>
+      let p' := advancePos (advancePos p '.') '.'
+      lexLoop fuel' rest p' (Token.mk .dotDot { startPos := p, endPos := p' } :: acc)
     | '-' :: '>' :: rest =>
       let p' := advancePos (advancePos p '-') '>'
       lexLoop fuel' rest p' (Token.mk .arrow { startPos := p, endPos := p' } :: acc)
@@ -283,14 +406,23 @@ private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
         .error { span := { startPos := p, endPos := p2 }, message := "expected hex digits after `0x`" }
       else
         lexLoop fuel' rest' p2 (Token.mk (.intLit val) { startPos := p, endPos := p2 } :: acc)
+    | '\'' :: rest =>
+      let p1 := advancePos p '\''
+      match parseCharLit rest p p1 with
+      | .error e => .error e
+      | .ok (ch, rest', p2) =>
+        lexLoop fuel' rest' p2 (Token.mk (.charLit ch) { startPos := p, endPos := p2 } :: acc)
     | c :: rest =>
       let p1 := advancePos p c
       match c with
       | '(' => lexLoop fuel' rest p1 (Token.mk .lParen { startPos := p, endPos := p1 } :: acc)
       | ')' => lexLoop fuel' rest p1 (Token.mk .rParen { startPos := p, endPos := p1 } :: acc)
+      | '{' => lexLoop fuel' rest p1 (Token.mk .lBrace { startPos := p, endPos := p1 } :: acc)
+      | '}' => lexLoop fuel' rest p1 (Token.mk .rBrace { startPos := p, endPos := p1 } :: acc)
       | ',' => lexLoop fuel' rest p1 (Token.mk .comma { startPos := p, endPos := p1 } :: acc)
       | ':' => lexLoop fuel' rest p1 (Token.mk .colon { startPos := p, endPos := p1 } :: acc)
       | '.' => lexLoop fuel' rest p1 (Token.mk .dot { startPos := p, endPos := p1 } :: acc)
+      | '\\' => lexLoop fuel' rest p1 (Token.mk .backslash { startPos := p, endPos := p1 } :: acc)
       | '=' => lexLoop fuel' rest p1 (Token.mk .eq { startPos := p, endPos := p1 } :: acc)
       | '|' => lexLoop fuel' rest p1 (Token.mk .pipe { startPos := p, endPos := p1 } :: acc)
       | '+' => lexLoop fuel' rest p1 (Token.mk .plus { startPos := p, endPos := p1 } :: acc)
@@ -302,8 +434,10 @@ private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
       | '>' => lexLoop fuel' rest p1 (Token.mk .gt { startPos := p, endPos := p1 } :: acc)
       | _ =>
         if isDigit c then
-          let (val, rest', p2) := takeDecDigits rest p1 (c.toNat - '0'.toNat)
-          lexLoop fuel' rest' p2 (Token.mk (.intLit val) { startPos := p, endPos := p2 } :: acc)
+          match parseNumber c rest p p1 with
+          | .error e => .error e
+          | .ok (tokK, rest', p2) =>
+            lexLoop fuel' rest' p2 (Token.mk tokK { startPos := p, endPos := p2 } :: acc)
         else if isLowerStart c then
           let (ident, rest', p2) := takeIdent rest p1 [c]
           lexLoop fuel' rest' p2 (Token.mk (keywordOrLower ident) { startPos := p, endPos := p2 } :: acc)

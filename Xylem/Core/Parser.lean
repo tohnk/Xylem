@@ -5,14 +5,15 @@ import Xylem.Core.Layout
 namespace Xylem.Core
 
 /-!
-Recursive-descent + precedence-climbing parser for Xylem v1 (Milestone 1).
+Recursive-descent + precedence-climbing parser for Xylem v1 (Milestone 2).
 Pure and total (explicit fuel proportional to token count; zero `partial`).
-Enforces:
-  - Fixed operator precedence (SPEC.md Section 1)
-  - Non-associative comparison operators (`a == b == c` rejected)
-  - Single branching construct (`case <expr> of` + scrutinee-less `case | ...`)
-  - Exact `Int` literal bounds (`i64Min` via unary `-9223372036854775808`)
-  - Data-first syntactic `|>` desugaring
+Supports:
+  - `data` ADT declarations & `record` nominal record declarations with `deriving (Eq, Ord)`
+  - Generic type expressions (`Maybe a`, `(a, b)`, `(a -> b) -> a -> b`)
+  - Nested patterns (constructors, nominal records with punning & `..`, tuples, literals)
+  - Explicit lambdas `\x y -> expr`, tuples, record literals/updates (nested paths), field access
+  - Qualified calls (`Float.add`, `Point.compare`), finite `Float` & `Char` literals
+  - Fixed SPEC precedence, non-associative comparisons, data-first `|>`, single branching `case`
 -/
 
 structure ParseError where
@@ -40,9 +41,6 @@ private def PState.peekAt (st : PState) (delta : Nat) : Token :=
   else
     st.peek
 
-private def PState.advance (st : PState) : Token × PState :=
-  (st.peek, { st with pos := st.pos + 1 })
-
 private def expectTok (k : TokKind) (st : PState) : PResult Token :=
   let tok := st.peek
   if tok.kind == k then
@@ -54,42 +52,94 @@ private def skipSemis (fuel : Nat) (st : PState) : PState :=
   match fuel with
   | 0 => st
   | fuel' + 1 =>
-    if st.peek.kind == .vSemi then
+    if st.peek.kind == TokKind.vSemi then
       skipSemis fuel' { st with pos := st.pos + 1 }
     else
       st
 
-private def parseTyAtom (fuel : Nat) (st : PState) : PResult TyExpr :=
-  match fuel with
-  | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
-  | fuel' + 1 =>
-    let tok := st.peek
-    match tok.kind with
-    | .upperIdent name =>
-      .ok (.name name tok.span, { st with pos := st.pos + 1 })
-    | .lParen =>
-      let st1 := { st with pos := st.pos + 1 }
-      if st1.peek.kind == .rParen then
-        let rp := st1.peek
-        .ok (.unit (Span.merge tok.span rp.span), { st1 with pos := st1.pos + 1 })
-      else
-        match parseTyExpr fuel' st1 with
-        | .error e => .error e
-        | .ok (ty, st2) =>
-          match expectTok .rParen st2 with
-          | .error e => .error e
-          | .ok (_, st3) => .ok (ty, st3)
-    | _ =>
-      .error { span := tok.span, message := s!"expected type, got {tok.kind.describe}" }
-where
-  parseTyExpr (fuel : Nat) (st : PState) : PResult TyExpr :=
+private def canStartTyAtom (k : TokKind) : Bool :=
+  match k with
+  | .upperIdent _ | .lowerIdent _ | .lParen => true
+  | _ => false
+
+mutual
+  private def parseTyAtom (fuel : Nat) (st : PState) : PResult TyExpr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
-      match parseTyAtom fuel' st with
+      let tok := st.peek
+      match tok.kind with
+      | .upperIdent name =>
+        .ok (.con name [] tok.span, { st with pos := st.pos + 1 })
+      | .lowerIdent name =>
+        .ok (.var name tok.span, { st with pos := st.pos + 1 })
+      | .lParen =>
+        let st1 := { st with pos := st.pos + 1 }
+        if st1.peek.kind == TokKind.rParen then
+          let rp := st1.peek
+          .ok (.unit (Span.merge tok.span rp.span), { st1 with pos := st1.pos + 1 })
+        else
+          match parseTyExpr fuel' st1 with
+          | .error e => .error e
+          | .ok (firstTy, st2) =>
+            if st2.peek.kind == TokKind.comma then
+              parseTyTupleRest fuel' tok.span [firstTy] { st2 with pos := st2.pos + 1 }
+            else
+              match expectTok .rParen st2 with
+              | .error e => .error e
+              | .ok (rp, st3) => .ok (.paren firstTy (Span.merge tok.span rp.span), st3)
+      | _ =>
+        .error { span := tok.span, message := s!"expected type, got {tok.kind.describe}" }
+
+  private def parseTyTupleRest (fuel : Nat) (startSpan : Span) (acc : List TyExpr) (st : PState) :
+      PResult TyExpr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      match parseTyExpr fuel' st with
+      | .error e => .error e
+      | .ok (t, st1) =>
+        let acc' := t :: acc
+        if st1.peek.kind == TokKind.comma then
+          parseTyTupleRest fuel' startSpan acc' { st1 with pos := st1.pos + 1 }
+        else
+          match expectTok .rParen st1 with
+          | .error e => .error e
+          | .ok (rp, st2) => .ok (.tuple acc'.reverse (Span.merge startSpan rp.span), st2)
+
+  private def parseTyApp (fuel : Nat) (st : PState) : PResult TyExpr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      match st.peek.kind with
+      | .upperIdent name =>
+        let startSp := st.peek.span
+        let st1 := { st with pos := st.pos + 1 }
+        parseTyConArgs fuel' name startSp [] st1
+      | _ => parseTyAtom fuel' st
+
+  private def parseTyConArgs (fuel : Nat) (name : String) (startSp : Span)
+      (acc : List TyExpr) (st : PState) : PResult TyExpr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      if canStartTyAtom st.peek.kind then
+        match parseTyAtom fuel' st with
+        | .error e => .error e
+        | .ok (arg, st1) => parseTyConArgs fuel' name startSp (arg :: acc) st1
+      else
+        let args := acc.reverse
+        let endSp := match args.getLast? with | some a => a.span | none => startSp
+        .ok (.con name args (Span.merge startSp endSp), st)
+
+  private def parseTyExpr (fuel : Nat) (st : PState) : PResult TyExpr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      match parseTyApp fuel' st with
       | .error e => .error e
       | .ok (lhs, st1) =>
-        if st1.peek.kind == .arrow then
+        if st1.peek.kind == TokKind.arrow then
           let st2 := { st1 with pos := st1.pos + 1 }
           match parseTyExpr fuel' st2 with
           | .error e => .error e
@@ -97,43 +147,154 @@ where
             .ok (.arrow lhs rhs (Span.merge lhs.span rhs.span), st3)
         else
           .ok (lhs, st1)
+end
 
-private def parsePat (st : PState) : PResult Pat :=
-  let tok := st.peek
-  match tok.kind with
-  | .wildcard => .ok (.wild tok.span, { st with pos := st.pos + 1 })
-  | .lowerIdent name => .ok (.var name tok.span, { st with pos := st.pos + 1 })
-  | .kwTrue => .ok (.boolLit true tok.span, { st with pos := st.pos + 1 })
-  | .kwFalse => .ok (.boolLit false tok.span, { st with pos := st.pos + 1 })
-  | .intLit n =>
-    if Int.ofNat n <= i64Max then
-      .ok (.intLit (Int.ofNat n) tok.span, { st with pos := st.pos + 1 })
-    else
-      .error { span := tok.span, message := s!"integer pattern `{n}` exceeds signed 64-bit range" }
-  | .minus =>
-    let st1 := { st with pos := st.pos + 1 }
-    match st1.peek.kind with
-    | .intLit n =>
-      let negVal : Int := -(Int.ofNat n)
-      if inI64Range negVal then
-        .ok (.intLit negVal (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
+private def canStartPatAtom (k : TokKind) : Bool :=
+  match k with
+  | .wildcard | .lowerIdent _ | .upperIdent _ | .kwTrue | .kwFalse
+  | .intLit _ | .charLit _ | .lParen => true
+  | _ => false
+
+mutual
+  private def parsePatAtom (fuel : Nat) (st : PState) : PResult Pat :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      let tok := st.peek
+      match tok.kind with
+      | .wildcard => .ok (.wild tok.span, { st with pos := st.pos + 1 })
+      | .lowerIdent name => .ok (.var name tok.span, { st with pos := st.pos + 1 })
+      | .kwTrue => .ok (.boolLit true tok.span, { st with pos := st.pos + 1 })
+      | .kwFalse => .ok (.boolLit false tok.span, { st with pos := st.pos + 1 })
+      | .charLit c => .ok (.charLit c tok.span, { st with pos := st.pos + 1 })
+      | .intLit n =>
+        if Int.ofNat n <= i64Max then
+          .ok (.intLit (Int.ofNat n) tok.span, { st with pos := st.pos + 1 })
+        else
+          .error { span := tok.span, message := s!"integer pattern `{n}` exceeds signed 64-bit range" }
+      | .minus =>
+        let st1 := { st with pos := st.pos + 1 }
+        match st1.peek.kind with
+        | .intLit n =>
+          let negVal : Int := -(Int.ofNat n)
+          if inI64Range negVal then
+            .ok (.intLit negVal (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
+          else
+            .error { span := Span.merge tok.span st1.peek.span, message := s!"integer pattern `-{n}` exceeds signed 64-bit range" }
+        | _ =>
+          .error { span := st1.peek.span, message := s!"expected integer literal after `-` in pattern, got {st1.peek.kind.describe}" }
+      | .upperIdent name =>
+        let st1 := { st with pos := st.pos + 1 }
+        if st1.peek.kind == TokKind.lBrace then
+          parseRecordPat fuel' name tok.span { st1 with pos := st1.pos + 1 } []
+        else
+          .ok (.ctor name [] tok.span, st1)
+      | .lParen =>
+        let st1 := { st with pos := st.pos + 1 }
+        if st1.peek.kind == TokKind.rParen then
+          let rp := st1.peek
+          .ok (.unitLit (Span.merge tok.span rp.span), { st1 with pos := st1.pos + 1 })
+        else
+          match parsePat fuel' st1 with
+          | .error e => .error e
+          | .ok (firstP, st2) =>
+            if st2.peek.kind == TokKind.comma then
+              parsePatTupleRest fuel' tok.span [firstP] { st2 with pos := st2.pos + 1 }
+            else
+              match expectTok .rParen st2 with
+              | .error e => .error e
+              | .ok (_, st3) => .ok (firstP, st3)
+      | _ =>
+        .error { span := tok.span, message := s!"expected pattern, got {tok.kind.describe}" }
+
+  private def parsePatTupleRest (fuel : Nat) (startSpan : Span) (acc : List Pat) (st : PState) :
+      PResult Pat :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      match parsePat fuel' st with
+      | .error e => .error e
+      | .ok (p, st1) =>
+        let acc' := p :: acc
+        if st1.peek.kind == TokKind.comma then
+          parsePatTupleRest fuel' startSpan acc' { st1 with pos := st1.pos + 1 }
+        else
+          match expectTok .rParen st1 with
+          | .error e => .error e
+          | .ok (rp, st2) => .ok (.tuple acc'.reverse (Span.merge startSpan rp.span), st2)
+
+  private def parseRecordPat (fuel : Nat) (typeName : String) (startSpan : Span) (st : PState)
+      (acc : List (String × Pat)) : PResult Pat :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      if st.peek.kind == TokKind.rBrace then
+        let rb := st.peek
+        .ok (.record typeName acc.reverse false (Span.merge startSpan rb.span), { st with pos := st.pos + 1 })
+      else if st.peek.kind == TokKind.dotDot then
+        let st1 := { st with pos := st.pos + 1 }
+        match expectTok .rBrace st1 with
+        | .error e => .error e
+        | .ok (rb, st2) =>
+          .ok (.record typeName acc.reverse true (Span.merge startSpan rb.span), st2)
       else
-        .error { span := Span.merge tok.span st1.peek.span, message := s!"integer pattern `-{n}` exceeds signed 64-bit range" }
-    | _ =>
-      .error { span := st1.peek.span, message := s!"expected integer literal after `-` in pattern, got {st1.peek.kind.describe}" }
-  | .lParen =>
-    let st1 := { st with pos := st.pos + 1 }
-    if st1.peek.kind == .rParen then
-      let rp := st1.peek
-      .ok (.unitLit (Span.merge tok.span rp.span), { st1 with pos := st1.pos + 1 })
-    else
-      .error { span := st1.peek.span, message := s!"expected `)` for unit pattern `()`, got {st1.peek.kind.describe}" }
-  | _ =>
-    .error { span := tok.span, message := s!"expected pattern, got {tok.kind.describe}" }
+        match st.peek.kind with
+        | .lowerIdent fieldName =>
+          let fTok := st.peek
+          let st1 := { st with pos := st.pos + 1 }
+          let patRes : PResult Pat :=
+            if st1.peek.kind == TokKind.eq then
+              parsePat fuel' { st1 with pos := st1.pos + 1 }
+            else
+              -- Field punning: `User { name }` == `User { name = name }`
+              .ok (.var fieldName fTok.span, st1)
+          match patRes with
+          | .error e => .error e
+          | .ok (fPat, st2) =>
+            let acc' := (fieldName, fPat) :: acc
+            if st2.peek.kind == TokKind.comma then
+              parseRecordPat fuel' typeName startSpan { st2 with pos := st2.pos + 1 } acc'
+            else
+              match expectTok .rBrace st2 with
+              | .error e => .error e
+              | .ok (rb, st3) =>
+                .ok (.record typeName acc'.reverse false (Span.merge startSpan rb.span), st3)
+        | _ =>
+          .error { span := st.peek.span, message := s!"expected record field name or `..`, got {st.peek.kind.describe}" }
+
+  private def parsePat (fuel : Nat) (st : PState) : PResult Pat :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      match st.peek.kind with
+      | .upperIdent name =>
+        let startSp := st.peek.span
+        let st1 := { st with pos := st.pos + 1 }
+        if st1.peek.kind == TokKind.lBrace then
+          parseRecordPat fuel' name startSp { st1 with pos := st1.pos + 1 } []
+        else
+          parseCtorPatArgs fuel' name startSp [] st1
+      | _ => parsePatAtom fuel' st
+
+  private def parseCtorPatArgs (fuel : Nat) (name : String) (startSp : Span)
+      (acc : List Pat) (st : PState) : PResult Pat :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      if canStartPatAtom st.peek.kind then
+        match parsePatAtom fuel' st with
+        | .error e => .error e
+        | .ok (arg, st1) => parseCtorPatArgs fuel' name startSp (arg :: acc) st1
+      else
+        let args := acc.reverse
+        let endSp := match args.getLast? with | some a => a.span | none => startSp
+        .ok (.ctor name args (Span.merge startSp endSp), st)
+end
 
 private def canStartAtom (k : TokKind) : Bool :=
   match k with
-  | .intLit _ | .kwTrue | .kwFalse | .lowerIdent _ | .hole _ | .lParen => true
+  | .intLit _ | .floatLit _ _ | .charLit _ | .kwTrue | .kwFalse
+  | .lowerIdent _ | .upperIdent _ | .hole _ | .lParen | .lBrace => true
   | _ => false
 
 /-- Precedence and associativity table from SPEC.md Section 1.
@@ -170,6 +331,20 @@ private def desugarPipe (lhs rhs : Expr) (span : Span) : Expr :=
     let firstApp := Expr.app head lhs (Span.merge head.span lhs.span)
     args.foldl (fun acc arg => Expr.app acc arg (Span.merge acc.span arg.span)) firstApp
 
+private def parseFieldPath (fuel : Nat) (st : PState) (acc : List String) : PResult (List String) :=
+  match fuel with
+  | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+  | fuel' + 1 =>
+    match st.peek.kind with
+    | .lowerIdent seg =>
+      let st1 := { st with pos := st.pos + 1 }
+      if st1.peek.kind == TokKind.dot then
+        parseFieldPath fuel' { st1 with pos := st1.pos + 1 } (seg :: acc)
+      else
+        .ok ((seg :: acc).reverse, st1)
+    | _ =>
+      .error { span := st.peek.span, message := s!"expected field name in record update path, got {st.peek.kind.describe}" }
+
 mutual
   private def parseExpr (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
@@ -178,7 +353,36 @@ mutual
       match st.peek.kind with
       | .kwLet => parseLet fuel' st
       | .kwCase => parseCase fuel' st
+      | .backslash => parseLambda fuel' st
       | _ => parseBinExpr fuel' 1 st
+
+  private def parseLambda (fuel : Nat) (st : PState) : PResult Expr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      let bsTok := st.peek
+      let st1 := { st with pos := st.pos + 1 }
+      match parseLambdaParams fuel' st1 [] with
+      | .error e => .error e
+      | .ok (params, st2) =>
+        if params.isEmpty then
+          .error { span := bsTok.span, message := "lambda must have at least one parameter before `->`" }
+        else
+          match parseExpr fuel' st2 with
+          | .error e => .error e
+          | .ok (body, st3) =>
+            .ok (.lambda params body (Span.merge bsTok.span body.span), st3)
+
+  private def parseLambdaParams (fuel : Nat) (st : PState) (acc : List Pat) : PResult (List Pat) :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      if st.peek.kind == TokKind.arrow then
+        .ok (acc.reverse, { st with pos := st.pos + 1 })
+      else
+        match parsePatAtom fuel' st with
+        | .error e => .error e
+        | .ok (p, st1) => parseLambdaParams fuel' st1 (p :: acc)
 
   private def parseLet (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
@@ -208,10 +412,10 @@ mutual
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
       let st1 := skipSemis fuel' st
-      if st1.peek.kind == .vClose then
+      if st1.peek.kind == TokKind.vClose then
         .ok (acc.reverse, { st1 with pos := st1.pos + 1 })
       else
-        match parsePat st1 with
+        match parsePat fuel' st1 with
         | .error e => .error e
         | .ok (pat, st2) =>
           match expectTok .eq st2 with
@@ -229,8 +433,7 @@ mutual
     | fuel' + 1 =>
       let caseTok := st.peek
       let st1 := { st with pos := st.pos + 1 }
-      if st1.peek.kind == .vOpen then
-        -- Scrutinee-less `case | cond -> expr | otherwise -> expr`
+      if st1.peek.kind == TokKind.vOpen then
         let st2 := { st1 with pos := st1.pos + 1 }
         match parseGuardBlock fuel' st2 [] with
         | .error e => .error e
@@ -267,13 +470,13 @@ mutual
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
       let st1 := skipSemis fuel' st
-      if st1.peek.kind == .vClose then
+      if st1.peek.kind == TokKind.vClose then
         .ok (acc.reverse, { st1 with pos := st1.pos + 1 })
       else
-        match parsePat st1 with
+        match parsePat fuel' st1 with
         | .error e => .error e
         | .ok (pat, st2) =>
-          if st2.peek.kind == .arrow then
+          if st2.peek.kind == TokKind.arrow then
             let st3 := { st2 with pos := st2.pos + 1 }
             match parseExpr fuel' st3 with
             | .error e => .error e
@@ -281,7 +484,7 @@ mutual
               let arm : CaseArm :=
                 { pat := pat, guards := [], body := some body, span := Span.merge pat.span body.span }
               parseCaseArms fuel' st4 (arm :: acc)
-          else if st2.peek.kind == .pipe then
+          else if st2.peek.kind == TokKind.pipe then
             match parseGuardBlock fuel' st2 [] with
             | .error e => .error e
             | .ok (guards, st3) =>
@@ -298,12 +501,12 @@ mutual
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
       let st1 := skipSemis fuel' st
-      if st1.peek.kind != .pipe then
+      if st1.peek.kind != TokKind.pipe then
         .ok (acc.reverse, st1)
       else
         let pipeTok := st1.peek
         let st2 := { st1 with pos := st1.pos + 1 }
-        if st2.peek.kind == .kwOtherwise then
+        if st2.peek.kind == TokKind.kwOtherwise then
           let st3 := { st2 with pos := st2.pos + 1 }
           match expectTok .arrow st3 with
           | .error e => .error e
@@ -352,7 +555,6 @@ mutual
           let st1 := { st with pos := st.pos + 1 }
           let nextMin :=
             if isRight then prec
-            else if isNonAssoc then prec + 1
             else prec + 1
           match parseBinExpr fuel' nextMin st1 with
           | .error e => .error e
@@ -362,7 +564,6 @@ mutual
               match op with
               | .pipe => desugarPipe lhs rhs combinedSpan
               | _ => Expr.binary op lhs rhs combinedSpan
-            -- If this operator was non-associative, forbid chaining another operator of the same precedence.
             if isNonAssoc then
               match binOpInfo? st2.peek.kind with
               | some (p2, _, true, _) =>
@@ -382,16 +583,23 @@ mutual
       match tok.kind with
       | .minus =>
         let st1 := { st with pos := st.pos + 1 }
-        -- Special-case `-9223372036854775808` (`i64Min`) directly so it does not overflow positive `i64Max`.
         match st1.peek.kind with
         | .intLit n =>
           let nextAfter := st1.peekAt 1
-          if !canStartAtom nextAfter.kind then
+          if !canStartAtom nextAfter.kind && nextAfter.kind != TokKind.dot then
             let negVal : Int := -(Int.ofNat n)
             if inI64Range negVal then
               .ok (.intLit negVal (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
             else
               .error { span := Span.merge tok.span st1.peek.span, message := s!"integer literal `-{n}` exceeds signed 64-bit range" }
+          else
+            match parseUnary fuel' st1 with
+            | .error e => .error e
+            | .ok (arg, st2) => .ok (.unary .neg arg (Span.merge tok.span arg.span), st2)
+        | .floatLit _ f =>
+          let nextAfter := st1.peekAt 1
+          if !canStartAtom nextAfter.kind && nextAfter.kind != TokKind.dot then
+            .ok (.floatLit (-f) (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
           else
             match parseUnary fuel' st1 with
             | .error e => .error e
@@ -406,18 +614,17 @@ mutual
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
-      if st.peek.kind == .kwNot then
+      if st.peek.kind == TokKind.kwNot then
         let notTok := st.peek
         let st1 := { st with pos := st.pos + 1 }
         if canStartAtom st1.peek.kind then
-          match parseAtom fuel' st1 with
+          match parsePostfix fuel' st1 with
           | .error e => .error e
           | .ok (arg, st2) => .ok (.unary .not arg (Span.merge notTok.span arg.span), st2)
         else
-          -- Allow `flag |> not` as a bare pipe target (desugared by `desugarPipe`)
           .ok (.var "not" notTok.span, st1)
       else
-        match parseAtom fuel' st with
+        match parsePostfix fuel' st with
         | .error e => .error e
         | .ok (fn, st1) => parseAppLoop fuel' fn st1
 
@@ -426,12 +633,108 @@ mutual
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
       if canStartAtom st.peek.kind then
-        match parseAtom fuel' st with
+        match parsePostfix fuel' st with
         | .error e => .error e
         | .ok (arg, st1) =>
           parseAppLoop fuel' (.app fn arg (Span.merge fn.span arg.span)) st1
       else
         .ok (fn, st)
+
+  private def parsePostfix (fuel : Nat) (st : PState) : PResult Expr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      match parseAtom fuel' st with
+      | .error e => .error e
+      | .ok (base, st1) => parsePostfixLoop fuel' base st1
+
+  private def parsePostfixLoop (fuel : Nat) (e : Expr) (st : PState) : PResult Expr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      if st.peek.kind == TokKind.dot then
+        let st1 := { st with pos := st.pos + 1 }
+        match st1.peek.kind with
+        | .lowerIdent fieldName =>
+          let fTok := st1.peek
+          parsePostfixLoop fuel' (.fieldAccess e fieldName (Span.merge e.span fTok.span))
+            { st1 with pos := st1.pos + 1 }
+        | _ =>
+          .error { span := st1.peek.span, message := s!"expected field name after `.`, got {st1.peek.kind.describe}" }
+      else
+        .ok (e, st)
+
+  private def parseRecordFields (fuel : Nat) (typeName : String) (startSpan : Span)
+      (st : PState) (acc : List (String × Expr)) : PResult Expr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      if st.peek.kind == TokKind.rBrace then
+        let rb := st.peek
+        .ok (.recordLit typeName acc.reverse (Span.merge startSpan rb.span), { st with pos := st.pos + 1 })
+      else
+        match st.peek.kind with
+        | .lowerIdent fieldName =>
+          let fTok := st.peek
+          let st1 := { st with pos := st.pos + 1 }
+          let valRes : PResult Expr :=
+            if st1.peek.kind == TokKind.eq then
+              parseExpr fuel' { st1 with pos := st1.pos + 1 }
+            else
+              -- Field punning: `User { name }` == `User { name = name }`
+              .ok (.var fieldName fTok.span, st1)
+          match valRes with
+          | .error e => .error e
+          | .ok (fVal, st2) =>
+            let acc' := (fieldName, fVal) :: acc
+            if st2.peek.kind == TokKind.comma then
+              parseRecordFields fuel' typeName startSpan { st2 with pos := st2.pos + 1 } acc'
+            else
+              match expectTok .rBrace st2 with
+              | .error e => .error e
+              | .ok (rb, st3) =>
+                .ok (.recordLit typeName acc'.reverse (Span.merge startSpan rb.span), st3)
+        | _ =>
+          .error { span := st.peek.span, message := s!"expected record field name, got {st.peek.kind.describe}" }
+
+  private def parseRecordUpdates (fuel : Nat) (base : Expr) (startSpan : Span) (st : PState)
+      (acc : List (List String × Expr)) : PResult Expr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      match parseFieldPath fuel' st [] with
+      | .error e => .error e
+      | .ok (path, st1) =>
+        match expectTok .eq st1 with
+        | .error e => .error e
+        | .ok (_, st2) =>
+          match parseExpr fuel' st2 with
+          | .error e => .error e
+          | .ok (val, st3) =>
+            let acc' := (path, val) :: acc
+            if st3.peek.kind == TokKind.comma then
+              parseRecordUpdates fuel' base startSpan { st3 with pos := st3.pos + 1 } acc'
+            else
+              match expectTok .rBrace st3 with
+              | .error e => .error e
+              | .ok (rb, st4) =>
+                .ok (.recordUpdate base acc'.reverse (Span.merge startSpan rb.span), st4)
+
+  private def parseTupleExprRest (fuel : Nat) (startSpan : Span) (acc : List Expr) (st : PState) :
+      PResult Expr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      match parseExpr fuel' st with
+      | .error e => .error e
+      | .ok (e, st1) =>
+        let acc' := e :: acc
+        if st1.peek.kind == TokKind.comma then
+          parseTupleExprRest fuel' startSpan acc' { st1 with pos := st1.pos + 1 }
+        else
+          match expectTok .rParen st1 with
+          | .error err => .error err
+          | .ok (rp, st2) => .ok (.tuple acc'.reverse (Span.merge startSpan rp.span), st2)
 
   private def parseAtom (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
@@ -444,22 +747,55 @@ mutual
           .ok (.intLit (Int.ofNat n) tok.span, { st with pos := st.pos + 1 })
         else
           .error { span := tok.span, message := s!"integer literal `{n}` exceeds signed 64-bit range (max {i64Max})" }
+      | .floatLit _ f => .ok (.floatLit f tok.span, { st with pos := st.pos + 1 })
+      | .charLit c => .ok (.charLit c tok.span, { st with pos := st.pos + 1 })
       | .kwTrue => .ok (.boolLit true tok.span, { st with pos := st.pos + 1 })
       | .kwFalse => .ok (.boolLit false tok.span, { st with pos := st.pos + 1 })
       | .lowerIdent name => .ok (.var name tok.span, { st with pos := st.pos + 1 })
+      | .upperIdent name =>
+        let st1 := { st with pos := st.pos + 1 }
+        if st1.peek.kind == TokKind.lBrace then
+          -- Nominal record construction: `User { name = "Ada", age }`
+          parseRecordFields fuel' name tok.span { st1 with pos := st1.pos + 1 } []
+        else if st1.peek.kind == TokKind.dot then
+          let st2 := { st1 with pos := st1.pos + 1 }
+          match st2.peek.kind with
+          | .lowerIdent member =>
+            let mTok := st2.peek
+            .ok (.qualVar name member (Span.merge tok.span mTok.span), { st2 with pos := st2.pos + 1 })
+          | .upperIdent ctorName =>
+            let cTok := st2.peek
+            .ok (.ctor ctorName (Span.merge tok.span cTok.span), { st2 with pos := st2.pos + 1 })
+          | _ =>
+            .error { span := st2.peek.span, message := s!"expected member name after `{name}.`, got {st2.peek.kind.describe}" }
+        else
+          .ok (.ctor name tok.span, st1)
       | .hole lbl => .ok (.hole lbl tok.span, { st with pos := st.pos + 1 })
+      | .lBrace =>
+        -- Elm-style record update: `{ state | player.score = ... }`
+        let st1 := { st with pos := st.pos + 1 }
+        match parseExpr fuel' st1 with
+        | .error e => .error e
+        | .ok (base, st2) =>
+          match expectTok .pipe st2 with
+          | .error e => .error e
+          | .ok (_, st3) =>
+            parseRecordUpdates fuel' base tok.span st3 []
       | .lParen =>
         let st1 := { st with pos := st.pos + 1 }
-        if st1.peek.kind == .rParen then
+        if st1.peek.kind == TokKind.rParen then
           let rp := st1.peek
           .ok (.unitLit (Span.merge tok.span rp.span), { st1 with pos := st1.pos + 1 })
         else
           match parseExpr fuel' st1 with
           | .error e => .error e
           | .ok (e, st2) =>
-            match expectTok .rParen st2 with
-            | .error err => .error err
-            | .ok (_, st3) => .ok (e, st3)
+            if st2.peek.kind == TokKind.comma then
+              parseTupleExprRest fuel' tok.span [e] { st2 with pos := st2.pos + 1 }
+            else
+              match expectTok .rParen st2 with
+              | .error err => .error err
+              | .ok (_, st3) => .ok (e, st3)
       | _ =>
         .error { span := tok.span, message := s!"expected expression, got {tok.kind.describe}" }
 end
@@ -471,7 +807,7 @@ private def parseModuleName (fuel : Nat) (st : PState) (acc : List String) : PRe
     match st.peek.kind with
     | .upperIdent seg =>
       let st1 := { st with pos := st.pos + 1 }
-      if st1.peek.kind == .dot then
+      if st1.peek.kind == TokKind.dot then
         parseModuleName fuel' { st1 with pos := st1.pos + 1 } (seg :: acc)
       else
         .ok (String.intercalate "." (seg :: acc).reverse, st1)
@@ -482,41 +818,220 @@ private def parseExportList (fuel : Nat) (st : PState) (acc : List ExportItem) :
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>
-    if st.peek.kind == .rParen then
+    if st.peek.kind == TokKind.rParen then
       .ok (acc.reverse, { st with pos := st.pos + 1 })
     else
-      match st.peek.kind with
-      | .lowerIdent name =>
-        let item : ExportItem := { name := name, span := st.peek.span }
-        let st1 := { st with pos := st.pos + 1 }
-        if st1.peek.kind == .comma then
+      let itemRes : PResult ExportItem :=
+        match st.peek.kind with
+        | .lowerIdent name =>
+          .ok ({ name := name, kind := .value, span := st.peek.span }, { st with pos := st.pos + 1 })
+        | .upperIdent name =>
+          let sp0 := st.peek.span
+          let st1 := { st with pos := st.pos + 1 }
+          if st1.peek.kind == TokKind.lParen then
+            let st2 := { st1 with pos := st1.pos + 1 }
+            match expectTok .dotDot st2 with
+            | .error e => .error e
+            | .ok (_, st3) =>
+              match expectTok .rParen st3 with
+              | .error e => .error e
+              | .ok (rp, st4) =>
+                .ok ({ name := name, kind := .openType, span := Span.merge sp0 rp.span }, st4)
+          else
+            .ok ({ name := name, kind := .opaqueType, span := sp0 }, st1)
+        | _ =>
+          .error { span := st.peek.span, message := s!"expected exported value or type name, got {st.peek.kind.describe}" }
+      match itemRes with
+      | .error e => .error e
+      | .ok (item, st1) =>
+        if st1.peek.kind == TokKind.comma then
           parseExportList fuel' { st1 with pos := st1.pos + 1 } (item :: acc)
         else
           match expectTok .rParen st1 with
           | .error e => .error e
           | .ok (_, st2) => .ok ((item :: acc).reverse, st2)
+
+private def parseTypeParamNames (fuel : Nat) (st : PState) (acc : List String) : PResult (List String) :=
+  match fuel with
+  | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+  | fuel' + 1 =>
+    match st.peek.kind with
+    | .lowerIdent tv => parseTypeParamNames fuel' { st with pos := st.pos + 1 } (tv :: acc)
+    | _ => .ok (acc.reverse, st)
+
+private def parseDerivingItems (fuel : Nat) (st : PState) (acc : List DerivingItem) :
+    PResult (List DerivingItem) :=
+  match fuel with
+  | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+  | fuel' + 1 =>
+    match st.peek.kind with
+    | .upperIdent "Eq" =>
+      let st1 := { st with pos := st.pos + 1 }
+      if st1.peek.kind == TokKind.comma then
+        parseDerivingItems fuel' { st1 with pos := st1.pos + 1 } (.eq :: acc)
+      else
+        match expectTok .rParen st1 with
+        | .error e => .error e
+        | .ok (_, st2) => .ok ((.eq :: acc).reverse, st2)
+    | .upperIdent "Ord" =>
+      let st1 := { st with pos := st.pos + 1 }
+      if st1.peek.kind == TokKind.comma then
+        parseDerivingItems fuel' { st1 with pos := st1.pos + 1 } (.ord :: acc)
+      else
+        match expectTok .rParen st1 with
+        | .error e => .error e
+        | .ok (_, st2) => .ok ((.ord :: acc).reverse, st2)
+    | .upperIdent other =>
+      .error { span := st.peek.span, message := s!"unknown deriving target `{other}` (supported: `Eq`, `Ord`)" }
+    | _ =>
+      .error { span := st.peek.span, message := s!"expected `Eq` or `Ord` in `deriving (...)`, got {st.peek.kind.describe}" }
+
+private def parseOptionalDeriving (fuel : Nat) (st : PState) : PResult (List DerivingItem) :=
+  if st.peek.kind == TokKind.kwDeriving then
+    let st1 := { st with pos := st.pos + 1 }
+    match expectTok .lParen st1 with
+    | .error e => .error e
+    | .ok (_, st2) => parseDerivingItems fuel st2 []
+  else
+    .ok ([], st)
+
+private def parseCtorFieldTys (fuel : Nat) (st : PState) (acc : List TyExpr) : PResult (List TyExpr) :=
+  match fuel with
+  | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+  | fuel' + 1 =>
+    if canStartTyAtom st.peek.kind then
+      match parseTyAtom fuel' st with
+      | .error e => .error e
+      | .ok (t, st1) => parseCtorFieldTys fuel' st1 (t :: acc)
+    else
+      .ok (acc.reverse, st)
+
+private def parseCtorDecls (fuel : Nat) (st : PState) (acc : List CtorDecl) : PResult (List CtorDecl) :=
+  match fuel with
+  | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+  | fuel' + 1 =>
+    match st.peek.kind with
+    | .upperIdent cname =>
+      let cSp := st.peek.span
+      let st1 := { st with pos := st.pos + 1 }
+      match parseCtorFieldTys fuel' st1 [] with
+      | .error e => .error e
+      | .ok (fields, st2) =>
+        let endSp := match fields.getLast? with | some f => f.span | none => cSp
+        let ctor : CtorDecl := { name := cname, fields := fields, span := Span.merge cSp endSp }
+        let acc' := ctor :: acc
+        if st2.peek.kind == TokKind.pipe then
+          parseCtorDecls fuel' { st2 with pos := st2.pos + 1 } acc'
+        else
+          .ok (acc'.reverse, st2)
+    | _ =>
+      .error { span := st.peek.span, message := s!"expected constructor name in `data` declaration, got {st.peek.kind.describe}" }
+
+private def parseRecordFieldDecls (fuel : Nat) (st : PState) (acc : List RecordFieldDecl) :
+    PResult (List RecordFieldDecl) :=
+  match fuel with
+  | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+  | fuel' + 1 =>
+    if st.peek.kind == TokKind.rBrace then
+      .ok (acc.reverse, { st with pos := st.pos + 1 })
+    else
+      match st.peek.kind with
+      | .lowerIdent fname =>
+        let fSp := st.peek.span
+        let st1 := { st with pos := st.pos + 1 }
+        match expectTok .colon st1 with
+        | .error e => .error e
+        | .ok (_, st2) =>
+          match parseTyExpr fuel' st2 with
+          | .error e => .error e
+          | .ok (fty, st3) =>
+            let fd : RecordFieldDecl := { name := fname, ty := fty, span := Span.merge fSp fty.span }
+            let acc' := fd :: acc
+            if st3.peek.kind == TokKind.comma then
+              parseRecordFieldDecls fuel' { st3 with pos := st3.pos + 1 } acc'
+            else
+              match expectTok .rBrace st3 with
+              | .error e => .error e
+              | .ok (_, st4) => .ok (acc'.reverse, st4)
       | _ =>
-        .error { span := st.peek.span, message := s!"expected exported name, got {st.peek.kind.describe}" }
+        .error { span := st.peek.span, message := s!"expected record field name, got {st.peek.kind.describe}" }
 
 private def parseParams (fuel : Nat) (st : PState) (acc : List Pat) : PResult (List Pat) :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>
-    if st.peek.kind == .eq then
+    if st.peek.kind == TokKind.eq then
       .ok (acc.reverse, { st with pos := st.pos + 1 })
     else
-      match parsePat st with
+      match parsePatAtom fuel' st with
       | .error e => .error e
       | .ok (pat, st1) => parseParams fuel' st1 (pat :: acc)
 
 private def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
   let tok := st.peek
   match tok.kind with
+  | .kwData =>
+    let st1 := { st with pos := st.pos + 1 }
+    match st1.peek.kind with
+    | .upperIdent tname =>
+      let st2 := { st1 with pos := st1.pos + 1 }
+      match parseTypeParamNames fuel st2 [] with
+      | .error e => .error e
+      | .ok (tparams, st3) =>
+        match expectTok .eq st3 with
+        | .error e => .error e
+        | .ok (_, st4) =>
+          match parseCtorDecls fuel st4 [] with
+          | .error e => .error e
+          | .ok (ctors, st5) =>
+            match parseOptionalDeriving fuel st5 with
+            | .error e => .error e
+            | .ok (derivs, st6) =>
+              let endSp := match ctors.getLast? with | some c => c.span | none => tok.span
+              .ok (.dataDecl {
+                name := tname
+                typeParams := tparams
+                ctors := ctors
+                derivings := derivs
+                span := Span.merge tok.span endSp
+              }, st6)
+    | _ =>
+      .error { span := st1.peek.span, message := s!"expected type name after `data`, got {st1.peek.kind.describe}" }
+  | .kwRecord =>
+    let st1 := { st with pos := st.pos + 1 }
+    match st1.peek.kind with
+    | .upperIdent tname =>
+      let st2 := { st1 with pos := st1.pos + 1 }
+      match parseTypeParamNames fuel st2 [] with
+      | .error e => .error e
+      | .ok (tparams, st3) =>
+        match expectTok .eq st3 with
+        | .error e => .error e
+        | .ok (_, st4) =>
+          match expectTok .lBrace st4 with
+          | .error e => .error e
+          | .ok (_, st5) =>
+            match parseRecordFieldDecls fuel st5 [] with
+            | .error e => .error e
+            | .ok (fields, st6) =>
+              match parseOptionalDeriving fuel st6 with
+              | .error e => .error e
+              | .ok (derivs, st7) =>
+                let endSp := match fields.getLast? with | some f => f.span | none => tok.span
+                .ok (.recordDecl {
+                  name := tname
+                  typeParams := tparams
+                  fields := fields
+                  derivings := derivs
+                  span := Span.merge tok.span endSp
+                }, st7)
+    | _ =>
+      .error { span := st1.peek.span, message := s!"expected record type name after `record`, got {st1.peek.kind.describe}" }
   | .lowerIdent name =>
     let st1 := { st with pos := st.pos + 1 }
-    if st1.peek.kind == .colon then
+    if st1.peek.kind == TokKind.colon then
       let st2 := { st1 with pos := st1.pos + 1 }
-      match parseTyAtom.parseTyExpr fuel st2 with
+      match parseTyExpr fuel st2 with
       | .error e => .error e
       | .ok (ty, st3) =>
         .ok (.sig { name := name, ty := ty, span := Span.merge tok.span ty.span }, st3)
@@ -536,7 +1051,7 @@ private def parseDecls (fuel : Nat) (st : PState) (acc : List Decl) : PResult (L
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>
     let st1 := skipSemis fuel' st
-    if st1.peek.kind == .eof then
+    if st1.peek.kind == TokKind.eof then
       .ok (acc.reverse, st1)
     else
       match parseDecl fuel' st1 with

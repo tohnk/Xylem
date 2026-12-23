@@ -105,6 +105,75 @@ private def testUnitCore : IO Unit := do
         [("Mk", [("f", .arrow (.adt "Bad" []) .int)], Thm.truthIntro)] with
      | .error _ => true | .ok _ => false)
 
+  -- REG1-3: HOL kernel rejects indirect parameterized & mutual non-strictly-positive ADTs
+  let indNegThy : HolTheory :=
+    { adts :=
+        [ { name := "Neg", typeParams := ["a"]
+          , ctors := [{ name := "MkNeg", fieldTys := [.arrow (.tvar "a") .int] }] }
+        , { name := "Bad", typeParams := []
+          , ctors := [{ name := "MkBad", fieldTys := [.adt "Neg" [.adt "Bad" []]] }] }
+        ]
+    , defs := [] }
+  expect "REG1-3 adtInduction rejects indirect negative ADT"
+    (match Thm.adtInduction indNegThy "Bad" [] "b" (.boolLit true) []
+        [("MkBad", [("f", .adt "Neg" [.adt "Bad" []])], Thm.truthIntro)] with
+     | .error _ => true | .ok _ => false)
+  let mutNegThy : HolTheory :=
+    { adts :=
+        [ { name := "A", typeParams := []
+          , ctors := [{ name := "MkA", fieldTys := [.arrow (.adt "B" []) .bool] }] }
+        , { name := "B", typeParams := []
+          , ctors := [{ name := "MkB", fieldTys := [.adt "A" []] }] }
+        ]
+    , defs := [] }
+  expect "REG1-3 adtInduction rejects mutual negative ADT"
+    (match Thm.adtInduction mutNegThy "A" [] "a" (.boolLit true) []
+        [("MkA", [("f", .arrow (.adt "B" []) .bool)], Thm.truthIntro)] with
+     | .error _ => true | .ok _ => false)
+
+  -- REG2-4: emitLlvmModule fails closed on unused foreign with unknown ADT & record containing deep unboxed chain
+  let badForeignProg : CoreProgram :=
+    { layer := .shell, moduleName := "BadForeign", exports := []
+    , adts := [], records := []
+    , foreigns := [{ cSymbol := "c_f", paramTys := [.adt "NoSuchAdt"], retTy := .int }]
+    , functions := [{ name := "main", params := [], retTy := .int, body := .atom (.intLit 0), isCompilerGenerated := false }]
+    , closures := [] }
+  expect "REG2-4 emitLlvmModule rejects unused foreign with unknown ADT"
+    (match emitLlvmModule badForeignProg with
+     | .error msg => containsSubstr msg "unknown monomorphic ADT"
+     | .ok _ => false)
+  let deepWrappers : List MonoAdt :=
+    (List.range 34).map fun i =>
+      let inner : Ty := if i == 33 then .int else .adt s!"W{i + 1}"
+      { monoName := s!"W{i}", baseName := s!"W{i}", repr := .unboxedWrapper inner
+      , ctors := [{ name := s!"MkW{i}", tag := 0, fields := [inner] }] }
+  let badRecWrapProg : CoreProgram :=
+    { layer := .core, moduleName := "DeepWrapRec", exports := []
+    , adts := deepWrappers
+    , records := [{ monoName := "Holder", baseName := "Holder", fields := [("w", .adt "W0")] }]
+    , foreigns := []
+    , functions := [{ name := "useHolder", params := [("h", .record "Holder")], retTy := .int, body := .atom (.intLit 0), isCompilerGenerated := false }]
+    , closures := [] }
+  expect "REG2-4 emitLlvmModule rejects deep unboxed wrapper chain inside record field"
+    (match emitLlvmModule badRecWrapProg with
+     | .error msg => containsSubstr msg "unboxed/borrow type depth limit (32)"
+     | .ok _ => false)
+
+  -- REG2-3: Lexer float exponent saturation cap scales with mantissa length (no silent finite distortion)
+  let hugeFracZero := "0." ++ String.ofList (List.replicate 1005 '0') ++ "1e2000"
+  expect "REG2-3 lex rejects huge leading-zero fraction with huge positive exponent"
+    (match lex hugeFracZero with
+     | .error err => containsSubstr err.message "is not finite"
+     | .ok _ => false)
+  let exactBalancedFloat := "0." ++ String.ofList (List.replicate 500 '0') ++ "1e501"
+  expect "REG2-3 lex accepts exact balanced subnormal-fraction + large-exponent float as 1.0"
+    (match lex exactBalancedFloat with
+     | .ok (tok :: _) =>
+       match tok.kind with
+       | .floatLit _ f => f == 1.0
+       | _ => false
+     | _ => false)
+
 private def assertReject (name : String) (src : String) (expectedSubstr : String) : IO Unit := do
   match compileToCore src with
   | .ok _ =>
@@ -834,6 +903,49 @@ private def testRejections : IO Unit := do
   assertReject "m5_b4_layout_underindented_inner_case"
     "core module M exposing (main)\n\nmain : Int\nmain =\n  let x = case True of\n      y = 2\n  in y\n"
     "must contain at least one arm"
+
+  -- === Milestone 5 SPEC_REGRESSION Round 1 Fixes (REG1-2, REG1-4, REG1-7) ===
+  assertReject "m5_reg1_2_indirect_negative_adt"
+    ("core module IndNeg exposing (Neg(..), Bad(..), main)\n\n" ++
+     "data Neg a = MkNeg (a -> Int)\n" ++
+     "data Bad = MkBad (Neg Bad)\n\n" ++
+     "main : Int\nmain = 0\n")
+    "violates strict positivity"
+
+  assertReject "m5_reg1_2_mutual_negative_adt"
+    ("core module MutNeg exposing (A(..), B(..), main)\n\n" ++
+     "data A = MkA (B -> Bool)\n" ++
+     "data B = MkB A\n\n" ++
+     "main : Int\nmain = 0\n")
+    "violates strict positivity"
+
+  -- Positive control for REG1-2: Rose tree & non-recursive same-module Callback over Point MUST compile!
+  match compileToCore
+      ("core module PosControls exposing (MyList(..), Rose(..), Point, Callback, getX, main)\n\n" ++
+       "data MyList a = Nil | Cons a (MyList a)\n" ++
+       "data Rose a = Rose a (MyList (Rose a))\n" ++
+       "record Point = { x : Int }\n" ++
+       "record Callback = { f : Point -> Int }\n\n" ++
+       "getX : Point -> Int\ngetX pt = pt.x\n\n" ++
+       "main : Int\nmain =\n  let p = Point { x = 7 }\n  in let cb = Callback { f = getX }\n  in let r = Rose 1 Nil\n  in case r of\n    Rose n _ -> n + cb.f p\n") with
+  | .ok _ => pure ()
+  | .error e =>
+    throw <| IO.userError s!"FAIL [m5_reg1_2_positive_controls]: expected compile success, got:\n  {e.message}"
+
+  assertReject "m5_reg1_4_closure_copy_capture_return_borrow"
+    ("core module CloBorrowEsc exposing (mkEsc, main)\n\n" ++
+     "mkEsc : Int -> () -> &Int\n" ++
+     "mkEsc x = \\u -> &x\n\n" ++
+     "main : Int\nmain = 0\n")
+    "borrow"
+
+  match compileModulesToCore
+      [("BadFfi.xy", "ffi module BadFfi exposing (bad)\n\n\nforeign bad \"c_bad\" : Int\n")] with
+  | .ok _ =>
+    throw <| IO.userError "FAIL [m5_reg1_7_ffi_diag_line]: expected FFI rejection, got ok"
+  | .error e =>
+    if containsSubstr e.message "Unit -> 4" || !containsSubstr e.message "use `Unit -> T` for 0-arg C functions" then
+      throw <| IO.userError s!"FAIL [m5_reg1_7_ffi_diag_line]: unexpected FFI message:\n  {e.message}"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -2201,6 +2313,48 @@ private def testMilestone4VerificationSuite : IO Unit := do
   | .error e =>
     if !containsSubstr e "does not match any input Xylem module" then
       throw <| IO.userError s!"FAIL [m5_b3_unmatched_multi_module_proof_header]: unexpected error: {e}"
+
+  -- R30 (REG1-1): Mutual recursion + transitive caller + `theorem boom : False` BEFORE `decreases` MUST be rejected!
+  -- Uses shadowed `let x = x + 1 in ... (x - 1)` so Totality delegates termination to HOL `decreases` VCs;
+  -- without REG1-1, unfolding `f` & `h` in `theorem boom` before `decreases` derived `f 0 = f 0 + 1 => False`!
+  let boomXy :=
+    "core module Boom exposing (f, h, g)\n\n" ++
+    "f : Int -> Int\n" ++
+    "f x decreases x =\n" ++
+    "  let x = x + 1\n" ++
+    "  in h (x - 1)\n\n" ++
+    "h : Int -> Int\n" ++
+    "h x decreases x =\n" ++
+    "  let x = x + 1\n" ++
+    "  in f (x - 1) + 1\n\n" ++
+    "g : Int -> Int\n" ++
+    "g x = f x\n"
+  assertVerifyReject "m5_reg1_1_mutual_rec_theorem_before_decreases"
+    boomXy
+    ("proof Boom\n" ++
+     "theorem boom : False\n" ++
+     "proof\n" ++
+     "  have step : f 0 = f 0 + 1 by simp [f, h]\n" ++
+     "  by arith\n" ++
+     "qed\n" ++
+     "obligation f_decreases_1 : by exact boom\n" ++
+     "obligation h_decreases_1 : by exact boom\n")
+    "arith failed to discharge goal"
+  assertVerifyReject "m5_reg1_1_transitive_caller_stripped_before_decreases"
+    boomXy
+    ("proof Boom\n" ++
+     "theorem peek_g : g 0 = f 0 by simp [g]\n")
+    "arith failed to discharge goal"
+
+  -- R31 (REG1-8): Unknown char & string escape sequences in `.hol` MUST be rejected!
+  assertVerifyReject "m5_reg1_8_isar_unknown_char_escape"
+    "core module EscMod exposing (c)\n\nc : Char\nc = 'a'\n"
+    "proof EscMod\ntheorem bad : '\\q' = 'q' by refl\n"
+    "unknown character escape"
+  assertVerifyReject "m5_reg1_8_isar_unknown_str_escape"
+    "core module EscMod2 exposing (s)\n\ns : String\ns = \"a\"\n"
+    "proof EscMod2\ntheorem bad : \"\\q\" = \"q\" by refl\n"
+    "unknown escape"
 
 def main : IO UInt32 := do
   testUnitCore

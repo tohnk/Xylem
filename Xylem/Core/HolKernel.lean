@@ -366,30 +366,127 @@ private def hasDupNames (xs : List String) : Bool :=
     | x :: rest => if seen.contains x then true else go (x :: seen) rest
   go [] xs
 
-/-- Check strict positivity of an ADT definition (`adtName` must never appear in a
-    contravariant arrow domain position inside any constructor field type). -/
-def adtIsStrictlyPositive (adtName : String) (adtDef : HolAdtDef) : Bool :=
-  let rec mentions (fuel : Nat) (t : HolTy) : Bool :=
-    match fuel with
-    | 0 => true -- conservative fail-closed
-    | fuel' + 1 =>
-      match t with
-      | .adt n args => n == adtName || args.any (mentions fuel')
-      | .array e | .arena e => mentions fuel' e
-      | .tuple es => es.any (mentions fuel')
-      | .arrow d c => mentions fuel' d || mentions fuel' c
-      | _ => false
-  let rec checkPos (fuel : Nat) (t : HolTy) : Bool :=
-    match fuel with
-    | 0 => false -- conservative fail-closed
-    | fuel' + 1 =>
-      match t with
-      | .arrow dom cod => !mentions 64 dom && checkPos fuel' cod
-      | .array e | .arena e => checkPos fuel' e
-      | .tuple es => es.all (checkPos fuel')
-      | .adt _ args => args.all (checkPos fuel')
-      | _ => true
-  adtDef.ctors.all fun cdef => cdef.fieldTys.all (checkPos 64)
+def holTyCollectAdts (fuel : Nat) (t : HolTy) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match t with
+    | .adt n args => n :: args.foldl (fun acc a => acc ++ holTyCollectAdts fuel' a) []
+    | .array e | .arena e => holTyCollectAdts fuel' e
+    | .tuple es => es.foldl (fun acc e => acc ++ holTyCollectAdts fuel' e) []
+    | .arrow d c => holTyCollectAdts fuel' d ++ holTyCollectAdts fuel' c
+    | _ => []
+
+def holTyMentionsParam (fuel : Nat) (pName : String) (t : HolTy) : Bool :=
+  match fuel with
+  | 0 => true -- conservative fail-closed
+  | fuel' + 1 =>
+    match t with
+    | .tvar v => v == pName
+    | .adt _ args => args.any (holTyMentionsParam fuel' pName)
+    | .array e | .arena e => holTyMentionsParam fuel' pName e
+    | .tuple es => es.any (holTyMentionsParam fuel' pName)
+    | .arrow d c => holTyMentionsParam fuel' pName d || holTyMentionsParam fuel' pName c
+    | _ => false
+
+def holAdtParamCheckTy (cf : Nat) (pName : String) (recCheck : String -> Nat -> Bool)
+    (t : HolTy) : Bool :=
+  match cf with
+  | 0 => false
+  | cf' + 1 =>
+    match t with
+    | .arrow d c => !holTyMentionsParam 64 pName d && holAdtParamCheckTy cf' pName recCheck c
+    | .array e | .arena e => holAdtParamCheckTy cf' pName recCheck e
+    | .tuple es => es.all (holAdtParamCheckTy cf' pName recCheck)
+    | .adt cn args =>
+      ((List.range args.length).zip args).all fun (i, arg) =>
+        holAdtParamCheckTy cf' pName recCheck arg &&
+          (!holTyMentionsParam 64 pName arg || recCheck cn i)
+    | _ => true
+
+def holAdtParamStrictlyPos (fuel : Nat) (thy : HolTheory) (adtName : String)
+    (adtDef : HolAdtDef) (visited : List (String × Nat)) (n : String) (idx : Nat) : Bool :=
+  match fuel with
+  | 0 => false -- conservative fail-closed
+  | fuel' + 1 =>
+    if visited.contains (n, idx) then true
+    else
+      let vis' := (n, idx) :: visited
+      let def? := if n == adtName then some adtDef else thy.findAdt n
+      match def? with
+      | none => false
+      | some ad =>
+        match ad.typeParams[idx]? with
+        | none => false
+        | some pName =>
+          ad.ctors.all fun c =>
+            c.fieldTys.all (holAdtParamCheckTy 64 pName (holAdtParamStrictlyPos fuel' thy adtName adtDef vis'))
+
+def holAdtDeps (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef) (n : String) : List String :=
+  let def? := if n == adtName then some adtDef else thy.findAdt n
+  match def? with
+  | some ad => ad.ctors.foldl (fun acc c => c.fieldTys.foldl (fun a f => a ++ holTyCollectAdts 64 f) acc) []
+  | none => []
+
+def holAdtReachesDfs (fuel : Nat) (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef)
+    (target : String) (visited : List String) (work : List String) : Bool :=
+  match fuel with
+  | 0 => true -- conservative fail-closed
+  | fuel' + 1 =>
+    match work with
+    | [] => false
+    | cur :: rest =>
+      if cur == target then true
+      else if visited.contains cur then holAdtReachesDfs fuel' thy adtName adtDef target visited rest
+      else holAdtReachesDfs fuel' thy adtName adtDef target (cur :: visited)
+        (holAdtDeps thy adtName adtDef cur ++ rest)
+
+def holAdtReaches (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef)
+    (src target : String) : Bool :=
+  holAdtReachesDfs 256 thy adtName adtDef target [] [src]
+
+def holMentionsScc (fuel : Nat) (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef)
+    (t : HolTy) : Bool :=
+  match fuel with
+  | 0 => true -- conservative fail-closed
+  | fuel' + 1 =>
+    match t with
+    | .adt n args =>
+      holAdtReaches thy adtName adtDef n adtName ||
+        args.any (holMentionsScc fuel' thy adtName adtDef)
+    | .array e | .arena e => holMentionsScc fuel' thy adtName adtDef e
+    | .tuple es => es.any (holMentionsScc fuel' thy adtName adtDef)
+    | .arrow d c =>
+      holMentionsScc fuel' thy adtName adtDef d || holMentionsScc fuel' thy adtName adtDef c
+    | _ => false
+
+def holCheckPos (fuel : Nat) (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef)
+    (t : HolTy) : Bool :=
+  match fuel with
+  | 0 => false -- conservative fail-closed
+  | fuel' + 1 =>
+    match t with
+    | .arrow dom cod =>
+      !holMentionsScc 64 thy adtName adtDef dom && holCheckPos fuel' thy adtName adtDef cod
+    | .array e | .arena e => holCheckPos fuel' thy adtName adtDef e
+    | .tuple es => es.all (holCheckPos fuel' thy adtName adtDef)
+    | .adt cn args =>
+      ((List.range args.length).zip args).all fun (i, arg) =>
+        holCheckPos fuel' thy adtName adtDef arg &&
+          (!holMentionsScc 64 thy adtName adtDef arg ||
+            holAdtParamStrictlyPos 64 thy adtName adtDef [] cn i)
+    | _ => true
+
+/-- Check strict positivity of an ADT definition in `thy` across direct self-reference,
+    indirect parameterized ADT reference (`Neg a = Mk (a -> Int)`, `Bad = MkBad (Neg Bad)`),
+    and mutually recursive ADT cycles (`A = MkA (B -> Bool)`, `B = MkB A`). -/
+def adtIsStrictlyPositive (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef) : Bool :=
+  let sccPeers := thy.adts.filter (fun ad =>
+    ad.name != adtName &&
+    holAdtReaches thy adtName adtDef ad.name adtName &&
+    holAdtReaches thy adtName adtDef adtName ad.name)
+  (adtDef :: sccPeers).all fun ad =>
+    ad.ctors.all fun cdef => cdef.fieldTys.all (holCheckPos 64 thy adtName adtDef)
 
 /-! ### Fail-Closed Scoped Free Variables & Theory-Aware Typechecking -/
 
@@ -1194,7 +1291,7 @@ def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
   | none => .error s!"Thm.adtInduction: unknown ADT `{adtName}`"
   | some adtDef =>
     let adtTy := HolTy.adt adtName adtArgs
-    if !adtIsStrictlyPositive adtName adtDef then
+    if !adtIsStrictlyPositive thy adtName adtDef then
       .error s!"Thm.adtInduction: ADT `{adtName}` is not strictly positive"
     else if adtArgs.length != adtDef.typeParams.length then
       .error s!"Thm.adtInduction: ADT `{adtName}` expects {adtDef.typeParams.length} type arg(s), got {adtArgs.length}"

@@ -354,8 +354,9 @@ private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
         | d :: r' =>
           if isDigit d then
             let pd := advancePos pSign d
+            let expCap := max 1000000 (intDigitCount + fracDigits.length + 1000)
             let (expVal, expChars, rFinal, pFinal) <-
-              takeDecDigitsChars p0 (some 1000000) r' pd (d.toNat - '0'.toNat) (d :: chars3)
+              takeDecDigitsChars p0 (some expCap) r' pd (d.toNat - '0'.toNat) (d :: chars3)
             checkNumWordBoundary p0 pFinal rFinal true
             let raw := String.ofList expChars.reverse
             let f := buildFloat intVal intDigitCount fracDigits expSign expVal

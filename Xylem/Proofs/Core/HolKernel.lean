@@ -394,16 +394,57 @@ theorem holTermTyInChecked_fuel_zero_err (thy? : Option HolTheory) (t : HolTerm)
 
 /-- Discriminating negative witness (`C3-1-19`): `data Bad = Mk (Bad -> Int)` fails strict positivity. -/
 theorem adtIsStrictlyPositive_rejects_negative :
-    adtIsStrictlyPositive "Bad"
+    let badDef : HolAdtDef :=
       { name := "Bad", typeParams := []
-      , ctors := [{ name := "Mk", fieldTys := [.arrow (.adt "Bad" []) .int] }] } = false := by
+      , ctors := [{ name := "Mk", fieldTys := [.arrow (.adt "Bad" []) .int] }] }
+    adtIsStrictlyPositive { adts := [badDef], defs := [] } "Bad" badDef = false := by
+  decide
+
+/-- Discriminating negative witness (`REG1-3`): indirect negative recursion via parameterized
+    `Neg a = MkNeg (a -> Int)` and `Bad = MkBad (Neg Bad)` fails strict positivity. -/
+theorem adtIsStrictlyPositive_rejects_indirect_negative :
+    let negDef : HolAdtDef :=
+      { name := "Neg", typeParams := ["a"]
+      , ctors := [{ name := "MkNeg", fieldTys := [.arrow (.tvar "a") .int] }] }
+    let badDef : HolAdtDef :=
+      { name := "Bad", typeParams := []
+      , ctors := [{ name := "MkBad", fieldTys := [.adt "Neg" [.adt "Bad" []]] }] }
+    adtIsStrictlyPositive { adts := [negDef, badDef], defs := [] } "Bad" badDef = false := by
+  decide
+
+/-- Discriminating negative witness (`REG1-3`): mutually recursive negative cycle
+    `A = MkA (B -> Bool)`, `B = MkB A` fails strict positivity on BOTH `A` and `B`. -/
+theorem adtIsStrictlyPositive_rejects_mutual_negative :
+    let aDef : HolAdtDef :=
+      { name := "A", typeParams := []
+      , ctors := [{ name := "MkA", fieldTys := [.arrow (.adt "B" []) .bool] }] }
+    let bDef : HolAdtDef :=
+      { name := "B", typeParams := []
+      , ctors := [{ name := "MkB", fieldTys := [.adt "A" []] }] }
+    let thy : HolTheory := { adts := [aDef, bDef], defs := [] }
+    adtIsStrictlyPositive thy "A" aDef = false ∧
+    adtIsStrictlyPositive thy "B" bDef = false := by
   decide
 
 /-- Non-vacuity positive witness (`C3-1-19`): `data MyNat = Z | S MyNat` satisfies strict positivity. -/
 theorem adtIsStrictlyPositive_accepts_nat :
-    adtIsStrictlyPositive "MyNat"
+    let natDef : HolAdtDef :=
       { name := "MyNat", typeParams := []
-      , ctors := [{ name := "Z", fieldTys := [] }, { name := "S", fieldTys := [.adt "MyNat" []] }] } = true := by
+      , ctors := [{ name := "Z", fieldTys := [] }, { name := "S", fieldTys := [.adt "MyNat" []] }] }
+    adtIsStrictlyPositive { adts := [natDef], defs := [] } "MyNat" natDef = true := by
+  decide
+
+/-- Non-vacuity positive witness (`REG1-3`): nested positive recursion `Rose a = Rose a (List (Rose a))`
+    through strictly positive `List a = Nil | Cons a (List a)` satisfies strict positivity. -/
+theorem adtIsStrictlyPositive_accepts_rose_tree :
+    let listDef : HolAdtDef :=
+      { name := "List", typeParams := ["a"]
+      , ctors := [{ name := "Nil", fieldTys := [] }
+                 , { name := "Cons", fieldTys := [.tvar "a", .adt "List" [.tvar "a"]] }] }
+    let roseDef : HolAdtDef :=
+      { name := "Rose", typeParams := ["a"]
+      , ctors := [{ name := "Rose", fieldTys := [.tvar "a", .adt "List" [.adt "Rose" [.tvar "a"]]] }] }
+    adtIsStrictlyPositive { adts := [listDef, roseDef], defs := [] } "Rose" roseDef = true := by
   decide
 
 /-! ### 3. Soundness of Disequality Tightening, Interval Bounds, Interval Mul, & Fourier–Motzkin -/

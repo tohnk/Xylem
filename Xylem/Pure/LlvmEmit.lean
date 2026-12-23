@@ -149,37 +149,62 @@ def llvmCloneName (t : Ty) : String :=
 def llvmParamName (name : String) : String :=
   s!"%p_{encodeLlvmIdent name}"
 
-private def checkTyRepresentable (fuel : Nat) (visited : List String) (prog : CoreProgram) (t : Ty) :
+private def checkTyRepresentable (fuel : Nat) (unboxFuel : Nat)
+    (unboxVisited boxedVisited : List String) (prog : CoreProgram) (t : Ty) :
     Except String Unit :=
-  match fuel with
-  | 0 => .error "type nesting depth limit (32) exceeded during LLVM codegen"
-  | fuel' + 1 =>
+  match fuel, unboxFuel with
+  | 0, _ => .error "type nesting depth limit (64) exceeded during LLVM codegen"
+  | _, 0 => .error "unboxed/borrow type depth limit (32) exceeded during LLVM codegen"
+  | fuel' + 1, unboxFuel' + 1 =>
     match t with
-    | .borrow inner => checkTyRepresentable fuel' visited prog inner
+    | .borrow inner => checkTyRepresentable fuel' unboxFuel' unboxVisited boxedVisited prog inner
     | .adt monoName =>
-      if visited.contains monoName then
-        .error s!"cyclic unboxed ADT `{monoName}` in LLVM codegen"
-      else
-        match findMonoAdt prog monoName with
-        | some madt =>
-          match madt.repr with
-          | .unboxedWrapper inner => checkTyRepresentable fuel' (monoName :: visited) prog inner
-          | .fieldlessEnum | .boxedTagged => .ok ()
-        | none => .error s!"unknown monomorphic ADT `{monoName}` in LLVM codegen"
+      match findMonoAdt prog monoName with
+      | some madt =>
+        match madt.repr with
+        | .unboxedWrapper inner =>
+          if unboxVisited.contains monoName then
+            .error s!"cyclic unboxed ADT `{monoName}` in LLVM codegen"
+          else
+            checkTyRepresentable fuel' unboxFuel' (monoName :: unboxVisited) boxedVisited prog inner
+        | .fieldlessEnum => .ok ()
+        | .boxedTagged =>
+          if boxedVisited.contains monoName then .ok ()
+          else
+            let bv' := monoName :: boxedVisited
+            madt.ctors.forM fun c =>
+              c.fields.forM (checkTyRepresentable fuel' 32 [] bv' prog)
+      | none => .error s!"unknown monomorphic ADT `{monoName}` in LLVM codegen"
     | .record monoName =>
       match findMonoRecord prog monoName with
-      | some _ => .ok ()
+      | some mrec =>
+        if boxedVisited.contains monoName then .ok ()
+        else
+          let bv' := monoName :: boxedVisited
+          mrec.fields.forM (fun (_, fty) => checkTyRepresentable fuel' 32 [] bv' prog fty)
       | none => .error s!"unknown monomorphic record `{monoName}` in LLVM codegen"
-    | .array e | .arena e => checkTyRepresentable fuel' visited prog e
-    | .tuple es => es.forM (checkTyRepresentable fuel' visited prog)
+    | .array e | .arena e => checkTyRepresentable fuel' 32 [] boxedVisited prog e
+    | .tuple es => es.forM (checkTyRepresentable fuel' 32 [] boxedVisited prog)
     | .fn ps r => do
-      ps.forM (checkTyRepresentable fuel' visited prog)
-      checkTyRepresentable fuel' visited prog r
+      ps.forM (checkTyRepresentable fuel' 32 [] boxedVisited prog)
+      checkTyRepresentable fuel' 32 [] boxedVisited prog r
     | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file => .ok ()
 
 private def llvmTyChecked (prog : CoreProgram) (t : Ty) : Except String String := do
-  checkTyRepresentable 32 [] prog t
+  checkTyRepresentable 64 32 [] [] prog t
   .ok (llvmTy prog t)
+
+mutual
+  private def llvmBranchesDepth : List (Int × CoreExpr) -> Nat
+    | [] => 0
+    | (_, br) :: rest => max (llvmExprDepth br) (llvmBranchesDepth rest)
+
+  private def llvmExprDepth : CoreExpr -> Nat
+    | .letVal _ _ rhs body => 1 + max (llvmExprDepth rhs) (llvmExprDepth body)
+    | .caseBool _ onT onF _ => 1 + max (llvmExprDepth onT) (llvmExprDepth onF)
+    | .caseInt _ brs defBr _ => 1 + max (llvmBranchesDepth brs) (llvmExprDepth defBr)
+    | _ => 1
+end
 
 def llvmParamAttr (prog : CoreProgram) (t : Ty) : String :=
   let lt := llvmTy prog t
@@ -1581,7 +1606,7 @@ private def emitFunction (prog : CoreProgram) (strTbl : StrTable) (fn : CoreFn) 
   let initMap : VarMap := fn.params.map (fun (n, _) => (n, llvmParamName n))
   let header := s!"define {llvmTy prog fn.retTy} {llvmFnName fn.name}({String.intercalate ", " paramDefs}) \{"
   let st0 : EmitState := { nextId := 0, currentBlock := "entry", lines := ["entry:", header] }
-  let (retVal, st1) <- emitExpr 8256 prog strTbl initMap true fn.body st0
+  let (retVal, st1) <- emitExpr (llvmExprDepth fn.body + 1) prog strTbl initMap true fn.body st0
   let st2 := emitLine s!"  ret {llvmTy prog fn.retTy} {retVal}" st1
   let st3 := emitLine "}" st2
   .ok (String.intercalate "\n" st3.lines.reverse)
@@ -1613,7 +1638,7 @@ private def emitClosureFunction (prog : CoreProgram) (strTbl : StrTable) (clo : 
           idx := idx + 1
         return (cmap, s)
   let initMap : VarMap := clo.params.map (fun (n, _) => (n, llvmParamName n)) ++ capMap
-  let (retVal, st2) <- emitExpr 8256 prog strTbl initMap true clo.body st1
+  let (retVal, st2) <- emitExpr (llvmExprDepth clo.body + 1) prog strTbl initMap true clo.body st1
   let st3 := emitLine s!"  ret {llvmTy prog clo.retTy} {retVal}" st2
   let st4 := emitLine "}" st3
   .ok (String.intercalate "\n" st4.lines.reverse)
@@ -1698,10 +1723,10 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
   let mut ds : List Ty := []
   let mut cs : List Ty := []
   for f in prog.functions do
-    let (s1, d1, c1) <- collectExprMeta 8256 ss ds cs f.body
+    let (s1, d1, c1) <- collectExprMeta (llvmExprDepth f.body + 1) ss ds cs f.body
     ss := s1; ds := d1; cs := c1
   for c in prog.closures do
-    let (s1, d1, c1) <- collectExprMeta 8256 ss ds cs c.body
+    let (s1, d1, c1) <- collectExprMeta (llvmExprDepth c.body + 1) ss ds cs c.body
     ss := s1; ds := d1; cs := c1
     for (_, cty) in c.captures do
       if prog.needsDrop cty then
@@ -1719,10 +1744,18 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
     strTbl.map fun (s, gName, byteLen) =>
       s!"{gName} = private unnamed_addr constant [{byteLen + 1} x i8] {formatLlvmBytes s.toUTF8}"
 
-  let foreignDeclLines : List String :=
-    prog.foreigns.map fun ff =>
+  let foreignDeclLines : List String <-
+    prog.foreigns.mapM fun ff => do
+      for pt in ff.paramTys do
+        let _ <- llvmTyChecked prog pt
+      let _ <- llvmTyChecked prog ff.retTy
       let ps := ff.paramTys.map (ffiParamTyStr prog)
-      s!"declare {ffiRetTyStr prog ff.retTy} @{ff.cSymbol}({String.intercalate ", " ps})"
+      .ok s!"declare {ffiRetTyStr prog ff.retTy} @{ff.cSymbol}({String.intercalate ", " ps})"
+
+  for a in prog.adts do
+    let _ <- llvmTyChecked prog (.adt a.monoName)
+  for r in prog.records do
+    let _ <- llvmTyChecked prog (.record r.monoName)
 
   let allDropTys <- expandTransitiveTys prog ds
   let allCloneTys <- expandTransitiveTys prog cs

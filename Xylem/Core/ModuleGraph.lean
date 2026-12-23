@@ -67,7 +67,7 @@ def checkFfiSignature (file : String) (fd : ForeignDecl) : Except ModuleError Un
       | .paren inner _ => walk seenArrow inner
       | ret =>
         if !seenArrow then
-          throw { file := file, span := ret.span, message := s!"`foreign` declaration `{fd.name}` must have a function type `... -> ...` (use `Unit -> {ret.span.startPos.line}` / `Unit -> T` for 0-arg C functions)" }
+          throw { file := file, span := ret.span, message := s!"`foreign` declaration `{fd.name}` must have a function type `... -> ...` (use `Unit -> T` for 0-arg C functions)" }
         else if !isFfiSafeTy ret then
           throw { file := file, span := ret.span, message := s!"`foreign` function `{fd.name}` return type must be a primitive C-safe type (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`)" }
         else

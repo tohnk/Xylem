@@ -85,22 +85,39 @@ private def takeStrLit (cs : List Char) (acc : List Char) : Option (String × Li
   match cs with
   | '"' :: rest => some (String.ofList acc.reverse, rest)
   | '\\' :: c :: rest =>
-    let ch := match c with | 'n' => '\n' | 't' => '\t' | 'r' => '\r' | other => other
-    takeStrLit rest (ch :: acc)
+    match c with
+    | 'n' => takeStrLit rest ('\n' :: acc)
+    | 't' => takeStrLit rest ('\t' :: acc)
+    | 'r' => takeStrLit rest ('\r' :: acc)
+    | '0' => takeStrLit rest (Char.ofNat 0 :: acc)
+    | '\\' => takeStrLit rest ('\\' :: acc)
+    | '"' => takeStrLit rest ('"' :: acc)
+    | '\'' => takeStrLit rest ('\'' :: acc)
+    | _ => none
   | c :: rest => takeStrLit rest (c :: acc)
   | [] => none
 
-private def buildFloatLit (intStr fracStr : String) (expSign : Int) (expVal : Nat) : Option Float :=
+private def parseSaturatedNat (cap : Nat) (s : String) : Nat :=
+  s.toList.foldl (fun acc c =>
+    if acc > cap then cap + 1 else acc * 10 + (c.toNat - '0'.toNat)) 0
+
+private def buildFloatLit (intStr fracStr : String) (expSign : Int) (expStr : String) : Option Float :=
   let intVal := intStr.toNat?.getD 0
   let fracDigits := fracStr.toList.map (fun c => c.toNat - '0'.toNat)
   let (mantissa, fracLen) := fracDigits.foldl (fun (m, k) d => (m * 10 + d, k + 1)) (intVal, 0)
-  if mantissa > 0 && expVal > 400 then none
+  if mantissa == 0 then
+    some 0.0
   else
+    let expCap := max 1000000 (intStr.length + fracLen + 1000)
+    let expVal := if expStr.isEmpty then 0 else parseSaturatedNat expCap expStr
     let totalExp : Int := expSign * (Int.ofNat expVal) - (Int.ofNat fracLen)
-    let f :=
-      if totalExp >= 0 then Float.ofScientific mantissa false totalExp.toNat
-      else Float.ofScientific mantissa true (-totalExp).toNat
-    if f.isNaN || f.isInf then none else some f
+    if totalExp > 400 then none
+    else if totalExp + Int.ofNat (intStr.length + fracLen) < -400 then some 0.0
+    else
+      let f :=
+        if totalExp >= 0 then Float.ofScientific mantissa false totalExp.toNat
+        else Float.ofScientific mantissa true (-totalExp).toNat
+      if f.isNaN || f.isInf then none else some f
 
 private def lexIsar (src : String) : Except VerifyError (List ITok) :=
   let rec go (fuel : Nat) (line : Nat) (cs : List Char) (acc : List ITok) :
@@ -143,10 +160,18 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
       | '"' :: rest =>
         match takeStrLit rest [] with
         | some (s, r') => go fuel' line r' (ITok.mk (.strLit s) line :: acc)
-        | none => .error { file := "<proof>", line := line, message := "unterminated string literal in proof" }
+        | none => .error { file := "<proof>", line := line, message := "unterminated string literal or unknown escape in proof" }
       | '\'' :: '\\' :: ec :: '\'' :: rest =>
-        let ch := match ec with | 'n' => '\n' | 't' => '\t' | 'r' => '\r' | '0' => Char.ofNat 0 | other => other
-        go fuel' line rest (ITok.mk (.charLit ch) line :: acc)
+        match ec with
+        | 'n' => go fuel' line rest (ITok.mk (.charLit '\n') line :: acc)
+        | 't' => go fuel' line rest (ITok.mk (.charLit '\t') line :: acc)
+        | 'r' => go fuel' line rest (ITok.mk (.charLit '\r') line :: acc)
+        | '0' => go fuel' line rest (ITok.mk (.charLit (Char.ofNat 0)) line :: acc)
+        | '\\' => go fuel' line rest (ITok.mk (.charLit '\\') line :: acc)
+        | '\'' => go fuel' line rest (ITok.mk (.charLit '\'') line :: acc)
+        | '"' => go fuel' line rest (ITok.mk (.charLit '"') line :: acc)
+        | other =>
+          .error { file := "<proof>", line := line, message := s!"unknown character escape `\\{other}` in proof" }
       | '\'' :: c :: '\'' :: rest =>
         if c == '\n' || c == '\'' || c == '\\' then
           .error { file := "<proof>", line := line, message := "invalid char literal in proof" }
@@ -177,7 +202,7 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
               if isDig d then
                 let (expStr, rFinal) := takeWhileChars isDig (d :: r') []
                 let raw := if hasDot then s!"{numStr}.{fracStr}e{signStr}{expStr}" else s!"{numStr}e{signStr}{expStr}"
-                match buildFloatLit numStr fracStr expSign (expStr.toNat?.getD 0) with
+                match buildFloatLit numStr fracStr expSign expStr with
                 | some fv => go fuel' line rFinal (ITok.mk (.floatLit raw fv) line :: acc)
                 | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
               else
@@ -186,7 +211,7 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
           | _ =>
             if hasDot then
               let raw := s!"{numStr}.{fracStr}"
-              match buildFloatLit numStr fracStr 1 0 with
+              match buildFloatLit numStr fracStr 1 "" with
               | some fv => go fuel' line r2 (ITok.mk (.floatLit raw fv) line :: acc)
               | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
             else
@@ -965,11 +990,52 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
     | .ok exp => .ok exp
     | .error msg => .error { file := tm.file, line := 1, message := msg }
   let thy := fullExport.theory
-  -- Helper: prevent a function from unfolding itself while discharging its own `decreases` VC!
-  let thyForVc (vc : ProofObligation) : HolTheory :=
-    if vc.kind == "decreases" then
-      { thy with defs := thy.defs.filter (fun d => d.name != vc.fnName) }
-    else thy
+  -- Soundness guard (`REG1-1`): collect all constant references inside a `HolTerm`
+  -- (fail-closed on fuel exhaustion: returns all `thy.defs` names so nothing unverified can unfold!).
+  let allDefNames : List String := thy.defs.map (·.name)
+  let rec termConstRefs (fuel : Nat) (t : HolTerm) : List String :=
+    match fuel with
+    | 0 => allDefNames
+    | fuel' + 1 =>
+      match t with
+      | .const n _ => [n]
+      | .app f a => termConstRefs fuel' f ++ termConstRefs fuel' a
+      | .lam _ _ b | .forall _ _ b | .exists _ _ b | .not b | .neg b => termConstRefs fuel' b
+      | .eq l r | .and l r | .or l r | .imp l r
+      | .add l r | .sub l r | .mul l r | .ediv l r | .emod l r
+      | .lt l r | .le l r =>
+        termConstRefs fuel' l ++ termConstRefs fuel' r
+      | .ite c t1 t2 => termConstRefs fuel' c ++ termConstRefs fuel' t1 ++ termConstRefs fuel' t2
+      | .ctorApp _ _ es _ =>
+        es.foldl (fun acc e => acc ++ termConstRefs fuel' e) []
+      | .matchCtor s _ brs _ =>
+        brs.foldl (fun acc (_, _, b) => acc ++ termConstRefs fuel' b) (termConstRefs fuel' s)
+      | .var _ _ | .intLit _ | .boolLit _ | .charLit _ | .strLit _ | .floatLit _ _ => []
+  let defRefMap : List (String × List String) :=
+    thy.defs.map fun d => (d.name, termConstRefs 1024 d.body)
+  let partialDefNames : List String :=
+    tm.functions.filterMap fun f => if f.isPartial then some f.displayName else none
+  -- Strip EVERY `partial` function, EVERY function with an undischarged `"decreases"` VC,
+  -- and EVERY function whose body transitively calls one of them, from `thy` for ALL
+  -- `obligation`, `discharge_all`, and `theorem` steps until its entire SCC's termination
+  -- obligations have been discharged!
+  let thyAt (doneVCs : List (String × Thm)) : HolTheory :=
+    let pendingDecFns : List String :=
+      fullExport.obligations.filterMap fun vc =>
+        if vc.kind == "decreases" && !(doneVCs.any (fun (n, _) => n == vc.name)) then
+          some vc.fnName
+        else none
+    let initTainted := partialDefNames ++ pendingDecFns
+    let rec closeTaint (steps : Nat) (tainted : List String) : List String :=
+      match steps with
+      | 0 => tainted
+      | s' + 1 =>
+        let newlyTainted := defRefMap.filterMap fun (dn, refs) =>
+          if !tainted.contains dn && refs.any (tainted.contains ·) then some dn else none
+        if newlyTainted.isEmpty then tainted
+        else closeTaint s' (newlyTainted ++ tainted)
+    let tainted := closeTaint (thy.defs.length + 1) initTainted
+    { thy with defs := thy.defs.filter (fun d => !tainted.contains d.name) }
 
   -- Execute all explicit `obligation`, `discharge_all`, and `theorem` proofs through the LCF kernel!
   let (dischargedVCs, provedThms) <-
@@ -986,19 +1052,23 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
             | none =>
               .error { file := proofFile, line := ln, message := s!"unknown obligation `{vcName}` in module `{tm.name}`" }
             | some vc => do
-              let th <- checkIsarProof 128 proofFile (thyForVc vc) [] doneThms pr vc.goal
+              let th <- checkIsarProof 128 proofFile (thyAt doneVCs) [] doneThms pr vc.goal
               if !th.hyps.isEmpty || !alphaEq 1024 th.concl vc.goal then
                 .error { file := proofFile, line := ln, message := s!"obligation `{vcName}` proof did not discharge exact goal" }
               else
                 .ok (doneVCs ++ [(vcName, th)], doneThms ++ [(vcName, th)])
         | .dischargeAllDecl tac ln =>
-          fullExport.obligations.foldlM
+          -- Discharge `decreases` obligations FIRST so terminating functions unlock cleanly for subsequent VCs!
+          let orderedVCs :=
+            fullExport.obligations.filter (fun vc => vc.kind == "decreases")
+            ++ fullExport.obligations.filter (fun vc => vc.kind != "decreases")
+          orderedVCs.foldlM
             (fun (stInner : List (String × Thm) × List (String × Thm)) vc =>
               let (dVCs, dThms) := stInner
               if dVCs.any (fun (n, _) => n == vc.name) then .ok stInner
               else do
                 let th <-
-                  match runTactic proofFile ln (thyForVc vc) [] dThms tac vc.goal with
+                  match runTactic proofFile ln (thyAt dVCs) [] dThms tac vc.goal with
                   | .ok t => .ok t
                   | .error e =>
                     .error { file := proofFile, line := ln
@@ -1012,7 +1082,7 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
           if doneThms.any (fun (n, _) => n == tname) then
             .error { file := proofFile, line := ln, message := s!"duplicate `theorem` name `{tname}`" }
           else do
-            let th <- checkIsarProof 128 proofFile thy [] doneThms pr goal
+            let th <- checkIsarProof 128 proofFile (thyAt doneVCs) [] doneThms pr goal
             if !th.hyps.isEmpty || !alphaEq 1024 th.concl goal then
               .error { file := proofFile, line := ln, message := s!"theorem `{tname}` proof did not discharge exact goal" }
             else

@@ -792,8 +792,8 @@ private structure TCState where
   affineChecks : List AffineKindConstraint
   pendingCallInsts : List (String × String × List InferTy × Span) := []
 
-/-- Peel ALL outer `.borrow` layers from a resolved `InferTy`, returning the outermost lifetime
-    (if any) and the underlying non-borrow type. -/
+/-- Peel ALL outer `.borrow` layers from a resolved `InferTy`, returning the innermost explicit
+    lifetime (if any) and the underlying non-borrow type. -/
 private def peelBorrows (fuel : Nat) (s : Subst) (t : InferTy) : Option String × InferTy :=
   match fuel with
   | 0 => (none, applySubst s t)
@@ -1981,38 +1981,113 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
   tenv := { adts := preludeTypeEnv.adts ++ importedAdts ++ localAdts, records := importedRecs ++ localRecords }
 
-  -- 5. Validate strict positivity, `linear` field containment, & `deriving (Eq, Ord)` on local types.
-  let localTypeNames : List String :=
-    localAdts.map AdtInfo.name ++ localRecords.map RecordInfo.name
-  let rec mentionsLocalTy (fuel : Nat) (visited : List String) (t : InferTy) : Bool :=
+  -- 5. Validate strict positivity (direct, indirect via parameterized ADTs/records, & mutual),
+  --    `linear` field containment, & `deriving (Eq, Ord)` on local types.
+  let rec collectTyCons (fuel : Nat) (t : InferTy) : List String :=
+    match fuel with
+    | 0 => []
+    | fuel' + 1 =>
+      match t with
+      | .con n _ args => n :: args.foldl (fun acc a => acc ++ collectTyCons fuel' a) []
+      | .array e | .arena e | .borrow _ e => collectTyCons fuel' e
+      | .tuple es => es.foldl (fun acc e => acc ++ collectTyCons fuel' e) []
+      | .fn ps r => ps.foldl (fun acc p => acc ++ collectTyCons fuel' p) (collectTyCons fuel' r)
+      | _ => []
+  let tyDirectDeps (n : String) : List String :=
+    match tenv.findAdt n with
+    | some adt => adt.ctors.foldl (fun acc ci => ci.fieldTys.foldl (fun a f => a ++ collectTyCons 64 f) acc) []
+    | none =>
+      match tenv.findRecord n with
+      | some r => r.fields.foldl (fun acc (_, f) => acc ++ collectTyCons 64 f) []
+      | none => []
+  let canReach (src target : String) : Bool :=
+    let rec dfs (fuel : Nat) (visited : List String) (work : List String) : Bool :=
+      match fuel with
+      | 0 => true -- conservative fail-closed
+      | fuel' + 1 =>
+        match work with
+        | [] => false
+        | cur :: rest =>
+          if cur == target then true
+          else if visited.contains cur then dfs fuel' visited rest
+          else dfs fuel' (cur :: visited) (tyDirectDeps cur ++ rest)
+    dfs 256 [] [src]
+  let rec mentionsVar (fuel : Nat) (tv : Nat) (t : InferTy) : Bool :=
     match fuel with
     | 0 => true -- conservative fail-closed
     | fuel' + 1 =>
       match t with
-      | .con n _ args =>
-        if localTypeNames.contains n then true
-        else args.any (mentionsLocalTy fuel' visited)
-      | .array e | .arena e | .borrow _ e => mentionsLocalTy fuel' visited e
-      | .tuple es => es.any (mentionsLocalTy fuel' visited)
-      | .fn ps r => ps.any (mentionsLocalTy fuel' visited) || mentionsLocalTy fuel' visited r
+      | .tVar id => id == tv
+      | .con _ _ args => args.any (mentionsVar fuel' tv)
+      | .array e | .arena e | .borrow _ e => mentionsVar fuel' tv e
+      | .tuple es => es.any (mentionsVar fuel' tv)
+      | .fn ps r => ps.any (mentionsVar fuel' tv) || mentionsVar fuel' tv r
       | _ => false
-  let rec checkStrictPositivity (fuel : Nat) (t : InferTy) : Bool :=
+  -- Coinductive strict-positivity check for type parameter `paramIdx` of nominal type `tyName`:
+  -- returns `true` iff every path from `tyName`'s fields to `paramIdx` crosses ZERO arrow domains.
+  let rec isParamStrictlyPos (fuel : Nat) (visited : List (String × Nat)) (tyName : String) (paramIdx : Nat) : Bool :=
     match fuel with
     | 0 => false -- conservative fail-closed
     | fuel' + 1 =>
-      match t with
-      | .fn ps r =>
-        ps.all (fun p => !mentionsLocalTy 64 [] p) && checkStrictPositivity fuel' r
-      | .array e | .arena e | .borrow _ e => checkStrictPositivity fuel' e
-      | .tuple es => es.all (checkStrictPositivity fuel')
-      | .con _ _ args => args.all (checkStrictPositivity fuel')
-      | _ => true
+      if visited.contains (tyName, paramIdx) then true
+      else
+        let vis' := (tyName, paramIdx) :: visited
+        let rec checkVarInTy (cf : Nat) (tv : Nat) (t : InferTy) : Bool :=
+          match cf with
+          | 0 => false -- conservative fail-closed
+          | cf' + 1 =>
+            match t with
+            | .fn ps r => ps.all (fun p => !mentionsVar 64 tv p) && checkVarInTy cf' tv r
+            | .array e | .arena e | .borrow _ e => checkVarInTy cf' tv e
+            | .tuple es => es.all (checkVarInTy cf' tv)
+            | .con cn _ args =>
+              ((List.range args.length).zip args).all fun (idx, arg) =>
+                checkVarInTy cf' tv arg &&
+                  (!mentionsVar 64 tv arg || isParamStrictlyPos fuel' vis' cn idx)
+            | _ => true
+        match tenv.findAdt tyName with
+        | some adt =>
+          match adt.typeParams[paramIdx]? with
+          | none => false
+          | some tv => adt.ctors.all fun ci => ci.fieldTys.all (checkVarInTy 64 tv)
+        | none =>
+          match tenv.findRecord tyName with
+          | some r =>
+            match r.typeParams[paramIdx]? with
+            | none => false
+            | some tv => r.fields.all fun (_, fty) => checkVarInTy 64 tv fty
+          | none => false
+  let checkStrictPosFor (root : String) (t0 : InferTy) : Bool :=
+    let rec mentionsScc (fuel : Nat) (t : InferTy) : Bool :=
+      match fuel with
+      | 0 => true -- conservative fail-closed
+      | fuel' + 1 =>
+        match t with
+        | .con n _ args => canReach n root || args.any (mentionsScc fuel')
+        | .array e | .arena e | .borrow _ e => mentionsScc fuel' e
+        | .tuple es => es.any (mentionsScc fuel')
+        | .fn ps r => ps.any (mentionsScc fuel') || mentionsScc fuel' r
+        | _ => false
+    let rec checkPos (fuel : Nat) (t : InferTy) : Bool :=
+      match fuel with
+      | 0 => false -- conservative fail-closed
+      | fuel' + 1 =>
+        match t with
+        | .fn ps r => ps.all (fun p => !mentionsScc 64 p) && checkPos fuel' r
+        | .array e | .arena e | .borrow _ e => checkPos fuel' e
+        | .tuple es => es.all (checkPos fuel')
+        | .con cn _ args =>
+          ((List.range args.length).zip args).all fun (idx, arg) =>
+            checkPos fuel' arg &&
+              (!mentionsScc 64 arg || isParamStrictlyPos 64 [] cn idx)
+        | _ => true
+    checkPos 64 t0
   for dd in dataDecls do
     let canon := qualifyName m.name false dd.name
     if let some adt := tenv.findAdt canon then
       for ci in adt.ctors do
         for fty in ci.fieldTys do
-          if !checkStrictPositivity 64 fty then
+          if !checkStrictPosFor canon fty then
             throw { file := file, span := dd.span, message := s!"`data {adt.displayName}` constructor `{ci.name}` violates strict positivity (recursive type cannot appear in function parameter position)" }
           if !m.layer.allowsLinearIoAndPartial && hasIoCapType tenv [] fty then
             throw { file := file, span := dd.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `data {adt.displayName}`)" }
@@ -2038,7 +2113,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     let canon := qualifyName m.name false rd.name
     if let some rinfo := tenv.findRecord canon then
       for (fn, fty) in rinfo.fields do
-        if !checkStrictPositivity 64 fty then
+        if !checkStrictPosFor canon fty then
           throw { file := file, span := rd.span, message := s!"`record {rinfo.displayName}` field `{fn}` violates strict positivity (recursive type cannot appear in function parameter position)" }
         if !m.layer.allowsLinearIoAndPartial && hasIoCapType tenv [] fty then
           throw { file := file, span := rd.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `record {rinfo.displayName}` field `{fn}`)" }

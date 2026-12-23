@@ -93,21 +93,25 @@ private def extractBorrowLifetimesChecked (fuel : Nat) (file : String) (sp : Spa
       .ok (pLts ++ rLts)
     | _ => .ok []
 
-/-- Helper: instantiate a type expression `ty` using `mapping` (for record/ADT field checking). -/
-private def instFieldTy (mapping : List (Nat × InferTy)) (ty : InferTy) : InferTy :=
-  let rec go (f : Nat) (t : InferTy) : InferTy :=
+/-- Fail-closed helper: instantiate a type expression `ty` using `mapping` (for record/ADT field checking). -/
+private def instFieldTyChecked (file : String) (sp : Span) (mapping : List (Nat × InferTy))
+    (ty : InferTy) : Except OwnershipError InferTy :=
+  let rec go (f : Nat) (t : InferTy) : Except OwnershipError InferTy :=
     match f with
-    | 0 => t
-    | f' + 1 =>
+    | 0 => .error { file := file, span := sp, message := "type instantiation recursion depth exceeded in ownership checker" }
+    | f' + 1 => do
       match t with
-      | .tVar id => match mapping.find? (fun (k, _) => k == id) with | some (_, v) => v | none => .tVar id
-      | .array e => .array (go f' e)
-      | .arena e => .arena (go f' e)
-      | .borrow lt e => .borrow lt (go f' e)
-      | .tuple es => .tuple (es.map (go f'))
-      | .con n ls as => .con n ls (as.map (go f'))
-      | .fn ps r => .fn (ps.map (go f')) (go f' r)
-      | other => other
+      | .tVar id =>
+        match mapping.find? (fun (k, _) => k == id) with
+        | some (_, v) => .ok v
+        | none => .ok (.tVar id)
+      | .array e => .ok (.array (<- go f' e))
+      | .arena e => .ok (.arena (<- go f' e))
+      | .borrow lt e => .ok (.borrow lt (<- go f' e))
+      | .tuple es => .ok (.tuple (<- es.mapM (go f')))
+      | .con n ls as => .ok (.con n ls (<- as.mapM (go f')))
+      | .fn ps r => .ok (.fn (<- ps.mapM (go f')) (<- go f' r))
+      | other => .ok other
   go 64 ty
 
 /-- True iff a value of type `t` can hold a borrowed reference directly or indirectly
@@ -140,16 +144,20 @@ private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
             let mapping := adt.typeParams.zip args
             adt.ctors.foldlM (fun acc c =>
               if acc then .ok true
-              else c.fieldTys.foldlM (fun acc2 fty =>
-                if acc2 then .ok true
-                else tyCanCarryBorrowChecked fuel' file sp tenv vis' s (instFieldTy mapping fty)) false) false
+              else c.fieldTys.foldlM (fun acc2 fty => do
+                if acc2 then return true
+                else
+                  let instFty <- instFieldTyChecked file sp mapping fty
+                  tyCanCarryBorrowChecked fuel' file sp tenv vis' s instFty) false) false
           | none =>
             match tenv.findRecord name with
             | some rinfo =>
               let mapping := rinfo.typeParams.zip args
-              rinfo.fields.foldlM (fun acc (_, fty) =>
-                if acc then .ok true
-                else tyCanCarryBorrowChecked fuel' file sp tenv vis' s (instFieldTy mapping fty)) false
+              rinfo.fields.foldlM (fun acc (_, fty) => do
+                if acc then return true
+                else
+                  let instFty <- instFieldTyChecked file sp mapping fty
+                  tyCanCarryBorrowChecked fuel' file sp tenv vis' s instFty) false
             | none => .ok false
 
 private def collectPatNamesChecked (fuel : Nat) (file : String) (sp : Span) (p : TPat) :
@@ -328,7 +336,7 @@ private def bindTPatSlots (file : String) (tenv : TypeEnv) (linVars : List Nat) 
             let mapping := rinfo.typeParams.zip rargs
             for oi in omittedIndices do
               if let some (rfName, rawFty) := rinfo.fields[oi]? then
-                let instFty := instFieldTy mapping rawFty
+                let instFty <- instFieldTyChecked file sp mapping rawFty
                 if classifyOwnership tenv linVars s instFty == .linear then
                   throw { file := file, span := sp, message := s!"cannot ignore linear field `{rfName}` with `..` in record pattern `{rinfo.displayName}`" }
         let mut out : List VarSlot := []
@@ -514,7 +522,7 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
             let mut idx : Nat := 0
             for (sibName, rawFty) in rinfo.fields do
               if idx != fieldIdx then
-                let instFty := instFieldTy mapping rawFty
+                let instFty <- instFieldTyChecked ctx.file sp mapping rawFty
                 if classifyOwnership ctx.tenv ctx.linVars ctx.subst instFty == .linear then
                   throw { file := ctx.file, span := sp, message := s!"cannot extract field `.{fieldName}` from linear record `{rinfo.displayName}` because sibling field `{sibName}` is linear and would be dropped (destructure the record explicitly instead)" }
               idx := idx + 1
@@ -724,7 +732,10 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
                 capturedEnv := capturedEnv ++ [{ slot with status := .live, scopeId := lamScope, isCapturedReadOnly := true }]
               | .copy =>
                 capOrigins := unionOrigins capOrigins slot.origins
-                capturedEnv := capturedEnv ++ [slot]
+                -- Copy captures are copied by value into the closure's env, so assign
+                -- `scopeId := lamScope` to forbid returning `&vname` referencing the closure env
+                -- (borrows stored inside `slot.origins` are preserved cleanly by `checkExprBorrowed`!).
+                capturedEnv := capturedEnv ++ [{ slot with scopeId := lamScope }]
       -- 2. Check lambda body with lambda params (which MAY be `linear`!) + captured non-linear vars.
       let lamCtx := { ctx with nextScope := lamScope }
       let mut lamParamSlots : List VarSlot := []

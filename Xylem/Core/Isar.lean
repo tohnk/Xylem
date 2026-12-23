@@ -66,6 +66,21 @@ private def skipLineCmt : List Char -> List Char
   | '\n' :: rest => '\n' :: rest
   | _ :: rest => skipLineCmt rest
 
+private def skipBlockCmt (fuel : Nat) (depth : Nat) (line : Nat) : List Char -> Option (Nat × List Char)
+  | [] => none
+  | cs =>
+    match fuel with
+    | 0 => none
+    | fuel' + 1 =>
+      match cs with
+      | '{' :: '-' :: rest => skipBlockCmt fuel' (depth + 1) line rest
+      | '-' :: '}' :: rest =>
+        if depth <= 1 then some (line, rest)
+        else skipBlockCmt fuel' (depth - 1) line rest
+      | '\n' :: rest => skipBlockCmt fuel' depth (line + 1) rest
+      | _ :: rest => skipBlockCmt fuel' depth line rest
+      | [] => none
+
 private def takeStrLit (cs : List Char) (acc : List Char) : Option (String × List Char) :=
   match cs with
   | '"' :: rest => some (String.ofList acc.reverse, rest)
@@ -98,6 +113,10 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
       | '\n' :: rest => go fuel' (line + 1) rest acc
       | ' ' :: rest | '\r' :: rest | '\t' :: rest => go fuel' line rest acc
       | '-' :: '-' :: rest => go fuel' line (skipLineCmt rest) acc
+      | '{' :: '-' :: rest =>
+        match skipBlockCmt (rest.length + 1) 1 line rest with
+        | some (line', rest') => go fuel' line' rest' acc
+        | none => .error { file := "<proof>", line := line, message := "unterminated block comment in proof" }
       | '-' :: '>' :: rest => go fuel' line rest (ITok.mk .arrow line :: acc)
       | '=' :: '>' :: rest => go fuel' line rest (ITok.mk .fatArrow line :: acc)
       | '/' :: '\\' :: rest => go fuel' line rest (ITok.mk .andOp line :: acc)

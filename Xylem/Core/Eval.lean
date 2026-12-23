@@ -338,7 +338,10 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     | .string s, .int idx =>
       let bs := s.toUTF8
       if idx < 0 || idx >= Int.ofNat bs.size then .trap .indexOutOfBounds
-      else .ok (.byte (bs.get! idx.toNat).toNat)
+      else
+        match bs.data[idx.toNat]? with
+        | some b => .ok (.byte b.toNat)
+        | none => .trap .indexOutOfBounds
     | _, _ => .internalError "type error in stringByteAt"
   | .arrayGet =>
     match lhs, rhs with
@@ -430,7 +433,9 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
         match lookupClo cloFnName prog.closures with
         | none => .internalError s!"unknown closure function `{cloFnName}`"
         | some clo =>
-          if args.length != clo.params.length then
+          if capVals.length != clo.captures.length then
+            .internalError s!"capture arity mismatch calling closure `{cloFnName}`"
+          else if args.length != clo.params.length then
             .internalError s!"arity mismatch calling closure `{cloFnName}`"
           else
             match evalAtoms env args [] with
@@ -481,13 +486,19 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
       | .ok vals =>
         match prog.adts.find? (fun a => a.monoName == monoName) with
         | some madt =>
-          match madt.repr, vals with
-          | .unboxedWrapper _, [v] => .ok v
-          | _, _ => .ok (.ctor monoName tag vals)
+          match madt.repr with
+          | .unboxedWrapper _ =>
+            match vals with
+            | [v] => .ok v
+            | _ => .internalError s!"arity mismatch constructing unboxed wrapper `{monoName}`"
+          | _ => .ok (.ctor monoName tag vals)
         | none => .ok (.ctor monoName tag vals)
     | .ctorTag target monoName =>
       match prog.adts.find? (fun a => a.monoName == monoName) with
-      | some { repr := .unboxedWrapper _, .. } => .ok (.int 0)
+      | some { repr := .unboxedWrapper _, .. } =>
+        match evalAtom env target with
+        | .ok _ => .ok (.int 0)
+        | other => other
       | _ =>
         match evalAtom env target with
         | .ok (.ctor _ tag _) => .ok (.int (Int.ofNat tag))

@@ -218,11 +218,38 @@ def insertCloDrops (prog : CoreProgram) (clo : CoreClosureFn) : CoreClosureFn :=
     if div then (body1, uid1) else wrapDropsAtExit remLive body1 uid1
   { clo with body := bodyFinal }
 
+/-! Exact structural depth of a `CoreExpr` (used to enforce fail-closed fuel coverage for `insertDropsExpr`). -/
+mutual
+  def coreBranchesDepth : List (Int × CoreExpr) -> Nat
+    | [] => 0
+    | (_, br) :: rest => max (coreExprDepth br) (coreBranchesDepth rest)
+
+  def coreExprDepth : CoreExpr -> Nat
+    | .letVal _ _ rhs body => 1 + max (coreExprDepth rhs) (coreExprDepth body)
+    | .caseBool _ onT onF _ => 1 + max (coreExprDepth onT) (coreExprDepth onF)
+    | .caseInt _ brs defBr _ => 1 + max (coreBranchesDepth brs) (coreExprDepth defBr)
+    | _ => 1
+end
+
 /-- Run deterministic drop insertion across all user functions and closures of a `CoreProgram`. -/
 def insertProgramDrops (prog : CoreProgram) : CoreProgram :=
   { prog with
     functions := prog.functions.map (insertFnDrops prog)
     closures := prog.closures.map (insertCloDrops prog)
   }
+
+/-- Fail-closed drop insertion pass: verifies every user function and closure body has
+    `coreExprDepth ≤ 8192` before running `insertProgramDrops` so `insertDropsExpr` can
+    NEVER exhaust fuel and silently skip drop insertion! -/
+def insertProgramDropsChecked (prog : CoreProgram) : Except String CoreProgram :=
+  match prog.functions.find? (fun fn => !fn.isCompilerGenerated && decide (coreExprDepth fn.body > 8192)) with
+  | some fn =>
+    .error s!"drop insertion recursion depth limit (8192) exceeded in function `{fn.name}`"
+  | none =>
+    match prog.closures.find? (fun clo => decide (coreExprDepth clo.body > 8192)) with
+    | some clo =>
+      .error s!"drop insertion recursion depth limit (8192) exceeded in closure `{clo.name}`"
+    | none =>
+      .ok (insertProgramDrops prog)
 
 end Xylem.Core

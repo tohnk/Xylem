@@ -42,13 +42,19 @@ def typeCheckModules (sources : List (String × String)) : Except CompileError (
     | .ok s => pure s
     | .error e => throw { file := e.file, span := e.span, message := e.message }
 
-  -- Identify entry module (prefer module defining `main`, else last module in topological order)
+  -- Identify entry module (reject duplicate `main` across modules; prefer single `main` module, else last in topo order)
   let hasMainFn (m : Module) : Bool :=
     m.decls.any fun d => match d with | .fn f => f.name == "main" | _ => false
+  let mainMods := sorted.filter (fun (_, m) => hasMainFn m)
+  if mainMods.length > 1 then
+    match mainMods with
+    | (_, m1) :: (f2, m2) :: _ =>
+      throw { file := f2, span := m2.span, message := s!"duplicate `main` entry point defined in both `{m1.name}` and `{m2.name}`" }
+    | _ => pure ()
   let entryModName :=
-    match sorted.find? (fun (_, m) => hasMainFn m) with
-    | some (_, m) => m.name
-    | none => match sorted.getLast? with | some (_, m) => m.name | none => ""
+    match mainMods with
+    | (_, m) :: _ => m.name
+    | [] => match sorted.getLast? with | some (_, m) => m.name | none => ""
 
   -- 3. Typecheck + exhaustiveness + ownership/lifetime/linearity + unconditional totality
   let (_, tmods, entryTMod?) <-
@@ -86,8 +92,10 @@ def compileModulesToCore (sources : List (String × String)) : Except CompileErr
     | .ok p => pure p
     | .error e => throw { file := "<lowering>", span := e.span, message := e.message }
 
-  -- 5. Deterministic scope/branch-exit affine drop insertion
-  return insertProgramDrops rawProg
+  -- 5. Fail-closed deterministic scope/branch-exit affine drop insertion
+  match insertProgramDropsChecked rawProg with
+  | .ok p => return p
+  | .error msg => throw { file := "<drop-reuse>", span := Span.point { offset := 0, line := 1, col := 1 }, message := msg }
 
 def compileToCore (source : String) : Except CompileError CoreProgram :=
   compileModulesToCore [("<input>", source)]
@@ -104,11 +112,37 @@ def exportModulesToHol (sources : List (String × String)) : Except CompileError
     | .error msg =>
       throw { file := tm.file, span := Span.point { offset := 0, line := 1, col := 1 }, message := msg }
 
+private def stripProofComments (src : String) : String :=
+  let rec go (fuel : Nat) (depth : Nat) (cs : List Char) (acc : List Char) : List Char :=
+    match fuel with
+    | 0 => acc.reverse
+    | fuel' + 1 =>
+      match cs with
+      | [] => acc.reverse
+      | '{' :: '-' :: rest => go fuel' (depth + 1) rest acc
+      | '-' :: '}' :: rest =>
+        if depth > 0 then go fuel' (depth - 1) rest acc
+        else go fuel' 0 rest ('}' :: '-' :: acc)
+      | '-' :: '-' :: rest =>
+        if depth == 0 then
+          let rec skipLine : List Char -> List Char
+            | [] => []
+            | '\n' :: r => '\n' :: r
+            | _ :: r => skipLine r
+          go fuel' 0 (skipLine rest) acc
+        else go fuel' depth rest acc
+      | c :: rest =>
+        if depth == 0 then go fuel' 0 rest (c :: acc)
+        else go fuel' depth rest (if c == '\n' then '\n' :: acc else acc)
+  let cs := src.toList
+  String.ofList (go (cs.length + 1) 0 cs [])
+
 private def extractProofHeaderName (proofSrc : String) : Option String :=
-  let lines := proofSrc.splitOn "\n"
+  let cleaned := stripProofComments proofSrc
+  let lines := cleaned.splitOn "\n"
   lines.findSome? fun ln =>
     let trimmed := ln.trimAscii.toString
-    if trimmed.isEmpty || trimmed.startsWith "--" then none
+    if trimmed.isEmpty then none
     else
       match (trimmed.splitOn " ").filter (fun s => !s.isEmpty) with
       | "proof" :: modName :: _ => some modName
@@ -123,18 +157,22 @@ def verifyModulesWithProof (sources : List (String × String)) (proofFile : Stri
     | .ok tms => .ok tms
     | .error e =>
       .error s!"{e.file}:{e.span.startPos.line}:{e.span.startPos.col}: error: {e.message}"
-  let targetMod? :=
+  let targetMod <-
     match extractProofHeaderName proofSrc with
     | some hdrName =>
       match orderedTMods.find? (fun tm => tm.name == hdrName) with
-      | some tm => some tm
-      | none => orderedTMods.getLast?
-    | none => orderedTMods.getLast?
-  match targetMod? with
-  | none => .error "no modules to verify"
-  | some tm =>
-    match verifyModuleWithProof tm proofFile proofSrc with
-    | .ok rep => .ok rep
-    | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
+      | some tm => .ok tm
+      | none =>
+        match orderedTMods with
+        | [single] => .ok single -- lets `verifyModuleWithProof` emit exact single-module mismatch message
+        | [] => .error "no modules to verify"
+        | _ => .error s!"{proofFile}:1:1: error: proof module header `{hdrName}` does not match any input Xylem module"
+    | none =>
+      match orderedTMods.getLast? with
+      | some tm => .ok tm
+      | none => .error "no modules to verify"
+  match verifyModuleWithProof targetMod proofFile proofSrc with
+  | .ok rep => .ok rep
+  | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
 
 end Xylem.Core

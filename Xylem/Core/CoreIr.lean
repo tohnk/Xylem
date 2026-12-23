@@ -39,7 +39,7 @@ inductive Ty where
   deriving Repr, BEq
 
 def Ty.unborrow : Ty -> Ty
-  | .borrow inner => inner
+  | .borrow inner => Ty.unborrow inner
   | other => other
 
 def Ty.isBorrow : Ty -> Bool
@@ -89,11 +89,13 @@ structure MonoAdt where
   monoName : String
   ctors : List MonoCtor
   repr : AdtRepr
+  baseName : String := ""
   deriving Repr, BEq
 
 structure MonoRecord where
   monoName : String
   fields : List (String × Ty)
+  baseName : String := ""
   deriving Repr, BEq
 
 structure CoreForeignFn where
@@ -290,24 +292,27 @@ structure CoreProgram where
   closures : List CoreClosureFn
   deriving Repr, BEq
 
-/-- Single source of truth for whether a concrete `Ty` owns heap memory that requires deterministic drop. -/
+/-- Single source of truth for whether a concrete `Ty` owns heap memory that requires deterministic drop.
+    Tracks visited ADT names to guard against cycles and fails CLOSED to `true` on fuel exhaustion. -/
 def tyNeedsDrop (adts : List MonoAdt) (t : Ty) : Bool :=
-  let rec go (fuel : Nat) (ty : Ty) : Bool :=
+  let rec go (fuel : Nat) (visited : List String) (ty : Ty) : Bool :=
     match fuel with
-    | 0 => false
+    | 0 => true
     | fuel' + 1 =>
       match ty with
       | .int | .byte | .float | .bool | .char | .unit | .console | .file | .borrow _ => false
       | .string | .array _ | .arena _ | .tuple _ | .record _ | .fn _ _ => true
       | .adt monoName =>
-        match adts.find? (fun a => a.monoName == monoName) with
-        | some madt =>
-          match madt.repr with
-          | .fieldlessEnum => false
-          | .unboxedWrapper inner => go fuel' inner
-          | .boxedTagged => true
-        | none => true
-  go 32 t
+        if visited.contains monoName then true
+        else
+          match adts.find? (fun a => a.monoName == monoName) with
+          | some madt =>
+            match madt.repr with
+            | .fieldlessEnum => false
+            | .unboxedWrapper inner => go fuel' (monoName :: visited) inner
+            | .boxedTagged => true
+          | none => true
+  go 128 [] t
 
 def CoreProgram.needsDrop (prog : CoreProgram) (t : Ty) : Bool :=
   tyNeedsDrop prog.adts t

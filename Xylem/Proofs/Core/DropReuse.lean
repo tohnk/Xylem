@@ -665,28 +665,32 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
               have hCloVars : ExprVars notDropName clo.body := hProg.2 clo (lookupClo_mem hclo)
               have hP : (insertCloDrops prog clo).params = clo.params := rfl
               have hC : (insertCloDrops prog clo).captures = clo.captures := rfl
-              by_cases har : (args.length != clo.params.length) = true
-              · simp only [har] at hEval
-                exact ⟨1, by simp only [evalExpr, hCalEq, hc, lookupClo_insertProgramDrops, hclo, Option.map_some, hP, har]; exact hEval⟩
-              · simp only [har] at hEval
-                cases hat : evalAtoms env1 args [] with
-                | error er =>
-                  simp only [hat] at hEval
-                  exact ⟨1, by
-                    simp only [evalExpr, hCalEq, hc, lookupClo_insertProgramDrops, hclo, Option.map_some, hP, har,
-                               ← evalAtoms_envEquiv hEnv hVars.2, hat]
-                    exact hEval⟩
-                | ok argVals =>
-                  simp only [hat] at hEval
-                  let callEnv := (clo.params.map Prod.fst).zip argVals ++ (clo.captures.map Prod.fst).zip capVals
-                  rcases evalCloDrops_body prog clo callEnv res hCloVars hNe
-                    (fun fuel liveIn => ih fuel liveIn 0 clo.body callEnv callEnv res hCloVars (EnvEquiv.refl _ _) hNe hEval)
-                    with ⟨bBody, hBody⟩
-                  exact ⟨bBody + 1, by
-                    simp only [evalExpr, hCalEq, hc,
-                               lookupClo_insertProgramDrops, hclo, Option.map_some, hP, hC, har,
-                               ← evalAtoms_envEquiv hEnv hVars.2, hat]
-                    exact hBody⟩
+              by_cases hcap : (capVals.length != clo.captures.length) = true
+              · simp only [hcap] at hEval
+                exact ⟨1, by simp only [evalExpr, hCalEq, hc, lookupClo_insertProgramDrops, hclo, Option.map_some, hC, hcap]; exact hEval⟩
+              · simp only [hcap] at hEval
+                by_cases har : (args.length != clo.params.length) = true
+                · simp only [har] at hEval
+                  exact ⟨1, by simp only [evalExpr, hCalEq, hc, lookupClo_insertProgramDrops, hclo, Option.map_some, hP, hC, hcap, har]; exact hEval⟩
+                · simp only [har] at hEval
+                  cases hat : evalAtoms env1 args [] with
+                  | error er =>
+                    simp only [hat] at hEval
+                    exact ⟨1, by
+                      simp only [evalExpr, hCalEq, hc, lookupClo_insertProgramDrops, hclo, Option.map_some, hP, hC, hcap, har,
+                                 ← evalAtoms_envEquiv hEnv hVars.2, hat]
+                      exact hEval⟩
+                  | ok argVals =>
+                    simp only [hat] at hEval
+                    let callEnv := (clo.params.map Prod.fst).zip argVals ++ (clo.captures.map Prod.fst).zip capVals
+                    rcases evalCloDrops_body prog clo callEnv res hCloVars hNe
+                      (fun fuel liveIn => ih fuel liveIn 0 clo.body callEnv callEnv res hCloVars (EnvEquiv.refl _ _) hNe hEval)
+                      with ⟨bBody, hBody⟩
+                    exact ⟨bBody + 1, by
+                      simp only [evalExpr, hCalEq, hc,
+                                 lookupClo_insertProgramDrops, hclo, Option.map_some, hP, hC, hcap, har,
+                                 ← evalAtoms_envEquiv hEnv hVars.2, hat]
+                      exact hBody⟩
           | _ =>
             exact ⟨1, by simp only [evalExpr, hCalEq, hc]; exact hEval⟩
       | letVal name ty rhs body =>
@@ -1018,8 +1022,26 @@ def HeapConsumeAtom (prog : CoreProgram) (H : List String) (a : Atom) (H' : List
     else H' = H
   | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => H' = H
 
-/-- Unconditional single-atom heap removal (used by `.dropVal`, `.freeShallow`, `.takeOwned`):
-    requires the variable to be live in `H` (forbidding double-free!) and removes it from `H`. -/
+/-- Non-consuming read-liveness check: reading a drop-requiring owned handle via projection,
+    tag check, borrow, clone, or closure call requires that handle to be currently live in `H`
+    (prevents use-after-move / read-after-free on non-consuming Core IR operations!). -/
+def HeapReadAtom (prog : CoreProgram) (H : List String) (a : Atom) : Prop :=
+  match a with
+  | .var n t => prog.needsDrop t = true → n ∈ H
+  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => True
+
+/-- Exact single-atom heap transition for `.takeOwned` and `.dropVal`:
+    - On an owned handle (`t.isBorrow = false`): strictly requires `n ∈ H` (zero double-free!)
+      and removes `n` from `H`.
+    - On a speculative `.borrow` projection temporary emitted by `Lower.lean` (`t.isBorrow = true`):
+      `n` is not an owned handle in `H`, so `n ∉ H ∧ H' = H` (matches `consumeAtomUncond`!). -/
+def HeapConsumeBorrowOrOwned (H : List String) (a : Atom) (H' : List String) : Prop :=
+  match a with
+  | .var n t => (n ∈ H ∧ H' = H.filter (· != n)) ∨ (t.isBorrow = true ∧ n ∉ H ∧ H' = H)
+  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => H' = H
+
+/-- Unconditional single-atom heap removal (used by `.freeShallow`):
+    requires the container handle to be live in `H` (forbidding double-free!) and removes it. -/
 def HeapConsumeAtomUncond (H : List String) (a : Atom) (H' : List String) : Prop :=
   match a with
   | .var n _ => n ∈ H ∧ H' = H.filter (· != n)
@@ -1063,17 +1085,20 @@ inductive HeapBalanced (prog : CoreProgram) : List String -> CoreExpr -> List St
       HeapConsumeAtoms prog H caps H' ->
       HeapBalanced prog H (.makeClosure clo caps ty) H'
   | callClosure {H H' cal args ty} :
+      HeapReadAtom prog H cal ->
       HeapConsumeAtoms prog H args H' ->
       HeapBalanced prog H (.callClosure cal args ty) H'
   | makeTuple {H H' elems ty} :
       HeapConsumeAtoms prog H elems H' ->
       HeapBalanced prog H (.makeTuple elems ty) H'
   | tupleProj {H t idx ty} :
+      HeapReadAtom prog H t ->
       HeapBalanced prog H (.tupleProj t idx ty) H
   | makeRecord {H H' mn fs ty} :
       HeapConsumeAtoms prog H fs H' ->
       HeapBalanced prog H (.makeRecord mn fs ty) H'
   | recordProj {H t mn idx ty} :
+      HeapReadAtom prog H t ->
       HeapBalanced prog H (.recordProj t mn idx ty) H
   | recordSetInPlace {H H1 H2 t mn idx v ty} :
       HeapConsumeAtom prog H t H1 ->
@@ -1083,8 +1108,10 @@ inductive HeapBalanced (prog : CoreProgram) : List String -> CoreExpr -> List St
       HeapConsumeAtoms prog H fs H' ->
       HeapBalanced prog H (.makeCtor mn tag fs ty) H'
   | ctorTag {H t mn} :
+      HeapReadAtom prog H t ->
       HeapBalanced prog H (.ctorTag t mn) H
   | ctorProj {H t mn tag idx ty} :
+      HeapReadAtom prog H t ->
       HeapBalanced prog H (.ctorProj t mn tag idx ty) H
   | makeArray {H H' elems et} :
       HeapConsumeAtoms prog H elems H' ->
@@ -1097,14 +1124,16 @@ inductive HeapBalanced (prog : CoreProgram) : List String -> CoreExpr -> List St
       HeapConsumeAtom prog H arr H' ->
       HeapBalanced prog H (.arraySwap arr i j et) H'
   | borrowVal {H t ty} :
+      HeapReadAtom prog H t ->
       HeapBalanced prog H (.borrowVal t ty) H
   | takeOwned {H H' t ty} :
-      HeapConsumeAtomUncond H t H' ->
+      HeapConsumeBorrowOrOwned H t H' ->
       HeapBalanced prog H (.takeOwned t ty) H'
   | cloneVal {H t ty} :
+      HeapReadAtom prog H t ->
       HeapBalanced prog H (.cloneVal t ty) H
   | dropVal {H H' t ty} :
-      HeapConsumeAtomUncond H t H' ->
+      HeapConsumeBorrowOrOwned H t H' ->
       HeapBalanced prog H (.dropVal t ty) H'
   | freeShallow {H H' t} :
       HeapConsumeAtomUncond H t H' ->
@@ -1225,7 +1254,7 @@ theorem heapBalanced_emitDropChain (prog : CoreProgram) (drops : LiveSet) (k : C
       have hDropStep : HeapBalanced prog (H.filter (fun n => !(rest.any (·.1 == n))))
           (.dropVal (.var dn dt) dt)
           ((H.filter (fun n => !(rest.any (·.1 == n)))).filter (· != dn)) :=
-        .dropVal ⟨hDnStillIn, rfl⟩
+        .dropVal (Or.inl ⟨hDnStillIn, rfl⟩)
       have hUnitNoDrop : prog.needsDrop .unit = false := rfl
       refine .letVal hDropStep (fun h => by simp [hUnitNoDrop] at h) ?_
       simp only [hUnitNoDrop, Bool.false_eq_true, ↓reduceIte]
@@ -1410,15 +1439,20 @@ mutual
       match a with
       | .var n t => n ∈ liveIn.map Prod.fst -> prog.needsDrop t = true
       | _ => True
-    | .stringLit _ | .tupleProj _ _ _ | .recordProj _ _ _ _ | .ctorTag _ _ | .ctorProj _ _ _ _ _
-    | .borrowVal _ _ | .cloneVal _ _ | .trap _ _ => True
+    | .stringLit _ | .trap _ _ => True
+    | .tupleProj t _ _ | .recordProj t _ _ _ | .ctorTag t _ | .ctorProj t _ _ _ _
+    | .borrowVal t _ | .cloneVal t _ =>
+      HeapReadAtom prog (liveIn.map Prod.fst) t
     | .unary _ arg _ =>
       HeapConsumeAtom prog (liveIn.map Prod.fst) arg ((consumeAtom prog liveIn arg).map Prod.fst)
     | .binary _ l r _ =>
       HeapConsumeAtom prog (liveIn.map Prod.fst) l ((consumeAtom prog liveIn l).map Prod.fst) ∧
       HeapConsumeAtom prog ((consumeAtom prog liveIn l).map Prod.fst) r
         ((consumeAtom prog (consumeAtom prog liveIn l) r).map Prod.fst)
-    | .callDirect _ args _ | .callForeign _ args _ | .makeClosure _ args _ | .callClosure _ args _
+    | .callClosure cal args _ =>
+      HeapReadAtom prog (liveIn.map Prod.fst) cal ∧
+      HeapConsumeAtoms prog (liveIn.map Prod.fst) args ((consumeAtoms prog liveIn args).map Prod.fst)
+    | .callDirect _ args _ | .callForeign _ args _ | .makeClosure _ args _
     | .makeTuple args _ | .makeRecord _ args _ | .makeCtor _ _ args _ | .makeArray args _ =>
       HeapConsumeAtoms prog (liveIn.map Prod.fst) args ((consumeAtoms prog liveIn args).map Prod.fst)
     | .recordSetInPlace t _ _ v _ =>
@@ -1431,7 +1465,9 @@ mutual
         ((consumeAtom prog (consumeAtom prog liveIn arr) val).map Prod.fst)
     | .arraySwap arr _ _ _ =>
       HeapConsumeAtom prog (liveIn.map Prod.fst) arr ((consumeAtom prog liveIn arr).map Prod.fst)
-    | .takeOwned t _ | .dropVal t _ | .freeShallow t =>
+    | .takeOwned t _ | .dropVal t _ =>
+      HeapConsumeBorrowOrOwned (liveIn.map Prod.fst) t ((consumeAtomUncond liveIn t).map Prod.fst)
+    | .freeShallow t =>
       HeapConsumeAtomUncond (liveIn.map Prod.fst) t ((consumeAtomUncond liveIn t).map Prod.fst)
     | .letVal name ty rhs body =>
       AffineValid prog liveIn rhs ∧
@@ -1755,21 +1791,21 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
     | callDirect _ _ _ => unfold insertDropsExpr; exact .callDirect hAff
     | callForeign _ _ _ => unfold insertDropsExpr; exact .callForeign hAff
     | makeClosure _ _ _ => unfold insertDropsExpr; exact .makeClosure hAff
-    | callClosure _ _ _ => unfold insertDropsExpr; exact .callClosure hAff
+    | callClosure _ _ _ => unfold insertDropsExpr; exact .callClosure hAff.1 hAff.2
     | makeTuple _ _ => unfold insertDropsExpr; exact .makeTuple hAff
-    | tupleProj _ _ _ => unfold insertDropsExpr; exact .tupleProj
+    | tupleProj _ _ _ => unfold insertDropsExpr; exact .tupleProj hAff
     | makeRecord _ _ _ => unfold insertDropsExpr; exact .makeRecord hAff
-    | recordProj _ _ _ _ => unfold insertDropsExpr; exact .recordProj
+    | recordProj _ _ _ _ => unfold insertDropsExpr; exact .recordProj hAff
     | recordSetInPlace _ _ _ _ _ => unfold insertDropsExpr; exact .recordSetInPlace hAff.1 hAff.2
     | makeCtor _ _ _ _ => unfold insertDropsExpr; exact .makeCtor hAff
-    | ctorTag _ _ => unfold insertDropsExpr; exact .ctorTag
-    | ctorProj _ _ _ _ _ => unfold insertDropsExpr; exact .ctorProj
+    | ctorTag _ _ => unfold insertDropsExpr; exact .ctorTag hAff
+    | ctorProj _ _ _ _ _ => unfold insertDropsExpr; exact .ctorProj hAff
     | makeArray _ _ => unfold insertDropsExpr; exact .makeArray hAff
     | arraySet _ _ _ _ => unfold insertDropsExpr; exact .arraySet hAff.1 hAff.2
     | arraySwap _ _ _ _ => unfold insertDropsExpr; exact .arraySwap hAff
-    | borrowVal _ _ => unfold insertDropsExpr; exact .borrowVal
+    | borrowVal _ _ => unfold insertDropsExpr; exact .borrowVal hAff
     | takeOwned _ _ => unfold insertDropsExpr; exact .takeOwned hAff
-    | cloneVal _ _ => unfold insertDropsExpr; exact .cloneVal
+    | cloneVal _ _ => unfold insertDropsExpr; exact .cloneVal hAff
     | dropVal _ _ => unfold insertDropsExpr; exact .dropVal hAff
     | freeShallow _ => unfold insertDropsExpr; exact .freeShallow hAff
     | trap _ _ => unfold insertDropsExpr; dsimp only; intro _; exact .trap
@@ -2207,5 +2243,149 @@ theorem insertCloDrops_zero_leak_zero_double_free (prog : CoreProgram) (clo : Co
         simp [this]
       rw [hEmpty] at hW
       exact hW
+
+/-! ### 6. Fail-Closed Depth Guard Soundness & Non-Vacuity Witness for Lowered Pattern Destructuring -/
+
+mutual
+  theorem exprBranchesDepth_eq_coreBranchesDepth :
+      ∀ brs : List (Int × CoreExpr), exprBranchesDepth brs = coreBranchesDepth brs
+    | [] => rfl
+    | (_, br) :: rest => by
+      simp [exprBranchesDepth, coreBranchesDepth, exprDepth_eq_coreExprDepth br,
+            exprBranchesDepth_eq_coreBranchesDepth rest]
+
+  theorem exprDepth_eq_coreExprDepth :
+      ∀ e : CoreExpr, exprDepth e = coreExprDepth e
+    | .letVal _ _ rhs body => by
+      simp [exprDepth, coreExprDepth, exprDepth_eq_coreExprDepth rhs, exprDepth_eq_coreExprDepth body]
+    | .caseBool _ onT onF _ => by
+      simp [exprDepth, coreExprDepth, exprDepth_eq_coreExprDepth onT, exprDepth_eq_coreExprDepth onF]
+    | .caseInt _ brs defBr _ => by
+      simp [exprDepth, coreExprDepth, exprBranchesDepth_eq_coreBranchesDepth brs, exprDepth_eq_coreExprDepth defBr]
+    | .atom _ | .stringLit _ | .unary _ _ _ | .binary _ _ _ _ | .callDirect _ _ _
+    | .callForeign _ _ _ | .makeClosure _ _ _ | .callClosure _ _ _ | .makeTuple _ _
+    | .tupleProj _ _ _ | .makeRecord _ _ _ | .recordProj _ _ _ _ | .recordSetInPlace _ _ _ _ _
+    | .makeCtor _ _ _ _ | .ctorTag _ _ | .ctorProj _ _ _ _ _ | .makeArray _ _
+    | .arraySet _ _ _ _ | .arraySwap _ _ _ _ | .borrowVal _ _ | .takeOwned _ _
+    | .cloneVal _ _ | .dropVal _ _ | .freeShallow _ | .trap _ _ => rfl
+end
+
+/-- **Fail-Closed Depth-Guard Soundness (`SEAM-1-5b`):**
+    Whenever `insertProgramDropsChecked prog = .ok prog'`, `prog'` is identical to
+    `insertProgramDrops prog` AND every user function and every closure in `prog` is
+    guaranteed to satisfy `exprDepth body ≤ 8192` — directly discharging the depth
+    hypothesis of `insertFnDrops_zero_leak_zero_double_free` and
+    `insertCloDrops_zero_leak_zero_double_free`. -/
+theorem insertProgramDropsChecked_ok_sound (prog prog' : CoreProgram)
+    (hOk : insertProgramDropsChecked prog = .ok prog') :
+    prog' = insertProgramDrops prog ∧
+    (∀ fn ∈ prog.functions, fn.isCompilerGenerated = false -> exprDepth fn.body ≤ 8192) ∧
+    (∀ clo ∈ prog.closures, exprDepth clo.body ≤ 8192) := by
+  unfold insertProgramDropsChecked at hOk
+  cases hFns : prog.functions.find? (fun fn => !fn.isCompilerGenerated && decide (coreExprDepth fn.body > 8192)) with
+  | some fn => simp [hFns] at hOk
+  | none =>
+    simp only [hFns] at hOk
+    cases hClos : prog.closures.find? (fun clo => decide (coreExprDepth clo.body > 8192)) with
+    | some clo => simp [hClos] at hOk
+    | none =>
+      simp only [hClos, Except.ok.injEq] at hOk
+      refine ⟨hOk.symm, ?_, ?_⟩
+      · intro fn hMem hUser
+        have hFalse := List.find?_eq_none.mp hFns fn hMem
+        rw [exprDepth_eq_coreExprDepth]
+        simp only [hUser, Bool.not_false, Bool.true_and, decide_eq_true_eq, Nat.not_lt] at hFalse
+        exact hFalse
+      · intro clo hMem
+        have hFalse := List.find?_eq_none.mp hClos clo hMem
+        rw [exprDepth_eq_coreExprDepth]
+        simp only [decide_eq_true_eq, Nat.not_lt] at hFalse
+        exact hFalse
+
+private theorem notRetName_of_ne_ret_prefix {s : String}
+    (h : s.toList.take 5 ≠ ['_', 'r', 'e', 't', '_']) : notRetName s := by
+  intro ⟨id, hEq⟩
+  have h1 : (s!"_ret_{id}").toList = '_' :: 'r' :: 'e' :: 't' :: '_' :: (toString id).toList := by
+    change ("_ret_" ++ toString id).toList = _
+    rw [String.toList_append]; rfl
+  rw [hEq, h1] at h
+  exact h rfl
+
+/-- **Non-Vacuity Witness (`C2-1-3` & `C2-1-4`):**
+    Proves that a realistic `Lower.lean`-style record-destructuring function (using `.recordProj`
+    into `.borrow .string`, `.takeOwned` on `.borrow .string`, `.dropVal` on an omitted `.borrow .string`,
+    and `.freeShallow` on the owned record container) satisfies `AffineValid` AND produces a
+    zero-leak, zero-double-free `HeapBalanced` body via `insertFnDrops_zero_leak_zero_double_free`! -/
+theorem affineValid_lowered_destructure_non_vacuity_witness :
+    let recInfo : MonoRecord :=
+      { monoName := "User", baseName := "User", fields := [("name", .string), ("bio", .string)] }
+    let body : CoreExpr :=
+      .letVal "_rf_0" (.borrow .string) (.recordProj (.var "u_u_0" (.record "User")) "User" 0 (.borrow .string))
+        (.letVal "_om_1" (.borrow .string) (.recordProj (.var "u_u_0" (.record "User")) "User" 1 (.borrow .string))
+          (.letVal "u_n_2" .string (.takeOwned (.var "_rf_0" (.borrow .string)) .string)
+            (.letVal "_dp_3" .unit (.dropVal (.var "_om_1" (.borrow .string)) .string)
+              (.letVal "_fs_4" .unit (.freeShallow (.var "u_u_0" (.record "User")))
+                (.atom (.var "u_n_2" .string))))))
+    let fn : CoreFn :=
+      { name := "getName", params := [("u_u_0", .record "User")], retTy := .string
+      , body := body, isCompilerGenerated := false }
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "Witness", exports := ["getName"]
+      , adts := [], records := [recInfo], foreigns := [], functions := [fn], closures := [] }
+    AffineValid prog [("u_u_0", .record "User")] body ∧
+    HeapBalanced prog ["u_u_0"] (insertFnDrops prog fn).body [] := by
+  intro recInfo body fn prog
+  have hAff : AffineValid prog [("u_u_0", .record "User")] body := by
+    refine ⟨by intro _; exact List.Mem.head _, ?_⟩
+    intro f0 u0 hD0; dsimp only; intro _
+    have hF0 : ∃ f0', f0 = f0' + 1 := by
+      cases f0 with | zero => simp [exprDepth] at hD0 | succ k => exact ⟨k, rfl⟩
+    rcases hF0 with ⟨f0', rfl⟩
+    simp only [insertDropsExpr, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go,
+               Bool.false_eq_true, ↓reduceIte]
+    refine ⟨(by intro h; cases h), notRetName_of_ne_ret_prefix (by decide), ?_⟩
+    refine ⟨by intro _; exact List.Mem.head _, ?_⟩
+    intro f1 u1 hD1; dsimp only; intro _
+    have hF1 : ∃ f1', f1 = f1' + 1 := by
+      cases f1 with | zero => simp [exprDepth] at hD1 | succ k => exact ⟨k, rfl⟩
+    rcases hF1 with ⟨f1', rfl⟩
+    simp only [insertDropsExpr, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go,
+               Bool.false_eq_true, ↓reduceIte]
+    refine ⟨(by intro h; cases h), notRetName_of_ne_ret_prefix (by decide), ?_⟩
+    refine ⟨Or.inr ⟨rfl, by simp, by simp [consumeAtomUncond, removeLive]⟩, ?_⟩
+    intro f2 u2 hD2; dsimp only; intro _
+    have hF2 : ∃ f2', f2 = f2' + 1 := by
+      cases f2 with | zero => simp [exprDepth] at hD2 | succ k => exact ⟨k, rfl⟩
+    rcases hF2 with ⟨f2', rfl⟩
+    simp only [insertDropsExpr, consumeAtomUncond, removeLive, CoreProgram.needsDrop,
+               tyNeedsDrop, tyNeedsDrop.go, ↓reduceIte]
+    refine ⟨(by simp), notRetName_of_ne_ret_prefix (by decide), ?_⟩
+    refine ⟨Or.inr ⟨rfl, by simp, by simp [consumeAtomUncond, removeLive]⟩, ?_⟩
+    intro f3 u3 hD3; dsimp only; intro _
+    have hF3 : ∃ f3', f3 = f3' + 1 := by
+      cases f3 with | zero => simp [exprDepth] at hD3 | succ k => exact ⟨k, rfl⟩
+    rcases hF3 with ⟨f3', rfl⟩
+    simp only [insertDropsExpr, consumeAtomUncond, removeLive, CoreProgram.needsDrop,
+               tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨(by intro h; cases h), notRetName_of_ne_ret_prefix (by decide), ?_⟩
+    refine ⟨⟨by simp, by simp [consumeAtomUncond, removeLive]⟩, ?_⟩
+    intro f4 u4 hD4; dsimp only; intro _
+    have hF4 : ∃ f4', f4 = f4' + 1 := by
+      cases f4 with | zero => simp [exprDepth] at hD4 | succ k => exact ⟨k, rfl⟩
+    rcases hF4 with ⟨f4', rfl⟩
+    simp only [insertDropsExpr, consumeAtomUncond, removeLive, CoreProgram.needsDrop,
+               tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨(by intro h; cases h), notRetName_of_ne_ret_prefix (by decide), ?_⟩
+    refine ⟨?_, ?_⟩
+    · simp [HeapConsumeAtom, consumeAtom, removeLive, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go]
+    · intro _; rfl
+  refine ⟨hAff, ?_⟩
+  exact insertFnDrops_zero_leak_zero_double_free prog fn rfl (by decide) (by decide)
+    (by
+      intro n hn
+      simp [prog, fn, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go] at hn
+      rcases hn with ⟨_, ⟨rfl, _⟩, _⟩
+      exact notRetName_of_ne_ret_prefix (by decide))
+    hAff
 
 end Xylem.Core

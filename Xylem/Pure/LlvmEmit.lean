@@ -508,7 +508,7 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (re
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
     emitResultPtrFromOutErr prog resName fp errVal false st
   | .fileReadAll =>
-    let resName := "Result__Int__String"
+    let resName := match resTy with | .tuple [_, .adt n] => n | _ => "Result$$2_Int_String"
     let (errSlot, st) := freshReg "rerrp" st
     let (sPtr, st) := freshReg "rstr" st
     let (errVal, st) := freshReg "rerr" st
@@ -700,7 +700,8 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
   | .fileWrite =>
     let (errVal, st) := freshReg "werr" st
     let st := emitLine s!"  {errVal} = call i64 @xylem_file_write(ptr {lhs}, ptr {rhs})" st
-    let (resPtr, st) := emitResultUnitFromErr prog "Result__Int__Unit" errVal st
+    let resName := match resTy with | .tuple [_, .adt n] => n | _ => "Result$$2_Int_Unit"
+    let (resPtr, st) := emitResultUnitFromErr prog resName errVal st
     emitMakePair "ptr" lhs "ptr" resPtr st
 
 private def trapGlobalFor : TrapReason -> String
@@ -709,6 +710,7 @@ private def trapGlobalFor : TrapReason -> String
   | .nonFiniteFloat => "@.str.trap.nan"
   | .byteOverflow => "@.str.trap.bovf"
   | .indexOutOfBounds => "@.str.trap.oob"
+  | .unreachable => "@.str.trap.unreach"
 
 private def dummyValFor (llvmT : String) : String :=
   if llvmT == "ptr" then "null"
@@ -1544,6 +1546,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : St
     , "@.str.trap.nan = private unnamed_addr constant [17 x i8] c\"non-finite float\\00\""
     , "@.str.trap.bovf = private unnamed_addr constant [14 x i8] c\"byte overflow\\00\""
     , "@.str.trap.oob = private unnamed_addr constant [20 x i8] c\"index out of bounds\\00\""
+    , "@.str.trap.unreach = private unnamed_addr constant [20 x i8] c\"unreachable pattern\\00\""
     ]
     ++ strGlobalLines
     ++ [ ""

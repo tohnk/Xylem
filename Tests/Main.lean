@@ -727,6 +727,20 @@ private def testRejections : IO Unit := do
     "ffi module Native exposing (bad)\n\nforeign bad \"my_c_val\" : Int\n"
     "must have a function type"
 
+  -- === Milestone 5 Audit Batch 3 Rejections (Duplicate main, conflicting FFI symbols) ===
+  assertRejectModules "m5_b3_duplicate_main_across_modules"
+    [ ("M1.xy", "core module M1 exposing (main)\n\nmain : Int\nmain = 1\n")
+    , ("M2.xy", "core module M2 exposing (main)\n\nmain : Int\nmain = 2\n")
+    ]
+    "duplicate `main` entry point"
+
+  assertRejectModules "m5_b3_conflicting_ffi_csymbol_sigs"
+    [ ("F1.xy", "ffi module F1 exposing (a)\nforeign a \"shared_sym\" : Int -> Int\n")
+    , ("F2.xy", "ffi module F2 exposing (b)\nforeign b \"shared_sym\" : Int -> Int -> Int\n")
+    , ("App.xy", "shell module App exposing (main)\nimport F1\nimport F2\nmain : Console -> Console\nmain c = Console.printInt c (F1.a 1 + F2.b 1 2)\n")
+    ]
+    "conflicting `foreign` signatures for C symbol `shared_sym`"
+
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
   runDifferentialCase tc "arith_basic"
@@ -1188,6 +1202,65 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     , ("App.xy", "core module App exposing (main)\nimport A.B as DotMod\nimport A_B as UsMod\n\nmain : Int\nmain = DotMod.val + UsMod.val\n")
     ]
     (.ok (.int 42))
+
+  -- M5 Batch 3: User vars named `_drp`/`_ret` (`C2-1-1`), injective mangling `Foo__Int` vs `Foo a` (`C2-1-2`),
+  -- mutual single-field ADTs (`C2-1-6`), and `Float.fromInt` `|n| > 2^53` parity (`SEAM-1-7`)
+  runDifferentialCase tc "m5_b3_user_vars_named_drp_ret"
+    ("core module ReservedUserVars exposing (main)\n\n" ++
+     "helper : String -> Int\n" ++
+     "helper _ret =\n" ++
+     "  let _drp = String.append _ret \" world\"\n" ++
+     "      _ref = \"unused\"\n" ++
+     "      _fs = \"also_unused\"\n" ++
+     "  in String.length &_drp + String.length &_ref - String.length &_ref + String.length &_fs - String.length &_fs\n\n" ++
+     "main : Int\n" ++
+     "main = helper \"hello\"\n")
+    (.ok (.int 11))
+
+  runDifferentialCase tc "m5_b3_injective_mono_mangling"
+    ("core module MonoClash exposing (main)\n\n" ++
+     "data Foo__Int = MkMono Int deriving (Eq)\n" ++
+     "data Foo a = MkPoly a deriving (Eq)\n\n" ++
+     "f__Int : Int -> Int\n" ++
+     "f__Int x = x + 100\n\n" ++
+     "f : a -> a\n" ++
+     "f x = x\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let a = MkMono 1 == MkMono 1\n" ++
+     "      b = MkPoly 2 == MkPoly 2\n" ++
+     "  in case a && b of\n" ++
+     "    True -> f__Int (f 23)\n" ++
+     "    False -> -1\n")
+    (.ok (.int 123))
+
+  runDifferentialCase tc "m5_b3_mutual_single_field_adt_no_unbox_cycle"
+    ("core module MutualUnbox exposing (main)\n\n" ++
+     "data CycA = CycA CycB\n" ++
+     "data CycB = CycB CycA\n\n" ++
+     "step : Maybe CycA -> Int\n" ++
+     "step m =\n" ++
+     "  case m of\n" ++
+     "    Nothing -> 7\n" ++
+     "    Just (CycA (CycB _)) -> 99\n\n" ++
+     "main : Int\n" ++
+     "main = step Nothing\n")
+    (.ok (.int 7))
+
+  runDifferentialCase tc "m5_b3_float_from_int_large_parity"
+    ("core module FloatFromIntEdge exposing (main)\n\n" ++
+     "main : Bool\n" ++
+     "main =\n" ++
+     "  let a = Float.fromInt 9007199254740993\n" ++
+     "      b = Float.fromInt (-9007199254740993)\n" ++
+     "      c = Float.fromInt 9223372036854775807\n" ++
+     "      d = Float.fromInt (-9223372036854775808)\n" ++
+     "  in (a == Float.fromInt 9007199254740992)\n" ++
+     "    && (b == Float.fromInt (-9007199254740992))\n" ++
+     "    && Float.gt c 0.0\n" ++
+     "    && Float.lt d 0.0\n" ++
+     "    && (Float.add c d == 0.0)\n")
+    (.ok (.bool true))
 
   -- === Runtime Trap Differential Suite (Int + Float + Byte + Array/Arena/String OOB) ===
   runDifferentialCase tc "trap_add_overflow"
@@ -1869,6 +1942,20 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "  by refl\n" ++
      "qed\n")
     "clashes with existing free variable"
+
+  -- R29 (C2-1-11): Block comment before `proof` header & unmatched multi-module header rejection
+  assertVerifyOk "m5_b3_proof_header_block_comment"
+    "core module CmtMod exposing (idInt)\n\nidInt : Int -> Int\nidInt x = x\n"
+    "{- leading block comment {- nested -} -}\nproof CmtMod\ntheorem ok : 1 = 1 by refl\n"
+    0 1
+  match verifyModulesWithProof
+      [("MA.xy", "core module MA exposing (a)\na : Int\na = 1\n"),
+       ("MB.xy", "core module MB exposing (b)\nb : Int\nb = 2\n")]
+      "Wrong.hol" "proof NonExistent\n" with
+  | .ok _ => throw <| IO.userError "FAIL [m5_b3_unmatched_multi_module_proof_header]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e "does not match any input Xylem module" then
+      throw <| IO.userError s!"FAIL [m5_b3_unmatched_multi_module_proof_header]: unexpected error: {e}"
 
 def main : IO UInt32 := do
   testUnitCore

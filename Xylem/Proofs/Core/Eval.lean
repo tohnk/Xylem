@@ -251,14 +251,17 @@ theorem evalExpr_budget_monotone {b1 b2 : Nat} {prog : CoreProgram} {env : ValEn
             | none => simp [hclo] at h ⊢; exact h
             | some clo =>
               simp only [hclo] at h ⊢
-              by_cases har : (args.length != clo.params.length) = true
-              · simp only [har] at h ⊢; exact h
-              · simp only [har] at h ⊢
-                cases hat : evalAtoms env args [] with
-                | error er => simp [hat] at h ⊢; exact h
-                | ok argVals =>
-                  simp only [hat] at h ⊢
-                  exact ih hle' hNe h
+              by_cases hcap : (capVals.length != clo.captures.length) = true
+              · simp only [hcap] at h ⊢; exact h
+              · simp only [hcap] at h ⊢
+                by_cases har : (args.length != clo.params.length) = true
+                · simp only [har] at h ⊢; exact h
+                · simp only [har] at h ⊢
+                  cases hat : evalAtoms env args [] with
+                  | error er => simp [hat] at h ⊢; exact h
+                  | ok argVals =>
+                    simp only [hat] at h ⊢
+                    exact ih hle' hNe h
           | _ => exact h
         | trap _ | outOfSteps | internalError _ => simp [hc] at h ⊢; exact h
       | letVal name ty rhs body =>
@@ -338,6 +341,43 @@ theorem decodeUtf8Strict_rejects_utf16_surrogate {b1 b2 : Nat} {rest : List Nat}
   unfold decodeUtf8Strict decodeUtf8Strict.go
   have hnot : ¬(0x80 ≤ b1 ∧ b1 ≤ 0x9F) := by omega
   simp [hnot]
+
+theorem decodeUtf8Strict_rejects_overlong_c0_c1 {b : Nat} {rest : List Nat}
+    (hOv : b = 0xC0 ∨ b = 0xC1) :
+    decodeUtf8Strict (b :: rest) = .error 0 := by
+  unfold decodeUtf8Strict decodeUtf8Strict.go
+  rcases hOv with rfl | rfl <;> simp
+
+theorem decodeUtf8Strict_rejects_overlong_3byte {b1 b2 : Nat} {rest : List Nat}
+    (hOv : b1 < 0xA0) :
+    decodeUtf8Strict (0xE0 :: b1 :: b2 :: rest) = .error 0 := by
+  unfold decodeUtf8Strict decodeUtf8Strict.go
+  have hnot : ¬(0xA0 ≤ b1 ∧ b1 ≤ 0xBF) := by omega
+  simp [hnot]
+
+theorem decodeUtf8Strict_rejects_overlong_4byte {b1 b2 b3 : Nat} {rest : List Nat}
+    (hOv : b1 < 0x90) :
+    decodeUtf8Strict (0xF0 :: b1 :: b2 :: b3 :: rest) = .error 0 := by
+  unfold decodeUtf8Strict decodeUtf8Strict.go
+  have hnot : ¬(0x90 ≤ b1 ∧ b1 ≤ 0xBF) := by omega
+  simp [hnot]
+
+theorem decodeUtf8Strict_rejects_above_10ffff {b1 b2 b3 : Nat} {rest : List Nat}
+    (hHi : 0x90 ≤ b1) :
+    decodeUtf8Strict (0xF4 :: b1 :: b2 :: b3 :: rest) = .error 0 := by
+  unfold decodeUtf8Strict decodeUtf8Strict.go
+  have hnot : ¬(0x80 ≤ b1 ∧ b1 ≤ 0x8F) := by omega
+  simp [hnot]
+
+theorem decodeUtf8Strict_rejects_truncated_sequences :
+    decodeUtf8Strict [0xC2] = .error 0 ∧
+    decodeUtf8Strict [0xE2, 0x82] = .error 0 ∧
+    decodeUtf8Strict [0xF0, 0x90, 0x80] = .error 0 :=
+  ⟨rfl, rfl, rfl⟩
+
+theorem decodeUtf8Strict_bad_byte_after_ascii_reports_offset :
+    decodeUtf8Strict [0x41, 0x42, 0xFF] = .error 2 :=
+  rfl
 
 /-! ### Well-Typed Primitive Operations Never Produce `.internalError` -/
 
@@ -1023,7 +1063,9 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     cases hL; cases hR
     simp only [evalBinary]; split
     · trivial
-    · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _
+    · split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _
+      · trivial
   | arrayGet =>
     rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with
@@ -1213,24 +1255,26 @@ inductive PureExprHasTy (prog : CoreProgram) : TyEnv -> TagCtx -> CoreExpr -> Ty
       ListAtomHasTy Γ fields c.fields ->
       stripBorrows ty = .adt mn ->
       PureExprHasTy prog Γ tctx (.makeCtor mn tag fields ty) ty
-  | makeCtorUnboxed {Γ tctx mn madt inner tag a ty} :
+  | makeCtorUnboxed {Γ tctx mn madt c inner tag a ty} :
       prog.adts.find? (fun a => a.monoName == mn) = some madt ->
       madt.repr = .unboxedWrapper inner ->
+      c ∈ madt.ctors ->
+      c.tag = tag ->
       AtomHasTy Γ a inner ->
       stripBorrows ty = .adt mn ->
       PureExprHasTy prog Γ tctx (.makeCtor mn tag [a] ty) ty
   | ctorTag {Γ tctx target mn} :
       AtomHasTy Γ target (.adt mn) ->
       PureExprHasTy prog Γ tctx (.ctorTag target mn) .int
-  | ctorProjUnboxed {Γ tctx target mn madt inner tag idx ty} :
+  | ctorProjUnboxed {Γ tctx target mn madt inner tag ty} :
       AtomHasTy Γ target (.adt mn) ->
       prog.adts.find? (fun a => a.monoName == mn) = some madt ->
       madt.repr = .unboxedWrapper inner ->
       stripBorrows inner = stripBorrows ty ->
-      PureExprHasTy prog Γ tctx (.ctorProj target mn tag idx ty) ty
+      PureExprHasTy prog Γ tctx (.ctorProj target mn tag 0 ty) ty
   | ctorProjBoxed {Γ tctx x xTy mn madt tag idx ty} :
       AtomHasTy Γ (.var x xTy) (.adt mn) ->
-      (x, mn, tag) ∈ tctx.knownTags ->
+      ((x, mn, tag) ∈ tctx.knownTags ∨ (madt.ctors.length = 1 ∧ ∃ c ∈ madt.ctors, c.tag = tag)) ->
       prog.adts.find? (fun a => a.monoName == mn) = some madt ->
       (∀ inner, madt.repr ≠ .unboxedWrapper inner) ->
       (∀ c ∈ madt.ctors, c.tag = tag -> ∃ fty, c.fields[idx]? = some fty ∧ stripBorrows fty = stripBorrows ty) ->
@@ -1257,9 +1301,11 @@ inductive PureExprHasTy (prog : CoreProgram) : TyEnv -> TagCtx -> CoreExpr -> Ty
   | cloneVal {Γ tctx target ty} :
       AtomHasTy Γ target ty ->
       PureExprHasTy prog Γ tctx (.cloneVal target ty) ty
-  | dropVal {Γ tctx target t} :
+  | dropVal {Γ tctx target targTy t} :
+      AtomHasTy Γ target targTy ->
       PureExprHasTy prog Γ tctx (.dropVal target t) .unit
-  | freeShallow {Γ tctx target} :
+  | freeShallow {Γ tctx target targTy} :
+      AtomHasTy Γ target targTy ->
       PureExprHasTy prog Γ tctx (.freeShallow target) .unit
   | letVal {Γ tctx name ty rhs body resTy} :
       PureExprHasTy prog Γ tctx rhs ty ->
@@ -1404,9 +1450,11 @@ theorem evalExpr_type_sound
       cases hcvTy with
       | closure cloName clo capVals hCloLook hCapTys =>
         rcases evalAtoms_type_sound hEnv hArgs with ⟨argVals, hArgEv, hArgTys⟩
+        have hCapLen : capVals.length = clo.captures.length := by
+          have := listValHasTy_length hCapTys; simpa using this
         have hLen : args.length = clo.params.length := by
           have := listAtomHasTy_length hArgs; simpa using this
-        simp only [evalExpr, hcvEval, hCloLook, hLen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hArgEv]
+        simp only [evalExpr, hcvEval, hCloLook, hCapLen, hLen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hArgEv]
         have hLenZip : ((clo.params.map Prod.fst).zip argVals).map Prod.fst = clo.params.map Prod.fst := by
           have hValLen : argVals.length = clo.params.length := by
             have := listValHasTy_length hArgTys; simpa using this
@@ -1498,8 +1546,7 @@ theorem evalExpr_type_sound
       | boxedTagged =>
         simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]
         exact .ctorRegistered _ _ _ _ vals hFind hNotUnbox hcIn hcTag hVs
-    | makeCtorUnboxed hFind hRepr hA hTy =>
-      rename_i mn madt inner tag a
+    | @makeCtorUnboxed _ _ mn madt _ inner tag a _ hFind hRepr _ _ hA hTy =>
       rcases evalAtom_type_sound hEnv hA with ⟨v, hvEv, hvTy⟩
       have hAs : evalAtoms env [a] [] = .ok [v] := by simp [evalAtoms, hvEv]
       simp only [evalExpr, hAs, hFind, hRepr, resultHasTy_ok]
@@ -1518,10 +1565,10 @@ theorem evalExpr_type_sound
         | ctorBuiltin _ tag fs _ =>
           simp only [htvEv, resultHasTy_ok]; exact ValHasTyCore.int (Int.ofNat tag)
       | some madt =>
-        rcases madt with ⟨mName, mCtors, mRepr⟩
+        rcases madt with ⟨mName, mCtors, mRepr, mBase⟩
         cases mRepr with
         | unboxedWrapper inner =>
-          simp only [resultHasTy_ok]; exact ValHasTyCore.int 0
+          simp only [htvEv, resultHasTy_ok]; exact ValHasTyCore.int 0
         | fieldlessEnum | boxedTagged =>
           unfold ValHasTy at htvTy; simp only [stripBorrows] at htvTy
           cases htvTy with
@@ -1531,8 +1578,8 @@ theorem evalExpr_type_sound
           | ctorUnboxed _ _ _ _ hF hR =>
             rw [hFind] at hF; injection hF with hm; subst hm; cases hR
     | ctorProjUnboxed hT hFind hRepr hEq =>
-      rename_i target mn madt inner tag idx
-      rcases madt with ⟨mName, mCtors, mRepr⟩
+      rename_i target mn madt inner tag
+      rcases madt with ⟨mName, mCtors, mRepr, mBase⟩
       dsimp only at hRepr; subst hRepr
       rcases evalAtom_type_sound hEnv hT with ⟨tv, htvEv, htvTy⟩
       simp only [evalExpr, hFind, htvEv, resultHasTy_ok]
@@ -1545,27 +1592,39 @@ theorem evalExpr_type_sound
         rw [hFind] at hF; injection hF with hm; subst hm
         injection hR with hi; subst hi
         rw [← hEq]; exact hvInner
-    | ctorProjBoxed hT hKnown hFind hNotUnbox hFieldTy =>
+    | ctorProjBoxed hT hTagOrSingle hFind hNotUnbox hFieldTy =>
       rename_i x xTy mn madt tag idx
-      rcases madt with ⟨mName, mCtors, mRepr⟩
-      rcases hTags.1 x mn tag hKnown with ⟨fs, hLookX⟩
+      rcases madt with ⟨mName, mCtors, mRepr, mBase⟩
       rcases evalAtom_type_sound hEnv hT with ⟨tv, htvEv, htvTy⟩
-      simp only [evalAtom, hLookX] at htvEv
-      injection htvEv with htvEq; subst htvEq
       unfold ValHasTy at htvTy; simp only [stripBorrows] at htvTy
       cases htvTy with
       | ctorBuiltin _ _ _ hF => rw [hFind] at hF; cases hF
       | ctorUnboxed _ _ _ _ hF hR =>
         rw [hFind] at hF; injection hF with hm; subst hm; exact absurd hR (hNotUnbox _)
-      | ctorRegistered _ madt' c _ _ hF _ hcIn hcTag hFs =>
+      | ctorRegistered _ madt' c cTag fs hF _ hcIn hcTag hFs =>
         rw [hFind] at hF; injection hF with hm; subst hm
-        rcases hFieldTy c hcIn hcTag with ⟨fty, hFtyGet, hFtyEq⟩
+        have hTagEq : c.tag = tag := by
+          rcases hTagOrSingle with hKnown | ⟨hLen1, c0, hc0In, hc0Tag⟩
+          · rcases hTags.1 x mn tag hKnown with ⟨fs0, hLookX⟩
+            simp only [evalAtom, hLookX] at htvEv
+            injection htvEv with hEqV
+            injection hEqV with _ hTgEq _
+            exact hcTag.trans hTgEq.symm
+          · cases hCs : mCtors with
+            | nil => simp [hCs] at hLen1
+            | cons c1 rest =>
+              cases rest with
+              | cons _ _ => simp [hCs] at hLen1
+              | nil =>
+                simp only [hCs, List.mem_singleton] at hcIn hc0In
+                subst hcIn; subst hc0In; exact hc0Tag
+        rcases hFieldTy c hcIn hTagEq with ⟨fty, hFtyGet, hFtyEq⟩
         rcases listValHasTy_getElem hFs hFtyGet with ⟨fv, hfvGet, hfvTy⟩
         simp only [evalExpr, hFind]
         cases mRepr with
         | unboxedWrapper inner => exact absurd rfl (hNotUnbox inner)
         | fieldlessEnum | boxedTagged =>
-          simp only [evalAtom, hLookX, hfvGet, resultHasTy_ok]
+          simp only [htvEv, hfvGet, resultHasTy_ok]
           unfold ValHasTy at hfvTy ⊢; rw [← hFtyEq]; exact hfvTy
     | makeArray hElems =>
       rcases evalAtoms_array_sound hEnv hElems with ⟨vs, hEv, hVs⟩
@@ -1676,7 +1735,7 @@ theorem evalExpr_type_sound
                     | ctorBuiltin _ _ _ _ => exact ⟨fs0, by simp⟩
                   | _ => simp at hEv
               | some madt =>
-                rcases madt with ⟨mName, mCtors, mRepr⟩
+                rcases madt with ⟨mName, mCtors, mRepr, mBase⟩
                 simp only [hFind] at hEv
                 cases mRepr with
                 | unboxedWrapper inner => exact absurd rfl (hNotUnbox _ hFind inner)
@@ -1752,7 +1811,7 @@ theorem evalExpr_type_sound
                       rcases hFM with ⟨rfl, rfl, rfl⟩
                       exact hTags.2 tv' x' mn' hMemTV n hLookTv hNonNeg (fun _ hF => by rw [hFind] at hF; cases hF)
                     | some madt =>
-                      rcases madt with ⟨mName, mCtors, mRepr⟩
+                      rcases madt with ⟨mName, mCtors, mRepr, mBase⟩
                       simp only [hFind] at hFM
                       cases mRepr with
                       | unboxedWrapper inner => simp at hFM
@@ -1782,5 +1841,58 @@ theorem evalMain_type_sound (prog : CoreProgram) (hProg : PureProgWellTyped prog
   rw [hNoParams] at hBody
   exact evalExpr_type_sound prog hProg budget [] TagCtx.empty [] mainFn.body mainFn.retTy
     (envHasTy_nil prog) (envMatchesTagCtx_empty prog []) hBody
+
+/-- **Non-Vacuity Witness for `PureProgWellTyped`:**
+    Proves that a realistic `CoreProgram` containing a single-constructor boxed ADT
+    (`Pair Int Int`, destructured directly without a dead `ctorTag`+`caseInt`!) AND an
+    unboxed wrapper ADT (`NodeId Int`) satisfies `PureProgWellTyped`! -/
+theorem pureProgWellTyped_non_vacuity_witness :
+    let pairAdt : MonoAdt :=
+      { monoName := "Pair", baseName := "Pair"
+      , ctors := [{ name := "Pair", tag := 0, fields := [.int, .int] }]
+      , repr := .boxedTagged }
+    let nodeIdAdt : MonoAdt :=
+      { monoName := "NodeId", baseName := "NodeId"
+      , ctors := [{ name := "NodeId", tag := 0, fields := [.int] }]
+      , repr := .unboxedWrapper .int }
+    let mainBody : CoreExpr :=
+      .letVal "p" (.adt "Pair") (.makeCtor "Pair" 0 [.intLit 10, .intLit 32] (.adt "Pair"))
+        (.letVal "a" .int (.ctorProj (.var "p" (.adt "Pair")) "Pair" 0 0 .int)
+          (.letVal "n" (.adt "NodeId") (.makeCtor "NodeId" 0 [.var "a" .int] (.adt "NodeId"))
+            (.letVal "u" .int (.ctorProj (.var "n" (.adt "NodeId")) "NodeId" 0 0 .int)
+              (.letVal "_d" .unit (.dropVal (.var "p" (.adt "Pair")) (.adt "Pair"))
+                (.atom (.var "u" .int))))))
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "Witness", exports := ["main"]
+      , adts := [pairAdt, nodeIdAdt], records := [], foreigns := []
+      , functions := [{ name := "main", params := [], retTy := .int, body := mainBody }]
+      , closures := [] }
+    PureProgWellTyped prog := by
+  intro pairAdt nodeIdAdt mainBody prog
+  refine ⟨?_, ?_⟩
+  · intro fn hMem
+    simp only [prog, List.mem_singleton] at hMem
+    subst hMem
+    refine .letVal
+      (.makeCtorRegistered (madt := pairAdt) (c := { name := "Pair", tag := 0, fields := [.int, .int] })
+        rfl (by intro _ h; cases h) (List.Mem.head _) rfl
+        (.cons rfl (.cons rfl .nil)) rfl) ?_
+    refine .letVal
+      (.ctorProjBoxed (madt := pairAdt)
+        ⟨.adt "Pair", rfl, rfl⟩
+        (Or.inr ⟨rfl, _, List.Mem.head _, rfl⟩)
+        rfl (by intro _ h; cases h)
+        (by intro c hc _; simp [pairAdt] at hc; subst hc; exact ⟨.int, rfl, rfl⟩)) ?_
+    refine .letVal
+      (.makeCtorUnboxed (madt := nodeIdAdt) (c := { name := "NodeId", tag := 0, fields := [.int] })
+        rfl rfl (List.Mem.head _) rfl
+        ⟨.int, rfl, rfl⟩ rfl) ?_
+    refine .letVal
+      (.ctorProjUnboxed (madt := nodeIdAdt)
+        ⟨.adt "NodeId", rfl, rfl⟩ rfl rfl rfl) ?_
+    refine .letVal
+      (.dropVal (targTy := .adt "Pair") ⟨.adt "Pair", rfl, rfl⟩) ?_
+    exact .atom ⟨.int, rfl, rfl⟩
+  · intro clo hMem; cases hMem
 
 end Xylem.Core

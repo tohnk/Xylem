@@ -55,20 +55,23 @@ theorem llvmParamAttr_owned_noalias (prog : CoreProgram) (t : Ty)
     llvmParamAttr prog t = "ptr noalias" := by
   simp [llvmParamAttr, hPtr, hNotBorrow, hDrop]
 
-/-- `llvmStructTy` never emits an empty string or empty `{}` struct type. -/
+/-- `llvmStructTy` never emits an empty string or invalid empty `{}` LLVM struct type. -/
 theorem llvmStructTy_nonempty (fieldTys : List String) :
-    (llvmStructTy fieldTys).isEmpty = false := by
+    (llvmStructTy fieldTys).isEmpty = false ∧ llvmStructTy fieldTys ≠ "{}" := by
   cases fieldTys with
-  | nil => rfl
+  | nil => exact ⟨rfl, by decide⟩
   | cons f fs =>
     unfold llvmStructTy
-    simp [String.isEmpty]
+    refine ⟨by simp [String.isEmpty], ?_⟩
+    intro hEq
+    have hList := congrArg String.toList hEq
+    simp [String.toList_append] at hList
 
-/-- Drop and clone symbol names erase outer borrows via `Ty.unborrow`. -/
+/-- Drop and clone symbol names erase arbitrarily nested outer borrows via recursive `Ty.unborrow`. -/
 theorem llvmDropName_borrow_erased (inner : Ty) :
-    llvmDropName (.borrow inner) = s!"@xy_drop_{mangleLlvmTy inner}" := rfl
+    llvmDropName (.borrow inner) = llvmDropName inner := rfl
 
 theorem llvmCloneName_borrow_erased (inner : Ty) :
-    llvmCloneName (.borrow inner) = s!"@xy_clone_{mangleLlvmTy inner}" := rfl
+    llvmCloneName (.borrow inner) = llvmCloneName inner := rfl
 
 end Xylem.Pure

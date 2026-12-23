@@ -58,7 +58,7 @@ private def skipSemis (fuel : Nat) (st : PState) : PState :=
 
 private def canStartTyAtom (k : TokKind) : Bool :=
   match k with
-  | .upperIdent _ | .lowerIdent _ | .lParen | .amp => true
+  | .upperIdent _ | .lowerIdent _ | .kwLinear | .lParen | .amp => true
   | _ => false
 
 mutual
@@ -85,7 +85,7 @@ mutual
           match st1.peek.kind with
           | .lifetime lt => (some lt, { st1 with pos := st1.pos + 1 })
           | _ => (none, st1)
-        match parseTyApp fuel' st2 with
+        match parseTyAtom fuel' st2 with
         | .error e => .error e
         | .ok (inner, st3) =>
           .ok (.borrow lt? inner (Span.merge tok.span inner.span), st3)
@@ -313,7 +313,7 @@ end
 private def canStartAtom (k : TokKind) : Bool :=
   match k with
   | .intLit _ | .floatLit _ _ | .charLit _ | .stringLit _ | .kwTrue | .kwFalse
-  | .lowerIdent _ | .upperIdent _ | .hole _ | .lParen | .lBrace | .lBracket | .amp => true
+  | .lowerIdent _ | .upperIdent _ | .hole _ | .lParen | .lBrace | .lBracket | .amp | .kwCopy => true
   | _ => false
 
 private def binOpInfo? : TokKind -> Option (Nat × Bool × Bool × BinOp)
@@ -600,25 +600,13 @@ mutual
         let st1 := { st with pos := st.pos + 1 }
         match st1.peek.kind with
         | .intLit n =>
-          let nextAfter := st1.peekAt 1
-          if !canStartAtom nextAfter.kind && nextAfter.kind != TokKind.dot then
-            let negVal : Int := -(Int.ofNat n)
-            if inI64Range negVal then
-              .ok (.intLit negVal (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
-            else
-              .error { span := Span.merge tok.span st1.peek.span, message := s!"integer literal `-{n}` exceeds signed 64-bit range" }
+          let negVal : Int := -(Int.ofNat n)
+          if inI64Range negVal then
+            .ok (.intLit negVal (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
           else
-            match parseUnary fuel' st1 with
-            | .error e => .error e
-            | .ok (arg, st2) => .ok (.unary .neg arg (Span.merge tok.span arg.span), st2)
+            .error { span := Span.merge tok.span st1.peek.span, message := s!"integer literal `-{n}` exceeds signed 64-bit range" }
         | .floatLit _ f =>
-          let nextAfter := st1.peekAt 1
-          if !canStartAtom nextAfter.kind && nextAfter.kind != TokKind.dot then
-            .ok (.floatLit (-f) (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
-          else
-            match parseUnary fuel' st1 with
-            | .error e => .error e
-            | .ok (arg, st2) => .ok (.unary .neg arg (Span.merge tok.span arg.span), st2)
+          .ok (.floatLit (-f) (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
         | _ =>
           match parseUnary fuel' st1 with
           | .error e => .error e
@@ -632,18 +620,12 @@ mutual
       if st.peek.kind == TokKind.kwNot then
         let notTok := st.peek
         let st1 := { st with pos := st.pos + 1 }
-        if canStartAtom st1.peek.kind then
-          match parsePostfix fuel' st1 with
+        if canStartAtom st1.peek.kind || st1.peek.kind == TokKind.kwNot then
+          match parseApp fuel' st1 with
           | .error e => .error e
           | .ok (arg, st2) => .ok (.unary .not arg (Span.merge notTok.span arg.span), st2)
         else
           .ok (.var "not" notTok.span, st1)
-      else if st.peek.kind == TokKind.kwCopy then
-        let copyTok := st.peek
-        let st1 := { st with pos := st.pos + 1 }
-        match parsePostfix fuel' st1 with
-        | .error e => .error e
-        | .ok (arg, st2) => .ok (.copyExpr arg (Span.merge copyTok.span arg.span), st2)
       else
         match parsePostfix fuel' st with
         | .error e => .error e
@@ -672,6 +654,13 @@ mutual
         match parsePostfix fuel' st1 with
         | .error e => .error e
         | .ok (target, st2) => .ok (.borrow target (Span.merge ampTok.span target.span), st2)
+      else if st.peek.kind == TokKind.kwCopy then
+        -- Tight prefix `copy x`, `copy u.field`, `copy (expr)` (usable in app args & heads)
+        let copyTok := st.peek
+        let st1 := { st with pos := st.pos + 1 }
+        match parsePostfix fuel' st1 with
+        | .error e => .error e
+        | .ok (target, st2) => .ok (.copyExpr target (Span.merge copyTok.span target.span), st2)
       else
         match parseAtom fuel' st with
         | .error e => .error e
@@ -730,23 +719,27 @@ mutual
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
-      match parseFieldPath fuel' st [] with
-      | .error e => .error e
-      | .ok (path, st1) =>
-        match expectTok .eq st1 with
+      if st.peek.kind == TokKind.rBrace && !acc.isEmpty then
+        let rb := st.peek
+        .ok (.recordUpdate base acc.reverse (Span.merge startSpan rb.span), { st with pos := st.pos + 1 })
+      else
+        match parseFieldPath fuel' st [] with
         | .error e => .error e
-        | .ok (_, st2) =>
-          match parseExpr fuel' st2 with
+        | .ok (path, st1) =>
+          match expectTok .eq st1 with
           | .error e => .error e
-          | .ok (val, st3) =>
-            let acc' := (path, val) :: acc
-            if st3.peek.kind == TokKind.comma then
-              parseRecordUpdates fuel' base startSpan { st3 with pos := st3.pos + 1 } acc'
-            else
-              match expectTok .rBrace st3 with
-              | .error e => .error e
-              | .ok (rb, st4) =>
-                .ok (.recordUpdate base acc'.reverse (Span.merge startSpan rb.span), st4)
+          | .ok (_, st2) =>
+            match parseExpr fuel' st2 with
+            | .error e => .error e
+            | .ok (val, st3) =>
+              let acc' := (path, val) :: acc
+              if st3.peek.kind == TokKind.comma then
+                parseRecordUpdates fuel' base startSpan { st3 with pos := st3.pos + 1 } acc'
+              else
+                match expectTok .rBrace st3 with
+                | .error e => .error e
+                | .ok (rb, st4) =>
+                  .ok (.recordUpdate base acc'.reverse (Span.merge startSpan rb.span), st4)
 
   private def parseTupleExprRest (fuel : Nat) (startSpan : Span) (acc : List Expr) (st : PState) :
       PResult Expr :=
@@ -813,7 +806,7 @@ mutual
             .ok (.qualVar name member (Span.merge tok.span mTok.span), { st2 with pos := st2.pos + 1 })
           | .upperIdent ctorName =>
             let cTok := st2.peek
-            .ok (.ctor ctorName (Span.merge tok.span cTok.span), { st2 with pos := st2.pos + 1 })
+            .ok (.qualCtor name ctorName (Span.merge tok.span cTok.span), { st2 with pos := st2.pos + 1 })
           | _ =>
             .error { span := st2.peek.span, message := s!"expected member name after `{name}.`, got {st2.peek.kind.describe}" }
         else
@@ -1230,6 +1223,7 @@ def parseTokens (tokens : List Token) : Except ParseError Module := do
     | _ => .error { span := layerTok.span, message := s!"module must begin with a layer keyword (`core`, `pure`, `shell`, or `ffi`), got {layerTok.kind.describe}" }
   let (_, st2) <- expectTok .kwModule st1
   let (modName, st3) <- parseModuleName fuel st2 []
+  let st3 := skipSemis fuel st3
   let (_, st4) <- expectTok .kwExposing st3
   let (_, st5) <- expectTok .lParen st4
   let (exports, st6) <- parseExportList fuel st5 []

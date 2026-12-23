@@ -74,6 +74,7 @@ mutual
     | var (name : String) (span : Span)
     | qualVar (modName : String) (name : String) (span : Span)
     | ctor (name : String) (span : Span)
+    | qualCtor (modName : String) (name : String) (span : Span)
     | hole (label : Option String) (span : Span)
     | tuple (elems : List Expr) (span : Span)
     | arrayLit (elems : List Expr) (span : Span)
@@ -213,6 +214,7 @@ def Expr.span : Expr -> Span
   | .var _ s => s
   | .qualVar _ _ s => s
   | .ctor _ s => s
+  | .qualCtor _ _ s => s
   | .hole _ s => s
   | .tuple _ s => s
   | .arrayLit _ s => s

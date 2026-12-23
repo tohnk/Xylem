@@ -31,8 +31,31 @@ void xylem_trap(const char *msg) {
     abort();
 }
 
+static int64_t xylem_checked_add_i64(int64_t a, int64_t b, const char *msg) {
+    if (a < 0 || b < 0 || a > INT64_MAX - b) {
+        xylem_trap(msg);
+    }
+    return a + b;
+}
+
+static int64_t xylem_checked_mul_i64(int64_t a, int64_t b, const char *msg) {
+    if (a < 0 || b < 0) {
+        xylem_trap(msg);
+    }
+    if (a != 0 && b > INT64_MAX / a) {
+        xylem_trap(msg);
+    }
+    return a * b;
+}
+
 void *xylem_alloc(int64_t bytes) {
-    size_t n = (bytes <= 0) ? 1 : (size_t)bytes;
+    if (bytes < 0) {
+        xylem_trap("negative allocation size");
+    }
+    if ((uint64_t)bytes > (uint64_t)SIZE_MAX) {
+        xylem_trap("allocation size overflow");
+    }
+    size_t n = (bytes == 0) ? 1 : (size_t)bytes;
     void *p = calloc(1, n);
     if (p == NULL) {
         xylem_trap("out of memory");
@@ -84,11 +107,33 @@ void xylem_print_bool(bool val) {
 }
 
 void xylem_print_char(uint32_t val) {
-    if (val < 0x80) {
-        printf("'%c'\n", (char)val);
-    } else {
-        printf("'U+%04" PRIX32 "'\n", val);
+    if (val > 0x10FFFFu || (val >= 0xD800u && val <= 0xDFFFu)) {
+        xylem_trap("invalid unicode scalar");
     }
+    uint8_t utf8[5];
+    size_t n = 0;
+    if (val <= 0x7Fu) {
+        utf8[0] = (uint8_t)val;
+        n = 1;
+    } else if (val <= 0x7FFu) {
+        utf8[0] = (uint8_t)(0xC0u | (val >> 6));
+        utf8[1] = (uint8_t)(0x80u | (val & 0x3Fu));
+        n = 2;
+    } else if (val <= 0xFFFFu) {
+        utf8[0] = (uint8_t)(0xE0u | (val >> 12));
+        utf8[1] = (uint8_t)(0x80u | ((val >> 6) & 0x3Fu));
+        utf8[2] = (uint8_t)(0x80u | (val & 0x3Fu));
+        n = 3;
+    } else {
+        utf8[0] = (uint8_t)(0xF0u | (val >> 18));
+        utf8[1] = (uint8_t)(0x80u | ((val >> 12) & 0x3Fu));
+        utf8[2] = (uint8_t)(0x80u | ((val >> 6) & 0x3Fu));
+        utf8[3] = (uint8_t)(0x80u | (val & 0x3Fu));
+        n = 4;
+    }
+    putchar('\'');
+    (void)fwrite(utf8, 1, n, stdout);
+    fputs("'\n", stdout);
 }
 
 void xylem_print_unit(void) {
@@ -103,7 +148,7 @@ typedef struct XyString {
 } XyString;
 
 XyString *xylem_str_from_lit(const uint8_t *bytes, int64_t len) {
-    if (len < 0) {
+    if (len < 0 || len > INT64_MAX - 1) {
         xylem_trap("invalid string length");
     }
     XyString *s = (XyString *)xylem_alloc((int64_t)sizeof(XyString));
@@ -254,12 +299,16 @@ XyArray *xylem_arr_new(int64_t elem_size, int64_t init_cap) {
     if (elem_size <= 0) {
         elem_size = 1;
     }
+    if (init_cap < 0) {
+        xylem_trap("negative array capacity");
+    }
     XyArray *a = (XyArray *)xylem_alloc((int64_t)sizeof(XyArray));
     a->len = 0;
-    a->cap = (init_cap > 0) ? init_cap : 0;
+    a->cap = init_cap;
     a->elem_size = elem_size;
     if (a->cap > 0) {
-        a->data = (uint8_t *)xylem_alloc(a->cap * elem_size);
+        int64_t byte_size = xylem_checked_mul_i64(a->cap, elem_size, "array allocation overflow");
+        a->data = (uint8_t *)xylem_alloc(byte_size);
     } else {
         a->data = NULL;
     }
@@ -278,19 +327,25 @@ void *xylem_arr_slot_ptr(const XyArray *a, int64_t idx) {
 }
 
 static void xylem_arr_ensure_cap(XyArray *a, int64_t needed) {
+    if (needed < 0) {
+        xylem_trap("array capacity overflow");
+    }
     if (needed <= a->cap) {
         return;
     }
     int64_t new_cap = (a->cap == 0) ? 4 : a->cap;
     while (new_cap < needed) {
         if (new_cap > INT64_MAX / 2) {
-            xylem_trap("array capacity overflow");
+            new_cap = needed;
+            break;
         }
         new_cap *= 2;
     }
-    uint8_t *new_data = (uint8_t *)xylem_alloc(new_cap * a->elem_size);
+    int64_t byte_size = xylem_checked_mul_i64(new_cap, a->elem_size, "array capacity overflow");
+    uint8_t *new_data = (uint8_t *)xylem_alloc(byte_size);
     if (a->len > 0 && a->data != NULL) {
-        memcpy(new_data, a->data, (size_t)a->len * (size_t)a->elem_size);
+        int64_t copy_bytes = xylem_checked_mul_i64(a->len, a->elem_size, "array copy overflow");
+        memcpy(new_data, a->data, (size_t)copy_bytes);
     }
     xylem_free(a->data);
     a->data = new_data;
@@ -298,9 +353,10 @@ static void xylem_arr_ensure_cap(XyArray *a, int64_t needed) {
 }
 
 void *xylem_arr_push_slot(XyArray *a) {
-    xylem_arr_ensure_cap(a, a->len + 1);
+    int64_t next_len = xylem_checked_add_i64(a->len, 1, "array length overflow");
+    xylem_arr_ensure_cap(a, next_len);
     void *slot = (void *)(a->data + (size_t)a->len * (size_t)a->elem_size);
-    a->len += 1;
+    a->len = next_len;
     return slot;
 }
 
@@ -330,11 +386,13 @@ void xylem_arr_free(XyArray *a) {
 
 XyArray *xylem_arr_append(XyArray *dst, XyArray *src) {
     if (src->len > 0) {
-        xylem_arr_ensure_cap(dst, dst->len + src->len);
+        int64_t total = xylem_checked_add_i64(dst->len, src->len, "array length overflow");
+        xylem_arr_ensure_cap(dst, total);
+        int64_t src_bytes = xylem_checked_mul_i64(src->len, src->elem_size, "array copy overflow");
         memcpy(dst->data + (size_t)dst->len * (size_t)dst->elem_size,
                src->data,
-               (size_t)src->len * (size_t)src->elem_size);
-        dst->len += src->len;
+               (size_t)src_bytes);
+        dst->len = total;
     }
     xylem_arr_free(src);
     return dst;
@@ -392,13 +450,24 @@ int64_t xylem_arena_len(const XyArena *a) {
 }
 
 void *xylem_arena_alloc_slot(XyArena *a, int64_t *out_id) {
+    if (a->len == INT64_MAX) {
+        xylem_trap("arena length overflow");
+    }
     int64_t id = a->len;
     int64_t slab_idx = id / XY_ARENA_SLAB_ELEMS;
     int64_t offset = id % XY_ARENA_SLAB_ELEMS;
     if (slab_idx >= a->slab_count) {
         if (a->slab_count >= a->slab_cap) {
-            int64_t new_cap = (a->slab_cap == 0) ? 4 : a->slab_cap * 2;
-            uint8_t **new_slabs = (uint8_t **)xylem_alloc(new_cap * (int64_t)sizeof(uint8_t *));
+            int64_t new_cap;
+            if (a->slab_cap == 0) {
+                new_cap = 4;
+            } else if (a->slab_cap > INT64_MAX / 2) {
+                xylem_trap("arena slab table overflow");
+            } else {
+                new_cap = a->slab_cap * 2;
+            }
+            int64_t table_bytes = xylem_checked_mul_i64(new_cap, (int64_t)sizeof(uint8_t *), "arena slab table overflow");
+            uint8_t **new_slabs = (uint8_t **)xylem_alloc(table_bytes);
             if (a->slab_count > 0 && a->slabs != NULL) {
                 memcpy(new_slabs, a->slabs, (size_t)a->slab_count * sizeof(uint8_t *));
             }
@@ -406,7 +475,8 @@ void *xylem_arena_alloc_slot(XyArena *a, int64_t *out_id) {
             a->slabs = new_slabs;
             a->slab_cap = new_cap;
         }
-        a->slabs[a->slab_count] = (uint8_t *)xylem_alloc(XY_ARENA_SLAB_ELEMS * a->elem_size);
+        int64_t slab_bytes = xylem_checked_mul_i64(XY_ARENA_SLAB_ELEMS, a->elem_size, "arena slab overflow");
+        a->slabs[a->slab_count] = (uint8_t *)xylem_alloc(slab_bytes);
         a->slab_count += 1;
     }
     a->len += 1;
@@ -445,10 +515,14 @@ void xylem_console_print_int(int64_t n) {
 }
 
 void *xylem_file_open_write(const XyString *path, int64_t *out_err) {
+    if (path->len > 0 && memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        *out_err = (int64_t)EINVAL;
+        return NULL;
+    }
     errno = 0;
     FILE *fp = fopen((const char *)path->data, "wb");
     if (fp == NULL) {
-        *out_err = (errno != 0) ? (int64_t)errno : 1;
+        *out_err = (errno > 0) ? (int64_t)errno : 1;
         return NULL;
     }
     g_live_files += 1;
@@ -457,10 +531,14 @@ void *xylem_file_open_write(const XyString *path, int64_t *out_err) {
 }
 
 void *xylem_file_open_read(const XyString *path, int64_t *out_err) {
+    if (path->len > 0 && memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        *out_err = (int64_t)EINVAL;
+        return NULL;
+    }
     errno = 0;
     FILE *fp = fopen((const char *)path->data, "rb");
     if (fp == NULL) {
-        *out_err = (errno != 0) ? (int64_t)errno : 1;
+        *out_err = (errno > 0) ? (int64_t)errno : 1;
         return NULL;
     }
     g_live_files += 1;
@@ -473,15 +551,18 @@ int64_t xylem_file_write(void *fp_raw, const XyString *data) {
     if (data->len > 0) {
         size_t written = fwrite(data->data, 1, (size_t)data->len, fp);
         if (written != (size_t)data->len) {
-            return (errno != 0) ? (int64_t)errno : 1;
+            return (errno > 0) ? (int64_t)errno : 1;
         }
     }
     if (fflush(fp) != 0) {
-        return (errno != 0) ? (int64_t)errno : 1;
+        return (errno > 0) ? (int64_t)errno : 1;
     }
     return 0;
 }
 
+/* On Ok: returns non-NULL XyString* and sets *out_err = 0.
+ * On OS I/O error: returns NULL and sets *out_err > 0 (POSIX errno).
+ * On invalid UTF-8 at byte offset `bad`: returns NULL and sets *out_err = -(bad + 1) (< 0, disjoint from errno). */
 XyString *xylem_file_read_all(void *fp_raw, int64_t *out_err) {
     FILE *fp = (FILE *)fp_raw;
     int64_t cap = 256;
@@ -489,6 +570,10 @@ XyString *xylem_file_read_all(void *fp_raw, int64_t *out_err) {
     uint8_t *buf = (uint8_t *)xylem_alloc(cap);
     for (;;) {
         if (len == cap) {
+            if (cap > INT64_MAX / 2) {
+                xylem_free(buf);
+                xylem_trap("file read buffer overflow");
+            }
             int64_t new_cap = cap * 2;
             uint8_t *nb = (uint8_t *)xylem_alloc(new_cap);
             memcpy(nb, buf, (size_t)len);
@@ -501,7 +586,7 @@ XyString *xylem_file_read_all(void *fp_raw, int64_t *out_err) {
         if (n == 0) {
             if (ferror(fp)) {
                 xylem_free(buf);
-                *out_err = (errno != 0) ? (int64_t)errno : 1;
+                *out_err = (errno > 0) ? (int64_t)errno : 1;
                 return NULL;
             }
             break;
@@ -510,12 +595,12 @@ XyString *xylem_file_read_all(void *fp_raw, int64_t *out_err) {
     int64_t bad = xylem_utf8_validate(buf, len);
     if (bad >= 0) {
         xylem_free(buf);
-        *out_err = bad + 1000; /* Distinguishable UTF-8 error code */
+        *out_err = (bad == INT64_MAX) ? INT64_MIN : -(bad + 1);
         return NULL;
     }
     XyString *s = xylem_str_from_lit(buf, len);
     xylem_free(buf);
-    *out_err = -1;
+    *out_err = 0;
     return s;
 }
 

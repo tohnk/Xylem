@@ -7,12 +7,16 @@ open Xylem.Core
 /-!
 Optional Layer 2 (`Pure`) Extrinsic Structural & Safety Proofs for `Xylem/Pure/LlvmEmit.lean`
 (following the Layer 2 spec-light philosophy: proving high-value ABI, lifetime-erasure,
-aliasing-attribute, and identifier-safety invariants without tautological string specs):
-- `llvmTy_borrow_erased` & `mangleLlvmTy_borrow_erased`: read-only `&'a T` lifetimes erase with
-  zero LLVM representation overhead.
-- `llvmTy_fieldless_enum` & `llvmTy_unboxed_wrapper`: zero-cost enum (`i32`) and wrapper lowering.
-- `llvmParamAttr_borrow_readonly` & `llvmParamAttr_owned_noalias`: exact pointer aliasing attributes.
-- `llvmStructTy_nonempty`: never emits invalid empty `{}` LLVM struct types.
+aliasing-attribute, and identifier-injectivity invariants without tautological string specs):
+- `llvmTyLoop_borrow_erased`, `mangleLlvmTy_borrow_erased`, `llvmDropName_borrow_erased`,
+  and `llvmCloneName_borrow_erased`: read-only `&'a T` lifetimes erase with zero LLVM
+  representation overhead.
+- `llvmTy_fieldless_enum` & `llvmTyLoop_unboxed_wrapper`: zero-cost enum (`i32`) and wrapper lowering.
+- `llvmParamAttr_borrow_readonly` & `llvmParamAttr_owned_noalias`: exact emitted pointer
+  aliasing attributes (semantic non-aliasing is discharged upstream by `Ownership`/`DropReuse`).
+- `llvmStructTy_nonempty`: never emits empty string or invalid empty `{}` LLVM struct types.
+- `encodeLlvmIdent_injective` & `llvmFnName_injective`: module-qualified LLVM function names
+  never collide (e.g., `A_M_B$f` vs `A$B_M_f`).
 - `llvmFnName_prefix`, `llvmDropName_prefix`, `llvmCloneName_prefix`, `llvmParamName_prefix`.
 -/
 
@@ -25,9 +29,13 @@ theorem llvmTy_string (prog : CoreProgram) : llvmTy prog .string = "ptr" := rfl
 theorem llvmTy_unit (prog : CoreProgram) : llvmTy prog .unit = "i8" := rfl
 
 /-- Zero-cost read-only lifetime erasure: `.borrow inner` lowers to the exact same LLVM type as `inner`
-    (for any non-degenerate borrow nesting within fuel). -/
+    (for any borrow nesting depth within `fuel`). -/
 theorem llvmTyLoop_borrow_erased (fuel : Nat) (prog : CoreProgram) (inner : Ty) :
     llvmTyLoop (fuel + 1) prog (.borrow inner) = llvmTyLoop fuel prog inner := rfl
+
+/-- Exact, fuel-free lifetime erasure for type mangling. -/
+theorem mangleLlvmTy_borrow_erased (inner : Ty) :
+    mangleLlvmTy (.borrow inner) = mangleLlvmTy inner := rfl
 
 /-- Fieldless enums always compile to bare unboxed `i32`. -/
 theorem llvmTy_fieldless_enum (prog : CoreProgram) (name : String) (madt : MonoAdt)
@@ -35,20 +43,22 @@ theorem llvmTy_fieldless_enum (prog : CoreProgram) (name : String) (madt : MonoA
     llvmTy prog (.adt name) = "i32" := by
   simp [llvmTy, llvmTyLoop, hFind, hRepr]
 
-/-- Single-constructor single-field unboxed wrappers compile identically to their inner LLVM type. -/
+/-- Single-constructor single-field unboxed wrappers compile identically to their inner LLVM type
+    (within `fuel`). -/
 theorem llvmTyLoop_unboxed_wrapper (fuel : Nat) (prog : CoreProgram) (name : String)
     (madt : MonoAdt) (inner : Ty)
     (hFind : findMonoAdt prog name = some madt) (hRepr : madt.repr = .unboxedWrapper inner) :
     llvmTyLoop (fuel + 1) prog (.adt name) = llvmTyLoop fuel prog inner := by
   simp [llvmTyLoop, hFind, hRepr]
 
-/-- Borrowed pointer parameters always carry LLVM `ptr readonly`. -/
+/-- Borrowed pointer parameters always emit LLVM `ptr readonly`. -/
 theorem llvmParamAttr_borrow_readonly (prog : CoreProgram) (inner : Ty)
     (hPtr : llvmTy prog (.borrow inner) = "ptr") :
     llvmParamAttr prog (.borrow inner) = "ptr readonly" := by
   simp [llvmParamAttr, hPtr, Ty.isBorrow]
 
-/-- Uniquely owned heap-dropping pointer parameters always carry LLVM `ptr noalias`. -/
+/-- Uniquely owned heap-dropping pointer parameters always emit LLVM `ptr noalias`
+    (the non-aliasing precondition is enforced upstream by `Ownership` and `DropReuse`). -/
 theorem llvmParamAttr_owned_noalias (prog : CoreProgram) (t : Ty)
     (hPtr : llvmTy prog t = "ptr") (hNotBorrow : t.isBorrow = false)
     (hDrop : prog.needsDrop t = true) :
@@ -73,5 +83,132 @@ theorem llvmDropName_borrow_erased (inner : Ty) :
 
 theorem llvmCloneName_borrow_erased (inner : Ty) :
     llvmCloneName (.borrow inner) = llvmCloneName inner := rfl
+
+/-- Symbol prefix invariants guaranteeing disjoint namespaces for functions, drops, clones, and params. -/
+theorem llvmFnName_prefix (name : String) :
+    (llvmFnName name).toList.take 7 = "@xy_fn_".toList := by
+  have h : llvmFnName name = "@xy_fn_" ++ encodeLlvmIdent name := rfl
+  rw [h, String.toList_append]; rfl
+
+theorem llvmDropName_prefix (t : Ty) :
+    (llvmDropName t).toList.take 9 = "@xy_drop_".toList := by
+  have h : llvmDropName t = "@xy_drop_" ++ mangleLlvmTy t.unborrow := rfl
+  rw [h, String.toList_append]; rfl
+
+theorem llvmCloneName_prefix (t : Ty) :
+    (llvmCloneName t).toList.take 10 = "@xy_clone_".toList := by
+  have h : llvmCloneName t = "@xy_clone_" ++ mangleLlvmTy t.unborrow := rfl
+  rw [h, String.toList_append]; rfl
+
+theorem llvmParamName_prefix (name : String) :
+    (llvmParamName name).toList.take 3 = "%p_".toList := by
+  have h : llvmParamName name = "%p_" ++ encodeLlvmIdent name := rfl
+  rw [h, String.toList_append]; rfl
+
+/-! ### Prefix-Free Injectivity of `encodeLlvmIdent` & `llvmFnName` (`C4-1-10`, `SEAM-1-2c`) -/
+
+private def decodeHexVal : Char -> Option Nat
+  | '0' => some 0 | '1' => some 1 | '2' => some 2 | '3' => some 3
+  | '4' => some 4 | '5' => some 5 | '6' => some 6 | '7' => some 7
+  | '8' => some 8 | '9' => some 9 | 'A' => some 10 | 'B' => some 11
+  | 'C' => some 12 | 'D' => some 13 | 'E' => some 14 | 'F' => some 15
+  | _ => none
+
+private theorem decodeHexVal_encode (n : Nat) (h : n < 16) :
+    decodeHexVal (hexDigit n) = some n := by
+  unfold hexDigit
+  have hMod : n % 16 = n := Nat.mod_eq_of_lt h
+  rw [hMod]
+  match n, h with
+  | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _
+  | 8, _ | 9, _ | 10, _ | 11, _ | 12, _ | 13, _ | 14, _ | 15, _ => rfl
+  | _ + 16, h => exact absurd h (by omega)
+
+private def decodeLlvmChars : List Char -> Option (List Char)
+  | [] => some []
+  | c :: rest =>
+    if c == '_' then
+      match rest with
+      | '_' :: rest' => (decodeLlvmChars rest').map ('_' :: ·)
+      | 'M' :: '_' :: rest' => (decodeLlvmChars rest').map ('$' :: ·)
+      | 'x' :: h5 :: h4 :: h3 :: h2 :: h1 :: h0 :: '_' :: rest' =>
+        match decodeHexVal h5, decodeHexVal h4, decodeHexVal h3,
+              decodeHexVal h2, decodeHexVal h1, decodeHexVal h0 with
+        | some d5, some d4, some d3, some d2, some d1, some d0 =>
+          let code := (((((d5 * 16 + d4) * 16 + d3) * 16 + d2) * 16 + d1) * 16 + d0)
+          (decodeLlvmChars rest').map (Char.ofNat code :: ·)
+        | _, _, _, _, _, _ => none
+      | _ => none
+    else if isLlvmPlainIdentChar c then
+      (decodeLlvmChars rest).map (c :: ·)
+    else none
+
+private theorem decodeLlvmChars_encodeChar (c : Char) (rest : List Char) :
+    decodeLlvmChars (encodeLlvmChar c ++ rest) = (decodeLlvmChars rest).map (c :: ·) := by
+  unfold encodeLlvmChar
+  by_cases hUs : c = '_'
+  · subst hUs; simp [decodeLlvmChars]
+  · simp only [beq_iff_eq, hUs, ↓reduceIte]
+    by_cases hDol : c = '$'
+    · subst hDol; simp [decodeLlvmChars]
+    · simp only [hDol, ↓reduceIte]
+      by_cases hPlain : isLlvmPlainIdentChar c = true
+      · simp only [hPlain, ↓reduceIte, List.cons_append, List.nil_append]
+        conv => lhs; unfold decodeLlvmChars
+        simp [hUs, hPlain]
+      · simp only [hPlain, Bool.false_eq_true, ↓reduceIte, encodeLlvmChar.hexChars, List.cons_append]
+        conv => lhs; unfold decodeLlvmChars
+        simp only [beq_self_eq_true, ↓reduceIte, List.nil_append]
+        have hLt : c.toNat < 16777216 := by
+          have hVal := c.valid
+          rcases hVal with h1 | h2 <;> simp only [Char.toNat] <;> omega
+        have hd0 := decodeHexVal_encode (c.toNat % 16) (Nat.mod_lt _ (by decide))
+        have hd1 := decodeHexVal_encode (c.toNat / 16 % 16) (Nat.mod_lt _ (by decide))
+        have hd2 := decodeHexVal_encode (c.toNat / 16 / 16 % 16) (Nat.mod_lt _ (by decide))
+        have hd3 := decodeHexVal_encode (c.toNat / 16 / 16 / 16 % 16) (Nat.mod_lt _ (by decide))
+        have hd4 := decodeHexVal_encode (c.toNat / 16 / 16 / 16 / 16 % 16) (Nat.mod_lt _ (by decide))
+        have hd5 := decodeHexVal_encode (c.toNat / 16 / 16 / 16 / 16 / 16 % 16) (Nat.mod_lt _ (by decide))
+        rw [hd5, hd4, hd3, hd2, hd1, hd0]
+        dsimp only
+        have hReconstruct :
+            ((((((c.toNat / 16 / 16 / 16 / 16 / 16 % 16) * 16 +
+                 (c.toNat / 16 / 16 / 16 / 16 % 16)) * 16 +
+                 (c.toNat / 16 / 16 / 16 % 16)) * 16 +
+                 (c.toNat / 16 / 16 % 16)) * 16 +
+                 (c.toNat / 16 % 16)) * 16 +
+                 (c.toNat % 16)) = c.toNat := by omega
+        rw [hReconstruct, Char.ofNat_toNat]
+
+private theorem decodeLlvmChars_flatMap :
+    ∀ cs : List Char, decodeLlvmChars (cs.flatMap encodeLlvmChar) = some cs
+  | [] => rfl
+  | c :: rest => by
+    simp only [List.flatMap_cons]
+    rw [decodeLlvmChars_encodeChar, decodeLlvmChars_flatMap rest]
+    rfl
+
+/-- `encodeLlvmIdent` is strictly injective over ALL Lean `String`s (zero collisions possible). -/
+theorem encodeLlvmIdent_injective (s1 s2 : String)
+    (hEq : encodeLlvmIdent s1 = encodeLlvmIdent s2) : s1 = s2 := by
+  unfold encodeLlvmIdent at hEq
+  have hList : s1.toList.flatMap encodeLlvmChar = s2.toList.flatMap encodeLlvmChar := by
+    have := congrArg String.toList hEq
+    simpa [String.toList_ofList] using this
+  have hDec : decodeLlvmChars (s1.toList.flatMap encodeLlvmChar) =
+              decodeLlvmChars (s2.toList.flatMap encodeLlvmChar) := congrArg decodeLlvmChars hList
+  rw [decodeLlvmChars_flatMap, decodeLlvmChars_flatMap] at hDec
+  injection hDec with hCs
+  exact String.ext_iff.mpr hCs
+
+/-- `llvmFnName` is strictly injective over ALL canonical function names (e.g., `A_M_B$f` ≠ `A$B_M_f`). -/
+theorem llvmFnName_injective (n1 n2 : String)
+    (hEq : llvmFnName n1 = llvmFnName n2) : n1 = n2 := by
+  have h1 : llvmFnName n1 = "@xy_fn_" ++ encodeLlvmIdent n1 := rfl
+  have h2 : llvmFnName n2 = "@xy_fn_" ++ encodeLlvmIdent n2 := rfl
+  rw [h1, h2] at hEq
+  have hList : ("@xy_fn_" ++ encodeLlvmIdent n1).toList = ("@xy_fn_" ++ encodeLlvmIdent n2).toList :=
+    congrArg String.toList hEq
+  simp only [String.toList_append, List.append_cancel_left_eq] at hList
+  exact encodeLlvmIdent_injective n1 n2 (String.ext_iff.mpr hList)
 
 end Xylem.Pure

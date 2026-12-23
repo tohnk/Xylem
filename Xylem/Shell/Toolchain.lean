@@ -19,23 +19,47 @@ private def whichInPath (tool : String) : IO (Option String) := do
   else
     return none
 
-/-- Discover `opt` and `clang`. Prefers `XYLEM_LLVM_BIN`, then matching Homebrew LLVM
-    (`/opt/homebrew/opt/llvm/bin`), then `$PATH`, then `/usr/bin/clang`. -/
+/-- Discover `opt` and `clang`. Prefers a co-located `(opt, clang)` pair in the same bin
+    directory (`XYLEM_LLVM_BIN`, `/opt/homebrew/opt/llvm/bin`, `/usr/local/opt/llvm/bin`,
+    or `opt`'s directory from `$PATH`) so `opt` and `clang` share the same LLVM version,
+    before falling back to independent search. -/
 def discoverToolchain : IO (Except String Toolchain) := do
   let envDir <- IO.getEnv "XYLEM_LLVM_BIN"
+  let pairedDirs : List String :=
+    (match envDir with | some d => [d] | none => [])
+    ++ ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
+  for d in pairedDirs do
+    let optP := s!"{d}/opt"
+    let clangP := s!"{d}/clang"
+    if (<- System.FilePath.pathExists optP) && (<- System.FilePath.pathExists clangP) then
+      return .ok { optPath := optP, clangPath := clangP }
+
   let optCandidates : List String :=
     (match envDir with | some d => [s!"{d}/opt"] | none => [])
     ++ ["/opt/homebrew/opt/llvm/bin/opt", "/usr/local/opt/llvm/bin/opt"]
-  let clangCandidates : List String :=
-    (match envDir with | some d => [s!"{d}/clang"] | none => [])
-    ++ ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "/usr/bin/clang"]
-
   let optPath? <- match <- firstExisting optCandidates with
     | some p => pure (some p)
     | none => whichInPath "opt"
-  let clangPath? <- match <- firstExisting clangCandidates with
+
+  -- If `opt` was found (e.g. via PATH), prefer a sibling `clang` in the same directory first.
+  let siblingClang? <- match optPath? with
+    | some optP =>
+      match (optP : System.FilePath).parent with
+      | some parent =>
+        let cand := (parent / "clang").toString
+        if (<- System.FilePath.pathExists cand) then pure (some cand) else pure none
+      | none => pure none
+    | none => pure none
+
+  let clangCandidates : List String :=
+    (match envDir with | some d => [s!"{d}/clang"] | none => [])
+    ++ ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "/usr/bin/clang"]
+  let clangPath? <- match siblingClang? with
     | some p => pure (some p)
-    | none => whichInPath "clang"
+    | none =>
+      match <- firstExisting clangCandidates with
+      | some p => pure (some p)
+      | none => whichInPath "clang"
 
   match optPath?, clangPath? with
   | some optPath, some clangPath =>

@@ -181,10 +181,11 @@ private def hexVal? (c : Char) : Option Nat :=
   else none
 
 private def advancePos (p : Pos) (c : Char) : Pos :=
+  let step := c.utf8Size
   if c == '\n' then
-    { offset := p.offset + 1, line := p.line + 1, col := 1 }
+    { offset := p.offset + step, line := p.line + 1, col := 1 }
   else
-    { offset := p.offset + 1, line := p.line, col := p.col + 1 }
+    { offset := p.offset + step, line := p.line, col := p.col + 1 }
 
 private def skipLineComment : List Char -> Pos -> List Char × Pos
   | [], p => ([], p)
@@ -216,102 +217,174 @@ private def takeIdent (cs : List Char) (p : Pos) (acc : List Char) :
   | [] =>
     (String.ofList acc.reverse, [], p)
 
-private def takeDecDigitsChars (cs : List Char) (p : Pos) (val : Nat) (chars : List Char) :
-    Nat × List Char × List Char × Pos :=
+private def takeDecDigitsChars (p0 : Pos) (saturateAt? : Option Nat) (cs : List Char) (p : Pos)
+    (val : Nat) (chars : List Char) :
+    Except LexError (Nat × List Char × List Char × Pos) :=
   match cs with
   | c :: rest =>
     if isDigit c then
-      takeDecDigitsChars rest (advancePos p c) (val * 10 + (c.toNat - '0'.toNat)) (c :: chars)
+      let d := c.toNat - '0'.toNat
+      let nextVal :=
+        match saturateAt? with
+        | some cap => if val > cap then cap + 1 else val * 10 + d
+        | none => val * 10 + d
+      takeDecDigitsChars p0 saturateAt? rest (advancePos p c) nextVal (c :: chars)
     else if c == '_' then
-      takeDecDigitsChars rest (advancePos p c) val chars
+      let p1 := advancePos p '_'
+      match rest with
+      | d :: rest' =>
+        if isDigit d then
+          let dv := d.toNat - '0'.toNat
+          let nextVal :=
+            match saturateAt? with
+            | some cap => if val > cap then cap + 1 else val * 10 + dv
+            | none => val * 10 + dv
+          takeDecDigitsChars p0 saturateAt? rest' (advancePos p1 d) nextVal (d :: chars)
+        else
+          .error { span := { startPos := p0, endPos := p1 }, message := "malformed underscore in numeric literal" }
+      | [] =>
+        .error { span := { startPos := p0, endPos := p1 }, message := "trailing underscore in numeric literal" }
     else
-      (val, chars, cs, p)
-  | [] => (val, chars, [], p)
+      .ok (val, chars, cs, p)
+  | [] => .ok (val, chars, [], p)
 
-private def takeHexDigits (cs : List Char) (p : Pos) (val : Nat) (count : Nat) :
-    Nat × Nat × List Char × Pos :=
+private def takeHexDigits (p0 : Pos) (cs : List Char) (p : Pos) (val : Nat) (count : Nat) :
+    Except LexError (Nat × Nat × List Char × Pos) :=
   match cs with
   | c :: rest =>
     match hexVal? c with
-    | some d => takeHexDigits rest (advancePos p c) (val * 16 + d) (count + 1)
+    | some d => takeHexDigits p0 rest (advancePos p c) (val * 16 + d) (count + 1)
     | none =>
       if c == '_' then
-        takeHexDigits rest (advancePos p c) val count
+        let p1 := advancePos p '_'
+        if count == 0 then
+          .error { span := { startPos := p0, endPos := p1 }, message := "leading underscore is not allowed after `0x`" }
+        else
+          match rest with
+          | d :: rest' =>
+            match hexVal? d with
+            | some dv => takeHexDigits p0 rest' (advancePos p1 d) (val * 16 + dv) (count + 1)
+            | none =>
+              .error { span := { startPos := p0, endPos := p1 }, message := "malformed underscore in hex literal" }
+          | [] =>
+            .error { span := { startPos := p0, endPos := p1 }, message := "trailing underscore in hex literal" }
       else
-        (val, count, cs, p)
-  | [] => (val, count, [], p)
+        .ok (val, count, cs, p)
+  | [] => .ok (val, count, [], p)
 
-private def buildFloat (intPart : Nat) (fracDigits : List Nat) (expSign : Int) (expVal : Nat) : Float :=
+private def buildFloat (intPart : Nat) (intDigitCount : Nat) (fracDigits : List Nat)
+    (expSign : Int) (expVal : Nat) : Float :=
   let (mantissa, fracLen) :=
     fracDigits.foldl (fun (m, k) d => (m * 10 + d, k + 1)) (intPart, 0)
-  let totalExp : Int := expSign * (Int.ofNat expVal) - (Int.ofNat fracLen)
-  if totalExp >= 0 then
-    Float.ofScientific mantissa false totalExp.toNat
+  if mantissa == 0 then
+    0.0
   else
-    Float.ofScientific mantissa true (-totalExp).toNat
+    let totalExp : Int := expSign * (Int.ofNat expVal) - (Int.ofNat fracLen)
+    -- Guard against extreme exponents (IEEE-754 double finite range is ~10^[-324, 308])
+    if totalExp > 400 then
+      1.0 / 0.0
+    else if totalExp + Int.ofNat (intDigitCount + fracLen) < -400 then
+      0.0
+    else if totalExp >= 0 then
+      Float.ofScientific mantissa false totalExp.toNat
+    else
+      Float.ofScientific mantissa true (-totalExp).toNat
 
-private def takeFracDigits (cs : List Char) (p : Pos) (acc : List Nat) (chars : List Char) :
-    List Nat × List Char × List Char × Pos :=
+private def takeFracDigits (p0 : Pos) (cs : List Char) (p : Pos) (acc : List Nat) (chars : List Char) :
+    Except LexError (List Nat × List Char × List Char × Pos) :=
   match cs with
   | c :: rest =>
     if isDigit c then
-      takeFracDigits rest (advancePos p c) ((c.toNat - '0'.toNat) :: acc) (c :: chars)
+      takeFracDigits p0 rest (advancePos p c) ((c.toNat - '0'.toNat) :: acc) (c :: chars)
     else if c == '_' then
-      takeFracDigits rest (advancePos p c) acc chars
+      let p1 := advancePos p '_'
+      match rest with
+      | d :: rest' =>
+        if isDigit d then
+          takeFracDigits p0 rest' (advancePos p1 d) ((d.toNat - '0'.toNat) :: acc) (d :: chars)
+        else
+          .error { span := { startPos := p0, endPos := p1 }, message := "malformed underscore in float literal" }
+      | [] =>
+        .error { span := { startPos := p0, endPos := p1 }, message := "trailing underscore in float literal" }
     else
-      (acc.reverse, chars, cs, p)
-  | [] => (acc.reverse, chars, [], p)
+      .ok (acc.reverse, chars, cs, p)
+  | [] => .ok (acc.reverse, chars, [], p)
+
+private def checkNumWordBoundary (p0 pEnd : Pos) (rest : List Char) (hasDot : Bool) :
+    Except LexError Unit :=
+  match rest with
+  | c :: _ =>
+    if isIdentCont c then
+      if !hasDot && (c == 'e' || c == 'E') then
+        .error { span := { startPos := p0, endPos := advancePos pEnd c }, message := "float literals with an exponent require a decimal fractional part (e.g. `1.0e2`)" }
+      else
+        .error { span := { startPos := p0, endPos := advancePos pEnd c }, message := s!"invalid trailing character `{c}` in numeric literal" }
+    else
+      .ok ()
+  | [] => .ok ()
 
 private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
     Except LexError (TokKind × List Char × Pos) := do
-  let (intVal, intChars, rest1, p2) :=
-    takeDecDigitsChars rest0 p1 (firstChar.toNat - '0'.toNat) [firstChar]
-  let (hasDot, fracDigits, chars2, rest2, p3) :=
+  let (intVal, intChars, rest1, p2) <-
+    takeDecDigitsChars p0 none rest0 p1 (firstChar.toNat - '0'.toNat) [firstChar]
+  let intDigitCount := intChars.length
+  let (hasDot, fracDigits, chars2, rest2, p3) <-
     match rest1 with
     | '.' :: d :: r =>
       if isDigit d then
         let pd := advancePos p2 '.'
         let pd1 := advancePos pd d
-        let (fdigs, fchars, r', p') :=
-          takeFracDigits r pd1 [d.toNat - '0'.toNat] (d :: '.' :: intChars)
-        (true, fdigs, fchars, r', p')
+        let (fdigs, fchars, r', p') <-
+          takeFracDigits p0 r pd1 [d.toNat - '0'.toNat] (d :: '.' :: intChars)
+        .ok (true, fdigs, fchars, r', p')
       else
-        (false, [], intChars, rest1, p2)
-    | _ => (false, [], intChars, rest1, p2)
-  match rest2 with
-  | 'e' :: r | 'E' :: r =>
-    let pe := advancePos p3 'e'
-    let (expSign, chars3, rAfterSign, pSign) :=
-      match r with
-      | '+' :: r' => (1, '+' :: 'e' :: chars2, r', advancePos pe '+')
-      | '-' :: r' => (-1, '-' :: 'e' :: chars2, r', advancePos pe '-')
-      | _ => (1, 'e' :: chars2, r, pe)
-    match rAfterSign with
-    | d :: r' =>
-      if isDigit d then
-        let pd := advancePos pSign d
-        let (expVal, expChars, rFinal, pFinal) :=
-          takeDecDigitsChars r' pd (d.toNat - '0'.toNat) (d :: chars3)
-        let raw := String.ofList expChars.reverse
-        let f := buildFloat intVal fracDigits expSign expVal
+        .ok (false, [], intChars, rest1, p2)
+    | _ => .ok (false, [], intChars, rest1, p2)
+  if hasDot then
+    match rest2 with
+    | eChar :: r =>
+      if eChar == 'e' || eChar == 'E' then
+        let pe := advancePos p3 eChar
+        let (expSign, chars3, rAfterSign, pSign) :=
+          match r with
+          | '+' :: r' => (1, '+' :: eChar :: chars2, r', advancePos pe '+')
+          | '-' :: r' => (-1, '-' :: eChar :: chars2, r', advancePos pe '-')
+          | _ => (1, eChar :: chars2, r, pe)
+        match rAfterSign with
+        | d :: r' =>
+          if isDigit d then
+            let pd := advancePos pSign d
+            let (expVal, expChars, rFinal, pFinal) <-
+              takeDecDigitsChars p0 (some 1000000) r' pd (d.toNat - '0'.toNat) (d :: chars3)
+            checkNumWordBoundary p0 pFinal rFinal true
+            let raw := String.ofList expChars.reverse
+            let f := buildFloat intVal intDigitCount fracDigits expSign expVal
+            if f.isNaN || f.isInf then
+              .error { span := { startPos := p0, endPos := pFinal }, message := s!"float literal `{raw}` is not finite" }
+            else
+              .ok (.floatLit raw f, rFinal, pFinal)
+          else
+            .error { span := { startPos := p0, endPos := pSign }, message := "expected exponent digits in float literal" }
+        | [] =>
+          .error { span := { startPos := p0, endPos := pSign }, message := "expected exponent digits in float literal" }
+      else
+        checkNumWordBoundary p0 p3 rest2 true
+        let raw := String.ofList chars2.reverse
+        let f := buildFloat intVal intDigitCount fracDigits 1 0
         if f.isNaN || f.isInf then
-          .error { span := { startPos := p0, endPos := pFinal }, message := s!"float literal `{raw}` is not finite" }
+          .error { span := { startPos := p0, endPos := p3 }, message := s!"float literal `{raw}` is not finite" }
         else
-          .ok (.floatLit raw f, rFinal, pFinal)
-      else
-        .error { span := { startPos := p0, endPos := pSign }, message := "expected exponent digits in float literal" }
+          .ok (.floatLit raw f, rest2, p3)
     | [] =>
-      .error { span := { startPos := p0, endPos := pSign }, message := "expected exponent digits in float literal" }
-  | _ =>
-    if hasDot then
       let raw := String.ofList chars2.reverse
-      let f := buildFloat intVal fracDigits 1 0
+      let f := buildFloat intVal intDigitCount fracDigits 1 0
       if f.isNaN || f.isInf then
         .error { span := { startPos := p0, endPos := p3 }, message := s!"float literal `{raw}` is not finite" }
       else
         .ok (.floatLit raw f, rest2, p3)
-    else
-      .ok (.intLit intVal, rest2, p3)
+  else
+    checkNumWordBoundary p0 p3 rest2 false
+    .ok (.intLit intVal, rest2, p3)
 
 private def parseCharOrLifetime (cs : List Char) (p0 p1 : Pos) :
     Except LexError (TokKind × List Char × Pos) :=
@@ -324,6 +397,7 @@ private def parseCharOrLifetime (cs : List Char) (p0 p1 : Pos) :
     | 't' => .ok (.charLit '\t', rest, p2)
     | '\\' => .ok (.charLit '\\', rest, p2)
     | '\'' => .ok (.charLit '\'', rest, p2)
+    | '"' => .ok (.charLit '"', rest, p2)
     | '0' => .ok (.charLit (Char.ofNat 0), rest, p2)
     | other =>
       .error { span := { startPos := p0, endPos := p2 }, message := s!"unknown character escape `\\{other}`" }
@@ -359,6 +433,7 @@ private def parseStringLit (p0 : Pos) : List Char -> Pos -> List Char ->
     | 't' => parseStringLit p0 rest p2 ('\t' :: acc)
     | '\\' => parseStringLit p0 rest p2 ('\\' :: acc)
     | '"' => parseStringLit p0 rest p2 ('"' :: acc)
+    | '\'' => parseStringLit p0 rest p2 ('\'' :: acc)
     | '0' => parseStringLit p0 rest p2 (Char.ofNat 0 :: acc)
     | other =>
       .error { span := { startPos := p, endPos := p2 }, message := s!"unknown string escape `\\{other}`" }
@@ -460,11 +535,20 @@ private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
       lexLoop fuel' rest p' (Token.mk .gtEq { startPos := p, endPos := p' } :: acc)
     | '0' :: 'x' :: rest | '0' :: 'X' :: rest =>
       let p1 := advancePos (advancePos p '0') 'x'
-      let (val, count, rest', p2) := takeHexDigits rest p1 0 0
-      if count == 0 then
-        .error { span := { startPos := p, endPos := p2 }, message := "expected hex digits after `0x`" }
-      else
-        lexLoop fuel' rest' p2 (Token.mk (.intLit val) { startPos := p, endPos := p2 } :: acc)
+      match takeHexDigits p rest p1 0 0 with
+      | .error e => .error e
+      | .ok (val, count, rest', p2) =>
+        if count == 0 then
+          .error { span := { startPos := p, endPos := p2 }, message := "expected hex digits after `0x`" }
+        else
+          match rest' with
+          | bad :: _ =>
+            if isIdentCont bad then
+              .error { span := { startPos := p, endPos := advancePos p2 bad }, message := s!"invalid trailing character `{bad}` in hex literal" }
+            else
+              lexLoop fuel' rest' p2 (Token.mk (.intLit val) { startPos := p, endPos := p2 } :: acc)
+          | [] =>
+            lexLoop fuel' rest' p2 (Token.mk (.intLit val) { startPos := p, endPos := p2 } :: acc)
     | '\'' :: rest =>
       let p1 := advancePos p '\''
       match parseCharOrLifetime rest p p1 with

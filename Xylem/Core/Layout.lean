@@ -73,6 +73,25 @@ private def closeForRBracket (sp : Span) (frames : List LayoutFrame) (out : List
     closeForRBracket sp rest (Token.mk .vClose sp :: out)
   | other => (other, out)
 
+private def enclosingIndentCol : List LayoutFrame -> Option Nat
+  | .indented bcol _ :: _ => some bcol
+  | .paren :: _ | .brace :: _ | .bracket :: _ | [] => none
+
+private def hasEnclosingDelim : List LayoutFrame -> Bool
+  | [] => false
+  | .paren :: _ | .brace :: _ | .bracket :: _ => true
+  | .indented _ _ :: rest => hasEnclosingDelim rest
+
+private def closeForComma (sp : Span) (frames : List LayoutFrame) (out : List Token) :
+    List LayoutFrame × List Token :=
+  if !hasEnclosingDelim frames then
+    (frames, out)
+  else
+    let rec go : List LayoutFrame -> List Token -> List LayoutFrame × List Token
+      | .indented _ _ :: rest, acc => go rest (Token.mk .vClose sp :: acc)
+      | other, acc => (other, acc)
+    go frames out
+
 private def closeAllAtEof (sp : Span) (frames : List LayoutFrame) (out : List Token) :
     List Token :=
   match frames with
@@ -97,21 +116,30 @@ private def applyLayoutLoop : List Token -> LayoutState -> List Token
       let out' := closeAllAtEof sp st1.frames st1.out
       (Token.mk .eof sp :: out').reverse
     | _ =>
-      let (st1, openedNow) :=
+      let isExplicitCloser :=
+        tok.kind == TokKind.kwIn || tok.kind == TokKind.rParen
+          || tok.kind == TokKind.rBrace || tok.kind == TokKind.rBracket
+          || (tok.kind == TokKind.comma && hasEnclosingDelim st.frames)
+      let (st1, openedNow, closedEmptyLet) :=
         match st.pending with
         | some k =>
           if k == BlockKind.letBlock && tok.kind == TokKind.kwIn then
             let st' := emit (emit { st with pending := none } (Token.mk .vOpen sp)) (Token.mk .vClose sp)
-            (st', true)
+            (st', true, true)
+          else if isExplicitCloser ||
+              (isNewLine && match enclosingIndentCol st.frames with
+                            | some outerCol => col <= outerCol
+                            | none => false) then
+            -- Under-indented or immediately closed block: emit empty block (`vOpen, vClose`)
+            -- and let the enclosing layout process `tok` normally.
+            let st' := emit (emit { st with pending := none } (Token.mk .vOpen sp)) (Token.mk .vClose sp)
+            (st', false, false)
           else
             let st' := emit { st with pending := none, frames := .indented col k :: st.frames }
               (Token.mk .vOpen sp)
-            (st', true)
-        | none => (st, false)
+            (st', true, false)
+        | none => (st, false, false)
 
-      let isExplicitCloser :=
-        tok.kind == TokKind.kwIn || tok.kind == TokKind.rParen
-          || tok.kind == TokKind.rBrace || tok.kind == TokKind.rBracket
       let st2 :=
         if !openedNow && isNewLine && !isExplicitCloser then
           let (frames1, out1) := closeDedent col sp st1.frames st1.out
@@ -135,7 +163,13 @@ private def applyLayoutLoop : List Token -> LayoutState -> List Token
       let st3 :=
         match tok.kind with
         | .kwIn =>
-          let (frames', out') := closeForIn sp st2.frames st2.out
+          if closedEmptyLet then
+            emit { st2 with prevLine := line } tok
+          else
+            let (frames', out') := closeForIn sp st2.frames st2.out
+            emit { st2 with frames := frames', out := out', prevLine := line } tok
+        | .comma =>
+          let (frames', out') := closeForComma sp st2.frames st2.out
           emit { st2 with frames := frames', out := out', prevLine := line } tok
         | .lParen =>
           emit { st2 with frames := .paren :: st2.frames, prevLine := line } tok

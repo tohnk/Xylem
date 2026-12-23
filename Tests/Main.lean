@@ -138,7 +138,11 @@ private def runDifferentialModules (tc : Toolchain) (name : String)
   IO.FS.createDirAll outDir
   let llPath := outDir / s!"{name}.ll"
   let rtPath : System.FilePath := "runtime/xylem_rt.c"
-  IO.FS.writeFile llPath (emitLlvmModule prog true)
+  let ll <-
+    match emitLlvmModule prog true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [{name}]: emitLlvmModule failed: {err}"
+  IO.FS.writeFile llPath ll
 
   match <- verifyLlvmIr tc llPath with
   | .ok () => pure ()
@@ -188,7 +192,11 @@ private def runNativeCase (tc : Toolchain) (name : String) (files : List (String
   IO.FS.createDirAll outDir
   let llPath := outDir / s!"{name}.ll"
   let rtPath : System.FilePath := "runtime/xylem_rt.c"
-  IO.FS.writeFile llPath (emitLlvmModule prog true)
+  let ll <-
+    match emitLlvmModule prog true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [{name}]: emitLlvmModule failed: {err}"
+  IO.FS.writeFile llPath ll
 
   match <- verifyLlvmIr tc llPath with
   | .ok () => pure ()
@@ -226,7 +234,10 @@ private def testZeroCostRepresentations : IO Unit := do
     match compileToCore srcNodeId with
     | .ok p => pure p
     | .error e => throw <| IO.userError s!"FAIL [unboxed_check]: {e.message}"
-  let ll := emitLlvmModule prog true
+  let ll <-
+    match emitLlvmModule prog true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [unboxed_check]: emitLlvmModule failed: {err}"
   expect "NodeId unboxed signature uses bare i64" (containsSubstr ll "define i64 @xy_fn_Unboxed_M_addId(i64 ")
   expect "NodeId program emits zero xylem_alloc calls" (!(containsSubstr ll "call ptr @xylem_alloc"))
 
@@ -246,7 +257,10 @@ private def testZeroCostRepresentations : IO Unit := do
     match compileToCore srcEnum with
     | .ok p => pure p
     | .error e => throw <| IO.userError s!"FAIL [enum_check]: {e.message}"
-  let llE := emitLlvmModule progE true
+  let llE <-
+    match emitLlvmModule progE true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [enum_check]: emitLlvmModule failed: {err}"
   expect "Color fieldless enum uses bare i32" (containsSubstr llE "define i64 @xy_fn_EnumMod_M_toCode(i32 ")
   expect "Color program emits zero xylem_alloc calls" (!(containsSubstr llE "call ptr @xylem_alloc"))
 
@@ -264,11 +278,52 @@ private def testZeroCostRepresentations : IO Unit := do
     match compileToCore srcInPlace with
     | .ok p => pure p
     | .error e => throw <| IO.userError s!"FAIL [inplace_check]: {e.message}"
-  let llIp := emitLlvmModule progIp true
+  let llIp <-
+    match emitLlvmModule progIp true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [inplace_check]: emitLlvmModule failed: {err}"
   expect "bumpX carries noalias on uniquely owned Point" (containsSubstr llIp "define ptr @xy_fn_InPlace_M_bumpX(ptr noalias ")
   let bumpBody := (llIp.splitOn "define ptr @xy_fn_InPlace_M_bumpX").getD 1 ""
   let bumpOnly := (bumpBody.splitOn "\n}").headD bumpBody
   expect "bumpX performs zero-check in-place update with zero xylem_alloc" (!(containsSubstr bumpOnly "call ptr @xylem_alloc"))
+
+  -- 4. Batch 4 LLVM emission invariants (`C4-1-3`, `C4-1-5`, `C4-1-10`, `C4-1-12`, `C4-1-13`)
+  expect "runtime byte/bool ABI uses zeroext" (containsSubstr llIp "declare void @xylem_print_byte(i8 zeroext)" &&
+    containsSubstr llIp "declare void @xylem_print_bool(i1 zeroext)" &&
+    containsSubstr llIp "declare zeroext i8 @xylem_str_byte_at(ptr, i64)")
+  let badVarProg : CoreProgram :=
+    { layer := .core, moduleName := "BadVar", exports := ["main"]
+    , adts := [], records := [], foreigns := []
+    , functions := [{ name := "main", params := [], retTy := .int
+                    , body := .atom (.var "ghost" .int), isCompilerGenerated := false }]
+    , closures := [] }
+  expect "emitLlvmModule fails closed on unbound Core IR var"
+    (match emitLlvmModule badVarProg true with | .error _ => true | .ok _ => false)
+  let dupSwitchProg : CoreProgram :=
+    { layer := .core, moduleName := "DupSw", exports := ["main"]
+    , adts := [], records := [], foreigns := []
+    , functions := [{ name := "main", params := [], retTy := .int
+                    , body := .caseInt (.intLit 1) [(1, .atom (.intLit 1011)), (1, .atom (.intLit 2022))] (.atom (.intLit 0)) .int
+                    , isCompilerGenerated := false }]
+    , closures := [] }
+  let llSw <-
+    match emitLlvmModule dupSwitchProg true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [dup_switch_check]: {err}"
+  expect "caseInt deduplicates duplicate switch keys"
+    ((llSw.splitOn "i64 1, label %sw_arm").length == 2 && containsSubstr llSw "1011" && !(containsSubstr llSw "2022"))
+  let badMainProg : CoreProgram :=
+    { layer := .core, moduleName := "BadMain", exports := ["main"]
+    , adts := [], records := [], foreigns := []
+    , functions := [{ name := "main", params := [("x", .int)], retTy := .int
+                    , body := .atom (.var "x" .int), isCompilerGenerated := false }]
+    , closures := [] }
+  let llBm <-
+    match emitLlvmModule badMainProg true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [bad_main_check]: {err}"
+  expect "unsupported main wrapper traps with trap.main (not trap.ovf)"
+    (containsSubstr llBm "call void @xylem_trap(ptr @.str.trap.main)")
 
 private def testRejections : IO Unit := do
   -- === Milestone 1 rejections ===
@@ -740,6 +795,45 @@ private def testRejections : IO Unit := do
     , ("App.xy", "shell module App exposing (main)\nimport F1\nimport F2\nmain : Console -> Console\nmain c = Console.printInt c (F1.a 1 + F2.b 1 2)\n")
     ]
     "conflicting `foreign` signatures for C symbol `shared_sym`"
+
+  -- === Milestone 5 Audit Batch 4 Rejections (Lexer, Layout, Parser, Qualified Ctors) ===
+  assertReject "m5_b4_qual_ctor_unknown_alias"
+    "core module M exposing (main)\n\nmain : Maybe Int\nmain = NonExistentMod.Just 1\n"
+    "unknown module alias `NonExistentMod`"
+
+  assertRejectModules "m5_b4_qual_ctor_opaque_type"
+    [ ("Secret.xy", "core module Secret exposing (Tok)\n\ndata Tok = MkTok Int\n")
+    , ("App.xy", "core module App exposing (main)\nimport Secret\n\nmain : Int\nmain =\n  let _t = Secret.MkTok 1\n  in 0\n")
+    ]
+    "not exported openly"
+
+  assertReject "m5_b4_lex_trailing_ident_on_int"
+    "core module M exposing (main)\n\nmain : Int\nmain = 123abc\n"
+    "invalid trailing character"
+
+  assertReject "m5_b4_lex_hex_leading_underscore"
+    "core module M exposing (main)\n\nmain : Int\nmain = 0x_FF\n"
+    "leading underscore"
+
+  assertReject "m5_b4_lex_double_underscore_int"
+    "core module M exposing (main)\n\nmain : Int\nmain = 1__2\n"
+    "malformed underscore"
+
+  assertReject "m5_b4_lex_trailing_underscore_int"
+    "core module M exposing (main)\n\nmain : Int\nmain = 1_\n"
+    "underscore in numeric literal"
+
+  assertReject "m5_b4_lex_exp_without_fraction"
+    "core module M exposing (main)\n\nmain : Float\nmain = 1e5\n"
+    "require a decimal fractional part"
+
+  assertReject "m5_b4_lex_huge_float_exp_fast"
+    "pure module M exposing (main)\n\nmain : Float\nmain = 1.0e999999999999999999\n"
+    "is not finite"
+
+  assertReject "m5_b4_layout_underindented_inner_case"
+    "core module M exposing (main)\n\nmain : Int\nmain =\n  let x = case True of\n      y = 2\n  in y\n"
+    "must contain at least one arm"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -1262,6 +1356,62 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "    && (Float.add c d == 0.0)\n")
     (.ok (.bool true))
 
+  -- M5 Batch 4: Non-ASCII Char UTF-8 parity (`C4-1-16`), parser borrow/not/copy/trailing-comma/multiline-exposing
+  -- (`C4-1-7`, `C4-1-8`, `C4-1-9`, `C4-1-14`, `C4-1-15`, `C4-1-18`), and `A_M_B` vs `A$B_M` LLVM mangling (`SEAM-1-2c`)
+  runDifferentialCase tc "m5_b4_non_ascii_char_utf8_parity"
+    "core module Utf8Char exposing (main)\n\nmain : Char\nmain = 'λ'\n"
+    (.ok (.char 'λ'))
+
+  runDifferentialModules tc "m5_b4_qual_ctor_open_and_syntax"
+    [ ("Colors.xy", "core module Colors\nexposing (Color(..))\n\ndata Color = Red | Blue\n")
+    , ("App.xy",
+       "core module App\nexposing (main)\n" ++
+       "import Colors\n\n" ++
+       "data PairRef 'a = PairRef &'a String &'a String\n" ++
+       "record Box = { x : Int, y : Int }\n\n" ++
+       "isZero : Int -> Bool\n" ++
+       "isZero n = n == 0\n\n" ++
+       "sumPair : PairRef 'a -> Int\n" ++
+       "sumPair (PairRef a b) = String.length a + String.length b\n\n" ++
+       "idInt : Int -> Int\n" ++
+       "idInt n = n\n\n" ++
+       "main : Int\n" ++
+       "main =\n" ++
+       "  let s1 = \"hi\\'\"\n" ++
+       "      s2 = \"ok\"\n" ++
+       "      c1 = '\\\"'\n" ++
+       "      b1 = not isZero 5\n" ++
+       "      b2 = not not True\n" ++
+       "      col = Colors.Blue\n" ++
+       "      bx = Box { x = 1, y = 2 }\n" ++
+       "      bx2 = { bx | x = 10, }\n" ++
+       "      arr = [case | b1 && b2 -> 10 | otherwise -> 0, idInt copy bx2.x]\n" ++
+       "      cScore = case col of\n" ++
+       "        _ -> case c1 == '\"' of\n" ++
+       "          True -> 1\n" ++
+       "          False -> 0\n" ++
+       "  in sumPair (PairRef &s1 &s2) + copy (Array.get &arr 0) + copy (Array.get &arr 1) + cScore\n")
+    ]
+    (.ok (.int (3 + 2 + 10 + 10 + 1)))
+
+  runDifferentialModules tc "m5_b4_injective_llvm_fn_and_ty_mangling"
+    [ ("A_M_m.xy", "core module A_M_m exposing (f)\n\nf : Int -> Int\nf x = x + 10\n")
+    , ("A.xy", "core module A exposing (m_M_f)\n\nm_M_f : Int -> Int\nm_M_f x = x + 20\n")
+    , ("App.xy",
+       "core module App exposing (main)\n" ++
+       "import A_M_m\n" ++
+       "import A\n\n" ++
+       "data Arr_Int_E = MkFake String\n\n" ++
+       "main : Int\n" ++
+       "main =\n" ++
+       "  let a = [1, 2, 3]\n" ++
+       "      f = MkFake \"abc\"\n" ++
+       "      n = case f of\n" ++
+       "        MkFake s -> String.length &s\n" ++
+       "  in A_M_m.f 1 + A.m_M_f 2 + Array.length &a + n\n")
+    ]
+    (.ok (.int (11 + 22 + 3 + 3)))
+
   -- === Runtime Trap Differential Suite (Int + Float + Byte + Array/Arena/String OOB) ===
   runDifferentialCase tc "trap_add_overflow"
     "pure module T1 exposing (main)\n\nmain : Int\nmain = 9223372036854775807 + 1\n"
@@ -1404,6 +1554,101 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     [("FfiMath.xy", ffiMod), ("CoreLogic.xy", coreMod), ("Main.xy", shellMod)]
     [cShimPath]
     s!"{35 + 100 + 90 + 15}\n"
+
+  -- 3. Batch 4 Runtime & FFI Boundary Hardening (`C4-1-2`, `C4-1-3`, `C4-1-4`, `C4-1-6`):
+  --    (a) Embedded `\0` in File.openWrite/openRead rejected with EINVAL (no path truncation)
+  --    (b) Invalid UTF-8 in File.readAll returns negative error code `-(bad+1)` (disjoint from errno)
+  --    (c) FFI `Byte` (`zeroext i8`) round-trip works cleanly under O3 and ASan+UBSan
+  --    (d) FFI returning NaN `Float` or surrogate `Char` traps immediately at the boundary!
+  let badUtf8Path : System.FilePath := "out/m5_b4_bad_utf8.bin"
+  IO.FS.writeBinFile badUtf8Path (ByteArray.mk #[0x41, 0xFF, 0x42])
+
+  let boundaryShimPath : System.FilePath := "out/m5_b4_ffi_shim.c"
+  let boundaryShimSrc :=
+    "#include <math.h>\n" ++
+    "#include <stdint.h>\n" ++
+    "uint8_t xy_c_byte_inc(uint8_t b) { return (uint8_t)(b + 1); }\n" ++
+    "double xy_c_ret_nan(int64_t _x) { return NAN; }\n" ++
+    "uint32_t xy_c_ret_surrogate(int64_t _x) { return 0xD800u; }\n"
+  IO.FS.writeFile boundaryShimPath boundaryShimSrc
+
+  let bFfiMod :=
+    "ffi module Ffi.Boundary exposing (byteInc, retNan, retSurrogate)\n\n" ++
+    "foreign byteInc \"xy_c_byte_inc\" : Byte -> Byte\n" ++
+    "foreign retNan \"xy_c_ret_nan\" : Int -> Float\n" ++
+    "foreign retSurrogate \"xy_c_ret_surrogate\" : Int -> Char\n"
+  let bSafeShell :=
+    "shell module Main exposing (main)\n" ++
+    "import Ffi.Boundary\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let nulPath = \"out/m5_b4_should_not_exist\\0ignored\"\n" ++
+    "      c = case File.openWrite &nulPath of\n" ++
+    "        Err code ->\n" ++
+    "          case code > 0 of\n" ++
+    "            True -> Console.printInt c 1\n" ++
+    "            False -> Console.printInt c 0\n" ++
+    "        Ok f ->\n" ++
+    "          let _ = File.close f\n" ++
+    "          in Console.printInt c 0\n" ++
+    "      c = case File.openRead &\"out/m5_b4_bad_utf8.bin\" of\n" ++
+    "        Err _ -> Console.printInt c 0\n" ++
+    "        Ok f ->\n" ++
+    "          let (f, res) = File.readAll f\n" ++
+    "              _ = File.close f\n" ++
+    "          in case res of\n" ++
+    "            Err code -> Console.printInt c code\n" ++
+    "            Ok _ -> Console.printInt c 999\n" ++
+    "      bOut = case Byte.fromInt 41 of\n" ++
+    "        Just b -> Byte.toInt (Boundary.byteInc b)\n" ++
+    "        Nothing -> 0\n" ++
+    "  in Console.printInt c bOut\n"
+  runNativeCase tc "m5_b4_runtime_and_ffi_byte_ok"
+    [("FfiBoundary.xy", bFfiMod), ("Main.xy", bSafeShell)]
+    [boundaryShimPath]
+    "1\n-2\n42\n"
+
+  -- Verify FFI NaN Float return and FFI surrogate Char return both trap at boundary!
+  let runFfiTrap (tname : String) (shellSrc : String) (expectedTrap : String) : IO Unit := do
+    let prog <-
+      match compileModulesToCore [("FfiBoundary.xy", bFfiMod), ("Main.xy", shellSrc)] with
+      | .ok p => pure p
+      | .error e => throw <| IO.userError s!"FAIL [{tname}]: compile error: {e.message}"
+    let outDir : System.FilePath := "out/m3_native"
+    let llPath := outDir / s!"{tname}.ll"
+    let ll <-
+      match emitLlvmModule prog true with
+      | .ok s => pure s
+      | .error err => throw <| IO.userError s!"FAIL [{tname}]: emitLlvmModule failed: {err}"
+    IO.FS.writeFile llPath ll
+    match <- verifyLlvmIr tc llPath with
+    | .ok () => pure ()
+    | .error err => throw <| IO.userError s!"FAIL [{tname}]: opt verify failed:\n{err}"
+    let binPath := outDir / s!"{tname}_O3"
+    match <- compileLlvmIr tc llPath [("runtime/xylem_rt.c" : System.FilePath), boundaryShimPath] binPath #["-O3"] with
+    | .ok () => pure ()
+    | .error err => throw <| IO.userError s!"FAIL [{tname}]: clang failed:\n{err}"
+    let runOut <- IO.Process.output { cmd := binPath.toString, args := #[], env := leakEnv }
+    if runOut.exitCode == 0 || !containsSubstr runOut.stderr expectedTrap then
+      throw <| IO.userError s!"FAIL [{tname}]: expected trap `{expectedTrap}`, got exit={runOut.exitCode} stderr=`{runOut.stderr}`"
+
+  runFfiTrap "m5_b4_ffi_nan_float_traps"
+    ("shell module Main exposing (main)\nimport Ffi.Boundary\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let x = Boundary.retNan 0\n" ++
+     "  in case x == x of\n" ++
+     "    True -> Console.printInt c 1\n" ++
+     "    False -> Console.printInt c 0\n")
+    "xylem trap: non-finite float"
+
+  runFfiTrap "m5_b4_ffi_surrogate_char_traps"
+    ("shell module Main exposing (main)\nimport Ffi.Boundary\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let ch = Boundary.retSurrogate 0\n" ++
+     "  in Console.printInt c (Char.toInt ch)\n")
+    "xylem trap: invalid unicode scalar"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do

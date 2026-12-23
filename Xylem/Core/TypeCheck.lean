@@ -1354,6 +1354,28 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         let (instArgs, st1) := freshTyVars cinfo.typeParams.length stM
         let resTy := InferTy.con cinfo.typeName cinfo.lifetimeParams instArgs
         return ((.ctorVal cname cinfo.typeName instArgs [] resTy sp, resTy), st1)
+    | .qualCtor modName cname sp =>
+      match ctx.imports.find? (fun imp => imp.aliasName == modName) with
+      | none =>
+        throw { span := sp, message := s!"unknown module alias `{modName}` in qualified constructor `{modName}.{cname}`" }
+      | some imp =>
+        let stM := markImportUsed imp.modName st
+        let found? := imp.iface.adts.findSome? fun a =>
+          match a.ctors.find? (fun c => c.name == cname) with
+          | some ci => some (a, ci)
+          | none => none
+        match found? with
+        | none =>
+          throw { span := sp, message := s!"module `{imp.modName}` has no constructor `{cname}`" }
+        | some (adt, cinfo) =>
+          let isOpenExport := imp.iface.exports.any (fun ex => ex.kind == .openType && ex.name == adt.displayName)
+          if !isOpenExport then
+            throw { span := sp, message := s!"cannot construct `{modName}.{cname}`: type `{adt.displayName}` is not exported openly from `{imp.modName}`" }
+          if !cinfo.fieldTys.isEmpty then
+            throw { span := sp, message := s!"constructor `{modName}.{cname}` expects {cinfo.fieldTys.length} argument(s) (Xylem has no implicit partial application)" }
+          let (instArgs, st1) := freshTyVars cinfo.typeParams.length stM
+          let resTy := InferTy.con cinfo.typeName cinfo.lifetimeParams instArgs
+          return ((.ctorVal cname cinfo.typeName instArgs [] resTy sp, resTy), st1)
     | .tuple elems sp =>
       let mut curSt := st
       let mut telems : List TExpr := []
@@ -1516,6 +1538,37 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             curSt := { st2 with subst := s' }
             targs := targs ++ [ta]
           return ((.ctorVal cname cinfo.typeName instArgs targs resTy sp, resTy), curSt)
+      | .qualCtor modName cname csp =>
+        match ctx.imports.find? (fun imp => imp.aliasName == modName) with
+        | none =>
+          throw { span := csp, message := s!"unknown module alias `{modName}` in qualified constructor `{modName}.{cname}`" }
+        | some imp =>
+          let stM := markImportUsed imp.modName st
+          let found? := imp.iface.adts.findSome? fun a =>
+            match a.ctors.find? (fun c => c.name == cname) with
+            | some ci => some (a, ci)
+            | none => none
+          match found? with
+          | none =>
+            throw { span := csp, message := s!"module `{imp.modName}` has no constructor `{cname}`" }
+          | some (adt, cinfo) =>
+            let isOpenExport := imp.iface.exports.any (fun ex => ex.kind == .openType && ex.name == adt.displayName)
+            if !isOpenExport then
+              throw { span := csp, message := s!"cannot construct `{modName}.{cname}`: type `{adt.displayName}` is not exported openly from `{imp.modName}`" }
+            if args.length != cinfo.fieldTys.length then
+              throw { span := sp, message := s!"constructor `{modName}.{cname}` expects {cinfo.fieldTys.length} argument(s), got {args.length}" }
+            let (instArgs, st1) := freshTyVars cinfo.typeParams.length stM
+            let mapping := cinfo.typeParams.zip instArgs
+            let resTy := InferTy.con cinfo.typeName cinfo.lifetimeParams instArgs
+            let mut curSt := st1
+            let mut targs : List TExpr := []
+            for (a, fty) in args.zip cinfo.fieldTys do
+              let ((ta, aTy), st2) <- inferExpr fuel' ctx locals a curSt
+              let instFty := substVars mapping fty
+              let s' <- unify st2.rigidVars a.span instFty aTy st2.subst
+              curSt := { st2 with subst := s' }
+              targs := targs ++ [ta]
+            return ((.ctorVal cname cinfo.typeName instArgs targs resTy sp, resTy), curSt)
       | _ =>
         let ((thead, headTy), st1) <- inferExpr fuel' ctx locals head st
         let mut curSt := st1

@@ -64,6 +64,16 @@ private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
       else goAll (accXy ++ [item]) accC outP proofP tail
   goAll [] [] none none rest
 
+private def validateFlags (cmd : String) (allowOut allowCShim allowProof : Bool)
+    (p : ParsedArgs) : Except String ParsedArgs := do
+  if !allowOut && p.outPath?.isSome then
+    throw s!"flag `-o` is not supported by `{cmd}`"
+  if !allowCShim && !p.cShims.isEmpty then
+    throw s!"flag `--c-shim` is not supported by `{cmd}`"
+  if !allowProof && p.proofPath?.isSome then
+    throw s!"flag `--proof` is not supported by `{cmd}`"
+  .ok p
+
 private def runExportHol (filePaths : List String) : IO UInt32 := do
   match <- loadSourceFiles filePaths with
   | .error msg =>
@@ -138,7 +148,12 @@ private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO 
     IO.eprintln msg
     return 1
   | .ok prog =>
-    let ll := emitLlvmModule prog true
+    let ll <-
+      match emitLlvmModule prog true with
+      | .ok s => pure s
+      | .error err =>
+        IO.eprintln s!"LLVM emission error: {err}"
+        return 1
     match <- discoverToolchain with
     | .error err =>
       IO.eprintln s!"error: {err}"
@@ -181,7 +196,11 @@ def buildFiles (filePaths : List String) (outBin : System.FilePath)
   if let some parent := outBin.parent then
     IO.FS.createDirAll parent
   let llPath := llDir / s!"{prog.moduleName}.ll"
-  IO.FS.writeFile llPath (emitLlvmModule prog true)
+  let llText <-
+    match emitLlvmModule prog true with
+    | .ok s => pure s
+    | .error err => return .error s!"LLVM emission error: {err}"
+  IO.FS.writeFile llPath llText
   match <- verifyLlvmIr tc llPath with
   | .error err => return .error err
   | .ok () => pure ()
@@ -218,31 +237,31 @@ def main (args : List String) : IO UInt32 := do
   | ["check-toolchain"] =>
     runCheckToolchain
   | "check" :: rest =>
-    match parseCliFlags rest with
+    match parseCliFlags rest >>= validateFlags "check" false false false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => runCheck p.xyFiles
   | "verify" :: rest =>
-    match parseCliFlags rest with
+    match parseCliFlags rest >>= validateFlags "verify" false false true with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => runVerify p
   | "export-hol" :: rest =>
-    match parseCliFlags rest with
+    match parseCliFlags rest >>= validateFlags "export-hol" false false false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => runExportHol p.xyFiles
   | "eval" :: rest =>
-    match parseCliFlags rest with
+    match parseCliFlags rest >>= validateFlags "eval" false false false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => runEval p.xyFiles
   | "emit-ll" :: rest =>
-    match parseCliFlags rest with
+    match parseCliFlags rest >>= validateFlags "emit-ll" true false false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => runEmitLl p.xyFiles p.outPath?
   | "build" :: rest =>
-    match parseCliFlags rest with
+    match parseCliFlags rest >>= validateFlags "build" true true false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => runBuild p
   | "run" :: rest =>
-    match parseCliFlags rest with
+    match parseCliFlags rest >>= validateFlags "run" true true false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => runExecute p
   | other =>

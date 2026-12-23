@@ -33,24 +33,50 @@ def isFfiSafeTy : TyExpr -> Bool
   | .paren inner _ => isFfiSafeTy inner
   | _ => false
 
+def isReservedCSymbol (sym : String) : Bool :=
+  let forbidden :=
+    ["main", "exit", "_exit", "abort", "system", "free", "malloc", "calloc", "realloc",
+     "printf", "fprintf", "puts", "fopen", "fclose", "fread", "fwrite"]
+  let forbiddenPrefixes :=
+    ["xylem_", "xy_fn_", "xy_clo_", "xy_eq_", "xy_cmp_", "xy_drop_", "xy_clone_", "llvm"]
+  forbidden.contains sym || forbiddenPrefixes.any (fun p => sym.startsWith p)
+
+def isValidCSymbol (sym : String) : Bool :=
+  match sym.toList with
+  | [] => false
+  | c0 :: rest =>
+    let isStart := ('a' <= c0 && c0 <= 'z') || ('A' <= c0 && c0 <= 'Z') || c0 == '_'
+    let isRest := rest.all fun c =>
+      ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_'
+    isStart && isRest && !isReservedCSymbol sym
+
+private def unwrapTyParens : TyExpr -> TyExpr
+  | .paren inner _ => unwrapTyParens inner
+  | other => other
+
 def checkFfiSignature (file : String) (fd : ForeignDecl) : Except ModuleError Unit :=
-  let rec walk (t : TyExpr) : Except ModuleError Unit :=
-    match t with
-    | .arrow a b _ => do
-      if !isFfiSafeTy a then
-        throw { file := file, span := a.span, message := s!"`foreign` function `{fd.name}` parameter must be a primitive C-safe type (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`, or `&String`)" }
-      walk b
-    | .paren inner _ => walk inner
-    | ret =>
-      if !isFfiSafeTy ret then
-        throw { file := file, span := ret.span, message := s!"`foreign` function `{fd.name}` return type must be a primitive C-safe type (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`)" }
-      else
-        -- Return type cannot be `&String` (no borrowed C pointer escaping without validation)
-        match ret with
-        | .borrow _ _ sp =>
-          throw { file := file, span := sp, message := s!"`foreign` function `{fd.name}` cannot return a borrowed `&String` directly" }
-        | _ => .ok ()
-  walk fd.ty
+  if !isValidCSymbol fd.cSymbol then
+    .error { file := file, span := fd.span, message := s!"`foreign` function `{fd.name}` has invalid or reserved C symbol name `{fd.cSymbol}` (must match `[A-Za-z_][A-Za-z0-9_]*` and not clash with reserved runtime/C symbols)" }
+  else
+    let rec walk (seenArrow : Bool) (t : TyExpr) : Except ModuleError Unit :=
+      match t with
+      | .arrow a b _ => do
+        if !isFfiSafeTy a then
+          throw { file := file, span := a.span, message := s!"`foreign` function `{fd.name}` parameter must be a primitive C-safe type (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`, or `&String`)" }
+        walk true b
+      | .paren inner _ => walk seenArrow inner
+      | ret =>
+        if !seenArrow then
+          throw { file := file, span := ret.span, message := s!"`foreign` declaration `{fd.name}` must have a function type `... -> ...` (use `Unit -> {ret.span.startPos.line}` / `Unit -> T` for 0-arg C functions)" }
+        else if !isFfiSafeTy ret then
+          throw { file := file, span := ret.span, message := s!"`foreign` function `{fd.name}` return type must be a primitive C-safe type (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`)" }
+        else
+          -- Return type cannot be `&String` (even parenthesized — no borrowed C pointer escaping without validation)
+          match unwrapTyParens ret with
+          | .borrow _ _ sp =>
+            throw { file := file, span := sp, message := s!"`foreign` function `{fd.name}` cannot return a borrowed `&String` directly" }
+          | _ => .ok ()
+    walk false fd.ty
 
 def checkDeclForLayer (file : String) (m : Module) (d : Decl) : Except ModuleError Unit :=
   match d with

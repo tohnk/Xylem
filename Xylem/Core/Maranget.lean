@@ -97,35 +97,46 @@ def isCompleteSig (sig : CtorSig) (present : List MCtor) : Bool :=
   | .infinite => false
   | .finite all => all.all (fun c => present.contains c)
 
-/-- Maranget's `U(P, q)` usefulness predicate: returns `true` iff pattern vector `q`
-    matches at least one value not matched by any row in `mat`. -/
-def isUseful (fuel : Nat) (oracle : MarangetOracle) (colTys : List MColTy)
-    (mat : List (List MPat)) (vec : List MPat) : Bool :=
-  match fuel with
-  | 0 => true
-  | fuel' + 1 =>
-    match vec, colTys with
-    | [], _ => mat.isEmpty
-    | p :: prest, ty :: tyRest =>
-      match p with
-      | .con c args =>
-        let specMat := specializeMatrix c mat
-        let argTys := oracle.argTysOf ty c
-        isUseful fuel' oracle (argTys ++ tyRest) specMat (args ++ prest)
-      | .wild =>
-        let present := headCtors mat
-        let sig := oracle.sigOf ty
-        if isCompleteSig sig present then
-          match sig with
-          | .finite all =>
-            all.any fun c =>
-              let specMat := specializeMatrix c mat
-              let argTys := oracle.argTysOf ty c
-              isUseful fuel' oracle (argTys ++ tyRest) specMat (replicateWild c.arity ++ prest)
-          | .infinite => false
-        else
-          isUseful fuel' oracle tyRest (defaultMatrix mat) prest
-    | _, [] => mat.isEmpty
+/-! Fail-closed Maranget `U(P, q)` usefulness predicate: returns `.ok true` iff pattern vector `q`
+    matches at least one value not matched by any row in `mat`, `.ok false` iff provably redundant,
+    and `.error _` if recursion depth is exhausted. -/
+mutual
+  def isUsefulTryAll (fuel' : Nat) (oracle : MarangetOracle) (ty : MColTy)
+      (tyRest : List MColTy) (mat : List (List MPat)) (prest : List MPat) :
+      List MCtor -> Except String Bool
+    | [] => .ok false
+    | c :: rest =>
+      let specMat := specializeMatrix c mat
+      let argTys := oracle.argTysOf ty c
+      match isUseful fuel' oracle (argTys ++ tyRest) specMat (replicateWild c.arity ++ prest) with
+      | .error e => .error e
+      | .ok true => .ok true
+      | .ok false => isUsefulTryAll fuel' oracle ty tyRest mat prest rest
+
+  def isUseful (fuel : Nat) (oracle : MarangetOracle) (colTys : List MColTy)
+      (mat : List (List MPat)) (vec : List MPat) : Except String Bool :=
+    match fuel with
+    | 0 => .error "pattern redundancy check depth exceeded"
+    | fuel' + 1 =>
+      match vec, colTys with
+      | [], _ => .ok mat.isEmpty
+      | p :: prest, ty :: tyRest =>
+        match p with
+        | .con c args =>
+          let specMat := specializeMatrix c mat
+          let argTys := oracle.argTysOf ty c
+          isUseful fuel' oracle (argTys ++ tyRest) specMat (args ++ prest)
+        | .wild =>
+          let present := headCtors mat
+          let sig := oracle.sigOf ty
+          if isCompleteSig sig present then
+            match sig with
+            | .finite all => isUsefulTryAll fuel' oracle ty tyRest mat prest all
+            | .infinite => .ok false
+          else
+            isUseful fuel' oracle tyRest (defaultMatrix mat) prest
+      | _, [] => .ok mat.isEmpty
+end
 
 /-- Pretty-print a witness constructor applied to rendered sub-witnesses. -/
 private def renderWitness (c : MCtor) (args : List String) : String :=
@@ -146,58 +157,61 @@ private def renderWitness (c : MCtor) (args : List String) : String :=
     let pairs := (fnames.zip args).map (fun (f, v) => s!"{f} = {v}")
     s!"{typeName} \{ {String.intercalate ", " pairs} }"
 
-/-! Maranget's `I(P, n)` missing-pattern witness finder. -/
+/-! Fail-closed Maranget `I(P, n)` missing-pattern witness finder.
+    Returns `.error _` if recursion depth is exhausted (NEVER silently reports exhaustive!). -/
 mutual
   def findMissingTryAll (fuel' : Nat) (oracle : MarangetOracle) (ty : MColTy)
-      (tyRest : List MColTy) (mat : List (List MPat)) : List MCtor -> Option (List String)
-    | [] => none
+      (tyRest : List MColTy) (mat : List (List MPat)) :
+      List MCtor -> Except String (Option (List String))
+    | [] => .ok none
     | c :: rest =>
       let specMat := specializeMatrix c mat
       let argTys := oracle.argTysOf ty c
       match findMissing fuel' oracle (argTys ++ tyRest) specMat with
-      | none => findMissingTryAll fuel' oracle ty tyRest mat rest
-      | some wit =>
+      | .error e => .error e
+      | .ok none => findMissingTryAll fuel' oracle ty tyRest mat rest
+      | .ok (some wit) =>
         let ar := c.arity
         let argWits := wit.take ar
         let tailWits := wit.drop ar
-        some (renderWitness c argWits :: tailWits)
+        .ok (some (renderWitness c argWits :: tailWits))
 
   def findMissing (fuel : Nat) (oracle : MarangetOracle) (colTys : List MColTy)
-      (mat : List (List MPat)) : Option (List String) :=
+      (mat : List (List MPat)) : Except String (Option (List String)) :=
     match fuel with
-    | 0 => none
+    | 0 => .error "pattern exhaustiveness check depth exceeded"
     | fuel' + 1 =>
       match colTys with
-      | [] => if mat.isEmpty then some [] else none
+      | [] => .ok (if mat.isEmpty then some [] else none)
       | ty :: tyRest =>
         let present := headCtors mat
         let sig := oracle.sigOf ty
         if isCompleteSig sig present then
           match sig with
           | .finite all => findMissingTryAll fuel' oracle ty tyRest mat all
-          | .infinite => none
+          | .infinite => .ok none
         else
           match findMissing fuel' oracle tyRest (defaultMatrix mat) with
-          | none => none
-          | some tailWits =>
+          | .error e => .error e
+          | .ok none => .ok none
+          | .ok (some tailWits) =>
             match sig with
             | .finite all =>
               match all.find? (fun c => !present.contains c) with
               | some missingC =>
                 let w := renderWitness missingC (List.replicate missingC.arity "_")
-                some (w :: tailWits)
-              | none => some ("_" :: tailWits)
+                .ok (some (w :: tailWits))
+              | none => .ok (some ("_" :: tailWits))
             | .infinite =>
-              let w := if present.isEmpty then "_" else "_"
-              some (w :: tailWits)
+              .ok (some ("_" :: tailWits))
 end
 
-/-- Check exhaustiveness and arm redundancy for a `case` expression's pattern list.
-    Returns `Except String Unit` with either an unreachable-arm index or a missing-pattern witness. -/
+/-- Check exhaustiveness and arm redundancy for a `case` expression's pattern list. -/
 inductive ExhaustCheckResult where
   | ok
   | redundantArm (armIndex : Nat)
   | missingPattern (witness : String)
+  | depthExceeded (message : String)
   deriving Repr, BEq
 
 def checkPatterns (oracle : MarangetOracle) (scrutTy : MColTy) (pats : List MPat) :
@@ -205,14 +219,15 @@ def checkPatterns (oracle : MarangetOracle) (scrutTy : MColTy) (pats : List MPat
   let rec checkRows (idx : Nat) (seen : List (List MPat)) : List MPat -> ExhaustCheckResult
     | [] =>
       match findMissing 256 oracle [scrutTy] seen with
-      | none => .ok
-      | some (w :: _) => .missingPattern w
-      | some [] => .missingPattern "_"
+      | .error msg => .depthExceeded msg
+      | .ok none => .ok
+      | .ok (some (w :: _)) => .missingPattern w
+      | .ok (some []) => .missingPattern "_"
     | p :: rest =>
-      if !isUseful 256 oracle [scrutTy] seen [p] then
-        .redundantArm idx
-      else
-        checkRows (idx + 1) (seen ++ [[p]]) rest
+      match isUseful 256 oracle [scrutTy] seen [p] with
+      | .error msg => .depthExceeded msg
+      | .ok false => .redundantArm idx
+      | .ok true => checkRows (idx + 1) (seen ++ [[p]]) rest
   checkRows 0 [] pats
 
 end Xylem.Core

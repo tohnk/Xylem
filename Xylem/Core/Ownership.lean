@@ -69,30 +69,103 @@ def markMoved (name : String) (sp : Span) : OwnEnv -> OwnEnv
 private def unionOrigins (a b : List BorrowOrigin) : List BorrowOrigin :=
   b.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) a
 
-private def extractBorrowLifetimes (s : Subst) (t : InferTy) : List String :=
-  let rec go (fuel : Nat) (ty : InferTy) : List String :=
-    match fuel with
-    | 0 => []
-    | fuel' + 1 =>
-      match applySubst s ty with
-      | .borrow lt inner => lt :: go fuel' inner
-      | .con _ lts args => lts ++ args.foldl (fun a e => a ++ go fuel' e) []
-      | .tuple es => es.foldl (fun a e => a ++ go fuel' e) []
-      | .array e | .arena e => go fuel' e
-      | .fn ps r => ps.foldl (fun a e => a ++ go fuel' e) [] ++ go fuel' r
-      | _ => []
-  go 48 t
-
-private def collectPatNames (fuel : Nat) (p : TPat) : List String :=
+private def extractBorrowLifetimesChecked (fuel : Nat) (file : String) (sp : Span)
+    (s : Subst) (t : InferTy) : Except OwnershipError (List String) :=
   match fuel with
-  | 0 => []
+  | 0 => .error { file := file, span := sp, message := "lifetime extraction recursion depth exceeded" }
+  | fuel' + 1 =>
+    match applySubst s t with
+    | .borrow lt inner => do
+      let rest <- extractBorrowLifetimesChecked fuel' file sp s inner
+      .ok (lt :: rest)
+    | .con _ lts args => do
+      let argLts <- args.foldlM (fun acc e => do
+        .ok (acc ++ (<- extractBorrowLifetimesChecked fuel' file sp s e))) []
+      .ok (lts ++ argLts)
+    | .tuple es =>
+      es.foldlM (fun acc e => do
+        .ok (acc ++ (<- extractBorrowLifetimesChecked fuel' file sp s e))) []
+    | .array e | .arena e => extractBorrowLifetimesChecked fuel' file sp s e
+    | .fn ps r => do
+      let pLts <- ps.foldlM (fun acc e => do
+        .ok (acc ++ (<- extractBorrowLifetimesChecked fuel' file sp s e))) []
+      let rLts <- extractBorrowLifetimesChecked fuel' file sp s r
+      .ok (pLts ++ rLts)
+    | _ => .ok []
+
+/-- Helper: instantiate a type expression `ty` using `mapping` (for record/ADT field checking). -/
+private def instFieldTy (mapping : List (Nat × InferTy)) (ty : InferTy) : InferTy :=
+  let rec go (f : Nat) (t : InferTy) : InferTy :=
+    match f with
+    | 0 => t
+    | f' + 1 =>
+      match t with
+      | .tVar id => match mapping.find? (fun (k, _) => k == id) with | some (_, v) => v | none => .tVar id
+      | .array e => .array (go f' e)
+      | .arena e => .arena (go f' e)
+      | .borrow lt e => .borrow lt (go f' e)
+      | .tuple es => .tuple (es.map (go f'))
+      | .con n ls as => .con n ls (as.map (go f'))
+      | .fn ps r => .fn (ps.map (go f')) (go f' r)
+      | other => other
+  go 64 ty
+
+/-- True iff a value of type `t` can hold a borrowed reference directly or indirectly
+    (borrow type, closure/function type that may capture a borrow, type variable, or
+    container/ADT/record containing any of those). Strictly fail-closed on fuel exhaustion. -/
+private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
+    (tenv : TypeEnv) (visited : List String) (s : Subst) (t : InferTy) :
+    Except OwnershipError Bool :=
+  match fuel with
+  | 0 => .error { file := file, span := sp, message := "borrow-containment check recursion depth exceeded" }
+  | fuel' + 1 =>
+    match applySubst s t with
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file => .ok false
+    | .borrow _ _ | .fn _ _ | .tVar _ => .ok true
+    | .array e | .arena e => tyCanCarryBorrowChecked fuel' file sp tenv visited s e
+    | .tuple es =>
+      es.foldlM (fun acc e =>
+        if acc then .ok true else tyCanCarryBorrowChecked fuel' file sp tenv visited s e) false
+    | .con name lts args =>
+      if !lts.isEmpty then .ok true
+      else do
+        let argCarry <- args.foldlM (fun acc a =>
+          if acc then .ok true else tyCanCarryBorrowChecked fuel' file sp tenv visited s a) false
+        if argCarry then .ok true
+        else if visited.contains name then .ok false
+        else
+          let vis' := name :: visited
+          match tenv.findAdt name with
+          | some adt =>
+            let mapping := adt.typeParams.zip args
+            adt.ctors.foldlM (fun acc c =>
+              if acc then .ok true
+              else c.fieldTys.foldlM (fun acc2 fty =>
+                if acc2 then .ok true
+                else tyCanCarryBorrowChecked fuel' file sp tenv vis' s (instFieldTy mapping fty)) false) false
+          | none =>
+            match tenv.findRecord name with
+            | some rinfo =>
+              let mapping := rinfo.typeParams.zip args
+              rinfo.fields.foldlM (fun acc (_, fty) =>
+                if acc then .ok true
+                else tyCanCarryBorrowChecked fuel' file sp tenv vis' s (instFieldTy mapping fty)) false
+            | none => .ok false
+
+private def collectPatNamesChecked (fuel : Nat) (file : String) (sp : Span) (p : TPat) :
+    Except OwnershipError (List String) :=
+  match fuel with
+  | 0 => .error { file := file, span := sp, message := "pattern variable collection recursion depth exceeded" }
   | fuel' + 1 =>
     match p with
-    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => []
-    | .var n _ _ => [n]
-    | .tuple es _ _ => es.foldl (fun a sub => a ++ collectPatNames fuel' sub) []
-    | .ctor _ _ _ args _ _ => args.foldl (fun a sub => a ++ collectPatNames fuel' sub) []
-    | .record _ _ fs _ _ _ => fs.foldl (fun a (_, _, sub) => a ++ collectPatNames fuel' sub) []
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => .ok []
+    | .var n _ _ => .ok [n]
+    | .tuple es _ _ =>
+      es.foldlM (fun a sub => do .ok (a ++ (<- collectPatNamesChecked fuel' file sp sub))) []
+    | .ctor _ _ _ args _ _ =>
+      args.foldlM (fun a sub => do .ok (a ++ (<- collectPatNamesChecked fuel' file sp sub))) []
+    | .record _ _ fs _ _ _ =>
+      fs.foldlM (fun a (_, _, sub) => do .ok (a ++ (<- collectPatNamesChecked fuel' file sp sub))) []
 
 /-- Extract the inferred `InferTy` of a `TExpr` (used to map callee parameter lifetimes to return lifetimes). -/
 private def texprTy : TExpr -> InferTy
@@ -123,53 +196,71 @@ private def texprTy : TExpr -> InferTy
   | .caseOf _ _ _ _ ty _ => ty
   | .caseGuards _ ty _ => ty
 
-/-- Collect all local variable names referenced in a `TExpr` (for NLL borrow liveness and closure capture). -/
-private def collectUsedVars (fuel : Nat) (bound : List String) (e : TExpr) : List String :=
+/-- Fail-closed collector of all local variable names referenced in a `TExpr`
+    (for NLL borrow liveness and closure capture). -/
+private def collectUsedVarsChecked (fuel : Nat) (file : String) (sp : Span)
+    (bound : List String) (e : TExpr) : Except OwnershipError (List String) :=
   match fuel with
-  | 0 => []
+  | 0 => .error { file := file, span := sp, message := "ownership liveness scan recursion depth exceeded" }
   | fuel' + 1 =>
     let addIfFree (n : String) : List String := if bound.contains n then [] else [n]
+    let walkList (xs : List TExpr) : Except OwnershipError (List String) :=
+      xs.foldlM (fun a x => do .ok (a ++ (<- collectUsedVarsChecked fuel' file sp bound x))) []
     match e with
     | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => []
-    | .localVar n _ _ => addIfFree n
-    | .ctorVal _ _ _ args _ _ => args.foldl (fun a x => a ++ collectUsedVars fuel' bound x) []
-    | .tupleLit es _ _ | .arrayLit es _ _ _ => es.foldl (fun a x => a ++ collectUsedVars fuel' bound x) []
-    | .recordLit _ _ fs _ _ => fs.foldl (fun a (_, x) => a ++ collectUsedVars fuel' bound x) []
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => .ok []
+    | .localVar n _ _ => .ok (addIfFree n)
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => walkList args
+    | .recordLit _ _ fs _ _ => walkList (fs.map Prod.snd)
     | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ =>
-      collectUsedVars fuel' bound t
-    | .recordUpdate b _ _ us _ _ =>
-      collectUsedVars fuel' bound b ++ us.foldl (fun a (_, v) => a ++ collectUsedVars fuel' bound v) []
-    | .lambda ps body _ _ =>
-      let pNames := ps.foldl (fun a (p, _) => a ++ collectPatNames 64 p) []
-      collectUsedVars fuel' (pNames ++ bound) body
-    | .call callee args _ _ =>
-      collectUsedVars fuel' bound callee ++ args.foldl (fun a x => a ++ collectUsedVars fuel' bound x) []
-    | .binary _ l r _ _ _ => collectUsedVars fuel' bound l ++ collectUsedVars fuel' bound r
-    | .letIn binds body _ _ =>
-      let rec walkBinds (curBound : List String) (acc : List String) : List TLetBind -> List String
-        | [] => acc ++ collectUsedVars fuel' curBound body
-        | b :: rest =>
-          let u := collectUsedVars fuel' curBound b.rhs
-          walkBinds (collectPatNames 64 b.pat ++ curBound) (acc ++ u) rest
-      walkBinds bound [] binds
+      collectUsedVarsChecked fuel' file sp bound t
+    | .recordUpdate b _ _ us _ _ => do
+      let bu <- collectUsedVarsChecked fuel' file sp bound b
+      let uu <- walkList (us.map Prod.snd)
+      .ok (bu ++ uu)
+    | .lambda ps body _ lsp => do
+      let pNames <- ps.foldlM (fun a (p, _) => do
+        .ok (a ++ (<- collectPatNamesChecked 128 file lsp p))) []
+      collectUsedVarsChecked fuel' file lsp (pNames ++ bound) body
+    | .call callee args _ _ => do
+      let cu <- collectUsedVarsChecked fuel' file sp bound callee
+      let au <- walkList args
+      .ok (cu ++ au)
+    | .binary _ l r _ _ _ => do
+      let lu <- collectUsedVarsChecked fuel' file sp bound l
+      let ru <- collectUsedVarsChecked fuel' file sp bound r
+      .ok (lu ++ ru)
+    | .letIn binds body _ lsp => do
+      let (curBound, bAcc) <- binds.foldlM (fun (st : List String × List String) b => do
+        let (cb, acc) := st
+        let u <- collectUsedVarsChecked fuel' file lsp cb b.rhs
+        let pn <- collectPatNamesChecked 128 file lsp b.pat
+        .ok (pn ++ cb, acc ++ u)) (bound, [])
+      let bodyU <- collectUsedVarsChecked fuel' file lsp curBound body
+      .ok (bAcc ++ bodyU)
     | .caseGuards gs _ _ =>
-      gs.foldl (fun a g =>
-        let cu := match g.cond with | some c => collectUsedVars fuel' bound c | none => []
-        a ++ cu ++ collectUsedVars fuel' bound g.body) []
-    | .caseOf scrut _ _ arms _ _ =>
-      let su := collectUsedVars fuel' bound scrut
-      arms.foldl (fun a arm =>
-        let pNames := collectPatNames 64 arm.pat
+      gs.foldlM (fun a g => do
+        let cu <- match g.cond with
+          | some c => collectUsedVarsChecked fuel' file sp bound c
+          | none => .ok []
+        let bu <- collectUsedVarsChecked fuel' file sp bound g.body
+        .ok (a ++ cu ++ bu)) []
+    | .caseOf scrut _ _ arms _ csp => do
+      let su <- collectUsedVarsChecked fuel' file csp bound scrut
+      arms.foldlM (fun a arm => do
+        let pNames <- collectPatNamesChecked 128 file csp arm.pat
         let b2 := pNames ++ bound
-        let au :=
+        let au <-
           match arm.body with
-          | some b => collectUsedVars fuel' b2 b
+          | some b => collectUsedVarsChecked fuel' file csp b2 b
           | none =>
-            arm.guards.foldl (fun ga g =>
-              let cu := match g.cond with | some c => collectUsedVars fuel' b2 c | none => []
-              ga ++ cu ++ collectUsedVars fuel' b2 g.body) []
-        a ++ au) su
+            arm.guards.foldlM (fun ga g => do
+              let cu <- match g.cond with
+                | some c => collectUsedVarsChecked fuel' file csp b2 c
+                | none => .ok []
+              let bu <- collectUsedVarsChecked fuel' file csp b2 g.body
+              .ok (ga ++ cu ++ bu)) []
+        .ok (a ++ au)) su
 
 def checkEnvNotBorrowing (file : String) (sp : Span) (slotName : String)
     (targetOrigin : BorrowOrigin) (liveAfter : List String) : OwnEnv -> Except OwnershipError Unit
@@ -191,44 +282,59 @@ def checkNotBorrowed (file : String) (sp : Span) (slot : VarSlot)
   else
     checkEnvNotBorrowing file sp slot.name targetOrigin liveAfter env
 
-/-- Bind all pattern variables of `pat` into `env` at `scopeId`, rejecting `_` on linear values. -/
+/-- Bind all pattern variables of `pat` into `env` at `scopeId`, rejecting `_` and omitted
+    `..` fields on linear values (under final resolved `s`), and preserving `inheritedOrigins`
+    for ALL borrow-carrying or closure-carrying types (strictly fail-closed on fuel exhaustion). -/
 private def bindTPatSlots (file : String) (tenv : TypeEnv) (linVars : List Nat) (s : Subst)
-    (scopeId : Nat) (inheritedOrigins : List BorrowOrigin) (pat : TPat) :
+    (scopeId : Nat) (viaBorrow : Bool) (inheritedOrigins : List BorrowOrigin) (pat : TPat) :
     Except OwnershipError (List VarSlot) := do
-  let rec go (fuel : Nat) (p : TPat) : Except OwnershipError (List VarSlot) := do
+  let rec go (fuel : Nat) (inBorrow : Bool) (p : TPat) : Except OwnershipError (List VarSlot) := do
     match fuel with
-    | 0 => return []
+    | 0 =>
+      throw { file := file, span := Span.point { offset := 0, line := 1, col := 1 }, message := "pattern binding recursion depth exceeded" }
     | fuel' + 1 =>
       match p with
       | .wild pty sp =>
-        if classifyOwnership tenv linVars s pty == .linear then
+        if !inBorrow && classifyOwnership tenv linVars s pty == .linear then
           throw { file := file, span := sp, message := "cannot ignore a `linear` value with `_`; it must be bound and explicitly discharged" }
         return []
       | .var name pty sp =>
         let k := classifyOwnership tenv linVars s pty
         if k == .linear && name.startsWith "_" then
           throw { file := file, span := sp, message := s!"cannot ignore linear binding `{name}` with leading `_`; linear values must be explicitly discharged" }
-        let lts := extractBorrowLifetimes s pty
+        let lts <- extractBorrowLifetimesChecked 128 file sp s pty
+        let canHold <- tyCanCarryBorrowChecked 64 file sp tenv [] s pty
         let paramOrigs := lts.map BorrowOrigin.paramLifetime
         let origs :=
-          if lts.isEmpty then []
+          if !canHold then []
           else if !inheritedOrigins.isEmpty then inheritedOrigins
           else paramOrigs
         return [{ name := name, kind := k, status := .live, scopeId := scopeId, origins := origs, span := sp }]
       | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => return []
-      | .tuple es _ _ =>
+      | .tuple es pty _ =>
+        let subBorrow := inBorrow || match applySubst s pty with | .borrow _ _ => true | _ => false
         let mut out : List VarSlot := []
-        for e in es do out := (<- go fuel' e) ++ out
+        for e in es do out := (<- go fuel' subBorrow e) ++ out
         return out
-      | .ctor _ _ _ args _ _ =>
+      | .ctor _ _ _ args pty _ =>
+        let subBorrow := inBorrow || match applySubst s pty with | .borrow _ _ => true | _ => false
         let mut out : List VarSlot := []
-        for a in args do out := (<- go fuel' a) ++ out
+        for a in args do out := (<- go fuel' subBorrow a) ++ out
         return out
-      | .record _ _ fs _ _ _ =>
+      | .record rname rargs fs omittedIndices pty sp =>
+        let subBorrow := inBorrow || match applySubst s pty with | .borrow _ _ => true | _ => false
+        if !subBorrow && !omittedIndices.isEmpty then
+          if let some rinfo := tenv.findRecord rname then
+            let mapping := rinfo.typeParams.zip rargs
+            for oi in omittedIndices do
+              if let some (rfName, rawFty) := rinfo.fields[oi]? then
+                let instFty := instFieldTy mapping rawFty
+                if classifyOwnership tenv linVars s instFty == .linear then
+                  throw { file := file, span := sp, message := s!"cannot ignore linear field `{rfName}` with `..` in record pattern `{rinfo.displayName}`" }
         let mut out : List VarSlot := []
-        for (_, _, fp) in fs do out := (<- go fuel' fp) ++ out
+        for (_, _, fp) in fs do out := (<- go fuel' subBorrow fp) ++ out
         return out
-  go 64 pat
+  go 128 viaBorrow pat
 
 /-- Ensure every `linear` slot declared at `scopeId` has been moved/discharged before scope exit. -/
 def checkLinearDischarged (file : String) (scopeId : Nat) : OwnEnv -> Except OwnershipError Unit
@@ -309,14 +415,18 @@ def isPlaceExpr : TExpr -> Bool
 
 /-- Check a place expression in **read-only borrow** mode (used for `&target`, `copy target`,
     `==`/`!=` operands, closure call targets, and reading `Copy` fields). Never moves `target`;
-    verifies it is `.live` and returns its `BorrowOrigin`s. -/
+    verifies it is `.live` and returns its `BorrowOrigin`s.
+    - Strictly fail-closed on `fuel = 0`.
+    - For owned variables (even those storing borrows, like `Array (View 'a)`), ALWAYS includes
+      `.localOwner name slot.scopeId slot.span` union `slot.origins` so the container itself cannot
+      be moved/reallocated while borrowed! Only direct `.borrow` reborrows return `slot.origins`. -/
 def checkExprBorrowed (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv)
     (e : TExpr) : Except OwnershipError (List BorrowOrigin) :=
   match fuel with
-  | 0 => .ok []
+  | 0 => .error { file := ctx.file, span := Span.point { offset := 0, line := 1, col := 1 }, message := "borrow place recursion depth exceeded" }
   | fuel' + 1 =>
     match e with
-    | .localVar name _ sp =>
+    | .localVar name ty sp =>
       match lookupSlot name env with
       | none => .ok []
       | some slot =>
@@ -324,10 +434,12 @@ def checkExprBorrowed (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv)
         | .moved msp =>
           .error { file := ctx.file, span := sp, message := s!"cannot borrow moved value `{name}` (previously moved at {msp.startPos.line}:{msp.startPos.col})" }
         | .live =>
-          if !slot.origins.isEmpty then
-            .ok slot.origins
-          else
-            .ok [.localOwner name slot.scopeId slot.span]
+          match applySubst ctx.subst ty with
+          | .borrow _ _ =>
+            if !slot.origins.isEmpty then .ok slot.origins
+            else .ok [.localOwner name slot.scopeId slot.span]
+          | _ =>
+            .ok (unionOrigins [.localOwner name slot.scopeId slot.span] slot.origins)
     | .fieldAccess target _ _ _ _ _ _ _ =>
       checkExprBorrowed fuel' ctx env target
     | .borrow target _ _ =>
@@ -367,70 +479,88 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
         let origs <- checkExprBorrowed fuel' ctx env target
         return (env, origs)
       else
-        let (env1, _) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
-        return (env1, [.localOwner "_temp" ctx.nextScope sp])
+        let (env1, targetOrigs) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
+        let isAlreadyBorrow :=
+          match applySubst ctx.subst (texprTy target) with
+          | .borrow _ _ => true
+          | _ => false
+        if isAlreadyBorrow then return (env1, targetOrigs)
+        else return (env1, unionOrigins targetOrigs [.localOwner "_temp" ctx.nextScope sp])
     | .copyExpr target srcIsBorrow ty sp =>
       if classifyOwnership ctx.tenv ctx.linVars ctx.subst ty == .linear then
         throw { file := ctx.file, span := sp, message := s!"cannot `copy` linear type `{ty.render}`" }
+      let canHold <- tyCanCarryBorrowChecked 64 ctx.file sp ctx.tenv [] ctx.subst ty
       if srcIsBorrow then
-        let (env1, _) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
-        return (env1, [])
+        let (env1, origs) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
+        return (env1, if canHold then origs else [])
       else if isPlaceExpr target then
-        -- Copying an owned local place borrows it without moving it.
-        let _ <- checkExprBorrowed fuel' ctx env target
-        return (env, [])
+        -- Copying an owned local place borrows it without moving it, preserving any inner borrows/closures!
+        let origs <- checkExprBorrowed fuel' ctx env target
+        return (env, if canHold then origs else [])
       else
-        let (env1, _) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
-        return (env1, [])
-    | .fieldAccess target viaBorrow _ _ _ _ ty _ =>
-      let hasBorrow := !(extractBorrowLifetimes ctx.subst ty).isEmpty
+        let (env1, origs) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
+        return (env1, if canHold then origs else [])
+    | .fieldAccess target viaBorrow recName recArgs fieldName fieldIdx ty sp =>
+      let canHold <- tyCanCarryBorrowChecked 64 ctx.file sp ctx.tenv [] ctx.subst ty
       if viaBorrow then
         let (env1, origs) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
-        let outOrigs := if hasBorrow then origs else []
-        return (env1, outOrigs)
+        return (env1, if canHold then origs else [])
       else
+        let isCopyField := classifyOwnership ctx.tenv ctx.linVars ctx.subst ty == .copy
+        -- Reject owned field extraction (or rvalue field projection) that would drop a linear sibling field!
+        if !isCopyField || !isPlaceExpr target then
+          if let some rinfo := ctx.tenv.findRecord recName then
+            let mapping := rinfo.typeParams.zip recArgs
+            let mut idx : Nat := 0
+            for (sibName, rawFty) in rinfo.fields do
+              if idx != fieldIdx then
+                let instFty := instFieldTy mapping rawFty
+                if classifyOwnership ctx.tenv ctx.linVars ctx.subst instFty == .linear then
+                  throw { file := ctx.file, span := sp, message := s!"cannot extract field `.{fieldName}` from linear record `{rinfo.displayName}` because sibling field `{sibName}` is linear and would be dropped (destructure the record explicitly instead)" }
+              idx := idx + 1
         -- Reading a `Copy` field (including `&'a T` fields!) from an owned record place borrows without moving!
-        if classifyOwnership ctx.tenv ctx.linVars ctx.subst ty == .copy then
+        if isCopyField then
           if isPlaceExpr target then
             let origs <- checkExprBorrowed fuel' ctx env target
-            let outOrigs := if hasBorrow then origs else []
-            return (env, outOrigs)
+            return (env, if canHold then origs else [])
           else
             let (env1, origs) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
-            let outOrigs := if hasBorrow then origs else []
-            return (env1, outOrigs)
+            return (env1, if canHold then origs else [])
         else
-          checkExpr fuel' ctx env liveAfter inExprBorrows target
-    | .recordUpdate base _ _ updates _ _ =>
+          let (env1, origs) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
+          return (env1, if canHold then origs else [])
+    | .recordUpdate base _ _ updates _ sp =>
       -- Evaluate all update RHS values BEFORE moving `base` (so `{ s | x = s.x + 1 }` works!).
       let mut curEnv := env
       let mut curBorrows := inExprBorrows
       let mut allOrigs : List BorrowOrigin := []
-      let baseUsed := collectUsedVars 256 [] base
+      let baseUsed <- collectUsedVarsChecked 512 ctx.file sp [] base
       let mut remUpdates := updates
       for (_, valExpr) in updates do
         remUpdates := remUpdates.drop 1
-        let laterU := remUpdates.foldl (fun a (_, v) => a ++ collectUsedVars 256 [] v) (baseUsed ++ liveAfter)
+        let laterU <- remUpdates.foldlM (fun a (_, v) => do
+          .ok (a ++ (<- collectUsedVarsChecked 512 ctx.file sp [] v))) (baseUsed ++ liveAfter)
         let (envNext, origs) <- checkExpr fuel' ctx curEnv laterU curBorrows valExpr
         curEnv := envNext
         curBorrows := unionOrigins curBorrows origs
         allOrigs := unionOrigins allOrigs origs
       let (envEnd, baseOrigs) <- checkExpr fuel' ctx curEnv liveAfter curBorrows base
       return (envEnd, unionOrigins baseOrigs allOrigs)
-    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
+    | .ctorVal _ _ _ args _ sp | .tupleLit args _ sp | .arrayLit args _ _ sp =>
       let mut curEnv := env
       let mut curBorrows := inExprBorrows
       let mut allOrigs : List BorrowOrigin := []
       let mut rem := args
       for a in args do
         rem := rem.drop 1
-        let later := rem.foldl (fun acc x => acc ++ collectUsedVars 256 [] x) liveAfter
+        let later <- rem.foldlM (fun acc x => do
+          .ok (acc ++ (<- collectUsedVarsChecked 512 ctx.file sp [] x))) liveAfter
         let (envNext, origs) <- checkExpr fuel' ctx curEnv later curBorrows a
         curEnv := envNext
         curBorrows := unionOrigins curBorrows origs
         allOrigs := unionOrigins allOrigs origs
       return (curEnv, allOrigs)
-    | .recordLit _ _ fields _ _ =>
+    | .recordLit _ _ fields _ sp =>
       let exprs := fields.map Prod.snd
       let mut curEnv := env
       let mut curBorrows := inExprBorrows
@@ -438,7 +568,8 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
       let mut rem := exprs
       for a in exprs do
         rem := rem.drop 1
-        let later := rem.foldl (fun acc x => acc ++ collectUsedVars 256 [] x) liveAfter
+        let later <- rem.foldlM (fun acc x => do
+          .ok (acc ++ (<- collectUsedVarsChecked 512 ctx.file sp [] x))) liveAfter
         let (envNext, origs) <- checkExpr fuel' ctx curEnv later curBorrows a
         curEnv := envNext
         curBorrows := unionOrigins curBorrows origs
@@ -448,14 +579,14 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
       checkExpr fuel' ctx env liveAfter inExprBorrows arg
     | .binary .and lhs rhs _ _ sp | .binary .or lhs rhs _ _ sp =>
       -- Short-circuiting: RHS only runs conditionally, so treat RHS as conditional branch!
-      let rhsUsed := collectUsedVars 256 [] rhs
+      let rhsUsed <- collectUsedVarsChecked 512 ctx.file sp [] rhs
       let (env1, _) <- checkExpr fuel' ctx env (rhsUsed ++ liveAfter) inExprBorrows lhs
       let (env2, _) <- checkExpr fuel' ctx env1 liveAfter inExprBorrows rhs
       let merged <- mergeBranchEnvs ctx.file sp env1 [env1, env2]
       return (merged, [])
-    | .binary .eq lhs rhs _ _ _ | .binary .neq lhs rhs _ _ _ =>
+    | .binary .eq lhs rhs _ _ sp | .binary .neq lhs rhs _ _ sp =>
       -- Built-in `==` / `!=` borrows place operands read-only without moving them!
-      let rhsUsed := collectUsedVars 256 [] rhs
+      let rhsUsed <- collectUsedVarsChecked 512 ctx.file sp [] rhs
       let (env1, o1) <-
         if isPlaceExpr lhs then
           let os <- checkExprBorrowed fuel' ctx env lhs
@@ -470,56 +601,103 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
         else
           checkExpr fuel' ctx env1 liveAfter borrows2 rhs
       return (env2, [])
-    | .binary _ lhs rhs _ _ _ =>
-      let rhsUsed := collectUsedVars 256 [] rhs
+    | .binary _ lhs rhs _ _ sp =>
+      let rhsUsed <- collectUsedVarsChecked 512 ctx.file sp [] rhs
       let (env1, o1) <- checkExpr fuel' ctx env (rhsUsed ++ liveAfter) inExprBorrows lhs
       let (env2, _) <- checkExpr fuel' ctx env1 liveAfter (unionOrigins inExprBorrows o1) rhs
       return (env2, [])
-    | .call callee args retTy _ =>
-      let argsUsed := args.foldl (fun acc x => acc ++ collectUsedVars 256 [] x) liveAfter
+    | .call callee args retTy sp =>
+      let argsUsed <- args.foldlM (fun acc x => do
+        .ok (acc ++ (<- collectUsedVarsChecked 512 ctx.file sp [] x))) liveAfter
       -- Calling a closure place (`f x`) borrows `f` without moving it!
-      let (env0, calOrigs) <-
+      -- `calBorrowOrigs` prevents moving `f` inside its own args; `calCapOrigs` carries only
+      -- borrows captured INSIDE `f` (not `f`'s own `.localOwner`, since `.lambda` forbids
+      -- returning borrows to affine values owned by `f`'s closure env).
+      let (env0, calBorrowOrigs, calCapOrigs) <-
         if isPlaceExpr callee then
           let os <- checkExprBorrowed fuel' ctx env callee
-          pure (env, os)
-        else
-          checkExpr fuel' ctx env argsUsed inExprBorrows callee
+          let capOs :=
+            match callee with
+            | .localVar cname _ _ =>
+              match lookupSlot cname env with
+              | some slot => slot.origins
+              | none => []
+            | _ => os
+          pure (env, os, capOs)
+        else do
+          let (e0, os) <- checkExpr fuel' ctx env argsUsed inExprBorrows callee
+          pure (e0, os, os)
       let mut curEnv := env0
-      let mut curBorrows := unionOrigins inExprBorrows calOrigs
+      let mut curBorrows := unionOrigins inExprBorrows calBorrowOrigs
       let mut perArgOrigs : List (List BorrowOrigin) := []
       let mut allArgOrigs : List BorrowOrigin := []
       let mut rem := args
       for a in args do
         rem := rem.drop 1
-        let later := rem.foldl (fun acc x => acc ++ collectUsedVars 256 [] x) liveAfter
+        let later <- rem.foldlM (fun acc x => do
+          .ok (acc ++ (<- collectUsedVarsChecked 512 ctx.file sp [] x))) liveAfter
         let (envNext, origs) <- checkExpr fuel' ctx curEnv later curBorrows a
         curEnv := envNext
         curBorrows := unionOrigins curBorrows origs
         perArgOrigs := perArgOrigs ++ [origs]
         allArgOrigs := unionOrigins allArgOrigs origs
-      -- Propagate only the argument borrow origins matching the return type's lifetime(s)!
-      let retLts := extractBorrowLifetimes ctx.subst retTy
-      let retOrigs :=
-        if retLts.isEmpty then []
+      -- Propagate callee closure origins AND argument borrow origins whenever `retTy` can hold borrows/closures!
+      let retCanHold <- tyCanCarryBorrowChecked 64 ctx.file sp ctx.tenv [] ctx.subst retTy
+      let retLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst retTy
+      let outerCalBorrowLt? : Option String :=
+        match applySubst ctx.subst (texprTy callee) with
+        | .borrow lt _ => some lt
+        | _ => none
+      let calCaptureOrigs :=
+        match outerCalBorrowLt? with
+        | none => calCapOrigs
+        | some olt =>
+          -- Calling a borrowed closure parameter `&'olt (a -> b)` only borrows the closure
+          -- struct for the duration of the call; strip `paramLifetime olt` unless `retTy`
+          -- itself mentions `olt`, while preserving all `.localOwner` & inner captured lifetimes!
+          if retLts.contains olt then calCapOrigs
+          else calCapOrigs.filter (fun o => o != .paramLifetime olt)
+      let retOrigs <-
+        if !retCanHold then pure []
+        else if retLts.isEmpty then
+          -- Returning a closure or polymorphic type: keep all `.localOwner`s & callee captures,
+          -- and only strip a `.paramLifetime lt` that belonged strictly to a non-returned
+          -- parameter borrow (e.g. `&(a -> b)` in `mapTree : Tree a -> &(a -> b) -> Tree b`).
+          let filteredArgOrigs <-
+            match applySubst ctx.subst (texprTy callee) with
+            | .fn paramTys calleeRetTy | .borrow _ (.fn paramTys calleeRetTy) => do
+              let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
+              (paramTys.zip perArgOrigs).foldlM (fun acc (pty, aOrigs) => do
+                let pLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst pty
+                let kept := aOrigs.filter fun o =>
+                  match o with
+                  | .paramLifetime lt => !(pLts.contains lt && !sigRetLts.contains lt)
+                  | .localOwner _ _ _ => true
+                pure (unionOrigins acc kept)) []
+            | _ => pure allArgOrigs
+          pure (unionOrigins calCaptureOrigs filteredArgOrigs)
         else
           let calleeTy :=
             match applySubst ctx.subst (texprTy callee) with
             | .borrow _ inner => inner
             | other => other
           match calleeTy with
-          | .fn paramTys calleeRetTy =>
-            let sigRetLts := extractBorrowLifetimes ctx.subst calleeRetTy
-            let matched := (paramTys.zip perArgOrigs).foldl (fun acc (pty, aOrigs) =>
-              let pLts := extractBorrowLifetimes ctx.subst pty
-              if pLts.any (fun lt => sigRetLts.contains lt) then unionOrigins acc aOrigs
-              else acc) []
-            if matched.isEmpty && !allArgOrigs.isEmpty then allArgOrigs else matched
-          | _ => allArgOrigs
+          | .fn paramTys calleeRetTy => do
+            let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
+            let matched <- (paramTys.zip perArgOrigs).foldlM (fun acc (pty, aOrigs) => do
+              let pLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst pty
+              if pLts.any (fun lt => sigRetLts.contains lt) then pure (unionOrigins acc aOrigs)
+              else pure acc) []
+            let fromArgs := if matched.isEmpty && !allArgOrigs.isEmpty then allArgOrigs else matched
+            pure (unionOrigins calCaptureOrigs fromArgs)
+          | _ => pure (unionOrigins calCaptureOrigs allArgOrigs)
       return (curEnv, retOrigs)
     | .lambda params body _ sp =>
       -- 1. Check all captured outer variables: FORBID capturing `linear` values (SPEC.md Section 3)!
-      let paramNames := params.foldl (fun acc (p, _) => acc ++ collectPatNames 64 p) []
-      let freeOuter := collectUsedVars 512 paramNames body
+      let lamScope := ctx.nextScope + 1
+      let paramNames <- params.foldlM (fun acc (p, _) => do
+        .ok (acc ++ (<- collectPatNamesChecked 128 ctx.file sp p))) []
+      let freeOuter <- collectUsedVarsChecked 1024 ctx.file sp paramNames body
       let mut curEnv := env
       let mut capOrigins : List BorrowOrigin := []
       let mut capturedEnv : OwnEnv := []
@@ -541,33 +719,35 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
                 checkNotBorrowed ctx.file sp slot curEnv liveAfter inExprBorrows
                 curEnv := markMoved vname sp curEnv
                 capOrigins := unionOrigins capOrigins slot.origins
-                capturedEnv := capturedEnv ++ [{ slot with status := .live, isCapturedReadOnly := true }]
+                -- Moved affine capture is now owned by the closure env: assign `scopeId := lamScope`
+                -- so the lambda body cannot return `&vname` (which would dangle when closure drops!).
+                capturedEnv := capturedEnv ++ [{ slot with status := .live, scopeId := lamScope, isCapturedReadOnly := true }]
               | .copy =>
                 capOrigins := unionOrigins capOrigins slot.origins
                 capturedEnv := capturedEnv ++ [slot]
       -- 2. Check lambda body with lambda params (which MAY be `linear`!) + captured non-linear vars.
-      let lamScope := ctx.nextScope + 1
       let lamCtx := { ctx with nextScope := lamScope }
       let mut lamParamSlots : List VarSlot := []
       for (pp, _) in params do
-        let ps <- bindTPatSlots ctx.file ctx.tenv ctx.linVars ctx.subst lamScope [] pp
+        let ps <- bindTPatSlots ctx.file ctx.tenv ctx.linVars ctx.subst lamScope false [] pp
         lamParamSlots := ps ++ lamParamSlots
       let (lamEndEnv, lamOrigs) <- checkExpr fuel' lamCtx (lamParamSlots ++ capturedEnv) [] [] body
       checkLinearDischarged ctx.file lamScope lamEndEnv
       checkNoEscapingScopeBorrow ctx.file sp lamScope lamOrigs
-      return (curEnv, capOrigins)
+      return (curEnv, unionOrigins capOrigins lamOrigs)
     | .letIn binds body _ sp =>
       let letScope := ctx.nextScope + 1
       let innerCtx := { ctx with nextScope := letScope }
       let mut curEnv := env
-      let bodyUsed := collectUsedVars 256 [] body
+      let bodyUsed <- collectUsedVarsChecked 512 ctx.file sp [] body
       let mut remBinds := binds
       for b in binds do
         remBinds := remBinds.drop 1
-        let later :=
-          remBinds.foldl (fun acc nb => acc ++ collectUsedVars 256 [] nb.rhs) (bodyUsed ++ liveAfter)
+        let later <-
+          remBinds.foldlM (fun acc nb => do
+            .ok (acc ++ (<- collectUsedVarsChecked 512 ctx.file sp [] nb.rhs))) (bodyUsed ++ liveAfter)
         let (envAfterRhs, rhsOrigs) <- checkExpr fuel' innerCtx curEnv later inExprBorrows b.rhs
-        let newSlots <- bindTPatSlots ctx.file ctx.tenv ctx.linVars ctx.subst letScope rhsOrigs b.pat
+        let newSlots <- bindTPatSlots ctx.file ctx.tenv ctx.linVars ctx.subst letScope false rhsOrigs b.pat
         curEnv := newSlots ++ envAfterRhs
       let (envEnd, bodyOrigs) <- checkExpr fuel' innerCtx curEnv liveAfter inExprBorrows body
       checkLinearDischarged ctx.file letScope envEnd
@@ -581,10 +761,13 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
       let mut remGs := guards
       for g in guards do
         remGs := remGs.drop 1
-        let laterGuards := remGs.foldl (fun acc ng =>
-          let cu := match ng.cond with | some c => collectUsedVars 256 [] c | none => []
-          acc ++ cu ++ collectUsedVars 256 [] ng.body) liveAfter
-        let bodyUsed := collectUsedVars 256 [] g.body
+        let laterGuards <- remGs.foldlM (fun acc ng => do
+          let cu <- match ng.cond with
+            | some c => collectUsedVarsChecked 512 ctx.file sp [] c
+            | none => .ok []
+          let bu <- collectUsedVarsChecked 512 ctx.file sp [] ng.body
+          .ok (acc ++ cu ++ bu)) liveAfter
+        let bodyUsed <- collectUsedVarsChecked 512 ctx.file sp [] g.body
         match g.cond with
         | some condExpr =>
           let (envAfterCond, _) <- checkExpr fuel' ctx curEnv (bodyUsed ++ laterGuards) inExprBorrows condExpr
@@ -595,16 +778,19 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
         allOrigs := unionOrigins allOrigs armOrigs
       let merged <- mergeBranchEnvs ctx.file sp env branchEnvs
       return (merged, allOrigs)
-    | .caseOf scrut _ _ arms _ sp =>
-      let armsUsed := arms.foldl (fun acc a =>
-        let pNames := collectPatNames 64 a.pat
-        let au :=
+    | .caseOf scrut _ viaBorrow arms _ sp =>
+      let armsUsed <- arms.foldlM (fun acc a => do
+        let pNames <- collectPatNamesChecked 128 ctx.file sp a.pat
+        let au <-
           match a.body with
-          | some b => collectUsedVars 256 pNames b
-          | none => a.guards.foldl (fun ga g =>
-              let cu := match g.cond with | some c => collectUsedVars 256 pNames c | none => []
-              ga ++ cu ++ collectUsedVars 256 pNames g.body) []
-        acc ++ au) liveAfter
+          | some b => collectUsedVarsChecked 512 ctx.file sp pNames b
+          | none => a.guards.foldlM (fun ga g => do
+              let cu <- match g.cond with
+                | some c => collectUsedVarsChecked 512 ctx.file sp pNames c
+                | none => .ok []
+              let bu <- collectUsedVarsChecked 512 ctx.file sp pNames g.body
+              .ok (ga ++ cu ++ bu)) []
+        .ok (acc ++ au)) liveAfter
       let (envAfterScrut, scrutOrigs) <-
         checkExpr fuel' ctx env (armsUsed ++ liveAfter) inExprBorrows scrut
       let mut branchEnvs : List OwnEnv := []
@@ -612,7 +798,7 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
       let armScope := ctx.nextScope + 1
       let armCtx := { ctx with nextScope := armScope }
       for arm in arms do
-        let patSlots <- bindTPatSlots ctx.file ctx.tenv ctx.linVars ctx.subst armScope scrutOrigs arm.pat
+        let patSlots <- bindTPatSlots ctx.file ctx.tenv ctx.linVars ctx.subst armScope viaBorrow scrutOrigs arm.pat
         let armStartEnv := patSlots ++ envAfterScrut
         let (armEndEnv, armOrigs) <-
           match arm.body with
@@ -635,7 +821,7 @@ def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
       { file := tm.file, tenv := tenv, subst := tm.subst, linVars := f.linearVars, nextScope := fnScope }
     let mut paramSlots : List VarSlot := []
     for (pp, _) in f.params do
-      let ps <- bindTPatSlots tm.file tenv f.linearVars tm.subst fnScope [] pp
+      let ps <- bindTPatSlots tm.file tenv f.linearVars tm.subst fnScope false [] pp
       paramSlots := ps ++ paramSlots
     if let some decExpr := f.decreases then
       -- Ghost termination measure: verify borrow/move hygiene on an isolated snapshot of params.
@@ -643,14 +829,15 @@ def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
     let (endEnv, retOrigs) <- checkExpr 2048 ctx paramSlots [] [] f.body
     -- 1. Every `linear` parameter must be discharged on all paths.
     checkLinearDischarged tm.file fnScope endEnv
-    -- 2. No borrow to any local variable or owned by-value parameter may escape on return!
+    -- 2. No borrow to any local variable or owned by-value parameter may escape on return,
+    --    AND EVERY returned param lifetime MUST be declared in `f.retTy` (never skip when `expectedRetLts.isEmpty`!)!
+    let expectedRetLts <- extractBorrowLifetimesChecked 128 tm.file f.span tm.subst f.retTy
     for o in retOrigs do
       match o with
       | .localOwner vname _ _ =>
         throw { file := tm.file, span := f.span, message := s!"cannot return borrow referencing local value `{vname}` from `{f.displayName}` (would dangle after return)" }
       | .paramLifetime lt =>
-        let expectedRetLts := extractBorrowLifetimes tm.subst f.retTy
-        if !expectedRetLts.isEmpty && !expectedRetLts.contains lt then
+        if !expectedRetLts.contains lt then
           throw { file := tm.file, span := f.span, message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime in `{f.displayName}`" }
 
 end Xylem.Core

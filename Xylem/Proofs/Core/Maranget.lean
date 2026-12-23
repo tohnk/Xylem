@@ -300,21 +300,48 @@ theorem headCtors_mem {mat : List (List MPat)} {h : MCtor} {args rest : List MPa
 
 private theorem findMissingTryAll_none {fuel' : Nat} {oracle : MarangetOracle}
     {ty : MColTy} {tyRest : List MColTy} {mat : List (List MPat)} {all : List MCtor}
-    (h : findMissingTryAll fuel' oracle ty tyRest mat all = none) :
-    ∀ c ∈ all, findMissing fuel' oracle (oracle.argTysOf ty c ++ tyRest) (specializeMatrix c mat) = none := by
+    (h : findMissingTryAll fuel' oracle ty tyRest mat all = .ok none) :
+    ∀ c ∈ all, findMissing fuel' oracle (oracle.argTysOf ty c ++ tyRest) (specializeMatrix c mat) = .ok none := by
   induction all with
   | nil =>
     intro c hc; cases hc
   | cons c0 crest ih =>
     unfold findMissingTryAll at h
     cases h0 : findMissing fuel' oracle (oracle.argTysOf ty c0 ++ tyRest) (specializeMatrix c0 mat) with
-    | some wit => simp [h0] at h
-    | none =>
-      simp only [h0] at h
-      intro c hc
-      cases hc with
-      | head => exact h0
-      | tail _ ht => exact ih h c ht
+    | error e => simp [h0] at h
+    | ok opt =>
+      cases opt with
+      | some wit => simp [h0] at h
+      | none =>
+        simp only [h0] at h
+        intro c hc
+        cases hc with
+        | head => exact h0
+        | tail _ ht => exact ih h c ht
+
+private theorem isUsefulTryAll_false {fuel' : Nat} {oracle : MarangetOracle}
+    {ty : MColTy} {tyRest : List MColTy} {mat : List (List MPat)} {prest : List MPat}
+    {all : List MCtor}
+    (h : isUsefulTryAll fuel' oracle ty tyRest mat prest all = .ok false) :
+    ∀ c ∈ all,
+      isUseful fuel' oracle (oracle.argTysOf ty c ++ tyRest) (specializeMatrix c mat)
+        (replicateWild c.arity ++ prest) = .ok false := by
+  induction all with
+  | nil => intro c hc; cases hc
+  | cons c0 crest ih =>
+    unfold isUsefulTryAll at h
+    cases h0 : isUseful fuel' oracle (oracle.argTysOf ty c0 ++ tyRest) (specializeMatrix c0 mat)
+        (replicateWild c0.arity ++ prest) with
+    | error e => simp [h0] at h
+    | ok b0 =>
+      cases b0 with
+      | true => simp [h0] at h
+      | false =>
+        simp only [h0] at h
+        intro c hc
+        cases hc with
+        | head => exact h0
+        | tail _ ht => exact ih h c ht
 
 private theorem specializeMatrix_width {oracle : MarangetOracle} {ty : MColTy} {tyRest : List MColTy}
     {c : MCtor} {mat : List (List MPat)}
@@ -364,22 +391,22 @@ private theorem defaultMatrix_width {ty : MColTy} {tyRest : List MColTy} {mat : 
       exact hw
     | con _ _ => simp at hd
 
-/-- **Main Maranget Exhaustiveness Soundness Theorem:**
-    If `findMissing fuel oracle colTys mat = none` (with `listValNodes vs < fuel`) and all rows
-    of `mat` have well-formed constructor arities and width `colTys.length`, then EVERY well-typed
-    ground value vector `vs` matches at least one row in `mat` (zero well-typed fallthrough!). -/
+/-- **Unconditional Main Maranget Exhaustiveness Soundness Theorem:**
+    Because `findMissing` fails closed (`.error _`) on fuel exhaustion, whenever
+    `findMissing fuel oracle colTys mat = .ok none` and all rows of `mat` have well-formed
+    constructor arities and width `colTys.length`, **EVERY** well-typed ground value vector `vs`
+    of **ARBITRARY** size/depth matches at least one row in `mat` (zero well-typed fallthrough!). -/
 theorem findMissing_none_implies_exhaustive
     (fuel : Nat) (oracle : MarangetOracle)
     (colTys : List MColTy) (mat : List (List MPat)) (vs : List MVal)
-    (hFuel : listValNodes vs < fuel)
     (hMatOk : matArityOk mat)
     (hWidth : ∀ row ∈ mat, row.length = colTys.length)
     (hWT : WellTypedVals oracle colTys vs)
-    (hNone : findMissing fuel oracle colTys mat = none) :
+    (hNone : findMissing fuel oracle colTys mat = .ok none) :
     matchesMatrix mat vs = true := by
   induction fuel generalizing colTys mat vs with
   | zero =>
-    omega
+    simp [findMissing] at hNone
   | succ fuel' ih =>
     cases hWT with
     | nil =>
@@ -404,61 +431,56 @@ theorem findMissing_none_implies_exhaustive
           cases hV with
           | mk _ c args hcIn hArgsLen hArgTysLen hArgsWT =>
             have hcNone := hallNone c (hcIn all hsig)
-            have hFuel' : listValNodes (args ++ vs') < fuel' := by
-              rw [listValNodes_append]
-              simp only [listValNodes, MVal.nodes] at hFuel
-              omega
             have hSpecWidth := specializeMatrix_width hMatOk hWidth hArgTysLen (c := c)
             have hSpecWT := WellTypedVals.append hArgsWT hVs
             have hSpecMatch := ih (oracle.argTysOf ty c ++ tyRest) (specializeMatrix c mat)
-              (args ++ vs') hFuel' (specializeMatrix_arityOk hMatOk) hSpecWidth hSpecWT hcNone
+              (args ++ vs') (specializeMatrix_arityOk hMatOk) hSpecWidth hSpecWT hcNone
             exact (specializeMatrix_sound_iff hMatOk hArgsLen).mp hSpecMatch
       | false =>
         simp only [hcomp, Bool.false_eq_true, ↓reduceIte] at hNone
         cases hdef : findMissing fuel' oracle tyRest (defaultMatrix mat) with
-        | some tailWits =>
-          simp only [hdef] at hNone
-          cases hsig : oracle.sigOf ty with
-          | infinite => simp [hsig] at hNone
-          | finite all =>
-            simp only [hsig] at hNone
-            split at hNone <;> cases hNone
-        | none =>
-          have hFuel' : listValNodes vs' < fuel' := by
-            cases hV with
-            | mk _ _ _ _ _ _ _ =>
-              simp only [listValNodes, MVal.nodes] at hFuel
-              omega
-          have hDefWidth := defaultMatrix_width hWidth
-          have hDefMatch := ih tyRest (defaultMatrix mat) vs' hFuel'
-            (defaultMatrix_arityOk hMatOk) hDefWidth hVs hdef
-          exact defaultMatrix_sound hDefMatch
+        | error e => simp [hdef] at hNone
+        | ok opt =>
+          cases opt with
+          | some tailWits =>
+            simp only [hdef] at hNone
+            cases hsig : oracle.sigOf ty with
+            | infinite => simp [hsig] at hNone
+            | finite all =>
+              simp only [hsig] at hNone
+              split at hNone <;> cases hNone
+          | none =>
+            have hDefWidth := defaultMatrix_width hWidth
+            have hDefMatch := ih tyRest (defaultMatrix mat) vs'
+              (defaultMatrix_arityOk hMatOk) hDefWidth hVs hdef
+            exact defaultMatrix_sound hDefMatch
 
-/-- **Soundness of Maranget Redundancy Checking (`isUseful`):**
-    If a well-typed ground value vector `vs` matches `vec` and does NOT match any row of `mat`,
-    then `isUseful fuel oracle colTys mat vec = true`.
-    Contrapositively, any arm where `isUseful = false` is genuinely unreachable! -/
+/-- **Unconditional Soundness of Maranget Redundancy Checking (`isUseful`):**
+    If a well-typed ground value vector `vs` (of arbitrary size!) matches `vec` and does NOT
+    match any row of `mat`, then `isUseful` NEVER returns `.ok false` (if it succeeds with
+    `.ok b`, then `b = true`). Contrapositively, any arm flagged redundant is genuinely
+    unreachable by ALL well-typed values! -/
 theorem isUseful_complete
     (fuel : Nat) (oracle : MarangetOracle)
     (colTys : List MColTy) (mat : List (List MPat)) (vec : List MPat) (vs : List MVal)
-    (hFuel : listValNodes vs < fuel)
     (hMatOk : matArityOk mat)
     (hWidth : ∀ row ∈ mat, row.length = colTys.length)
     (hVecOk : rowArityOk vec)
     (hWT : WellTypedVals oracle colTys vs)
     (hMatchesVec : matchesRow vec vs = true)
-    (hNotMat : matchesMatrix mat vs = false) :
-    isUseful fuel oracle colTys mat vec = true := by
-  induction fuel generalizing colTys mat vec vs with
-  | zero => omega
+    (hNotMat : matchesMatrix mat vs = false)
+    {b : Bool} (hRes : isUseful fuel oracle colTys mat vec = .ok b) :
+    b = true := by
+  induction fuel generalizing colTys mat vec vs b with
+  | zero => simp [isUseful] at hRes
   | succ fuel' ih =>
     cases hWT with
     | nil =>
       cases vec with
       | nil =>
-        unfold isUseful
+        unfold isUseful at hRes
         cases hmat : mat with
-        | nil => rfl
+        | nil => simp [hmat] at hRes; exact hRes
         | cons row0 rest =>
           have hlen0 : row0.length = 0 := hWidth row0 (by rw [hmat]; exact List.Mem.head _)
           cases row0 with
@@ -471,7 +493,7 @@ theorem isUseful_complete
       | cons p prest =>
         simp only [matchesRow, Bool.and_eq_true] at hMatchesVec
         rcases hMatchesVec with ⟨hpMatch, hprestMatch⟩
-        unfold isUseful
+        unfold isUseful at hRes
         cases p with
         | con c pargs =>
           cases hV with
@@ -480,10 +502,6 @@ theorem isUseful_complete
             rcases hpMatch with ⟨hEq, hArgsMatch⟩
             have hEq' : c = vh := beq_iff_eq.mp hEq
             subst hEq'
-            have hFuel' : listValNodes (vargs ++ vs') < fuel' := by
-              rw [listValNodes_append]
-              simp only [listValNodes, MVal.nodes] at hFuel
-              omega
             have hVecOk' : rowArityOk (pargs ++ prest) := rowArityOk_append hVecOk.1.2 hVecOk.2
             have hPargsLen : pargs.length = vargs.length := by rw [hVecOk.1.1, hArgsLen]
             have hMatchesVec' : matchesRow (pargs ++ prest) (vargs ++ vs') = true := by
@@ -495,90 +513,91 @@ theorem isUseful_complete
                 have := (specializeMatrix_sound_iff hMatOk hArgsLen).mp hm
                 rw [hNotMat] at this; cases this
             exact ih (oracle.argTysOf ty c ++ tyRest) (specializeMatrix c mat)
-              (pargs ++ prest) (vargs ++ vs') hFuel' (specializeMatrix_arityOk hMatOk)
+              (pargs ++ prest) (vargs ++ vs') (specializeMatrix_arityOk hMatOk)
               (specializeMatrix_width hMatOk hWidth hArgTysLen) hVecOk'
-              (WellTypedVals.append hArgsWT hVs) hMatchesVec' hNotMat'
+              (WellTypedVals.append hArgsWT hVs) hMatchesVec' hNotMat' hRes
         | wild =>
           cases hcomp : isCompleteSig (oracle.sigOf ty) (headCtors mat) with
           | true =>
-            simp only [hcomp, ↓reduceIte]
+            simp only [hcomp, ↓reduceIte] at hRes
             cases hsig : oracle.sigOf ty with
             | infinite => simp [isCompleteSig, hsig] at hcomp
             | finite all =>
-              simp only [List.any_eq_true]
-              cases hV with
-              | mk _ c vargs hcIn hArgsLen hArgTysLen hArgsWT =>
-                refine ⟨c, hcIn all hsig, ?_⟩
-                have hFuel' : listValNodes (vargs ++ vs') < fuel' := by
-                  rw [listValNodes_append]
-                  simp only [listValNodes, MVal.nodes] at hFuel
-                  omega
-                have hVecOk' : rowArityOk (replicateWild c.arity ++ prest) :=
-                  rowArityOk_append (rowArityOk_replicateWild c.arity) hVecOk.2
-                have hLenW : (replicateWild c.arity).length = vargs.length := by
-                  simp [replicateWild, hArgsLen]
-                have hMatchesVec' : matchesRow (replicateWild c.arity ++ prest) (vargs ++ vs') = true := by
-                  rw [matchesRow_append hLenW, matchesRow_replicateWild hArgsLen, hprestMatch]; rfl
-                have hNotMat' : matchesMatrix (specializeMatrix c mat) (vargs ++ vs') = false := by
-                  cases hm : matchesMatrix (specializeMatrix c mat) (vargs ++ vs') with
-                  | false => rfl
-                  | true =>
-                    have := (specializeMatrix_sound_iff hMatOk hArgsLen).mp hm
-                    rw [hNotMat] at this; cases this
-                exact ih (oracle.argTysOf ty c ++ tyRest) (specializeMatrix c mat)
-                  (replicateWild c.arity ++ prest) (vargs ++ vs') hFuel'
-                  (specializeMatrix_arityOk hMatOk)
-                  (specializeMatrix_width hMatOk hWidth hArgTysLen) hVecOk'
-                  (WellTypedVals.append hArgsWT hVs) hMatchesVec' hNotMat'
+              simp only [hsig] at hRes
+              cases b with
+              | true => rfl
+              | false =>
+                have hallFalse := isUsefulTryAll_false hRes
+                cases hV with
+                | mk _ c vargs hcIn hArgsLen hArgTysLen hArgsWT =>
+                  have hcFalse := hallFalse c (hcIn all hsig)
+                  have hVecOk' : rowArityOk (replicateWild c.arity ++ prest) :=
+                    rowArityOk_append (rowArityOk_replicateWild c.arity) hVecOk.2
+                  have hLenW : (replicateWild c.arity).length = vargs.length := by
+                    simp [replicateWild, hArgsLen]
+                  have hMatchesVec' : matchesRow (replicateWild c.arity ++ prest) (vargs ++ vs') = true := by
+                    rw [matchesRow_append hLenW, matchesRow_replicateWild hArgsLen, hprestMatch]; rfl
+                  have hNotMat' : matchesMatrix (specializeMatrix c mat) (vargs ++ vs') = false := by
+                    cases hm : matchesMatrix (specializeMatrix c mat) (vargs ++ vs') with
+                    | false => rfl
+                    | true =>
+                      have := (specializeMatrix_sound_iff hMatOk hArgsLen).mp hm
+                      rw [hNotMat] at this; cases this
+                  have hTrue := ih (oracle.argTysOf ty c ++ tyRest) (specializeMatrix c mat)
+                    (replicateWild c.arity ++ prest) (vargs ++ vs')
+                    (specializeMatrix_arityOk hMatOk)
+                    (specializeMatrix_width hMatOk hWidth hArgTysLen) hVecOk'
+                    (WellTypedVals.append hArgsWT hVs) hMatchesVec' hNotMat' hcFalse
+                  cases hTrue
           | false =>
-            simp only [hcomp, Bool.false_eq_true, ↓reduceIte]
-            have hFuel' : listValNodes vs' < fuel' := by
-              cases hV with
-              | mk _ _ _ _ _ _ _ =>
-                simp only [listValNodes, MVal.nodes] at hFuel
-                omega
+            simp only [hcomp, Bool.false_eq_true, ↓reduceIte] at hRes
             have hNotMat' : matchesMatrix (defaultMatrix mat) vs' = false := by
               cases hm : matchesMatrix (defaultMatrix mat) vs' with
               | false => rfl
               | true =>
                 have := defaultMatrix_sound (v := v) hm
                 rw [hNotMat] at this; cases this
-            exact ih tyRest (defaultMatrix mat) prest vs' hFuel'
+            exact ih tyRest (defaultMatrix mat) prest vs'
               (defaultMatrix_arityOk hMatOk) (defaultMatrix_width hWidth)
-              hVecOk.2 hVs hprestMatch hNotMat'
+              hVecOk.2 hVs hprestMatch hNotMat' hRes
 
 private theorem checkRows_ok_implies_findMissing_none
     {oracle : MarangetOracle} {scrutTy : MColTy} {idx : Nat}
     {seen : List (List MPat)} {pats : List MPat}
     (h : checkPatterns.checkRows oracle scrutTy idx seen pats = .ok) :
-    findMissing 256 oracle [scrutTy] (seen ++ pats.map (fun p => [p])) = none := by
+    findMissing 256 oracle [scrutTy] (seen ++ pats.map (fun p => [p])) = .ok none := by
   induction pats generalizing idx seen with
   | nil =>
     unfold checkPatterns.checkRows at h
     simp only [List.map_nil, List.append_nil]
     cases hf : findMissing 256 oracle [scrutTy] seen with
-    | none => rfl
-    | some wit =>
-      cases wit <;> simp [hf] at h
+    | error msg => simp [hf] at h
+    | ok opt =>
+      cases opt with
+      | none => rfl
+      | some wit => cases wit <;> simp [hf] at h
   | cons p rest ih =>
     unfold checkPatterns.checkRows at h
     cases hu : isUseful 256 oracle [scrutTy] seen [p] with
-    | false => simp [hu] at h
-    | true =>
-      simp only [hu, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-      have hih := ih h
-      simpa [List.append_assoc] using hih
+    | error msg => simp [hu] at h
+    | ok b =>
+      cases b with
+      | false => simp [hu] at h
+      | true =>
+        simp only [hu] at h
+        have hih := ih h
+        simpa [List.append_assoc] using hih
 
-/-- **Top-Level `checkPatterns` Exhaustiveness Corollary:**
-    Whenever `checkPatterns oracle scrutTy pats = .ok`, every well-typed ground value `v`
-    of size `< 256` matches at least one pattern `p ∈ pats`. -/
+/-- **Unconditional Top-Level `checkPatterns` Exhaustiveness Theorem:**
+    Whenever `checkPatterns oracle scrutTy pats = .ok`, **EVERY** well-typed ground value `v`
+    (of arbitrary size/depth — NO `v.nodes < 256` ceiling!) matches at least one pattern `p ∈ pats`. -/
 theorem checkPatterns_ok_exhaustive
     {oracle : MarangetOracle} {scrutTy : MColTy} {pats : List MPat}
     (hPatsOk : ∀ p ∈ pats, patArityOk p)
     (hOk : checkPatterns oracle scrutTy pats = .ok) :
-    ∀ v, WellTypedVal oracle scrutTy v → v.nodes < 256 →
+    ∀ v, WellTypedVal oracle scrutTy v →
       ∃ p ∈ pats, matchesPat p v = true := by
-  have hNone : findMissing 256 oracle [scrutTy] (pats.map (fun p => [p])) = none := by
+  have hNone : findMissing 256 oracle [scrutTy] (pats.map (fun p => [p])) = .ok none := by
     have := checkRows_ok_implies_findMissing_none hOk
     simpa using this
   have hMatOk : matArityOk (pats.map (fun p => [p])) := by
@@ -589,17 +608,25 @@ theorem checkPatterns_ok_exhaustive
     intro row hmem
     rcases List.mem_map.mp hmem with ⟨p, _, rfl⟩
     rfl
-  intro v hV hSize
-  have hFuel : listValNodes [v] < 256 := by
-    simpa [listValNodes] using hSize
+  intro v hV
   have hWT : WellTypedVals oracle [scrutTy] [v] :=
     WellTypedVals.cons hV WellTypedVals.nil
   have hMatch := findMissing_none_implies_exhaustive 256 oracle [scrutTy]
-    (pats.map (fun p => [p])) [v] hFuel hMatOk hWidth hWT hNone
+    (pats.map (fun p => [p])) [v] hMatOk hWidth hWT hNone
   unfold matchesMatrix at hMatch
   simp only [List.any_eq_true, List.mem_map] at hMatch
   rcases hMatch with ⟨row, ⟨p, hpIn, rfl⟩, hrowMatch⟩
   simp only [matchesRow, Bool.and_true] at hrowMatch
   exact ⟨p, hpIn, hrowMatch⟩
+
+theorem findMissing_fuel_zero_err (oracle : MarangetOracle) (colTys : List MColTy)
+    (mat : List (List MPat)) :
+    ∃ msg, findMissing 0 oracle colTys mat = .error msg :=
+  ⟨"pattern exhaustiveness check depth exceeded", by simp [findMissing]⟩
+
+theorem isUseful_fuel_zero_err (oracle : MarangetOracle) (colTys : List MColTy)
+    (mat : List (List MPat)) (vec : List MPat) :
+    ∃ msg, isUseful 0 oracle colTys mat vec = .error msg :=
+  ⟨"pattern redundancy check depth exceeded", by simp [isUseful]⟩
 
 end Xylem.Core

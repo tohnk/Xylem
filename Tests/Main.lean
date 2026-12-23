@@ -644,6 +644,89 @@ private def testRejections : IO Unit := do
     "core module M exposing (main)\n\nrecord BadR = { f : BadR -> Int }\n\nmain : Int\nmain = 0\n"
     "violates strict positivity"
 
+  -- === Milestone 5 Audit Batch 2 Rejections (Ownership, Lifetimes, TypeCheck, ModuleGraph) ===
+  assertReject "m5_own_closure_captures_borrow_uaf"
+    "core module M exposing (main)\n\nmain : Int\nmain =\n  let s = \"hi\"\n      r = &s\n      f = \\_n -> String.length r\n      t = String.append s \"!\"\n  in f 0 + String.length &t\n"
+    "while borrow `f` is still live"
+
+  assertReject "m5_own_closure_returns_borrow_uaf"
+    "core module M exposing (main)\n\nmain : Int\nmain =\n  let s = \"hi\"\n      r0 = &s\n      f = \\_n -> r0\n      r = f 0\n      t = String.append s \"!\"\n  in String.length r + String.length &t\n"
+    "while borrow `r` is still live"
+
+  assertReject "m5_own_return_borrow_capturing_closure"
+    "core module M exposing (main)\n\nmakeBad : &'a String -> (Int -> Int)\nmakeBad s = \\_n -> String.length s\n\nmain : Int\nmain =\n  let s = \"hi\"\n      f = makeBad &s\n  in f 0\n"
+    "does not match declared return lifetime"
+
+  assertReject "m5_own_non_place_borrow_drops_inner_origin"
+    "core module M exposing (main)\n\nrecord View 'a = { text : &'a String, tag : Int }\n\nmain : Int\nmain =\n  let s = \"hi\"\n      v = &(View { text = &s, tag = 0 })\n      t = String.append s \"!\"\n  in String.length v.text + String.length &t\n"
+    "while borrow `v` is still live"
+
+  assertReject "m5_own_copy_view_preserves_borrow_origin"
+    "core module M exposing (main)\n\nrecord View 'a = { text : &'a String, tag : Int }\n\nmain : Int\nmain =\n  let s = \"hi\"\n      v = View { text = &s, tag = 0 }\n      v2 = copy v\n      t = String.append s \"!\"\n  in String.length v2.text + String.length &t\n"
+    "while borrow `v2` is still live"
+
+  assertReject "m5_own_array_of_views_move_while_borrowed"
+    "core module M exposing (main)\n\nrecord View 'a = { text : &'a String, tag : Int }\n\nmain : Int\nmain =\n  let s = \"hi\"\n      arr = [View { text = &s, tag = 0 }]\n      r = Array.get &arr 0\n      arr2 = Array.push arr (View { text = &s, tag = 1 })\n  in String.length r.text + Array.length &arr2\n"
+    "while borrow `r` is still live"
+
+  assertReject "m5_own_linear_record_field_extract_leaks_sibling"
+    "core module M exposing (main)\n\nlinear data Tx = Tx Int\nlinear record LBox = { name : String, tx : Tx }\n\nmain : Int\nmain =\n  let b = LBox { name = \"a\", tx = Tx 1 }\n      n = b.name\n  in String.length &n\n"
+    "sibling field `tx` is linear"
+
+  assertReject "m5_own_linear_record_rvalue_copy_field_leaks_sibling"
+    "core module M exposing (main)\n\nlinear data Tx = Tx Int\nlinear record LBox = { id : Int, tx : Tx }\n\nmain : Int\nmain = (LBox { id = 1, tx = Tx 2 }).id\n"
+    "sibling field `tx` is linear"
+
+  assertReject "m5_tc_record_update_linear_field_rejected"
+    "core module M exposing (main)\n\nlinear data Tx = Tx Int\nlinear record LBox = { id : Int, tx : Tx }\n\nmain : Int\nmain =\n  let b = LBox { id = 1, tx = Tx 2 }\n      b2 = { b | tx = Tx 3 }\n      LBox { id, tx = Tx n } = b2\n  in id + n\n"
+    "cannot overwrite linear field"
+
+  assertReject "m5_tc_record_update_through_borrowed_field"
+    "core module M exposing (main)\n\nrecord Inner = { n : Int }\nrecord Outer 'a = { inner : &'a Inner }\n\nmain : Int\nmain =\n  let i = Inner { n = 1 }\n      o = Outer { inner = &i }\n      o2 = { o | inner.n = 2 }\n  in o2.inner.n\n"
+    "through a read-only borrow"
+
+  assertReject "m5_tc_forward_eq_vars_propagation"
+    "core module M exposing (main)\n\ncaller : a -> a -> Bool\ncaller x y = eqLater x y\n\neqLater : b -> b -> Bool\neqLater u v = u == v\n\nmain : Bool\nmain = caller (\\x -> x + 1) (\\y -> y + 1)\n"
+    "function types do not satisfy `Eq`"
+
+  assertReject "m5_tc_undeclared_return_lifetime"
+    "core module M exposing (main)\n\nbad : Int -> &'a String\nbad _n = &\"hi\"\n\nmain : Int\nmain = 0\n"
+    "undeclared return lifetime"
+
+  assertReject "m5_tc_undeclared_data_con_lifetime"
+    "core module M exposing (main)\n\nrecord View 'a = { text : &'a String }\ndata Bad = Bad (View 'z)\n\nmain : Int\nmain = 0\n"
+    "undeclared lifetime `'z`"
+
+  assertReject "m5_tc_io_cap_in_core_data_rejected"
+    "core module M exposing (main)\n\nlinear data Leak = Leak Console\n\nmain : Int\nmain = 0\n"
+    "only permitted in `shell` modules"
+
+  assertRejectModules "m5_tc_import_alias_shadows_builtin"
+    [ ("Helper.xy", "core module Helper exposing (one)\none : Int\none = 1\n")
+    , ("App.xy", "core module App exposing (main)\nimport Helper as Int\nmain : Int\nmain = Int.one\n")
+    ]
+    "cannot shadow built-in module `Int`"
+
+  assertReject "m5_tc_overlapping_record_update_paths"
+    "core module M exposing (main)\n\nrecord Inner = { x : Int }\nrecord Outer = { inner : Inner }\n\nmain : Int\nmain =\n  let o = Outer { inner = Inner { x = 1 } }\n      o2 = { o | inner = Inner { x = 2 }, inner.x = 3 }\n  in o2.inner.x\n"
+    "overlapping record update path"
+
+  assertReject "m5_tc_duplicate_type_param"
+    "core module M exposing (main)\n\ndata Dup a a = Dup a\n\nmain : Int\nmain = 0\n"
+    "duplicate type parameter"
+
+  assertReject "m5_ffi_invalid_csymbol_injection"
+    "ffi module Native exposing (bad)\n\nforeign bad \"foo() ; bar\" : Int -> Int\n"
+    "invalid or reserved C symbol"
+
+  assertReject "m5_ffi_reserved_csymbol_system"
+    "ffi module Native exposing (bad)\n\nforeign bad \"system\" : &String -> Int\n"
+    "invalid or reserved C symbol"
+
+  assertReject "m5_ffi_zero_arg_rejected"
+    "ffi module Native exposing (bad)\n\nforeign bad \"my_c_val\" : Int\n"
+    "must have a function type"
+
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
   runDifferentialCase tc "arith_basic"
@@ -1093,6 +1176,18 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   runDifferentialCase tc "m3_main_returns_string"
     "core module HelloStr exposing (main)\n\nmain : String\nmain = String.append \"Xylem \" (String.fromInt 3)\n"
     (.ok (.string "Xylem 3"))
+
+  -- M5 Batch 2: `&'a Copy -> &'a Copy` identity (`C1-1-13`) & injective `A.B` vs `A_B` modules (`SEAM-1-2a`)
+  runDifferentialCase tc "m5_b2_borrow_copy_identity"
+    "core module BorrowCopyId exposing (main)\n\nidRef : &'a Int -> &'a Int\nidRef x = x\n\nmain : Int\nmain =\n  let n = 42\n  in copy (idRef &n)\n"
+    (.ok (.int 42))
+
+  runDifferentialModules tc "m5_b2_injective_module_qualify"
+    [ ("AB_dot.xy", "core module A.B exposing (val)\n\nval : Int\nval = 10\n")
+    , ("AB_us.xy", "core module A_B exposing (val)\n\nval : Int\nval = 32\n")
+    , ("App.xy", "core module App exposing (main)\nimport A.B as DotMod\nimport A_B as UsMod\n\nmain : Int\nmain = DotMod.val + UsMod.val\n")
+    ]
+    (.ok (.int 42))
 
   -- === Runtime Trap Differential Suite (Int + Float + Byte + Array/Arena/String OOB) ===
   runDifferentialCase tc "trap_add_overflow"

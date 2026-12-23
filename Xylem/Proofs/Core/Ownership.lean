@@ -345,4 +345,9 @@ theorem checkExprBorrowed_localVar_requires_live {fuel : Nat} {ctx : OwnCtx} {en
   | live => rfl
   | moved msp => simp [hst] at h
 
+/-- **Fail-Closed Borrow Depth:** `checkExprBorrowed` never silently returns empty origins on fuel=0. -/
+theorem checkExprBorrowed_fuel_zero_err (ctx : OwnCtx) (env : OwnEnv) (e : TExpr) :
+    ∃ err, checkExprBorrowed 0 ctx env e = .error err :=
+  ⟨_, rfl⟩
+
 end Xylem.Core

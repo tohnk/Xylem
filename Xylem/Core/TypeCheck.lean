@@ -430,35 +430,38 @@ def TypeEnv.findCtor (env : TypeEnv) (ctorName : String) : Option (AdtInfo × Ct
     | some ci => some (a, ci)
     | none => none
 
-/-- Classify a resolved type as `.copy`, `.affine`, or `.linear` (SPEC.md Section 4.3 & 4.5). -/
+/-- Classify a resolved type as `.copy`, `.affine`, or `.linear` (SPEC.md Section 4.3 & 4.5).
+    Tracks visited ADTs for recursion and fails CLOSED to `.linear` on fuel exhaustion so a
+    deeply nested linear type can NEVER be silently downgraded to `.affine`! -/
 def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : InferTy) :
     OwnershipKind :=
-  let rec go (fuel : Nat) (ty : InferTy) : OwnershipKind :=
+  let rec go (fuel : Nat) (visited : List String) (ty : InferTy) : OwnershipKind :=
     match fuel with
-    | 0 => .affine
+    | 0 => .linear
     | fuel' + 1 =>
       match applySubst s ty with
       | .int | .byte | .float | .bool | .char | .unit | .borrow _ _ => .copy
       | .console | .file => .linear
       | .string => .affine
       | .array e | .arena e =>
-        match go fuel' e with
+        match go fuel' visited e with
         | .linear => .linear
         | _ => .affine
       | .tVar id =>
         if linearVars.contains id then .linear else .affine
       | .fn _ _ => .affine
       | .tuple es =>
-        let ks := es.map (go fuel')
+        let ks := es.map (go fuel' visited)
         if ks.contains .linear then .linear
         else if ks.contains .affine then .affine
         else .copy
       | .con name _ args =>
-        let argKs := args.map (go fuel')
+        let argKs := args.map (go fuel' visited)
         match tenv.findAdt name with
         | some adt =>
           if adt.isLinear || argKs.contains .linear then .linear
           else if adt.ctors.all (fun c => c.fieldTys.isEmpty) then .copy
+          else if visited.contains name then .affine
           else
             match adt.ctors with
             | [single] =>
@@ -466,7 +469,7 @@ def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : 
               | [innerF] =>
                 let mapping := adt.typeParams.zip args
                 let instInner := substVars mapping innerF
-                go fuel' instInner
+                go fuel' (name :: visited) instInner
               | _ => .affine
             | _ => .affine
         | none =>
@@ -475,7 +478,7 @@ def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : 
             if rinfo.isLinear || argKs.contains .linear then .linear
             else .affine -- All records require explicit `copy` in v1 (SPEC.md Section 4.3)!
           | none => .affine
-  go 32 t
+  go 128 [] t
 
 def preludeTypeEnv : TypeEnv :=
   let ordering : AdtInfo :=
@@ -601,9 +604,9 @@ private def collectTyExprVars (te : TyExpr) : List (String × Bool) :=
 private def countElidedBorrows (te : TyExpr) : List (Option String) :=
   let rec go : TyExpr -> List (Option String)
     | .borrow lt inner _ => lt :: go inner
-    | .con _ _ args _ => args.foldl (fun a e => a ++ go e) []
+    | .con _ lts args _ => lts.map some ++ args.foldl (fun a e => a ++ go e) []
     | .tuple es _ => es.foldl (fun a e => a ++ go e) []
-    | .arrow a b _ => go a ++ go b
+    | .arrow _ _ _ => [] -- Nested function types have independent lifetime elision scopes
     | .paren inner _ => go inner
     | .unit _ | .var _ _ _ => []
   go te
@@ -611,14 +614,15 @@ private def countElidedBorrows (te : TyExpr) : List (Option String) :=
 private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option String)
     (tvMap : List (String × Nat)) (allowedLifetimes : Option (List String))
     (defaultReturnLt? : Option String) (t : TyExpr) : Except TypeError InferTy := do
-  let rec go (fuel : Nat) (elidIdx : Nat) (retLt? : Option String) (isReturnPos : Bool) (te : TyExpr) :
+  let rec go (fuel : Nat) (elidIdx : Nat) (retLt? : Option String) (isReturnPos : Bool)
+      (inScopeLts : List String) (te : TyExpr) :
       Except TypeError (InferTy × Nat) := do
     match fuel with
     | 0 => throw { span := te.span, message := "type expression nesting too deep" }
     | fuel' + 1 =>
       match te with
       | .unit _ => return (.unit, elidIdx)
-      | .paren inner _ => go fuel' elidIdx retLt? isReturnPos inner
+      | .paren inner _ => go fuel' elidIdx retLt? isReturnPos inScopeLts inner
       | .var name _ sp =>
         match tvMap.find? (fun (n, _) => n == name) with
         | some (_, id) => return (.tVar id, elidIdx)
@@ -632,7 +636,10 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
               if !allowed.contains lt then
                 throw { span := sp, message := s!"undeclared lifetime `'{lt}` in type declaration" }
               pure (lt, elidIdx)
-            | none => pure (lt, elidIdx)
+            | none =>
+              if isReturnPos && !inScopeLts.contains lt then
+                throw { span := sp, message := s!"undeclared return lifetime `'{lt}` (must appear in a parameter type)" }
+              pure (lt, elidIdx)
           | none =>
             match allowedLifetimes with
             | some _ =>
@@ -645,13 +652,13 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
                   throw { span := sp, message := "ambiguous or missing lifetime on returned borrow (annotate explicitly with `&'a`)" }
               else
                 pure (s!"_elid{elidIdx}", elidIdx + 1)
-        let (cInner, nextIdx2) <- go fuel' nextIdx retLt? isReturnPos inner
+        let (cInner, nextIdx2) <- go fuel' nextIdx retLt? isReturnPos inScopeLts inner
         return (.borrow resolvedLt cInner, nextIdx2)
       | .tuple es _ =>
         let mut idx := elidIdx
         let mut out : List InferTy := []
         for e in es do
-          let (ce, idx') <- go fuel' idx retLt? isReturnPos e
+          let (ce, idx') <- go fuel' idx retLt? isReturnPos inScopeLts e
           out := out ++ [ce]
           idx := idx'
         return (.tuple out, idx)
@@ -665,12 +672,12 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
       | .con "Console" [] [] _ => return (.console, elidIdx)
       | .con "File" [] [] _ => return (.file, elidIdx)
       | .con "Array" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos elem
+        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
         return (.array ce, idx')
       | .con "Array" _ args sp =>
         throw { span := sp, message := s!"`Array` expects 1 type argument, got {args.length}" }
       | .con "Arena" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos elem
+        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
         return (.arena ce, idx')
       | .con "Arena" _ args sp =>
         throw { span := sp, message := s!"`Arena` expects 1 type argument, got {args.length}" }
@@ -690,10 +697,18 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
             throw { span := sp, message := s!"type `{name}` expects {expLts} lifetime parameter(s), got {lts.length}" }
           if args.length != expArgs then
             throw { span := sp, message := s!"type `{name}` expects {expArgs} type argument(s), got {args.length}" }
+          for lt in lts do
+            match allowedLifetimes with
+            | some allowed =>
+              if !allowed.contains lt then
+                throw { span := sp, message := s!"undeclared lifetime `'{lt}` in type declaration" }
+            | none =>
+              if isReturnPos && !inScopeLts.contains lt then
+                throw { span := sp, message := s!"undeclared return lifetime `'{lt}` (must appear in a parameter type)" }
           let mut idx := elidIdx
           let mut cargs : List InferTy := []
           for a in args do
-            let (ca, idx') <- go fuel' idx retLt? isReturnPos a
+            let (ca, idx') <- go fuel' idx retLt? isReturnPos inScopeLts a
             cargs := cargs ++ [ca]
             idx := idx'
           return (.con canonName lts cargs, idx)
@@ -710,6 +725,7 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
         let (restPs, retTe) := collectChain 64 b
         let paramTes := a :: restPs
         let inputBorrows := paramTes.foldl (fun acc p => acc ++ countElidedBorrows p) []
+        let ownExplicitLts := inputBorrows.filterMap id
         let retHasElided := (countElidedBorrows retTe).any Option.isNone
         let singleInputLt? : Option String :=
           match inputBorrows with
@@ -721,13 +737,20 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
         let mut idx := elidIdx
         let mut cParams : List InferTy := []
         for p in paramTes do
-          let (cp, idx') <- go fuel' idx none false p
+          let (cp, idx') <- go fuel' idx none false (inScopeLts ++ ownExplicitLts) p
           cParams := cParams ++ [cp]
           idx := idx'
         let nextRetLt? := if retHasElided then singleInputLt? else retLt?
-        let (cRet, idxEnd) <- go fuel' idx nextRetLt? true retTe
+        let (cRet, idxEnd) <- go fuel' idx nextRetLt? true (inScopeLts ++ ownExplicitLts) retTe
         return (.fn cParams cRet, idxEnd)
-  let (res, _) <- go 128 0 defaultReturnLt? (defaultReturnLt?.isSome) t
+  let initIsRet :=
+    match allowedLifetimes with
+    | some _ => false
+    | none =>
+      match t with
+      | .arrow _ _ _ => false
+      | _ => true
+  let (res, _) <- go 128 0 defaultReturnLt? initIsRet [] t
   return res
 
 private structure HoleRecord where
@@ -767,6 +790,19 @@ private structure TCState where
   holes : List HoleRecord
   eqChecks : List EqConstraint
   affineChecks : List AffineKindConstraint
+  pendingCallInsts : List (String × String × List InferTy × Span) := []
+
+/-- Peel ALL outer `.borrow` layers from a resolved `InferTy`, returning the outermost lifetime
+    (if any) and the underlying non-borrow type. -/
+private def peelBorrows (fuel : Nat) (s : Subst) (t : InferTy) : Option String × InferTy :=
+  match fuel with
+  | 0 => (none, applySubst s t)
+  | fuel' + 1 =>
+    match applySubst s t with
+    | .borrow lt inner =>
+      let (innerLt?, base) := peelBorrows fuel' s inner
+      (some (innerLt?.getD lt), base)
+    | other => (none, other)
 
 private def freshTyVar (st : TCState) : InferTy × TCState :=
   (.tVar st.nextVar, { st with nextVar := st.nextVar + 1 })
@@ -894,27 +930,26 @@ private def borrowProjTy (tenv : TypeEnv) (linearVars : List Nat) (s : Subst)
     | .copy => fieldTy
     | .affine | .linear => .borrow lt fieldTy
 
+private def markImportUsed (modName : String) (st : TCState) : TCState :=
+  if st.usedImports.contains modName then st else { st with usedImports := modName :: st.usedImports }
+
 private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Option (AdtInfo × CtorInfo))
-    (recLookup : String -> Option RecordInfo) (irrefutableOnly : Bool)
-    (borrowLt? : Option String) (pat : Pat) (expectedTy : InferTy) (st : TCState) :
+    (recLookup : String -> Option RecordInfo) (exposedImportByName : List (String × String))
+    (irrefutableOnly : Bool) (borrowLt? : Option String) (pat : Pat) (expectedTy : InferTy) (st : TCState) :
     Except TypeError ((TPat × List LocalBinding) × TCState) := do
   match fuel with
   | 0 => throw { span := pat.span, message := "pattern nesting too deep" }
   | fuel' + 1 =>
-    -- If matching through a borrow `&'lt inner`, unwrap inner type for structural matching!
-    let (effLt?, matchTy) :=
-      match applySubst st.subst expectedTy with
-      | .borrow lt inner => (some lt, inner)
-      | other => (borrowLt?, other)
+    -- If matching through one or more borrows `&'lt ... inner`, unwrap inner type for structural matching!
+    let (peeledLt?, matchTy) := peelBorrows 32 st.subst expectedTy
+    let effLt? := match peeledLt? with | some lt => some lt | none => borrowLt?
     match pat with
     | .wild sp => return ((.wild expectedTy sp, []), st)
     | .var name sp =>
-      let bindTy :=
-        match effLt? with
-        | some lt => borrowProjTy tenv st.linearRigidVars st.subst (some lt) matchTy
-        | none => expectedTy
-      let (b, st1) := freshBind name bindTy sp st
-      return ((.var name bindTy sp, [b]), st1)
+      -- Direct variable binding preserves `expectedTy` verbatim (never strips `&'a Copy` to `Copy`!).
+      -- Sub-pattern projections (`.tuple`, `.ctor`, `.record`) apply `borrowProjTy` to their fields.
+      let (b, st1) := freshBind name expectedTy sp st
+      return ((.var name expectedTy sp, [b]), st1)
     | .unitLit sp =>
       let s' <- unify st.rigidVars sp matchTy .unit st.subst
       return ((.unitLit sp, []), { st with subst := s' })
@@ -941,12 +976,16 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
       let mut binds : List LocalBinding := []
       for (ep, ety) in elems.zip elemTys do
         let subExp := borrowProjTy tenv curSt.linearRigidVars curSt.subst effLt? ety
-        let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup irrefutableOnly effLt? ep subExp curSt
+        let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup exposedImportByName irrefutableOnly effLt? ep subExp curSt
         curSt := stNext
         tpats := tpats ++ [tp]
         binds := bs ++ binds
       return ((.tuple tpats (.tuple elemTys) sp, binds), curSt)
     | .ctor cname args sp =>
+      let stM :=
+        match exposedImportByName.find? (fun (n, _) => n == cname) with
+        | some (_, mn) => markImportUsed mn st
+        | none => st
       match ctorLookup cname with
       | none => throw { span := sp, message := s!"unknown constructor `{cname}` (or its type is exported opaquely)" }
       | some (adt, cinfo) =>
@@ -956,7 +995,7 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
           throw { span := sp, message := s!"refutable constructor pattern `{cname}` (type `{adt.displayName}` has {adt.ctors.length} constructors) is not allowed in `let`, function, or lambda parameter; use exhaustive `case`" }
         if args.length != cinfo.fieldTys.length then
           throw { span := sp, message := s!"constructor `{cname}` expects {cinfo.fieldTys.length} field(s), got {args.length}" }
-        let (instArgs, st1) := freshTyVars cinfo.typeParams.length st
+        let (instArgs, st1) := freshTyVars cinfo.typeParams.length stM
         let mapping := cinfo.typeParams.zip instArgs
         let resTy := InferTy.con cinfo.typeName cinfo.lifetimeParams instArgs
         let s' <- unify st1.rigidVars sp matchTy resTy st1.subst
@@ -966,18 +1005,22 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
         for (ap, fty) in args.zip cinfo.fieldTys do
           let instFty := substVars mapping fty
           let subExp := borrowProjTy tenv curSt.linearRigidVars curSt.subst effLt? instFty
-          let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup irrefutableOnly effLt? ap subExp curSt
+          let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup exposedImportByName irrefutableOnly effLt? ap subExp curSt
           curSt := stNext
           tpats := tpats ++ [tp]
           binds := bs ++ binds
         return ((.ctor cname cinfo.typeName instArgs tpats resTy sp, binds), curSt)
     | .record tname fields hasRest sp =>
+      let stM :=
+        match exposedImportByName.find? (fun (n, _) => n == tname) with
+        | some (_, mn) => markImportUsed mn st
+        | none => st
       match recLookup tname with
       | none => throw { span := sp, message := s!"unknown record type `{tname}` (or it is exported opaquely)" }
       | some rinfo =>
         if rinfo.isOpaqueExternal then
           throw { span := sp, message := s!"cannot destructure opaque record `{rinfo.displayName}`" }
-        let (instArgs, st1) := freshTyVars rinfo.typeParams.length st
+        let (instArgs, st1) := freshTyVars rinfo.typeParams.length stM
         let mapping := rinfo.typeParams.zip instArgs
         let resTy := InferTy.con rinfo.name rinfo.lifetimeParams instArgs
         let s' <- unify st1.rigidVars sp matchTy resTy st1.subst
@@ -997,7 +1040,7 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
             | some (_, fty) =>
               let instFty := substVars mapping fty
               let subExp := borrowProjTy tenv curSt.linearRigidVars curSt.subst effLt? instFty
-              let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup irrefutableOnly effLt? fpat subExp curSt
+              let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup exposedImportByName irrefutableOnly effLt? fpat subExp curSt
               curSt := stNext
               tfields := tfields ++ [(fname, idx, tp)]
               binds := bs ++ binds
@@ -1008,11 +1051,13 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
             if !hasRest then
               throw { span := sp, message := s!"record pattern `{tname}` is missing field `{rfName}` (list it explicitly or add `, ..`)" }
             else
-              -- Reject `..` if an omitted field is `linear` (unless matching through a borrow)!
+              -- Reject `..` if an omitted field is `linear` (unless matching through a borrow),
+              -- AND record deferred `affineChecks` for late unification (`a := File`)!
               if effLt?.isNone then
                 let instFty := substVars mapping rfTy
                 if classifyOwnership tenv curSt.linearRigidVars curSt.subst instFty == .linear then
                   throw { span := sp, message := s!"cannot ignore linear field `{rfName}` with `..` in record pattern `{tname}`" }
+                curSt := { curSt with affineChecks := { ty := instFty, span := sp } :: curSt.affineChecks }
               omittedIndices := omittedIndices ++ [idx]
           idx := idx + 1
         return ((.record rinfo.name instArgs tfields omittedIndices resTy sp, binds), curSt)
@@ -1041,28 +1086,33 @@ private def inferToMColTy (fuel : Nat) (s : Subst) (t : InferTy) : MColTy :=
     | .con n _ args => .nominal n (args.map (inferToMColTy fuel' s))
     | .string | .array _ | .arena _ | .console | .file | .fn _ _ | .tVar _ => .other
 
-private def tpatToMPat (fuel : Nat) (tenv : TypeEnv) (p : TPat) : MPat :=
+private def tpatToMPat (fuel : Nat) (tenv : TypeEnv) (sp : Span) (p : TPat) :
+    Except TypeError MPat :=
   match fuel with
-  | 0 => .wild
+  | 0 => .error { span := sp, message := "pattern exhaustiveness lowering depth exceeded" }
   | fuel' + 1 =>
     match p with
-    | .wild _ _ | .var _ _ _ => .wild
-    | .boolLit b _ => .con (.boolLit b) []
-    | .intLit n _ => .con (.intLit n) []
-    | .charLit c _ => .con (.charLit c) []
-    | .unitLit _ => .con .unitLit []
-    | .tuple es _ _ => .con (.tuple es.length) (es.map (tpatToMPat fuel' tenv))
-    | .ctor cname _ _ args _ _ => .con (.adtCtor cname args.length) (args.map (tpatToMPat fuel' tenv))
-    | .record tname _ fields _ _ _ =>
+    | .wild _ _ | .var _ _ _ => .ok .wild
+    | .boolLit b _ => .ok (.con (.boolLit b) [])
+    | .intLit n _ => .ok (.con (.intLit n) [])
+    | .charLit c _ => .ok (.con (.charLit c) [])
+    | .unitLit _ => .ok (.con .unitLit [])
+    | .tuple es _ _ => do
+      let ms <- es.mapM (tpatToMPat fuel' tenv sp)
+      .ok (.con (.tuple es.length) ms)
+    | .ctor cname _ _ args _ _ => do
+      let ms <- args.mapM (tpatToMPat fuel' tenv sp)
+      .ok (.con (.adtCtor cname args.length) ms)
+    | .record tname _ fields _ _ psp =>
       match tenv.findRecord tname with
-      | none => .wild
-      | some rinfo =>
+      | none => .error { span := psp, message := s!"internal error: unknown record `{tname}` during exhaustiveness check" }
+      | some rinfo => do
         let fnames := rinfo.fields.map Prod.fst
-        let orderedArgs := fnames.map fun fn =>
+        let orderedArgs <- fnames.mapM fun fn =>
           match fields.find? (fun (n, _, _) => n == fn) with
-          | some (_, _, subP) => tpatToMPat fuel' tenv subP
-          | none => .wild
-        .con (.recordCtor rinfo.displayName fnames) orderedArgs
+          | some (_, _, subP) => tpatToMPat fuel' tenv psp subP
+          | none => .ok .wild
+        .ok (.con (.recordCtor rinfo.displayName fnames) orderedArgs)
 
 private def substInferToMCol (paramMap : List (Nat × MColTy)) : InferTy -> MColTy
   | .tVar id =>
@@ -1137,10 +1187,8 @@ private def collectAppSpine : Expr -> List Expr -> Expr × List Expr
 private def resolveRecordField (tenv : TypeEnv) (linearVars : List Nat) (sp : Span)
     (targetTy : InferTy) (fieldName : String) (s : Subst) :
     Except TypeError (Bool × ResolvedFieldStep) := do
-  let (viaBorrow, borrowLt?, unwrapped) :=
-    match applySubst s targetTy with
-    | .borrow lt inner => (true, some lt, inner)
-    | other => (false, none, other)
+  let (borrowLt?, unwrapped) := peelBorrows 32 s targetTy
+  let viaBorrow := borrowLt?.isSome
   match unwrapped with
   | .con rname _ rargs =>
     match tenv.findRecord rname with
@@ -1169,6 +1217,7 @@ private def resolveRecordField (tenv : TypeEnv) (linearVars : List Nat) (sp : Sp
 
 private structure ResolveCtx where
   curLayer : Layer
+  curFnName : String
   tenv : TypeEnv
   tops : List (String × String × Scheme)
   imports : List ImportScope
@@ -1176,9 +1225,6 @@ private structure ResolveCtx where
   recLookup : String -> Option RecordInfo
   typeLookup : String -> Option String
   exposedImportByName : List (String × String) -- surface item -> imported moduleName (for used-import tracking)
-
-private def markImportUsed (modName : String) (st : TCState) : TCState :=
-  if st.usedImports.contains modName then st else { st with usedImports := modName :: st.usedImports }
 
 private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
     (locals : List LocalBinding) (e : Expr) (st : TCState) :
@@ -1210,14 +1256,17 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             | some (_, mn) => markImportUsed mn st
             | none => st
           let ((instTy, instArgs), st1) := instantiateScheme sp sc stM
+          let st2 :=
+            if sc.isForeign || instArgs.isEmpty then st1
+            else { st1 with pendingCallInsts := (ctx.curFnName, canonName, instArgs, sp) :: st1.pendingCallInsts }
           if sc.isForeign then
-            return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st1)
+            return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st2)
           else
             match instTy with
             | .fn _ _ =>
-              return ((.topRef canonName instArgs instTy sp, instTy), st1)
+              return ((.topRef canonName instArgs instTy sp, instTy), st2)
             | _ =>
-              return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st1)
+              return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st2)
         | none =>
           throw { span := sp, message := s!"unbound identifier `{name}`" }
     | .qualVar modName member sp =>
@@ -1248,35 +1297,46 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
           let ((instTy, instArgs), st1) := instantiateScheme sp sc st
           return ((.builtinRef op instArgs instTy sp, instTy), st1)
         | none =>
-          -- 3. Check `Type.compare` for `deriving (Ord)` types
+          -- 3. Check `Type.compare` for `deriving (Ord)` on visible local/exposed/prelude types ONLY
           if member == "compare" then
             let ordTy := InferTy.con "Ordering" [] []
-            let canonT := match ctx.typeLookup modName with | some c => c | none => modName
-            match ctx.tenv.findAdt canonT with
-            | some adt =>
-              if !adt.hasOrd then
-                throw { span := sp, message := s!"`{modName}` does not derive `Ord` (add `deriving (Ord)` to generate `{modName}.compare`)" }
-              let (instArgs, st1) := freshTyVars adt.typeParams.length st
-              let t := InferTy.con adt.name adt.lifetimeParams instArgs
-              let isCopy := classifyOwnership ctx.tenv st1.linearRigidVars st1.subst t == .copy
-              let cmpTy :=
-                if isCopy then InferTy.fn [t, t] ordTy
-                else InferTy.fn [.borrow "_elid0" t, .borrow "_elid1" t] ordTy
-              return ((.derivedCompareRef adt.name instArgs cmpTy sp, cmpTy), st1)
-            | none =>
-              match ctx.tenv.findRecord canonT with
-              | some recInfo =>
-                if !recInfo.hasOrd then
+            let canonT? : Option String :=
+              match ctx.typeLookup modName with
+              | some c => some c
+              | none =>
+                if ["Ordering", "Maybe", "Result"].contains modName then some modName else none
+            match canonT? with
+            | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
+            | some canonT =>
+              let stM :=
+                match ctx.exposedImportByName.find? (fun (n, _) => n == modName) with
+                | some (_, mn) => markImportUsed mn st
+                | none => st
+              match ctx.tenv.findAdt canonT with
+              | some adt =>
+                if !adt.hasOrd then
                   throw { span := sp, message := s!"`{modName}` does not derive `Ord` (add `deriving (Ord)` to generate `{modName}.compare`)" }
-                let (instArgs, st1) := freshTyVars recInfo.typeParams.length st
-                let t := InferTy.con recInfo.name recInfo.lifetimeParams instArgs
+                let (instArgs, st1) := freshTyVars adt.typeParams.length stM
+                let t := InferTy.con adt.name adt.lifetimeParams instArgs
                 let isCopy := classifyOwnership ctx.tenv st1.linearRigidVars st1.subst t == .copy
                 let cmpTy :=
                   if isCopy then InferTy.fn [t, t] ordTy
                   else InferTy.fn [.borrow "_elid0" t, .borrow "_elid1" t] ordTy
-                return ((.derivedCompareRef recInfo.name instArgs cmpTy sp, cmpTy), st1)
+                return ((.derivedCompareRef adt.name instArgs cmpTy sp, cmpTy), st1)
               | none =>
-                throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
+                match ctx.tenv.findRecord canonT with
+                | some recInfo =>
+                  if !recInfo.hasOrd then
+                    throw { span := sp, message := s!"`{modName}` does not derive `Ord` (add `deriving (Ord)` to generate `{modName}.compare`)" }
+                  let (instArgs, st1) := freshTyVars recInfo.typeParams.length stM
+                  let t := InferTy.con recInfo.name recInfo.lifetimeParams instArgs
+                  let isCopy := classifyOwnership ctx.tenv st1.linearRigidVars st1.subst t == .copy
+                  let cmpTy :=
+                    if isCopy then InferTy.fn [t, t] ordTy
+                    else InferTy.fn [.borrow "_elid0" t, .borrow "_elid1" t] ordTy
+                  return ((.derivedCompareRef recInfo.name instArgs cmpTy sp, cmpTy), st1)
+                | none =>
+                  throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
           else
             throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
     | .ctor cname sp =>
@@ -1368,16 +1428,26 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       let mut curSt := st1
       let mut resolvedUpdates : List (List ResolvedFieldStep × TExpr) := []
       let mut seenPaths : List (List String) := []
+      let isPathPrefix (a b : List String) : Bool :=
+        a.length <= b.length && (a.zip b).all (fun (x, y) => x == y)
       for (path, valExpr) in updates do
         if seenPaths.contains path then
           throw { span := valExpr.span, message := s!"duplicate field update path `{String.intercalate "." path}`" }
+        if seenPaths.any (fun prev => isPathPrefix prev path || isPathPrefix path prev) then
+          throw { span := valExpr.span, message := s!"overlapping record update path `{String.intercalate "." path}`" }
         seenPaths := path :: seenPaths
         let mut curTy := baseTy
         let mut steps : List ResolvedFieldStep := []
         for seg in path do
-          let (_, step) <- resolveRecordField ctx.tenv curSt.linearRigidVars valExpr.span curTy seg curSt.subst
+          let (stepViaBorrow, step) <- resolveRecordField ctx.tenv curSt.linearRigidVars valExpr.span curTy seg curSt.subst
+          if stepViaBorrow then
+            throw { span := valExpr.span, message := s!"cannot update field `{seg}` through a read-only borrow" }
           steps := steps ++ [step]
           curTy := step.fieldTy
+        -- Overwriting a field drops its old value, so `.linear` fields can NEVER be overwritten!
+        if classifyOwnership ctx.tenv curSt.linearRigidVars curSt.subst curTy == .linear then
+          throw { span := valExpr.span, message := s!"cannot overwrite linear field `{String.intercalate "." path}` with record update (destructure and explicitly discharge it instead)" }
+        curSt := { curSt with affineChecks := { ty := curTy, span := valExpr.span } :: curSt.affineChecks }
         let ((tval, valTy), st2) <- inferExpr fuel' ctx locals valExpr curSt
         let s' <- unify st2.rigidVars valExpr.span curTy valTy st2.subst
         curSt := { st2 with subst := s' }
@@ -1409,7 +1479,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       let mut paramTys : List InferTy := []
       for p in params do
         let (tv, st1) := freshTyVar curSt
-        let ((tp, bs), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none p tv st1
+        let ((tp, bs), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup ctx.exposedImportByName true none p tv st1
         curSt := st2
         paramBinds := bs ++ paramBinds
         typedParams := typedParams ++ [(tp, tv)]
@@ -1457,10 +1527,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
           targs := targs ++ [ta]
           argTys := argTys ++ [aTy]
         let (retTy, st3) := freshTyVar curSt
-        let unwrappedHead :=
-          match applySubst st3.subst headTy with
-          | .borrow _ inner => inner
-          | other => other
+        let (_, unwrappedHead) := peelBorrows 32 st3.subst headTy
         let s' <- unify st3.rigidVars sp unwrappedHead (.fn argTys retTy) st3.subst
         return ((.call thead targs retTy sp, retTy), { st3 with subst := s' })
     | .unary op arg sp =>
@@ -1498,7 +1565,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       let mut curSt := st
       for b in binds do
         let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx curLocals b.rhs curSt
-        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
+        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup ctx.exposedImportByName true none b.pat rhsTy st1
         checkDuplicatePatVars patBinds
         curLocals := patBinds ++ curLocals
         added := patBinds ++ added
@@ -1528,15 +1595,13 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       return ((.caseGuards tguards resTy sp, resTy), curSt)
     | .caseOf scrut arms sp =>
       let ((tscrut, scrutTy), st0) <- inferExpr fuel' ctx locals scrut st
-      let (viaBorrow, borrowLt?) :=
-        match applySubst st0.subst scrutTy with
-        | .borrow lt _ => (true, some lt)
-        | _ => (false, none)
+      let (borrowLt?, _) := peelBorrows 32 st0.subst scrutTy
+      let viaBorrow := borrowLt?.isSome
       let (resTy, st1) := freshTyVar st0
       let mut curSt := st1
       let mut tarms : List TCaseArm := []
       for arm in arms do
-        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup false borrowLt? arm.pat scrutTy curSt
+        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup ctx.exposedImportByName false borrowLt? arm.pat scrutTy curSt
         checkDuplicatePatVars patBinds
         curSt := st2
         let locals' := patBinds ++ locals
@@ -1565,15 +1630,14 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             tguards := tguards ++ [{ cond := tcond, body := tbody }]
           checkUnused patBinds curSt
           tarms := tarms ++ [{ pat := tpat, guards := tguards, body := none }]
-      let resolvedScrut := applySubst curSt.subst scrutTy
-      let unwrappedScrut := match resolvedScrut with | .borrow _ inner => inner | other => other
+      let (_, unwrappedScrut) := peelBorrows 32 curSt.subst scrutTy
       match unwrappedScrut with
       | .fn _ _ => throw { span := sp, message := "cannot pattern match on a function value" }
       | .tVar _ => throw { span := sp, message := "cannot determine scrutinee type for `case` exhaustiveness check" }
       | _ =>
         let oracle := buildMarangetOracle ctx.tenv
         let colTy := inferToMColTy 64 curSt.subst scrutTy
-        let mpats := tarms.map (fun a => tpatToMPat 64 ctx.tenv a.pat)
+        let mpats <- tarms.mapM (fun a => tpatToMPat 64 ctx.tenv sp a.pat)
         match checkPatterns oracle colTy mpats with
         | .ok => pure ()
         | .redundantArm idx =>
@@ -1581,6 +1645,8 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
           throw { span := armSp, message := "unreachable / redundant `case` arm" }
         | .missingPattern witness =>
           throw { span := sp, message := s!"non-exhaustive `case` expression: missing pattern `{witness}`" }
+        | .depthExceeded msg =>
+          throw { span := sp, message := msg }
       return ((.caseOf tscrut scrutTy viaBorrow tarms resTy sp, resTy), curSt)
 
 private def formatHoleError (h : HoleRecord) (s : Subst) : TypeError :=
@@ -1598,9 +1664,47 @@ private def formatHoleError (h : HoleRecord) (s : Subst) : TypeError :=
   , message := s!"typed hole `{lblStr}`\n  expected type: {expStr}\n{scopeLines}"
   }
 
+/-- Provably injective module-name encoder: `_` -> `__`, `.` -> `_d`.
+    Preserves single-segment names without `_`/`.` (e.g. `Unboxed` -> `Unboxed`), while
+    strictly separating `module A.B` (`A_dB`) from `module A_B` (`A__B`) and `module A_dB` (`A__dB`). -/
+private def escapeModName (modName : String) : String :=
+  String.ofList (modName.toList.foldr (fun c acc =>
+    if c == '_' then '_' :: '_' :: acc
+    else if c == '.' then '_' :: 'd' :: acc
+    else c :: acc) [])
+
 private def qualifyName (modName : String) (isEntryMain : Bool) (name : String) : String :=
   if isEntryMain && name == "main" then "main"
-  else s!"{modName.replace "." "_"}${name}"
+  else s!"{escapeModName modName}${name}"
+
+private def hasDupList (xs : List String) : Bool :=
+  (xs.foldl (fun (dup, seen) x => if seen.contains x then (true, seen) else (dup, x :: seen)) (false, [])).1
+
+/-- True iff resolved type `ty` directly or indirectly contains Layer 3 linear IO capabilities
+    (`Console` or `File`), including through local/imported ADT or record definitions. -/
+private def hasIoCapType (tenv : TypeEnv) (s : Subst) (ty : InferTy) : Bool :=
+  let rec check (fuel : Nat) (visited : List String) (t : InferTy) : Bool :=
+    match fuel with
+    | 0 => true -- conservative fail-closed
+    | fuel' + 1 =>
+      match applySubst s t with
+      | .console | .file => true
+      | .array e | .arena e | .borrow _ e => check fuel' visited e
+      | .tuple es => es.any (check fuel' visited)
+      | .fn ps r => ps.any (check fuel' visited) || check fuel' visited r
+      | .con n _ args =>
+        if args.any (check fuel' visited) then true
+        else if visited.contains n then false
+        else
+          let vis' := n :: visited
+          match tenv.findAdt n with
+          | some adt => adt.ctors.any (fun c => c.fieldTys.any (check fuel' vis'))
+          | none =>
+            match tenv.findRecord n with
+            | some r => r.fields.any (fun (_, fty) => check fuel' vis' fty)
+            | none => false
+      | _ => false
+  check 64 [] ty
 
 /-- Typecheck a single module given already-checked upstream `ModuleInterface`s.
     Returns `(TModule, ModuleInterface)`. -/
@@ -1650,7 +1754,12 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   let mut openImportedAdtNames : List String := []
   let mut openImportedRecNames : List String := []
 
+  let builtinModNames :=
+    ["Int", "Byte", "Float", "Bool", "Char", "String", "Array", "Arena", "Unit", "Console", "File"]
+  let mut seenExposedOpenCtors : List String := []
   for imp in m.imports do
+    if builtinModNames.contains imp.aliasName then
+      throw { file := file, span := imp.span, message := s!"import alias `{imp.aliasName}` cannot shadow built-in module `{imp.aliasName}`" }
     let iface <-
       match upstreamIfaces.find? (fun i => i.name == imp.moduleName) with
       | some i => pure i
@@ -1669,7 +1778,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         let isOpaque := match expItem? with | some ex => ex.kind != .openType | none => true
         importedRecs := importedRecs ++ [{ rinfo with isOpaqueExternal := isOpaque }]
 
-    -- Process `exposing (...)` items
+    -- Process `exposing (...)` items (reject duplicate exposed values/types/open ctors across imports!)
     for ex in imp.exposingItems do
       let modEx? := iface.exports.find? (fun me => me.name == ex.name)
       match modEx? with
@@ -1680,6 +1789,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         | .value =>
           if modEx.kind != .value then
             throw { file := file, span := ex.span, message := s!"`{ex.name}` in `{imp.moduleName}` is a type, not a value" }
+          if exposedValSchemes.any (fun (s, _, _) => s == ex.name) then
+            throw { file := file, span := ex.span, message := s!"ambiguous duplicate exposed value `{ex.name}` from multiple imports" }
           match iface.fnSchemes.find? (fun (s, _, _) => s == ex.name) with
           | some (surf, canon, sc) =>
             exposedValSchemes := exposedValSchemes ++ [(surf, canon, sc)]
@@ -1688,6 +1799,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         | .opaqueType =>
           if modEx.kind == .value then
             throw { file := file, span := ex.span, message := s!"`{ex.name}` in `{imp.moduleName}` is a value, not a type" }
+          if exposedTypeMap.any (fun (s, _) => s == ex.name) then
+            throw { file := file, span := ex.span, message := s!"ambiguous duplicate exposed type `{ex.name}` from multiple imports" }
           let canon? : Option String :=
             match iface.adts.find? (fun a => a.displayName == ex.name) with
             | some a => some a.name
@@ -1703,12 +1816,17 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         | .openType =>
           if modEx.kind != .openType then
             throw { file := file, span := ex.span, message := s!"type `{ex.name}` is exported opaquely by `{imp.moduleName}`; cannot import `{ex.name}(..)`" }
+          if exposedTypeMap.any (fun (s, _) => s == ex.name) then
+            throw { file := file, span := ex.span, message := s!"ambiguous duplicate exposed type `{ex.name}` from multiple imports" }
           match iface.adts.find? (fun a => a.displayName == ex.name) with
           | some a =>
             exposedTypeMap := (ex.name, a.name) :: exposedTypeMap
             openImportedAdtNames := a.name :: openImportedAdtNames
             exposedImportByName := (ex.name, imp.moduleName) :: exposedImportByName
             for ci in a.ctors do
+              if seenExposedOpenCtors.contains ci.name then
+                throw { file := file, span := ex.span, message := s!"ambiguous duplicate exposed constructor `{ci.name}` from multiple imports" }
+              seenExposedOpenCtors := ci.name :: seenExposedOpenCtors
               exposedImportByName := (ci.name, imp.moduleName) :: exposedImportByName
           | none =>
             match iface.records.find? (fun r => r.displayName == ex.name) with
@@ -1726,6 +1844,10 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   for dd in dataDecls do
     if builtinTypeNames.contains dd.name then
       throw { file := file, span := dd.span, message := s!"cannot redefine built-in type `{dd.name}`" }
+    if hasDupList dd.typeParams then
+      throw { file := file, span := dd.span, message := s!"duplicate type parameter in `data {dd.name}`" }
+    if hasDupList dd.lifetimeParams then
+      throw { file := file, span := dd.span, message := s!"duplicate lifetime parameter in `data {dd.name}`" }
     let canon := qualifyName m.name false dd.name
     localTypeMap := (dd.name, canon) :: localTypeMap
     tenv := { tenv with adts := tenv.adts ++ [{
@@ -1737,6 +1859,10 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   for rd in recordDecls do
     if builtinTypeNames.contains rd.name then
       throw { file := file, span := rd.span, message := s!"cannot redefine built-in type `{rd.name}`" }
+    if hasDupList rd.typeParams then
+      throw { file := file, span := rd.span, message := s!"duplicate type parameter in `record {rd.name}`" }
+    if hasDupList rd.lifetimeParams then
+      throw { file := file, span := rd.span, message := s!"duplicate lifetime parameter in `record {rd.name}`" }
     let canon := qualifyName m.name false rd.name
     localTypeMap := (rd.name, canon) :: localTypeMap
     tenv := { tenv with records := tenv.records ++ [{
@@ -1835,6 +1961,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         for fty in ci.fieldTys do
           if !checkStrictPositivity 64 fty then
             throw { file := file, span := dd.span, message := s!"`data {adt.displayName}` constructor `{ci.name}` violates strict positivity (recursive type cannot appear in function parameter position)" }
+          if !m.layer.allowsLinearIoAndPartial && hasIoCapType tenv [] fty then
+            throw { file := file, span := dd.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `data {adt.displayName}`)" }
       if adt.isLinear && (adt.hasEq || adt.hasOrd) then
         throw { file := file, span := dd.span, message := s!"linear type `{adt.displayName}` cannot derive `Eq` or `Ord`" }
       if !adt.isLinear then
@@ -1859,6 +1987,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       for (fn, fty) in rinfo.fields do
         if !checkStrictPositivity 64 fty then
           throw { file := file, span := rd.span, message := s!"`record {rinfo.displayName}` field `{fn}` violates strict positivity (recursive type cannot appear in function parameter position)" }
+        if !m.layer.allowsLinearIoAndPartial && hasIoCapType tenv [] fty then
+          throw { file := file, span := rd.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `record {rinfo.displayName}` field `{fn}`)" }
       if rinfo.isLinear && (rinfo.hasEq || rinfo.hasOrd) then
         throw { file := file, span := rd.span, message := s!"linear record `{rinfo.displayName}` cannot derive `Eq` or `Ord`" }
       if !rinfo.isLinear then
@@ -1892,11 +2022,12 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         throw { file := file, span := ex.span, message := s!"exported type `{ex.name}` is not defined in module `{m.name}`" }
     exportNames := exportNames ++ [ex.name]
 
-  -- 7. Build top-level scheme environment (imported exposed values + local foreigns + local functions).
+  -- 7. Build top-level scheme environment (local foreigns & functions precede exposed imports!).
   let mut st : TCState :=
     { nextVar := 0, nextBindId := 0, rigidVars := [], linearRigidVars := []
-    , subst := [], usedBinds := [], usedImports := [], holes := [], eqChecks := [], affineChecks := [] }
-  let mut topEnv : List (String × String × Scheme) := exposedValSchemes
+    , subst := [], usedBinds := [], usedImports := [], holes := [], eqChecks := [], affineChecks := []
+    , pendingCallInsts := [] }
+  let mut localTopEnv : List (String × String × Scheme) := []
   let mut checkedForeigns : List TForeignFn := []
 
   for fd in foreigns do
@@ -1906,7 +2037,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     let sc : Scheme :=
       { quantVars := [], linearVars := [], eqVars := [], ty := fullTy
       , isForeign := true, cSymbol := fd.cSymbol }
-    topEnv := topEnv ++ [(fd.name, canon, sc)]
+    localTopEnv := localTopEnv ++ [(fd.name, canon, sc)]
     checkedForeigns := checkedForeigns ++ [{ name := canon, cSymbol := fd.cSymbol, paramTys := pTys, retTy := rTy, span := fd.span }]
 
   let mut fnPlan : List (FnDecl × String × List Nat × List Nat × List InferTy × InferTy × Bool) := []
@@ -1934,21 +2065,11 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       if sigParams.length != f.params.length then
         throw { file := file, span := f.span, message := s!"function `{f.name}` has {f.params.length} parameter(s), but its signature has {sigParams.length}" }
       -- Forbid linear IO capability types (`Console`, `File`) in non-`shell` module signatures
-      if !m.layer.allowsLinearIoAndPartial then
-        let hasIoCap (ty : InferTy) : Bool :=
-          let rec check : InferTy -> Bool
-            | .console | .file => true
-            | .array e | .arena e | .borrow _ e => check e
-            | .tuple es => es.any check
-            | .con _ _ args => args.any check
-            | .fn ps r => ps.any check || check r
-            | _ => false
-          check ty
-        if hasIoCap fullTy then
-          throw { file := file, span := sig.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `{m.layer.name}` module `{m.name}`)" }
+      if !m.layer.allowsLinearIoAndPartial && hasIoCapType tenv [] fullTy then
+        throw { file := file, span := sig.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `{m.layer.name}` module `{m.name}`)" }
       let schemeTy := if sigParams.isEmpty then sigRet else InferTy.fn sigParams sigRet
       fnPlan := fnPlan ++ [(f, canon, qVars, linVars, sigParams, sigRet, true)]
-      topEnv := topEnv ++ [(f.name, canon, { quantVars := qVars, linearVars := linVars, eqVars := [], ty := schemeTy })]
+      localTopEnv := localTopEnv ++ [(f.name, canon, { quantVars := qVars, linearVars := linVars, eqVars := [], ty := schemeTy })]
     | none =>
       if m.layer == .core then
         throw { file := file, span := f.span, message := s!"explicit type signature required on `{f.name}` in `core` module" }
@@ -1959,7 +2080,9 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       st := st2
       let schemeTy := if pTys.isEmpty then rTy else InferTy.fn pTys rTy
       fnPlan := fnPlan ++ [(f, canon, [], [], pTys, rTy, false)]
-      topEnv := topEnv ++ [(f.name, canon, { quantVars := [], linearVars := [], eqVars := [], ty := schemeTy })]
+      localTopEnv := localTopEnv ++ [(f.name, canon, { quantVars := [], linearVars := [], eqVars := [], ty := schemeTy })]
+
+  let mut topEnv : List (String × String × Scheme) := localTopEnv ++ exposedValSchemes
 
   -- Constructor & record lookup respecting local + prelude + explicitly exposed open imported types
   let ctorLookup (cname : String) : Option (AdtInfo × CtorInfo) :=
@@ -1986,14 +2109,14 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     let mut paramLocals : List LocalBinding := []
     let mut typedParams : List (TPat × InferTy) := []
     for (pat, pty) in f.params.zip paramTys do
-      let ((tp, pBinds), st1) <- liftErr (checkPat 64 tenv ctorLookup recLookup true none pat pty st)
+      let ((tp, pBinds), st1) <- liftErr (checkPat 64 tenv ctorLookup recLookup exposedImportByName true none pat pty st)
       st := st1
       paramLocals := pBinds ++ paramLocals
       typedParams := typedParams ++ [(tp, pty)]
     liftErr (checkDuplicatePatVars paramLocals)
 
     let ctx : ResolveCtx :=
-      { curLayer := m.layer, tenv := tenv, tops := topEnv, imports := impScopes
+      { curLayer := m.layer, curFnName := canon, tenv := tenv, tops := topEnv, imports := impScopes
       , ctorLookup := ctorLookup, recLookup := recLookup, typeLookup := typeLookup
       , exposedImportByName := exposedImportByName }
     let tdecreases <-
@@ -2019,13 +2142,36 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           if qVars.contains v && !eqVars.contains v then
             eqVars := eqVars ++ [v]
       topEnv := topEnv.map fun (surf, cn, sc) =>
-        if surf == f.name then (surf, cn, { sc with eqVars := eqVars }) else (surf, cn, sc)
+        if cn == canon then (surf, cn, { sc with eqVars := eqVars }) else (surf, cn, sc)
 
     checkedFns := checkedFns ++ [{
       name := canon, displayName := f.name, isPartial := f.isPartial
       quantVars := qVars, linearVars := linVars, eqVars := eqVars
       params := typedParams, retTy := retTy, decreases := tdecreases, body := tbody, span := f.span
     }]
+
+  -- 8b. Enforce Layer 3 IO confinement on ALL local functions (including unannotated `pure` helpers!).
+  if !m.layer.allowsLinearIoAndPartial then
+    for fn in checkedFns do
+      if fn.params.any (fun (_, pty) => hasIoCapType tenv st.subst pty) || hasIoCapType tenv st.subst fn.retTy then
+        throw { file := file, span := fn.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (inferred in `{fn.displayName}`)" }
+
+  -- 8c. Fixed-point propagation of `eqVars` across forward and mutually recursive local calls!
+  for _ in List.range (checkedFns.length + 1) do
+    for (callerCanon, calleeCanon, instArgs, callSp) in st.pendingCallInsts do
+      if let some calleeFn := checkedFns.find? (fun f => f.name == calleeCanon) then
+        for ev in calleeFn.eqVars do
+          if let some (_, instTy) := (calleeFn.quantVars.zip instArgs).find? (fun (qv, _) => qv == ev) then
+            let reqVars <- liftErr (checkTypeSatisfiesEq tenv callSp st.subst true instTy)
+            st := { st with eqChecks := { ty := instTy, span := callSp } :: st.eqChecks }
+            if let some callerFn := checkedFns.find? (fun f => f.name == callerCanon) then
+              let newEvs := reqVars.filter (fun rv => callerFn.quantVars.contains rv && !callerFn.eqVars.contains rv)
+              if !newEvs.isEmpty then
+                let mergedEvs := callerFn.eqVars ++ newEvs
+                checkedFns := checkedFns.map fun f =>
+                  if f.name == callerCanon then { f with eqVars := mergedEvs } else f
+                topEnv := topEnv.map fun (surf, cn, sc) =>
+                  if cn == callerCanon then (surf, cn, { sc with eqVars := mergedEvs }) else (surf, cn, sc)
 
   -- 9. Report any compile-time typed holes.
   match st.holes.reverse with

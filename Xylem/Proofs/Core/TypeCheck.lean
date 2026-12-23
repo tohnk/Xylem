@@ -152,7 +152,9 @@ theorem unify_preserves_rigid {rigidVars : List Nat} {sp : Span} {t1 t2 : InferT
     RigidUnbound rigidVars s' :=
   (unifyLoop_preserves_rigid_and_extends 128 rigidVars sp t1 t2 s s' h hR).1
 
-/-- **Substitution Monotonicity:** `unify` only prepends new bindings without clobbering `s`. -/
+/-- **Substitution Monotonicity (List-Prefix Extension):** `unify` prepends zero or more new
+    bindings onto `s` (without removing existing entries; `unify` resolves via `applySubst`
+    before inserting, so only previously unbound metavariables are prepended). -/
 theorem unify_extends_subst {rigidVars : List Nat} {sp : Span} {t1 t2 : InferTy} {s s' : Subst}
     (h : unify rigidVars sp t1 t2 s = .ok s') (hR : RigidUnbound rigidVars s) :
     SubstExtends s s' :=
@@ -208,5 +210,11 @@ theorem classifyOwnership_linear_tvar (tenv : TypeEnv) (linVars : List Nat) (s :
   have hSub : applySubst s (.tVar id) = .tVar id := by
     simp [applySubst, applySubstLoop, hUnbound]
   simp [classifyOwnership, classifyOwnership.go, hSub, hLin]
+
+/-- **Fail-Closed Ownership Depth:** exhausting fuel in `classifyOwnership.go` conservatively
+    returns `.linear` (NEVER silently downgrades a deeply nested linear type to `.affine`). -/
+theorem classifyOwnership_go_fuel_zero_is_linear (tenv : TypeEnv) (linVars : List Nat)
+    (s : Subst) (visited : List String) (t : InferTy) :
+    classifyOwnership.go tenv linVars s 0 visited t = .linear := rfl
 
 end Xylem.Core

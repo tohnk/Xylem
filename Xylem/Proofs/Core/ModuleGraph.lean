@@ -49,15 +49,25 @@ theorem checkLayerConstructs_ffi_no_imports {file : String} {m : Module}
   | cons imp rest =>
     simp [himp] at h
 
+theorem checkFfiSignature_requires_valid_cSymbol {file : String} {fd : ForeignDecl}
+    (h : checkFfiSignature file fd = .ok ()) :
+    isValidCSymbol fd.cSymbol = true := by
+  unfold checkFfiSignature at h
+  cases hv : isValidCSymbol fd.cSymbol with
+  | true => rfl
+  | false => simp [hv] at h
+
 theorem checkLayerConstructs_ffi_only_foreign {file : String} {m : Module}
     (h : checkLayerConstructs file m = .ok ()) (hffi : m.layer = .ffi) :
-    ∀ d ∈ m.decls, ∃ fd, d = .foreignDecl fd := by
+    ∀ d ∈ m.decls, ∃ fd, d = .foreignDecl fd ∧ checkFfiSignature file fd = .ok () := by
   intro d hd
   have hdecl := checkLayerConstructs_decls_ok h d hd
   unfold checkDeclForLayer at hdecl
   rw [hffi] at hdecl
   cases d with
-  | foreignDecl fd => exact ⟨fd, rfl⟩
+  | foreignDecl fd =>
+    simp [Layer.allowsForeign] at hdecl
+    exact ⟨fd, rfl, hdecl⟩
   | fn _ | sig _ | dataDecl _ | recordDecl _ => simp at hdecl
 
 theorem checkLayerConstructs_partial_only_shell {file : String} {m : Module} {f : FnDecl}
@@ -382,11 +392,12 @@ theorem validateAndSortModules_layers_valid {modules out : List (String × Modul
   rcases checkAllImports_sound himps fm hmemIn imp himp with ⟨tf, htfIn, hname, hcan⟩
   exact ⟨tf, hp.mem_iff.mpr htfIn, hname, hcan⟩
 
-/-- Every `ffi` module in a validated unit is a strict leaf (zero imports, `foreign` declarations only). -/
+/-- Every `ffi` module in a validated unit is a strict leaf (zero imports, `foreign` declarations
+    only, each passing `checkFfiSignature` including strict C symbol validation). -/
 theorem validateAndSortModules_ffi_strict_leaf {modules out : List (String × Module)}
     (h : validateAndSortModules modules = .ok out) :
     ∀ fm ∈ out, fm.2.layer = .ffi →
-      fm.2.imports = [] ∧ ∀ d ∈ fm.2.decls, ∃ fd, d = .foreignDecl fd := by
+      fm.2.imports = [] ∧ ∀ d ∈ fm.2.decls, ∃ fd, d = .foreignDecl fd ∧ checkFfiSignature fm.1 fd = .ok () := by
   have ⟨hnd, _, hkahn⟩ := validateAndSortModules_decompose h
   have hp : out.Perm modules := by simpa using kahnSortLoop_perm hkahn
   intro fm hmem hffi

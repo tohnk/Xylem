@@ -117,7 +117,8 @@ private def testUnitCore : IO Unit := do
   expect "REG1-3 adtInduction rejects indirect negative ADT"
     (match Thm.adtInduction indNegThy "Bad" [] "b" (.boolLit true) []
         [("MkBad", [("f", .adt "Neg" [.adt "Bad" []])], Thm.truthIntro)] with
-     | .error _ => true | .ok _ => false)
+     | .error msg => containsSubstr msg "not strictly positive"
+     | .ok _ => false)
   let mutNegThy : HolTheory :=
     { adts :=
         [ { name := "A", typeParams := []
@@ -129,9 +130,54 @@ private def testUnitCore : IO Unit := do
   expect "REG1-3 adtInduction rejects mutual negative ADT"
     (match Thm.adtInduction mutNegThy "A" [] "a" (.boolLit true) []
         [("MkA", [("f", .arrow (.adt "B" []) .bool)], Thm.truthIntro)] with
-     | .error _ => true | .ok _ => false)
+     | .error msg => containsSubstr msg "not strictly positive"
+     | .ok _ => false)
 
-  -- REG2-4: emitLlvmModule fails closed on unused foreign with unknown ADT & record containing deep unboxed chain
+  -- REG2A-1: 64-deep tuple-wrapped mutual negative ADT MUST fail closed in Thm.adtInduction!
+  let rec nestHolTuple (n : Nat) (t : HolTy) : HolTy :=
+    match n with | 0 => t | k + 1 => .tuple [nestHolTuple k t]
+  let deepMutNegThy : HolTheory :=
+    { adts :=
+        [ { name := "A", typeParams := []
+          , ctors := [{ name := "MkA", fieldTys := [nestHolTuple 64 (.adt "B" [])] }] }
+        , { name := "B", typeParams := []
+          , ctors := [{ name := "MkB", fieldTys := [.arrow (.adt "A" []) .bool] }] }
+        ]
+    , defs := [] }
+  expect "REG2A-1 adtInduction rejects 64-deep tuple-nested mutual negative ADT"
+    (match Thm.adtInduction deepMutNegThy "B" [] "b" (.boolLit true) []
+        [("MkB", [("f", .arrow (.adt "A" []) .bool)], Thm.truthIntro)] with
+     | .error msg => containsSubstr msg "not strictly positive"
+     | .ok _ => false)
+
+  -- REG1-6 / REG2A-4: instFieldTyChecked fails closed on depth-65 nested field type in Ownership
+  let rec nestInferTuple (n : Nat) (t : InferTy) : InferTy :=
+    match n with | 0 => t | k + 1 => .tuple [nestInferTuple k t]
+  let dummySpan : Span := Span.point { offset := 0, line := 1, col := 1 }
+  let deepOwnMod : TModule :=
+    { file := "DeepOwn.xy", layer := .core, name := "DeepOwn", exports := []
+    , adts := []
+    , records :=
+        [{ name := "DeepRec", displayName := "DeepRec", isLinear := false
+         , lifetimeParams := [], typeParams := [0]
+         , fields := [("f", nestInferTuple 65 (.tVar 0))]
+         , hasEq := false, hasOrd := false }]
+    , functions :=
+        [{ name := "getF", displayName := "getF", isPartial := false
+         , quantVars := [], linearVars := [], eqVars := []
+         , params := [(.var "r" (.con "DeepRec" [] [.int]) dummySpan, .con "DeepRec" [] [.int])]
+         , retTy := nestInferTuple 65 .int
+         , body := .fieldAccess (.localVar "r" (.con "DeepRec" [] [.int]) dummySpan)
+             false "DeepRec" [.int] "f" 0 (nestInferTuple 65 .int) dummySpan
+         , span := dummySpan }]
+    , foreigns := [], subst := [] }
+  expect "REG1-6 checkModuleOwnership fails closed on depth-65 field type instantiation"
+    (match checkModuleOwnership deepOwnMod with
+     | .error err => containsSubstr err.message "type instantiation recursion depth exceeded"
+     | .ok _ => false)
+
+  -- REG2-4 / REG2B-6: emitLlvmModule fails closed on unused foreign, deep unboxed record field,
+  -- direct unknown ADT in record field, and `.adt "Same"` vs `.record "Same"` namespace collision
   let badForeignProg : CoreProgram :=
     { layer := .shell, moduleName := "BadForeign", exports := []
     , adts := [], records := []
@@ -158,11 +204,24 @@ private def testUnitCore : IO Unit := do
     (match emitLlvmModule badRecWrapProg with
      | .error msg => containsSubstr msg "unboxed/borrow type depth limit (32)"
      | .ok _ => false)
+  let sameNameNsProg : CoreProgram :=
+    { layer := .core, moduleName := "SameNs", exports := []
+    , adts := [{ monoName := "Same", baseName := "Same", repr := .boxedTagged
+               , ctors := [{ name := "MkSame", tag := 0, fields := [.record "Same"] }] }]
+    , records := [{ monoName := "Same", baseName := "Same", fields := [("bad", .adt "NoSuchAdt")] }]
+    , foreigns := []
+    , functions := [{ name := "f", params := [("x", .adt "Same")], retTy := .int, body := .atom (.intLit 0), isCompilerGenerated := false }]
+    , closures := [] }
+  expect "REG2B-6 emitLlvmModule distinguishes .adt and .record namespaces in boxedVisited"
+    (match emitLlvmModule sameNameNsProg with
+     | .error msg => containsSubstr msg "unknown monomorphic ADT"
+     | .ok _ => false)
 
-  -- REG2-3: Lexer float exponent saturation cap scales with mantissa length (no silent finite distortion)
-  let hugeFracZero := "0." ++ String.ofList (List.replicate 1005 '0') ++ "1e2000"
-  expect "REG2-3 lex rejects huge leading-zero fraction with huge positive exponent"
-    (match lex hugeFracZero with
+  -- REG2-3 / REG2B-5: Truly discriminating Lexer float exponent saturation test
+  -- Pre-fix (`f7fb505` fixed cap 1000000) saturated `20000000` -> `1000001`, yielding finite `0.00001`!
+  let hugeFracSat := "0." ++ String.ofList (List.replicate 1000005 '0') ++ "1e20000000"
+  expect "REG2-3 lex rejects 1000005-zero fraction with 20000000 exponent (no premature saturation)"
+    (match lex hugeFracSat with
      | .error err => containsSubstr err.message "is not finite"
      | .ok _ => false)
   let exactBalancedFloat := "0." ++ String.ofList (List.replicate 500 '0') ++ "1e501"
@@ -932,12 +991,14 @@ private def testRejections : IO Unit := do
   | .error e =>
     throw <| IO.userError s!"FAIL [m5_reg1_2_positive_controls]: expected compile success, got:\n  {e.message}"
 
+  -- REG1-4 / REG2A-3: Closure returning borrow of `.copy` capture passed to an `Int`-returning
+  -- callee (so outer return does NOT catch it — discriminates `lamScope` assignment directly!).
   assertReject "m5_reg1_4_closure_copy_capture_return_borrow"
-    ("core module CloBorrowEsc exposing (mkEsc, main)\n\n" ++
-     "mkEsc : Int -> () -> &Int\n" ++
-     "mkEsc x = \\u -> &x\n\n" ++
-     "main : Int\nmain = 0\n")
-    "borrow"
+    ("core module CloBorrowEsc exposing (useEsc, main)\n\n" ++
+     "useEsc : (&Int -> &Int) -> Int\n" ++
+     "useEsc _ = 0\n\n" ++
+     "main : Int\nmain =\n  let x = 42\n  in useEsc (\\_ -> &x)\n")
+    "would dangle after scope exit"
 
   match compileModulesToCore
       [("BadFfi.xy", "ffi module BadFfi exposing (bad)\n\n\nforeign bad \"c_bad\" : Int\n")] with
@@ -2314,9 +2375,8 @@ private def testMilestone4VerificationSuite : IO Unit := do
     if !containsSubstr e "does not match any input Xylem module" then
       throw <| IO.userError s!"FAIL [m5_b3_unmatched_multi_module_proof_header]: unexpected error: {e}"
 
-  -- R30 (REG1-1): Mutual recursion + transitive caller + `theorem boom : False` BEFORE `decreases` MUST be rejected!
-  -- Uses shadowed `let x = x + 1 in ... (x - 1)` so Totality delegates termination to HOL `decreases` VCs;
-  -- without REG1-1, unfolding `f` & `h` in `theorem boom` before `decreases` derived `f 0 = f 0 + 1 => False`!
+  -- R30 (REG1-1 / REG2A-2): Direct 1-step probes proving mutual-rec `f`, `h`, AND transitive caller `g`
+  -- are ALL stripped from `thy.defs` before `decreases` VCs are discharged (each passes on `f7fb505`!).
   let boomXy :=
     "core module Boom exposing (f, h, g)\n\n" ++
     "f : Int -> Int\n" ++
@@ -2329,24 +2389,20 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "  in f (x - 1) + 1\n\n" ++
     "g : Int -> Int\n" ++
     "g x = f x\n"
-  assertVerifyReject "m5_reg1_1_mutual_rec_theorem_before_decreases"
+  assertVerifyReject "m5_reg1_1_rec_f_stripped_before_decreases"
     boomXy
-    ("proof Boom\n" ++
-     "theorem boom : False\n" ++
-     "proof\n" ++
-     "  have step : f 0 = f 0 + 1 by simp [f, h]\n" ++
-     "  by arith\n" ++
-     "qed\n" ++
-     "obligation f_decreases_1 : by exact boom\n" ++
-     "obligation h_decreases_1 : by exact boom\n")
+    "proof Boom\ntheorem peek_f : f 0 = h ((0 + 1) - 1) by simp [f]\n"
+    "arith failed to discharge goal"
+  assertVerifyReject "m5_reg1_1_rec_h_stripped_before_decreases"
+    boomXy
+    "proof Boom\ntheorem peek_h : h 0 = f ((0 + 1) - 1) + 1 by simp [h]\n"
     "arith failed to discharge goal"
   assertVerifyReject "m5_reg1_1_transitive_caller_stripped_before_decreases"
     boomXy
-    ("proof Boom\n" ++
-     "theorem peek_g : g 0 = f 0 by simp [g]\n")
+    "proof Boom\ntheorem peek_g : g 0 = f 0 by simp [g]\n"
     "arith failed to discharge goal"
 
-  -- R31 (REG1-8): Unknown char & string escape sequences in `.hol` MUST be rejected!
+  -- R31 (REG1-8 / REG2A-4): Unknown char/string escapes rejected & Isar float exponent bounds aligned!
   assertVerifyReject "m5_reg1_8_isar_unknown_char_escape"
     "core module EscMod exposing (c)\n\nc : Char\nc = 'a'\n"
     "proof EscMod\ntheorem bad : '\\q' = 'q' by refl\n"
@@ -2355,6 +2411,18 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "core module EscMod2 exposing (s)\n\ns : String\ns = \"a\"\n"
     "proof EscMod2\ntheorem bad : \"\\q\" = \"q\" by refl\n"
     "unknown escape"
+  let floatIdXy := "core module FloatExpMod exposing (idF)\n\nidF : Float -> Float\nidF x = x\n"
+  let balZero500 := String.ofList (List.replicate 500 '0')
+  assertVerifyOk "m5_reg1_8_isar_float_underflow_and_balanced_exp"
+    floatIdXy
+    ("proof FloatExpMod\n" ++
+     "theorem tiny_underflow : 1.0e-500 = 0.0 by refl\n" ++
+     "theorem balanced_one : 0." ++ balZero500 ++ "1e501 = 1.0 by refl\n")
+    0 2
+  assertVerifyReject "m5_reg1_8_isar_float_huge_exp_nonfinite"
+    floatIdXy
+    "proof FloatExpMod\ntheorem huge : Float.isFinite 1.0e999999999999999999 by arith\n"
+    "not finite"
 
 def main : IO UInt32 := do
   testUnitCore

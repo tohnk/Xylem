@@ -447,6 +447,96 @@ theorem adtIsStrictlyPositive_accepts_rose_tree :
     adtIsStrictlyPositive { adts := [listDef, roseDef], defs := [] } "Rose" roseDef = true := by
   decide
 
+/-- Fail-closed witness (`REG2A-1`): `holTyCollectAdts 0` returns `none` (never silent `[]`). -/
+theorem holTyCollectAdts_fuel_zero_none (t : HolTy) :
+    holTyCollectAdts 0 t = none := rfl
+
+private def nestTupleHolTy : Nat -> HolTy -> HolTy
+  | 0, t => t
+  | k + 1, t => .tuple [nestTupleHolTy k t]
+
+private theorem holTyCollectAdts_nestTupleHolTy (k : Nat) (t : HolTy) :
+    holTyCollectAdts k (nestTupleHolTy k t) = none := by
+  induction k with
+  | zero => rfl
+  | succ k' ih =>
+    simp [nestTupleHolTy, holTyCollectAdts, ih]
+
+private theorem adtIsStrictlyPositive_rejects_deep_mutual_of_none (deepTy : HolTy)
+    (hNone : holTyCollectAdts 64 deepTy = none) :
+    let aDef : HolAdtDef :=
+      { name := "A", typeParams := []
+      , ctors := [{ name := "MkA", fieldTys := [deepTy] }] }
+    let bDef : HolAdtDef :=
+      { name := "B", typeParams := []
+      , ctors := [{ name := "MkB", fieldTys := [.arrow (.adt "A" []) .bool] }] }
+    let thy : HolTheory := { adts := [aDef, bDef], defs := [] }
+    adtIsStrictlyPositive thy "B" bDef = false := by
+  intro aDef bDef thy
+  have hDepsA : holAdtDeps thy "B" bDef "A" = none := by
+    simp [holAdtDeps, thy, HolTheory.findAdt, aDef, bDef, hNone]
+  have hReachAB : holAdtReaches thy "B" bDef "A" "B" = true := by
+    change (match holAdtDeps thy "B" bDef "A" with
+      | none => true
+      | some deps =>
+        let vis' := ["A"]
+        let freshDeps := deps.filter (fun d => !vis'.contains d && ![].contains d)
+        holAdtReachesDfs 255 thy "B" bDef "B" vis' (freshDeps ++ [])) = true
+    rw [hDepsA]
+  have hMentions : holMentionsScc 64 thy "B" bDef (.adt "A" []) = true := by
+    change (holAdtReaches thy "B" bDef "A" "B" ||
+      [].any (holMentionsScc 63 thy "B" bDef)) = true
+    rw [hReachAB]; rfl
+  have hCheckB : holCheckPosMemo 64 thy "B" bDef [] (.arrow (.adt "A" []) .bool) = (false, []) := by
+    change (if holMentionsScc 64 thy "B" bDef (.adt "A" []) then (false, [])
+      else holCheckPosMemo 63 thy "B" bDef [] .bool) = (false, [])
+    rw [hMentions]; rfl
+  have hFalse : ∀ xs : List HolAdtDef, ∀ m,
+      (xs.foldl (fun (ok, m) ad =>
+        if !ok then (false, m)
+        else
+          ad.ctors.foldl (fun (ok1, m1) cdef =>
+            if !ok1 then (false, m1)
+            else
+              cdef.fieldTys.foldl (fun (ok2, m2) fty =>
+                if !ok2 then (false, m2)
+                else holCheckPosMemo 64 thy "B" bDef m2 fty) (true, m1)) (true, m)) (false, m)).1 = false := by
+    intro xs
+    induction xs with
+    | nil => intro _; rfl
+    | cons _ rest ih => intro m; simpa using ih m
+  unfold adtIsStrictlyPositive
+  dsimp only
+  rw [List.foldl_cons]
+  have hStepB :
+      ((if !true then (false, [])
+        else
+          bDef.ctors.foldl (fun (ok1, m1) cdef =>
+            if !ok1 then (false, m1)
+            else
+              cdef.fieldTys.foldl (fun (ok2, m2) fty =>
+                if !ok2 then (false, m2)
+                else holCheckPosMemo 64 thy "B" bDef m2 fty) (true, m1)) (true, []))) = (false, []) := by
+    change holCheckPosMemo 64 thy "B" bDef [] (.arrow (.adt "A" []) .bool) = (false, [])
+    exact hCheckB
+  rw [hStepB]
+  exact hFalse _ _
+
+/-- Discriminating negative witness (`REG2A-1`): a 64-deep `.tuple`-nested mutual negative ADT
+    cycle (`A` wraps `B` in 64 tuple layers; `B` contains `A -> Bool`) is REJECTED by
+    `adtIsStrictlyPositive` on `B` (fails closed instead of dropping the `A -> B` edge). -/
+theorem adtIsStrictlyPositive_rejects_deep_nested_mutual_negative :
+    let aDef : HolAdtDef :=
+      { name := "A", typeParams := []
+      , ctors := [{ name := "MkA", fieldTys := [nestTupleHolTy 64 (.adt "B" [])] }] }
+    let bDef : HolAdtDef :=
+      { name := "B", typeParams := []
+      , ctors := [{ name := "MkB", fieldTys := [.arrow (.adt "A" []) .bool] }] }
+    let thy : HolTheory := { adts := [aDef, bDef], defs := [] }
+    adtIsStrictlyPositive thy "B" bDef = false :=
+  adtIsStrictlyPositive_rejects_deep_mutual_of_none (nestTupleHolTy 64 (.adt "B" []))
+    (holTyCollectAdts_nestTupleHolTy 64 (.adt "B" []))
+
 /-! ### 3. Soundness of Disequality Tightening, Interval Bounds, Interval Mul, & Fourier–Motzkin -/
 
 theorem tightenHolLin_sound (val : String -> Int) (les neqs : List HolLin)

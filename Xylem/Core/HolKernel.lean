@@ -366,16 +366,29 @@ private def hasDupNames (xs : List String) : Bool :=
     | x :: rest => if seen.contains x then true else go (x :: seen) rest
   go [] xs
 
-def holTyCollectAdts (fuel : Nat) (t : HolTy) : List String :=
+def holDedupStrings (xs : List String) : List String :=
+  xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []
+
+/-- Fail-closed ADT reference collector: returns `none` on fuel exhaustion (never `[]`). -/
+def holTyCollectAdts (fuel : Nat) (t : HolTy) : Option (List String) :=
   match fuel with
-  | 0 => []
+  | 0 => none
   | fuel' + 1 =>
     match t with
-    | .adt n args => n :: args.foldl (fun acc a => acc ++ holTyCollectAdts fuel' a) []
+    | .adt n args =>
+      args.foldlM (fun acc a => do
+        let ds <- holTyCollectAdts fuel' a
+        some (acc ++ ds)) [n]
     | .array e | .arena e => holTyCollectAdts fuel' e
-    | .tuple es => es.foldl (fun acc e => acc ++ holTyCollectAdts fuel' e) []
-    | .arrow d c => holTyCollectAdts fuel' d ++ holTyCollectAdts fuel' c
-    | _ => []
+    | .tuple es =>
+      es.foldlM (fun acc e => do
+        let ds <- holTyCollectAdts fuel' e
+        some (acc ++ ds)) []
+    | .arrow d c => do
+      let dd <- holTyCollectAdts fuel' d
+      let dc <- holTyCollectAdts fuel' c
+      some (dd ++ dc)
+    | _ => some []
 
 def holTyMentionsParam (fuel : Nat) (pName : String) (t : HolTy) : Bool :=
   match fuel with
@@ -389,44 +402,89 @@ def holTyMentionsParam (fuel : Nat) (pName : String) (t : HolTy) : Bool :=
     | .arrow d c => holTyMentionsParam fuel' pName d || holTyMentionsParam fuel' pName c
     | _ => false
 
-def holAdtParamCheckTy (cf : Nat) (pName : String) (recCheck : String -> Nat -> Bool)
-    (t : HolTy) : Bool :=
+/-- Check strict positivity of `pName` inside `t`, threading a sound positive-memoized cache
+    `memo` and a `depCycle` bit (`true` iff any sub-check relied on a `visited` cycle assumption,
+    so tentative cycle results are NEVER inserted into `memo`). -/
+def holAdtParamCheckTy (cf : Nat) (pName : String)
+    (recCheck : List (String × Nat) -> String -> Nat -> Bool × Bool × List (String × Nat))
+    (memo : List (String × Nat)) (t : HolTy) : Bool × Bool × List (String × Nat) :=
   match cf with
-  | 0 => false
+  | 0 => (false, false, memo)
   | cf' + 1 =>
     match t with
-    | .arrow d c => !holTyMentionsParam 64 pName d && holAdtParamCheckTy cf' pName recCheck c
-    | .array e | .arena e => holAdtParamCheckTy cf' pName recCheck e
-    | .tuple es => es.all (holAdtParamCheckTy cf' pName recCheck)
+    | .arrow d c =>
+      if holTyMentionsParam 64 pName d then (false, false, memo)
+      else holAdtParamCheckTy cf' pName recCheck memo c
+    | .array e | .arena e => holAdtParamCheckTy cf' pName recCheck memo e
+    | .tuple es =>
+      es.foldl (fun (ok, dep, m) e =>
+        if !ok then (false, dep, m)
+        else
+          let (ok1, dep1, m1) := holAdtParamCheckTy cf' pName recCheck m e
+          (ok1, dep || dep1, m1)) (true, false, memo)
     | .adt cn args =>
-      ((List.range args.length).zip args).all fun (i, arg) =>
-        holAdtParamCheckTy cf' pName recCheck arg &&
-          (!holTyMentionsParam 64 pName arg || recCheck cn i)
-    | _ => true
+      ((List.range args.length).zip args).foldl (fun (ok, dep, m) (i, arg) =>
+        if !ok then (false, dep, m)
+        else
+          let (ok1, dep1, m1) := holAdtParamCheckTy cf' pName recCheck m arg
+          if !ok1 then (false, dep || dep1, m1)
+          else if !holTyMentionsParam 64 pName arg then (true, dep || dep1, m1)
+          else
+            let (ok2, dep2, m2) := recCheck m1 cn i
+            (ok2, dep || dep1 || dep2, m2)) (true, false, memo)
+    | _ => (true, false, memo)
 
-def holAdtParamStrictlyPos (fuel : Nat) (thy : HolTheory) (adtName : String)
-    (adtDef : HolAdtDef) (visited : List (String × Nat)) (n : String) (idx : Nat) : Bool :=
+def holAdtParamStrictlyPosMemo (fuel : Nat) (thy : HolTheory) (adtName : String)
+    (adtDef : HolAdtDef) (visited : List (String × Nat)) (memo : List (String × Nat))
+    (n : String) (idx : Nat) : Bool × Bool × List (String × Nat) :=
   match fuel with
-  | 0 => false -- conservative fail-closed
+  | 0 => (false, false, memo) -- conservative fail-closed
   | fuel' + 1 =>
-    if visited.contains (n, idx) then true
+    if memo.contains (n, idx) then (true, false, memo)
+    else if visited.contains (n, idx) then (true, true, memo)
     else
       let vis' := (n, idx) :: visited
       let def? := if n == adtName then some adtDef else thy.findAdt n
       match def? with
-      | none => false
+      | none => (false, false, memo)
       | some ad =>
         match ad.typeParams[idx]? with
-        | none => false
+        | none => (false, false, memo)
         | some pName =>
-          ad.ctors.all fun c =>
-            c.fieldTys.all (holAdtParamCheckTy 64 pName (holAdtParamStrictlyPos fuel' thy adtName adtDef vis'))
+          let (ok, dep, mFin) :=
+            ad.ctors.foldl (fun (ok0, dep0, m0) c =>
+              if !ok0 then (false, dep0, m0)
+              else
+                c.fieldTys.foldl (fun (ok1, dep1, m1) fty =>
+                  if !ok1 then (false, dep1, m1)
+                  else
+                    let (ok2, dep2, m2) :=
+                      holAdtParamCheckTy 64 pName
+                        (holAdtParamStrictlyPosMemo fuel' thy adtName adtDef vis') m1 fty
+                    (ok2, dep1 || dep2, m2)) (true, dep0, m0)) (true, false, memo)
+          if ok then
+            if !dep || visited.isEmpty then
+              (true, false, if mFin.contains (n, idx) then mFin else (n, idx) :: mFin)
+            else
+              (true, true, mFin)
+          else
+            (false, false, mFin)
 
-def holAdtDeps (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef) (n : String) : List String :=
+def holAdtParamStrictlyPos (fuel : Nat) (thy : HolTheory) (adtName : String)
+    (adtDef : HolAdtDef) (visited : List (String × Nat)) (n : String) (idx : Nat) : Bool :=
+  (holAdtParamStrictlyPosMemo fuel thy adtName adtDef visited [] n idx).1
+
+def holAdtDeps (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef) (n : String) :
+    Option (List String) :=
   let def? := if n == adtName then some adtDef else thy.findAdt n
   match def? with
-  | some ad => ad.ctors.foldl (fun acc c => c.fieldTys.foldl (fun a f => a ++ holTyCollectAdts 64 f) acc) []
-  | none => []
+  | some ad => do
+    let raw <- ad.ctors.foldlM (fun acc c =>
+      c.fieldTys.foldlM (fun a f => do
+        let ds <- holTyCollectAdts 64 f
+        some (a ++ ds)) acc) []
+    some (holDedupStrings raw)
+  | none => some []
 
 def holAdtReachesDfs (fuel : Nat) (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef)
     (target : String) (visited : List String) (work : List String) : Bool :=
@@ -438,8 +496,13 @@ def holAdtReachesDfs (fuel : Nat) (thy : HolTheory) (adtName : String) (adtDef :
     | cur :: rest =>
       if cur == target then true
       else if visited.contains cur then holAdtReachesDfs fuel' thy adtName adtDef target visited rest
-      else holAdtReachesDfs fuel' thy adtName adtDef target (cur :: visited)
-        (holAdtDeps thy adtName adtDef cur ++ rest)
+      else
+        match holAdtDeps thy adtName adtDef cur with
+        | none => true -- conservative fail-closed on deep type nesting
+        | some deps =>
+          let vis' := cur :: visited
+          let freshDeps := deps.filter (fun d => !vis'.contains d && !rest.contains d)
+          holAdtReachesDfs fuel' thy adtName adtDef target vis' (freshDeps ++ rest)
 
 def holAdtReaches (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef)
     (src target : String) : Bool :=
@@ -460,22 +523,35 @@ def holMentionsScc (fuel : Nat) (thy : HolTheory) (adtName : String) (adtDef : H
       holMentionsScc fuel' thy adtName adtDef d || holMentionsScc fuel' thy adtName adtDef c
     | _ => false
 
-def holCheckPos (fuel : Nat) (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef)
-    (t : HolTy) : Bool :=
+def holCheckPosMemo (fuel : Nat) (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef)
+    (memo : List (String × Nat)) (t : HolTy) : Bool × List (String × Nat) :=
   match fuel with
-  | 0 => false -- conservative fail-closed
+  | 0 => (false, memo) -- conservative fail-closed
   | fuel' + 1 =>
     match t with
     | .arrow dom cod =>
-      !holMentionsScc 64 thy adtName adtDef dom && holCheckPos fuel' thy adtName adtDef cod
-    | .array e | .arena e => holCheckPos fuel' thy adtName adtDef e
-    | .tuple es => es.all (holCheckPos fuel' thy adtName adtDef)
+      if holMentionsScc 64 thy adtName adtDef dom then (false, memo)
+      else holCheckPosMemo fuel' thy adtName adtDef memo cod
+    | .array e | .arena e => holCheckPosMemo fuel' thy adtName adtDef memo e
+    | .tuple es =>
+      es.foldl (fun (ok, m) e =>
+        if !ok then (false, m)
+        else holCheckPosMemo fuel' thy adtName adtDef m e) (true, memo)
     | .adt cn args =>
-      ((List.range args.length).zip args).all fun (i, arg) =>
-        holCheckPos fuel' thy adtName adtDef arg &&
-          (!holMentionsScc 64 thy adtName adtDef arg ||
-            holAdtParamStrictlyPos 64 thy adtName adtDef [] cn i)
-    | _ => true
+      ((List.range args.length).zip args).foldl (fun (ok, m) (i, arg) =>
+        if !ok then (false, m)
+        else
+          let (ok1, m1) := holCheckPosMemo fuel' thy adtName adtDef m arg
+          if !ok1 then (false, m1)
+          else if !holMentionsScc 64 thy adtName adtDef arg then (true, m1)
+          else
+            let (ok2, _, m2) := holAdtParamStrictlyPosMemo 64 thy adtName adtDef [] m1 cn i
+            (ok2, m2)) (true, memo)
+    | _ => (true, memo)
+
+def holCheckPos (fuel : Nat) (thy : HolTheory) (adtName : String) (adtDef : HolAdtDef)
+    (t : HolTy) : Bool :=
+  (holCheckPosMemo fuel thy adtName adtDef [] t).1
 
 /-- Check strict positivity of an ADT definition in `thy` across direct self-reference,
     indirect parameterized ADT reference (`Neg a = Mk (a -> Int)`, `Bad = MkBad (Neg Bad)`),
@@ -485,8 +561,15 @@ def adtIsStrictlyPositive (thy : HolTheory) (adtName : String) (adtDef : HolAdtD
     ad.name != adtName &&
     holAdtReaches thy adtName adtDef ad.name adtName &&
     holAdtReaches thy adtName adtDef adtName ad.name)
-  (adtDef :: sccPeers).all fun ad =>
-    ad.ctors.all fun cdef => cdef.fieldTys.all (holCheckPos 64 thy adtName adtDef)
+  ((adtDef :: sccPeers).foldl (fun (ok, m) ad =>
+    if !ok then (false, m)
+    else
+      ad.ctors.foldl (fun (ok1, m1) cdef =>
+        if !ok1 then (false, m1)
+        else
+          cdef.fieldTys.foldl (fun (ok2, m2) fty =>
+            if !ok2 then (false, m2)
+            else holCheckPosMemo 64 thy adtName adtDef m2 fty) (true, m1)) (true, m)) (true, [])).1
 
 /-! ### Fail-Closed Scoped Free Variables & Theory-Aware Typechecking -/
 

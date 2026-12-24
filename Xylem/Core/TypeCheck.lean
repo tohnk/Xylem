@@ -1983,23 +1983,44 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
   -- 5. Validate strict positivity (direct, indirect via parameterized ADTs/records, & mutual),
   --    `linear` field containment, & `deriving (Eq, Ord)` on local types.
-  let rec collectTyCons (fuel : Nat) (t : InferTy) : List String :=
+  let dedupStrs (xs : List String) : List String :=
+    xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []
+  let rec collectTyCons (fuel : Nat) (t : InferTy) : Option (List String) :=
     match fuel with
-    | 0 => []
+    | 0 => none -- fail-closed on deep type nesting
     | fuel' + 1 =>
       match t with
-      | .con n _ args => n :: args.foldl (fun acc a => acc ++ collectTyCons fuel' a) []
+      | .con n _ args =>
+        args.foldlM (fun acc a => do
+          let ds <- collectTyCons fuel' a
+          some (acc ++ ds)) [n]
       | .array e | .arena e | .borrow _ e => collectTyCons fuel' e
-      | .tuple es => es.foldl (fun acc e => acc ++ collectTyCons fuel' e) []
-      | .fn ps r => ps.foldl (fun acc p => acc ++ collectTyCons fuel' p) (collectTyCons fuel' r)
-      | _ => []
-  let tyDirectDeps (n : String) : List String :=
+      | .tuple es =>
+        es.foldlM (fun acc e => do
+          let ds <- collectTyCons fuel' e
+          some (acc ++ ds)) []
+      | .fn ps r => do
+        let dr <- collectTyCons fuel' r
+        ps.foldlM (fun acc p => do
+          let dp <- collectTyCons fuel' p
+          some (acc ++ dp)) dr
+      | _ => some []
+  let tyDirectDeps (n : String) : Option (List String) :=
     match tenv.findAdt n with
-    | some adt => adt.ctors.foldl (fun acc ci => ci.fieldTys.foldl (fun a f => a ++ collectTyCons 64 f) acc) []
+    | some adt => do
+      let raw <- adt.ctors.foldlM (fun acc ci =>
+        ci.fieldTys.foldlM (fun a f => do
+          let ds <- collectTyCons 64 f
+          some (a ++ ds)) acc) []
+      some (dedupStrs raw)
     | none =>
       match tenv.findRecord n with
-      | some r => r.fields.foldl (fun acc (_, f) => acc ++ collectTyCons 64 f) []
-      | none => []
+      | some r => do
+        let raw <- r.fields.foldlM (fun acc (_, f) => do
+          let ds <- collectTyCons 64 f
+          some (acc ++ ds)) []
+        some (dedupStrs raw)
+      | none => some []
   let canReach (src target : String) : Bool :=
     let rec dfs (fuel : Nat) (visited : List String) (work : List String) : Bool :=
       match fuel with
@@ -2010,7 +2031,13 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         | cur :: rest =>
           if cur == target then true
           else if visited.contains cur then dfs fuel' visited rest
-          else dfs fuel' (cur :: visited) (tyDirectDeps cur ++ rest)
+          else
+            match tyDirectDeps cur with
+            | none => true -- conservative fail-closed
+            | some deps =>
+              let vis' := cur :: visited
+              let freshDeps := deps.filter (fun d => !vis'.contains d && !rest.contains d)
+              dfs fuel' vis' (freshDeps ++ rest)
     dfs 256 [] [src]
   let rec mentionsVar (fuel : Nat) (tv : Nat) (t : InferTy) : Bool :=
     match fuel with
@@ -2023,40 +2050,74 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       | .tuple es => es.any (mentionsVar fuel' tv)
       | .fn ps r => ps.any (mentionsVar fuel' tv) || mentionsVar fuel' tv r
       | _ => false
-  -- Coinductive strict-positivity check for type parameter `paramIdx` of nominal type `tyName`:
-  -- returns `true` iff every path from `tyName`'s fields to `paramIdx` crosses ZERO arrow domains.
-  let rec isParamStrictlyPos (fuel : Nat) (visited : List (String × Nat)) (tyName : String) (paramIdx : Nat) : Bool :=
+  -- Coinductive strict-positivity check with sound positive-result memoization (`!dep || visited.isEmpty`):
+  -- returns `(ok, dependedOnOuterCycle, memo')`.
+  let rec isParamStrictlyPos (fuel : Nat) (visited : List (String × Nat))
+      (memo : List (String × Nat)) (tyName : String) (paramIdx : Nat) :
+      Bool × Bool × List (String × Nat) :=
     match fuel with
-    | 0 => false -- conservative fail-closed
+    | 0 => (false, false, memo) -- conservative fail-closed
     | fuel' + 1 =>
-      if visited.contains (tyName, paramIdx) then true
+      if memo.contains (tyName, paramIdx) then (true, false, memo)
+      else if visited.contains (tyName, paramIdx) then (true, true, memo)
       else
         let vis' := (tyName, paramIdx) :: visited
-        let rec checkVarInTy (cf : Nat) (tv : Nat) (t : InferTy) : Bool :=
+        let rec checkVarInTy (cf : Nat) (tv : Nat) (m : List (String × Nat)) (t : InferTy) :
+            Bool × Bool × List (String × Nat) :=
           match cf with
-          | 0 => false -- conservative fail-closed
+          | 0 => (false, false, m) -- conservative fail-closed
           | cf' + 1 =>
             match t with
-            | .fn ps r => ps.all (fun p => !mentionsVar 64 tv p) && checkVarInTy cf' tv r
-            | .array e | .arena e | .borrow _ e => checkVarInTy cf' tv e
-            | .tuple es => es.all (checkVarInTy cf' tv)
+            | .fn ps r =>
+              if ps.any (fun p => mentionsVar 64 tv p) then (false, false, m)
+              else checkVarInTy cf' tv m r
+            | .array e | .arena e | .borrow _ e => checkVarInTy cf' tv m e
+            | .tuple es =>
+              es.foldl (fun (ok, dep, mc) e =>
+                if !ok then (false, dep, mc)
+                else
+                  let (ok1, dep1, mc1) := checkVarInTy cf' tv mc e
+                  (ok1, dep || dep1, mc1)) (true, false, m)
             | .con cn _ args =>
-              ((List.range args.length).zip args).all fun (idx, arg) =>
-                checkVarInTy cf' tv arg &&
-                  (!mentionsVar 64 tv arg || isParamStrictlyPos fuel' vis' cn idx)
-            | _ => true
-        match tenv.findAdt tyName with
-        | some adt =>
-          match adt.typeParams[paramIdx]? with
-          | none => false
-          | some tv => adt.ctors.all fun ci => ci.fieldTys.all (checkVarInTy 64 tv)
-        | none =>
-          match tenv.findRecord tyName with
-          | some r =>
-            match r.typeParams[paramIdx]? with
-            | none => false
-            | some tv => r.fields.all fun (_, fty) => checkVarInTy 64 tv fty
-          | none => false
+              ((List.range args.length).zip args).foldl (fun (ok, dep, mc) (idx, arg) =>
+                if !ok then (false, dep, mc)
+                else
+                  let (ok1, dep1, mc1) := checkVarInTy cf' tv mc arg
+                  if !ok1 then (false, dep || dep1, mc1)
+                  else if !mentionsVar 64 tv arg then (true, dep || dep1, mc1)
+                  else
+                    let (ok2, dep2, mc2) := isParamStrictlyPos fuel' vis' mc1 cn idx
+                    (ok2, dep || dep1 || dep2, mc2)) (true, false, m)
+            | _ => (true, false, m)
+        let fieldTys? : Option (Nat × List InferTy) :=
+          match tenv.findAdt tyName with
+          | some adt =>
+            match adt.typeParams[paramIdx]? with
+            | none => none
+            | some tv => some (tv, adt.ctors.foldl (fun acc ci => acc ++ ci.fieldTys) [])
+          | none =>
+            match tenv.findRecord tyName with
+            | some r =>
+              match r.typeParams[paramIdx]? with
+              | none => none
+              | some tv => some (tv, r.fields.map Prod.snd)
+            | none => none
+        match fieldTys? with
+        | none => (false, false, memo)
+        | some (tv, ftys) =>
+          let (ok, dep, mFin) :=
+            ftys.foldl (fun (ok0, dep0, m0) fty =>
+              if !ok0 then (false, dep0, m0)
+              else
+                let (ok1, dep1, m1) := checkVarInTy 64 tv m0 fty
+                (ok1, dep0 || dep1, m1)) (true, false, memo)
+          if ok then
+            if !dep || visited.isEmpty then
+              (true, false, if mFin.contains (tyName, paramIdx) then mFin else (tyName, paramIdx) :: mFin)
+            else
+              (true, true, mFin)
+          else
+            (false, false, mFin)
   let checkStrictPosFor (root : String) (t0 : InferTy) : Bool :=
     let rec mentionsScc (fuel : Nat) (t : InferTy) : Bool :=
       match fuel with
@@ -2068,20 +2129,31 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         | .tuple es => es.any (mentionsScc fuel')
         | .fn ps r => ps.any (mentionsScc fuel') || mentionsScc fuel' r
         | _ => false
-    let rec checkPos (fuel : Nat) (t : InferTy) : Bool :=
+    let rec checkPos (fuel : Nat) (memo : List (String × Nat)) (t : InferTy) :
+        Bool × List (String × Nat) :=
       match fuel with
-      | 0 => false -- conservative fail-closed
+      | 0 => (false, memo) -- conservative fail-closed
       | fuel' + 1 =>
         match t with
-        | .fn ps r => ps.all (fun p => !mentionsScc 64 p) && checkPos fuel' r
-        | .array e | .arena e | .borrow _ e => checkPos fuel' e
-        | .tuple es => es.all (checkPos fuel')
+        | .fn ps r =>
+          if ps.any (fun p => mentionsScc 64 p) then (false, memo)
+          else checkPos fuel' memo r
+        | .array e | .arena e | .borrow _ e => checkPos fuel' memo e
+        | .tuple es =>
+          es.foldl (fun (ok, m) e =>
+            if !ok then (false, m) else checkPos fuel' m e) (true, memo)
         | .con cn _ args =>
-          ((List.range args.length).zip args).all fun (idx, arg) =>
-            checkPos fuel' arg &&
-              (!mentionsScc 64 arg || isParamStrictlyPos 64 [] cn idx)
-        | _ => true
-    checkPos 64 t0
+          ((List.range args.length).zip args).foldl (fun (ok, m) (idx, arg) =>
+            if !ok then (false, m)
+            else
+              let (ok1, m1) := checkPos fuel' m arg
+              if !ok1 then (false, m1)
+              else if !mentionsScc 64 arg then (true, m1)
+              else
+                let (ok2, _, m2) := isParamStrictlyPos 64 [] m1 cn idx
+                (ok2, m2)) (true, memo)
+        | _ => (true, memo)
+    (checkPos 64 [] t0).1
   for dd in dataDecls do
     let canon := qualifyName m.name false dd.name
     if let some adt := tenv.findAdt canon then

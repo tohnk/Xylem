@@ -169,18 +169,20 @@ private def checkTyRepresentable (fuel : Nat) (unboxFuel : Nat)
             checkTyRepresentable fuel' unboxFuel' (monoName :: unboxVisited) boxedVisited prog inner
         | .fieldlessEnum => .ok ()
         | .boxedTagged =>
-          if boxedVisited.contains monoName then .ok ()
+          let tag := "adt:" ++ monoName
+          if boxedVisited.contains tag then .ok ()
           else
-            let bv' := monoName :: boxedVisited
+            let bv' := tag :: boxedVisited
             madt.ctors.forM fun c =>
               c.fields.forM (checkTyRepresentable fuel' 32 [] bv' prog)
       | none => .error s!"unknown monomorphic ADT `{monoName}` in LLVM codegen"
     | .record monoName =>
       match findMonoRecord prog monoName with
       | some mrec =>
-        if boxedVisited.contains monoName then .ok ()
+        let tag := "rec:" ++ monoName
+        if boxedVisited.contains tag then .ok ()
         else
-          let bv' := monoName :: boxedVisited
+          let bv' := tag :: boxedVisited
           mrec.fields.forM (fun (_, fty) => checkTyRepresentable fuel' 32 [] bv' prog fty)
       | none => .error s!"unknown monomorphic record `{monoName}` in LLVM codegen"
     | .array e | .arena e => checkTyRepresentable fuel' 32 [] boxedVisited prog e

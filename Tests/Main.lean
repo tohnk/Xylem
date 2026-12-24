@@ -204,17 +204,23 @@ private def testUnitCore : IO Unit := do
     (match emitLlvmModule badRecWrapProg with
      | .error msg => containsSubstr msg "unboxed/borrow type depth limit (32)"
      | .ok _ => false)
+  -- REG2B-6 / REG3B-3: Truly discriminating `.adt "Same"` vs `.record "Same"` namespace test:
+  -- 62 tuple layers inside `.adt "Same"` put `.record "Same"` at fuel=1; pre-fix (`56554e9`)
+  -- collided `"Same"` in `boxedVisited` and returned `.ok`, whereas post-fix `"rec:Same" ∉ ["adt:Same"]`
+  -- descends into `.int` at fuel=0 and fails with `"type nesting depth limit (64)"`!
+  let rec nestCoreTuple (n : Nat) (t : Ty) : Ty :=
+    match n with | 0 => t | k + 1 => .tuple [nestCoreTuple k t]
   let sameNameNsProg : CoreProgram :=
     { layer := .core, moduleName := "SameNs", exports := []
     , adts := [{ monoName := "Same", baseName := "Same", repr := .boxedTagged
-               , ctors := [{ name := "MkSame", tag := 0, fields := [.record "Same"] }] }]
-    , records := [{ monoName := "Same", baseName := "Same", fields := [("bad", .adt "NoSuchAdt")] }]
+               , ctors := [{ name := "MkSame", tag := 0, fields := [nestCoreTuple 62 (.record "Same")] }] }]
+    , records := [{ monoName := "Same", baseName := "Same", fields := [("x", .int)] }]
     , foreigns := []
     , functions := [{ name := "f", params := [("x", .adt "Same")], retTy := .int, body := .atom (.intLit 0), isCompilerGenerated := false }]
     , closures := [] }
   expect "REG2B-6 emitLlvmModule distinguishes .adt and .record namespaces in boxedVisited"
     (match emitLlvmModule sameNameNsProg with
-     | .error msg => containsSubstr msg "unknown monomorphic ADT"
+     | .error msg => containsSubstr msg "type nesting depth limit (64)"
      | .ok _ => false)
 
   -- REG2-3 / REG2B-5: Truly discriminating Lexer float exponent saturation test

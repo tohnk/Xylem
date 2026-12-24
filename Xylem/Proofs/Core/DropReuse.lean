@@ -1026,30 +1026,58 @@ inductive FieldStep where
 def pathsOverlap (p1 p2 : List FieldStep) : Bool :=
   p1.isPrefixOf p2 || p2.isPrefixOf p1
 
-/-- A linear borrowed-slot capability pointing to `(rootOwner, path)` inside a live container
-    `rootOwner ∈ H`. -/
+/-- A tracked borrow/projection capability pointing to `(rootOwner, path)` inside container
+    `rootOwner`. `canConsume = true` ONLY for field projections out of owned/consumable
+    containers (`recordProj`, `tupleProj`, `ctorProj`); `canConsume = false` for shared
+    `.borrowVal` references (which can never be `.dropVal`'d or `.takeOwned`'d). -/
 structure SlotCap where
   slotName : String
   rootOwner : String
   path : List FieldStep
+  canConsume : Bool := true
   deriving Repr, BEq, DecidableEq
 
-/-- Exact ownership capability state for projected `.borrow` slots:
-    - `live`: live linear `.borrow` projections `(slotName, rootOwner, path)`.
-    - `consumed`: `(rootOwner, path)` fields already moved/dropped via `.takeOwned`/`.dropVal`.
-      Forbids re-projection, alias double-free, ancestor/descendant UAF, and whole-container
-      deep drop/move until `.freeShallow` releases the outer shell. -/
+/-- Monotonic tree-capability state for tracked `.borrow` variables:
+    - `slots`: EVERY projected/borrowed variable ever bound (never erased when an owner leaves `H`
+      or a field is consumed, so dead slots are NEVER confused with caller-owned borrow params!).
+    - `consumed`: EVERY `(rootOwner, path)` already consumed via `.takeOwned`/`.dropVal`. -/
 structure SlotState where
-  live : List SlotCap
+  slots : List SlotCap
   consumed : List (String × List FieldStep)
   deriving Repr, BEq
 
-def SlotState.empty : SlotState := { live := [], consumed := [] }
+def SlotState.empty : SlotState := { slots := [], consumed := [] }
 
-/-- Retain only live slots and consumed-field records whose owning container is still live in `H`. -/
-def keepLiveOwners (H : List String) (st : SlotState) : SlotState :=
-  { live := st.live.filter (fun c => H.contains c.rootOwner)
-  , consumed := st.consumed.filter (fun (o, _) => H.contains o) }
+def notRetName (s : String) : Prop := ¬isRetName s
+
+private theorem notRetName_of_ne_ret_prefix {s : String}
+    (h : s.toList.take 5 ≠ ['_', 'r', 'e', 't', '_']) : notRetName s := by
+  intro ⟨id, hEq⟩
+  have h1 : (s!"_ret_{id}").toList = '_' :: 'r' :: 'e' :: 't' :: '_' :: (toString id).toList := by
+    change ("_ret_" ++ toString id).toList = _
+    rw [String.toList_append]; rfl
+  rw [hEq, h1] at h
+  exact h rfl
+
+/-- True iff no internal `_ret_*` exit-temporary name appears in `st.slots` or `st.consumed`. -/
+def noRetInState (st : SlotState) : Prop :=
+  (∀ c ∈ st.slots, notRetName c.slotName ∧ notRetName c.rootOwner) ∧
+  (∀ cp ∈ st.consumed, notRetName cp.1)
+
+/-- True iff slot capability `c` is currently live and valid under live owned handles `H` and
+    consumed-field history `st.consumed`: its `rootOwner` is still in `H` AND no consumed path
+    of `c.rootOwner` overlaps `c.path`. -/
+def slotIsValid (H : List String) (st : SlotState) (c : SlotCap) : Bool :=
+  H.contains c.rootOwner &&
+  !(st.consumed.any fun (o, cp) => o == c.rootOwner && pathsOverlap cp c.path)
+
+/-- True iff `a` is NOT an invalidated/dead tracked borrow slot (caller-owned borrow params
+    absent from `st.slots` pass vacuously; every tracked slot in `st.slots` MUST satisfy
+    `slotIsValid H st c = true`). Closes all clone/borrow/proj/tag/call/return UAF (`REG3B-2`)! -/
+def atomNotDeadSlot (H : List String) (st : SlotState) (a : Atom) : Prop :=
+  match a with
+  | .var n _ => ∀ c ∈ st.slots, c.slotName = n -> slotIsValid H st c = true
+  | _ => True
 
 /-- True iff `owner` has ZERO partially-consumed child fields in `st` (required for whole-container
     deep moves, `.dropVal`, `.cloneVal`, `.borrowVal`, and closure calls). -/
@@ -1064,105 +1092,141 @@ def noConsumedIn (ls : LiveSet) (st : SlotState) : Prop :=
 def LiveAllNeedsDrop (prog : CoreProgram) (ls : LiveSet) : Prop :=
   ∀ p ∈ ls, prog.needsDrop p.2 = true
 
-/-- Sound control-flow join polarity between branch state `S_br` and joined state `S_out`:
-    - `live` capabilities are intersected (`c ∈ S_out.live → c ∈ S_br.live`),
-    - `consumed` prohibitions are unioned (`cp ∈ S_br.consumed → cp ∈ S_out.consumed`). -/
-def slotStateValidJoin (S_out S_br : SlotState) : Prop :=
-  (∀ c ∈ S_out.live, c ∈ S_br.live) ∧ (∀ cp ∈ S_br.consumed, cp ∈ S_out.consumed)
+/-- True iff a `letVal` binder `name` does not shadow any live owned handle in `H`, any tracked
+    slot name or root owner in `st.slots`, or any owner in `st.consumed` (closes `REG2B-1`,
+    `REG3B-1`, and owner-name resurrection!). -/
+def freshBinderForState (H : List String) (st : SlotState) (name : String) : Prop :=
+  name ∉ H ∧
+  (∀ c ∈ st.slots, c.slotName ≠ name ∧ c.rootOwner ≠ name) ∧
+  (∀ cp ∈ st.consumed, cp.1 ≠ name)
 
-/-- Exact single-atom heap transition: moving a drop-requiring variable requires it to be live
-    in `H` with zero partially-consumed child fields (forbidding use-after-move / double-free)
-    and removes it from `H`. -/
+/-- Sound control-flow join polarity between entry `S_in`, branch state `S_br`, and joined `S_out`:
+    - Every pre-case tracked slot remains tracked (`S_in.slots ⊆ S_out.slots`),
+    - No branch-local slot escapes as a new capability (`S_out.slots ⊆ S_br.slots`),
+    - Every consumed field from ANY branch stays permanently consumed (`S_br.consumed ⊆ S_out.consumed`). -/
+def slotStateValidJoin (S_in S_out S_br : SlotState) : Prop :=
+  (∀ c ∈ S_in.slots, c ∈ S_out.slots) ∧
+  (∀ c ∈ S_out.slots, c ∈ S_br.slots) ∧
+  (∀ cp ∈ S_br.consumed, cp ∈ S_out.consumed)
+
+/-- Resolve `(rootOwner, path, canConsume)` of target `a` (either directly an owned handle in `H`
+    at path `[]`, or a tracked slot in `st.slots` — preserving deadness through nested projections!). -/
+def resolveSlotTarget (H : List String) (st : SlotState) : Atom -> Option (String × List FieldStep × Bool)
+  | .var n _ =>
+    if H.contains n then some (n, [], true)
+    else
+      match st.slots.find? (fun c => c.slotName == n) with
+      | some c => some (c.rootOwner, c.path, c.canConsume)
+      | none => none
+  | _ => none
+
+/-- Exact single-atom heap transition:
+    - Forbids consuming/returning any dead tracked borrow slot (`atomNotDeadSlot H st a`),
+    - Moving a drop-requiring owned handle requires `n ∈ H ∧ noConsumedFields st n` and removes `n` from `H`. -/
 def HeapConsumeAtom (prog : CoreProgram) (H : List String) (st : SlotState) (a : Atom)
     (H' : List String) : Prop :=
+  atomNotDeadSlot H st a ∧
   match a with
   | .var n t =>
     if prog.needsDrop t then n ∈ H ∧ noConsumedFields st n ∧ H' = H.filter (· != n)
     else H' = H
   | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => H' = H
 
-/-- Non-consuming read-liveness check for projections and tag reads: reading a drop-requiring
-    owned handle requires that handle to be currently live in `H`. -/
-def HeapReadAtom (prog : CoreProgram) (H : List String) (a : Atom) : Prop :=
+/-- Non-consuming read-liveness check for tag reads and projection targets:
+    requires `a` to be neither a dead borrow slot nor a moved owned handle. -/
+def HeapReadAtom (prog : CoreProgram) (H : List String) (st : SlotState) (a : Atom) : Prop :=
+  atomNotDeadSlot H st a ∧
   match a with
   | .var n t => prog.needsDrop t = true → n ∈ H
   | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => True
 
+/-- Field-level projection read-liveness check (`.tupleProj`, `.recordProj`, `.ctorProj`):
+    checks `HeapReadAtom` AND forbids reading any field `(owner, basePath ++ [step])` that
+    overlaps an already-consumed path in `st.consumed` (closes `REG3B-2` non-borrow proj UAF!). -/
+def HeapReadProjField (prog : CoreProgram) (H : List String) (st : SlotState)
+    (a : Atom) (step : FieldStep) : Prop :=
+  HeapReadAtom prog H st a ∧
+  match resolveSlotTarget H st a with
+  | some (owner, basePath, _) =>
+    ∀ cp, (owner, cp) ∈ st.consumed -> pathsOverlap cp (basePath ++ [step]) = false
+  | none => True
+
 /-- Whole-container read-liveness check for operations that inspect every field of a container
-    (`.cloneVal`, `.borrowVal`, `.callClosure` callee): requires both `n ∈ H` AND zero
-    partially-consumed child fields. -/
+    (`.cloneVal`, `.borrowVal`, `.callClosure` callee):
+    forbids dead borrow slots (`atomNotDeadSlot`) AND partially-destructured owned containers! -/
 def HeapReadWholeAtom (prog : CoreProgram) (H : List String) (st : SlotState) (a : Atom) : Prop :=
+  atomNotDeadSlot H st a ∧
   match a with
   | .var n t => prog.needsDrop t = true → n ∈ H ∧ noConsumedFields st n
   | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => True
 
-/-- Resolve `(rootOwner, path)` of projection target `a` (either directly an owned handle in `H`
-    at path `[]`, or a live `.borrow` slot in `st.live` whose `rootOwner ∈ H`). -/
-def resolveSlotTarget (H : List String) (st : SlotState) : Atom -> Option (String × List FieldStep)
-  | .var n _ =>
-    if H.contains n then some (n, [])
-    else
-      match st.live.find? (fun c => c.slotName == n) with
-      | some c => if H.contains c.rootOwner then some (c.rootOwner, c.path) else none
-      | none => none
-  | _ => none
-
-/-- Grant a path-indexed linear borrowed-slot capability `{ slotName := name, rootOwner, path }`
-    when `letVal name ty rhs` projects a `.borrow` field out of a live container, PROVIDED:
-    1. `ty.isBorrow = true` and `name` is not an internal `_ret_*` exit temporary,
-    2. `name` does NOT shadow any live owned handle in `H` (`!(H.contains name)` — closes `REG2B-1`),
-    3. `name` is fresh in `st.live`, and
-    4. `newPath` does NOT overlap any already-consumed path of `rootOwner` in `st.consumed`
-       (closes `REG2B-2` re-projection after drop and `REG2B-3` projecting under/over consumed). -/
+/-- Track `.borrow` bindings in `st.slots`:
+    - Always strips any stale entry named `name` when `ty.isBorrow` (defense in depth for `REG3B-1`),
+    - On `.recordProj`/`.tupleProj`/`.ctorProj`: records `(owner, basePath ++ [step], canConsume)`
+      (even if already overlapping `st.consumed` or dead owner, so `slotIsValid` evaluates `false`
+      and rejects subsequent `.dropVal`/`.cloneVal`/`.borrowVal`!),
+    - On `.borrowVal t _`: records `(owner, basePath, canConsume := false)` so `.borrowVal` can
+      NEVER be `.dropVal`'d AND becomes invalid if `owner` is dropped/freed/partially-destructured,
+    - On `.atom (.var v _)`: copies `v`'s `SlotCap` under `name` so borrow aliasing inherits
+      ownership and invalidation! -/
 def bindSlotIfProj (H : List String) (st : SlotState) (name : String) (ty : Ty) (rhs : CoreExpr) :
     SlotState :=
   if ty.isBorrow && !(name.toList.take 5 == ['_', 'r', 'e', 't', '_']) && !(H.contains name) then
-    let stepOpt : Option (Atom × FieldStep) :=
-      match rhs with
-      | .recordProj t _ i _ => some (t, .record i)
-      | .tupleProj t i _ => some (t, .tuple i)
-      | .ctorProj t _ tag i _ => some (t, .ctor tag i)
-      | _ => none
-    match stepOpt with
-    | some (t, step) =>
+    let cleanSlots := st.slots.filter (fun c => c.slotName != name)
+    match rhs with
+    | .recordProj t _ i _ =>
       match resolveSlotTarget H st t with
-      | some (owner, basePath) =>
-        let newPath := basePath ++ [step]
-        if st.live.any (fun c => c.slotName == name) ||
-           st.consumed.any (fun (o, cp) => o == owner && pathsOverlap cp newPath) then
-          st
-        else
-          { st with live := { slotName := name, rootOwner := owner, path := newPath } :: st.live }
-      | none => st
-    | none => st
+      | some (owner, basePath, cc) =>
+        { st with slots := { slotName := name, rootOwner := owner, path := basePath ++ [.record i], canConsume := cc } :: cleanSlots }
+      | none => { st with slots := cleanSlots }
+    | .tupleProj t i _ =>
+      match resolveSlotTarget H st t with
+      | some (owner, basePath, cc) =>
+        { st with slots := { slotName := name, rootOwner := owner, path := basePath ++ [.tuple i], canConsume := cc } :: cleanSlots }
+      | none => { st with slots := cleanSlots }
+    | .ctorProj t _ tag i _ =>
+      match resolveSlotTarget H st t with
+      | some (owner, basePath, cc) =>
+        { st with slots := { slotName := name, rootOwner := owner, path := basePath ++ [.ctor tag i], canConsume := cc } :: cleanSlots }
+      | none => { st with slots := cleanSlots }
+    | .borrowVal t _ =>
+      match resolveSlotTarget H st t with
+      | some (owner, basePath, _) =>
+        { st with slots := { slotName := name, rootOwner := owner, path := basePath, canConsume := false } :: cleanSlots }
+      | none => { st with slots := cleanSlots }
+    | .atom (.var v _) =>
+      if H.contains v then { st with slots := cleanSlots }
+      else
+        match st.slots.find? (fun c => c.slotName == v) with
+        | some c => { st with slots := { c with slotName := name } :: cleanSlots }
+        | none => { st with slots := cleanSlots }
+    | _ => { st with slots := cleanSlots }
   else st
 
-/-- Single-atom transition for `.takeOwned` and `.dropVal` with path-indexed tree capability tracking:
+/-- Single-atom transition for `.takeOwned` and `.dropVal` with monotonic tree capability tracking:
     - **Owned handle (`t.isBorrow = false ∧ n ∈ H`):** requires zero partially-consumed child fields
-      (`noConsumedFields st n`), removes `n` from `H`, and purges `n` from `st.live` & `st.consumed`.
-    - **Projected `.borrow` slot (`t.isBorrow = true ∧ n ∉ H`):** requires a live `c ∈ st.live`
-      with `c.slotName = n`, `c.rootOwner ∈ H`, and zero overlapping consumed paths for `c.rootOwner`;
-      appends `(c.rootOwner, c.path)` to `st.consumed` and purges from `st.live` EVERY slot of
-      `c.rootOwner` whose path overlaps `c.path` (invalidating aliases, descendants, AND ancestors
-      while preserving disjoint sibling fields!). -/
+      (`noConsumedFields st n`), removes `n` from `H`, and keeps `st` intact (so any existing
+      slots pointing into `n` immediately fail `slotIsValid H' st`!).
+    - **Projected `.borrow` slot (`t.isBorrow = true ∧ n ∉ H`):** requires a tracked `c ∈ st.slots`
+      with `c.slotName = n`, `c.canConsume = true`, and `slotIsValid H st c = true`; appends
+      `(c.rootOwner, c.path)` to `st.consumed` (immediately invalidating `c`, every alias, every
+      descendant, and every ancestor via `slotIsValid` while keeping disjoint sibling fields valid!). -/
 def HeapConsumeSlotOrOwned (H : List String) (st : SlotState) (a : Atom)
     (H' : List String) (st' : SlotState) : Prop :=
   match a with
   | .var n t =>
     (t.isBorrow = false ∧ n ∈ H ∧ noConsumedFields st n ∧
-      H' = H.filter (· != n) ∧ st' = keepLiveOwners (H.filter (· != n)) st) ∨
+      H' = H.filter (· != n) ∧ st' = st) ∨
     (t.isBorrow = true ∧ n ∉ H ∧
-      (∃ c ∈ st.live, c.slotName = n ∧ c.rootOwner ∈ H ∧
-        (∀ cp, (c.rootOwner, cp) ∈ st.consumed -> pathsOverlap cp c.path = false) ∧
+      (∃ c ∈ st.slots, c.slotName = n ∧ c.canConsume = true ∧ slotIsValid H st c = true ∧
         H' = H ∧
-        st' = { live := st.live.filter (fun s => !(s.rootOwner == c.rootOwner && pathsOverlap s.path c.path))
-              , consumed := (c.rootOwner, c.path) :: st.consumed }))
+        st' = { st with consumed := (c.rootOwner, c.path) :: st.consumed }))
   | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit =>
     H' = H ∧ st' = st
 
 /-- Unconditional single-atom heap removal (used by `.freeShallow`):
     requires the container handle to be live in `H` (forbidding double-free!) and removes it,
-    releasing the outer container shell even when its fields have already been moved/dropped. -/
+    automatically invalidating all tracked slots pointing into it (since `rootOwner ∉ H'`). -/
 def HeapConsumeAtomUncond (H : List String) (a : Atom) (H' : List String) : Prop :=
   match a with
   | .var n _ => n ∈ H ∧ H' = H.filter (· != n)
@@ -1173,81 +1237,83 @@ inductive HeapConsumeAtoms (prog : CoreProgram) :
   | nil {H st} : HeapConsumeAtoms prog H st [] H
   | cons {H H1 H2 st a rest} :
       HeapConsumeAtom prog H st a H1 ->
-      HeapConsumeAtoms prog H1 (keepLiveOwners H1 st) rest H2 ->
+      HeapConsumeAtoms prog H1 st rest H2 ->
       HeapConsumeAtoms prog H st (a :: rest) H2
 
 /-- **Strict Exact-Once Tree-Capability Heap-Balance Judgment (`HeapBalanced`):**
     `HeapBalanced prog H_in S_in e H_out S_out` holds iff along EVERY execution path of `e`
-    starting from live owned handles `H_in` and tree-capability state `S_in`:
-    1. Every move, `.dropVal`, `.takeOwned`, `.cloneVal`, `.borrowVal`, and `.freeShallow`
-       obeys exact-once ownership across both root containers AND nested field paths
-       (**zero double-free, zero alias double-free, zero parent/child UAF, zero shadow-handle
-       double-free, zero dropping borrow params, zero whole-drop after partial field drop**),
-    2. Every drop-requiring OR `.borrow` `letVal` binder is disjoint from live owned `H1`, and
+    starting from live owned handles `H_in` and monotonic tree-capability state `S_in`:
+    1. Every move, `.dropVal`, `.takeOwned`, `.cloneVal`, `.borrowVal`, `.callClosure`,
+       projection, `.ctorTag`, and `.freeShallow` obeys exact-once ownership across both root
+       containers AND nested field paths (**zero double-free, zero alias double-free, zero
+       parent/child/clone/borrow/proj/return UAF, zero owned-or-borrow shadow double-free, zero
+       owner-name resurrection, zero dropping borrow params or `.borrowVal` refs, zero whole-drop
+       after partial field drop**),
+    2. Every drop-requiring OR `.borrow` `letVal` binder satisfies `freshBinderForState H1 S1 name`,
     3. Every non-trapping exit path ends with exact live handle list `H_out` (**zero memory leaks**
-       when `H_out = []` and `S_out = SlotState.empty` at function exit!). -/
+       and **zero live slot capabilities** when `H_out = []` at function exit!). -/
 inductive HeapBalanced (prog : CoreProgram) :
     List String -> SlotState -> CoreExpr -> List String -> SlotState -> Prop where
   | atom {H H' S a} :
       HeapConsumeAtom prog H S a H' ->
-      HeapBalanced prog H S (.atom a) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.atom a) H' S
   | stringLit {H S s} :
       HeapBalanced prog H S (.stringLit s) H S
   | unary {H H' S op arg ty} :
       HeapConsumeAtom prog H S arg H' ->
-      HeapBalanced prog H S (.unary op arg ty) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.unary op arg ty) H' S
   | binary {H H1 H2 S op l r ty} :
       HeapConsumeAtom prog H S l H1 ->
-      HeapConsumeAtom prog H1 (keepLiveOwners H1 S) r H2 ->
-      HeapBalanced prog H S (.binary op l r ty) H2 (keepLiveOwners H2 S)
+      HeapConsumeAtom prog H1 S r H2 ->
+      HeapBalanced prog H S (.binary op l r ty) H2 S
   | callDirect {H H' S fn args ty} :
       HeapConsumeAtoms prog H S args H' ->
-      HeapBalanced prog H S (.callDirect fn args ty) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.callDirect fn args ty) H' S
   | callForeign {H H' S cSym args ty} :
       HeapConsumeAtoms prog H S args H' ->
-      HeapBalanced prog H S (.callForeign cSym args ty) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.callForeign cSym args ty) H' S
   | makeClosure {H H' S clo caps ty} :
       HeapConsumeAtoms prog H S caps H' ->
-      HeapBalanced prog H S (.makeClosure clo caps ty) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.makeClosure clo caps ty) H' S
   | callClosure {H H' S cal args ty} :
       HeapReadWholeAtom prog H S cal ->
       HeapConsumeAtoms prog H S args H' ->
-      HeapBalanced prog H S (.callClosure cal args ty) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.callClosure cal args ty) H' S
   | makeTuple {H H' S elems ty} :
       HeapConsumeAtoms prog H S elems H' ->
-      HeapBalanced prog H S (.makeTuple elems ty) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.makeTuple elems ty) H' S
   | tupleProj {H S t idx ty} :
-      HeapReadAtom prog H t ->
+      HeapReadProjField prog H S t (.tuple idx) ->
       HeapBalanced prog H S (.tupleProj t idx ty) H S
   | makeRecord {H H' S mn fs ty} :
       HeapConsumeAtoms prog H S fs H' ->
-      HeapBalanced prog H S (.makeRecord mn fs ty) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.makeRecord mn fs ty) H' S
   | recordProj {H S t mn idx ty} :
-      HeapReadAtom prog H t ->
+      HeapReadProjField prog H S t (.record idx) ->
       HeapBalanced prog H S (.recordProj t mn idx ty) H S
   | recordSetInPlace {H H1 H2 S t mn idx v ty} :
       HeapConsumeAtom prog H S t H1 ->
-      HeapConsumeAtom prog H1 (keepLiveOwners H1 S) v H2 ->
-      HeapBalanced prog H S (.recordSetInPlace t mn idx v ty) H2 (keepLiveOwners H2 S)
+      HeapConsumeAtom prog H1 S v H2 ->
+      HeapBalanced prog H S (.recordSetInPlace t mn idx v ty) H2 S
   | makeCtor {H H' S mn tag fs ty} :
       HeapConsumeAtoms prog H S fs H' ->
-      HeapBalanced prog H S (.makeCtor mn tag fs ty) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.makeCtor mn tag fs ty) H' S
   | ctorTag {H S t mn} :
-      HeapReadAtom prog H t ->
+      HeapReadAtom prog H S t ->
       HeapBalanced prog H S (.ctorTag t mn) H S
   | ctorProj {H S t mn tag idx ty} :
-      HeapReadAtom prog H t ->
+      HeapReadProjField prog H S t (.ctor tag idx) ->
       HeapBalanced prog H S (.ctorProj t mn tag idx ty) H S
   | makeArray {H H' S elems et} :
       HeapConsumeAtoms prog H S elems H' ->
-      HeapBalanced prog H S (.makeArray elems et) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.makeArray elems et) H' S
   | arraySet {H H1 H2 S arr idx val et} :
       HeapConsumeAtom prog H S arr H1 ->
-      HeapConsumeAtom prog H1 (keepLiveOwners H1 S) val H2 ->
-      HeapBalanced prog H S (.arraySet arr idx val et) H2 (keepLiveOwners H2 S)
+      HeapConsumeAtom prog H1 S val H2 ->
+      HeapBalanced prog H S (.arraySet arr idx val et) H2 S
   | arraySwap {H H' S arr i j et} :
       HeapConsumeAtom prog H S arr H' ->
-      HeapBalanced prog H S (.arraySwap arr i j et) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.arraySwap arr i j et) H' S
   | borrowVal {H S t ty} :
       HeapReadWholeAtom prog H S t ->
       HeapBalanced prog H S (.borrowVal t ty) H S
@@ -1262,91 +1328,35 @@ inductive HeapBalanced (prog : CoreProgram) :
       HeapBalanced prog H S (.dropVal t ty) H' S'
   | freeShallow {H H' S t} :
       HeapConsumeAtomUncond H t H' ->
-      HeapBalanced prog H S (.freeShallow t) H' (keepLiveOwners H' S)
+      HeapBalanced prog H S (.freeShallow t) H' S
   | trap {H H' S S' r ty} :
       HeapBalanced prog H S (.trap r ty) H' S'
   | letVal {H H1 H2 S S1 S2 name ty rhs body} :
       HeapBalanced prog H S rhs H1 S1 ->
-      ((prog.needsDrop ty = true ∨ ty.isBorrow = true) -> name ∉ H1) ->
+      ((prog.needsDrop ty = true ∨ ty.isBorrow = true) -> freshBinderForState H1 S1 name) ->
       HeapBalanced prog (if prog.needsDrop ty then name :: H1 else H1)
         (bindSlotIfProj H1 S1 name ty rhs) body H2 S2 ->
       HeapBalanced prog H S (.letVal name ty rhs body) H2 S2
   | caseBool {H H' S S1 S2 S' s onT onF ty} :
       HeapBalanced prog H S onT H' S1 ->
       HeapBalanced prog H S onF H' S2 ->
-      slotStateValidJoin S' S1 ->
-      slotStateValidJoin S' S2 ->
+      slotStateValidJoin S S' S1 ->
+      slotStateValidJoin S S' S2 ->
       HeapBalanced prog H S (.caseBool s onT onF ty) H' S'
   | caseInt {H H' S Sdef S' s brs defBr ty} (Sbrs : Int × CoreExpr -> SlotState) :
       (∀ k br, (k, br) ∈ brs -> HeapBalanced prog H S br H' (Sbrs (k, br))) ->
-      (∀ k br, (k, br) ∈ brs -> slotStateValidJoin S' (Sbrs (k, br))) ->
+      (∀ k br, (k, br) ∈ brs -> slotStateValidJoin S S' (Sbrs (k, br))) ->
       HeapBalanced prog H S defBr H' Sdef ->
-      slotStateValidJoin S' Sdef ->
+      slotStateValidJoin S S' Sdef ->
       HeapBalanced prog H S (.caseInt s brs defBr ty) H' S'
 
-private theorem keepLiveOwners_filter_nested (H : List String) (p : String -> Bool) (S : SlotState) :
-    keepLiveOwners (H.filter p) (keepLiveOwners H S) = keepLiveOwners (H.filter p) S := by
-  cases S with
-  | mk live consumed =>
-    unfold keepLiveOwners
-    congr 1
-    · rw [List.filter_filter]; congr 1; funext c
-      by_cases hm : c.rootOwner ∈ H <;> simp [hm]
-    · rw [List.filter_filter]; congr 1; funext ⟨o, _⟩
-      by_cases hm : o ∈ H <;> simp [hm]
+private theorem slotIsValid_nil (S : SlotState) (c : SlotCap) :
+    slotIsValid [] S c = false := by
+  simp [slotIsValid]
 
-private theorem keepLiveOwners_sub_left (H1 H2 : List String) (S : SlotState)
-    (hSub : ∀ x ∈ H2, x ∈ H1) :
-    keepLiveOwners H2 (keepLiveOwners H1 S) = keepLiveOwners H2 S := by
-  cases S with
-  | mk live consumed =>
-    unfold keepLiveOwners
-    congr 1
-    · rw [List.filter_filter]; congr 1; funext c
-      by_cases hm : c.rootOwner ∈ H2
-      · have hm1 := hSub c.rootOwner hm; simp [hm, hm1]
-      · simp [hm]
-    · rw [List.filter_filter]; congr 1; funext ⟨o, _⟩
-      by_cases hm : o ∈ H2
-      · have hm1 := hSub o hm; simp [hm, hm1]
-      · simp [hm]
-
-private theorem keepLiveOwners_idemp (H : List String) (S : SlotState) :
-    keepLiveOwners H (keepLiveOwners H S) = keepLiveOwners H S :=
-  keepLiveOwners_sub_left H H S (fun _ h => h)
-
-private theorem keepLiveOwners_empty_eq (S : SlotState) :
-    keepLiveOwners [] S = SlotState.empty := by
-  cases S with
-  | mk live consumed =>
-    unfold keepLiveOwners SlotState.empty
-    congr 1
-    · induction live with | nil => rfl | cons _ _ _ => simp
-    · induction consumed with | nil => rfl | cons _ _ _ => simp
-
-private theorem slotStateValidJoin_refl (S : SlotState) : slotStateValidJoin S S :=
-  ⟨fun _ h => h, fun _ h => h⟩
-
-private theorem keepLiveOwners_validJoin {H : List String} {S_out S_br : SlotState}
-    (hJ : slotStateValidJoin S_out S_br) :
-    slotStateValidJoin (keepLiveOwners H S_out) (keepLiveOwners H S_br) := by
-  constructor
-  · intro c hc
-    rcases List.mem_filter.mp hc with ⟨hIn, hLive⟩
-    exact List.mem_filter.mpr ⟨hJ.1 c hIn, hLive⟩
-  · intro cp hcp
-    rcases List.mem_filter.mp hcp with ⟨hIn, hLive⟩
-    exact List.mem_filter.mpr ⟨hJ.2 cp hIn, hLive⟩
-
-private theorem noConsumedFields_keepLiveOwners {H : List String} {S : SlotState} {o : String}
-    (h : noConsumedFields S o) : noConsumedFields (keepLiveOwners H S) o := by
-  intro p hp
-  exact h p (List.mem_filter.mp hp).1
-
-private theorem noConsumedFields_of_keepLiveOwners {H : List String} {S : SlotState} {o : String}
-    (ho : o ∈ H) (h : noConsumedFields (keepLiveOwners H S) o) : noConsumedFields S o := by
-  intro p hp
-  exact h p (List.mem_filter.mpr ⟨hp, List.contains_iff_mem.mpr ho⟩)
+private theorem slotStateValidJoin_refl {S_in S : SlotState}
+    (hSub : ∀ c ∈ S_in.slots, c ∈ S.slots) : slotStateValidJoin S_in S S :=
+  ⟨hSub, fun _ h => h, fun _ h => h⟩
 
 private theorem needsDrop_implies_not_borrow (prog : CoreProgram) (t : Ty)
     (h : prog.needsDrop t = true) : t.isBorrow = false := by
@@ -1357,85 +1367,99 @@ private theorem needsDrop_implies_not_borrow (prog : CoreProgram) (t : Ty)
   | int | byte | float | bool | char | string | unit | console | file
   | array _ | arena _ | tuple _ | adt _ | record _ | fn _ _ => rfl
 
-private theorem resolveSlotTarget_mem (H1 : List String) (S1 : SlotState) (t : Atom)
-    (owner : String) (path : List FieldStep)
-    (hRes : resolveSlotTarget H1 S1 t = some (owner, path)) : owner ∈ H1 := by
+private theorem resolveSlotTarget_noRet (H : List String) (S : SlotState) (t : Atom)
+    (owner : String) (path : List FieldStep) (cc : Bool)
+    (hNoRetH : ∀ n ∈ H, notRetName n)
+    (hNoRetS : noRetInState S)
+    (hRes : resolveSlotTarget H S t = some (owner, path, cc)) : notRetName owner := by
   cases t with
   | var vn vt =>
     unfold resolveSlotTarget at hRes
-    cases hC : H1.contains vn with
+    cases hC : H.contains vn with
     | true =>
       simp only [hC, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hRes
-      rcases hRes with ⟨rfl, _⟩
-      exact List.contains_iff_mem.mp hC
+      rcases hRes with ⟨rfl, _, _⟩
+      exact hNoRetH vn (List.contains_iff_mem.mp hC)
     | false =>
       simp only [hC, Bool.false_eq_true, ↓reduceIte] at hRes
-      cases hF : S1.live.find? (fun c => c.slotName == vn) with
+      cases hF : S.slots.find? (fun c => c.slotName == vn) with
       | none => simp [hF] at hRes
       | some c =>
-        simp only [hF] at hRes
-        cases hCo : H1.contains c.rootOwner with
-        | true =>
-          simp only [hCo, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hRes
-          rcases hRes with ⟨rfl, _⟩
-          exact List.contains_iff_mem.mp hCo
-        | false =>
-          simp only [hCo, Bool.false_eq_true, ↓reduceIte] at hRes
-          cases hRes
+        simp only [hF, Option.some.injEq, Prod.mk.injEq] at hRes
+        rcases hRes with ⟨rfl, _, _⟩
+        exact (hNoRetS.1 c (List.mem_of_find?_eq_some hF)).2
   | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
     simp [resolveSlotTarget] at hRes
 
-private theorem keepLiveOwners_bindSlotIfProj (prog : CoreProgram) (H1 : List String) (S1 : SlotState)
+private theorem noRetInState_bindSlotIfProj (H : List String) (S : SlotState)
     (name : String) (ty : Ty) (rhs : CoreExpr)
-    (hInv1 : keepLiveOwners H1 S1 = S1) :
-    let H_body := if prog.needsDrop ty then name :: H1 else H1
-    keepLiveOwners H_body (bindSlotIfProj H1 S1 name ty rhs) = bindSlotIfProj H1 S1 name ty rhs := by
-  intro H_body
-  have hSubH : ∀ x ∈ H1, x ∈ H_body := by
-    intro x hx; dsimp only [H_body]; split
-    · exact List.Mem.tail _ hx
-    · exact hx
-  have hInvLive : S1.live.filter (fun c => H1.contains c.rootOwner) = S1.live := by
-    have := congrArg SlotState.live hInv1; exact this
-  have hInvCons : S1.consumed.filter (fun (o, _) => H1.contains o) = S1.consumed := by
-    have := congrArg SlotState.consumed hInv1; exact this
-  have hKeepLive : S1.live.filter (fun c => H_body.contains c.rootOwner) = S1.live := by
-    apply List.filter_eq_self.mpr
-    intro c hc
-    have hc' : c ∈ S1.live.filter (fun c => H1.contains c.rootOwner) := hInvLive.symm ▸ hc
-    exact List.contains_iff_mem.mpr (hSubH c.rootOwner (List.contains_iff_mem.mp (List.mem_filter.mp hc').2))
-  have hKeepCons : S1.consumed.filter (fun (o, _) => H_body.contains o) = S1.consumed := by
-    apply List.filter_eq_self.mpr
-    intro p hp
-    have hp' : p ∈ S1.consumed.filter (fun (o, _) => H1.contains o) := hInvCons.symm ▸ hp
-    exact List.contains_iff_mem.mpr (hSubH p.1 (List.contains_iff_mem.mp (List.mem_filter.mp hp').2))
-  have hKeepS1 : keepLiveOwners H_body S1 = S1 := by
-    cases S1; unfold keepLiveOwners; congr 1
+    (hNoRetH : ∀ n ∈ H, notRetName n)
+    (hNoRetS : noRetInState S) :
+    noRetInState (bindSlotIfProj H S name ty rhs) := by
+  have hClean : ∀ c ∈ S.slots.filter (fun c => c.slotName != name),
+      notRetName c.slotName ∧ notRetName c.rootOwner := fun c hc =>
+    hNoRetS.1 c (List.mem_filter.mp hc).1
   unfold bindSlotIfProj
-  dsimp only
   split
-  · cases hStep : (match rhs with
-      | .recordProj t _ i _ => some (t, FieldStep.record i)
-      | .tupleProj t i _ => some (t, FieldStep.tuple i)
-      | .ctorProj t _ tag i _ => some (t, FieldStep.ctor tag i)
-      | _ => none) with
-    | none => exact hKeepS1
-    | some pair =>
-      rcases pair with ⟨t, step⟩
+  · rename_i hCond
+    have hNotRetName : notRetName name := by
+      have h1 := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hCond).1).2
+      have hNe : name.toList.take 5 ≠ ['_', 'r', 'e', 't', '_'] := by
+        intro heq; simp [heq] at h1
+      exact notRetName_of_ne_ret_prefix hNe
+    cases rhs with
+    | recordProj t _ i _ | tupleProj t i _ | ctorProj t _ tag i _ | borrowVal t _ =>
       dsimp only
-      cases hRes : resolveSlotTarget H1 S1 t with
-      | none => exact hKeepS1
-      | some rp =>
-        rcases rp with ⟨owner, basePath⟩
+      cases hRes : resolveSlotTarget H S t with
+      | none => exact ⟨hClean, hNoRetS.2⟩
+      | some triple =>
+        rcases triple with ⟨owner, basePath, cc⟩
+        refine ⟨?_, hNoRetS.2⟩
+        intro c hc
+        cases hc with
+        | head => exact ⟨hNotRetName, resolveSlotTarget_noRet H S t owner basePath cc hNoRetH hNoRetS hRes⟩
+        | tail _ ht => exact hClean c ht
+    | atom a =>
+      dsimp only
+      cases a with
+      | var v _ =>
         dsimp only
         split
-        · exact hKeepS1
-        · have hOwnInH1 := resolveSlotTarget_mem H1 S1 t owner basePath hRes
-          unfold keepLiveOwners
-          simp only [List.filter_cons, List.contains_iff_mem.mpr (hSubH owner hOwnInH1), ↓reduceIte]
-          cases S1; dsimp only at hKeepLive hKeepCons ⊢
-          rw [hKeepLive, hKeepCons]
-  · exact hKeepS1
+        · exact ⟨hClean, hNoRetS.2⟩
+        · cases hF : S.slots.find? (fun c => c.slotName == v) with
+          | none => exact ⟨hClean, hNoRetS.2⟩
+          | some c0 =>
+            refine ⟨?_, hNoRetS.2⟩
+            intro c hc
+            cases hc with
+            | head => exact ⟨hNotRetName, (hNoRetS.1 c0 (List.mem_of_find?_eq_some hF)).2⟩
+            | tail _ ht => exact hClean c ht
+      | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+        exact ⟨hClean, hNoRetS.2⟩
+    | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _ | callForeign _ _ _
+    | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | makeRecord _ _ _
+    | recordSetInPlace _ _ _ _ _ | makeCtor _ _ _ _ | ctorTag _ _ | makeArray _ _
+    | arraySet _ _ _ _ | arraySwap _ _ _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _
+    | freeShallow _ | letVal _ _ _ _ | caseBool _ _ _ _ | caseInt _ _ _ _ | trap _ _ =>
+      dsimp only
+      exact ⟨hClean, hNoRetS.2⟩
+  · exact hNoRetS
+
+private theorem noRetInState_slotOrOwned {H H' : List String} {S S' : SlotState} {a : Atom}
+    (hNoRetS : noRetInState S)
+    (hStep : HeapConsumeSlotOrOwned H S a H' S') :
+    noRetInState S' := by
+  cases a with
+  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+    rcases hStep with ⟨_, rfl⟩; exact hNoRetS
+  | var vn vt =>
+    rcases hStep with ⟨_, _, _, _, rfl⟩ | ⟨_, _, ⟨c, hcIn, _, _, _, _, rfl⟩⟩
+    · exact hNoRetS
+    · refine ⟨hNoRetS.1, ?_⟩
+      intro cp hcp
+      cases hcp with
+      | head => exact (hNoRetS.1 c hcIn).2
+      | tail _ ht => exact hNoRetS.2 cp ht
 
 /-- Helper: removing a single element from a `LiveSet` maps `Prod.fst` identically to `List.filter`. -/
 theorem map_fst_removeLive (name : String) (live : LiveSet) :
@@ -1504,28 +1528,26 @@ private theorem filter_remove_one (H : List String) (dn : String) (dt : Ty) (res
 
 /-- Removing each element of `drops` sequentially from `H` via `emitDropChain` requires every
     dropped name to be live, distinct, non-borrow, and free of partially-consumed child fields
-    (zero double-free!), leaving `H \ drops` and `keepLiveOwners (H \ drops) S` for `k`. -/
+    (zero double-free!), leaving `H \ drops` and `S` intact for `k`. -/
 theorem heapBalanced_emitDropChain (prog : CoreProgram) (drops : LiveSet) (k : CoreExpr)
     (uid : Nat) (H H_out : List String) (S S_out : SlotState)
-    (hSInv : keepLiveOwners H S = S)
     (hSub : ∀ n ∈ drops.map Prod.fst, n ∈ H)
     (hNodup : (drops.map Prod.fst).Nodup)
     (hDropsND : LiveAllNeedsDrop prog drops)
     (hDropsWhole : noConsumedIn drops S)
-    (hK : HeapBalanced prog (H.filter (fun n => !(drops.any (·.1 == n))))
-            (keepLiveOwners (H.filter (fun n => !(drops.any (·.1 == n)))) S) k H_out S_out) :
+    (hK : HeapBalanced prog (H.filter (fun n => !(drops.any (·.1 == n)))) S k H_out S_out) :
     HeapBalanced prog H S (emitDropChain drops k uid).1 H_out S_out := by
   induction drops generalizing k uid H S S_out with
   | nil =>
     simp only [emitDropChain, List.foldl_nil]
-    simpa [List.any_nil, list_filter_true, hSInv] using hK
+    simpa [List.any_nil, list_filter_true] using hK
   | cons p rest ih =>
     rcases p with ⟨dn, dt⟩
     unfold emitDropChain
     simp only [List.foldl_cons]
     simp only [List.map_cons, List.nodup_cons] at hNodup
     rcases hNodup with ⟨hdNotRest, hRestNodup⟩
-    apply ih (.letVal s!"_drp_{uid}" .unit (.dropVal (.var dn dt) dt) k) (uid + 1) H S S_out hSInv
+    apply ih (.letVal s!"_drp_{uid}" .unit (.dropVal (.var dn dt) dt) k) (uid + 1) H S S_out
     · intro x hx; exact hSub x (List.Mem.tail _ hx)
     · exact hRestNodup
     · intro q hq; exact hDropsND q (List.Mem.tail _ hq)
@@ -1543,26 +1565,21 @@ theorem heapBalanced_emitDropChain (prog : CoreProgram) (drops : LiveSet) (k : C
           exact absurd (List.mem_map.mpr ⟨(rn, rt), hrIn, rfl⟩) hdNotRest
       have hDtNotBorrow : dt.isBorrow = false :=
         needsDrop_implies_not_borrow prog dt (hDropsND (dn, dt) (List.Mem.head _))
-      have hDnWhole : noConsumedFields
-          (keepLiveOwners (H.filter (fun n => !(rest.any (·.1 == n)))) S) dn :=
-        noConsumedFields_keepLiveOwners (hDropsWhole dn (List.Mem.head _))
-      have hDropStep : HeapBalanced prog (H.filter (fun n => !(rest.any (·.1 == n))))
-          (keepLiveOwners (H.filter (fun n => !(rest.any (·.1 == n)))) S)
+      have hDnWhole : noConsumedFields S dn := hDropsWhole dn (List.Mem.head _)
+      have hDropStep : HeapBalanced prog (H.filter (fun n => !(rest.any (·.1 == n)))) S
           (.dropVal (.var dn dt) dt)
-          ((H.filter (fun n => !(rest.any (·.1 == n)))).filter (· != dn))
-          (keepLiveOwners ((H.filter (fun n => !(rest.any (·.1 == n)))).filter (· != dn))
-            (keepLiveOwners (H.filter (fun n => !(rest.any (·.1 == n)))) S)) :=
+          ((H.filter (fun n => !(rest.any (·.1 == n)))).filter (· != dn)) S :=
         .dropVal (Or.inl ⟨hDtNotBorrow, hDnStillIn, hDnWhole, rfl, rfl⟩)
       have hUnitNoDrop : prog.needsDrop .unit = false := rfl
       refine .letVal hDropStep (fun h => by rcases h with h | h <;> cases h) ?_
       simp only [hUnitNoDrop, Bool.false_eq_true, ↓reduceIte, bindSlotIfProj, Ty.isBorrow]
-      rw [keepLiveOwners_filter_nested, filter_remove_one]
+      rw [filter_remove_one]
       exact hK
 
 private theorem heapBalanced_wrapDropsAtExit_nonAtom (prog : CoreProgram) (drops : LiveSet)
     (other : CoreExpr) (uid : Nat) (H_in H_mid : List String) (S_in S_mid : SlotState)
     (hExpr : HeapBalanced prog H_in S_in other H_mid S_mid)
-    (hSmidInv : keepLiveOwners H_mid S_mid = S_mid)
+    (hNoRetSmid : noRetInState S_mid)
     (hDropsSub : ∀ n ∈ drops.map Prod.fst, n ∈ H_mid)
     (hRevNodup : (drops.reverse.map Prod.fst).Nodup)
     (hRevND : LiveAllNeedsDrop prog drops.reverse)
@@ -1573,10 +1590,16 @@ private theorem heapBalanced_wrapDropsAtExit_nonAtom (prog : CoreProgram) (drops
     let retName := s!"_ret_{uid}"
     HeapBalanced prog H_in S_in
       (.letVal retName resTy other (emitDropChain drops.reverse (.atom (.var retName resTy)) (uid + 1)).1)
-      (H_mid.filter (fun n => !(drops.any (·.1 == n))))
-      (keepLiveOwners (H_mid.filter (fun n => !(drops.any (·.1 == n)))) S_mid) := by
+      (H_mid.filter (fun n => !(drops.any (·.1 == n)))) S_mid := by
   intro resTy retName
-  refine .letVal hExpr (fun _ => hFreshRet) ?_
+  have hRetFreshState : freshBinderForState H_mid S_mid retName := by
+    refine ⟨hFreshRet, ?_, ?_⟩
+    · intro c hc
+      have hnr := hNoRetSmid.1 c hc
+      exact ⟨fun heq => hnr.1 ⟨uid, heq⟩, fun heq => hnr.2 ⟨uid, heq⟩⟩
+    · intro cp hcp heq
+      exact hNoRetSmid.2 cp hcp ⟨uid, heq⟩
+  refine .letVal hExpr (fun _ => hRetFreshState) ?_
   have hRetNotDrop : retName ∉ drops.map Prod.fst := fun hm => hFreshRet (hDropsSub retName hm)
   have hRetAnyFalse : drops.reverse.any (·.1 == retName) = false := by
     rw [hAnyRev]
@@ -1586,12 +1609,9 @@ private theorem heapBalanced_wrapDropsAtExit_nonAtom (prog : CoreProgram) (drops
       rcases List.any_eq_true.mp hany with ⟨⟨dn, dt⟩, hdIn, hdEq⟩
       have heq : dn = retName := beq_iff_eq.mp hdEq
       exact absurd (List.mem_map.mpr ⟨(dn, dt), hdIn, heq⟩) hRetNotDrop
-  have hRetWhole : noConsumedFields S_mid retName := by
-    intro p hp
-    have hInvC : S_mid.consumed.filter (fun (o, _) => H_mid.contains o) = S_mid.consumed :=
-      congrArg SlotState.consumed hSmidInv
-    have hp' : (retName, p) ∈ S_mid.consumed.filter (fun (o, _) => H_mid.contains o) := hInvC.symm ▸ hp
-    exact hFreshRet (List.contains_iff_mem.mp (List.mem_filter.mp hp').2)
+  have hRetWhole : noConsumedFields S_mid retName := fun p hp => hRetFreshState.2.2 (retName, p) hp rfl
+  have hRetNotDead : ∀ Hx, atomNotDeadSlot Hx S_mid (.var retName resTy) := fun _ c hc heq =>
+    absurd heq (hRetFreshState.2.1 c hc).1
   cases hND : prog.needsDrop resTy with
   | true =>
     simp only [↓reduceIte]
@@ -1600,39 +1620,16 @@ private theorem heapBalanced_wrapDropsAtExit_nonAtom (prog : CoreProgram) (drops
       have hNotB : resTy.isBorrow = false := needsDrop_implies_not_borrow prog resTy hND
       simp [hNotB]
     rw [hBindEq]
-    have hSInvCons : keepLiveOwners (retName :: H_mid) S_mid = S_mid := by
-      have hInvL : S_mid.live.filter (fun c => H_mid.contains c.rootOwner) = S_mid.live :=
-        congrArg SlotState.live hSmidInv
-      have hInvC : S_mid.consumed.filter (fun (o, _) => H_mid.contains o) = S_mid.consumed :=
-        congrArg SlotState.consumed hSmidInv
-      cases S_mid with
-      | mk live consumed =>
-        unfold keepLiveOwners
-        congr 1
-        · apply List.filter_eq_self.mpr; intro c hc
-          have hc' : c ∈ live.filter (fun c => H_mid.contains c.rootOwner) := hInvL.symm ▸ hc
-          exact List.contains_iff_mem.mpr (List.Mem.tail _ (List.contains_iff_mem.mp (List.mem_filter.mp hc').2))
-        · apply List.filter_eq_self.mpr; intro p hp
-          have hp' : p ∈ consumed.filter (fun (o, _) => H_mid.contains o) := hInvC.symm ▸ hp
-          exact List.contains_iff_mem.mpr (List.Mem.tail _ (List.contains_iff_mem.mp (List.mem_filter.mp hp').2))
     have hSubCons : ∀ n ∈ drops.reverse.map Prod.fst, n ∈ retName :: H_mid := by
       intro n hn
       rw [List.map_reverse, List.mem_reverse] at hn
       exact List.Mem.tail _ (hDropsSub n hn)
     apply heapBalanced_emitDropChain prog drops.reverse (.atom (.var retName resTy))
-      (uid + 1) (retName :: H_mid) _ S_mid _ hSInvCons hSubCons hRevNodup hRevND hRevWhole
-    have hOutEq : keepLiveOwners (H_mid.filter (fun n => !(drops.any (·.1 == n)))) S_mid =
-        keepLiveOwners (H_mid.filter (fun n => !(drops.any (·.1 == n))))
-          (keepLiveOwners ((retName :: H_mid).filter (fun n => !(drops.reverse.any (·.1 == n)))) S_mid) := by
-      symm
-      apply keepLiveOwners_sub_left
-      intro x hx
-      rcases List.mem_filter.mp hx with ⟨hxH, hxNot⟩
-      exact List.mem_filter.mpr ⟨List.Mem.tail _ hxH, by rw [hAnyRev]; exact hxNot⟩
-    rw [hOutEq]
+      (uid + 1) (retName :: H_mid) _ S_mid S_mid hSubCons hRevNodup hRevND hRevWhole
     apply HeapBalanced.atom
-    simp only [HeapConsumeAtom, hND, ↓reduceIte, List.filter_cons, hRetAnyFalse, Bool.not_false]
-    refine ⟨List.Mem.head _, noConsumedFields_keepLiveOwners hRetWhole, ?_⟩
+    refine ⟨hRetNotDead _, ?_⟩
+    simp only [hND, ↓reduceIte, List.filter_cons, hRetAnyFalse, Bool.not_false]
+    refine ⟨List.Mem.head _, hRetWhole, ?_⟩
     have hRetNotMid : retName ∉ H_mid.filter (fun n => !(drops.any (·.1 == n))) :=
       fun hm => hFreshRet (List.mem_filter.mp hm).1
     simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hAnyRev]
@@ -1653,26 +1650,18 @@ private theorem heapBalanced_wrapDropsAtExit_nonAtom (prog : CoreProgram) (drops
       rw [List.map_reverse, List.mem_reverse] at hn
       exact hDropsSub n hn
     apply heapBalanced_emitDropChain prog drops.reverse (.atom (.var retName resTy))
-      (uid + 1) H_mid _ S_mid _ hSmidInv hSubMid hRevNodup hRevND hRevWhole
-    have hOutEq : keepLiveOwners (H_mid.filter (fun n => !(drops.any (·.1 == n)))) S_mid =
-        keepLiveOwners (H_mid.filter (fun n => !(drops.any (·.1 == n))))
-          (keepLiveOwners (H_mid.filter (fun n => !(drops.reverse.any (·.1 == n)))) S_mid) := by
-      symm
-      apply keepLiveOwners_sub_left
-      intro x hx
-      rcases List.mem_filter.mp hx with ⟨hxH, hxNot⟩
-      exact List.mem_filter.mpr ⟨hxH, by rw [hAnyRev]; exact hxNot⟩
-    rw [hOutEq]
+      (uid + 1) H_mid _ S_mid S_mid hSubMid hRevNodup hRevND hRevWhole
     apply HeapBalanced.atom
-    simp only [HeapConsumeAtom, hND, Bool.false_eq_true, ↓reduceIte, hAnyRev]
+    refine ⟨hRetNotDead _, ?_⟩
+    simp only [hND, Bool.false_eq_true, ↓reduceIte, hAnyRev]
 
 /-- Wrapping `expr` with `wrapDropsAtExit drops expr uid` drops every handle in `drops` once
     (requiring every dropped handle to be live, distinct, non-borrow, and free of consumed child
-    fields) and leaves `H_out \ drops` and `keepLiveOwners (H_out \ drops) S_mid`. -/
+    fields, and ensuring any returned `.atom` is neither dropped nor a borrow of a dropped owner)
+    and leaves `H_out \ drops` and `S_mid` intact! -/
 theorem heapBalanced_wrapDropsAtExit (prog : CoreProgram) (drops : LiveSet) (expr : CoreExpr)
     (uid : Nat) (H_in H_mid : List String) (S_in S_mid : SlotState)
-    (hSInInv : keepLiveOwners H_in S_in = S_in)
-    (hSmidInv : keepLiveOwners H_mid S_mid = S_mid)
+    (hNoRetSmid : noRetInState S_mid)
     (hExpr : HeapBalanced prog H_in S_in expr H_mid S_mid)
     (hDropsSub : ∀ n ∈ drops.map Prod.fst, n ∈ H_mid)
     (hDropsNodup : (drops.map Prod.fst).Nodup)
@@ -1680,17 +1669,17 @@ theorem heapBalanced_wrapDropsAtExit (prog : CoreProgram) (drops : LiveSet) (exp
     (hDropsWhole : noConsumedIn drops S_mid)
     (hFreshRet : s!"_ret_{uid}" ∉ H_mid)
     (hAtomDisj : ∀ a, expr = .atom a ->
+      atomNotDeadSlot (H_in.filter (fun n => !(drops.any (·.1 == n)))) S_in a ∧
       match a with
       | .var n t => prog.needsDrop t = true -> n ∉ drops.map Prod.fst
       | _ => True) :
     HeapBalanced prog H_in S_in (wrapDropsAtExit drops expr uid).1
-      (H_mid.filter (fun n => !(drops.any (·.1 == n))))
-      (keepLiveOwners (H_mid.filter (fun n => !(drops.any (·.1 == n)))) S_mid) := by
+      (H_mid.filter (fun n => !(drops.any (·.1 == n)))) S_mid := by
   unfold wrapDropsAtExit
   split
   · rename_i hEmpty
     cases drops with
-    | nil => simpa [List.any_nil, list_filter_true, hSmidInv] using hExpr
+    | nil => simpa [List.any_nil, list_filter_true] using hExpr
     | cons _ _ => simp at hEmpty
   · have hRevNodup : (drops.reverse.map Prod.fst).Nodup := by
       rw [List.map_reverse]; exact nodup_reverse hDropsNodup
@@ -1725,80 +1714,51 @@ theorem heapBalanced_wrapDropsAtExit (prog : CoreProgram) (drops : LiveSet) (exp
           have hnMid := hDropsSub n hn
           cases a with
           | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
-            rw [← hCons]; exact hnMid
+            rw [← hCons.2]; exact hnMid
           | var vn vt =>
-            unfold HeapConsumeAtom at hCons
+            have hC2 := hCons.2
             cases hND : prog.needsDrop vt with
             | true =>
-              simp only [hND, ↓reduceIte] at hCons
-              rcases hCons with ⟨_, _, rfl⟩
+              simp only [hND, ↓reduceIte] at hC2
+              rcases hC2 with ⟨_, _, rfl⟩
               exact (List.mem_filter.mp hnMid).1
             | false =>
-              simp only [hND, Bool.false_eq_true, ↓reduceIte] at hCons
-              rw [← hCons]; exact hnMid
-        have hMidSubIn : ∀ x ∈ H_mid, x ∈ H_in := by
-          intro x hx
-          cases a with
+              simp only [hND, Bool.false_eq_true, ↓reduceIte] at hC2
+              rw [← hC2]; exact hnMid
+        apply heapBalanced_emitDropChain prog drops.reverse (.atom a) uid H_in _ S_in S_in
+          hSubIn hRevNodup hRevND hRevWhole
+        apply HeapBalanced.atom
+        have hAD := hAtomDisj a rfl
+        refine ⟨?_, ?_⟩
+        · simpa [hAnyRev] using hAD.1
+        · cases a with
           | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
-            rw [← hCons]; exact hx
+            have hC2 := hCons.2; subst hC2; simp only [hAnyRev]
           | var vn vt =>
-            unfold HeapConsumeAtom at hCons
+            have hC2 := hCons.2
             cases hND : prog.needsDrop vt with
             | true =>
-              simp only [hND, ↓reduceIte] at hCons
-              rcases hCons with ⟨_, _, rfl⟩
-              exact (List.mem_filter.mp hx).1
+              simp only [hND, ↓reduceIte] at hC2 ⊢
+              rcases hC2 with ⟨hVnIn, hVnWhole, rfl⟩
+              have hVnNotDrop : vn ∉ drops.map Prod.fst := hAD.2 hND
+              have hVnInFilt : vn ∈ H_in.filter (fun n => !(drops.reverse.any (·.1 == n))) := by
+                apply List.mem_filter.mpr
+                refine ⟨hVnIn, ?_⟩
+                rw [hAnyRev]
+                cases hany : drops.any (·.1 == vn) with
+                | false => rfl
+                | true =>
+                  rcases List.any_eq_true.mp hany with ⟨⟨dn, dt⟩, hdIn, hdEq⟩
+                  have heq : dn = vn := beq_iff_eq.mp hdEq
+                  subst heq
+                  exact absurd (List.mem_map.mpr ⟨(dn, dt), hdIn, rfl⟩) hVnNotDrop
+              refine ⟨hVnInFilt, hVnWhole, ?_⟩
+              simp only [hAnyRev]
+              exact list_filter_comm H_in _ _
             | false =>
-              simp only [hND, Bool.false_eq_true, ↓reduceIte] at hCons
-              rw [← hCons]; exact hx
-        have hRevWholeIn : noConsumedIn drops.reverse S_in := by
-          intro n hn
-          have hnMid := hDropsSub n (by rw [List.map_reverse, List.mem_reverse] at hn; exact hn)
-          exact noConsumedFields_of_keepLiveOwners hnMid (hRevWhole n hn)
-        apply heapBalanced_emitDropChain prog drops.reverse (.atom a) uid H_in _ S_in _
-          hSInInv hSubIn hRevNodup hRevND hRevWholeIn
-        have hSlotEq :
-            keepLiveOwners (H_mid.filter (fun n => !(drops.any (·.1 == n)))) (keepLiveOwners H_mid S_in) =
-            keepLiveOwners (H_mid.filter (fun n => !(drops.any (·.1 == n))))
-              (keepLiveOwners (H_in.filter (fun n => !(drops.reverse.any (·.1 == n)))) S_in) := by
-          rw [keepLiveOwners_filter_nested]
-          symm
-          apply keepLiveOwners_sub_left
-          intro x hx
-          rcases List.mem_filter.mp hx with ⟨hxMid, hxNot⟩
-          exact List.mem_filter.mpr ⟨hMidSubIn x hxMid, by rw [hAnyRev]; exact hxNot⟩
-        rw [hSlotEq]
-        apply HeapBalanced.atom
-        cases a with
-        | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
-          unfold HeapConsumeAtom at hCons ⊢
-          subst hCons
-          simp only [hAnyRev]
-        | var vn vt =>
-          unfold HeapConsumeAtom at hCons ⊢
-          cases hND : prog.needsDrop vt with
-          | true =>
-            simp only [hND, ↓reduceIte] at hCons ⊢
-            rcases hCons with ⟨hVnIn, hVnWhole, rfl⟩
-            have hVnNotDrop : vn ∉ drops.map Prod.fst := hAtomDisj (.var vn vt) rfl hND
-            have hVnInFilt : vn ∈ H_in.filter (fun n => !(drops.reverse.any (·.1 == n))) := by
-              apply List.mem_filter.mpr
-              refine ⟨hVnIn, ?_⟩
-              rw [hAnyRev]
-              cases hany : drops.any (·.1 == vn) with
-              | false => rfl
-              | true =>
-                rcases List.any_eq_true.mp hany with ⟨⟨dn, dt⟩, hdIn, hdEq⟩
-                have heq : dn = vn := beq_iff_eq.mp hdEq
-                subst heq
-                exact absurd (List.mem_map.mpr ⟨(dn, dt), hdIn, rfl⟩) hVnNotDrop
-            refine ⟨hVnInFilt, noConsumedFields_keepLiveOwners hVnWhole, ?_⟩
-            simp only [hAnyRev]
-            exact list_filter_comm H_in _ _
-          | false =>
-            simp only [hND, Bool.false_eq_true, ↓reduceIte] at hCons ⊢
-            subst hCons
-            simp only [hAnyRev]
+              simp only [hND, Bool.false_eq_true, ↓reduceIte] at hC2 ⊢
+              subst hC2
+              simp only [hAnyRev]
     | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _ | callForeign _ _ _
     | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _
     | makeRecord _ _ _ | recordProj _ _ _ _ | recordSetInPlace _ _ _ _ _ | makeCtor _ _ _ _
@@ -1806,7 +1766,7 @@ theorem heapBalanced_wrapDropsAtExit (prog : CoreProgram) (drops : LiveSet) (exp
     | borrowVal _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _
     | letVal _ _ _ _ | caseBool _ _ _ _ | caseInt _ _ _ _ | trap _ _ =>
       exact heapBalanced_wrapDropsAtExit_nonAtom prog drops _ uid H_in H_mid S_in S_mid
-        hExpr hSmidInv hDropsSub hRevNodup hRevND hRevWhole hAnyRev hFreshRet
+        hExpr hNoRetSmid hDropsSub hRevNodup hRevND hRevWhole hAnyRev hFreshRet
 
 /-! Expression depth helper ensuring `insertDropsExpr` does not exhaust fuel. -/
 mutual
@@ -1832,11 +1792,11 @@ private theorem bindSlotIfProj_insertDropsExpr (fuel : Nat) (prog : CoreProgram)
   | zero => cases rhs <;> simp [exprDepth] at hDepth
   | succ f' =>
     cases rhs with
-    | recordProj _ _ _ _ | tupleProj _ _ _ | ctorProj _ _ _ _ _
-    | atom _ | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _
+    | recordProj _ _ _ _ | tupleProj _ _ _ | ctorProj _ _ _ _ _ | borrowVal _ _ | atom _
+    | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _
     | callForeign _ _ _ | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _
     | makeRecord _ _ _ | recordSetInPlace _ _ _ _ _ | makeCtor _ _ _ _ | ctorTag _ _
-    | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _ | borrowVal _ _
+    | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _
     | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _ | trap _ _ =>
       unfold insertDropsExpr; rfl
     | letVal n t r b =>
@@ -1878,109 +1838,123 @@ private theorem bindSlotIfProj_insertDropsExpr (fuel : Nat) (prog : CoreProgram)
           dsimp only
           split <;> simp [bindSlotIfProj]
 
-def notRetName (s : String) : Prop := ¬isRetName s
-
 /-! Static affine validity of an input `CoreExpr` before drop insertion (established by
     `Ownership.lean` + `Lower.lean` fresh naming): every consumed owned atom is live with zero
-    partially-consumed child fields, every projected `.borrow` slot consumption is path-linear
-    and owner-live, every drop-requiring or `.borrow` `letVal` binder is disjoint from live owned
-    handles, no `_ret_*` name is live, and no container dropped implicitly at exit has partially
-    consumed child fields. -/
+    partially-consumed child fields, every tracked borrow read/consume/return is non-dead, every
+    drop-requiring or `.borrow` `letVal` binder satisfies `freshBinderForState`, no `_ret_*` name
+    is live, and no container dropped implicitly at exit has partially-consumed child fields or
+    live returned borrows pointing into it. -/
 mutual
   def AffineValidBranches (prog : CoreProgram) (liveIn : LiveSet) (S : SlotState)
       (S_out : SlotState) : List (Int × CoreExpr) -> Prop
     | [] => True
     | (_, br) :: rest =>
-      (∃ Sbr, AffineValid prog liveIn S br Sbr ∧ slotStateValidJoin S_out Sbr ∧
+      (∃ Sbr, AffineValid prog liveIn S br Sbr ∧ slotStateValidJoin S S_out Sbr ∧
         ∀ fuel uid, exprDepth br ≤ fuel ->
           let r := insertDropsExpr fuel prog liveIn uid br
-          r.2.2.1 = false -> noConsumedIn r.2.1 Sbr) ∧
+          r.2.2.1 = false ->
+            noConsumedIn r.2.1 Sbr ∧
+            ∀ a, r.1 = .atom a -> ∀ extra : LiveSet,
+              (∀ n ∈ extra.map Prod.fst, n ∈ r.2.1.map Prod.fst) ->
+              atomNotDeadSlot ((liveIn.map Prod.fst).filter (fun n => !(extra.any (·.1 == n)))) S a) ∧
       AffineValidBranches prog liveIn S S_out rest
 
   def AffineValid (prog : CoreProgram) (liveIn : LiveSet) (S : SlotState) :
       CoreExpr -> SlotState -> Prop
     | .atom a, S_out =>
       HeapConsumeAtom prog (liveIn.map Prod.fst) S a ((consumeAtom prog liveIn a).map Prod.fst) ∧
-      S_out = keepLiveOwners ((consumeAtom prog liveIn a).map Prod.fst) S ∧
+      S_out = S ∧
       match a with
       | .var n t => n ∈ liveIn.map Prod.fst -> prog.needsDrop t = true
       | _ => True
     | .stringLit _, S_out => S_out = S
     | .trap _ _, _ => True
-    | .tupleProj t _ _, S_out | .recordProj t _ _ _, S_out | .ctorTag t _, S_out
-    | .ctorProj t _ _ _ _, S_out =>
-      HeapReadAtom prog (liveIn.map Prod.fst) t ∧ S_out = S
+    | .tupleProj t idx _, S_out =>
+      HeapReadProjField prog (liveIn.map Prod.fst) S t (.tuple idx) ∧ S_out = S
+    | .recordProj t _ idx _, S_out =>
+      HeapReadProjField prog (liveIn.map Prod.fst) S t (.record idx) ∧ S_out = S
+    | .ctorProj t _ tag idx _, S_out =>
+      HeapReadProjField prog (liveIn.map Prod.fst) S t (.ctor tag idx) ∧ S_out = S
+    | .ctorTag t _, S_out =>
+      HeapReadAtom prog (liveIn.map Prod.fst) S t ∧ S_out = S
     | .borrowVal t _, S_out | .cloneVal t _, S_out =>
       HeapReadWholeAtom prog (liveIn.map Prod.fst) S t ∧ S_out = S
     | .unary _ arg _, S_out =>
       HeapConsumeAtom prog (liveIn.map Prod.fst) S arg ((consumeAtom prog liveIn arg).map Prod.fst) ∧
-      S_out = keepLiveOwners ((consumeAtom prog liveIn arg).map Prod.fst) S
+      S_out = S
     | .binary _ l r _, S_out =>
       let l1 := consumeAtom prog liveIn l
       HeapConsumeAtom prog (liveIn.map Prod.fst) S l (l1.map Prod.fst) ∧
-      HeapConsumeAtom prog (l1.map Prod.fst) (keepLiveOwners (l1.map Prod.fst) S) r
-        ((consumeAtom prog l1 r).map Prod.fst) ∧
-      S_out = keepLiveOwners ((consumeAtom prog l1 r).map Prod.fst) S
+      HeapConsumeAtom prog (l1.map Prod.fst) S r ((consumeAtom prog l1 r).map Prod.fst) ∧
+      S_out = S
     | .callClosure cal args _, S_out =>
       HeapReadWholeAtom prog (liveIn.map Prod.fst) S cal ∧
       HeapConsumeAtoms prog (liveIn.map Prod.fst) S args ((consumeAtoms prog liveIn args).map Prod.fst) ∧
-      S_out = keepLiveOwners ((consumeAtoms prog liveIn args).map Prod.fst) S
+      S_out = S
     | .callDirect _ args _, S_out | .callForeign _ args _, S_out | .makeClosure _ args _, S_out
     | .makeTuple args _, S_out | .makeRecord _ args _, S_out | .makeCtor _ _ args _, S_out
     | .makeArray args _, S_out =>
       HeapConsumeAtoms prog (liveIn.map Prod.fst) S args ((consumeAtoms prog liveIn args).map Prod.fst) ∧
-      S_out = keepLiveOwners ((consumeAtoms prog liveIn args).map Prod.fst) S
+      S_out = S
     | .recordSetInPlace t _ _ v _, S_out =>
       let l1 := consumeAtom prog liveIn t
       HeapConsumeAtom prog (liveIn.map Prod.fst) S t (l1.map Prod.fst) ∧
-      HeapConsumeAtom prog (l1.map Prod.fst) (keepLiveOwners (l1.map Prod.fst) S) v
-        ((consumeAtom prog l1 v).map Prod.fst) ∧
-      S_out = keepLiveOwners ((consumeAtom prog l1 v).map Prod.fst) S
+      HeapConsumeAtom prog (l1.map Prod.fst) S v ((consumeAtom prog l1 v).map Prod.fst) ∧
+      S_out = S
     | .arraySet arr _ val _, S_out =>
       let l1 := consumeAtom prog liveIn arr
       HeapConsumeAtom prog (liveIn.map Prod.fst) S arr (l1.map Prod.fst) ∧
-      HeapConsumeAtom prog (l1.map Prod.fst) (keepLiveOwners (l1.map Prod.fst) S) val
-        ((consumeAtom prog l1 val).map Prod.fst) ∧
-      S_out = keepLiveOwners ((consumeAtom prog l1 val).map Prod.fst) S
+      HeapConsumeAtom prog (l1.map Prod.fst) S val ((consumeAtom prog l1 val).map Prod.fst) ∧
+      S_out = S
     | .arraySwap arr _ _ _, S_out =>
       HeapConsumeAtom prog (liveIn.map Prod.fst) S arr ((consumeAtom prog liveIn arr).map Prod.fst) ∧
-      S_out = keepLiveOwners ((consumeAtom prog liveIn arr).map Prod.fst) S
+      S_out = S
     | .takeOwned t _, S_out | .dropVal t _, S_out =>
       HeapConsumeSlotOrOwned (liveIn.map Prod.fst) S t ((consumeAtomUncond liveIn t).map Prod.fst) S_out
     | .freeShallow t, S_out =>
       HeapConsumeAtomUncond (liveIn.map Prod.fst) t ((consumeAtomUncond liveIn t).map Prod.fst) ∧
-      S_out = keepLiveOwners ((consumeAtomUncond liveIn t).map Prod.fst) S
+      S_out = S
     | .letVal name ty rhs body, S_out =>
       ∃ S1, AffineValid prog liveIn S rhs S1 ∧
       ∀ fuel uid, exprDepth rhs ≤ fuel ->
         let r := insertDropsExpr fuel prog liveIn uid rhs
         r.2.2.1 = false ->
-        ((prog.needsDrop ty = true ∨ ty.isBorrow = true) -> name ∉ r.2.1.map Prod.fst) ∧
+        ((prog.needsDrop ty = true ∨ ty.isBorrow = true) -> freshBinderForState (r.2.1.map Prod.fst) S1 name) ∧
         notRetName name ∧
         (let lBodyIn := if prog.needsDrop ty then (name, ty) :: r.2.1 else r.2.1
-         AffineValid prog lBodyIn
-           (bindSlotIfProj (r.2.1.map Prod.fst) (keepLiveOwners (r.2.1.map Prod.fst) S1) name ty rhs)
-           body S_out ∧
+         let S_body := bindSlotIfProj (r.2.1.map Prod.fst) S1 name ty rhs
+         AffineValid prog lBodyIn S_body body S_out ∧
          (exprDepth body ≤ fuel ->
           let rb := insertDropsExpr fuel prog lBodyIn r.2.2.2 body
           rb.2.2.1 = false -> rb.2.1.any (fun (n, _) => n == name) = true ->
-            prog.needsDrop ty = true ∧ noConsumedFields S_out name))
+            prog.needsDrop ty = true ∧ noConsumedFields S_out name ∧
+            ∀ a, rb.1 = .atom a ->
+              atomNotDeadSlot ((lBodyIn.map Prod.fst).filter (fun n => !([(name, ty)].any (·.1 == n)))) S_body a))
     | .caseBool _ t f _, S_out =>
       ∃ S1 S2, AffineValid prog liveIn S t S1 ∧ AffineValid prog liveIn S f S2 ∧
-        slotStateValidJoin S_out S1 ∧ slotStateValidJoin S_out S2 ∧
+        slotStateValidJoin S S_out S1 ∧ slotStateValidJoin S S_out S2 ∧
+        noRetInState S_out ∧
         (∀ fuel uid, exprDepth t ≤ fuel -> exprDepth f ≤ fuel ->
           let rT := insertDropsExpr fuel prog liveIn uid t
           let rF := insertDropsExpr fuel prog liveIn rT.2.2.2 f
           rT.2.2.1 = false -> rF.2.2.1 = false ->
           let common := liveIn.filter fun (n, _) => rT.2.1.any (·.1 == n) && rF.2.1.any (·.1 == n)
-          noConsumedIn (rT.2.1.filter fun (n, _) => !(common.any (·.1 == n))) S1 ∧
-          noConsumedIn (rF.2.1.filter fun (n, _) => !(common.any (·.1 == n))) S2)
+          let extraT := rT.2.1.filter fun (n, _) => !(common.any (·.1 == n))
+          let extraF := rF.2.1.filter fun (n, _) => !(common.any (·.1 == n))
+          noConsumedIn extraT S1 ∧ noConsumedIn extraF S2 ∧
+          (∀ a, rT.1 = .atom a -> atomNotDeadSlot ((liveIn.map Prod.fst).filter (fun n => !(extraT.any (·.1 == n)))) S a) ∧
+          (∀ a, rF.1 = .atom a -> atomNotDeadSlot ((liveIn.map Prod.fst).filter (fun n => !(extraF.any (·.1 == n)))) S a))
     | .caseInt _ brs defBr _, S_out =>
       AffineValidBranches prog liveIn S S_out brs ∧
-      ∃ Sdef, AffineValid prog liveIn S defBr Sdef ∧ slotStateValidJoin S_out Sdef ∧
+      noRetInState S_out ∧
+      ∃ Sdef, AffineValid prog liveIn S defBr Sdef ∧ slotStateValidJoin S S_out Sdef ∧
         (∀ fuel uid, exprDepth defBr ≤ fuel ->
           let rD := insertDropsExpr fuel prog liveIn uid defBr
-          rD.2.2.1 = false -> noConsumedIn rD.2.1 Sdef)
+          rD.2.2.1 = false ->
+            noConsumedIn rD.2.1 Sdef ∧
+            ∀ a, rD.1 = .atom a -> ∀ extra : LiveSet,
+              (∀ n ∈ extra.map Prod.fst, n ∈ rD.2.1.map Prod.fst) ->
+              atomNotDeadSlot ((liveIn.map Prod.fst).filter (fun n => !(extra.any (·.1 == n)))) S a)
 end
 
 theorem list_filter_sublist {α : Type} (xs : List α) (p : α -> Bool) :
@@ -2365,49 +2339,33 @@ theorem insertDropsExpr_liveOut_mem (fuel : Nat) (prog : CoreProgram)
       · exact hp
       · exact (List.mem_filter.mp hp).1
 
-private theorem keepLiveOwners_slotOrOwned {H H' : List String} {S S' : SlotState} {a : Atom}
-    (hInv : keepLiveOwners H S = S)
-    (hStep : HeapConsumeSlotOrOwned H S a H' S') :
-    keepLiveOwners H' S' = S' := by
-  cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
-    rcases hStep with ⟨rfl, rfl⟩; exact hInv
-  | var vn vt =>
-    rcases hStep with ⟨_, _, _, rfl, rfl⟩ | ⟨_, _, ⟨c, _, _, hRootIn, _, rfl, rfl⟩⟩
-    · exact keepLiveOwners_idemp _ _
-    · have hInvL : S.live.filter (fun s => H'.contains s.rootOwner) = S.live :=
-        congrArg SlotState.live hInv
-      have hInvC : S.consumed.filter (fun (o, _) => H'.contains o) = S.consumed :=
-        congrArg SlotState.consumed hInv
-      unfold keepLiveOwners
-      congr 1
-      · rw [list_filter_comm, hInvL]
-      · simp only [List.filter_cons, List.contains_iff_mem.mpr hRootIn, ↓reduceIte]
-        exact congrArg _ hInvC
-
 /-- **Main Heap-Balance Soundness Theorem (`insertDropsExpr_heap_balanced`):**
     For every affine-valid `CoreExpr` `e` with sufficient fuel (`exprDepth e ≤ fuel`), distinct
-    drop-requiring entry handles `liveIn` (none named `_ret_*`), and owner-consistent tree
+    drop-requiring entry handles `liveIn` (none named `_ret_*`), and `_ret_*`-free monotonic tree
     capability state `S`, `insertDropsExpr` produces `e'` such that:
     - If `div = true`: `e'` diverges safely (`∀ H_any S_any, HeapBalanced ...`).
-    - If `div = false`: `e'` satisfies
-      `HeapBalanced prog (liveIn.map Prod.fst) S e' (liveOut.map Prod.fst) (keepLiveOwners (liveOut.map Prod.fst) S_out)`
-      (**zero double-frees, zero alias double-frees, zero parent/child UAF, zero borrow-param
-      drops, zero whole-drop after partial field drop, and zero leaks of local `letVal`s!**). -/
+    - If `div = false`: `e'` satisfies `HeapBalanced prog (liveIn.map Prod.fst) S e' (liveOut.map Prod.fst) S_out`
+      AND preserves `noRetInState S_out` (**zero double-frees, zero alias double-frees, zero
+      clone/borrow/proj/tag/return UAF, zero owned-or-borrow shadow double-frees, zero owner-name
+      resurrection, zero borrow-param or `.borrowVal` drops, zero whole-drop after partial field
+      drop, and zero leaks of local `letVal`s!**). -/
 theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
     (liveIn : LiveSet) (S : SlotState) (uid : Nat) (e : CoreExpr) (S_out : SlotState)
     (hDepth : exprDepth e ≤ fuel)
     (hNd : (liveIn.map Prod.fst).Nodup)
     (hNoRet : ∀ n ∈ liveIn.map Prod.fst, notRetName n)
     (hAllND : LiveAllNeedsDrop prog liveIn)
-    (hSInv : keepLiveOwners (liveIn.map Prod.fst) S = S)
+    (hNoRetS : noRetInState S)
     (hAff : AffineValid prog liveIn S e S_out) :
     let res := insertDropsExpr fuel prog liveIn uid e
     if res.2.2.1 then
-      ∀ H_any S_any, HeapBalanced prog (liveIn.map Prod.fst) S res.1 H_any S_any
+      ∀ (H_any : List String) (S_any : SlotState), ∃ S_end,
+        (∀ c ∈ S_any.slots, c ∈ S_end.slots) ∧
+        (∀ cp ∈ S_end.consumed, cp ∈ S_any.consumed) ∧
+        HeapBalanced prog (liveIn.map Prod.fst) S res.1 H_any S_end
     else
-      HeapBalanced prog (liveIn.map Prod.fst) S res.1 (res.2.1.map Prod.fst)
-        (keepLiveOwners (res.2.1.map Prod.fst) S_out) := by
+      HeapBalanced prog (liveIn.map Prod.fst) S res.1 (res.2.1.map Prod.fst) S_out ∧
+      noRetInState S_out := by
   induction fuel generalizing liveIn S uid e S_out with
   | zero =>
     cases e <;> simp [exprDepth] at hDepth
@@ -2416,83 +2374,86 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
     | atom a =>
       unfold insertDropsExpr; dsimp only
       rcases hAff with ⟨hC, rfl, _⟩
-      rw [keepLiveOwners_idemp]; exact .atom hC
+      exact ⟨.atom hC, hNoRetS⟩
     | stringLit _ =>
-      unfold insertDropsExpr; dsimp only; subst hAff; rw [hSInv]; exact .stringLit
+      unfold insertDropsExpr; dsimp only; subst hAff; exact ⟨.stringLit, hNoRetS⟩
     | unary _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .unary hC
+      exact ⟨.unary hC, hNoRetS⟩
     | binary _ _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨h1, h2, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .binary h1 h2
+      exact ⟨.binary h1 h2, hNoRetS⟩
     | callDirect _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .callDirect hC
+      exact ⟨.callDirect hC, hNoRetS⟩
     | callForeign _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .callForeign hC
+      exact ⟨.callForeign hC, hNoRetS⟩
     | makeClosure _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .makeClosure hC
+      exact ⟨.makeClosure hC, hNoRetS⟩
     | callClosure _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hR, hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .callClosure hR hC
+      exact ⟨.callClosure hR hC, hNoRetS⟩
     | makeTuple _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .makeTuple hC
+      exact ⟨.makeTuple hC, hNoRetS⟩
     | tupleProj _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hR, rfl⟩
-      rw [hSInv]; exact .tupleProj hR
+      exact ⟨.tupleProj hR, hNoRetS⟩
     | makeRecord _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .makeRecord hC
+      exact ⟨.makeRecord hC, hNoRetS⟩
     | recordProj _ _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hR, rfl⟩
-      rw [hSInv]; exact .recordProj hR
+      exact ⟨.recordProj hR, hNoRetS⟩
     | recordSetInPlace _ _ _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨h1, h2, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .recordSetInPlace h1 h2
+      exact ⟨.recordSetInPlace h1 h2, hNoRetS⟩
     | makeCtor _ _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .makeCtor hC
+      exact ⟨.makeCtor hC, hNoRetS⟩
     | ctorTag _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hR, rfl⟩
-      rw [hSInv]; exact .ctorTag hR
+      exact ⟨.ctorTag hR, hNoRetS⟩
     | ctorProj _ _ _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hR, rfl⟩
-      rw [hSInv]; exact .ctorProj hR
+      exact ⟨.ctorProj hR, hNoRetS⟩
     | makeArray _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .makeArray hC
+      exact ⟨.makeArray hC, hNoRetS⟩
     | arraySet _ _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨h1, h2, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .arraySet h1 h2
+      exact ⟨.arraySet h1 h2, hNoRetS⟩
     | arraySwap _ _ _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .arraySwap hC
+      exact ⟨.arraySwap hC, hNoRetS⟩
     | borrowVal _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hR, rfl⟩
-      rw [hSInv]; exact .borrowVal hR
+      exact ⟨.borrowVal hR, hNoRetS⟩
     | takeOwned _ _ =>
       unfold insertDropsExpr; dsimp only
-      rw [keepLiveOwners_slotOrOwned hSInv hAff]; exact .takeOwned hAff
+      exact ⟨.takeOwned hAff, noRetInState_slotOrOwned hNoRetS hAff⟩
     | cloneVal _ _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hR, rfl⟩
-      rw [hSInv]; exact .cloneVal hR
+      exact ⟨.cloneVal hR, hNoRetS⟩
     | dropVal _ _ =>
       unfold insertDropsExpr; dsimp only
-      rw [keepLiveOwners_slotOrOwned hSInv hAff]; exact .dropVal hAff
+      exact ⟨.dropVal hAff, noRetInState_slotOrOwned hNoRetS hAff⟩
     | freeShallow _ =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl⟩
-      rw [keepLiveOwners_idemp]; exact .freeShallow hC
-    | trap _ _ => unfold insertDropsExpr; dsimp only; intro _ _; exact .trap
+      exact ⟨.freeShallow hC, hNoRetS⟩
+    | trap _ _ =>
+      unfold insertDropsExpr; dsimp only
+      intro H_any S_any
+      exact ⟨{ slots := S_any.slots, consumed := [] }, fun _ h => h, (fun _ h => by cases h), .trap⟩
     | letVal name ty rhs body =>
       simp only [exprDepth, Nat.max_def] at hDepth
       have hDepthR : exprDepth rhs ≤ f' := by split at hDepth <;> omega
       have hDepthB : exprDepth body ≤ f' := by split at hDepth <;> omega
       rcases hAff with ⟨S1, hAffR, hAffBodyFn⟩
       unfold insertDropsExpr; dsimp only
-      have hR := ih liveIn S uid rhs S1 hDepthR hNd hNoRet hAllND hSInv hAffR
+      have hR := ih liveIn S uid rhs S1 hDepthR hNd hNoRet hAllND hNoRetS hAffR
       have hSubR := insertDropsExpr_liveOut_sublist f' prog liveIn uid rhs
       have hMemR := insertDropsExpr_liveOut_mem f' prog liveIn uid rhs
       cases hRRes : insertDropsExpr f' prog liveIn uid rhs with
@@ -2505,14 +2466,15 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
           exact hR
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte] at hR ⊢
+          rcases hR with ⟨hR_HB, hNoRetS1⟩
           have hAff2 := hAffBodyFn f' uid hDepthR (by rw [hRRes])
           rw [hRRes] at hAff2; dsimp only at hAff2
           rcases hAff2 with ⟨hFreshName, hNameNoRet, hAffBody, hBodyExitWhole⟩
           let lBodyIn := if prog.needsDrop ty then (name, ty) :: lR else lR
-          let S_body := bindSlotIfProj (lR.map Prod.fst) (keepLiveOwners (lR.map Prod.fst) S1) name ty rhs
-          have hBindEq : bindSlotIfProj (lR.map Prod.fst) (keepLiveOwners (lR.map Prod.fst) S1) name ty rhs' = S_body := by
+          let S_body := bindSlotIfProj (lR.map Prod.fst) S1 name ty rhs
+          have hBindEq : bindSlotIfProj (lR.map Prod.fst) S1 name ty rhs' = S_body := by
             have hb := bindSlotIfProj_insertDropsExpr f' prog liveIn uid rhs
-              (lR.map Prod.fst) (keepLiveOwners (lR.map Prod.fst) S1) name ty hDepthR (by rw [hRRes])
+              (lR.map Prod.fst) S1 name ty hDepthR (by rw [hRRes])
             rw [hRRes] at hb; exact hb
           have hNdR : (lR.map Prod.fst).Nodup := hNd.sublist hSubR
           have hNoRetR : ∀ n ∈ lR.map Prod.fst, notRetName n := fun n hn => hNoRet n (hSubR.subset hn)
@@ -2530,7 +2492,7 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
             dsimp only [lBodyIn]
             split
             · rename_i hND
-              exact List.nodup_cons.mpr ⟨hFreshName (Or.inl hND), hNdR⟩
+              exact List.nodup_cons.mpr ⟨(hFreshName (Or.inl hND)).1, hNdR⟩
             · exact hNdR
           have hNoRetBodyIn : ∀ n ∈ lBodyIn.map Prod.fst, notRetName n := by
             intro n hn
@@ -2543,11 +2505,9 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
             · exact hNoRetR n hn
           have hMapBodyIn : lBodyIn.map Prod.fst = if prog.needsDrop ty then name :: lR.map Prod.fst else lR.map Prod.fst := by
             dsimp only [lBodyIn]; split <;> simp
-          have hSBodyInv : keepLiveOwners (lBodyIn.map Prod.fst) S_body = S_body := by
-            rw [hMapBodyIn]
-            exact keepLiveOwners_bindSlotIfProj prog (lR.map Prod.fst) (keepLiveOwners (lR.map Prod.fst) S1)
-              name ty rhs (keepLiveOwners_idemp _ _)
-          have hB := ih lBodyIn S_body u1 body S_out hDepthB hNdBodyIn hNoRetBodyIn hAllNDBodyIn hSBodyInv hAffBody
+          have hNoRetSBody : noRetInState S_body :=
+            noRetInState_bindSlotIfProj (lR.map Prod.fst) S1 name ty rhs hNoRetR hNoRetS1
+          have hB := ih lBodyIn S_body u1 body S_out hDepthB hNdBodyIn hNoRetBodyIn hAllNDBodyIn hNoRetSBody hAffBody
           have hSubB := insertDropsExpr_liveOut_sublist f' prog lBodyIn u1 body
           cases hBRes : insertDropsExpr f' prog lBodyIn u1 body with
           | mk body' restB =>
@@ -2557,12 +2517,15 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
             | true =>
               simp only [↓reduceIte] at hB ⊢
               intro H_any S_any
-              refine .letVal hR hFreshName ?_
+              rcases hB H_any S_any with ⟨S_end, hSub, hCons, hHB_B⟩
+              refine ⟨S_end, hSub, hCons, .letVal hR_HB hFreshName ?_⟩
               rw [hBindEq, ← hMapBodyIn]
-              exact hB H_any S_any
+              exact hHB_B
             | false =>
               simp only [Bool.false_eq_true, ↓reduceIte] at hB ⊢
-              refine .letVal hR hFreshName ?_
+              rcases hB with ⟨hB_HB, hNoRetSout⟩
+              refine ⟨?_, hNoRetSout⟩
+              refine .letVal hR_HB hFreshName ?_
               rw [hBindEq, ← hMapBodyIn]
               cases hStill : lB.any (fun (n, _) => n == name) with
               | true =>
@@ -2577,16 +2540,17 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                 have hDropsNd : (([(name, ty)] : LiveSet).map Prod.fst).Nodup := by simp
                 have hDropsND : LiveAllNeedsDrop prog [(name, ty)] := by
                   intro p hp; simp at hp; subst hp; exact hExitInfo.1
-                have hDropsWhole : noConsumedIn [(name, ty)] (keepLiveOwners (lB.map Prod.fst) S_out) := by
-                  intro n hn; simp at hn; subst hn
-                  exact noConsumedFields_keepLiveOwners hExitInfo.2
+                have hDropsWhole : noConsumedIn [(name, ty)] S_out := by
+                  intro n hn; simp at hn; subst hn; exact hExitInfo.2.1
                 have hFreshRet : s!"_ret_{u2}" ∉ lB.map Prod.fst := fun hm =>
                   hNoRetBodyIn _ (hSubB.subset hm) ⟨u2, rfl⟩
                 have hAtomDisj : ∀ a, body' = .atom a ->
+                    atomNotDeadSlot ((lBodyIn.map Prod.fst).filter (fun n => !([(name, ty)].any (·.1 == n)))) S_body a ∧
                     match a with
                     | .var n t => prog.needsDrop t = true -> n ∉ ([(name, ty)] : LiveSet).map Prod.fst
                     | _ => True := by
                   intro a ha
+                  refine ⟨hExitInfo.2.2 a (by rw [hBRes]; exact ha), ?_⟩
                   have hNDAtom := insertDropsExpr_atom_not_in_liveOut f' prog lBodyIn u1 body hDepthB
                     (by rw [hBRes]) a (by rw [hBRes]; exact ha)
                   rw [hBRes] at hNDAtom; dsimp only at hNDAtom
@@ -2598,8 +2562,8 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                     subst hInSingle
                     exact hNDAtom hND hNameInLB
                 have hWrap := heapBalanced_wrapDropsAtExit prog [(name, ty)] body' u2
-                  (lBodyIn.map Prod.fst) (lB.map Prod.fst) S_body (keepLiveOwners (lB.map Prod.fst) S_out)
-                  hSBodyInv (keepLiveOwners_idemp _ _) hB hDropsSub hDropsNd hDropsND hDropsWhole hFreshRet hAtomDisj
+                  (lBodyIn.map Prod.fst) (lB.map Prod.fst) S_body S_out
+                  hNoRetSout hB_HB hDropsSub hDropsNd hDropsND hDropsWhole hFreshRet hAtomDisj
                 have hEqOut : (lB.map Prod.fst).filter (fun n => !([(name, ty)].any (·.1 == n))) =
                     (removeLive name lB).map Prod.fst := by
                   rw [map_fst_removeLive]
@@ -2611,7 +2575,7 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                   | false =>
                     have hne : n ≠ name := fun heq => by subst heq; simp at h
                     simp [bne_iff_ne.mpr hne]
-                rw [keepLiveOwners_filter_nested, hEqOut] at hWrap
+                rw [hEqOut] at hWrap
                 exact hWrap
               | false =>
                 simp only [Bool.false_eq_true, ↓reduceIte]
@@ -2622,21 +2586,21 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                     List.any_eq_true.mpr ⟨(bn, bt), hbIn, beq_iff_eq.mpr heq⟩
                   rw [hStill] at this; cases this
                 rw [map_fst_removeLive, list_filter_not_mem hNameNotLB]
-                exact hB
+                exact hB_HB
     | caseBool scrut onT onF resTy =>
       simp only [exprDepth, Nat.max_def] at hDepth
       have hDepthT : exprDepth onT ≤ f' := by split at hDepth <;> omega
       have hDepthF : exprDepth onF ≤ f' := by split at hDepth <;> omega
-      rcases hAff with ⟨S1, S2, hAffT, hAffF, hJoinT, hJoinF, hExtraWhole⟩
+      rcases hAff with ⟨S1, S2, hAffT, hAffF, hJoinT, hJoinF, hNoRetSout, hExtraWhole⟩
       unfold insertDropsExpr; dsimp only
-      have hT := ih liveIn S uid onT S1 hDepthT hNd hNoRet hAllND hSInv hAffT
+      have hT := ih liveIn S uid onT S1 hDepthT hNd hNoRet hAllND hNoRetS hAffT
       have hSubT := insertDropsExpr_liveOut_sublist f' prog liveIn uid onT
       have hMemT := insertDropsExpr_liveOut_mem f' prog liveIn uid onT
       cases hTRes : insertDropsExpr f' prog liveIn uid onT with
       | mk t' restT =>
         rcases restT with ⟨lT, dT, u1⟩
         rw [hTRes] at hT hSubT hMemT; dsimp only at hT hSubT hMemT
-        have hF := ih liveIn S u1 onF S2 hDepthF hNd hNoRet hAllND hSInv hAffF
+        have hF := ih liveIn S u1 onF S2 hDepthF hNd hNoRet hAllND hNoRetS hAffF
         have hSubF := insertDropsExpr_liveOut_sublist f' prog liveIn u1 onF
         have hMemF := insertDropsExpr_liveOut_mem f' prog liveIn u1 onF
         cases hFRes : insertDropsExpr f' prog liveIn u1 onF with
@@ -2649,20 +2613,29 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
             | true =>
               simp only [Bool.and_self, ↓reduceIte] at hT hF ⊢
               intro H_any S_any
-              exact .caseBool (hT H_any S_any) (hF H_any S_any)
-                (slotStateValidJoin_refl _) (slotStateValidJoin_refl _)
+              let S_mid : SlotState := { slots := S.slots ++ S_any.slots, consumed := S_any.consumed }
+              rcases hT H_any S_mid with ⟨S1e, hSub1, hCons1, hHBT⟩
+              rcases hF H_any S_mid with ⟨S2e, hSub2, hCons2, hHBF⟩
+              exact ⟨S_mid, fun _ h => List.mem_append_right _ h, fun _ h => h,
+                     .caseBool hHBT hHBF
+                       ⟨fun _ h => List.mem_append_left _ h, hSub1, hCons1⟩
+                       ⟨fun _ h => List.mem_append_left _ h, hSub2, hCons2⟩⟩
             | false =>
               simp only [Bool.and_false, Bool.false_eq_true, ↓reduceIte] at hT hF ⊢
-              exact .caseBool (hT _ (keepLiveOwners (lF.map Prod.fst) S_out)) hF
-                (slotStateValidJoin_refl _) (keepLiveOwners_validJoin hJoinF)
+              rcases hF with ⟨hF_HB, _⟩
+              rcases hT (lF.map Prod.fst) S_out with ⟨S1e, hSub1, hCons1, hHBT⟩
+              exact ⟨.caseBool hHBT hF_HB ⟨hJoinF.1, hSub1, hCons1⟩ hJoinF, hNoRetSout⟩
           | false =>
             cases dF with
             | true =>
               simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hT hF ⊢
-              exact .caseBool hT (hF _ (keepLiveOwners (lT.map Prod.fst) S_out))
-                (keepLiveOwners_validJoin hJoinT) (slotStateValidJoin_refl _)
+              rcases hT with ⟨hT_HB, _⟩
+              rcases hF (lT.map Prod.fst) S_out with ⟨S2e, hSub2, hCons2, hHBF⟩
+              exact ⟨.caseBool hT_HB hHBF hJoinT ⟨hJoinT.1, hSub2, hCons2⟩, hNoRetSout⟩
             | false =>
               simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hT hF ⊢
+              rcases hT with ⟨hT_HB, hNoRetS1⟩
+              rcases hF with ⟨hF_HB, hNoRetS2⟩
               let commonLive := liveIn.filter fun (n, _) => lT.any (·.1 == n) && lF.any (·.1 == n)
               let extraT := lT.filter fun (n, _) => !(commonLive.any (·.1 == n))
               let extraF := lF.filter fun (n, _) => !(commonLive.any (·.1 == n))
@@ -2687,44 +2660,43 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
               have hExtraTND : LiveAllNeedsDrop prog extraT := fun p hp => hAllND p (hMemT p (List.mem_filter.mp hp).1)
               have hExtraFND : LiveAllNeedsDrop prog extraF := fun p hp => hAllND p (hMemF p (List.mem_filter.mp hp).1)
               have hWrapT := heapBalanced_wrapDropsAtExit prog extraT t' u2
-                (liveIn.map Prod.fst) (lT.map Prod.fst) S (keepLiveOwners (lT.map Prod.fst) S1)
-                hSInv (keepLiveOwners_idemp _ _) hT
+                (liveIn.map Prod.fst) (lT.map Prod.fst) S S1
+                hNoRetS1 hT_HB
                 (fun n hn => (sublist_map_filter_fst lT _).subset hn)
                 (hNdT.sublist (sublist_map_filter_fst lT _))
-                hExtraTND
-                (fun n hn => noConsumedFields_keepLiveOwners (hEW.1 n hn))
+                hExtraTND hEW.1
                 (fun hm => hNoRet _ (hSubT.subset hm) ⟨u2, rfl⟩)
                 (fun a ha => by
+                  refine ⟨hEW.2.2.1 a ha, ?_⟩
                   have hNA := insertDropsExpr_atom_not_in_liveOut f' prog liveIn uid onT hDepthT
                     (by rw [hTRes]) a (by rw [hTRes]; exact ha)
                   rw [hTRes] at hNA; dsimp only at hNA
                   cases a with
                   | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
                   | var vn vt => intro hND hm; exact hNA hND ((sublist_map_filter_fst lT _).subset hm))
-              rw [keepLiveOwners_filter_nested, filter_extra_eq_common liveIn lT commonLive hNd hSubT hSubC hCInT] at hWrapT
+              rw [filter_extra_eq_common liveIn lT commonLive hNd hSubT hSubC hCInT] at hWrapT
               have hWrapF := heapBalanced_wrapDropsAtExit prog extraF f'' u3
-                (liveIn.map Prod.fst) (lF.map Prod.fst) S (keepLiveOwners (lF.map Prod.fst) S2)
-                hSInv (keepLiveOwners_idemp _ _) hF
+                (liveIn.map Prod.fst) (lF.map Prod.fst) S S2
+                hNoRetS2 hF_HB
                 (fun n hn => (sublist_map_filter_fst lF _).subset hn)
                 (hNdF.sublist (sublist_map_filter_fst lF _))
-                hExtraFND
-                (fun n hn => noConsumedFields_keepLiveOwners (hEW.2 n hn))
+                hExtraFND hEW.2.1
                 (fun hm => hNoRet _ (hSubF.subset hm) ⟨u3, rfl⟩)
                 (fun a ha => by
+                  refine ⟨hEW.2.2.2 a ha, ?_⟩
                   have hNA := insertDropsExpr_atom_not_in_liveOut f' prog liveIn u1 onF hDepthF
                     (by rw [hFRes]) a (by rw [hFRes]; exact ha)
                   rw [hFRes] at hNA; dsimp only at hNA
                   cases a with
                   | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
                   | var vn vt => intro hND hm; exact hNA hND ((sublist_map_filter_fst lF _).subset hm))
-              rw [keepLiveOwners_filter_nested, filter_extra_eq_common liveIn lF commonLive hNd hSubF hSubC hCInF] at hWrapF
-              exact .caseBool hWrapT hWrapF
-                (keepLiveOwners_validJoin hJoinT) (keepLiveOwners_validJoin hJoinF)
+              rw [filter_extra_eq_common liveIn lF commonLive hNd hSubF hSubC hCInF] at hWrapF
+              exact ⟨.caseBool hWrapT hWrapF hJoinT hJoinF, hNoRetSout⟩
     | caseInt scrut brs defBr resTy =>
       simp only [exprDepth, Nat.max_def] at hDepth
       have hDepthBrs : exprBranchesDepth brs ≤ f' := by split at hDepth <;> omega
       have hDepthDef : exprDepth defBr ≤ f' := by split at hDepth <;> omega
-      rcases hAff with ⟨hAffBrs, Sdef, hAffDef, hJoinDef, hDefWhole⟩
+      rcases hAff with ⟨hAffBrs, hNoRetSout, Sdef, hAffDef, hJoinDef, hDefWhole⟩
       unfold insertDropsExpr; dsimp only
       have hProcInfo : ∀ (bs : List (Int × CoreExpr)) (u : Nat),
           exprBranchesDepth bs ≤ f' ->
@@ -2732,10 +2704,15 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
           ∀ k e' lBr dBr, (k, e', lBr, dBr) ∈ (insertDropsBranches f' prog liveIn u bs).1 ->
             ((lBr.map Prod.fst).Sublist (liveIn.map Prod.fst)) ∧
             (∀ p ∈ lBr, p ∈ liveIn) ∧
-            (if dBr then ∀ H_any S_any, HeapBalanced prog (liveIn.map Prod.fst) S e' H_any S_any
-             else (∃ Sbr, slotStateValidJoin S_out Sbr ∧ noConsumedIn lBr Sbr ∧
-                    HeapBalanced prog (liveIn.map Prod.fst) S e' (lBr.map Prod.fst)
-                      (keepLiveOwners (lBr.map Prod.fst) Sbr)) ∧
+            (if dBr then ∀ (H_any : List String) (S_any : SlotState), ∃ S_end,
+                (∀ c ∈ S_any.slots, c ∈ S_end.slots) ∧
+                (∀ cp ∈ S_end.consumed, cp ∈ S_any.consumed) ∧
+                HeapBalanced prog (liveIn.map Prod.fst) S e' H_any S_end
+             else (∃ Sbr, slotStateValidJoin S S_out Sbr ∧ noConsumedIn lBr Sbr ∧ noRetInState Sbr ∧
+                    HeapBalanced prog (liveIn.map Prod.fst) S e' (lBr.map Prod.fst) Sbr ∧
+                    ∀ a, e' = .atom a -> ∀ extra : LiveSet,
+                      (∀ n ∈ extra.map Prod.fst, n ∈ lBr.map Prod.fst) ->
+                      atomNotDeadSlot ((liveIn.map Prod.fst).filter (fun n => !(extra.any (·.1 == n)))) S a) ∧
                   ∀ a, e' = .atom a -> match a with
                     | .var vn vt => prog.needsDrop vt = true -> vn ∉ lBr.map Prod.fst
                     | _ => True) := by
@@ -2754,12 +2731,13 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
             refine ⟨insertDropsExpr_liveOut_sublist f' prog liveIn u br,
                     insertDropsExpr_liveOut_mem f' prog liveIn u br, ?_⟩
             rcases hAB.1 with ⟨Sbr, hAffBr, hJoinBr, hBrWhole⟩
-            have hHB := ih liveIn S u br Sbr hD1 hNd hNoRet hAllND hSInv hAffBr
+            have hHB := ih liveIn S u br Sbr hD1 hNd hNoRet hAllND hNoRetS hAffBr
             cases hdb : (insertDropsExpr f' prog liveIn u br).2.2.1 with
             | true => simp only [hdb, ↓reduceIte] at hHB ⊢; exact hHB
             | false =>
               simp only [hdb, Bool.false_eq_true, ↓reduceIte] at hHB ⊢
-              exact ⟨⟨Sbr, hJoinBr, hBrWhole f' u hD1 hdb, hHB⟩,
+              have hBW := hBrWhole f' u hD1 hdb
+              exact ⟨⟨Sbr, hJoinBr, hBW.1, hHB.2, hHB.1, hBW.2⟩,
                      insertDropsExpr_atom_not_in_liveOut f' prog liveIn u br hD1 hdb⟩
           | tail _ ht =>
             exact ihb _ hDR hAB.2 k e' lBr dBr ht
@@ -2767,7 +2745,7 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
       cases hProcRes : insertDropsBranches f' prog liveIn uid brs with
       | mk proc u1 =>
         rw [hProcRes] at hBrsOk; dsimp only at hBrsOk
-        have hDefOk := ih liveIn S u1 defBr Sdef hDepthDef hNd hNoRet hAllND hSInv hAffDef
+        have hDefOk := ih liveIn S u1 defBr Sdef hDepthDef hNd hNoRet hAllND hNoRetS hAffDef
         have hSubDef := insertDropsExpr_liveOut_sublist f' prog liveIn u1 defBr
         have hMemDef := insertDropsExpr_liveOut_mem f' prog liveIn u1 defBr
         cases hDefRes : insertDropsExpr f' prog liveIn u1 defBr with
@@ -2795,18 +2773,34 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                   List.mem_append_right _ (by simp [hd])
                 rw [hNonDiv] at hInND; cases hInND
             intro H_any S_any
-            apply HeapBalanced.caseInt (fun _ => S_any)
-            · intro k br' hm
+            let S_mid : SlotState := { slots := S.slots ++ S_any.slots, consumed := S_any.consumed }
+            letI := Classical.propDecidable
+            have hBrEx : ∀ k br', (k, br') ∈ proc.map (fun (k, e', _, _) => (k, e')) ->
+                ∃ Sbr, HeapBalanced prog (liveIn.map Prod.fst) S br' H_any Sbr ∧
+                  slotStateValidJoin S S_mid Sbr := by
+              intro k br' hm
               rcases List.mem_map.mp hm with ⟨⟨k0, e0, l0, d0⟩, hInP, hEq⟩
               injection hEq with hk he; subst hk; subst he
               have hdTrue := hAllBrsDiv k0 e0 l0 d0 hInP
               have hInfo := (hBrsOk k0 e0 l0 d0 hInP).2.2
               simp only [hdTrue, ↓reduceIte] at hInfo
-              exact hInfo H_any S_any
-            · intro _ _ _; exact slotStateValidJoin_refl _
-            · simp only [hDefDiv, ↓reduceIte] at hDefOk
-              exact hDefOk H_any S_any
-            · exact slotStateValidJoin_refl _
+              rcases hInfo H_any S_mid with ⟨Sbr, hSub, hCons, hHB⟩
+              exact ⟨Sbr, hHB, fun _ h => List.mem_append_left _ h, hSub, hCons⟩
+            let Sbrs : Int × CoreExpr -> SlotState := fun p =>
+              if h : ∃ Sbr, HeapBalanced prog (liveIn.map Prod.fst) S p.2 H_any Sbr ∧
+                  slotStateValidJoin S S_mid Sbr
+              then Classical.choose h else SlotState.empty
+            have hSbrsOk : ∀ k br', (k, br') ∈ proc.map (fun (k, e', _, _) => (k, e')) ->
+                HeapBalanced prog (liveIn.map Prod.fst) S br' H_any (Sbrs (k, br')) ∧
+                slotStateValidJoin S S_mid (Sbrs (k, br')) := by
+              intro k br' hm
+              have hEx := hBrEx k br' hm
+              dsimp only [Sbrs]; rw [dite_eq_left hEx]; exact Classical.choose_spec hEx
+            simp only [hDefDiv, ↓reduceIte] at hDefOk
+            rcases hDefOk H_any S_mid with ⟨Sde, hSubD, hConsD, hHBD⟩
+            exact ⟨S_mid, fun _ h => List.mem_append_right _ h, fun _ h => h,
+                   .caseInt Sbrs (fun k b hm => (hSbrsOk k b hm).1) (fun k b hm => (hSbrsOk k b hm).2)
+                     hHBD ⟨fun _ h => List.mem_append_left _ h, hSubD, hConsD⟩⟩
           | cons firstL restLs =>
             let allLives := firstL :: restLs
             let commonLive := liveIn.filter fun (n, _) => allLives.all (fun ls => ls.any (·.1 == n))
@@ -2823,7 +2817,7 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                   (k, e', lBr, dBr) ∈ proc) ->
                 ∀ k brFinal, (k, brFinal) ∈ (wrapCaseIntBranches commonLive uw ps).1 ->
                   ∃ Sbr, HeapBalanced prog (liveIn.map Prod.fst) S brFinal (commonLive.map Prod.fst) Sbr ∧
-                    slotStateValidJoin (keepLiveOwners (commonLive.map Prod.fst) S_out) Sbr := by
+                    slotStateValidJoin S S_out Sbr := by
               intro ps
               induction ps with
               | nil => intro _ _ _ _ h; simp [wrapCaseIntBranches] at h
@@ -2838,15 +2832,14 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                   simp only [↓reduceIte] at hm hInfo
                   cases hm with
                   | head =>
-                    exact ⟨keepLiveOwners (commonLive.map Prod.fst) S_out,
-                           hInfo.2.2 (commonLive.map Prod.fst) (keepLiveOwners (commonLive.map Prod.fst) S_out),
-                           slotStateValidJoin_refl _⟩
+                    rcases hInfo.2.2 (commonLive.map Prod.fst) S_out with ⟨Sbr, hSub, hCons, hHB⟩
+                    exact ⟨Sbr, hHB, hJoinDef.1, hSub, hCons⟩
                   | tail _ ht => exact ihw uw (fun _ _ _ _ h => hSubPs _ _ _ _ (List.Mem.tail _ h)) k brFinal ht
                 | false =>
                   simp only [Bool.false_eq_true, ↓reduceIte] at hm hInfo
                   cases hm with
                   | head =>
-                    rcases hInfo.2.2.1 with ⟨Sbr, hJoinBr, hWholeBr, hHBbr⟩
+                    rcases hInfo.2.2.1 with ⟨Sbr, hJoinBr, hWholeBr, hNoRetSbr, hHBbr, hAtomBr⟩
                     have hLbInAll : lb ∈ allLives := by
                       dsimp only [allLives]; rw [← hNonDiv]
                       exact List.mem_append_left _ (List.mem_filterMap.mpr ⟨(kb, eb, lb, false), hInProc, rfl⟩)
@@ -2854,35 +2847,35 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                     have hNdLb : (lb.map Prod.fst).Nodup := hNd.sublist hInfo.1
                     have hExtraND : LiveAllNeedsDrop prog extra := fun p hp =>
                       hAllND p (hInfo.2.1 p (List.mem_filter.mp hp).1)
-                    have hExtraWhole : noConsumedIn extra (keepLiveOwners (lb.map Prod.fst) Sbr) := fun n hn =>
-                      noConsumedFields_keepLiveOwners (hWholeBr n ((sublist_map_filter_fst lb _).subset hn))
+                    have hExtraWhole : noConsumedIn extra Sbr := fun n hn =>
+                      hWholeBr n ((sublist_map_filter_fst lb _).subset hn)
                     have hW := heapBalanced_wrapDropsAtExit prog extra eb uw
-                      (liveIn.map Prod.fst) (lb.map Prod.fst) S (keepLiveOwners (lb.map Prod.fst) Sbr)
-                      hSInv (keepLiveOwners_idemp _ _) hHBbr
+                      (liveIn.map Prod.fst) (lb.map Prod.fst) S Sbr
+                      hNoRetSbr hHBbr
                       (fun n hn => (sublist_map_filter_fst lb _).subset hn)
                       (hNdLb.sublist (sublist_map_filter_fst lb _))
                       hExtraND hExtraWhole
                       (fun hm => hNoRet _ (hInfo.1.subset hm) ⟨uw, rfl⟩)
                       (fun a ha => by
+                        refine ⟨hAtomBr a ha extra (fun n hn => (sublist_map_filter_fst lb _).subset hn), ?_⟩
                         have hNA := hInfo.2.2.2 a ha
                         cases a with
                         | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
                         | var vn vt => intro hND hm; exact hNA hND ((sublist_map_filter_fst lb _).subset hm))
-                    rw [keepLiveOwners_filter_nested, filter_extra_eq_common liveIn lb commonLive hNd hInfo.1 hSubC (hCInAny lb hLbInAll)] at hW
-                    exact ⟨keepLiveOwners (commonLive.map Prod.fst) Sbr, hW,
-                           keepLiveOwners_validJoin hJoinBr⟩
+                    rw [filter_extra_eq_common liveIn lb commonLive hNd hInfo.1 hSubC (hCInAny lb hLbInAll)] at hW
+                    exact ⟨Sbr, hW, hJoinBr⟩
                   | tail _ ht =>
                     exact ihw _ (fun _ _ _ _ h => hSubPs _ _ _ _ (List.Mem.tail _ h)) k brFinal ht
             have hWrapAll := hWrapBrs proc u2 (fun _ _ _ _ h => h)
             letI := Classical.propDecidable
             let Sbrs : Int × CoreExpr -> SlotState := fun p =>
               if h : ∃ Sbr, HeapBalanced prog (liveIn.map Prod.fst) S p.2 (commonLive.map Prod.fst) Sbr ∧
-                  slotStateValidJoin (keepLiveOwners (commonLive.map Prod.fst) S_out) Sbr
+                  slotStateValidJoin S S_out Sbr
               then Classical.choose h
               else SlotState.empty
             have hSbrsOk : ∀ k brFinal, (k, brFinal) ∈ (wrapCaseIntBranches commonLive u2 proc).1 ->
                 HeapBalanced prog (liveIn.map Prod.fst) S brFinal (commonLive.map Prod.fst) (Sbrs (k, brFinal)) ∧
-                slotStateValidJoin (keepLiveOwners (commonLive.map Prod.fst) S_out) (Sbrs (k, brFinal)) := by
+                slotStateValidJoin S S_out (Sbrs (k, brFinal)) := by
               intro k brFinal hm
               have hEx := hWrapAll k brFinal hm
               dsimp only [Sbrs]
@@ -2892,11 +2885,12 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
             | true =>
               simp only [↓reduceIte] at hDefOk
               simp only [Bool.false_eq_true, ↓reduceIte]
-              exact .caseInt Sbrs (fun k b hm => (hSbrsOk k b hm).1) (fun k b hm => (hSbrsOk k b hm).2)
-                (hDefOk (commonLive.map Prod.fst) (keepLiveOwners (commonLive.map Prod.fst) S_out))
-                (slotStateValidJoin_refl _)
+              rcases hDefOk (commonLive.map Prod.fst) S_out with ⟨Sde, hSubD, hConsD, hHBD⟩
+              exact ⟨.caseInt Sbrs (fun k b hm => (hSbrsOk k b hm).1) (fun k b hm => (hSbrsOk k b hm).2)
+                hHBD ⟨hJoinDef.1, hSubD, hConsD⟩, hNoRetSout⟩
             | false =>
               simp only [Bool.false_eq_true, ↓reduceIte] at hDefOk ⊢
+              rcases hDefOk with ⟨hDef_HB, hNoRetSdef⟩
               have hLDefInAll : lDef ∈ allLives := by
                 dsimp only [allLives]; rw [← hNonDiv]
                 exact List.mem_append_right _ (by simp)
@@ -2907,142 +2901,156 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
               rw [hDefRes] at hDefW0; dsimp only at hDefW0
               have hExtraDefND : LiveAllNeedsDrop prog extra := fun p hp =>
                 hAllND p (hMemDef p (List.mem_filter.mp hp).1)
-              have hExtraDefWhole : noConsumedIn extra (keepLiveOwners (lDef.map Prod.fst) Sdef) := fun n hn =>
-                noConsumedFields_keepLiveOwners (hDefW0 n ((sublist_map_filter_fst lDef _).subset hn))
+              have hExtraDefWhole : noConsumedIn extra Sdef := fun n hn =>
+                hDefW0.1 n ((sublist_map_filter_fst lDef _).subset hn)
               have hW := heapBalanced_wrapDropsAtExit prog extra def' u3
-                (liveIn.map Prod.fst) (lDef.map Prod.fst) S (keepLiveOwners (lDef.map Prod.fst) Sdef)
-                hSInv (keepLiveOwners_idemp _ _) hDefOk
+                (liveIn.map Prod.fst) (lDef.map Prod.fst) S Sdef
+                hNoRetSdef hDef_HB
                 (fun n hn => (sublist_map_filter_fst lDef _).subset hn)
                 (hNdDef.sublist (sublist_map_filter_fst lDef _))
                 hExtraDefND hExtraDefWhole
                 (fun hm => hNoRet _ (hSubDef.subset hm) ⟨u3, rfl⟩)
                 (fun a ha => by
+                  refine ⟨hDefW0.2 a ha extra (fun n hn => (sublist_map_filter_fst lDef _).subset hn), ?_⟩
                   have hNA := insertDropsExpr_atom_not_in_liveOut f' prog liveIn u1 defBr hDepthDef
                     (by rw [hDefRes]) a (by rw [hDefRes]; exact ha)
                   rw [hDefRes] at hNA; dsimp only at hNA
                   cases a with
                   | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
                   | var vn vt => intro hND hm; exact hNA hND ((sublist_map_filter_fst lDef _).subset hm))
-              rw [keepLiveOwners_filter_nested, filter_extra_eq_common liveIn lDef commonLive hNd hSubDef hSubC (hCInAny lDef hLDefInAll)] at hW
-              exact .caseInt Sbrs (fun k b hm => (hSbrsOk k b hm).1) (fun k b hm => (hSbrsOk k b hm).2) hW
-                (keepLiveOwners_validJoin hJoinDef)
+              rw [filter_extra_eq_common liveIn lDef commonLive hNd hSubDef hSubC (hCInAny lDef hLDefInAll)] at hW
+              exact ⟨.caseInt Sbrs (fun k b hm => (hSbrsOk k b hm).1) (fun k b hm => (hSbrsOk k b hm).2) hW
+                hJoinDef, hNoRetSout⟩
 
 /-- **Function-Level Zero-Leak & Zero-Double-Free Soundness (`insertFnDrops_zero_leak_zero_double_free`):**
-    For every affine-valid user function `fn` starting from `SlotState.empty` and exiting with no
-    dangling partially-destructured owners (`S_out.consumed = []`), `(insertFnDrops prog fn).body`
-    starts with all drop-requiring parameters live and exits EVERY normal path with empty heap `[]`
-    and `SlotState.empty` — **ZERO MEMORY LEAKS, ZERO DOUBLE-FREES, ZERO ALIAS/PARENT-CHILD UAF,
-    ZERO SHADOW-HANDLE DOUBLE-FREES, and ZERO DROPPING BORROWED PARAMETERS!** -/
+    For every affine-valid user function `fn` starting from `SlotState.empty` whose exit-live
+    parameters carry no partially-consumed child fields (`noConsumedIn rem S_out`),
+    `(insertFnDrops prog fn).body` starts with all drop-requiring parameters live and exits EVERY
+    normal path with empty heap `[]` and zero live slot capabilities (`∀ c ∈ S_out.slots, slotIsValid [] S_out c = false`) —
+    **ZERO MEMORY LEAKS, ZERO DOUBLE-FREES, ZERO ALIAS/CLONE/BORROW/PROJ/PARENT-CHILD UAF,
+    ZERO OWNED-OR-BORROW SHADOWING, ZERO OWNER-NAME RESURRECTION, and ZERO BORROW-PARAM DROPS!** -/
 theorem insertFnDrops_zero_leak_zero_double_free (prog : CoreProgram) (fn : CoreFn)
     (S_out : SlotState)
     (hUser : fn.isCompilerGenerated = false)
     (hDepth : exprDepth fn.body ≤ 8192)
     (hNd : ((fn.params.filter (fun (_, t) => prog.needsDrop t)).map Prod.fst).Nodup)
     (hNoRet : ∀ n ∈ (fn.params.filter (fun (_, t) => prog.needsDrop t)).map Prod.fst, notRetName n)
-    (hNoPartial : S_out.consumed = [])
+    (hNoPartial : noConsumedIn (insertDropsExpr 8192 prog (fn.params.filter (fun (_, t) => prog.needsDrop t)) 0 fn.body).2.1 S_out)
     (hAff : AffineValid prog (fn.params.filter (fun (_, t) => prog.needsDrop t)) SlotState.empty fn.body S_out) :
-    HeapBalanced prog ((fn.params.filter (fun (_, t) => prog.needsDrop t)).map Prod.fst) SlotState.empty
-      (insertFnDrops prog fn).body [] SlotState.empty := by
+    ∃ S_end, HeapBalanced prog ((fn.params.filter (fun (_, t) => prog.needsDrop t)).map Prod.fst) SlotState.empty
+      (insertFnDrops prog fn).body [] S_end ∧
+      (∀ c ∈ S_end.slots, slotIsValid [] S_end c = false) ∧
+      ((insertDropsExpr 8192 prog (fn.params.filter (fun (_, t) => prog.needsDrop t)) 0 fn.body).2.2.1 = false ->
+        S_end = S_out) := by
   unfold insertFnDrops
   simp only [hUser, Bool.false_eq_true, ↓reduceIte]
   let initLive := fn.params.filter (fun (_, t) => prog.needsDrop t)
   have hAllND : LiveAllNeedsDrop prog initLive := fun p hp => (List.mem_filter.mp hp).2
+  have hNoRetEmpty : noRetInState SlotState.empty := ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
   have hBody := insertDropsExpr_heap_balanced 8192 prog initLive SlotState.empty 0 fn.body S_out
-    hDepth hNd hNoRet hAllND rfl hAff
+    hDepth hNd hNoRet hAllND hNoRetEmpty hAff
   have hSub := insertDropsExpr_liveOut_sublist 8192 prog initLive 0 fn.body
   have hMem := insertDropsExpr_liveOut_mem 8192 prog initLive 0 fn.body
   cases hRes : insertDropsExpr 8192 prog initLive 0 fn.body with
   | mk b1 rest =>
     rcases rest with ⟨rem, div, u1⟩
-    rw [hRes] at hBody hSub hMem; dsimp only at hBody hSub hMem ⊢
+    rw [hRes] at hBody hSub hMem hNoPartial; dsimp only at hBody hSub hMem hNoPartial ⊢
     cases div with
     | true =>
       simp only [↓reduceIte] at hBody ⊢
-      exact hBody [] SlotState.empty
+      rcases hBody [] S_out with ⟨S_end, _, _, hHB⟩
+      exact ⟨S_end, hHB, fun c _ => slotIsValid_nil S_end c, fun h => by cases h⟩
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte] at hBody ⊢
-      have hRemWhole : noConsumedIn rem (keepLiveOwners (rem.map Prod.fst) S_out) := by
-        intro n _ p hp
-        have := (List.mem_filter.mp hp).1
-        rw [hNoPartial] at this; cases this
+      rcases hBody with ⟨hBody_HB, hNoRetSout⟩
       have hW := heapBalanced_wrapDropsAtExit prog rem b1 u1
-        (initLive.map Prod.fst) (rem.map Prod.fst) SlotState.empty (keepLiveOwners (rem.map Prod.fst) S_out)
-        rfl (keepLiveOwners_idemp _ _) hBody
+        (initLive.map Prod.fst) (rem.map Prod.fst) SlotState.empty S_out
+        hNoRetSout hBody_HB
         (fun _ h => h)
         (hNd.sublist hSub)
         (fun p hp => hAllND p (hMem p hp))
-        hRemWhole
+        hNoPartial
         (fun hm => hNoRet _ (hSub.subset hm) ⟨u1, rfl⟩)
         (fun a ha => by
-          have hNA := insertDropsExpr_atom_not_in_liveOut 8192 prog initLive 0 fn.body hDepth
-            (by rw [hRes]) a (by rw [hRes]; exact ha)
-          rw [hRes] at hNA; exact hNA)
+          refine ⟨?_, ?_⟩
+          · cases a with
+            | var _ _ => intro c hc; cases hc
+            | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+          · have hNA := insertDropsExpr_atom_not_in_liveOut 8192 prog initLive 0 fn.body hDepth
+              (by rw [hRes]) a (by rw [hRes]; exact ha)
+            rw [hRes] at hNA; exact hNA)
       have hEmpty : (rem.map Prod.fst).filter (fun n => !(rem.any (·.1 == n))) = [] := by
         apply List.filter_eq_nil_iff.mpr
         intro x hx
         rcases List.mem_map.mp hx with ⟨⟨xn, xt⟩, hIn, rfl⟩
         have : rem.any (·.1 == xn) = true := List.any_eq_true.mpr ⟨(xn, xt), hIn, beq_self_eq_true _⟩
         simp [this]
-      rw [keepLiveOwners_filter_nested, hEmpty, keepLiveOwners_empty_eq] at hW
-      exact hW
+      rw [hEmpty] at hW
+      exact ⟨S_out, hW, fun c _ => slotIsValid_nil S_out c, fun _ => rfl⟩
 
 /-- **Closure-Level Zero-Leak & Zero-Double-Free Soundness (`insertCloDrops_zero_leak_zero_double_free`):**
     For every affine-valid closure body `clo`, `(insertCloDrops prog clo).body` starts with its
     owned call parameters (`SlotState.empty`) and exits EVERY normal path with empty heap `[]`
-    and `SlotState.empty`. -/
+    and zero live slot capabilities. -/
 theorem insertCloDrops_zero_leak_zero_double_free (prog : CoreProgram) (clo : CoreClosureFn)
     (S_out : SlotState)
     (hDepth : exprDepth clo.body ≤ 8192)
     (hNd : ((clo.params.filter (fun (_, t) => prog.needsDrop t)).map Prod.fst).Nodup)
     (hNoRet : ∀ n ∈ (clo.params.filter (fun (_, t) => prog.needsDrop t)).map Prod.fst, notRetName n)
-    (hNoPartial : S_out.consumed = [])
+    (hNoPartial : noConsumedIn (insertDropsExpr 8192 prog (clo.params.filter (fun (_, t) => prog.needsDrop t)) 0 clo.body).2.1 S_out)
     (hAff : AffineValid prog (clo.params.filter (fun (_, t) => prog.needsDrop t)) SlotState.empty clo.body S_out) :
-    HeapBalanced prog ((clo.params.filter (fun (_, t) => prog.needsDrop t)).map Prod.fst) SlotState.empty
-      (insertCloDrops prog clo).body [] SlotState.empty := by
+    ∃ S_end, HeapBalanced prog ((clo.params.filter (fun (_, t) => prog.needsDrop t)).map Prod.fst) SlotState.empty
+      (insertCloDrops prog clo).body [] S_end ∧
+      (∀ c ∈ S_end.slots, slotIsValid [] S_end c = false) ∧
+      ((insertDropsExpr 8192 prog (clo.params.filter (fun (_, t) => prog.needsDrop t)) 0 clo.body).2.2.1 = false ->
+        S_end = S_out) := by
   unfold insertCloDrops
   dsimp only
   let initLive := clo.params.filter (fun (_, t) => prog.needsDrop t)
   have hAllND : LiveAllNeedsDrop prog initLive := fun p hp => (List.mem_filter.mp hp).2
+  have hNoRetEmpty : noRetInState SlotState.empty := ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
   have hBody := insertDropsExpr_heap_balanced 8192 prog initLive SlotState.empty 0 clo.body S_out
-    hDepth hNd hNoRet hAllND rfl hAff
+    hDepth hNd hNoRet hAllND hNoRetEmpty hAff
   have hSub := insertDropsExpr_liveOut_sublist 8192 prog initLive 0 clo.body
   have hMem := insertDropsExpr_liveOut_mem 8192 prog initLive 0 clo.body
   cases hRes : insertDropsExpr 8192 prog initLive 0 clo.body with
   | mk b1 rest =>
     rcases rest with ⟨rem, div, u1⟩
-    rw [hRes] at hBody hSub hMem; dsimp only at hBody hSub hMem ⊢
+    rw [hRes] at hBody hSub hMem hNoPartial; dsimp only at hBody hSub hMem hNoPartial ⊢
     cases div with
     | true =>
       simp only [↓reduceIte] at hBody ⊢
-      exact hBody [] SlotState.empty
+      rcases hBody [] S_out with ⟨S_end, _, _, hHB⟩
+      exact ⟨S_end, hHB, fun c _ => slotIsValid_nil S_end c, fun h => by cases h⟩
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte] at hBody ⊢
-      have hRemWhole : noConsumedIn rem (keepLiveOwners (rem.map Prod.fst) S_out) := by
-        intro n _ p hp
-        have := (List.mem_filter.mp hp).1
-        rw [hNoPartial] at this; cases this
+      rcases hBody with ⟨hBody_HB, hNoRetSout⟩
       have hW := heapBalanced_wrapDropsAtExit prog rem b1 u1
-        (initLive.map Prod.fst) (rem.map Prod.fst) SlotState.empty (keepLiveOwners (rem.map Prod.fst) S_out)
-        rfl (keepLiveOwners_idemp _ _) hBody
+        (initLive.map Prod.fst) (rem.map Prod.fst) SlotState.empty S_out
+        hNoRetSout hBody_HB
         (fun _ h => h)
         (hNd.sublist hSub)
         (fun p hp => hAllND p (hMem p hp))
-        hRemWhole
+        hNoPartial
         (fun hm => hNoRet _ (hSub.subset hm) ⟨u1, rfl⟩)
         (fun a ha => by
-          have hNA := insertDropsExpr_atom_not_in_liveOut 8192 prog initLive 0 clo.body hDepth
-            (by rw [hRes]) a (by rw [hRes]; exact ha)
-          rw [hRes] at hNA; exact hNA)
+          refine ⟨?_, ?_⟩
+          · cases a with
+            | var _ _ => intro c hc; cases hc
+            | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+          · have hNA := insertDropsExpr_atom_not_in_liveOut 8192 prog initLive 0 clo.body hDepth
+              (by rw [hRes]) a (by rw [hRes]; exact ha)
+            rw [hRes] at hNA; exact hNA)
       have hEmpty : (rem.map Prod.fst).filter (fun n => !(rem.any (·.1 == n))) = [] := by
         apply List.filter_eq_nil_iff.mpr
         intro x hx
         rcases List.mem_map.mp hx with ⟨⟨xn, xt⟩, hIn, rfl⟩
         have : rem.any (·.1 == xn) = true := List.any_eq_true.mpr ⟨(xn, xt), hIn, beq_self_eq_true _⟩
         simp [this]
-      rw [keepLiveOwners_filter_nested, hEmpty, keepLiveOwners_empty_eq] at hW
-      exact hW
+      rw [hEmpty] at hW
+      exact ⟨S_out, hW, fun c _ => slotIsValid_nil S_out c, fun _ => rfl⟩
 
-/-! ### 6. Fail-Closed Depth Guard Soundness, Non-Vacuity Witness, & 9 Formal Falsification Theorems -/
+/-! ### 6. Fail-Closed Depth Guard Soundness, Non-Vacuity Witness, & 16 Formal Falsification Theorems -/
 
 mutual
   theorem exprBranchesDepth_eq_coreBranchesDepth :
@@ -3100,21 +3108,12 @@ theorem insertProgramDropsChecked_ok_sound (prog prog' : CoreProgram)
         simp only [decide_eq_true_eq, Nat.not_lt] at hFalse
         exact hFalse
 
-private theorem notRetName_of_ne_ret_prefix {s : String}
-    (h : s.toList.take 5 ≠ ['_', 'r', 'e', 't', '_']) : notRetName s := by
-  intro ⟨id, hEq⟩
-  have h1 : (s!"_ret_{id}").toList = '_' :: 'r' :: 'e' :: 't' :: '_' :: (toString id).toList := by
-    change ("_ret_" ++ toString id).toList = _
-    rw [String.toList_append]; rfl
-  rw [hEq, h1] at h
-  exact h rfl
-
-/-- **Non-Vacuity Witness (`C2-1-3`, `C2-1-4`, `REG2-1`, `REG2B-1..3`):**
+/-- **Non-Vacuity Witness (`C2-1-3`, `C2-1-4`, `REG2-1`, `REG2B-1..3`, `REG3B-1..2`):**
     Proves that a realistic `Lower.lean`-style multi-field record destructuring function
     (projecting disjoint sibling fields `.record 0` and `.record 1` into `.borrow .string`,
     `.takeOwned` on field 0, `.dropVal` on field 1, `.freeShallow` on the owned record container)
-    satisfies path-indexed `AffineValid` starting from `SlotState.empty` AND produces a zero-leak,
-    zero-double-free, zero-UAF `HeapBalanced` body! -/
+    satisfies monotonic tree-capability `AffineValid` starting from `SlotState.empty` AND produces
+    a zero-leak, zero-double-free, zero-UAF `HeapBalanced` body with zero live slots at exit! -/
 theorem affineValid_lowered_destructure_non_vacuity_witness :
     let recInfo : MonoRecord :=
       { monoName := "User", baseName := "User", fields := [("name", .string), ("bio", .string)] }
@@ -3131,11 +3130,18 @@ theorem affineValid_lowered_destructure_non_vacuity_witness :
     let prog : CoreProgram :=
       { layer := .core, moduleName := "Witness", exports := ["getName"]
       , adts := [], records := [recInfo], foreigns := [], functions := [fn], closures := [] }
-    AffineValid prog [("u_u_0", .record "User")] SlotState.empty body SlotState.empty ∧
-    HeapBalanced prog ["u_u_0"] SlotState.empty (insertFnDrops prog fn).body [] SlotState.empty := by
-  intro recInfo body fn prog
-  have hAff : AffineValid prog [("u_u_0", .record "User")] SlotState.empty body SlotState.empty := by
-    refine ⟨SlotState.empty, ⟨by intro _; exact List.Mem.head _, rfl⟩, ?_⟩
+    let sEnd : SlotState :=
+      { slots :=
+          [ { slotName := "_om_1", rootOwner := "u_u_0", path := [.record 1], canConsume := true }
+          , { slotName := "_rf_0", rootOwner := "u_u_0", path := [.record 0], canConsume := true } ]
+      , consumed := [("u_u_0", [.record 1]), ("u_u_0", [.record 0])] }
+    AffineValid prog [("u_u_0", .record "User")] SlotState.empty body sEnd ∧
+    HeapBalanced prog ["u_u_0"] SlotState.empty (insertFnDrops prog fn).body [] sEnd ∧
+    ∀ c ∈ sEnd.slots, slotIsValid [] sEnd c = false := by
+  intro recInfo body fn prog sEnd
+  have hAff : AffineValid prog [("u_u_0", .record "User")] SlotState.empty body sEnd := by
+    refine ⟨SlotState.empty, ⟨⟨⟨(fun _ h => by cases h), fun _ => List.Mem.head _⟩,
+            by simp [resolveSlotTarget, SlotState.empty]⟩, rfl⟩, ?_⟩
     intro f0 u0 hD0; dsimp only; intro _
     have hF0 : ∃ f0', f0 = f0' + 1 := by
       cases f0 with | zero => simp [exprDepth] at hD0 | succ k => exact ⟨k, rfl⟩
@@ -3145,11 +3151,16 @@ theorem affineValid_lowered_destructure_non_vacuity_witness :
         (.recordProj (.var "u_u_0" (.record "User")) "User" 0 (.borrow .string),
          [("u_u_0", .record "User")], false, u0) := rfl
     simp only [hR0, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go,
-               Bool.false_eq_true, ↓reduceIte, keepLiveOwners, bindSlotIfProj, resolveSlotTarget,
+               Bool.false_eq_true, ↓reduceIte, bindSlotIfProj, resolveSlotTarget,
                Ty.isBorrow, SlotState.empty]
-    refine ⟨(by simp), notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
-    · refine ⟨{ live := [{ slotName := "_rf_0", rootOwner := "u_u_0", path := [.record 0] }], consumed := [] },
-              ⟨by intro _; exact List.Mem.head _, rfl⟩, ?_⟩
+    refine ⟨(fun _ => ⟨by simp, (fun _ h => by cases h), (fun _ h => by cases h)⟩),
+            notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
+    · let s1 : SlotState :=
+        { slots := [{ slotName := "_rf_0", rootOwner := "u_u_0", path := [.record 0], canConsume := true }]
+        , consumed := [] }
+      refine ⟨s1, ⟨⟨⟨by intro c hc heq; simp at hc; subst hc; simp at heq,
+                     fun _ => List.Mem.head _⟩,
+                   by simp [resolveSlotTarget]⟩, rfl⟩, ?_⟩
       intro f1 u1 hD1; dsimp only; intro _
       have hF1 : ∃ f1', f1 = f1' + 1 := by
         cases f1 with | zero => simp [exprDepth] at hD1 | succ k => exact ⟨k, rfl⟩
@@ -3159,15 +3170,18 @@ theorem affineValid_lowered_destructure_non_vacuity_witness :
           (.recordProj (.var "u_u_0" (.record "User")) "User" 1 (.borrow .string),
            [("u_u_0", .record "User")], false, u1) := rfl
       simp only [hR1, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go,
-                 Bool.false_eq_true, ↓reduceIte, keepLiveOwners, bindSlotIfProj, resolveSlotTarget,
-                 Ty.isBorrow, pathsOverlap]
-      refine ⟨(by simp), notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
-      · refine ⟨{ live := [{ slotName := "_om_1", rootOwner := "u_u_0", path := [.record 1] }]
-                , consumed := [("u_u_0", [.record 0])] },
-                Or.inr ⟨rfl, by simp,
-                  ⟨{ slotName := "_rf_0", rootOwner := "u_u_0", path := [.record 0] },
-                   by simp, rfl, by simp, by simp, by simp [consumeAtomUncond, removeLive],
-                   rfl⟩⟩, ?_⟩
+                 Bool.false_eq_true, ↓reduceIte, bindSlotIfProj, resolveSlotTarget,
+                 Ty.isBorrow]
+      refine ⟨(fun _ => ⟨by simp, by intro c hc; simp [s1] at hc; subst hc; decide, fun _ h => by cases h⟩),
+              notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
+      · let s2 : SlotState :=
+          { slots :=
+              [ { slotName := "_om_1", rootOwner := "u_u_0", path := [.record 1], canConsume := true }
+              , { slotName := "_rf_0", rootOwner := "u_u_0", path := [.record 0], canConsume := true } ]
+          , consumed := [("u_u_0", [.record 0])] }
+        refine ⟨s2, Or.inr ⟨rfl, by simp,
+          ⟨{ slotName := "_rf_0", rootOwner := "u_u_0", path := [.record 0], canConsume := true },
+           by simp [s1], rfl, rfl, by decide, by simp [consumeAtomUncond, removeLive], rfl⟩⟩, ?_⟩
         intro f2 u2 hD2; dsimp only; intro _
         have hF2 : ∃ f2', f2 = f2' + 1 := by
           cases f2 with | zero => simp [exprDepth] at hD2 | succ k => exact ⟨k, rfl⟩
@@ -3177,15 +3191,13 @@ theorem affineValid_lowered_destructure_non_vacuity_witness :
             (.takeOwned (.var "_rf_0" (.borrow .string)) .string,
              [("u_u_0", .record "User")], false, u2) := rfl
         simp only [hR2, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, ↓reduceIte,
-                   keepLiveOwners, bindSlotIfProj, Ty.isBorrow]
-        refine ⟨(by simp), notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
-        · refine ⟨{ live := [], consumed := [("u_u_0", [.record 1]), ("u_u_0", [.record 0])] },
-                  Or.inr ⟨rfl, by simp,
-                    ⟨{ slotName := "_om_1", rootOwner := "u_u_0", path := [.record 1] },
-                     by simp, rfl, by simp,
-                     by intro cp hcp; simp at hcp; subst hcp; decide,
-                     by simp [consumeAtomUncond, removeLive],
-                     rfl⟩⟩, ?_⟩
+                   bindSlotIfProj, Ty.isBorrow]
+        refine ⟨(fun _ => ⟨by simp, by intro c hc; simp [s2] at hc; rcases hc with rfl | rfl <;> decide,
+                           by intro cp hcp; simp [s2] at hcp; subst hcp; decide⟩),
+                notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
+        · refine ⟨sEnd, Or.inr ⟨rfl, by simp,
+            ⟨{ slotName := "_om_1", rootOwner := "u_u_0", path := [.record 1], canConsume := true },
+             by simp [s2], rfl, rfl, by decide, by simp [consumeAtomUncond, removeLive], rfl⟩⟩, ?_⟩
           intro f3 u3 hD3; dsimp only; intro _
           have hF3 : ∃ f3', f3 = f3' + 1 := by
             cases f3 with | zero => simp [exprDepth] at hD3 | succ k => exact ⟨k, rfl⟩
@@ -3195,10 +3207,10 @@ theorem affineValid_lowered_destructure_non_vacuity_witness :
               (.dropVal (.var "_om_1" (.borrow .string)) .string,
                [("u_n_2", .string), ("u_u_0", .record "User")], false, u3) := rfl
           simp only [hR3, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go,
-                     Bool.false_eq_true, ↓reduceIte, keepLiveOwners, bindSlotIfProj, Ty.isBorrow]
-          refine ⟨(by simp), notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
-          · refine ⟨SlotState.empty, ⟨⟨by simp, by simp [consumeAtomUncond, removeLive]⟩,
-                    by simp [keepLiveOwners, consumeAtomUncond, removeLive, SlotState.empty]⟩, ?_⟩
+                     Bool.false_eq_true, ↓reduceIte, bindSlotIfProj, Ty.isBorrow]
+          refine ⟨(fun h => by rcases h with h | h <;> cases h),
+                  notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
+          · refine ⟨sEnd, ⟨⟨by simp, by simp [consumeAtomUncond, removeLive]⟩, rfl⟩, ?_⟩
             intro f4 u4 hD4; dsimp only; intro _
             have hF4 : ∃ f4', f4 = f4' + 1 := by
               cases f4 with | zero => simp [exprDepth] at hD4 | succ k => exact ⟨k, rfl⟩
@@ -3208,13 +3220,13 @@ theorem affineValid_lowered_destructure_non_vacuity_witness :
                 (.freeShallow (.var "u_u_0" (.record "User")),
                  [("u_n_2", .string)], false, u4) := rfl
             simp only [hR4, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go,
-                       Bool.false_eq_true, ↓reduceIte, keepLiveOwners, bindSlotIfProj,
-                       Ty.isBorrow, SlotState.empty]
-            refine ⟨(by simp), notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
-            · refine ⟨?_, rfl, ?_⟩
-              · simp [HeapConsumeAtom, consumeAtom, removeLive, CoreProgram.needsDrop,
-                      tyNeedsDrop, tyNeedsDrop.go, noConsumedFields]
-              · intro _; rfl
+                       Bool.false_eq_true, ↓reduceIte, bindSlotIfProj, Ty.isBorrow]
+            refine ⟨(fun h => by rcases h with h | h <;> cases h),
+                    notRetName_of_ne_ret_prefix (by decide), ?_, ?_⟩
+            · refine ⟨⟨by intro c hc heq; simp [sEnd] at hc; rcases hc with rfl | rfl <;> simp at heq,
+                       by simp [consumeAtom, removeLive, CoreProgram.needsDrop, tyNeedsDrop,
+                                tyNeedsDrop.go, noConsumedFields, sEnd]⟩,
+                      rfl, by intro _; rfl⟩
             · intro _ _ hAny
               rcases List.any_eq_true.mp hAny with ⟨p, hp, hpEq⟩
               have hpIn := insertDropsExpr_liveOut_mem (f4' + 1) prog [("u_n_2", .string)] u4 _ p hp
@@ -3224,7 +3236,22 @@ theorem affineValid_lowered_destructure_non_vacuity_witness :
             have hpIn := insertDropsExpr_liveOut_mem (f3' + 1) prog [("u_n_2", .string), ("u_u_0", .record "User")] u3 _ p hp
             simp at hpIn; rcases hpIn with rfl | rfl <;> simp at hpEq
         · intro _ _ _
-          exact ⟨trivial, by intro p hp; cases hp⟩
+          refine ⟨trivial, by intro p hp; simp [sEnd] at hp, ?_⟩
+          intro a ha
+          have hAtom : insertDropsExpr (f2' + 1) prog [("u_n_2", .string), ("u_u_0", .record "User")] u2
+              (.letVal "_dp_3" .unit (.dropVal (.var "_om_1" (.borrow .string)) .string)
+                (.letVal "_fs_4" .unit (.freeShallow (.var "u_u_0" (.record "User")))
+                  (.atom (.var "u_n_2" .string)))) =
+              (.letVal "_dp_3" .unit (.dropVal (.var "_om_1" (.borrow .string)) .string)
+                (.letVal "_fs_4" .unit (.freeShallow (.var "u_u_0" (.record "User")))
+                  (.atom (.var "u_n_2" .string))), [], false, u2) := by
+            cases f2' with
+            | zero => simp [exprDepth] at *
+            | succ k =>
+              cases k with
+              | zero => simp [exprDepth] at *
+              | succ k' => rfl
+          rw [hAtom] at ha; cases ha
       · intro _ _ hAny
         rcases List.any_eq_true.mp hAny with ⟨p, hp, hpEq⟩
         have hpIn := insertDropsExpr_liveOut_mem (f1' + 1) prog [("u_u_0", .record "User")] u1 _ p hp
@@ -3233,14 +3260,23 @@ theorem affineValid_lowered_destructure_non_vacuity_witness :
       rcases List.any_eq_true.mp hAny with ⟨p, hp, hpEq⟩
       have hpIn := insertDropsExpr_liveOut_mem (f0' + 1) prog [("u_u_0", .record "User")] u0 _ p hp
       simp at hpIn; subst hpIn; simp at hpEq
-  refine ⟨hAff, ?_⟩
-  exact insertFnDrops_zero_leak_zero_double_free prog fn SlotState.empty rfl (by decide) (by decide)
+  have hMain := insertFnDrops_zero_leak_zero_double_free prog fn sEnd rfl (by decide) (by decide)
     (by
       intro n hn
       simp [prog, fn, CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go] at hn
       rcases hn with ⟨_, ⟨rfl, _⟩, _⟩
       exact notRetName_of_ne_ret_prefix (by decide))
-    rfl hAff
+    (by
+      have hRemNil : (insertDropsExpr 8192 prog
+          (fn.params.filter (fun (_, t) => prog.needsDrop t)) 0 fn.body).2.1 = [] := by decide
+      intro n hn; rw [hRemNil] at hn; cases hn)
+    hAff
+  rcases hMain with ⟨S_end, hHB, hDead, hEq⟩
+  have hDivFalse : (insertDropsExpr 8192 prog
+      (fn.params.filter (fun (_, t) => prog.needsDrop t)) 0 fn.body).2.2.1 = false := by decide
+  have hS : S_end = sEnd := hEq hDivFalse
+  subst hS
+  exact ⟨hAff, hHB, hDead⟩
 
 /-- **Falsification Theorem 1 (`REG2-1`):** `HeapBalanced` mathematically REFUTES double-dropping
     a projected `.borrow` field slot (`_om_1` dropped twice). -/
@@ -3271,15 +3307,14 @@ theorem heapBalanced_rejects_double_drop_borrow_slot :
         · cases hNB
         · simp at hIn1; subst hIn1
           simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
-                     ↓reduceIte, bindSlotIfProj, Ty.isBorrow, pathsOverlap] at hRest2
+                     ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hRest2
           cases hRest2 with
           | letVal hD2 _ _ =>
             cases hD2 with
             | dropVal hC2 =>
-              rcases hC2 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c2, hIn2, _, _, _, _, _⟩⟩
+              rcases hC2 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c2, hIn2, _, _, hVal2, _, _⟩⟩
               · cases hNB
-              · rcases List.mem_filter.mp hIn2 with ⟨hM, hP⟩
-                simp at hM; subst hM; exact absurd hP (by decide)
+              · simp at hIn2; subst hIn2; exact absurd hVal2 (by decide)
 
 /-- **Falsification Theorem 2 (`REG2-1`):** `HeapBalanced` mathematically REFUTES dropping
     a caller-owned `&String` borrow parameter (`SlotState.empty` at function entry). -/
@@ -3321,12 +3356,12 @@ theorem heapBalanced_rejects_drop_slot_after_freeShallow :
       | freeShallow hU =>
         rcases hU with ⟨_, rfl⟩
         simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
-                   ↓reduceIte, keepLiveOwners, bindSlotIfProj, Ty.isBorrow] at hRest2
+                   ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hRest2
         cases hRest2 with
         | dropVal hD =>
-          rcases hD with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c, hIn, _, _, _, _, _⟩⟩
+          rcases hD with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c, hIn, _, _, hVal, _, _⟩⟩
           · cases hNB
-          · simp at hIn
+          · simp at hIn; subst hIn; exact absurd hVal (by decide)
 
 /-- **Falsification Theorem 4 (`REG2B-1`):** `HeapBalanced` mathematically REFUTES shadowing a
     live owned handle `"x" ∈ H` with a `.borrow` field projection and double-dropping `"x"`. -/
@@ -3347,7 +3382,7 @@ theorem heapBalanced_rejects_shadow_owned_handle_with_borrow_proj :
   cases hHB with
   | letVal hP hFresh _ =>
     cases hP
-    exact hFresh (Or.inr rfl) (List.Mem.head _)
+    exact (hFresh (Or.inr rfl)).1 (List.Mem.head _)
 
 /-- **Falsification Theorem 5 (`REG2B-2`):** `HeapBalanced` mathematically REFUTES aliased
     double-free via two `.borrow` projections (`_om_1`, `_om_2`) of the exact same record field. -/
@@ -3386,15 +3421,15 @@ theorem heapBalanced_rejects_alias_double_drop_same_field :
             rcases hIn1 with rfl | rfl
             · simp at hEq1
             · simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
-                         ↓reduceIte, bindSlotIfProj, Ty.isBorrow, pathsOverlap] at hR3
+                         ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR3
               cases hR3 with
               | letVal hD2 _ _ =>
                 cases hD2 with
                 | dropVal hC2 =>
-                  rcases hC2 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c2, hIn2, _, _, _, _, _⟩⟩
+                  rcases hC2 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c2, hIn2, _, _, hVal2, _, _⟩⟩
                   · cases hNB
-                  · rcases List.mem_filter.mp hIn2 with ⟨hM, hP⟩
-                    simp at hM; rcases hM with rfl | rfl <;> exact absurd hP (by decide)
+                  · simp at hIn2
+                    rcases hIn2 with rfl | rfl <;> exact absurd hVal2 (by decide)
 
 /-- **Falsification Theorem 6 (`REG2B-2`):** `HeapBalanced` mathematically REFUTES re-projecting
     an already-dropped field (`_om_2 = u.name` AFTER `dropVal _om_1`) and dropping it a second time. -/
@@ -3426,18 +3461,14 @@ theorem heapBalanced_rejects_reproject_after_drop :
         · cases hNB
         · simp at hIn1; subst hIn1
           simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
-                     ↓reduceIte, bindSlotIfProj, Ty.isBorrow, pathsOverlap] at hR2
+                     ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR2
           cases hR2 with
-          | letVal hP2 _ hR3 =>
-            cases hP2
-            simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true, ↓reduceIte] at hR3
-            cases hR3 with
-            | letVal hD2 _ _ =>
-              cases hD2 with
-              | dropVal hC2 =>
-                rcases hC2 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c2, hIn2, _, _, _, _, _⟩⟩
-                · cases hNB
-                · change c2 ∈ [] at hIn2; cases hIn2
+          | letVal hP2 _ _ =>
+            cases hP2 with
+            | recordProj hPF =>
+              have hNoOv := hPF.2
+              simp [resolveSlotTarget] at hNoOv
+              exact absurd hNoOv (by decide)
 
 /-- **Falsification Theorem 7 (`REG2B-3`):** `HeapBalanced` mathematically REFUTES UAF /
     double-free of a nested child slot (`_p2 = _p1.name`) AFTER dropping its parent slot (`_p1 = o.inner`). -/
@@ -3478,15 +3509,15 @@ theorem heapBalanced_rejects_child_drop_after_parent_drop :
             rcases hIn1 with rfl | rfl
             · simp at hEq1
             · simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
-                         ↓reduceIte, bindSlotIfProj, Ty.isBorrow, pathsOverlap] at hR3
+                         ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR3
               cases hR3 with
               | letVal hD2 _ _ =>
                 cases hD2 with
                 | dropVal hC2 =>
-                  rcases hC2 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c2, hIn2, _, _, _, _, _⟩⟩
+                  rcases hC2 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c2, hIn2, _, _, hVal2, _, _⟩⟩
                   · cases hNB
-                  · rcases List.mem_filter.mp hIn2 with ⟨hM, hP⟩
-                    simp at hM; rcases hM with rfl | rfl <;> exact absurd hP (by decide)
+                  · simp at hIn2
+                    rcases hIn2 with rfl | rfl <;> exact absurd hVal2 (by decide)
 
 /-- **Falsification Theorem 8 (`REG2B-3` dual):** `HeapBalanced` mathematically REFUTES dropping
     a nested parent slot (`_p1 = o.inner`) AFTER its child slot (`_p2 = _p1.name`) was dropped. -/
@@ -3526,15 +3557,15 @@ theorem heapBalanced_rejects_parent_drop_after_child_drop :
           · simp at hIn1
             rcases hIn1 with rfl | rfl
             · simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
-                         ↓reduceIte, bindSlotIfProj, Ty.isBorrow, pathsOverlap] at hR3
+                         ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR3
               cases hR3 with
               | letVal hD2 _ _ =>
                 cases hD2 with
                 | dropVal hC2 =>
-                  rcases hC2 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c2, hIn2, _, _, _, _, _⟩⟩
+                  rcases hC2 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c2, hIn2, _, _, hVal2, _, _⟩⟩
                   · cases hNB
-                  · rcases List.mem_filter.mp hIn2 with ⟨hM, hP⟩
-                    simp at hM; rcases hM with rfl | rfl <;> exact absurd hP (by decide)
+                  · simp at hIn2
+                    rcases hIn2 with rfl | rfl <;> exact absurd hVal2 (by decide)
             · simp at hEq1
 
 /-- **Falsification Theorem 9 (`REG2B-3` root-owner dual):** `HeapBalanced` mathematically REFUTES
@@ -3566,11 +3597,249 @@ theorem heapBalanced_rejects_deep_drop_owner_after_field_drop :
         · cases hNB
         · simp at hIn1; subst hIn1
           simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
-                     ↓reduceIte, bindSlotIfProj, Ty.isBorrow, pathsOverlap] at hR2
+                     ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR2
           cases hR2 with
           | dropVal hD2 =>
             rcases hD2 with ⟨_, _, hWhole, _, _⟩ | ⟨hB, _, _⟩
             · exact hWhole [.record 0] (List.Mem.head _)
             · cases hB
+
+/-- **Falsification Theorem 10 (`REG3B-1`):** `HeapBalanced` mathematically REFUTES shadowing a
+    live `.borrow` slot `"s"` with `.borrowVal (.var "other" .string)` and double-freeing `"other"`. -/
+theorem heapBalanced_rejects_shadow_borrow_slot_with_borrowVal :
+    let recInfo : MonoRecord :=
+      { monoName := "User", baseName := "User", fields := [("name", .string)] }
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "BadShadowSlotBV", exports := []
+      , adts := [], records := [recInfo], foreigns := [], functions := [], closures := [] }
+    let badBody : CoreExpr :=
+      .letVal "s" (.borrow .string) (.recordProj (.var "u" (.record "User")) "User" 0 (.borrow .string))
+        (.letVal "s" (.borrow .string) (.borrowVal (.var "other" .string) (.borrow .string))
+          (.letVal "_d1" .unit (.dropVal (.var "s" (.borrow .string)) .string)
+            (.letVal "_d2" .unit (.dropVal (.var "other" .string) .string)
+              (.freeShallow (.var "u" (.record "User"))))))
+    ¬ ∃ S_out, HeapBalanced prog ["u", "other"] SlotState.empty badBody [] S_out := by
+  intro recInfo prog badBody ⟨S_out, hHB⟩
+  dsimp only [badBody] at hHB
+  cases hHB with
+  | letVal hP1 _ hR1 =>
+    cases hP1
+    simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+               ↓reduceIte, bindSlotIfProj, resolveSlotTarget, Ty.isBorrow, SlotState.empty] at hR1
+    cases hR1 with
+    | letVal hBV hFresh2 _ =>
+      cases hBV
+      exact ((hFresh2 (Or.inr rfl)).2.1 _ (List.Mem.head _)).1 rfl
+
+/-- **Falsification Theorem 11 (`REG3B-1`):** `HeapBalanced` mathematically REFUTES shadowing a
+    live `.borrow` slot `"s"` with another projection `.recordProj other 0`. -/
+theorem heapBalanced_rejects_shadow_borrow_slot_with_proj :
+    let recInfo : MonoRecord :=
+      { monoName := "User", baseName := "User", fields := [("name", .string)] }
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "BadShadowSlotProj", exports := []
+      , adts := [], records := [recInfo], foreigns := [], functions := [], closures := [] }
+    let badBody : CoreExpr :=
+      .letVal "s" (.borrow .string) (.recordProj (.var "u" (.record "User")) "User" 0 (.borrow .string))
+        (.letVal "s" (.borrow .string) (.recordProj (.var "other" (.record "User")) "User" 0 (.borrow .string))
+          (.letVal "_d1" .unit (.dropVal (.var "s" (.borrow .string)) .string)
+            (.freeShallow (.var "u" (.record "User")))))
+    ¬ ∃ S_out, HeapBalanced prog ["u", "other"] SlotState.empty badBody [] S_out := by
+  intro recInfo prog badBody ⟨S_out, hHB⟩
+  dsimp only [badBody] at hHB
+  cases hHB with
+  | letVal hP1 _ hR1 =>
+    cases hP1
+    simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+               ↓reduceIte, bindSlotIfProj, resolveSlotTarget, Ty.isBorrow, SlotState.empty] at hR1
+    cases hR1 with
+    | letVal hP2 hFresh2 _ =>
+      cases hP2
+      exact ((hFresh2 (Or.inr rfl)).2.1 _ (List.Mem.head _)).1 rfl
+
+/-- **Falsification Theorem 12 (`REG3B-2`):** `HeapBalanced` mathematically REFUTES UAF cloning
+    a `.borrow` slot (`cloneVal _om_1`) AFTER it was dropped (`dropVal _om_1`). -/
+theorem heapBalanced_rejects_clone_after_field_drop :
+    let recInfo : MonoRecord :=
+      { monoName := "User", baseName := "User", fields := [("name", .string)] }
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "BadCloneAfterDrop", exports := []
+      , adts := [], records := [recInfo], foreigns := [], functions := [], closures := [] }
+    let badBody : CoreExpr :=
+      .letVal "_om_1" (.borrow .string) (.recordProj (.var "u" (.record "User")) "User" 0 (.borrow .string))
+        (.letVal "_d1" .unit (.dropVal (.var "_om_1" (.borrow .string)) .string)
+          (.letVal "c" .string (.cloneVal (.var "_om_1" (.borrow .string)) .string)
+            (.freeShallow (.var "u" (.record "User")))))
+    ¬ ∃ S_out, HeapBalanced prog ["u"] SlotState.empty badBody [] S_out := by
+  intro recInfo prog badBody ⟨S_out, hHB⟩
+  dsimp only [badBody] at hHB
+  cases hHB with
+  | letVal hP _ hR1 =>
+    cases hP
+    simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+               ↓reduceIte, bindSlotIfProj, resolveSlotTarget, Ty.isBorrow, SlotState.empty] at hR1
+    cases hR1 with
+    | letVal hD _ hR2 =>
+      cases hD with
+      | dropVal hC =>
+        rcases hC with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c1, hIn1, _, _, _, rfl, rfl⟩⟩
+        · cases hNB
+        · simp at hIn1; subst hIn1
+          simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+                     ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR2
+          cases hR2 with
+          | letVal hCl _ _ =>
+            cases hCl with
+            | cloneVal hW =>
+              exact absurd (hW.1 _ (List.Mem.head _) rfl) (by decide)
+
+/-- **Falsification Theorem 13 (`REG3B-2`):** `HeapBalanced` mathematically REFUTES UAF cloning
+    a parent `.borrow` slot (`cloneVal _p1`) AFTER its child slot (`_p2 = _p1.name`) was dropped. -/
+theorem heapBalanced_rejects_clone_parent_after_child_drop :
+    let outerRec : MonoRecord :=
+      { monoName := "Outer", baseName := "Outer", fields := [("inner", .record "Inner")] }
+    let innerRec : MonoRecord :=
+      { monoName := "Inner", baseName := "Inner", fields := [("name", .string)] }
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "BadCloneParent", exports := []
+      , adts := [], records := [outerRec, innerRec], foreigns := [], functions := [], closures := [] }
+    let badBody : CoreExpr :=
+      .letVal "_p1" (.borrow (.record "Inner")) (.recordProj (.var "o" (.record "Outer")) "Outer" 0 (.borrow (.record "Inner")))
+        (.letVal "_p2" (.borrow .string) (.recordProj (.var "_p1" (.borrow (.record "Inner"))) "Inner" 0 (.borrow .string))
+          (.letVal "_d1" .unit (.dropVal (.var "_p2" (.borrow .string)) .string)
+            (.letVal "c" (.record "Inner") (.cloneVal (.var "_p1" (.borrow (.record "Inner"))) (.record "Inner"))
+              (.freeShallow (.var "o" (.record "Outer"))))))
+    ¬ ∃ S_out, HeapBalanced prog ["o"] SlotState.empty badBody [] S_out := by
+  intro outerRec innerRec prog badBody ⟨S_out, hHB⟩
+  dsimp only [badBody] at hHB
+  cases hHB with
+  | letVal hP1 _ hR1 =>
+    cases hP1
+    simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+               ↓reduceIte, bindSlotIfProj, resolveSlotTarget, Ty.isBorrow, SlotState.empty] at hR1
+    cases hR1 with
+    | letVal hP2 _ hR2 =>
+      cases hP2
+      simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+                 ↓reduceIte, bindSlotIfProj, resolveSlotTarget, Ty.isBorrow] at hR2
+      cases hR2 with
+      | letVal hD1 _ hR3 =>
+        cases hD1 with
+        | dropVal hC1 =>
+          rcases hC1 with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c1, hIn1, hEq1, _, _, rfl, rfl⟩⟩
+          · cases hNB
+          · simp at hIn1
+            rcases hIn1 with rfl | rfl
+            · simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+                         ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR3
+              cases hR3 with
+              | letVal hCl _ _ =>
+                cases hCl with
+                | cloneVal hW =>
+                  exact absurd (hW.1 _ (List.Mem.tail _ (List.Mem.head _)) rfl) (by decide)
+            · simp at hEq1
+
+/-- **Falsification Theorem 14 (`REG3B-2`):** `HeapBalanced` mathematically REFUTES UAF cloning
+    a `.borrow` slot (`cloneVal _om_1`) AFTER `.freeShallow` of its owning container `u`. -/
+theorem heapBalanced_rejects_clone_slot_after_freeShallow :
+    let recInfo : MonoRecord :=
+      { monoName := "User", baseName := "User", fields := [("name", .string)] }
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "BadCloneAfterFS", exports := []
+      , adts := [], records := [recInfo], foreigns := [], functions := [], closures := [] }
+    let badBody : CoreExpr :=
+      .letVal "_om_1" (.borrow .string) (.recordProj (.var "u" (.record "User")) "User" 0 (.borrow .string))
+        (.letVal "_fs_1" .unit (.freeShallow (.var "u" (.record "User")))
+          (.cloneVal (.var "_om_1" (.borrow .string)) .string))
+    ¬ ∃ S_out, HeapBalanced prog ["u"] SlotState.empty badBody [] S_out := by
+  intro recInfo prog badBody ⟨S_out, hHB⟩
+  dsimp only [badBody] at hHB
+  cases hHB with
+  | letVal hP _ hR1 =>
+    cases hP
+    simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+               ↓reduceIte, bindSlotIfProj, resolveSlotTarget, Ty.isBorrow, SlotState.empty] at hR1
+    cases hR1 with
+    | letVal hFS _ hR2 =>
+      cases hFS with
+      | freeShallow hU =>
+        rcases hU with ⟨_, rfl⟩
+        simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+                   ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR2
+        cases hR2 with
+        | cloneVal hW =>
+          exact absurd (hW.1 _ (List.Mem.head _) rfl) (by decide)
+
+/-- **Falsification Theorem 15 (`REG3B-2`):** `HeapBalanced` mathematically REFUTES reading an
+    already-consumed field via a non-borrow `.recordProj` (`recordProj u "User" 0 .string` after `dropVal _om_1`). -/
+theorem heapBalanced_rejects_nonborrow_proj_consumed_field :
+    let recInfo : MonoRecord :=
+      { monoName := "User", baseName := "User", fields := [("name", .string)] }
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "BadNonBorrowProj", exports := []
+      , adts := [], records := [recInfo], foreigns := [], functions := [], closures := [] }
+    let badBody : CoreExpr :=
+      .letVal "_om_1" (.borrow .string) (.recordProj (.var "u" (.record "User")) "User" 0 (.borrow .string))
+        (.letVal "_d1" .unit (.dropVal (.var "_om_1" (.borrow .string)) .string)
+          (.letVal "x" .string (.recordProj (.var "u" (.record "User")) "User" 0 .string)
+            (.freeShallow (.var "u" (.record "User")))))
+    ¬ ∃ S_out, HeapBalanced prog ["u"] SlotState.empty badBody [] S_out := by
+  intro recInfo prog badBody ⟨S_out, hHB⟩
+  dsimp only [badBody] at hHB
+  cases hHB with
+  | letVal hP _ hR1 =>
+    cases hP
+    simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+               ↓reduceIte, bindSlotIfProj, resolveSlotTarget, Ty.isBorrow, SlotState.empty] at hR1
+    cases hR1 with
+    | letVal hD _ hR2 =>
+      cases hD with
+      | dropVal hC =>
+        rcases hC with ⟨hNB, _, _, _, _⟩ | ⟨_, _, ⟨c1, hIn1, _, _, _, rfl, rfl⟩⟩
+        · cases hNB
+        · simp at hIn1; subst hIn1
+          simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+                     ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR2
+          cases hR2 with
+          | letVal hP2 _ _ =>
+            cases hP2 with
+            | recordProj hPF =>
+              have hNoOv := hPF.2
+              simp [resolveSlotTarget] at hNoOv
+              exact absurd hNoOv (by decide)
+
+/-- **Falsification Theorem 16 (`REG3B-1` owner-name resurrection):** `HeapBalanced` mathematically
+    REFUTES resurrecting a dead `.borrow` slot `"_s"` by allocating a new owned variable with the
+    same name `"u"` after `.freeShallow u`. -/
+theorem heapBalanced_rejects_owner_name_resurrection :
+    let recInfo : MonoRecord :=
+      { monoName := "User", baseName := "User", fields := [("name", .string)] }
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "BadResurrect", exports := []
+      , adts := [], records := [recInfo], foreigns := [], functions := [], closures := [] }
+    let badBody : CoreExpr :=
+      .letVal "_s" (.borrow .string) (.recordProj (.var "u" (.record "User")) "User" 0 (.borrow .string))
+        (.letVal "_fs" .unit (.freeShallow (.var "u" (.record "User")))
+          (.letVal "u" (.record "User") (.makeRecord "User" [] (.record "User"))
+            (.cloneVal (.var "_s" (.borrow .string)) .string)))
+    ¬ ∃ S_out, HeapBalanced prog ["u"] SlotState.empty badBody [] S_out := by
+  intro recInfo prog badBody ⟨S_out, hHB⟩
+  dsimp only [badBody] at hHB
+  cases hHB with
+  | letVal hP _ hR1 =>
+    cases hP
+    simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+               ↓reduceIte, bindSlotIfProj, resolveSlotTarget, Ty.isBorrow, SlotState.empty] at hR1
+    cases hR1 with
+    | letVal hFS _ hR2 =>
+      cases hFS with
+      | freeShallow hU =>
+        rcases hU with ⟨_, rfl⟩
+        simp only [CoreProgram.needsDrop, tyNeedsDrop, tyNeedsDrop.go, Bool.false_eq_true,
+                   ↓reduceIte, bindSlotIfProj, Ty.isBorrow] at hR2
+        cases hR2 with
+        | letVal hMk hFreshU _ =>
+          cases hMk
+          exact ((hFreshU (Or.inl rfl)).2.1 _ (List.Mem.head _)).2 rfl
 
 end Xylem.Core

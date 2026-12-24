@@ -366,9 +366,11 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   | .arenaAlloc =>
     match lhs with
     | .arena es =>
-      match checkedI64 (Int.ofNat es.length) with
-      | .ok id => .ok (.tuple [.arena (es ++ [rhs]), .int id])
-      | .trap trap => .trap trap
+      if es.length >= i64Max.toNat then .trap .intOverflow
+      else
+        match checkedI64 (Int.ofNat es.length) with
+        | .ok id => .ok (.tuple [.arena (es ++ [rhs]), .int id])
+        | .trap trap => .trap trap
     | _ => .internalError "type error in arenaAlloc"
   | .arenaGet =>
     match lhs, rhs with

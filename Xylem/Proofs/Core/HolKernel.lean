@@ -1101,4 +1101,34 @@ theorem holTermTyInChecked_rejects_extra_matchCtor_arm :
     ∃ msg, holTermTyInChecked 64 (some thy) badMatch = .error msg := by
   exact ⟨_, rfl⟩
 
+/-- **Discriminating Soundness Proof (`REG-S1A-1`):** `Thm.adtInduction` rejects a `HolTheory`
+    containing duplicate ADT names where a second inhabited `Loop` entry would otherwise poison
+    `inhabitedAdtNames` for a base-less first `Loop = Mk Loop` entry. -/
+theorem adtInduction_rejects_duplicate_adt_name_shadowing_loop :
+    let loopBad : HolAdtDef :=
+      { name := "Loop", typeParams := [], ctors := [{ name := "Mk", fieldTys := [.adt "Loop" []] }] }
+    let loopFake : HolAdtDef :=
+      { name := "Loop", typeParams := [], ctors := [{ name := "Base", fieldTys := [] }] }
+    let thy : HolTheory := { adts := [loopBad, loopFake], defs := [] }
+    adtIsInhabited thy "Loop" [] = false ∧
+    match Thm.assume (.boolLit false) with
+    | .ok brThm =>
+      ∃ msg, Thm.adtInduction thy "Loop" [] "x" (.boolLit false) []
+        [("Mk", [("y", .adt "Loop" [])], brThm)] = .error msg
+    | .error _ => False := by
+  exact ⟨by decide, ⟨_, rfl⟩⟩
+
+/-- **Discriminating Typing Proof (`REG-S1A-2`):** `holTermTyInChecked` rejects `.matchCtor` on
+    an ADT with duplicate constructor names `[Z, Z]` paired with a bogus `"Fake"` arm. -/
+theorem holTermTyInChecked_rejects_dup_adt_ctors_with_fake_arm :
+    let dupDef : HolAdtDef :=
+      { name := "Dup", typeParams := []
+      , ctors := [{ name := "Z", fieldTys := [] }, { name := "Z", fieldTys := [] }] }
+    let thy : HolTheory := { adts := [dupDef], defs := [] }
+    let badMatch : HolTerm :=
+      .matchCtor (.var "d" (.adt "Dup" [])) "Dup"
+        [("Z", [], .intLit 0), ("Fake", [], .intLit 1)] .int
+    ∃ msg, holTermTyInChecked 64 (some thy) badMatch = .error msg := by
+  exact ⟨_, rfl⟩
+
 end Xylem.Core

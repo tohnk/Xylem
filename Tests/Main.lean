@@ -551,6 +551,36 @@ private def testZeroCostRepresentations : IO Unit := do
      | [first, second] => containsSubstr first "b" && containsSubstr second "a"
      | _ => false)
 
+  -- REG-S1B-5: record destructuring with `..` drops omitted fields AFTER explicit `_` fields
+  -- (reverse lexical order: c, then b, then a).
+  let srcRecDropOrder :=
+    "core module RecDropOrd exposing (main)\n\n" ++
+    "record Triple = { a : String, b : String, c : String }\n\n" ++
+    "consume : Triple -> Int\n" ++
+    "consume (Triple { a = _, .. }) = 0\n\n" ++
+    "main : Int\n" ++
+    "main = consume (Triple { a = \"1\", b = \"2\", c = \"3\" })\n"
+  let progRdo <-
+    match compileToCore srcRecDropOrder with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [reg_s1b_5_rec_drop_order]: {e.message}"
+  let consumeFn? := progRdo.functions.find? (fun f => f.name == "RecDropOrd$consume")
+  let recProjIdxMap (e : CoreExpr) : List (String × Nat) :=
+    let rec go : Nat -> CoreExpr -> List (String × Nat)
+      | 0, _ => []
+      | fuel + 1, .letVal n _ (.recordProj _ _ idx _) body => (n, idx) :: go fuel body
+      | fuel + 1, .letVal _ _ rhs body => go fuel rhs ++ go fuel body
+      | _ + 1, _ => []
+    go 128 e
+  let dropIdxs :=
+    match consumeFn? with
+    | some f =>
+      let idxMap := recProjIdxMap f.body
+      (collectDropVars 128 f.body).filterMap (fun v => idxMap.find? (·.1 == v) |>.map Prod.snd)
+    | none => []
+  expect "REG-S1B-5: record pattern `Triple { a = _, .. }` drops fields in reverse order [2, 1, 0]"
+    (dropIdxs == [2, 1, 0])
+
 private def testRejections : IO Unit := do
   -- === Milestone 1 rejections ===
   assertReject "tab_rejected"
@@ -1303,6 +1333,41 @@ private def testRejections : IO Unit := do
   assertReject "s1_c4_6_main_nonprintable_tuple"
     "pure module BadMain3 exposing (main)\nmain : (Int, Int)\nmain = (1, 2)\n"
     "not a printable entry-point type"
+
+  -- REG-S1A-3: positional explicit return lifetime checks cover `.call`, `.arrayLit`, `.lambda`,
+  -- nested `.letIn`, AND accept valid destructuring `let (x, y) = (a, b) in (x, y)`!
+  assertReject "reg_s1a_3_swap_via_id_call"
+    ("pure module SwapCall exposing (idStr, swap, main)\n\n" ++
+     "idStr : &'x String -> &'x String\nidStr s = s\n\n" ++
+     "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "swap a b = (idStr b, idStr a)\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1a_3_swap_via_lambda_capture"
+    ("pure module SwapLam exposing (swap, main)\n\n" ++
+     "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "swap a b = ((\\_x -> b) 0, a)\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1a_3_swap_via_array_lit"
+    ("pure module SwapArr exposing (swap, main)\n\n" ++
+     "swap : &'a String -> &'b String -> (Array (&'a String), Array (&'b String))\n" ++
+     "swap a b = ([b], [a])\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1a_3_swap_via_nested_let"
+    ("pure module SwapLet exposing (swap, main)\n\n" ++
+     "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "swap a b =\n  let x =\n        let _ = 0\n        in b\n  in (x, a)\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  match compileToCore
+      ("pure module ValidDestrLt exposing (selectFirst, idPair, main)\n\n" ++
+       "selectFirst : &'x String -> &'y String -> &'x String\nselectFirst x _y = x\n\n" ++
+       "idPair : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+       "idPair a b =\n  let (x, y) = (a, b)\n  in (selectFirst x y, y)\n\n" ++
+       "main : Int\nmain =\n  let s1 = \"hi\"\n      s2 = \"bye\"\n      (r1, r2) = idPair &s1 &s2\n  in String.length r1 + String.length r2\n") with
+  | .error e => throw <| IO.userError s!"FAIL [reg_s1a_3_valid_destructure_and_selectFirst]: {e.message}"
+  | .ok prog =>
+    match evalMain prog with
+    | .ok (.int 5) => pure ()
+    | other => throw <| IO.userError s!"FAIL [reg_s1a_3_valid_destructure_and_selectFirst]: expected 5, got {repr other}"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -2875,7 +2940,7 @@ private def testMilestone4VerificationSuite : IO Unit := do
     floatIdXy "proof FloatExpMod\ntheorem t : Float.isFinite 1e2 by arith\n" "requires a decimal fractional part"
   assertVerifyReject "s1_c3_4_isar_int_word_boundary"
     floatIdXy "proof FloatExpMod\ntheorem t : 123abc = 123 by refl\n" "immediately following integer literal"
-  -- C3-S1-5 & C3-S1-10: polymorphic `Just 1`, tuple type, and `Int.quot` work; colliding ctors rejected
+  -- C3-S1-5 & C3-S1-10: polymorphic `Just 1`, tuple type, and `Int.quot` work; colliding ctors/fns rejected
   assertVerifyOk "s1_c3_5_10_poly_ctor_tuple_and_quot"
     "core module PolyHol exposing (wrap, fstPair)\n\nwrap : Int -> Maybe Int\nwrap x = Just x\n\nfstPair : (Int, Int) -> Int\nfstPair p = let (a, _b) = p in a\n"
     ("proof PolyHol\n" ++
@@ -2883,6 +2948,28 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "theorem t_pair : forall (p : (Int, Int)). fstPair p = fstPair p by arith\n" ++
      "theorem t_quot : Int.quot 6 2 = Int.quot 6 2 by refl\n")
     0 3
+  -- REG-S1A-6: discriminating negative tests for `hasDupStrings allCtorNames` and `allFnDisplayNames`
+  let dupCtorA := "core module CtorA exposing (T1(..), mk1)\n\ndata T1 = Mk Int\n\nmk1 : Int -> T1\nmk1 n = Mk n\n"
+  let dupCtorB := "core module CtorB exposing (T2(..), mk2)\nimport CtorA\n\ndata T2 = Mk Int\n\nmk2 : Int -> T2\nmk2 n =\n  let _ = CtorA.mk1 n\n  in Mk n\n"
+  match verifyModulesWithProof [("CtorA.xy", dupCtorA), ("CtorB.xy", dupCtorB)] "CtorB.hol" "proof CtorB\n" with
+  | .ok _ => throw <| IO.userError "FAIL [reg_s1a_6_colliding_ctor_names]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e "ambiguous colliding constructor/record name" then
+      throw <| IO.userError s!"FAIL [reg_s1a_6_colliding_ctor_names]: unexpected error: {e}"
+  let sp0 : Span := Span.point { offset := 0, line := 1, col := 1 }
+  let dupFnMod : TModule :=
+    { file := "DupFn.xy", layer := .core, name := "DupFn", exports := []
+    , adts := [], records := [], foreigns := [], subst := []
+    , functions :=
+        [ { name := "DupFn$f1", displayName := "f", quantVars := [], linearVars := [], eqVars := []
+          , params := [], retTy := .int, body := .intLit 1 sp0, span := sp0 }
+        , { name := "DupFn$f2", displayName := "f", quantVars := [], linearVars := [], eqVars := []
+          , params := [], retTy := .int, body := .intLit 2 sp0, span := sp0 } ] }
+  match exportModuleToHol dupFnMod with
+  | .ok _ => throw <| IO.userError "FAIL [reg_s1a_6_dup_local_fn_display_name]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e "duplicate local function display name" then
+      throw <| IO.userError s!"FAIL [reg_s1a_6_dup_local_fn_display_name]: unexpected error: {e}"
   -- C3-S1-9: `requires` on Layer 2 `pure` module rejected fail-closed
   assertVerifyReject "s1_c3_9_reject_requires_on_pure"
     "pure module PureReq exposing (f)\n\nf : Int -> Int\nf x = x\n"

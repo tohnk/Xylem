@@ -382,14 +382,27 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .arenaGet => some .arenaGet
   | _ => none
 
-/-- Machine 64-bit container-length bound: every `String`, `Array`, and `Arena` representable
-    in a 64-bit address space has byte/element length at most `i64Max` (`2^63 - 1`, 8 EiB).
-    All scalar and structured values satisfy this unconditionally (`True`). -/
+/-- Machine 64-bit container-length bound matching `runtime/xylem_rt.c:151,453`:
+    - `String`: `utf8ByteSize < i64Max.toNat` (`≤ INT64_MAX - 1`, leaving room for the C NUL terminator),
+    - `Array` / `Arena`: `length ≤ i64Max.toNat`,
+    - All scalar and structured values satisfy this unconditionally (`True`). -/
 def ValFitsI64Len : Val -> Prop
-  | .string s => s.utf8ByteSize ≤ i64Max.toNat
+  | .string s => s.utf8ByteSize < i64Max.toNat
   | .array es => es.length ≤ i64Max.toNat
   | .arena es => es.length ≤ i64Max.toNat
   | _ => True
+
+/-- **Non-Vacuity Witness (`REG-S1A-4`):** Proves `ValFitsI64Len` is inhabited by realistic
+    strings, arrays, arenas, and scalars. -/
+theorem valFitsI64Len_non_vacuity_witness :
+    ValFitsI64Len (.string "hello") ∧
+    ValFitsI64Len (.array [.int 1, .int 2]) ∧
+    ValFitsI64Len (.arena [.string "node"]) ∧
+    ValFitsI64Len (.int 42) := by
+  refine ⟨by unfold ValFitsI64Len; decide,
+          by unfold ValFitsI64Len; decide,
+          by unfold ValFitsI64Len; decide,
+          trivial⟩
 
 private theorem checkedI64_ofNat_ok_of_le (n : Nat) (h : n ≤ i64Max.toNat) :
     checkedI64 (n : Int) = .ok (n : Int) := by
@@ -401,6 +414,19 @@ private theorem checkedI64_ofNat_ok_of_le (n : Nat) (h : n ≤ i64Max.toNat) :
     rw [decide_eq_true_eq, hMin, hMax]
     omega
   simp [checkedI64, hIn]
+
+/-- **Inductivity Proof (`REG-S1A-4`):** When an arena has spare capacity (`es.length < i64Max.toNat`,
+    matching `runtime/xylem_rt.c:453`), `evalBinary .arenaAlloc` succeeds and produces a new arena
+    that STILL satisfies `ValFitsI64Len`! -/
+theorem evalBinary_arenaAlloc_preserves_valFitsI64Len (es : List Val) (rhs : Val)
+    (hCap : es.length < i64Max.toNat) :
+    evalBinary .arenaAlloc (.arena es) rhs = .ok (.tuple [.arena (es ++ [rhs]), .int (Int.ofNat es.length)]) ∧
+    ValFitsI64Len (.arena (es ++ [rhs])) := by
+  have hNotGe : ¬ (es.length ≥ i64Max.toNat) := Nat.not_le.mpr hCap
+  have hOk := checkedI64_ofNat_ok_of_le es.length (Nat.le_of_lt hCap)
+  constructor
+  · simp [evalBinary, hNotGe, hOk]
+  · simp [ValFitsI64Len]; omega
 
 private theorem decodeUtf8Strict_go_error_le (fuel idx : Nat) (rem : List Nat)
     (acc : List Char) (badIdx : Nat)
@@ -489,7 +515,7 @@ theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
   · intro hEq; split at hEq <;> cases hEq
   · intro hEq; split at hEq <;> cases hEq
   · rename_i s
-    have hOk := checkedI64_ofNat_ok_of_le s.utf8ByteSize hFit
+    have hOk := checkedI64_ofNat_ok_of_le s.utf8ByteSize (Nat.le_of_lt hFit)
     simp [liftIntResult, hOk]
   · rename_i elems
     cases hTB : evalUnary.toBytes elems with
@@ -514,10 +540,13 @@ theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
 
 /-- Exhaustive semantic soundness of `BuiltinOp.canTrap` for binary builtins:
     if `op.canTrap = false`, its lowered `CoreBinOp` NEVER returns `.trap` in `evalBinary`
-    for ANY 64-bit-bounded runtime values (`ValFitsI64Len v1`)! -/
+    for ANY 64-bit-bounded runtime values (`ValFitsI64Len v1`) with spare arena capacity
+    (`es.length < i64Max.toNat` on `.arenaAlloc`, matching `runtime/xylem_rt.c:453`)! -/
 theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
     (hMap : builtinToCoreBinOp? op = some bop) (hNoTrap : op.canTrap = false)
-    (v1 v2 : Val) (hFit1 : ValFitsI64Len v1) (tr : TrapReason) :
+    (v1 v2 : Val) (hFit1 : ValFitsI64Len v1)
+    (hCap : op = .arenaAlloc -> ∀ es, v1 = .arena es -> es.length < i64Max.toNat)
+    (tr : TrapReason) :
     evalBinary bop v1 v2 ≠ .trap tr := by
   cases op <;> simp [builtinToCoreBinOp?, BuiltinOp.canTrap] at hMap hNoTrap
   all_goals subst hMap
@@ -525,7 +554,11 @@ theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
   all_goals
     try (cases v2 <;> simp)
   · rename_i elems
-    have hOk := checkedI64_ofNat_ok_of_le elems.length hFit1
-    simp [hOk]
+    have hLt := hCap rfl elems rfl
+    have hMax : i64Max = 9223372036854775807 := rfl
+    have hToNat : i64Max.toNat = 9223372036854775807 := by decide
+    have hNotLe : ¬ i64Max ≤ (elems.length : Int) := by omega
+    have hOk := checkedI64_ofNat_ok_of_le elems.length (Nat.le_of_lt hLt)
+    simp [hNotLe, hOk]
 
 end Xylem.Proofs.Core.HolExport

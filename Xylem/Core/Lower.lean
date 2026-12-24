@@ -1185,12 +1185,15 @@ private def bindIrrefutablePat (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
                   projWrap := fun k => prevW (.letVal tmp opTy (.recordProj sc monoName oidx opTy) k)
                   extraDrops := extraDrops ++ [(.var tmp opTy, ofty)]
                   s := s1
-          let nextCommit :=
-            if isOwned then
-              { commit with drops := commit.drops ++ extraDrops, frees := commit.frees ++ [sc] }
+          let subCommit :=
+            if isOwned then { commit with frees := commit.frees ++ [sc] }
             else commit
-          let (wRest, finCommit, finEnv, sEnd) <- walk f' (subWork ++ rest) nextCommit curEnv s
-          return (fun k => projWrap (wRest k), finCommit, finEnv, sEnd)
+          let (wSub, midCommit, midEnv, sMid) <- walk f' subWork subCommit curEnv s
+          let afterSubCommit :=
+            if isOwned then { midCommit with drops := midCommit.drops ++ extraDrops }
+            else midCommit
+          let (wRest, finCommit, finEnv, sEnd) <- walk f' rest afterSubCommit midEnv sMid
+          return (fun k => projWrap (wSub (wRest k)), finCommit, finEnv, sEnd)
   let rootOwned := !viaBorrow && !scrut.ty.isBorrow
   let (projWrap, finCommit, finEnv, st1) <-
     walk fuel [(pat, scrut, rootOwned)] { vars := [], drops := [], frees := [] } env st

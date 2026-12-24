@@ -576,7 +576,7 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
                      "String.length", "String.byteAt", "String.append", "String.fromInt",
                      "String.compare", "String.fromUtf8",
                      "Array.length", "Array.get", "Array.set", "Array.push", "Array.swap", "Array.append",
-                     "Arena.new", "Arena.alloc", "Arena.get", "Arena.len"]
+                     "Arena.alloc", "Arena.get", "Arena.len"]
                   if builtinHeads.contains name then
                     .ok (.const name (.tvar "_builtin"), s.advance)
                   else

@@ -380,31 +380,35 @@ def holTyInhabitedUnder (fuel : Nat) (thy : HolTheory) (inhab : List String) (ty
         | none => false) ||
        args.all (holTyInhabitedUnder fuel' thy inhab))
 
-/-- Least fixed point of ADT names in `thy` that have at least one well-founded base inhabitant. -/
-def inhabitedAdtNames (thy : HolTheory) : List String :=
-  let rec go (steps : Nat) (inhab : List String) : List String :=
-    match steps with
-    | 0 => inhab
-    | s' + 1 =>
-      let newly := thy.adts.filterMap fun a =>
-        if !inhab.contains a.name &&
-           a.ctors.any (fun c => c.fieldTys.all (holTyInhabitedUnder 64 thy inhab)) then
-          some a.name
-        else none
-      if newly.isEmpty then inhab
-      else go s' (newly ++ inhab)
-  go (thy.adts.length + 1) []
-
-/-- True iff concrete ADT instantiation `adtName adtArgs` is provably inhabited in `thy`. -/
-def adtIsInhabited (thy : HolTheory) (adtName : String) (adtArgs : List HolTy) : Bool :=
-  let inhab := inhabitedAdtNames thy
-  holTyInhabitedUnder 64 thy inhab (.adt adtName adtArgs)
-
 private def hasDupNames (xs : List String) : Bool :=
   let rec go (seen : List String) : List String -> Bool
     | [] => false
     | x :: rest => if seen.contains x then true else go (x :: seen) rest
   go [] xs
+
+/-- Least fixed point of ADT names in `thy` that have at least one well-founded base inhabitant.
+    Fails closed (`[]`) if `thy.adts` contains duplicate ADT names (`REG-S1A-1`), so a duplicate
+    later entry can never falsely mark a shadowed base-less first entry as inhabited. -/
+def inhabitedAdtNames (thy : HolTheory) : List String :=
+  if hasDupNames (thy.adts.map (·.name)) then []
+  else
+    let rec go (steps : Nat) (inhab : List String) : List String :=
+      match steps with
+      | 0 => inhab
+      | s' + 1 =>
+        let newly := thy.adts.filterMap fun a =>
+          if !inhab.contains a.name &&
+             a.ctors.any (fun c => c.fieldTys.all (holTyInhabitedUnder 64 thy inhab)) then
+            some a.name
+          else none
+        if newly.isEmpty then inhab
+        else go s' (newly ++ inhab)
+    go (thy.adts.length + 1) []
+
+/-- True iff concrete ADT instantiation `adtName adtArgs` is provably inhabited in `thy`. -/
+def adtIsInhabited (thy : HolTheory) (adtName : String) (adtArgs : List HolTy) : Bool :=
+  let inhab := inhabitedAdtNames thy
+  holTyInhabitedUnder 64 thy inhab (.adt adtName adtArgs)
 
 def holDedupStrings (xs : List String) : List String :=
   xs.foldl (fun acc x => if acc.contains x then acc else x :: acc) []
@@ -816,6 +820,8 @@ def holTermTyInChecked (fuel : Nat) (thy? : Option HolTheory) (t : HolTerm) :
               | .adt tn targs =>
                 if tn != adtName || targs.length != adtDef.typeParams.length then
                   .error s!"HOL kernel: `matchCtor` scrutinee type does not match ADT `{adtName}`"
+                else if hasDupNames (adtDef.ctors.map (·.name)) then
+                  .error s!"HOL kernel: ADT `{adtName}` contains duplicate constructor names"
                 else if arms.length != adtDef.ctors.length then
                   .error s!"HOL kernel: `matchCtor` on `{adtName}` has {arms.length} arm(s), expected {adtDef.ctors.length}"
                 else do
@@ -1412,11 +1418,16 @@ def Thm.rewriteTerm (thEq : Thm) (target replaced : HolTerm) : Except String Thm
 def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
     (varName : String) (goal : HolTerm) (outerHyps : List HolTerm)
     (branches : List (String × List (String × HolTy) × Thm)) : Except String Thm :=
+  if hasDupNames (thy.adts.map (·.name)) then
+    .error "Thm.adtInduction: theory contains duplicate ADT names"
+  else
   match thy.findAdt adtName with
   | none => .error s!"Thm.adtInduction: unknown ADT `{adtName}`"
   | some adtDef =>
     let adtTy := HolTy.adt adtName adtArgs
-    if !adtIsStrictlyPositive thy adtName adtDef then
+    if hasDupNames (adtDef.ctors.map (·.name)) then
+      .error s!"Thm.adtInduction: ADT `{adtName}` contains duplicate constructor names"
+    else if !adtIsStrictlyPositive thy adtName adtDef then
       .error s!"Thm.adtInduction: ADT `{adtName}` is not strictly positive"
     else if !adtIsInhabited thy adtName adtArgs then
       .error s!"Thm.adtInduction: ADT `{adtName}` is not provably inhabited"
@@ -1480,6 +1491,8 @@ def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
                     if found then .ok true else alphaEqChecked 1024 h a) false) true
                 if !allAllowed then
                   throw s!"Thm.adtInduction: branch `{cdef.name}` uses undischarged extra hypothesis"
+        if branches.length != adtDef.ctors.length then
+          throw s!"Thm.adtInduction: induction on `{adtName}` has {branches.length} branch(es), expected {adtDef.ctors.length}"
         let concl := HolTerm.forall varName adtTy goal
         let _ <- checkConsistentVarTypes 1024 (concl :: outerHyps)
         .ok (Thm.mk outerHyps concl)

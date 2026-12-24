@@ -1224,16 +1224,18 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     cases hL with
     | arena es _ hElems =>
       simp only [evalBinary]
-      cases hc : checkedI64 (Int.ofNat es.length) with
-      | trap _ => trivial
-      | ok id64 =>
-        simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
-        refine .tuple _ _ (.cons ?_ (.cons (.int id64 (checkedI64_ok_eq hc).2) .nil))
-        apply ValHasTyCore.arena
-        intro v hv
-        rcases List.mem_append.mp hv with hm | hm
-        · exact hElems v hm
-        · simp only [List.mem_singleton] at hm; subst hm; exact hR
+      split
+      · trivial
+      · cases hc : checkedI64 (Int.ofNat es.length) with
+        | trap _ => trivial
+        | ok id64 =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+          refine .tuple _ _ (.cons ?_ (.cons (.int id64 (checkedI64_ok_eq hc).2) .nil))
+          apply ValHasTyCore.arena
+          intro v hv
+          rcases List.mem_append.mp hv with hm | hm
+          · exact hElems v hm
+          · simp only [List.mem_singleton] at hm; subst hm; exact hR
   | arenaGet =>
     rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with

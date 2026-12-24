@@ -905,10 +905,17 @@ private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap
       .ok (r, emitLine callLine st)
     | .callForeign cSymbol args retTy => do
       let _ <- llvmTyChecked prog retTy
-      let argStrs <- args.mapM fun a => do
-        let _ <- llvmTyChecked prog a.ty
-        let av <- renderAtom vmap a
-        .ok s!"{ffiParamTyStr prog a.ty} {av}"
+      let isZeroArgUnit :=
+        match args with
+        | [a] => a.ty.unborrow == Ty.unit
+        | _ => false
+      let argStrs <-
+        if isZeroArgUnit then .ok []
+        else
+          args.mapM fun (a : Atom) => do
+            let _ <- llvmTyChecked prog a.ty
+            let av <- renderAtom vmap a
+            .ok s!"{ffiParamTyStr prog a.ty} {av}"
       match retTy.unborrow with
       | .unit =>
         let st := emitLine s!"  call void @{cSymbol}({String.intercalate ", " argStrs})" st
@@ -1751,7 +1758,10 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
       for pt in ff.paramTys do
         let _ <- llvmTyChecked prog pt
       let _ <- llvmTyChecked prog ff.retTy
-      let ps := ff.paramTys.map (ffiParamTyStr prog)
+      let ps :=
+        match ff.paramTys with
+        | [.unit] => []
+        | pts => pts.map (ffiParamTyStr prog)
       .ok s!"declare {ffiRetTyStr prog ff.retTy} @{ff.cSymbol}({String.intercalate ", " ps})"
 
   for a in prog.adts do

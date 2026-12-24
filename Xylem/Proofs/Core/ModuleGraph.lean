@@ -436,4 +436,72 @@ theorem validateAndSortModules_topological_order {modules out : List (String × 
     intro i hi; simp at hi
   exact kahnSortLoop_topo rfl hEmptyTopo hkahn
 
+/-- Discriminating proof (`C1-S1-2`): for ANY `file`, `name`, `cSymbol`, and types `a`, `b`, `c`,
+    `checkFfiSignature` rejects parenthesized function-type returns `a -> (b -> c)` so FFI ABI
+    checks match `TypeCheck.lean` (no closure across C ABI). -/
+theorem checkFfiSignature_rejects_paren_arrow_return
+    (file name cSymbol : String) (a b c : TyExpr) (sp1 sp2 sp3 : Span) :
+    ∃ e, checkFfiSignature file {
+      name := name, cSymbol := cSymbol
+      ty := .arrow a (.paren (.arrow b c sp1) sp2) sp3
+      span := sp3
+    } = .error e := by
+  unfold checkFfiSignature
+  cases hv : isValidCSymbol cSymbol
+  · simp
+  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    have hChain :
+        checkFfiSignature.collectChain 64
+          (unwrapTyParens (TyExpr.arrow a (.paren (.arrow b c sp1) sp2) sp3)) [] =
+        ([a], .paren (.arrow b c sp1) sp2) := rfl
+    rw [hChain]
+    cases ha : isFfiSafeTy a <;>
+      simp [ha, isFfiSafeTy, bind, Except.bind, pure, Except.pure, throw, throwThe,
+        MonadExceptOf.throw, forIn, List.forIn'_cons, List.forIn'_nil]
+
+/-- Discriminating proof (`C1-S1-5`): for ANY `file`, `name`, `cSymbol`, `p1`, `sp`,
+    `checkFfiSignature` accepts `Unit -> Int` (when `isValidCSymbol cSymbol = true`) while
+    rejecting `p1 -> Unit -> Int` (non-sole `Unit` parameter). -/
+theorem checkFfiSignature_unit_sole_param_only
+    (file name cSymbol : String) (p1 : TyExpr) (sp : Span)
+    (hValid : isValidCSymbol cSymbol = true) :
+    (checkFfiSignature file {
+      name := name, cSymbol := cSymbol
+      ty := .arrow (.unit sp) (.con "Int" [] [] sp) sp
+      span := sp
+    } = .ok ()) ∧
+    (∃ e, checkFfiSignature file {
+      name := name, cSymbol := cSymbol
+      ty := .arrow p1 (.arrow (.unit sp) (.con "Int" [] [] sp) sp) sp
+      span := sp
+    } = .error e) := by
+  constructor
+  · unfold checkFfiSignature
+    simp only [hValid, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    have hChain :
+        checkFfiSignature.collectChain 64
+          (unwrapTyParens (TyExpr.arrow (.unit sp) (.con "Int" [] [] sp) sp)) [] =
+        ([.unit sp], .con "Int" [] [] sp) := rfl
+    rw [hChain]
+    simp [isFfiSafeTy, unwrapTyParens, bind, Except.bind, pure, Except.pure,
+      forIn, List.forIn'_cons, List.forIn'_nil]
+  · unfold checkFfiSignature
+    simp only [hValid, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    have hChain :
+        checkFfiSignature.collectChain 64
+          (unwrapTyParens (TyExpr.arrow p1 (.arrow (.unit sp) (.con "Int" [] [] sp) sp) sp)) [] =
+        ([p1, .unit sp], .con "Int" [] [] sp) := rfl
+    rw [hChain]
+    have hu2 : isUnitTyExpr (.unit sp) = true := rfl
+    cases hp : isFfiSafeTy p1 <;> cases hu : isUnitTyExpr p1 <;>
+      simp [hp, hu, hu2, isFfiSafeTy, bind, Except.bind, pure, Except.pure, throw, throwThe,
+        MonadExceptOf.throw, forIn, List.forIn'_cons]
+
+/-- Discriminating proof (`C1-S1-9`): parenthesized borrows `&((String))` are accepted by
+    `isFfiSafeTy` (for any lifetime and spans), while `&((Int))` is rejected. -/
+theorem isFfiSafeTy_paren_borrow_string (lt? : Option String) (sp1 sp2 sp3 : Span) :
+    isFfiSafeTy (.borrow lt? (.paren (.paren (.con "String" [] [] sp1) sp2) sp3) sp3) = true ∧
+    isFfiSafeTy (.borrow lt? (.paren (.con "Int" [] [] sp1) sp2) sp3) = false := by
+  exact ⟨rfl, rfl⟩
+
 end Xylem.Core

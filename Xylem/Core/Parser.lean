@@ -69,7 +69,16 @@ mutual
       let tok := st.peek
       match tok.kind with
       | .upperIdent name =>
-        .ok (.con name [] [] tok.span, { st with pos := st.pos + 1 })
+        let st1 := { st with pos := st.pos + 1 }
+        if st1.peek.kind == TokKind.dot then
+          let st2 := { st1 with pos := st1.pos + 1 }
+          match st2.peek.kind with
+          | .upperIdent tname =>
+            .ok (.con s!"{name}.{tname}" [] [] (Span.merge tok.span st2.peek.span), { st2 with pos := st2.pos + 1 })
+          | _ =>
+            .error { span := st2.peek.span, message := s!"expected type name after `{name}.`, got {st2.peek.kind.describe}" }
+        else
+          .ok (.con name [] [] tok.span, st1)
       | .lowerIdent name =>
         .ok (.var name false tok.span, { st with pos := st.pos + 1 })
       | .kwLinear =>
@@ -128,10 +137,30 @@ mutual
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
       match st.peek.kind with
+      | .amp =>
+        let tok := st.peek
+        let st1 := { st with pos := st.pos + 1 }
+        let (lt?, st2) :=
+          match st1.peek.kind with
+          | .lifetime lt => (some lt, { st1 with pos := st1.pos + 1 })
+          | _ => (none, st1)
+        match parseTyApp fuel' st2 with
+        | .error e => .error e
+        | .ok (inner, st3) =>
+          .ok (.borrow lt? inner (Span.merge tok.span inner.span), st3)
       | .upperIdent name =>
         let startSp := st.peek.span
         let st1 := { st with pos := st.pos + 1 }
-        parseTyConArgs fuel' name startSp [] [] st1
+        if st1.peek.kind == TokKind.dot then
+          let st2 := { st1 with pos := st1.pos + 1 }
+          match st2.peek.kind with
+          | .upperIdent tname =>
+            let qSp := Span.merge startSp st2.peek.span
+            parseTyConArgs fuel' s!"{name}.{tname}" qSp [] [] { st2 with pos := st2.pos + 1 }
+          | _ =>
+            .error { span := st2.peek.span, message := s!"expected type name after `{name}.`, got {st2.peek.kind.describe}" }
+        else
+          parseTyConArgs fuel' name startSp [] [] st1
       | _ => parseTyAtom fuel' st
 
   private def parseTyConArgs (fuel : Nat) (name : String) (startSp : Span)
@@ -205,7 +234,19 @@ mutual
           .error { span := st1.peek.span, message := s!"expected integer literal after `-` in pattern, got {st1.peek.kind.describe}" }
       | .upperIdent name =>
         let st1 := { st with pos := st.pos + 1 }
-        if st1.peek.kind == TokKind.lBrace then
+        if st1.peek.kind == TokKind.dot then
+          let st2 := { st1 with pos := st1.pos + 1 }
+          match st2.peek.kind with
+          | .upperIdent member =>
+            let qSp := Span.merge tok.span st2.peek.span
+            let st3 := { st2 with pos := st2.pos + 1 }
+            if st3.peek.kind == TokKind.lBrace then
+              parseRecordPat fuel' s!"{name}.{member}" qSp { st3 with pos := st3.pos + 1 } []
+            else
+              .ok (.ctor s!"{name}.{member}" [] qSp, st3)
+          | _ =>
+            .error { span := st2.peek.span, message := s!"expected constructor or record name after `{name}.`, got {st2.peek.kind.describe}" }
+        else if st1.peek.kind == TokKind.lBrace then
           parseRecordPat fuel' name tok.span { st1 with pos := st1.pos + 1 } []
         else
           .ok (.ctor name [] tok.span, st1)
@@ -289,7 +330,19 @@ mutual
       | .upperIdent name =>
         let startSp := st.peek.span
         let st1 := { st with pos := st.pos + 1 }
-        if st1.peek.kind == TokKind.lBrace then
+        if st1.peek.kind == TokKind.dot then
+          let st2 := { st1 with pos := st1.pos + 1 }
+          match st2.peek.kind with
+          | .upperIdent member =>
+            let qSp := Span.merge startSp st2.peek.span
+            let st3 := { st2 with pos := st2.pos + 1 }
+            if st3.peek.kind == TokKind.lBrace then
+              parseRecordPat fuel' s!"{name}.{member}" qSp { st3 with pos := st3.pos + 1 } []
+            else
+              parseCtorPatArgs fuel' s!"{name}.{member}" qSp [] st3
+          | _ =>
+            .error { span := st2.peek.span, message := s!"expected constructor or record name after `{name}.`, got {st2.peek.kind.describe}" }
+        else if st1.peek.kind == TokKind.lBrace then
           parseRecordPat fuel' name startSp { st1 with pos := st1.pos + 1 } []
         else
           parseCtorPatArgs fuel' name startSp [] st1
@@ -806,7 +859,12 @@ mutual
             .ok (.qualVar name member (Span.merge tok.span mTok.span), { st2 with pos := st2.pos + 1 })
           | .upperIdent ctorName =>
             let cTok := st2.peek
-            .ok (.qualCtor name ctorName (Span.merge tok.span cTok.span), { st2 with pos := st2.pos + 1 })
+            let st3 := { st2 with pos := st2.pos + 1 }
+            let qSp := Span.merge tok.span cTok.span
+            if st3.peek.kind == TokKind.lBrace then
+              parseRecordFields fuel' s!"{name}.{ctorName}" qSp { st3 with pos := st3.pos + 1 } []
+            else
+              .ok (.qualCtor name ctorName qSp, st3)
           | _ =>
             .error { span := st2.peek.span, message := s!"expected member name after `{name}.`, got {st2.peek.kind.describe}" }
         else

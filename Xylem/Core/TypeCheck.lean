@@ -453,8 +453,7 @@ def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : 
       | .tuple es =>
         let ks := es.map (go fuel' visited)
         if ks.contains .linear then .linear
-        else if ks.contains .affine then .affine
-        else .copy
+        else .affine -- Tuples are heap-allocated multi-field structs and require explicit `copy` in v1 (SPEC.md Section 4.3)!
       | .con name _ args =>
         let argKs := args.map (go fuel' visited)
         match tenv.findAdt name with
@@ -611,9 +610,20 @@ private def countElidedBorrows (te : TyExpr) : List (Option String) :=
     | .unit _ | .var _ _ _ => []
   go te
 
+private def collectInferOuterBorrows (t : InferTy) : List String :=
+  let rec go : InferTy -> List String
+    | .borrow lt inner => lt :: go inner
+    | .con _ lts args => lts ++ args.foldl (fun a e => a ++ go e) []
+    | .array e | .arena e => go e
+    | .tuple es => es.foldl (fun a e => a ++ go e) []
+    | .fn _ _ => [] -- Nested function types have independent lifetime elision scopes
+    | _ => []
+  go t
+
 private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option String)
     (tvMap : List (String × Nat)) (allowedLifetimes : Option (List String))
-    (defaultReturnLt? : Option String) (t : TyExpr) : Except TypeError InferTy := do
+    (defaultReturnLt? : Option String) (t : TyExpr)
+    (allowLinearVar : Bool := false) : Except TypeError InferTy := do
   let rec go (fuel : Nat) (elidIdx : Nat) (retLt? : Option String) (isReturnPos : Bool)
       (inScopeLts : List String) (te : TyExpr) :
       Except TypeError (InferTy × Nat) := do
@@ -623,7 +633,9 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
       match te with
       | .unit _ => return (.unit, elidIdx)
       | .paren inner _ => go fuel' elidIdx retLt? isReturnPos inScopeLts inner
-      | .var name _ sp =>
+      | .var name isLin sp =>
+        if isLin && !allowLinearVar then
+          throw { span := sp, message := s!"`linear` type-variable kind annotation `{name}` is only allowed in top-level function type signatures" }
         match tvMap.find? (fun (n, _) => n == name) with
         | some (_, id) => return (.tVar id, elidIdx)
         | none => throw { span := sp, message := s!"unbound type variable `{name}`" }
@@ -727,19 +739,21 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
         let inputBorrows := paramTes.foldl (fun acc p => acc ++ countElidedBorrows p) []
         let ownExplicitLts := inputBorrows.filterMap id
         let retHasElided := (countElidedBorrows retTe).any Option.isNone
-        let singleInputLt? : Option String :=
-          match inputBorrows with
-          | [some explicitLt] => some explicitLt
-          | [none] => some s!"_elid{elidIdx}"
-          | _ => none
-        if retHasElided && singleInputLt?.isNone then
-          throw { span := retTe.span, message := "cannot elide returned borrow lifetime (requires exactly 1 input borrow; annotate explicitly with `&'a`)" }
         let mut idx := elidIdx
         let mut cParams : List InferTy := []
         for p in paramTes do
           let (cp, idx') <- go fuel' idx none false (inScopeLts ++ ownExplicitLts) p
           cParams := cParams ++ [cp]
           idx := idx'
+        -- Determine the sole outer input borrow lifetime AFTER translating parameters so any
+        -- nested function-type parameter (`(&String -> Int) -> &String -> &String`) cannot skew `_elidK`.
+        let actualOuterBorrows := cParams.foldl (fun acc cp => acc ++ collectInferOuterBorrows cp) []
+        let singleInputLt? : Option String :=
+          match actualOuterBorrows with
+          | [lt] => some lt
+          | _ => none
+        if retHasElided && singleInputLt?.isNone then
+          throw { span := retTe.span, message := "cannot elide returned borrow lifetime (requires exactly 1 input borrow; annotate explicitly with `&'a`)" }
         let nextRetLt? := if retHasElided then singleInputLt? else retLt?
         let (cRet, idxEnd) <- go fuel' idx nextRetLt? true (inScopeLts ++ ownExplicitLts) retTe
         return (.fn cParams cRet, idxEnd)
@@ -787,6 +801,7 @@ private structure TCState where
   subst : Subst
   usedBinds : List Nat
   usedImports : List String -- module names referenced
+  usedExposed : List (String × String) := [] -- `(modName, exposingItemName)` referenced
   holes : List HoleRecord
   eqChecks : List EqConstraint
   affineChecks : List AffineKindConstraint
@@ -933,8 +948,20 @@ private def borrowProjTy (tenv : TypeEnv) (linearVars : List Nat) (s : Subst)
 private def markImportUsed (modName : String) (st : TCState) : TCState :=
   if st.usedImports.contains modName then st else { st with usedImports := modName :: st.usedImports }
 
-private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Option (AdtInfo × CtorInfo))
-    (recLookup : String -> Option RecordInfo) (exposedImportByName : List (String × String))
+private def markExposedUsed (modName itemName : String) (st : TCState) : TCState :=
+  let st1 := markImportUsed modName st
+  if st1.usedExposed.contains (modName, itemName) then st1
+  else { st1 with usedExposed := (modName, itemName) :: st1.usedExposed }
+
+private def recordOriginUse (orig? : Option (String × Option String)) (st : TCState) : TCState :=
+  match orig? with
+  | none => st
+  | some (mn, none) => markImportUsed mn st
+  | some (mn, some exn) => markExposedUsed mn exn st
+
+private def checkPat (fuel : Nat) (tenv : TypeEnv)
+    (ctorLookup : String -> Option (AdtInfo × CtorInfo × Option (String × Option String)))
+    (recLookup : String -> Option (RecordInfo × Option (String × Option String)))
     (irrefutableOnly : Bool) (borrowLt? : Option String) (pat : Pat) (expectedTy : InferTy) (st : TCState) :
     Except TypeError ((TPat × List LocalBinding) × TCState) := do
   match fuel with
@@ -943,6 +970,8 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
     -- If matching through one or more borrows `&'lt ... inner`, unwrap inner type for structural matching!
     let (peeledLt?, matchTy) := peelBorrows 32 st.subst expectedTy
     let effLt? := match peeledLt? with | some lt => some lt | none => borrowLt?
+    let wrapPatTy (baseTy : InferTy) : InferTy :=
+      match peeledLt? with | some lt => .borrow lt baseTy | none => baseTy
     match pat with
     | .wild sp => return ((.wild expectedTy sp, []), st)
     | .var name sp =>
@@ -976,19 +1005,16 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
       let mut binds : List LocalBinding := []
       for (ep, ety) in elems.zip elemTys do
         let subExp := borrowProjTy tenv curSt.linearRigidVars curSt.subst effLt? ety
-        let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup exposedImportByName irrefutableOnly effLt? ep subExp curSt
+        let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup irrefutableOnly effLt? ep subExp curSt
         curSt := stNext
         tpats := tpats ++ [tp]
         binds := bs ++ binds
-      return ((.tuple tpats (.tuple elemTys) sp, binds), curSt)
+      return ((.tuple tpats (wrapPatTy (.tuple elemTys)) sp, binds), curSt)
     | .ctor cname args sp =>
-      let stM :=
-        match exposedImportByName.find? (fun (n, _) => n == cname) with
-        | some (_, mn) => markImportUsed mn st
-        | none => st
       match ctorLookup cname with
       | none => throw { span := sp, message := s!"unknown constructor `{cname}` (or its type is exported opaquely)" }
-      | some (adt, cinfo) =>
+      | some (adt, cinfo, orig?) =>
+        let stM := recordOriginUse orig? st
         if adt.isOpaqueExternal then
           throw { span := sp, message := s!"cannot pattern match on opaque type `{adt.displayName}`" }
         if irrefutableOnly && adt.ctors.length != 1 then
@@ -1005,19 +1031,16 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
         for (ap, fty) in args.zip cinfo.fieldTys do
           let instFty := substVars mapping fty
           let subExp := borrowProjTy tenv curSt.linearRigidVars curSt.subst effLt? instFty
-          let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup exposedImportByName irrefutableOnly effLt? ap subExp curSt
+          let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup irrefutableOnly effLt? ap subExp curSt
           curSt := stNext
           tpats := tpats ++ [tp]
           binds := bs ++ binds
-        return ((.ctor cname cinfo.typeName instArgs tpats resTy sp, binds), curSt)
+        return ((.ctor cinfo.name cinfo.typeName instArgs tpats (wrapPatTy resTy) sp, binds), curSt)
     | .record tname fields hasRest sp =>
-      let stM :=
-        match exposedImportByName.find? (fun (n, _) => n == tname) with
-        | some (_, mn) => markImportUsed mn st
-        | none => st
       match recLookup tname with
       | none => throw { span := sp, message := s!"unknown record type `{tname}` (or it is exported opaquely)" }
-      | some rinfo =>
+      | some (rinfo, orig?) =>
+        let stM := recordOriginUse orig? st
         if rinfo.isOpaqueExternal then
           throw { span := sp, message := s!"cannot destructure opaque record `{rinfo.displayName}`" }
         let (instArgs, st1) := freshTyVars rinfo.typeParams.length stM
@@ -1040,7 +1063,7 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
             | some (_, fty) =>
               let instFty := substVars mapping fty
               let subExp := borrowProjTy tenv curSt.linearRigidVars curSt.subst effLt? instFty
-              let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup exposedImportByName irrefutableOnly effLt? fpat subExp curSt
+              let ((tp, bs), stNext) <- checkPat fuel' tenv ctorLookup recLookup irrefutableOnly effLt? fpat subExp curSt
               curSt := stNext
               tfields := tfields ++ [(fname, idx, tp)]
               binds := bs ++ binds
@@ -1060,7 +1083,7 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv) (ctorLookup : String -> Optio
                 curSt := { curSt with affineChecks := { ty := instFty, span := sp } :: curSt.affineChecks }
               omittedIndices := omittedIndices ++ [idx]
           idx := idx + 1
-        return ((.record rinfo.name instArgs tfields omittedIndices resTy sp, binds), curSt)
+        return ((.record rinfo.name instArgs tfields omittedIndices (wrapPatTy resTy) sp, binds), curSt)
 
 private def checkDuplicatePatVars (binds : List LocalBinding) : Except TypeError Unit := do
   let mut seen : List String := []
@@ -1221,10 +1244,10 @@ private structure ResolveCtx where
   tenv : TypeEnv
   tops : List (String × String × Scheme)
   imports : List ImportScope
-  ctorLookup : String -> Option (AdtInfo × CtorInfo)
-  recLookup : String -> Option RecordInfo
-  typeLookup : String -> Option String
-  exposedImportByName : List (String × String) -- surface item -> imported moduleName (for used-import tracking)
+  ctorLookup : String -> Option (AdtInfo × CtorInfo × Option (String × Option String))
+  recLookup : String -> Option (RecordInfo × Option (String × Option String))
+  typeLookupWithOrigin : String -> Option (String × Option (String × Option String))
+  exposedValOrigin : List (String × String × String) -- `(canonName, modName, exName)` for exposed values
 
 private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
     (locals : List LocalBinding) (e : Expr) (st : TCState) :
@@ -1252,8 +1275,8 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         match lookupTopScheme name ctx.tops with
         | some (canonName, sc) =>
           let stM :=
-            match ctx.exposedImportByName.find? (fun (n, _) => n == name) with
-            | some (_, mn) => markImportUsed mn st
+            match ctx.exposedValOrigin.find? (fun (cn, _, _) => cn == canonName) with
+            | some (_, mn, exn) => markExposedUsed mn exn st
             | none => st
           let ((instTy, instArgs), st1) := instantiateScheme sp sc stM
           let st2 :=
@@ -1300,18 +1323,15 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
           -- 3. Check `Type.compare` for `deriving (Ord)` on visible local/exposed/prelude types ONLY
           if member == "compare" then
             let ordTy := InferTy.con "Ordering" [] []
-            let canonT? : Option String :=
-              match ctx.typeLookup modName with
-              | some c => some c
+            let canonAndOrig? : Option (String × Option (String × Option String)) :=
+              match ctx.typeLookupWithOrigin modName with
+              | some res => some res
               | none =>
-                if ["Ordering", "Maybe", "Result"].contains modName then some modName else none
-            match canonT? with
+                if ["Ordering", "Maybe", "Result"].contains modName then some (modName, none) else none
+            match canonAndOrig? with
             | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
-            | some canonT =>
-              let stM :=
-                match ctx.exposedImportByName.find? (fun (n, _) => n == modName) with
-                | some (_, mn) => markImportUsed mn st
-                | none => st
+            | some (canonT, orig?) =>
+              let stM := recordOriginUse orig? st
               match ctx.tenv.findAdt canonT with
               | some adt =>
                 if !adt.hasOrd then
@@ -1340,20 +1360,17 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
           else
             throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
     | .ctor cname sp =>
-      let stM :=
-        match ctx.exposedImportByName.find? (fun (n, _) => n == cname) with
-        | some (_, mn) => markImportUsed mn st
-        | none => st
       match ctx.ctorLookup cname with
       | none => throw { span := sp, message := s!"unknown constructor `{cname}` (or its type is exported opaquely)" }
-      | some (adt, cinfo) =>
+      | some (adt, cinfo, orig?) =>
+        let stM := recordOriginUse orig? st
         if adt.isOpaqueExternal then
           throw { span := sp, message := s!"cannot construct opaque type `{adt.displayName}`" }
         if !cinfo.fieldTys.isEmpty then
           throw { span := sp, message := s!"constructor `{cname}` expects {cinfo.fieldTys.length} argument(s) (Xylem has no implicit partial application)" }
         let (instArgs, st1) := freshTyVars cinfo.typeParams.length stM
         let resTy := InferTy.con cinfo.typeName cinfo.lifetimeParams instArgs
-        return ((.ctorVal cname cinfo.typeName instArgs [] resTy sp, resTy), st1)
+        return ((.ctorVal cinfo.name cinfo.typeName instArgs [] resTy sp, resTy), st1)
     | .qualCtor modName cname sp =>
       match ctx.imports.find? (fun imp => imp.aliasName == modName) with
       | none =>
@@ -1399,13 +1416,10 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       let resTy := InferTy.array elemTy
       return ((.arrayLit telems elemTy resTy sp, resTy), curSt)
     | .recordLit tname fields sp =>
-      let stM :=
-        match ctx.exposedImportByName.find? (fun (n, _) => n == tname) with
-        | some (_, mn) => markImportUsed mn st
-        | none => st
       match ctx.recLookup tname with
       | none => throw { span := sp, message := s!"unknown record type `{tname}` (or it is exported opaquely)" }
-      | some rinfo =>
+      | some (rinfo, orig?) =>
+        let stM := recordOriginUse orig? st
         if rinfo.isOpaqueExternal then
           throw { span := sp, message := s!"cannot construct opaque record `{rinfo.displayName}`" }
         let (instArgs, st1) := freshTyVars rinfo.typeParams.length stM
@@ -1501,7 +1515,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       let mut paramTys : List InferTy := []
       for p in params do
         let (tv, st1) := freshTyVar curSt
-        let ((tp, bs), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup ctx.exposedImportByName true none p tv st1
+        let ((tp, bs), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none p tv st1
         curSt := st2
         paramBinds := bs ++ paramBinds
         typedParams := typedParams ++ [(tp, tv)]
@@ -1515,13 +1529,10 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       let (head, args) := collectAppSpine e []
       match head with
       | .ctor cname csp =>
-        let stM :=
-          match ctx.exposedImportByName.find? (fun (n, _) => n == cname) with
-          | some (_, mn) => markImportUsed mn st
-          | none => st
         match ctx.ctorLookup cname with
         | none => throw { span := csp, message := s!"unknown constructor `{cname}` (or its type is exported opaquely)" }
-        | some (adt, cinfo) =>
+        | some (adt, cinfo, orig?) =>
+          let stM := recordOriginUse orig? st
           if adt.isOpaqueExternal then
             throw { span := csp, message := s!"cannot construct opaque type `{adt.displayName}`" }
           if args.length != cinfo.fieldTys.length then
@@ -1537,7 +1548,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             let s' <- unify st2.rigidVars a.span instFty aTy st2.subst
             curSt := { st2 with subst := s' }
             targs := targs ++ [ta]
-          return ((.ctorVal cname cinfo.typeName instArgs targs resTy sp, resTy), curSt)
+          return ((.ctorVal cinfo.name cinfo.typeName instArgs targs resTy sp, resTy), curSt)
       | .qualCtor modName cname csp =>
         match ctx.imports.find? (fun imp => imp.aliasName == modName) with
         | none =>
@@ -1618,7 +1629,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       let mut curSt := st
       for b in binds do
         let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx curLocals b.rhs curSt
-        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup ctx.exposedImportByName true none b.pat rhsTy st1
+        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
         checkDuplicatePatVars patBinds
         curLocals := patBinds ++ curLocals
         added := patBinds ++ added
@@ -1654,7 +1665,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       let mut curSt := st1
       let mut tarms : List TCaseArm := []
       for arm in arms do
-        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup ctx.exposedImportByName false borrowLt? arm.pat scrutTy curSt
+        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup false borrowLt? arm.pat scrutTy curSt
         checkDuplicatePatVars patBinds
         curSt := st2
         let locals' := patBinds ++ locals
@@ -1801,14 +1812,15 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   let mut impScopes : List ImportScope := []
   let mut importedAdts : List AdtInfo := []
   let mut importedRecs : List RecordInfo := []
-  let mut exposedTypeMap : List (String × String) := [] -- surface -> canonical
+  let mut exposedTypeMap : List (String × String × String × String) := [] -- `(surf, canon, modName, exName)`
   let mut exposedValSchemes : List (String × String × Scheme) := []
-  let mut exposedImportByName : List (String × String) := [] -- item -> modName
-  let mut openImportedAdtNames : List String := []
-  let mut openImportedRecNames : List String := []
+  let mut exposedValOrigin : List (String × String × String) := [] -- `(canonName, modName, exName)`
+  let mut exposedOpenAdts : List (AdtInfo × String × String) := [] -- `(adt, modName, exName)`
+  let mut exposedOpenRecs : List (RecordInfo × String × String) := [] -- `(rec, modName, exName)`
 
   let builtinModNames :=
-    ["Int", "Byte", "Float", "Bool", "Char", "String", "Array", "Arena", "Unit", "Console", "File"]
+    ["Int", "Byte", "Float", "Bool", "Char", "String", "Array", "Arena", "Unit", "Console", "File",
+     "Ordering", "Maybe", "Result"]
   let mut seenExposedOpenCtors : List String := []
   for imp in m.imports do
     if builtinModNames.contains imp.aliasName then
@@ -1847,12 +1859,12 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           match iface.fnSchemes.find? (fun (s, _, _) => s == ex.name) with
           | some (surf, canon, sc) =>
             exposedValSchemes := exposedValSchemes ++ [(surf, canon, sc)]
-            exposedImportByName := (surf, imp.moduleName) :: exposedImportByName
+            exposedValOrigin := (canon, imp.moduleName, ex.name) :: exposedValOrigin
           | none => throw { file := file, span := ex.span, message := s!"exported value `{ex.name}` missing from `{imp.moduleName}`" }
         | .opaqueType =>
           if modEx.kind == .value then
             throw { file := file, span := ex.span, message := s!"`{ex.name}` in `{imp.moduleName}` is a value, not a type" }
-          if exposedTypeMap.any (fun (s, _) => s == ex.name) then
+          if exposedTypeMap.any (fun (s, _, _, _) => s == ex.name) then
             throw { file := file, span := ex.span, message := s!"ambiguous duplicate exposed type `{ex.name}` from multiple imports" }
           let canon? : Option String :=
             match iface.adts.find? (fun a => a.displayName == ex.name) with
@@ -1863,30 +1875,26 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
               | none => none
           match canon? with
           | some cn =>
-            exposedTypeMap := (ex.name, cn) :: exposedTypeMap
-            exposedImportByName := (ex.name, imp.moduleName) :: exposedImportByName
+            exposedTypeMap := (ex.name, cn, imp.moduleName, ex.name) :: exposedTypeMap
           | none => throw { file := file, span := ex.span, message := s!"type `{ex.name}` missing from `{imp.moduleName}`" }
         | .openType =>
           if modEx.kind != .openType then
             throw { file := file, span := ex.span, message := s!"type `{ex.name}` is exported opaquely by `{imp.moduleName}`; cannot import `{ex.name}(..)`" }
-          if exposedTypeMap.any (fun (s, _) => s == ex.name) then
+          if exposedTypeMap.any (fun (s, _, _, _) => s == ex.name) then
             throw { file := file, span := ex.span, message := s!"ambiguous duplicate exposed type `{ex.name}` from multiple imports" }
           match iface.adts.find? (fun a => a.displayName == ex.name) with
           | some a =>
-            exposedTypeMap := (ex.name, a.name) :: exposedTypeMap
-            openImportedAdtNames := a.name :: openImportedAdtNames
-            exposedImportByName := (ex.name, imp.moduleName) :: exposedImportByName
+            exposedTypeMap := (ex.name, a.name, imp.moduleName, ex.name) :: exposedTypeMap
+            exposedOpenAdts := ({ a with isOpaqueExternal := false }, imp.moduleName, ex.name) :: exposedOpenAdts
             for ci in a.ctors do
               if seenExposedOpenCtors.contains ci.name then
                 throw { file := file, span := ex.span, message := s!"ambiguous duplicate exposed constructor `{ci.name}` from multiple imports" }
               seenExposedOpenCtors := ci.name :: seenExposedOpenCtors
-              exposedImportByName := (ci.name, imp.moduleName) :: exposedImportByName
           | none =>
             match iface.records.find? (fun r => r.displayName == ex.name) with
             | some r =>
-              exposedTypeMap := (ex.name, r.name) :: exposedTypeMap
-              openImportedRecNames := r.name :: openImportedRecNames
-              exposedImportByName := (ex.name, imp.moduleName) :: exposedImportByName
+              exposedTypeMap := (ex.name, r.name, imp.moduleName, ex.name) :: exposedTypeMap
+              exposedOpenRecs := ({ r with isOpaqueExternal := false }, imp.moduleName, ex.name) :: exposedOpenRecs
             | none => throw { file := file, span := ex.span, message := s!"type `{ex.name}` missing from `{imp.moduleName}`" }
 
   -- 3. Register local type names (placeholders first for recursive/mutually recursive types).
@@ -1925,13 +1933,35 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       isOpaqueExternal := false
     }] }
 
-  let typeLookup (surf : String) : Option String :=
-    match localTypeMap.find? (fun (s, _) => s == surf) with
-    | some (_, c) => some c
-    | none =>
-      match exposedTypeMap.find? (fun (s, _) => s == surf) with
-      | some (_, c) => some c
+  let splitQual (s : String) : Option (String × String) :=
+    match s.splitOn "." with
+    | [modAlias, member] => some (modAlias, member)
+    | _ => none
+
+  let typeLookupWithOrigin (surf : String) : Option (String × Option (String × Option String)) :=
+    match splitQual surf with
+    | some (modAlias, tname) =>
+      match impScopes.find? (fun imp => imp.aliasName == modAlias) with
       | none => none
+      | some imp =>
+        if !imp.iface.exports.any (fun ex => ex.kind != .value && ex.name == tname) then none
+        else
+          match imp.iface.adts.find? (fun a => a.displayName == tname) with
+          | some a => some (a.name, some (imp.modName, none))
+          | none =>
+            match imp.iface.records.find? (fun r => r.displayName == tname) with
+            | some r => some (r.name, some (imp.modName, none))
+            | none => none
+    | none =>
+      match localTypeMap.find? (fun (s, _) => s == surf) with
+      | some (_, c) => some (c, none)
+      | none =>
+        match exposedTypeMap.find? (fun (s, _, _, _) => s == surf) with
+        | some (_, c, mn, exn) => some (c, some (mn, some exn))
+        | none => none
+
+  let typeLookup (surf : String) : Option String :=
+    (typeLookupWithOrigin surf).map Prod.fst
 
   -- 4. Resolve local ADT constructors & Record fields.
   let mut seenCtors : List String := ["LT", "EQ", "GT", "Nothing", "Just", "Err", "Ok"]
@@ -2257,7 +2287,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         tvMap := tvMap ++ [(tvn, vid)]
         qVars := qVars ++ [vid]
         if isLin then linVars := linVars ++ [vid]
-      let fullTy <- liftErr (parseTyExprToInfer tenv typeLookup tvMap none none sig.ty)
+      let fullTy <- liftErr (parseTyExprToInfer tenv typeLookup tvMap none none sig.ty true)
       let (sigParams, sigRet) :=
         match fullTy with
         | .fn ps r => (ps, r)
@@ -2284,22 +2314,55 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
   let mut topEnv : List (String × String × Scheme) := localTopEnv ++ exposedValSchemes
 
-  -- Constructor & record lookup respecting local + prelude + explicitly exposed open imported types
-  let ctorLookup (cname : String) : Option (AdtInfo × CtorInfo) :=
-    let visibleAdts :=
-      preludeTypeEnv.adts
-      ++ localAdts
-      ++ importedAdts.filter (fun a => openImportedAdtNames.contains a.name)
-    visibleAdts.findSome? fun a =>
-      match a.ctors.find? (fun c => c.name == cname) with
-      | some ci => some (a, ci)
+  -- Constructor & record lookup respecting local + prelude + explicitly exposed open imported types + qualified `Mod.Item`
+  let ctorLookup (cname : String) : Option (AdtInfo × CtorInfo × Option (String × Option String)) :=
+    match splitQual cname with
+    | some (modAlias, member) =>
+      match impScopes.find? (fun imp => imp.aliasName == modAlias) with
       | none => none
-
-  let recLookup (rname : String) : Option RecordInfo :=
-    match localRecords.find? (fun r => r.displayName == rname) with
-    | some r => some r
+      | some imp =>
+        imp.iface.adts.findSome? fun a =>
+          if !imp.iface.exports.any (fun ex => ex.kind != .value && ex.name == a.displayName) then none
+          else
+            match a.ctors.find? (fun c => c.name == member) with
+            | some ci =>
+              let isOpen := imp.iface.exports.any (fun ex => ex.kind == .openType && ex.name == a.displayName)
+              some ({ a with isOpaqueExternal := !isOpen }, ci, some (imp.modName, none))
+            | none => none
     | none =>
-      importedRecs.find? (fun r => r.displayName == rname && openImportedRecNames.contains r.name)
+      let localOrPrelude :=
+        (preludeTypeEnv.adts ++ localAdts).findSome? fun a =>
+          match a.ctors.find? (fun c => c.name == cname) with
+          | some ci => some (a, ci, none)
+          | none => none
+      match localOrPrelude with
+      | some hit => some hit
+      | none =>
+        exposedOpenAdts.findSome? fun (a, mn, exn) =>
+          match a.ctors.find? (fun c => c.name == cname) with
+          | some ci => some (a, ci, some (mn, some exn))
+          | none => none
+
+  let recLookup (rname : String) : Option (RecordInfo × Option (String × Option String)) :=
+    match splitQual rname with
+    | some (modAlias, member) =>
+      match impScopes.find? (fun imp => imp.aliasName == modAlias) with
+      | none => none
+      | some imp =>
+        if !imp.iface.exports.any (fun ex => ex.kind != .value && ex.name == member) then none
+        else
+          match imp.iface.records.find? (fun r => r.displayName == member) with
+          | none => none
+          | some r =>
+            let isOpen := imp.iface.exports.any (fun ex => ex.kind == .openType && ex.name == r.displayName)
+            some ({ r with isOpaqueExternal := !isOpen }, some (imp.modName, none))
+    | none =>
+      match localRecords.find? (fun r => r.displayName == rname) with
+      | some r => some (r, none)
+      | none =>
+        match exposedOpenRecs.find? (fun (r, _, _) => r.displayName == rname) with
+        | some (r, mn, exn) => some (r, some (mn, some exn))
+        | none => none
 
   -- 8. Typecheck each local function body.
   let mut checkedFns : List TFn := []
@@ -2309,7 +2372,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     let mut paramLocals : List LocalBinding := []
     let mut typedParams : List (TPat × InferTy) := []
     for (pat, pty) in f.params.zip paramTys do
-      let ((tp, pBinds), st1) <- liftErr (checkPat 64 tenv ctorLookup recLookup exposedImportByName true none pat pty st)
+      let ((tp, pBinds), st1) <- liftErr (checkPat 64 tenv ctorLookup recLookup true none pat pty st)
       st := st1
       paramLocals := pBinds ++ paramLocals
       typedParams := typedParams ++ [(tp, pty)]
@@ -2317,8 +2380,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
     let ctx : ResolveCtx :=
       { curLayer := m.layer, curFnName := canon, tenv := tenv, tops := topEnv, imports := impScopes
-      , ctorLookup := ctorLookup, recLookup := recLookup, typeLookup := typeLookup
-      , exposedImportByName := exposedImportByName }
+      , ctorLookup := ctorLookup, recLookup := recLookup, typeLookupWithOrigin := typeLookupWithOrigin
+      , exposedValOrigin := exposedValOrigin }
     let tdecreases <-
       match f.decreases with
       | none => pure none
@@ -2356,6 +2419,21 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       if fn.params.any (fun (_, pty) => hasIoCapType tenv st.subst pty) || hasIoCapType tenv st.subst fn.retTy then
         throw { file := file, span := fn.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (inferred in `{fn.displayName}`)" }
 
+  -- 8b'. Validate entry-point `main` signature at compile time (must be 0-arg non-linear or `Console -> Console`).
+  if isEntryModule then
+    if let some mf := checkedFns.find? (fun f => f.displayName == "main") then
+      if !mf.quantVars.isEmpty then
+        throw { file := file, span := mf.span, message := "`main` cannot be polymorphic" }
+      let resolvedParams := mf.params.map (fun (_, pty) => applySubst st.subst pty)
+      let resolvedRet := applySubst st.subst mf.retTy
+      match resolvedParams, resolvedRet with
+      | [.console], .console => pure ()
+      | [], ret =>
+        if classifyOwnership tenv [] st.subst ret == .linear then
+          throw { file := file, span := mf.span, message := s!"`main` cannot return a linear type `{ret.render}` (discharge linear resources explicitly or use `main : Console -> Console` in a `shell` module)" }
+      | _, _ =>
+        throw { file := file, span := mf.span, message := "invalid `main` entry-point signature (expected a 0-argument non-linear value or `Console -> Console`)" }
+
   -- 8c. Fixed-point propagation of `eqVars` across forward and mutually recursive local calls!
   for _ in List.range (checkedFns.length + 1) do
     for (callerCanon, calleeCanon, instArgs, callSp) in st.pendingCallInsts do
@@ -2378,30 +2456,36 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   | h :: _ => throw (withFile (formatHoleError h st.subst))
   | [] => pure ()
 
-  -- 10. Validate unused imports (check if any exposed type was referenced in signatures/decls too).
+  -- 10. Validate unused imports and per-item unused `exposing (...)` items
+  --     (recording type references strictly through `typeLookupWithOrigin` so shadowed local types never suppress errors).
+  let rec recordTyExprUses (te : TyExpr) (curSt : TCState) : TCState :=
+    match te with
+    | .con n _ args _ =>
+      let st1 :=
+        match typeLookupWithOrigin n with
+        | some (_, orig?) => recordOriginUse orig? curSt
+        | none => curSt
+      args.foldl (fun acc a => recordTyExprUses a acc) st1
+    | .borrow _ inner _ | .paren inner _ => recordTyExprUses inner curSt
+    | .tuple es _ => es.foldl (fun acc e => recordTyExprUses e acc) curSt
+    | .arrow a b _ => recordTyExprUses b (recordTyExprUses a curSt)
+    | .unit _ | .var _ _ _ => curSt
+  for d in m.decls do
+    match d with
+    | .sig s => st := recordTyExprUses s.ty st
+    | .dataDecl dd =>
+      for c in dd.ctors do
+        for fty in c.fields do st := recordTyExprUses fty st
+    | .recordDecl rd =>
+      for f in rd.fields do st := recordTyExprUses f.ty st
+    | .foreignDecl fd => st := recordTyExprUses fd.ty st
+    | _ => pure ()
   for imp in m.imports do
-    let mut used := st.usedImports.contains imp.moduleName
-    if !used then
-      -- Also count exposed types referenced in local signatures / data / record fields
-      for ex in imp.exposingItems do
-        if ex.kind != .value then
-          -- If a local decl/sig mentions `ex.name`, consider the import used
-          let mentionsTy : TyExpr -> Bool :=
-            let rec go : TyExpr -> Bool
-              | .con n _ args _ => n == ex.name || args.any go
-              | .borrow _ inner _ | .paren inner _ => go inner
-              | .tuple es _ => es.any go
-              | .arrow a b _ => go a || go b
-              | .unit _ | .var _ _ _ => false
-            go
-          for d in m.decls do
-            match d with
-            | .sig s => if mentionsTy s.ty then used := true
-            | .dataDecl dd => if dd.ctors.any (fun c => c.fields.any mentionsTy) then used := true
-            | .recordDecl rd => if rd.fields.any (fun f => mentionsTy f.ty) then used := true
-            | _ => pure ()
-    if !used then
+    if !st.usedImports.contains imp.moduleName then
       throw { file := file, span := imp.span, message := s!"unused import `{imp.moduleName}`" }
+    for ex in imp.exposingItems do
+      if !st.usedExposed.contains (imp.moduleName, ex.name) then
+        throw { file := file, span := ex.span, message := s!"unused exposed import `{ex.name}` from `{imp.moduleName}`" }
 
   -- 11. Validate all `Eq` constraints & `Affine` kind constraints!
   let allQuantVars := checkedFns.foldl (fun acc f => acc ++ f.quantVars) []
@@ -2417,8 +2501,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       throw { file := file, span := affc.span, message := s!"cannot pass linear type `{resolved.render}` where a non-linear (affine) type is required (use `linear a` kind annotation)" }
 
   let localFnSchemes : List (String × String × Scheme) :=
-    topEnv.filter fun (surf, _, _) =>
-      fns.any (fun f => f.name == surf) || foreigns.any (fun fd => fd.name == surf)
+    topEnv.take localTopEnv.length
 
   let tmod : TModule :=
     { file := file, layer := m.layer, name := m.name, exports := m.exports

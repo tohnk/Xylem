@@ -1014,6 +1014,201 @@ private def testRejections : IO Unit := do
     if containsSubstr e.message "Unit -> 4" || !containsSubstr e.message "use `Unit -> T` for 0-arg C functions" then
       throw <| IO.userError s!"FAIL [m5_reg1_7_ffi_diag_line]: unexpected FFI message:\n  {e.message}"
 
+  -- === Deep S1 Batch S1-2 (C1-S1-1..12, C4-S1-2..3, SEAM-S1-1, S1-BONUS-1) ===
+  -- S1-BONUS-1: `(Int, Int)` is affine (heap-allocated), NOT implicitly Copy (prevents UAF/double-free!)
+  assertReject "s1_bonus_1_tuple_no_implicit_copy"
+    ("pure module TupMove exposing (usePair, main)\n\n" ++
+     "usePair : (Int, Int) -> Int\nusePair p = let (a, b) = p in a + b\n\n" ++
+     "main : Int\nmain =\n  let p = (1, 2)\n  in usePair p + usePair p\n")
+    "use of moved value `p`"
+
+  -- C1-S1-1: closure capturing `&local` passed alongside matching borrow param (directly OR inside
+  -- a wrapper with an unrelated lifetime `'b`) must NOT lose `.localOwner`!
+  assertReject "s1_c1_1_call_closure_local_borrow_escape"
+    ("pure module C1S1_1 exposing (run, escape, main)\n\n" ++
+     "run : &'a String -> (Int -> Int) -> (&'a String, Int -> Int)\n" ++
+     "run s f = (s, f)\n\n" ++
+     "escape : &'a String -> (&'a String, Int -> Int)\n" ++
+     "escape s =\n" ++
+     "  let localStr = \"boom\"\n" ++
+     "      r = &localStr\n" ++
+     "      f = \\_n -> String.length r\n" ++
+     "  in run s f\n\n" ++
+     "main : Int\nmain =\n  let s = \"ok\"\n      (p, f) = escape &s\n  in String.length p + f 0\n")
+    "would dangle after scope exit"
+  assertReject "s1_c1_1_wrapped_closure_unrelated_lifetime_escape"
+    ("pure module C1S1_1b exposing (Wrap(..), sneak, escape, main)\n\n" ++
+     "record Wrap 'b = { s : &'b String, f : Int -> Int }\n\n" ++
+     "sneak : &'a String -> Wrap 'b -> (&'a String, Int -> Int)\n" ++
+     "sneak a (Wrap { s = _, f }) = (a, f)\n\n" ++
+     "escape : &'a String -> (&'a String, Int -> Int)\n" ++
+     "escape a =\n" ++
+     "  let other = \"x\"\n" ++
+     "      localStr = \"boom\"\n" ++
+     "      r = &localStr\n" ++
+     "      f = \\_n -> String.length r\n" ++
+     "  in sneak a (Wrap { s = &other, f = f })\n\n" ++
+     "main : Int\nmain =\n  let s = \"ok\"\n      (p, f) = escape &s\n  in String.length p + f 0\n")
+    "would dangle after scope exit"
+
+  -- C1-S1-2: `foreign` with parenthesized arrow return `Int -> (Int -> Int)` rejected
+  match compileModulesToCore
+      [("BadFfi2.xy", "ffi module BadFfi2 exposing (f)\nforeign f \"c_f\" : Int -> (Int -> Int)\n")] with
+  | .ok _ => throw <| IO.userError "FAIL [s1_c1_2_ffi_paren_arrow]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e.message "return type must be a primitive C-safe type" then
+      throw <| IO.userError s!"FAIL [s1_c1_2_ffi_paren_arrow]: unexpected error: {e.message}"
+
+  -- C1-S1-3: lifetime elision with preceding nested arrow parameter `(&String -> Int) -> &String -> &String`
+  match compileToCore
+      ("pure module ElidNested exposing (pick, main)\n\n" ++
+       "pick : (&String -> Int) -> &String -> &String\n" ++
+       "pick _f s = s\n\n" ++
+       "main : Int\nmain =\n  let s = \"hello\"\n  in String.length (pick (\\x -> String.length x) &s)\n") with
+  | .ok _ => pure ()
+  | .error e =>
+    throw <| IO.userError s!"FAIL [s1_c1_3_elision_nested_arrow]: expected compile success, got:\n  {e.message}"
+
+  -- C1-S1-4: positionally swapped explicit return lifetimes must be rejected
+  assertReject "s1_c1_4_swapped_tuple_return_lifetimes"
+    ("pure module SwapLt exposing (swap, main)\n\n" ++
+     "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "swap a b = (b, a)\n\n" ++
+     "main : Int\nmain =\n  let x = \"a\"\n      y = \"b\"\n      (p, q) = swap &x &y\n  in String.length p + String.length q\n")
+    "does not match declared return lifetime position"
+  assertReject "s1_c1_4_swapped_record_return_lifetimes"
+    ("pure module SwapRecLt exposing (Pair(..), swap, main)\n\n" ++
+     "record Pair 'a 'b = { fst : &'a String, snd : &'b String }\n\n" ++
+     "swap : &'a String -> &'b String -> Pair 'a 'b\n" ++
+     "swap a b = Pair { fst = b, snd = a }\n\n" ++
+     "main : Int\nmain =\n  let x = \"a\"\n      y = \"b\"\n      Pair { fst, snd } = swap &x &y\n  in String.length fst + String.length snd\n")
+    "does not match declared return lifetime position"
+
+  -- C1-S1-5: `Unit -> Int` emits 0-arg C declaration/call `@c_seed()`; `Int -> Unit -> Int` rejected
+  match compileModulesToCore
+      [("BadUnitFfi.xy", "ffi module BadUnitFfi exposing (f)\nforeign f \"c_f\" : Int -> Unit -> Int\n")] with
+  | .ok _ => throw <| IO.userError "FAIL [s1_c1_5_non_sole_unit_ffi]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e.message "may only use `Unit` as the sole parameter" then
+      throw <| IO.userError s!"FAIL [s1_c1_5_non_sole_unit_ffi]: unexpected error: {e.message}"
+  match compileModulesToCore
+      [ ("SeedFfi.xy", "ffi module SeedFfi exposing (getSeed)\nforeign getSeed \"c_get_seed\" : Unit -> Int\n")
+      , ("MainSeed.xy", "shell module MainSeed exposing (main)\nimport SeedFfi\nmain : Int\nmain = SeedFfi.getSeed ()\n")
+      ] with
+  | .error e => throw <| IO.userError s!"FAIL [s1_c1_5_unit_ffi_compile]: {e.message}"
+  | .ok prog =>
+    match emitLlvmModule prog with
+    | .error e => throw <| IO.userError s!"FAIL [s1_c1_5_unit_ffi_llvm]: {e}"
+    | .ok ll =>
+      if !containsSubstr ll "declare i64 @c_get_seed()" || !containsSubstr ll "call i64 @c_get_seed()" then
+        throw <| IO.userError s!"FAIL [s1_c1_5_unit_ffi_abi]: expected 0-arg C ABI `@c_get_seed()`, got:\n{ll}"
+
+  -- C1-S1-6: nested borrowed linear record `..` must be accepted (TPat.record preserves `.borrow`)
+  match compileToCore
+      ("pure module NestedBorrowLin exposing (Inner(..), Outer(..), readTag, main)\n\n" ++
+       "linear data Tok = Tok Int\n" ++
+       "linear record Inner = { tok : Tok, tag : Int }\n" ++
+       "record Outer 'a = { inner : &'a Inner }\n\n" ++
+       "readTag : Outer 'a -> Int\n" ++
+       "readTag (Outer { inner = Inner { tag, .. } }) = tag\n\n" ++
+       "discharge : Inner -> Int\n" ++
+       "discharge (Inner { tok = Tok n, tag }) = n + tag\n\n" ++
+       "main : Int\nmain =\n  let inn = Inner { tok = Tok 3, tag = 4 }\n      r = readTag (Outer { inner = &inn })\n  in r + discharge inn\n") with
+  | .ok _ => pure ()
+  | .error e =>
+    throw <| IO.userError s!"FAIL [s1_c1_6_nested_borrowed_linear_rest]: expected compile success, got:\n  {e.message}"
+
+  -- C1-S1-7 & C1-S1-8: shadowed exposed import must NOT suppress unused-import or duplicate localFnSchemes
+  match compileModulesToCore
+      [ ("LibShad.xy", "pure module LibShad exposing (foo)\nfoo : Int\nfoo = 1\n")
+      , ("MainShad.xy", "pure module MainShad exposing (foo, main)\nimport LibShad exposing (foo)\nfoo : Int\nfoo = 2\nmain : Int\nmain = foo\n")
+      ] with
+  | .ok _ => throw <| IO.userError "FAIL [s1_c1_8_shadowed_exposed_unused]: expected unused import rejection, got ok"
+  | .error e =>
+    if !containsSubstr e.message "unused import `LibShad`" then
+      throw <| IO.userError s!"FAIL [s1_c1_8_shadowed_exposed_unused]: unexpected error: {e.message}"
+
+  -- C1-S1-12: per-item unused `exposing (...)` check
+  match compileModulesToCore
+      [ ("LibTwo.xy", "pure module LibTwo exposing (usedFn, unusedFn)\nusedFn : Int\nusedFn = 1\nunusedFn : Int\nunusedFn = 2\n")
+      , ("MainTwo.xy", "pure module MainTwo exposing (main)\nimport LibTwo exposing (usedFn, unusedFn)\nmain : Int\nmain = usedFn\n")
+      ] with
+  | .ok _ => throw <| IO.userError "FAIL [s1_c1_12_unused_exposed_item]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e.message "unused exposed import `unusedFn`" then
+      throw <| IO.userError s!"FAIL [s1_c1_12_unused_exposed_item]: unexpected error: {e.message}"
+
+  -- C1-S1-10: import alias cannot shadow prelude `Maybe` / `Ordering` / `Result`
+  match compileModulesToCore
+      [ ("DummyM.xy", "pure module DummyM exposing (x)\nx : Int\nx = 1\n")
+      , ("MainAlias.xy", "pure module MainAlias exposing (main)\nimport DummyM as Maybe\nmain : Int\nmain = Maybe.x\n")
+      ] with
+  | .ok _ => throw <| IO.userError "FAIL [s1_c1_10_shadow_maybe_alias]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e.message "cannot shadow built-in module `Maybe`" then
+      throw <| IO.userError s!"FAIL [s1_c1_10_shadow_maybe_alias]: unexpected error: {e.message}"
+
+  -- C1-S1-11: `linear a` rejected in `data` and `record` declarations
+  assertReject "s1_c1_11_linear_var_in_data"
+    "pure module LinData exposing (Box(..), main)\ndata Box a = Box (linear a)\nmain : Int\nmain = 0\n"
+    "only allowed in top-level function type signatures"
+  assertReject "s1_c1_11_linear_var_in_record"
+    "pure module LinRec exposing (Box(..), main)\nrecord Box a = { v : linear a }\nmain : Int\nmain = 0\n"
+    "only allowed in top-level function type signatures"
+
+  -- C4-S1-2: qualified `Mod.Type`, `Mod.Ctor`, `Mod.Rec` in signatures, patterns, and literals (and opaque rejected!)
+  let modDataSrc :=
+    "pure module Geo exposing (Shape(..), Pt(..), Secret, mkSecret)\n\n" ++
+    "data Shape = Circle Int | Square Int\n" ++
+    "record Pt = { x : Int, y : Int }\n" ++
+    "record Secret = { v : Int }\n\n" ++
+    "mkSecret : Int -> Secret\nmkSecret n = Secret { v = n }\n"
+  let modUserSrc :=
+    "pure module GeoUser exposing (area, sumPt, keepSec, main)\nimport Geo\n\n" ++
+    "area : Geo.Shape -> Int\n" ++
+    "area s =\n  case s of\n    Geo.Circle r -> r * r\n    Geo.Square w -> w * w\n\n" ++
+    "sumPt : Geo.Pt -> Int\n" ++
+    "sumPt (Geo.Pt { x, y }) = x + y\n\n" ++
+    "keepSec : Geo.Secret -> Int\n" ++
+    "keepSec _s = 1\n\n" ++
+    "main : Int\n" ++
+    "main = area (Geo.Circle 3) + sumPt (Geo.Pt { x = 4, y = 5 }) + keepSec (Geo.mkSecret 9)\n"
+  match compileModulesToCore [("Geo.xy", modDataSrc), ("GeoUser.xy", modUserSrc)] with
+  | .error e => throw <| IO.userError s!"FAIL [s1_c4_2_qual_types_ctors_records]: {e.message}"
+  | .ok prog =>
+    match evalMain prog with
+    | .ok (.int 19) => pure ()
+    | other => throw <| IO.userError s!"FAIL [s1_c4_2_qual_types_ctors_records]: expected 19, got {repr other}"
+  match compileModulesToCore
+      [ ("Geo.xy", modDataSrc)
+      , ("GeoBad.xy", "pure module GeoBad exposing (main)\nimport Geo\nmain : Int\nmain = let Geo.Secret { v } = Geo.mkSecret 1 in v\n")
+      ] with
+  | .ok _ => throw <| IO.userError "FAIL [s1_c4_2_qual_opaque_rec_rejected]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e.message "opaque record" then
+      throw <| IO.userError s!"FAIL [s1_c4_2_qual_opaque_rec_rejected]: unexpected error: {e.message}"
+
+  -- C4-S1-3: `&Array Int` and `&'a Maybe Int` parse without extra parentheses
+  match compileToCore
+      ("pure module BorrowAppTy exposing (lenArr, peekMaybe, main)\n\n" ++
+       "lenArr : &Array Int -> Int\nlenArr xs = Array.length xs\n\n" ++
+       "peekMaybe : &'a Maybe Int -> Int\n" ++
+       "peekMaybe m =\n  case m of\n    Nothing -> 0\n    Just n -> n\n\n" ++
+       "main : Int\nmain =\n  let xs = [1, 2, 3]\n      m = Just 10\n  in lenArr &xs + peekMaybe &m\n") with
+  | .error e => throw <| IO.userError s!"FAIL [s1_c4_3_borrow_tyapp]: {e.message}"
+  | .ok prog =>
+    match evalMain prog with
+    | .ok (.int 13) => pure ()
+    | other => throw <| IO.userError s!"FAIL [s1_c4_3_borrow_tyapp]: expected 13, got {repr other}"
+
+  -- SEAM-S1-1: invalid `main` signatures rejected at compile time (wrong arity or linear return!)
+  assertReject "s1_seam_1_main_with_int_param"
+    "pure module BadMain1 exposing (main)\nmain : Int -> Int\nmain x = x\n"
+    "invalid `main` entry-point signature"
+  assertReject "s1_seam_1_main_returns_linear_file"
+    "shell module BadMain2 exposing (main)\nmain : Result Int File\nmain = File.openRead &\"/dev/null\"\n"
+    "`main` cannot return a linear type"
+
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
   runDifferentialCase tc "arith_basic"
@@ -2294,8 +2489,8 @@ private def testMilestone4VerificationSuite : IO Unit := do
 
   -- R25 (C3-1-10): `requires main` MUST be rejected!
   assertVerifyReject "m5_reject_requires_main"
-    "core module MainReq exposing (main)\n\nmain : Int -> Int\nmain x = 10 / x\n"
-    "proof MainReq\nrequires main (x : Int) : x != 0\ndischarge_all by arith\n"
+    "core module MainReq exposing (main)\n\nmain : Int\nmain = 10 / 2\n"
+    "proof MainReq\nrequires main : 1 = 1\ndischarge_all by arith\n"
     "entry point `main` cannot carry an unproved `requires`"
 
   -- R25b (C3-1-17): Shadowed `decreases` loops in `core` MUST ALSO fail HOL `decreases` VCs!

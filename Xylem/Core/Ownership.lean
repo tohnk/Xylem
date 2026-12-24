@@ -160,6 +160,42 @@ private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
                   tyCanCarryBorrowChecked fuel' file sp tenv vis' s instFty) false
             | none => .ok false
 
+/-- True iff resolved `InferTy` can carry an unlabeled closure or unresolved polymorphic value
+    (`.fn` or `.tVar`), whose captured borrows are NOT indexed by explicit lifetime parameters.
+    Fails CLOSED (`true`) on `fuel = 0` or unknown nominal type. -/
+private def tyContainsFnOrVar (fuel : Nat) (file : String) (sp : Span)
+    (tenv : TypeEnv) (visited : List String) (s : Subst) (t : InferTy) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    match applySubst s t with
+    | .fn _ _ | .tVar _ => true
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file => false
+    | .borrow _ inner | .array inner | .arena inner => tyContainsFnOrVar fuel' file sp tenv visited s inner
+    | .tuple es => es.any (tyContainsFnOrVar fuel' file sp tenv visited s)
+    | .con n _ args =>
+      if args.any (tyContainsFnOrVar fuel' file sp tenv visited s) then true
+      else if visited.contains n then false
+      else
+        let vis' := n :: visited
+        match tenv.findAdt n with
+        | some adt =>
+          let mp := adt.typeParams.zip args
+          adt.ctors.any fun ci =>
+            ci.fieldTys.any fun fty =>
+              match instFieldTyChecked file sp mp fty with
+              | .ok inst => tyContainsFnOrVar fuel' file sp tenv vis' s inst
+              | .error _ => true
+        | none =>
+          match tenv.findRecord n with
+          | some r =>
+            let mp := r.typeParams.zip args
+            r.fields.any fun (_, fty) =>
+              match instFieldTyChecked file sp mp fty with
+              | .ok inst => tyContainsFnOrVar fuel' file sp tenv vis' s inst
+              | .error _ => true
+          | none => true
+
 private def collectPatNamesChecked (fuel : Nat) (file : String) (sp : Span) (p : TPat) :
     Except OwnershipError (List String) :=
   match fuel with
@@ -203,6 +239,16 @@ private def texprTy : TExpr -> InferTy
   | .letIn _ _ ty _ => ty
   | .caseOf _ _ _ _ ty _ => ty
   | .caseGuards _ ty _ => ty
+
+private def texprSpan : TExpr -> Span
+  | .intLit _ sp | .floatLit _ sp | .boolLit _ sp | .charLit _ sp | .stringLit _ sp
+  | .unitLit sp | .localVar _ _ sp | .topRef _ _ _ sp | .foreignRef _ _ _ sp
+  | .builtinRef _ _ _ sp | .derivedCompareRef _ _ _ sp | .ctorVal _ _ _ _ _ sp
+  | .tupleLit _ _ sp | .arrayLit _ _ _ sp | .recordLit _ _ _ _ sp
+  | .fieldAccess _ _ _ _ _ _ _ sp | .recordUpdate _ _ _ _ _ sp
+  | .borrow _ _ sp | .copyExpr _ _ _ sp | .lambda _ _ _ sp
+  | .call _ _ _ sp | .unary _ _ _ sp | .binary _ _ _ _ _ sp
+  | .letIn _ _ _ sp | .caseOf _ _ _ _ _ sp | .caseGuards _ _ sp => sp
 
 /-- Fail-closed collector of all local variable names referenced in a `TExpr`
     (for NLL borrow liveness and closure capture). -/
@@ -692,9 +738,17 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
           match calleeTy with
           | .fn paramTys calleeRetTy => do
             let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
+            let retHasFnOrVar := tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst calleeRetTy
+            -- Keep origins from any arg whose param type shares a lifetime with `sigRetLts`,
+            -- OR (when `calleeRetTy` can hold a closure/poly value) any arg whose param type can
+            -- carry an unlabeled closure/poly value (even wrapped inside an unrelated lifetime
+            -- like `Wrap 'b` — closes `C1-S1-1`!).
             let matched <- (paramTys.zip perArgOrigs).foldlM (fun acc (pty, aOrigs) => do
               let pLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst pty
-              if pLts.any (fun lt => sigRetLts.contains lt) then pure (unionOrigins acc aOrigs)
+              if pLts.any (fun lt => sigRetLts.contains lt) then
+                pure (unionOrigins acc aOrigs)
+              else if retHasFnOrVar && tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst pty then
+                pure (unionOrigins acc aOrigs)
               else pure acc) []
             let fromArgs := if matched.isEmpty && !allArgOrigs.isEmpty then allArgOrigs else matched
             pure (unionOrigins calCaptureOrigs fromArgs)
@@ -823,6 +877,117 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
       let merged <- mergeBranchEnvs ctx.file sp envAfterScrut branchEnvs
       return (merged, allOrigs)
 
+/-- Substitute lifetime parameters `ltMap` and type parameters `tvMap` in an `InferTy`
+    for positional return-lifetime checking (`C1-S1-4`). -/
+private def instLifetimesAndVars (fuel : Nat) (ltMap : List (String × String))
+    (tvMap : List (Nat × InferTy)) (t : InferTy) : InferTy :=
+  match fuel with
+  | 0 => t
+  | fuel' + 1 =>
+    match t with
+    | .tVar id => match tvMap.find? (fun (k, _) => k == id) with | some (_, ty) => ty | none => .tVar id
+    | .borrow lt inner =>
+      let lt' := match ltMap.find? (fun (k, _) => k == lt) with | some (_, r) => r | none => lt
+      .borrow lt' (instLifetimesAndVars fuel' ltMap tvMap inner)
+    | .array e => .array (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .arena e => .arena (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .tuple es => .tuple (es.map (instLifetimesAndVars fuel' ltMap tvMap))
+    | .con n lts args =>
+      let lts' := lts.map (fun lt => match ltMap.find? (fun (k, _) => k == lt) with | some (_, r) => r | none => lt)
+      .con n lts' (args.map (instLifetimesAndVars fuel' ltMap tvMap))
+    | .fn ps r => .fn (ps.map (instLifetimesAndVars fuel' ltMap tvMap)) (instLifetimesAndVars fuel' ltMap tvMap r)
+    | other => other
+
+/-- Collect param lifetimes for a simple expression in positional return check (`C1-S1-4`). -/
+private def exprParamLifetimes (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (e : TExpr) :
+    Except OwnershipError (List String) := do
+  match fuel with
+  | 0 => pure []
+  | fuel' + 1 =>
+    match e with
+    | .localVar name _ _ =>
+      match lookupSlot name env with
+      | some slot => pure (slot.origins.filterMap fun | .paramLifetime lt => some lt | _ => none)
+      | none => pure []
+    | .borrow target _ _ => exprParamLifetimes fuel' ctx env target
+    | .fieldAccess target _ _ _ _ _ _ _ => exprParamLifetimes fuel' ctx env target
+    | .copyExpr target _ _ _ => exprParamLifetimes fuel' ctx env target
+    | .tupleLit elems _ _ =>
+      elems.foldlM (fun acc el => do pure (acc ++ (<- exprParamLifetimes fuel' ctx env el))) []
+    | .recordLit _ _ fs _ _ =>
+      fs.foldlM (fun acc (_, fe) => do pure (acc ++ (<- exprParamLifetimes fuel' ctx env fe))) []
+    | .ctorVal _ _ _ args _ _ =>
+      args.foldlM (fun acc a => do pure (acc ++ (<- exprParamLifetimes fuel' ctx env a))) []
+    | .caseGuards guards _ _ =>
+      guards.foldlM (fun acc g => do pure (acc ++ (<- exprParamLifetimes fuel' ctx env g.body))) []
+    | .caseOf _ _ _ arms _ _ =>
+      arms.foldlM (fun acc arm => do
+        match arm.body with
+        | some b => pure (acc ++ (<- exprParamLifetimes fuel' ctx env b))
+        | none => arm.guards.foldlM (fun ga g => do pure (ga ++ (<- exprParamLifetimes fuel' ctx env g.body))) acc) []
+    | _ => pure []
+
+/-- Structural positional explicit-lifetime check on return values (`C1-S1-4`):
+    rejects swapping distinct explicit lifetimes in tuple/record/ADT returns such as
+    `swap : &'a String -> &'b String -> (&'a String, &'b String); swap a b = (b, a)`. -/
+private def checkPositionalRetLifetimes (fuel : Nat) (ctx : OwnCtx) (fnName : String)
+    (env : OwnEnv) (expr : TExpr) (expTy : InferTy) : Except OwnershipError Unit := do
+  match fuel with
+  | 0 => pure ()
+  | fuel' + 1 =>
+    let resExp := applySubst ctx.subst expTy
+    match expr, resExp with
+    | .tupleLit elems _ _, .tuple expElems =>
+      for (el, ety) in elems.zip expElems do
+        checkPositionalRetLifetimes fuel' ctx fnName env el ety
+    | .recordLit rname _ fs _ _, .con rn lts rargs =>
+      if rname == rn then
+        if let some rinfo := ctx.tenv.findRecord rn then
+          let ltMap := rinfo.lifetimeParams.zip lts
+          let tvMap := rinfo.typeParams.zip rargs
+          for (fname, fe) in fs do
+            if let some (_, rawFty) := rinfo.fields.find? (fun (n, _) => n == fname) then
+              let instFty := instLifetimesAndVars 64 ltMap tvMap rawFty
+              checkPositionalRetLifetimes fuel' ctx fnName env fe instFty
+    | .ctorVal cname tname _ args _ _, .con an lts aargs =>
+      if tname == an then
+        if let some adt := ctx.tenv.findAdt an then
+          if let some cinfo := adt.ctors.find? (fun c => c.name == cname) then
+            let ltMap := cinfo.lifetimeParams.zip lts
+            let tvMap := cinfo.typeParams.zip aargs
+            for (arg, rawFty) in args.zip cinfo.fieldTys do
+              let instFty := instLifetimesAndVars 64 ltMap tvMap rawFty
+              checkPositionalRetLifetimes fuel' ctx fnName env arg instFty
+    | .letIn binds body _ _, _ =>
+      let mut curEnv := env
+      for b in binds do
+        let rLts <- exprParamLifetimes 64 ctx curEnv b.rhs
+        let rOrigs := rLts.map BorrowOrigin.paramLifetime
+        let ps <- bindTPatSlots ctx.file ctx.tenv ctx.linVars ctx.subst (ctx.nextScope + 1) false rOrigs b.pat
+        curEnv := ps ++ curEnv
+      checkPositionalRetLifetimes fuel' ctx fnName curEnv body resExp
+    | .caseGuards guards _ _, _ =>
+      for g in guards do
+        checkPositionalRetLifetimes fuel' ctx fnName env g.body resExp
+    | .caseOf scrut _ viaBorrow arms _ _, _ =>
+      let sLts <- exprParamLifetimes 64 ctx env scrut
+      let sOrigs := sLts.map BorrowOrigin.paramLifetime
+      for arm in arms do
+        let ps <- bindTPatSlots ctx.file ctx.tenv ctx.linVars ctx.subst (ctx.nextScope + 1) viaBorrow sOrigs arm.pat
+        let armEnv := ps ++ env
+        match arm.body with
+        | some b => checkPositionalRetLifetimes fuel' ctx fnName armEnv b resExp
+        | none =>
+          for g in arm.guards do
+            checkPositionalRetLifetimes fuel' ctx fnName armEnv g.body resExp
+    | leaf, _ =>
+      let expLts <- extractBorrowLifetimesChecked 128 ctx.file (texprSpan leaf) ctx.subst resExp
+      let actualLts <- exprParamLifetimes 64 ctx env leaf
+      for lt in actualLts do
+        if !expLts.contains lt then
+          throw { file := ctx.file, span := texprSpan leaf
+                , message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime position in `{fnName}`" }
+
 /-- Verify affine ownership, read-only lifetimes, and linear discharge for every function in a `TModule`. -/
 def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
   let tenv : TypeEnv := { adts := tm.adts, records := tm.records }
@@ -850,5 +1015,7 @@ def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
       | .paramLifetime lt =>
         if !expectedRetLts.contains lt then
           throw { file := tm.file, span := f.span, message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime in `{f.displayName}`" }
+    -- 3. Structural positional check for explicit return lifetimes (`C1-S1-4`).
+    checkPositionalRetLifetimes 64 ctx f.displayName paramSlots f.body f.retTy
 
 end Xylem.Core

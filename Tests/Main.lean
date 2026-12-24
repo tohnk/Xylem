@@ -459,6 +459,88 @@ private def testZeroCostRepresentations : IO Unit := do
   expect "unsupported main wrapper traps with trap.main (not trap.ovf)"
     (containsSubstr llBm "call void @xylem_trap(ptr @.str.trap.main)")
 
+  -- 5. Deep S1 Batch S1-3 IR invariants (`C4-S1-1`, `C2-S1-2`, `C2-S1-5`)
+  let srcBorrowMangle :=
+    "pure module BorrowMangle exposing (main)\n\n" ++
+    "useBoth : &String -> Int\n" ++
+    "useBoth r =\n" ++
+    "  let p1 = (1, \"owned\")\n" ++
+    "      p2 = (2, r)\n" ++
+    "      a1 = [\"x\"]\n" ++
+    "      a2 = [r]\n" ++
+    "      p1c = copy p1\n" ++
+    "      p2c = copy p2\n" ++
+    "      (k1, _) = p1c\n" ++
+    "      (k2, _) = p2c\n" ++
+    "  in k1 + k2 + Array.length &a1 + Array.length &a2\n\n" ++
+    "main : Int\n" ++
+    "main =\n" ++
+    "  let s = \"alive\"\n" ++
+    "  in useBoth &s + String.length &s\n"
+  let progBm <-
+    match compileToCore srcBorrowMangle with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [s1_c4_1_mangle_ir]: {e.message}"
+  let llBm2 <-
+    match emitLlvmModule progBm true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [s1_c4_1_mangle_ir]: emitLlvmModule failed: {err}"
+  expect "C4-S1-1: distinct drop helpers for (Int, String) vs (Int, &String)"
+    (containsSubstr llBm2 "define void @xy_drop_Tup2_Int_String_E(" &&
+     containsSubstr llBm2 "define void @xy_drop_Tup2_Int_Ref_String_E(")
+  expect "C4-S1-1: distinct drop helpers for Array String vs Array (&String)"
+    (containsSubstr llBm2 "define void @xy_drop_Arr_String_E(" &&
+     containsSubstr llBm2 "define void @xy_drop_Arr_Ref_String_E(")
+
+  let srcNestedFree :=
+    "core module NestedFree exposing (main)\n\n" ++
+    "record Inner = { tag : Int, label : String }\n" ++
+    "record Outer = { inner : Inner, extra : String }\n\n" ++
+    "main : Int\n" ++
+    "main =\n" ++
+    "  let Outer { inner = Inner { tag, .. }, .. } = Outer { inner = Inner { tag = 7, label = \"hi\" }, extra = \"yo\" }\n" ++
+    "  in tag\n"
+  let progNf <-
+    match compileToCore srcNestedFree with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [s1_c2_2_freeShallow_nonborrow]: {e.message}"
+  let rec noBorrowFreeShallow : Nat -> CoreExpr -> Bool
+    | 0, _ => false
+    | _ + 1, .freeShallow a => !a.ty.isBorrow
+    | fuel + 1, .letVal _ _ rhs body => noBorrowFreeShallow fuel rhs && noBorrowFreeShallow fuel body
+    | fuel + 1, .caseBool _ t e _ => noBorrowFreeShallow fuel t && noBorrowFreeShallow fuel e
+    | fuel + 1, .caseInt _ brs defE _ =>
+      brs.all (fun (_, e) => noBorrowFreeShallow fuel e) && noBorrowFreeShallow fuel defE
+    | _ + 1, _ => true
+  expect "C2-S1-2: every emitted freeShallow operates on a non-borrow owned handle"
+    (progNf.functions.all (fun f => noBorrowFreeShallow 128 f.body) &&
+     progNf.closures.all (fun c => noBorrowFreeShallow 128 c.body))
+
+  let srcRevDrop :=
+    "core module RevDrop exposing (main)\n\n" ++
+    "keepZero : String -> String -> Int\n" ++
+    "keepZero _a _b = 0\n\n" ++
+    "main : Int\n" ++
+    "main = keepZero \"first\" \"second\"\n"
+  let progRd <-
+    match compileToCore srcRevDrop with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [s1_c2_5_rev_drop]: {e.message}"
+  let rec collectDropVars : Nat -> CoreExpr -> List String
+    | 0, _ => []
+    | _ + 1, .dropVal (.var n _) _ => [n]
+    | fuel + 1, .letVal _ _ rhs body => collectDropVars fuel rhs ++ collectDropVars fuel body
+    | fuel + 1, .caseBool _ t e _ => collectDropVars fuel t ++ collectDropVars fuel e
+    | fuel + 1, .caseInt _ brs defE _ =>
+      (brs.flatMap (fun (_, e) => collectDropVars fuel e)) ++ collectDropVars fuel defE
+    | _ + 1, _ => []
+  let keepZeroFn? := progRd.functions.find? (fun f => f.name == "RevDrop$keepZero")
+  let dropSeq := match keepZeroFn? with | some f => collectDropVars 128 f.body | none => []
+  expect "C2-S1-5: multi-param function drops params in reverse lexical order (b before a)"
+    (match dropSeq with
+     | [first, second] => containsSubstr first "b" && containsSubstr second "a"
+     | _ => false)
+
 private def testRejections : IO Unit := do
   -- === Milestone 1 rejections ===
   assertReject "tab_rejected"
@@ -1854,6 +1936,95 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   runDifferentialCase tc "trap_str_byte_oob"
     "pure module O3 exposing (main)\n\nmain : Int\nmain = Byte.toInt (String.byteAt &\"hi\" 2)\n"
     (.trap .indexOutOfBounds)
+
+  -- Deep S1 Batch S1-3: C2-S1-1 (discarding declared borrow fields), C2-S1-2 (nested borrowed
+  -- containers & unboxed borrow wrappers), C4-S1-1 (distinct owned vs borrow tuple/array drop/clone),
+  -- and C2-S1-6 (multi-level nested record update with heap fields) under -O3 & ASan+UBSan+leak check!
+  runDifferentialCase tc "s1_c2_1_discard_borrow_fields_no_uaf"
+    ("pure module S1C21 exposing (main)\n\n" ++
+     "record View 'a = { label : String, text : &'a String }\n\n" ++
+     "checkTuple : &String -> Int\n" ++
+     "checkTuple r =\n" ++
+     "  let (_a, _) = (\"owned\", r)\n" ++
+     "  in String.length r\n\n" ++
+     "checkRecLet : &String -> Int\n" ++
+     "checkRecLet r =\n" ++
+     "  let View { label = _, text = _ } = View { label = \"lbl\", text = r }\n" ++
+     "  in String.length r\n\n" ++
+     "checkRecCase : &String -> Int\n" ++
+     "checkRecCase r =\n" ++
+     "  case View { label = \"lbl\", text = r } of\n" ++
+     "    View { text = _, .. } -> String.length r\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let s = \"hello!\"\n" ++
+     "      n1 = checkTuple &s\n" ++
+     "      n2 = checkRecLet &s\n" ++
+     "      n3 = checkRecCase &s\n" ++
+     "  in n1 + n2 + n3 + String.length &s\n")
+    (.ok (.int 24))
+
+  runDifferentialCase tc "s1_c2_2_nested_borrow_and_owned_destructure"
+    ("pure module S1C22 exposing (main)\n\n" ++
+     "record Inner = { tag : Int, label : String }\n" ++
+     "record BorrowOuter 'a = { inner : &'a Inner, note : String }\n" ++
+     "data BorrowWrap 'a = BW (&'a Inner)\n" ++
+     "record OwnedOuter = { inner : Inner, extra : String }\n\n" ++
+     "fromBorrowOuter : &Inner -> Int\n" ++
+     "fromBorrowOuter r =\n" ++
+     "  let BorrowOuter { inner = Inner { tag, .. }, .. } = BorrowOuter { inner = r, note = \"tmp\" }\n" ++
+     "  in tag + String.length &r.label\n\n" ++
+     "fromBorrowWrap : &Inner -> Int\n" ++
+     "fromBorrowWrap r =\n" ++
+     "  let BW (Inner { tag, .. }) = BW r\n" ++
+     "  in tag + String.length &r.label\n\n" ++
+     "fromOwnedOuter : Int\n" ++
+     "fromOwnedOuter =\n" ++
+     "  let OwnedOuter { inner = Inner { tag, .. }, .. } =\n" ++
+     "        OwnedOuter { inner = Inner { tag = 10, label = \"dropme\" }, extra = \"also\" }\n" ++
+     "  in tag\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let inn = Inner { tag = 3, label = \"alive\" }\n" ++
+     "      a = fromBorrowOuter &inn\n" ++
+     "      b = fromBorrowWrap &inn\n" ++
+     "      c = fromOwnedOuter\n" ++
+     "  in a + b + c + String.length &inn.label\n")
+    (.ok (.int 31))
+
+  runDifferentialCase tc "s1_c4_1_owned_vs_borrow_tuple_array_runtime"
+    ("pure module S1C41 exposing (main)\n\n" ++
+     "useBoth : &String -> Int\n" ++
+     "useBoth r =\n" ++
+     "  let p1 = (1, \"owned1\")\n" ++
+     "      p2 = (2, r)\n" ++
+     "      a1 = [\"a\", \"b\"]\n" ++
+     "      a2 = [r, r]\n" ++
+     "      p1c = copy p1\n" ++
+     "      p2c = copy p2\n" ++
+     "      a1c = copy a1\n" ++
+     "      a2c = copy a2\n" ++
+     "      (k1, _) = p1c\n" ++
+     "      (k2, _) = p2c\n" ++
+     "  in k1 + k2 + Array.length &a1 + Array.length &a2 + Array.length &a1c + Array.length &a2c + String.length r\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let s = \"still_live\"\n" ++
+     "  in useBoth &s + String.length &s\n")
+    (.ok (.int 31))
+
+  runDifferentialCase tc "s1_c2_6_nested_record_update_heap_fields"
+    ("pure module S1C26 exposing (main)\n\n" ++
+     "record Leaf = { label : String, count : Int }\n" ++
+     "record Mid = { leaf : Leaf, tag : String }\n" ++
+     "record Top = { mid : Mid, header : String }\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let t0 = Top { mid = Mid { leaf = Leaf { label = \"old_leaf\", count = 1 }, tag = \"mid\" }, header = \"hdr\" }\n" ++
+     "      t1 = { t0 | mid.leaf.label = \"new_label_here\" }\n" ++
+     "      t2 = { t1 | mid.leaf.count = 5 }\n" ++
+     "  in String.length &t2.mid.leaf.label + t2.mid.leaf.count + String.length &t2.mid.tag + String.length &t2.header\n")
+    (.ok (.int 25))
 
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)

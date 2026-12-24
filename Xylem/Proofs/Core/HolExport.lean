@@ -382,30 +382,150 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .arenaGet => some .arenaGet
   | _ => none
 
+/-- Machine 64-bit container-length bound: every `String`, `Array`, and `Arena` representable
+    in a 64-bit address space has byte/element length at most `i64Max` (`2^63 - 1`, 8 EiB).
+    All scalar and structured values satisfy this unconditionally (`True`). -/
+def ValFitsI64Len : Val -> Prop
+  | .string s => s.utf8ByteSize ≤ i64Max.toNat
+  | .array es => es.length ≤ i64Max.toNat
+  | .arena es => es.length ≤ i64Max.toNat
+  | _ => True
+
+private theorem checkedI64_ofNat_ok_of_le (n : Nat) (h : n ≤ i64Max.toNat) :
+    checkedI64 (n : Int) = .ok (n : Int) := by
+  have hMax : i64Max = 9223372036854775807 := rfl
+  have hMin : i64Min = -9223372036854775808 := rfl
+  have hToNat : i64Max.toNat = 9223372036854775807 := by decide
+  have hIn : inI64Range (n : Int) = true := by
+    unfold inI64Range
+    rw [decide_eq_true_eq, hMin, hMax]
+    omega
+  simp [checkedI64, hIn]
+
+private theorem decodeUtf8Strict_go_error_le (fuel idx : Nat) (rem : List Nat)
+    (acc : List Char) (badIdx : Nat)
+    (h : decodeUtf8Strict.go fuel idx rem acc = .error badIdx) :
+    badIdx ≤ idx + rem.length := by
+  induction fuel generalizing idx rem acc with
+  | zero =>
+    simp [decodeUtf8Strict.go] at h
+    omega
+  | succ fuel' ih =>
+    cases rem with
+    | nil => simp [decodeUtf8Strict.go] at h
+    | cons b0 r0 =>
+      simp only [decodeUtf8Strict.go] at h
+      split at h
+      · have := ih _ _ _ h; simp at this ⊢; omega
+      · split at h
+        · cases r0 with
+          | nil => simp at h; omega
+          | cons b1 r1 =>
+            simp only at h
+            split at h
+            · have := ih _ _ _ h; simp at this ⊢; omega
+            · injection h with heq; omega
+        · split at h
+          · cases r0 with
+            | nil => simp at h; omega
+            | cons b1 r1 =>
+              cases r1 with
+              | nil => simp at h; omega
+              | cons b2 r2 =>
+                simp only at h
+                split at h <;> (try split at h) <;> (try split at h)
+                all_goals first
+                  | (have := ih _ _ _ h; simp at this ⊢; omega)
+                  | (injection h with heq; omega)
+          · split at h
+            · cases r0 with
+              | nil => simp at h; omega
+              | cons b1 r1 =>
+                cases r1 with
+                | nil => simp at h; omega
+                | cons b2 r2 =>
+                  cases r2 with
+                  | nil => simp at h; omega
+                  | cons b3 r3 =>
+                    simp only at h
+                    split at h <;> (try split at h) <;> (try split at h)
+                    all_goals first
+                      | (have := ih _ _ _ h; simp at this ⊢; omega)
+                      | (injection h with heq; omega)
+            · injection h with heq; omega
+
+private theorem decodeUtf8Strict_error_le (bytes : List Nat) (badIdx : Nat)
+    (h : decodeUtf8Strict bytes = .error badIdx) :
+    badIdx ≤ bytes.length := by
+  have hGo := decodeUtf8Strict_go_error_le (bytes.length + 1) 0 bytes [] badIdx h
+  omega
+
+private theorem toBytes_length_eq (elems : List Val) (bs : List Nat)
+    (h : evalUnary.toBytes elems = some bs) :
+    bs.length = elems.length := by
+  induction elems generalizing bs with
+  | nil =>
+    simp [evalUnary.toBytes] at h
+    subst h; rfl
+  | cons hd tl ih =>
+    cases hd <;> simp [evalUnary.toBytes] at h
+    cases hRec : evalUnary.toBytes tl with
+    | none => simp [hRec] at h
+    | some rest =>
+      simp [hRec] at h
+      subst h
+      simp [ih rest hRec]
+
 /-- Exhaustive semantic soundness of `BuiltinOp.canTrap` for unary builtins:
     if `op.canTrap = false`, its lowered `CoreUnOp` NEVER returns `.trap` in `evalUnary`
-    for ANY runtime value! -/
+    for ANY 64-bit-bounded runtime value (`ValFitsI64Len v`)! -/
 theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
     (hMap : builtinToCoreUnOp? op = some uop) (hNoTrap : op.canTrap = false)
-    (v : Val) (resTy : Ty) (tr : TrapReason) :
+    (v : Val) (hFit : ValFitsI64Len v) (resTy : Ty) (tr : TrapReason) :
     evalUnary uop v resTy ≠ .trap tr := by
   cases op <;> simp [builtinToCoreUnOp?, BuiltinOp.canTrap] at hMap hNoTrap
   all_goals subst hMap
-  all_goals
-    cases v <;> simp [evalUnary]
-  all_goals
-    (intro hEq; split at hEq <;> (first | cases hEq | (split at hEq <;> cases hEq)))
+  all_goals cases v <;> simp [evalUnary]
+  · intro hEq; split at hEq <;> cases hEq
+  · intro hEq; split at hEq <;> cases hEq
+  · rename_i s
+    have hOk := checkedI64_ofNat_ok_of_le s.utf8ByteSize hFit
+    simp [liftIntResult, hOk]
+  · rename_i elems
+    cases hTB : evalUnary.toBytes elems with
+    | none => simp
+    | some bs =>
+      simp only
+      cases hDec : decodeUtf8Strict bs with
+      | ok _ => simp
+      | error badIdx =>
+        have hLe : badIdx ≤ i64Max.toNat := by
+          have h1 := decodeUtf8Strict_error_le bs badIdx hDec
+          have h2 := toBytes_length_eq elems bs hTB
+          exact Nat.le_trans h1 (h2 ▸ hFit)
+        have hOk := checkedI64_ofNat_ok_of_le badIdx hLe
+        simp [hOk]
+  · rename_i elems
+    have hOk := checkedI64_ofNat_ok_of_le elems.length hFit
+    simp [liftIntResult, hOk]
+  · rename_i elems
+    have hOk := checkedI64_ofNat_ok_of_le elems.length hFit
+    simp [liftIntResult, hOk]
 
 /-- Exhaustive semantic soundness of `BuiltinOp.canTrap` for binary builtins:
     if `op.canTrap = false`, its lowered `CoreBinOp` NEVER returns `.trap` in `evalBinary`
-    for ANY runtime values! -/
+    for ANY 64-bit-bounded runtime values (`ValFitsI64Len v1`)! -/
 theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
     (hMap : builtinToCoreBinOp? op = some bop) (hNoTrap : op.canTrap = false)
-    (v1 v2 : Val) (tr : TrapReason) :
+    (v1 v2 : Val) (hFit1 : ValFitsI64Len v1) (tr : TrapReason) :
     evalBinary bop v1 v2 ≠ .trap tr := by
   cases op <;> simp [builtinToCoreBinOp?, BuiltinOp.canTrap] at hMap hNoTrap
   all_goals subst hMap
+  all_goals cases v1 <;> simp [evalBinary]
   all_goals
-    cases v1 <;> cases v2 <;> simp [evalBinary]
+    try (cases v2 <;> simp)
+  · rename_i elems
+    have hOk := checkedI64_ofNat_ok_of_le elems.length hFit1
+    simp [hOk]
 
 end Xylem.Proofs.Core.HolExport

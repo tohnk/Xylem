@@ -64,7 +64,9 @@ mutual
     | [t] => mangleLlvmTy t
     | t :: rest => mangleLlvmTy t ++ "_" ++ mangleLlvmTyList rest
 
-  /-- Fuel-free, injective type mangler modulo `.borrow` erasure for drop/clone symbols. -/
+  /-- Fuel-free, injective type mangler preserving inner `.borrow` tags (`Ref_`) so
+      containers storing borrows (e.g. `(Int, &String)`, `Array (&String)`) NEVER collide
+      with owned containers (`(Int, String)`, `Array String`) in `@xy_drop_*`/`@xy_clone_*` (`C4-S1-1`). -/
   def mangleLlvmTy : Ty -> String
     | .int => "Int"
     | .byte => "Byte"
@@ -77,7 +79,7 @@ mutual
     | .file => "File"
     | .array e => "Arr_" ++ mangleLlvmTy e ++ "_E"
     | .arena e => "Arn_" ++ mangleLlvmTy e ++ "_E"
-    | .borrow inner => mangleLlvmTy inner
+    | .borrow inner => "Ref_" ++ mangleLlvmTy inner
     | .tuple es => "Tup" ++ toString es.length ++ "_" ++ mangleLlvmTyList es ++ "_E"
     | .adt n =>
       let enc := encodeLlvmIdent n

@@ -169,7 +169,8 @@ def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
           | some adt =>
             if !adt.hasEq || adt.isLinear then
               throw { span := sp, message := s!"type `{adt.displayName}` does not derive `Eq`" }
-          | none => pure ()
+          | none =>
+            throw { span := sp, message := s!"internal error: unknown ADT `{baseName}` during concrete `Eq` check" }
           for c in madt.ctors do
             for fty in c.fields do
               go fuel' vis' fty
@@ -178,7 +179,8 @@ def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
           | some adt =>
             if !adt.hasEq || adt.isLinear then
               throw { span := sp, message := s!"type `{adt.displayName}` does not derive `Eq`" }
-          | none => pure ()
+          | none =>
+            throw { span := sp, message := s!"internal error: unknown ADT `{monoName}` during concrete `Eq` check" }
       | .record monoName =>
         if visited.contains monoName then return ()
         let vis' := monoName :: visited
@@ -189,7 +191,8 @@ def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
           | some r =>
             if !r.hasEq || r.isLinear then
               throw { span := sp, message := s!"record `{r.displayName}` does not derive `Eq`" }
-          | none => pure ()
+          | none =>
+            throw { span := sp, message := s!"internal error: unknown record `{baseName}` during concrete `Eq` check" }
           for (_, fty) in mrec.fields do
             go fuel' vis' fty
         | none =>
@@ -197,7 +200,8 @@ def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
           | some r =>
             if !r.hasEq || r.isLinear then
               throw { span := sp, message := s!"record `{r.displayName}` does not derive `Eq`" }
-          | none => pure ()
+          | none =>
+            throw { span := sp, message := s!"internal error: unknown record `{monoName}` during concrete `Eq` check" }
   go 128 [] t
 
 /-- Resolve an `InferTy` under the owning module's HM substitution (when `useSubst = true`) +
@@ -932,9 +936,9 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
 
 /-- Pending ownership actions committed atomically once a pattern fully matches. -/
 structure PatCommit where
-  vars : List (String × String × Ty × Atom) -- `(orig, uniq, varTy, srcAtom)`
-  drops : List (Atom × Ty) -- ignored `.wild` / omitted `..` leaves to deep-drop
-  frees : List Atom -- destructured heap containers to shallow-free
+  vars : List (String × String × Ty × Atom × Bool) -- `(orig, uniq, varTy, srcAtom, varIsOwned)`
+  drops : List (Atom × Ty) -- ignored `.wild` / omitted `..` leaves to deep-drop (left-to-right; emitted reverse!)
+  frees : List Atom -- destructured owned heap containers (`isBorrow = false`!) to shallow-free (outer-first; emitted inner-first!)
 
 def emitCommitFrees (frees : List Atom) (cur : CoreExpr) (st : MonoState) :
     CoreExpr × MonoState :=
@@ -956,12 +960,12 @@ def emitCommitDrops (adts : List MonoAdt) (drops : List (Atom × Ty)) (cur : Cor
       emitCommitDrops adts rest cur st
 
 def emitCommitVars (viaBorrow : Bool) (adts : List MonoAdt)
-    (vars : List (String × String × Ty × Atom)) (cur : CoreExpr) : CoreExpr :=
+    (vars : List (String × String × Ty × Atom × Bool)) (cur : CoreExpr) : CoreExpr :=
   match vars with
   | [] => cur
-  | (_, uniq, vty, src) :: rest =>
+  | (_, uniq, vty, src, varOwned) :: rest =>
     let rhs : CoreExpr :=
-      if !viaBorrow && tyNeedsDrop adts vty then .takeOwned src vty
+      if !viaBorrow && varOwned && src.ty.isBorrow && tyNeedsDrop adts vty then .takeOwned src vty
       else .atom src
     emitCommitVars viaBorrow adts rest (.letVal uniq vty rhs cur)
 
@@ -969,8 +973,12 @@ def applyPatCommit (viaBorrow : Bool) (adts : List MonoAdt) (commit : PatCommit)
     (body : CoreExpr) (st : MonoState) : CoreExpr × MonoState :=
   let (cur1, st1) :=
     if !viaBorrow then
-      let (cF, sF) := emitCommitFrees commit.frees.reverse body st
-      emitCommitDrops adts commit.drops.reverse cF sF
+      -- `commit.frees` is outer-first; `emitCommitFrees` wraps head closest to `body` (runs LAST)
+      -- and tail outermost (runs FIRST -> innermost containers freed before outer!).
+      let (cF, sF) := emitCommitFrees commit.frees body st
+      -- `commit.drops` is left-to-right; `emitCommitDrops` wraps head closest to `cF` (runs LAST)
+      -- and tail outermost (runs FIRST -> true reverse lexical drop order!).
+      emitCommitDrops adts commit.drops cF sF
     else
       (body, st)
   (emitCommitVars viaBorrow adts commit.vars.reverse cur1, st1)
@@ -986,26 +994,56 @@ def peelLets (pf : Nat) (ce : CoreExpr) : (CoreExpr -> CoreExpr) × CoreExpr :=
       (fun k => .letVal n t r (wB k), leaf)
     | other => (id, other)
 
-/-- Bind an irrefutable `TPat` against a scrutinee `Atom` (for `let`, fn params, lambda params),
-    emitting speculative projections followed by atomic commit (`takeOwned` / `dropVal` / `freeShallow`). -/
+/-- True iff `p` destructures a container (tuple, record, or constructor) rather than binding/ignoring a leaf. -/
+private def patIsContainer : TPat -> Bool
+  | .wild _ _ | .var _ _ _ | .unitLit _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ => false
+  | .tuple _ _ _ | .ctor _ _ _ _ _ _ | .record _ _ _ _ _ _ => true
+
+/-- True iff `p` contains at least one refutable literal or constructor test (used to skip
+    unnecessary speculative projections during Phase 1 `testPatList`). Fails closed (`true`) on fuel 0. -/
+private def patNeedsTest (fuel : Nat) (pctx : ProgramCtx) : TPat -> Bool
+  | p =>
+    match fuel with
+    | 0 => true
+    | fuel' + 1 =>
+      match p with
+      | .wild _ _ | .var _ _ _ | .unitLit _ => false
+      | .boolLit _ _ | .intLit _ _ | .charLit _ _ => true
+      | .tuple elems _ _ => elems.any (patNeedsTest fuel' pctx)
+      | .record _ _ fields _ _ _ => fields.any (fun (_, _, fp) => patNeedsTest fuel' pctx fp)
+      | .ctor _ tname _ args _ _ =>
+        let isMultiCtor :=
+          match findAdtInfo pctx tname with
+          | some a => a.ctors.length > 1
+          | none => true
+        isMultiCtor || args.any (patNeedsTest fuel' pctx)
+
+/-- Bind a matched `TPat` against a scrutinee `Atom` (used by BOTH irrefutable `let`/fn/lambda
+    bindings AND Phase 2 of matched `case` arms!).
+    Tracks per-subpattern `isOwned : Bool` (`!viaBorrow && !declaredFieldTy.isBorrow`) so:
+    - Declared `&'a T` borrowed fields and nested borrowed containers (including inside `.unboxedWrapper`)
+      are NEVER `.takeOwned`'d, `.dropVal`'d, or `.freeShallow`'d (`C2-S1-1`, `C2-S1-2` Face A!).
+    - Nested owned containers are transferred via `.takeOwned` into a fresh non-borrow owned handle
+      before descending, so EVERY `.freeShallow` operates exclusively on an owned non-borrow handle
+      (`t.isBorrow = false`, `C2-S1-2` Face B!). -/
 private def bindIrrefutablePat (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     (tyMap : List (Nat × Ty)) (viaBorrow : Bool) (pat : TPat) (scrut : Atom)
     (env : RenameEnv) (st : MonoState) :
     Except LowerError ((CoreExpr -> CoreExpr) × RenameEnv × MonoState) := do
-  let rec walk (f : Nat) (work : List (TPat × Atom)) (commit : PatCommit) (curEnv : RenameEnv)
+  let rec walk (f : Nat) (work : List (TPat × Atom × Bool)) (commit : PatCommit) (curEnv : RenameEnv)
       (curSt : MonoState) :
       Except LowerError ((CoreExpr -> CoreExpr) × PatCommit × RenameEnv × MonoState) := do
     match f with
-    | 0 => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "irrefutable pattern lowering depth exceeded" }
+    | 0 => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "pattern binding lowering depth exceeded" }
     | f' + 1 =>
       match work with
       | [] => return (id, commit, curEnv, curSt)
-      | (p, sc) :: rest =>
+      | (p, sc, isOwned) :: rest =>
         let scUnwrapped := sc.ty.unborrow
         match p with
         | .wild _ _ =>
           let nextCommit :=
-            if !viaBorrow && tyNeedsDrop curSt.adts scUnwrapped then
+            if isOwned && tyNeedsDrop curSt.adts scUnwrapped then
               { commit with drops := commit.drops ++ [(sc, scUnwrapped)] }
             else commit
           walk f' rest nextCommit curEnv curSt
@@ -1014,28 +1052,41 @@ private def bindIrrefutablePat (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
         | .var orig pty sp =>
           let (cty, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty curSt
           let (uniq, s2) := freshUserName orig s1
-          let nextCommit := { commit with vars := commit.vars ++ [(orig, uniq, cty, sc)] }
+          let nextCommit := { commit with vars := commit.vars ++ [(orig, uniq, cty, sc, isOwned)] }
           walk f' rest nextCommit ((orig, uniq, cty) :: curEnv) s2
         | .tuple elems _ _ =>
           let elemTys := match scUnwrapped with | .tuple ts => ts | _ => []
           let mut s := curSt
-          let mut projs : List (String × Ty × Nat) := []
-          let mut subWork : List (TPat × Atom) := []
+          let mut projWrap : CoreExpr -> CoreExpr := id
+          let mut subWork : List (TPat × Atom × Bool) := []
           let mut idx : Nat := 0
           for (ep, ety) in elems.zip elemTys do
-            let pty := if tyNeedsDrop s.adts ety then Ty.borrow ety else ety
-            let (tmp, s1) := freshName "_tup" s
-            s := s1
-            projs := projs ++ [(tmp, pty, idx)]
-            subWork := subWork ++ [(ep, .var tmp pty)]
+            let childOwned := isOwned && !ety.isBorrow
+            if childOwned && tyNeedsDrop s.adts ety && patIsContainer ep then
+              let (tmp, s1) := freshName "_tup" s
+              let (ownTmp, s2) := freshName "_own" s1
+              let prevW := projWrap
+              let pty := Ty.borrow ety
+              let i := idx
+              projWrap := fun k =>
+                prevW (.letVal tmp pty (.tupleProj sc i pty)
+                  (.letVal ownTmp ety (.takeOwned (.var tmp pty) ety) k))
+              subWork := subWork ++ [(ep, .var ownTmp ety, true)]
+              s := s2
+            else
+              let pty := if !ety.isBorrow && tyNeedsDrop s.adts ety then Ty.borrow ety else ety
+              let (tmp, s1) := freshName "_tup" s
+              let prevW := projWrap
+              let i := idx
+              projWrap := fun k => prevW (.letVal tmp pty (.tupleProj sc i pty) k)
+              subWork := subWork ++ [(ep, .var tmp pty, childOwned)]
+              s := s1
             idx := idx + 1
           let nextCommit :=
-            if !viaBorrow then { commit with frees := commit.frees ++ [sc] } else commit
+            if isOwned then { commit with frees := commit.frees ++ [sc] } else commit
           let (wRest, finCommit, finEnv, sEnd) <- walk f' (subWork ++ rest) nextCommit curEnv s
-          let wrap (k : CoreExpr) : CoreExpr :=
-            projs.reverse.foldl (fun acc (tmp, pty, i) => .letVal tmp pty (.tupleProj sc i pty) acc) (wRest k)
-          return (wrap, finCommit, finEnv, sEnd)
-        | .ctor _ _ _ args pty sp =>
+          return (fun k => projWrap (wRest k), finCommit, finEnv, sEnd)
+        | .ctor cname _ _ args pty sp =>
           let (cty, s0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty curSt
           let monoName := match cty.unborrow with | .adt n => n | _ => ""
           let madt <-
@@ -1043,37 +1094,56 @@ private def bindIrrefutablePat (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
             | some a => pure a
             | none => throw { span := sp, message := s!"internal error: missing mono ADT `{monoName}`" }
           let ctorInfo <-
-            match madt.ctors with
-            | [c] => pure c
-            | _ => throw { span := sp, message := s!"internal error: non-single-ctor ADT in irrefutable binding `{monoName}`" }
+            match madt.ctors.find? (fun c => c.name == cname) with
+            | some c => pure c
+            | none => throw { span := sp, message := s!"internal error: missing ctor `{cname}` in `{monoName}`" }
           match madt.repr with
-          | .unboxedWrapper _ =>
+          | .unboxedWrapper inner =>
             -- Unboxed 1-field wrapper: inner value IS `sc` directly (no container shell to free!).
+            -- Re-type `sc` to `inner` (preserving borrow-ness) and drop ownership if `inner` is `.borrow`!
+            let childOwned := isOwned && !inner.isBorrow
+            let innerSc :=
+              match sc with
+              | .var n _ =>
+                let newTy := if sc.ty.isBorrow && !inner.isBorrow then Ty.borrow inner else inner
+                .var n newTy
+              | other => other
             match args with
-            | [ap] => walk f' ((ap, sc) :: rest) commit curEnv s0
+            | [ap] => walk f' ((ap, innerSc, childOwned) :: rest) commit curEnv s0
             | _ => walk f' rest commit curEnv s0
           | .fieldlessEnum =>
             walk f' rest commit curEnv s0
           | .boxedTagged =>
             let mut s := s0
-            let mut projs : List (String × Ty × Nat) := []
-            let mut subWork : List (TPat × Atom) := []
+            let mut projWrap : CoreExpr -> CoreExpr := id
+            let mut subWork : List (TPat × Atom × Bool) := []
             let mut idx : Nat := 0
             for (ap, fty) in args.zip ctorInfo.fields do
-              let fpty := if tyNeedsDrop s.adts fty then Ty.borrow fty else fty
-              let (tmp, s1) := freshName "_fld" s
-              s := s1
-              projs := projs ++ [(tmp, fpty, idx)]
-              subWork := subWork ++ [(ap, .var tmp fpty)]
+              let childOwned := isOwned && !fty.isBorrow
+              if childOwned && tyNeedsDrop s.adts fty && patIsContainer ap then
+                let (tmp, s1) := freshName "_fld" s
+                let (ownTmp, s2) := freshName "_own" s1
+                let prevW := projWrap
+                let fpty := Ty.borrow fty
+                let i := idx
+                projWrap := fun k =>
+                  prevW (.letVal tmp fpty (.ctorProj sc monoName ctorInfo.tag i fpty)
+                    (.letVal ownTmp fty (.takeOwned (.var tmp fpty) fty) k))
+                subWork := subWork ++ [(ap, .var ownTmp fty, true)]
+                s := s2
+              else
+                let fpty := if !fty.isBorrow && tyNeedsDrop s.adts fty then Ty.borrow fty else fty
+                let (tmp, s1) := freshName "_fld" s
+                let prevW := projWrap
+                let i := idx
+                projWrap := fun k => prevW (.letVal tmp fpty (.ctorProj sc monoName ctorInfo.tag i fpty) k)
+                subWork := subWork ++ [(ap, .var tmp fpty, childOwned)]
+                s := s1
               idx := idx + 1
             let nextCommit :=
-              if !viaBorrow then { commit with frees := commit.frees ++ [sc] } else commit
+              if isOwned then { commit with frees := commit.frees ++ [sc] } else commit
             let (wRest, finCommit, finEnv, sEnd) <- walk f' (subWork ++ rest) nextCommit curEnv s
-            let wrap (k : CoreExpr) : CoreExpr :=
-              projs.reverse.foldl
-                (fun acc (tmp, fpty, i) => .letVal tmp fpty (.ctorProj sc monoName ctorInfo.tag i fpty) acc)
-                (wRest k)
-            return (wrap, finCommit, finEnv, sEnd)
+            return (fun k => projWrap (wRest k), finCommit, finEnv, sEnd)
         | .record _ _ fields omittedIndices pty sp =>
           let (cty, s0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty curSt
           let monoName := match cty.unborrow with | .record n => n | _ => ""
@@ -1082,35 +1152,48 @@ private def bindIrrefutablePat (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
             | some r => pure r
             | none => throw { span := sp, message := s!"internal error: missing mono record `{monoName}`" }
           let mut s := s0
-          let mut projs : List (String × Ty × Nat) := []
-          let mut subWork : List (TPat × Atom) := []
+          let mut projWrap : CoreExpr -> CoreExpr := id
+          let mut subWork : List (TPat × Atom × Bool) := []
           for (_, idx, fpat) in fields do
             let fty := match mrec.fields[idx]? with | some (_, t) => t | none => .unit
-            let fpty := if tyNeedsDrop s.adts fty then Ty.borrow fty else fty
-            let (tmp, s1) := freshName "_rf" s
-            s := s1
-            projs := projs ++ [(tmp, fpty, idx)]
-            subWork := subWork ++ [(fpat, .var tmp fpty)]
+            let childOwned := isOwned && !fty.isBorrow
+            if childOwned && tyNeedsDrop s.adts fty && patIsContainer fpat then
+              let (tmp, s1) := freshName "_rf" s
+              let (ownTmp, s2) := freshName "_own" s1
+              let prevW := projWrap
+              let fpty := Ty.borrow fty
+              projWrap := fun k =>
+                prevW (.letVal tmp fpty (.recordProj sc monoName idx fpty)
+                  (.letVal ownTmp fty (.takeOwned (.var tmp fpty) fty) k))
+              subWork := subWork ++ [(fpat, .var ownTmp fty, true)]
+              s := s2
+            else
+              let fpty := if !fty.isBorrow && tyNeedsDrop s.adts fty then Ty.borrow fty else fty
+              let (tmp, s1) := freshName "_rf" s
+              let prevW := projWrap
+              projWrap := fun k => prevW (.letVal tmp fpty (.recordProj sc monoName idx fpty) k)
+              subWork := subWork ++ [(fpat, .var tmp fpty, childOwned)]
+              s := s1
           let mut extraDrops : List (Atom × Ty) := []
-          if !viaBorrow then
+          if isOwned then
             for oidx in omittedIndices do
               if let some (_, ofty) := mrec.fields[oidx]? then
                 if tyNeedsDrop s.adts ofty then
                   let (tmp, s1) := freshName "_om" s
+                  let prevW := projWrap
+                  let opTy := Ty.borrow ofty
+                  projWrap := fun k => prevW (.letVal tmp opTy (.recordProj sc monoName oidx opTy) k)
+                  extraDrops := extraDrops ++ [(.var tmp opTy, ofty)]
                   s := s1
-                  projs := projs ++ [(tmp, Ty.borrow ofty, oidx)]
-                  extraDrops := extraDrops ++ [(.var tmp (Ty.borrow ofty), ofty)]
           let nextCommit :=
-            if !viaBorrow then
+            if isOwned then
               { commit with drops := commit.drops ++ extraDrops, frees := commit.frees ++ [sc] }
             else commit
           let (wRest, finCommit, finEnv, sEnd) <- walk f' (subWork ++ rest) nextCommit curEnv s
-          let wrap (k : CoreExpr) : CoreExpr :=
-            projs.reverse.foldl
-              (fun acc (tmp, fpty, i) => .letVal tmp fpty (.recordProj sc monoName i fpty) acc)
-              (wRest k)
-          return (wrap, finCommit, finEnv, sEnd)
-  let (projWrap, finCommit, finEnv, st1) <- walk fuel [(pat, scrut)] { vars := [], drops := [], frees := [] } env st
+          return (fun k => projWrap (wRest k), finCommit, finEnv, sEnd)
+  let rootOwned := !viaBorrow && !scrut.ty.isBorrow
+  let (projWrap, finCommit, finEnv, st1) <-
+    walk fuel [(pat, scrut, rootOwned)] { vars := [], drops := [], frees := [] } env st
   let adtsSnap := st1.adts
   let fullWrap (body : CoreExpr) : CoreExpr :=
     let (committed, _) := applyPatCommit viaBorrow adtsSnap finCommit body st1
@@ -1119,48 +1202,32 @@ private def bindIrrefutablePat (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
   let bumps := finCommit.frees.length + finCommit.drops.length + 2
   return (fullWrap, finEnv, { st1 with nextTemp := st1.nextTemp + bumps })
 
-/-- Compile a list of `(TPat × Atom)` pattern tests left-to-right against `onMatch` / `onFail`.
-    During pattern testing, every projected sub-value has borrowed type (`Ty.borrow`) and NOTHING
-    is freed or dropped; ownership transfer + drops + shallow frees are committed atomically
-    ONLY upon reaching `work == []` (`onMatch`). -/
-private def compilePatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
-    (tyMap : List (Nat × Ty)) (viaBorrow : Bool) (work : List (TPat × Atom))
-    (commit : PatCommit) (env : RenameEnv) (resTy : Ty)
-    (onMatch : RenameEnv -> MonoState -> Except LowerError (CoreExpr × MonoState))
+/-- Phase 1 of `case` pattern compilation: emit purely read-only speculative tag/literal tests
+    left-to-right (ZERO ownership transfer, ZERO drops, ZERO shallow frees!). Only once all tests
+    in `work` succeed (`work == []`) does `onMatch` run Phase 2 (`bindIrrefutablePat`) atomically. -/
+private def testPatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+    (tyMap : List (Nat × Ty)) (work : List (TPat × Atom)) (resTy : Ty)
+    (onMatch : MonoState -> Except LowerError (CoreExpr × MonoState))
     (onFail : CoreExpr) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   match fuel with
   | 0 => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "pattern compilation depth exceeded" }
   | fuel' + 1 =>
     match work with
-    | [] =>
-      let (bodyCore, st1) <- onMatch env st
-      let (committed, st2) := applyPatCommit viaBorrow st1.adts commit bodyCore st1
-      return (committed, st2)
+    | [] => onMatch st
     | (pat, scrut) :: rest =>
       let scUnwrapped := scrut.ty.unborrow
       match pat with
-      | .wild _ _ =>
-        let nextCommit :=
-          if !viaBorrow && tyNeedsDrop st.adts scUnwrapped then
-            { commit with drops := commit.drops ++ [(scrut, scUnwrapped)] }
-          else commit
-        compilePatList fuel' pctx fnSubst tyMap viaBorrow rest nextCommit env resTy onMatch onFail st
-      | .unitLit _ =>
-        compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st
-      | .var orig pty sp =>
-        let (cty, st1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty st
-        let (uniq, st2) := freshUserName orig st1
-        let nextCommit := { commit with vars := commit.vars ++ [(orig, uniq, cty, scrut)] }
-        compilePatList fuel' pctx fnSubst tyMap viaBorrow rest nextCommit ((orig, uniq, cty) :: env) resTy onMatch onFail st2
+      | .wild _ _ | .var _ _ _ | .unitLit _ =>
+        testPatList fuel' pctx fnSubst tyMap rest resTy onMatch onFail st
       | .boolLit b _ =>
-        let (matched, st1) <- compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st
+        let (matched, st1) <- testPatList fuel' pctx fnSubst tyMap rest resTy onMatch onFail st
         if b then return (.caseBool scrut matched onFail resTy, st1)
         else return (.caseBool scrut onFail matched resTy, st1)
       | .intLit n _ =>
-        let (matched, st1) <- compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st
+        let (matched, st1) <- testPatList fuel' pctx fnSubst tyMap rest resTy onMatch onFail st
         return (.caseInt scrut [(n, matched)] onFail resTy, st1)
       | .charLit c _ =>
-        let (matched, st1) <- compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st
+        let (matched, st1) <- testPatList fuel' pctx fnSubst tyMap rest resTy onMatch onFail st
         let (cmpV, st2) := freshName "_ch" st1
         return (.letVal cmpV .bool (.binary .eqChar scrut (.charLit c) .bool)
           (.caseBool (.var cmpV .bool) matched onFail resTy), st2)
@@ -1171,20 +1238,19 @@ private def compilePatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
         let mut subWork : List (TPat × Atom) := []
         let mut idx : Nat := 0
         for (ep, ety) in elems.zip elemTys do
-          let pty := if tyNeedsDrop curSt.adts ety then Ty.borrow ety else ety
-          let (tmp, s1) := freshName "_te" curSt
-          curSt := s1
-          projs := projs ++ [(tmp, pty, idx)]
-          subWork := subWork ++ [(ep, .var tmp pty)]
+          if patNeedsTest 64 pctx ep then
+            let pty := if !ety.isBorrow && tyNeedsDrop curSt.adts ety then Ty.borrow ety else ety
+            let (tmp, s1) := freshName "_te" curSt
+            curSt := s1
+            projs := projs ++ [(tmp, pty, idx)]
+            subWork := subWork ++ [(ep, .var tmp pty)]
           idx := idx + 1
-        let nextCommit :=
-          if !viaBorrow then { commit with frees := commit.frees ++ [scrut] } else commit
         let (inner, stEnd) <-
-          compilePatList fuel' pctx fnSubst tyMap viaBorrow (subWork ++ rest) nextCommit env resTy onMatch onFail curSt
+          testPatList fuel' pctx fnSubst tyMap (subWork ++ rest) resTy onMatch onFail curSt
         let wrapped := projs.reverse.foldl
           (fun acc (tmp, pty, i) => .letVal tmp pty (.tupleProj scrut i pty) acc) inner
         return (wrapped, stEnd)
-      | .record _ _ fields omittedIndices pty sp =>
+      | .record _ _ fields _ pty sp =>
         let (cty, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty st
         let monoName := match cty.unborrow with | .record n => n | _ => ""
         let mrec <-
@@ -1195,27 +1261,15 @@ private def compilePatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
         let mut projs : List (String × Ty × Nat) := []
         let mut subWork : List (TPat × Atom) := []
         for (_, idx, fpat) in fields do
-          let fty := match mrec.fields[idx]? with | some (_, t) => t | none => .unit
-          let fpty := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
-          let (tmp, s1) := freshName "_rf" curSt
-          curSt := s1
-          projs := projs ++ [(tmp, fpty, idx)]
-          subWork := subWork ++ [(fpat, .var tmp fpty)]
-        let mut extraDrops : List (Atom × Ty) := []
-        if !viaBorrow then
-          for oidx in omittedIndices do
-            if let some (_, ofty) := mrec.fields[oidx]? then
-              if tyNeedsDrop curSt.adts ofty then
-                let (tmp, s1) := freshName "_om" curSt
-                curSt := s1
-                projs := projs ++ [(tmp, Ty.borrow ofty, oidx)]
-                extraDrops := extraDrops ++ [(.var tmp (Ty.borrow ofty), ofty)]
-        let nextCommit :=
-          if !viaBorrow then
-            { commit with drops := commit.drops ++ extraDrops, frees := commit.frees ++ [scrut] }
-          else commit
+          if patNeedsTest 64 pctx fpat then
+            let fty := match mrec.fields[idx]? with | some (_, t) => t | none => .unit
+            let fpty := if !fty.isBorrow && tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
+            let (tmp, s1) := freshName "_rt" curSt
+            curSt := s1
+            projs := projs ++ [(tmp, fpty, idx)]
+            subWork := subWork ++ [(fpat, .var tmp fpty)]
         let (inner, stEnd) <-
-          compilePatList fuel' pctx fnSubst tyMap viaBorrow (subWork ++ rest) nextCommit env resTy onMatch onFail curSt
+          testPatList fuel' pctx fnSubst tyMap (subWork ++ rest) resTy onMatch onFail curSt
         let wrapped := projs.reverse.foldl
           (fun acc (tmp, fpty, i) => .letVal tmp fpty (.recordProj scrut monoName i fpty) acc) inner
         return (wrapped, stEnd)
@@ -1231,13 +1285,18 @@ private def compilePatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
           | some c => pure c
           | none => throw { span := sp, message := s!"internal error: missing ctor `{cname}` in `{monoName}`" }
         match madt.repr with
-        | .unboxedWrapper _ =>
-          -- Unboxed wrapper: inner value IS `scrut` directly; no tag check, no outer container shell.
+        | .unboxedWrapper inner =>
+          let innerSc :=
+            match scrut with
+            | .var n _ =>
+              let newTy := if scrut.ty.isBorrow && !inner.isBorrow then Ty.borrow inner else inner
+              .var n newTy
+            | other => other
           match args with
-          | [ap] => compilePatList fuel' pctx fnSubst tyMap viaBorrow ((ap, scrut) :: rest) commit env resTy onMatch onFail st0
-          | _ => compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st0
+          | [ap] => testPatList fuel' pctx fnSubst tyMap ((ap, innerSc) :: rest) resTy onMatch onFail st0
+          | _ => testPatList fuel' pctx fnSubst tyMap rest resTy onMatch onFail st0
         | .fieldlessEnum =>
-          let (inner, st1) <- compilePatList fuel' pctx fnSubst tyMap viaBorrow rest commit env resTy onMatch onFail st0
+          let (inner, st1) <- testPatList fuel' pctx fnSubst tyMap rest resTy onMatch onFail st0
           if madt.ctors.length == 1 then
             return (inner, st1)
           else
@@ -1250,16 +1309,15 @@ private def compilePatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
           let mut subWork : List (TPat × Atom) := []
           let mut idx : Nat := 0
           for (ap, fty) in args.zip ctorInfo.fields do
-            let fpty := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
-            let (tmp, s1) := freshName "_cf" curSt
-            curSt := s1
-            projs := projs ++ [(tmp, fpty, idx)]
-            subWork := subWork ++ [(ap, .var tmp fpty)]
+            if patNeedsTest 64 pctx ap then
+              let fpty := if !fty.isBorrow && tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
+              let (tmp, s1) := freshName "_ct" curSt
+              curSt := s1
+              projs := projs ++ [(tmp, fpty, idx)]
+              subWork := subWork ++ [(ap, .var tmp fpty)]
             idx := idx + 1
-          let nextCommit :=
-            if !viaBorrow then { commit with frees := commit.frees ++ [scrut] } else commit
           let (inner, st1) <-
-            compilePatList fuel' pctx fnSubst tyMap viaBorrow (subWork ++ rest) nextCommit env resTy onMatch onFail curSt
+            testPatList fuel' pctx fnSubst tyMap (subWork ++ rest) resTy onMatch onFail curSt
           let argsMatched := projs.reverse.foldl
             (fun acc (tmp, fpty, i) => .letVal tmp fpty (.ctorProj scrut monoName ctorInfo.tag i fpty) acc) inner
           if madt.ctors.length == 1 then
@@ -1370,17 +1428,20 @@ mutual
           else
             return (.recordSetInPlace baseAtom monoName step.fieldIdx valAtom recTy, st0)
         | _ =>
-          -- Intermediate nested record step: borrow sub-record, mutate in place, write pointer back.
+          -- Intermediate nested record step: take ownership of sub-record (recording parent slot consumed!),
+          -- mutate sub-record in place, then write updated pointer back into parent slot (`C2-S1-6`).
           let subRefTy := Ty.borrow fieldTy
-          let (oldSub, s1) := freshName "_sub" st0
-          let (newSub, s2) := freshName "_upd" s1
-          let (updExpr, s3) <-
-            lowerSingleRecordUpdate fuel' pctx fnSubst tyMap (.var oldSub subRefTy) rest valAtom sp s2
+          let (oldSubRef, s1) := freshName "_subr" st0
+          let (oldSubOwn, s2) := freshName "_sub" s1
+          let (newSub, s3) := freshName "_upd" s2
+          let (updExpr, s4) <-
+            lowerSingleRecordUpdate fuel' pctx fnSubst tyMap (.var oldSubOwn fieldTy) rest valAtom sp s3
           return (
-            .letVal oldSub subRefTy (.recordProj baseAtom monoName step.fieldIdx subRefTy)
-              (.letVal newSub fieldTy updExpr
-                (.recordSetInPlace baseAtom monoName step.fieldIdx (.var newSub fieldTy) recTy)),
-            s3)
+            .letVal oldSubRef subRefTy (.recordProj baseAtom monoName step.fieldIdx subRefTy)
+              (.letVal oldSubOwn fieldTy (.takeOwned (.var oldSubRef subRefTy) fieldTy)
+                (.letVal newSub fieldTy updExpr
+                  (.recordSetInPlace baseAtom monoName step.fieldIdx (.var newSub fieldTy) recTy))),
+            s4)
 
   def lowerExpr (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
       (tyMap : List (Nat × Ty)) (env : RenameEnv) (e : TExpr) (st : MonoState) :
@@ -1849,9 +1910,13 @@ mutual
         let mut curFail : CoreExpr := .trap .unreachable cResTy
         let mut curSt := st1
         for arm in arms.reverse do
-          let emptyCommit : PatCommit := { vars := [], drops := [], frees := [] }
-          let (armExpr, sNext) <- compilePatList 128 pctx fnSubst tyMap effBorrow [(arm.pat, aScrut)]
-            emptyCommit env cResTy (fun armEnv sA => lowerArmBody arm armEnv sA) curFail curSt
+          let (armExpr, sNext) <- testPatList 128 pctx fnSubst tyMap [(arm.pat, aScrut)] cResTy
+            (fun sA => do
+              let (patWrap, armEnv, sB) <-
+                bindIrrefutablePat 128 pctx fnSubst tyMap effBorrow arm.pat aScrut env sA
+              let (armBody, sC) <- lowerArmBody arm armEnv sB
+              return (patWrap armBody, sC))
+            curFail curSt
           curFail := armExpr
           curSt := sNext
         return (wrapScrut curFail, curSt)

@@ -184,7 +184,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .byte n => .ok (.int (Int.ofNat n))
     | _ => .internalError "type error in Core IR byteToInt"
   | .byteFromInt =>
-    let mbName := match resTy with | .adt n => n | _ => "Maybe__Byte"
+    let mbName := match resTy with | .adt n => n | _ => "Maybe$$1_Byte"
     match v with
     | .int n =>
       if 0 <= n && n <= 255 then .ok (.ctor mbName 1 [.byte n.toNat])
@@ -195,7 +195,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .char c => .ok (.int (Int.ofNat c.toNat))
     | _ => .internalError "type error in Core IR charToInt"
   | .charFromInt =>
-    let mcName := match resTy with | .adt n => n | _ => "Maybe__Char"
+    let mcName := match resTy with | .adt n => n | _ => "Maybe$$1_Char"
     match v with
     | .int n =>
       if 0 <= n && n <= 0x10FFFF && !(0xD800 <= n && n <= 0xDFFF) then
@@ -205,14 +205,14 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | _ => .internalError "type error in Core IR charFromInt"
   | .stringLength =>
     match v with
-    | .string s => .ok (.int (Int.ofNat s.toUTF8.size))
+    | .string s => liftIntResult (checkedI64 (Int.ofNat s.toUTF8.size))
     | _ => .internalError "type error in Core IR stringLength"
   | .stringFromInt =>
     match v with
     | .int n => .ok (.string (toString n))
     | _ => .internalError "type error in Core IR stringFromInt"
   | .stringFromUtf8 =>
-    let resName := match resTy with | .adt n => n | _ => "Result__Int__String"
+    let resName := match resTy with | .adt n => n | _ => "Result$$2_Int_String"
     match v with
     | .array elems =>
       let rec toBytes : List Val -> Option (List Nat)
@@ -227,17 +227,20 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
       | some bs =>
         match decodeUtf8Strict bs with
         | .ok s => .ok (.ctor resName 1 [.string s])
-        | .error badIdx => .ok (.ctor resName 0 [.int (Int.ofNat badIdx)])
+        | .error badIdx =>
+          match checkedI64 (Int.ofNat badIdx) with
+          | .ok idx64 => .ok (.ctor resName 0 [.int idx64])
+          | .trap trap => .trap trap
     | _ => .internalError "type error in Core IR stringFromUtf8"
   | .arrayLength =>
     match v with
-    | .array es => .ok (.int (Int.ofNat es.length))
+    | .array es => liftIntResult (checkedI64 (Int.ofNat es.length))
     | _ => .internalError "type error in Core IR arrayLength"
   | .arenaNew =>
     .ok (.arena [])
   | .arenaLen =>
     match v with
-    | .arena es => .ok (.int (Int.ofNat es.length))
+    | .arena es => liftIntResult (checkedI64 (Int.ofNat es.length))
     | _ => .internalError "type error in Core IR arenaLen"
   | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose =>
     .internalError "Layer 3 IO operations are not supported in the pure Core IR interpreter (compile and run natively)"
@@ -363,8 +366,9 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   | .arenaAlloc =>
     match lhs with
     | .arena es =>
-      let id := Int.ofNat es.length
-      .ok (.tuple [.arena (es ++ [rhs]), .int id])
+      match checkedI64 (Int.ofNat es.length) with
+      | .ok id => .ok (.tuple [.arena (es ++ [rhs]), .int id])
+      | .trap trap => .trap trap
     | _ => .internalError "type error in arenaAlloc"
   | .arenaGet =>
     match lhs, rhs with
@@ -501,7 +505,7 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
         | other => other
       | _ =>
         match evalAtom env target with
-        | .ok (.ctor _ tag _) => .ok (.int (Int.ofNat tag))
+        | .ok (.ctor _ tag _) => liftIntResult (checkedI64 (Int.ofNat tag))
         | .ok _ => .internalError "non-ctor in ctorTag"
         | other => other
     | .ctorProj target monoName _ idx _ =>

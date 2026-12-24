@@ -422,9 +422,9 @@ def stripBorrows : Ty -> Ty
     and `.unboxedWrapper` representation. -/
 mutual
   inductive ValHasTyCore (prog : CoreProgram) : Val -> Ty -> Prop where
-    | int (n : Int) : ValHasTyCore prog (.int n) .int
-    | byte (n : Nat) : ValHasTyCore prog (.byte n) .byte
-    | float (f : Float) : ValHasTyCore prog (.float f) .float
+    | int (n : Int) (hRange : inI64Range n = true) : ValHasTyCore prog (.int n) .int
+    | byte (n : Nat) (hRange : n ≤ 255) : ValHasTyCore prog (.byte n) .byte
+    | float (f : Float) (hFinite : (!f.isNaN && !f.isInf) = true) : ValHasTyCore prog (.float f) .float
     | bool (b : Bool) : ValHasTyCore prog (.bool b) .bool
     | char (c : Char) : ValHasTyCore prog (.char c) .char
     | string (s : String) : ValHasTyCore prog (.string s) .string
@@ -492,12 +492,68 @@ def ResultHasTy (prog : CoreProgram) (r : EvalResult) (ty : Ty) : Prop :=
 @[simp] theorem resultHasTy_err (prog : CoreProgram) (m : String) (ty : Ty) :
     ResultHasTy prog (.internalError m) ty = False := rfl
 
+theorem checkedI64_ok_eq {n m : Int} (h : checkedI64 n = .ok m) :
+    m = n ∧ inI64Range m = true := by
+  unfold checkedI64 at h
+  split at h
+  · rename_i hR
+    injection h with hm; subst hm
+    exact ⟨rfl, hR⟩
+  · cases h
+
+theorem liftIntResult_checkedI64_ok {n k : Int}
+    (h : liftIntResult (checkedI64 n) = .ok (.int k)) :
+    k = n ∧ inI64Range k = true := by
+  unfold liftIntResult at h
+  cases hc : checkedI64 n with
+  | ok m =>
+    simp only [hc, EvalResult.ok.injEq, Val.int.injEq] at h
+    subst h
+    exact checkedI64_ok_eq hc
+  | trap _ => simp [hc] at h
+
 theorem resultHasTy_liftIntResult {prog : CoreProgram} {r : IntResult} {ty : Ty}
-    (hTy : stripBorrows ty = .int) :
+    (hTy : stripBorrows ty = .int)
+    (hRange : ∀ n, r = .ok n -> inI64Range n = true) :
     ResultHasTy prog (liftIntResult r) ty := by
   cases r with
-  | ok n => simp only [liftIntResult, resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .int n
+  | ok n =>
+    simp only [liftIntResult, resultHasTy_ok]
+    unfold ValHasTy; rw [hTy]
+    exact .int n (hRange n rfl)
   | trap _ => trivial
+
+theorem resultHasTy_liftCheckedI64 {prog : CoreProgram} {n : Int} {ty : Ty}
+    (hTy : stripBorrows ty = .int) :
+    ResultHasTy prog (liftIntResult (checkedI64 n)) ty :=
+  resultHasTy_liftIntResult hTy (fun _ h => (checkedI64_ok_eq h).2)
+
+theorem i64Op_ok_inRange :
+    (∀ a m, i64Neg a = .ok m -> inI64Range m = true) ∧
+    (∀ a b m, i64Add a b = .ok m -> inI64Range m = true) ∧
+    (∀ a b m, i64Sub a b = .ok m -> inI64Range m = true) ∧
+    (∀ a b m, i64Mul a b = .ok m -> inI64Range m = true) ∧
+    (∀ a b m, i64EDiv a b = .ok m -> inI64Range m = true) ∧
+    (∀ a b m, i64EMod a b = .ok m -> inI64Range m = true) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro a m h; exact (checkedI64_ok_eq h).2
+  · intro a b m h; exact (checkedI64_ok_eq h).2
+  · intro a b m h; exact (checkedI64_ok_eq h).2
+  · intro a b m h; exact (checkedI64_ok_eq h).2
+  · intro a b m h
+    unfold i64EDiv at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · exact (checkedI64_ok_eq h).2
+  · intro a b m h
+    unfold i64EMod at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · exact (checkedI64_ok_eq h).2
 
 theorem resultHasTy_checkFiniteFloat {prog : CoreProgram} {f : Float} {ty : Ty}
     (hTy : stripBorrows ty = .float) :
@@ -505,7 +561,10 @@ theorem resultHasTy_checkFiniteFloat {prog : CoreProgram} {f : Float} {ty : Ty}
   unfold checkFiniteFloat
   split
   · trivial
-  · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .float f
+  · rename_i hNot
+    have hFin : (!f.isNaN && !f.isInf) = true := by
+      cases h1 : f.isNaN <;> cases h2 : f.isInf <;> simp [h1, h2] at hNot ⊢
+    simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .float f hFin
 
 theorem listValHasTy_length {prog : CoreProgram} {vs : List Val} {ts : List Ty}
     (h : ListValHasTy prog vs ts) : vs.length = ts.length := by
@@ -677,11 +736,11 @@ theorem envHasTy_append {prog : CoreProgram} {env1 env2 : ValEnv} {Γ1 Γ2 : TyE
     simp only [hvNone]
     exact h2 x tx hLook
 
-/-- Static typing for Core IR `Atom`s. -/
+/-- Static typing for Core IR `Atom`s (including primitive range & finiteness invariants, `C2-S1-8`). -/
 def AtomHasTy (Γ : TyEnv) : Atom -> Ty -> Prop
-  | .intLit _, t => stripBorrows t = .int
-  | .byteLit _, t => stripBorrows t = .byte
-  | .floatLit _, t => stripBorrows t = .float
+  | .intLit n, t => stripBorrows t = .int ∧ inI64Range n = true
+  | .byteLit n, t => stripBorrows t = .byte ∧ n ≤ 255
+  | .floatLit f, t => stripBorrows t = .float ∧ (!f.isNaN && !f.isInf) = true
   | .boolLit _, t => stripBorrows t = .bool
   | .charLit _, t => stripBorrows t = .char
   | .unitLit, t => stripBorrows t = .unit
@@ -691,9 +750,15 @@ theorem evalAtom_type_sound {prog : CoreProgram} {env : ValEnv} {Γ : TyEnv} {a 
     (hEnv : EnvHasTy prog env Γ) (hA : AtomHasTy Γ a t) :
     ∃ v, evalAtom env a = .ok v ∧ ValHasTy prog v t := by
   cases a with
-  | intLit n => exact ⟨.int n, rfl, by unfold ValHasTy; rw [hA]; exact .int n⟩
-  | byteLit n => exact ⟨.byte n, rfl, by unfold ValHasTy; rw [hA]; exact .byte n⟩
-  | floatLit f => exact ⟨.float f, rfl, by unfold ValHasTy; rw [hA]; exact .float f⟩
+  | intLit n =>
+    rcases hA with ⟨hT, hR⟩
+    exact ⟨.int n, rfl, by unfold ValHasTy; rw [hT]; exact .int n hR⟩
+  | byteLit n =>
+    rcases hA with ⟨hT, hR⟩
+    exact ⟨.byte n, rfl, by unfold ValHasTy; rw [hT]; exact .byte n hR⟩
+  | floatLit f =>
+    rcases hA with ⟨hT, hF⟩
+    exact ⟨.float f, rfl, by unfold ValHasTy; rw [hT]; exact .float f hF⟩
   | boolLit b => exact ⟨.bool b, rfl, by unfold ValHasTy; rw [hA]; exact .bool b⟩
   | charLit c => exact ⟨.char c, rfl, by unfold ValHasTy; rw [hA]; exact .char c⟩
   | unitLit => exact ⟨.unit, rfl, by unfold ValHasTy; rw [hA]; exact .unit⟩
@@ -816,49 +881,75 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   cases op with
   | neg =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | int n => exact resultHasTy_liftIntResult hR
+    | int n _ => exact resultHasTy_liftIntResult hR (i64Op_ok_inRange.1 n)
   | not =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | bool b => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .bool (!b)
   | floatNeg =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | float f => exact resultHasTy_checkFiniteFloat hR
+    | float f _ => exact resultHasTy_checkFiniteFloat hR
   | floatAbs =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | float f => exact resultHasTy_checkFiniteFloat hR
+    | float f _ => exact resultHasTy_checkFiniteFloat hR
   | floatSqrt =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | float f =>
+    | float f _ =>
       simp only [evalUnary]; split
       · trivial
       · exact resultHasTy_checkFiniteFloat hR
   | floatFromInt =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | int n => exact resultHasTy_checkFiniteFloat hR
+    | int n _ => exact resultHasTy_checkFiniteFloat hR
   | byteToInt =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | byte n => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat n)
+    | byte n hB =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      refine .int (Int.ofNat n) ?_
+      have hMin : i64Min = -9223372036854775808 := rfl
+      have hMax : i64Max = 9223372036854775807 := rfl
+      unfold inI64Range
+      rw [hMin, hMax, Int.ofNat_eq_natCast]
+      simp only [decide_eq_true_eq]
+      omega
   | byteFromInt =>
     rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
-    | int n =>
+    | int n _ =>
       simp only [evalUnary]; split
-      · exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.byte n.toNat) .nil)
+      · rename_i hCond
+        have hLe : n.toNat ≤ 255 := by
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+          omega
+        exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.byte n.toNat hLe) .nil)
       · exact valHasTy_ctor_of_adtHasCtor h0 .nil
   | charToInt =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | char c => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat c.toNat)
+    | char c =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      refine .int (Int.ofNat c.toNat) ?_
+      have hC : c.toNat < 0x110000 := by
+        have hV := c.valid
+        rcases hV with h1 | ⟨_, h2⟩
+        · have : c.val.toNat < 0xd800 := h1
+          exact Nat.lt_trans this (by decide)
+        · exact h2
+      have hMin : i64Min = -9223372036854775808 := rfl
+      have hMax : i64Max = 9223372036854775807 := rfl
+      unfold inI64Range
+      rw [hMin, hMax, Int.ofNat_eq_natCast]
+      simp only [decide_eq_true_eq]
+      omega
   | charFromInt =>
     rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
-    | int n =>
+    | int n _ =>
       simp only [evalUnary]; split
       · exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.char (Char.ofNat n.toNat)) .nil)
       · exact valHasTy_ctor_of_adtHasCtor h0 .nil
   | stringLength =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | string s => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat s.toUTF8.size)
+    | string s => exact resultHasTy_liftCheckedI64 hR
   | stringFromInt =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | int n => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string (toString n)
+    | int n _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string (toString n)
   | stringFromUtf8 =>
     rcases hOp with ⟨⟨e, hA, hE⟩, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
     | array es _ hElems =>
@@ -869,17 +960,22 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
           have hx := hElems x (List.Mem.head _)
           rw [hE] at hx
           cases hx with
-          | byte b =>
+          | byte b _ =>
             rcases ih (fun y hy => hElems y (List.Mem.tail _ hy)) with ⟨bs, hbs⟩
             exact ⟨b :: bs, by simp [evalUnary.toBytes, hbs]⟩
       rcases hBytes with ⟨bs, hbs⟩
       simp only [evalUnary, hbs]
       cases decodeUtf8Strict bs with
       | ok s => exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.string s) .nil)
-      | error idx => exact valHasTy_ctor_of_adtHasCtor h0 (.cons (.int (Int.ofNat idx)) .nil)
+      | error idx =>
+        dsimp only
+        cases hc : checkedI64 (Int.ofNat idx) with
+        | ok idx64 =>
+          exact valHasTy_ctor_of_adtHasCtor h0 (.cons (.int idx64 (checkedI64_ok_eq hc).2) .nil)
+        | trap _ => trivial
   | arrayLength =>
     rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
-    | array es _ _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat es.length)
+    | array es _ _ => exact resultHasTy_liftCheckedI64 hR
   | arenaNew =>
     rcases hOp with ⟨e, hR⟩
     exact by
@@ -887,7 +983,7 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
       exact .arena [] e (fun _ h => by cases h)
   | arenaLen =>
     rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
-    | arena es _ _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .int (Int.ofNat es.length)
+    | arena es _ _ => exact resultHasTy_liftCheckedI64 hR
   | fileOpenWrite | fileOpenRead | fileReadAll | fileClose => exact False.elim hOp
 
 /-- Static typing for pure Core IR binary operators (all 46 non-IO binary ops). -/
@@ -959,10 +1055,26 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     ResultHasTy prog (evalBinary op lv rv) resTy := by
   unfold ValHasTy at hL hR
   cases op with
-  | add | sub | mul | div | mod =>
+  | add =>
     rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
-    cases hL; cases hR
-    exact resultHasTy_liftIntResult hRes
+    cases hL with | int a _ => cases hR with | int b _ =>
+      exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.1 a b)
+  | sub =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with | int a _ => cases hR with | int b _ =>
+      exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.2.1 a b)
+  | mul =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with | int a _ => cases hR with | int b _ =>
+      exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.2.2.1 a b)
+  | div =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with | int a _ => cases hR with | int b _ =>
+      exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.2.2.2.1 a b)
+  | mod =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with | int a _ => cases hR with | int b _ =>
+      exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.2.2.2.2 a b)
   | intQuot | intRem =>
     rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR
@@ -971,13 +1083,13 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     · trivial
     · split
       · trivial
-      · exact resultHasTy_liftIntResult hRes
+      · exact resultHasTy_liftCheckedI64 hRes
   | intCompare =>
     rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with
-    | int a =>
+    | int a _ =>
       cases hR with
-      | int b =>
+      | int b _ =>
         have h := valHasTy_ordVal hOrd (if a < b then -1 else if a == b then 0 else 1)
         simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy at h ⊢; rw [hRes]; simpa [stripBorrows] using h
   | floatAdd | floatSub | floatMul | floatDiv =>
@@ -995,16 +1107,19 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     exact valHasTy_ordVal hOrd _
   | byteAdd =>
     rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
-    cases hL; cases hR
-    simp only [evalBinary]; split
-    · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _
-    · trivial
+    cases hL with | byte a _ => cases hR with | byte b _ =>
+      simp only [evalBinary]; split
+      · rename_i hLe
+        simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        exact .byte (a + b) hLe
+      · trivial
   | byteSub =>
     rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
-    cases hL; cases hR
-    simp only [evalBinary]; split
-    · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _
-    · trivial
+    cases hL with | byte a ha => cases hR with | byte b _ =>
+      simp only [evalBinary]; split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        exact .byte (a - b) (by omega)
+      · trivial
   | byteCompare =>
     rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR
@@ -1064,14 +1179,17 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     simp only [evalBinary]; split
     · trivial
     · split
-      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _
+      · rename_i b _
+        simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        have hLt : b.toNat < 256 := UInt8.toNat_lt b
+        exact .byte b.toNat (by omega)
       · trivial
   | arrayGet =>
     rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with
     | array es _ hElems =>
       cases hR with
-      | int idx =>
+      | int idx _ =>
         simp only [evalBinary]; split
         · trivial
         · cases hget : es[idx.toNat]? with
@@ -1105,19 +1223,23 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with
     | arena es _ hElems =>
-      simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
-      refine .tuple _ _ (.cons ?_ (.cons (.int _) .nil))
-      apply ValHasTyCore.arena
-      intro v hv
-      rcases List.mem_append.mp hv with hm | hm
-      · exact hElems v hm
-      · simp only [List.mem_singleton] at hm; subst hm; exact hR
+      simp only [evalBinary]
+      cases hc : checkedI64 (Int.ofNat es.length) with
+      | trap _ => trivial
+      | ok id64 =>
+        simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        refine .tuple _ _ (.cons ?_ (.cons (.int id64 (checkedI64_ok_eq hc).2) .nil))
+        apply ValHasTyCore.arena
+        intro v hv
+        rcases List.mem_append.mp hv with hm | hm
+        · exact hElems v hm
+        · simp only [List.mem_singleton] at hm; subst hm; exact hR
   | arenaGet =>
     rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with
     | arena es _ hElems =>
       cases hR with
-      | int idx =>
+      | int idx _ =>
         simp only [evalBinary]; split
         · trivial
         · cases hget : es[idx.toNat]? with
@@ -1563,17 +1685,17 @@ theorem evalExpr_type_sound
         | ctorRegistered _ _ _ _ _ hF => rw [hFind] at hF; cases hF
         | ctorUnboxed _ _ _ _ hF => rw [hFind] at hF; cases hF
         | ctorBuiltin _ tag fs _ =>
-          simp only [htvEv, resultHasTy_ok]; exact ValHasTyCore.int (Int.ofNat tag)
+          simp only [htvEv]; exact resultHasTy_liftCheckedI64 rfl
       | some madt =>
         rcases madt with ⟨mName, mCtors, mRepr, mBase⟩
         cases mRepr with
         | unboxedWrapper inner =>
-          simp only [htvEv, resultHasTy_ok]; exact ValHasTyCore.int 0
+          simp only [htvEv, resultHasTy_ok]; exact ValHasTyCore.int 0 (by decide)
         | fieldlessEnum | boxedTagged =>
           unfold ValHasTy at htvTy; simp only [stripBorrows] at htvTy
           cases htvTy with
           | ctorRegistered _ _ _ tag _ _ =>
-            simp only [htvEv, resultHasTy_ok]; exact ValHasTyCore.int (Int.ofNat tag)
+            simp only [htvEv]; exact resultHasTy_liftCheckedI64 rfl
           | ctorBuiltin _ _ _ hF => rw [hFind] at hF; cases hF
           | ctorUnboxed _ _ _ _ hF hR =>
             rw [hFind] at hF; injection hF with hm; subst hm; cases hR
@@ -1638,7 +1760,7 @@ theorem evalExpr_type_sound
       cases havTy with
       | array es _ hElems =>
         cases hivTy with
-        | int i =>
+        | int i _ =>
           simp only [evalExpr, havEv, hivEv]; split
           · trivial
           · simp only [hnvEv, resultHasTy_ok]
@@ -1655,9 +1777,9 @@ theorem evalExpr_type_sound
       cases havTy with
       | array es _ hElems =>
         cases hivTy with
-        | int i =>
+        | int i _ =>
           cases hjvTy with
-          | int j =>
+          | int j _ =>
             simp only [evalExpr, havEv, hivEv, hjvEv]; split
             · trivial
             · cases hgi : es[i.toNat]? with
@@ -1723,8 +1845,8 @@ theorem evalExpr_type_sound
                   simp only [hLx] at hEv
                   cases xv with
                   | ctor mn0 tg0 fs0 =>
-                    simp only [EvalResult.ok.injEq, Val.int.injEq] at hEv
-                    subst hEv
+                    have hkEq := (liftIntResult_checkedI64_ok hEv).1
+                    subst hkEq
                     rcases evalAtom_type_sound hEnv hX with ⟨tv0, htv0Ev, htv0Ty⟩
                     simp only [evalAtom, hLx, EvalResult.ok.injEq] at htv0Ev
                     subst htv0Ev
@@ -1747,8 +1869,8 @@ theorem evalExpr_type_sound
                     simp only [hLx] at hEv
                     cases xv with
                     | ctor mn0 tg0 fs0 =>
-                      simp only [EvalResult.ok.injEq, Val.int.injEq] at hEv
-                      subst hEv
+                      have hkEq := (liftIntResult_checkedI64_ok hEv).1
+                      subst hkEq
                       rcases evalAtom_type_sound hEnv hX with ⟨tv0, htv0Ev, htv0Ty⟩
                       simp only [evalAtom, hLx, EvalResult.ok.injEq] at htv0Ev
                       subst htv0Ev
@@ -1876,7 +1998,7 @@ theorem pureProgWellTyped_non_vacuity_witness :
     refine .letVal
       (.makeCtorRegistered (madt := pairAdt) (c := { name := "Pair", tag := 0, fields := [.int, .int] })
         rfl (by intro _ h; cases h) (List.Mem.head _) rfl
-        (.cons rfl (.cons rfl .nil)) rfl) ?_
+        (.cons ⟨rfl, by decide⟩ (.cons ⟨rfl, by decide⟩ .nil)) rfl) ?_
     refine .letVal
       (.ctorProjBoxed (madt := pairAdt)
         ⟨.adt "Pair", rfl, rfl⟩

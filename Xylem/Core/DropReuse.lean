@@ -202,7 +202,8 @@ def insertFnDrops (prog : CoreProgram) (fn : CoreFn) : CoreFn :=
   if fn.isCompilerGenerated then
     fn
   else
-    let initLive := fn.params.filter (fun (_, t) => prog.needsDrop t)
+    -- `liveIn` is newest-first so `wrapDropsAtExit` drops unmoved params in reverse lexical order (`C2-S1-5`).
+    let initLive := (fn.params.filter (fun (_, t) => prog.needsDrop t)).reverse
     let (body1, remLive, div, uid1) := insertDropsExpr 8192 prog initLive 0 fn.body
     let (bodyFinal, _) :=
       if div then (body1, uid1) else wrapDropsAtExit remLive body1 uid1
@@ -212,7 +213,7 @@ def insertFnDrops (prog : CoreProgram) (fn : CoreFn) : CoreFn :=
 def insertCloDrops (prog : CoreProgram) (clo : CoreClosureFn) : CoreClosureFn :=
   -- Closure `captures` are owned by the closure env (dropped by `@xy_drop_clo_*`),
   -- NEVER dropped on individual closure invocations; only `clo.params` are owned per call.
-  let initLive := clo.params.filter (fun (_, t) => prog.needsDrop t)
+  let initLive := (clo.params.filter (fun (_, t) => prog.needsDrop t)).reverse
   let (body1, remLive, div, uid1) := insertDropsExpr 8192 prog initLive 0 clo.body
   let (bodyFinal, _) :=
     if div then (body1, uid1) else wrapDropsAtExit remLive body1 uid1

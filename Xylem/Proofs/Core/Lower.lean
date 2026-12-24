@@ -305,16 +305,16 @@ theorem emitCommitDrops_preserves_eval (adts : List MonoAdt) (drops : List (Atom
     · exact ih cur st b env hCur
 
 /-- Sequential environment extension from committing pattern variables in `vars`. -/
-def extendCommitEnv (vars : List (String × String × Ty × Atom)) (env : ValEnv) : Option ValEnv :=
+def extendCommitEnv (vars : List (String × String × Ty × Atom × Bool)) (env : ValEnv) : Option ValEnv :=
   match vars with
   | [] => some env
-  | (_, uniq, _, src) :: rest =>
+  | (_, uniq, _, src, _) :: rest =>
     match evalAtom env src with
     | .ok v => extendCommitEnv rest ((uniq, v) :: env)
     | _ => none
 
 theorem emitCommitVars_preserves_eval (viaBorrow : Bool) (adts : List MonoAdt)
-    (vars : List (String × String × Ty × Atom)) (prog : CoreProgram)
+    (vars : List (String × String × Ty × Atom × Bool)) (prog : CoreProgram)
     (cur : CoreExpr) (b : Nat) (env envOut : ValEnv) (res : EvalResult)
     (hExt : extendCommitEnv vars.reverse env = some envOut)
     (hCur : evalExpr (b + 1) prog envOut cur = res) :
@@ -325,12 +325,12 @@ theorem emitCommitVars_preserves_eval (viaBorrow : Bool) (adts : List MonoAdt)
     subst hExt
     simpa [emitCommitVars] using hCur
   | cons item rest ih =>
-    rcases item with ⟨orig, uniq, vty, src⟩
+    rcases item with ⟨orig, uniq, vty, src, varOwned⟩
     simp only [emitCommitVars, List.length_cons]
     have hEq : b + 1 + (rest.length + 1) = (b + 1) + 1 + rest.length := by omega
     rw [hEq]
-    have hExtSplit : ∀ (xs : List (String × String × Ty × Atom)) (e0 e2 : ValEnv),
-        extendCommitEnv (xs ++ [(orig, uniq, vty, src)]) e0 = some e2 ->
+    have hExtSplit : ∀ (xs : List (String × String × Ty × Atom × Bool)) (e0 e2 : ValEnv),
+        extendCommitEnv (xs ++ [(orig, uniq, vty, src, varOwned)]) e0 = some e2 ->
         ∃ e1 v, extendCommitEnv xs e0 = some e1 ∧ evalAtom e1 src = .ok v ∧ e2 = (uniq, v) :: e1 := by
       intro xs
       induction xs with
@@ -343,7 +343,7 @@ theorem emitCommitVars_preserves_eval (viaBorrow : Bool) (adts : List MonoAdt)
           exact ⟨e0, v, rfl, ha, h.symm⟩
         | trap _ | outOfSteps | internalError _ => simp [ha] at h
       | cons hd tl iht =>
-        rcases hd with ⟨o0, u0, t0, s0⟩
+        rcases hd with ⟨o0, u0, t0, s0, ow0⟩
         intro e0 e2 h
         simp only [List.cons_append, extendCommitEnv] at h ⊢
         cases ha : evalAtom e0 s0 with
@@ -353,11 +353,12 @@ theorem emitCommitVars_preserves_eval (viaBorrow : Bool) (adts : List MonoAdt)
         | trap _ | outOfSteps | internalError _ => simp [ha] at h
     rw [List.reverse_cons] at hExt
     rcases hExtSplit rest.reverse env envOut hExt with ⟨e1, v, hExtRest, hSrc, hOutEq⟩
-    apply ih (.letVal uniq vty (if !viaBorrow && tyNeedsDrop adts vty then .takeOwned src vty else .atom src) cur)
+    apply ih (.letVal uniq vty
+        (if !viaBorrow && varOwned && src.ty.isBorrow && tyNeedsDrop adts vty then .takeOwned src vty else .atom src) cur)
       (b + 1) env e1 hExtRest
     rw [evalExpr]
     have hRhsEval : evalExpr (b + 1) prog e1
-        (if !viaBorrow && tyNeedsDrop adts vty then .takeOwned src vty else .atom src) = .ok v := by
+        (if !viaBorrow && varOwned && src.ty.isBorrow && tyNeedsDrop adts vty then .takeOwned src vty else .atom src) = .ok v := by
       split <;> simp [evalExpr, hSrc]
     rw [hRhsEval]; dsimp only
     rw [← hOutEq]
@@ -388,18 +389,18 @@ theorem applyPatCommit_preserves_eval (viaBorrow : Bool) (adts : List MonoAdt)
   | false =>
     simp only [Bool.not_false, ↓reduceIte]
     have hFrees : ∀ env', EnvEquiv (fun s => ¬isCommitTemp s) envOut env' ->
-        evalExpr (b + 1 + commit.frees.reverse.length) prog env'
-          (emitCommitFrees commit.frees.reverse body st).1 = res := by
+        evalExpr (b + 1 + commit.frees.length) prog env'
+          (emitCommitFrees commit.frees body st).1 = res := by
       intro env' hEquiv
-      apply emitCommitFrees_preserves_eval commit.frees.reverse prog body st b env' res
+      apply emitCommitFrees_preserves_eval commit.frees prog body st b env' res
       intro env'' hEquiv2
       exact hBody env'' (fun n hn => (hEquiv n hn).trans (hEquiv2 n hn))
-    rcases emitCommitDrops_preserves_eval adts commit.drops.reverse prog
-        (emitCommitFrees commit.frees.reverse body st).1
-        (emitCommitFrees commit.frees.reverse body st).2
-        (b + commit.frees.reverse.length) envOut res
+    rcases emitCommitDrops_preserves_eval adts commit.drops prog
+        (emitCommitFrees commit.frees body st).1
+        (emitCommitFrees commit.frees body st).2
+        (b + commit.frees.length) envOut res
         (fun env' hEq => by
-          have : b + commit.frees.reverse.length + 1 = b + 1 + commit.frees.reverse.length := by omega
+          have : b + commit.frees.length + 1 = b + 1 + commit.frees.length := by omega
           rw [this]; exact hFrees env' hEq)
       with ⟨bD, hbD⟩
     cases bD with

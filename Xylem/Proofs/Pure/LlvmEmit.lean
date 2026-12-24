@@ -8,9 +8,10 @@ open Xylem.Core
 Optional Layer 2 (`Pure`) Extrinsic Structural & Safety Proofs for `Xylem/Pure/LlvmEmit.lean`
 (following the Layer 2 spec-light philosophy: proving high-value ABI, lifetime-erasure,
 aliasing-attribute, and identifier-injectivity invariants without tautological string specs):
-- `llvmTyLoop_borrow_erased`, `mangleLlvmTy_borrow_erased`, `llvmDropName_borrow_erased`,
-  and `llvmCloneName_borrow_erased`: read-only `&'a T` lifetimes erase with zero LLVM
-  representation overhead.
+- `llvmTyLoop_borrow_erased`, `llvmDropName_borrow_erased`, `llvmCloneName_borrow_erased`,
+  and `mangleLlvmTy_preserves_inner_borrow_distinct`: outer read-only `&'a T` lifetimes erase
+  with zero LLVM representation overhead, while inner `.borrow` fields remain strictly distinct
+  in `@xy_drop_*`/`@xy_clone_*` helper names (`C4-S1-1`).
 - `llvmTy_fieldless_enum` & `llvmTyLoop_unboxed_wrapper`: zero-cost enum (`i32`) and wrapper lowering.
 - `llvmParamAttr_borrow_readonly` & `llvmParamAttr_owned_noalias`: exact emitted pointer
   aliasing attributes (semantic non-aliasing is discharged upstream by `Ownership`/`DropReuse`).
@@ -33,9 +34,18 @@ theorem llvmTy_unit (prog : CoreProgram) : llvmTy prog .unit = "i8" := rfl
 theorem llvmTyLoop_borrow_erased (fuel : Nat) (prog : CoreProgram) (inner : Ty) :
     llvmTyLoop (fuel + 1) prog (.borrow inner) = llvmTyLoop fuel prog inner := rfl
 
-/-- Exact, fuel-free lifetime erasure for type mangling. -/
-theorem mangleLlvmTy_borrow_erased (inner : Ty) :
-    mangleLlvmTy (.borrow inner) = mangleLlvmTy inner := rfl
+/-- Discriminating proof (`C4-S1-1`): `mangleLlvmTy` preserves inner `.borrow` tags (`Ref_`)
+    so owned vs. borrow-storing containers (`(Int, String)` vs `(Int, &String)`, `Array String`
+    vs `Array (&String)`, `Arena String` vs `Arena (&String)`) NEVER collide on `@xy_drop_*`
+    or `@xy_clone_*` helper symbols (preventing UAF/double-free/leaks). -/
+theorem mangleLlvmTy_preserves_inner_borrow_distinct :
+    mangleLlvmTy (.tuple [.int, .string]) ≠ mangleLlvmTy (.tuple [.int, .borrow .string]) ∧
+    llvmDropName (.tuple [.int, .string]) ≠ llvmDropName (.tuple [.int, .borrow .string]) ∧
+    llvmCloneName (.tuple [.int, .string]) ≠ llvmCloneName (.tuple [.int, .borrow .string]) ∧
+    llvmDropName (.array .string) ≠ llvmDropName (.array (.borrow .string)) ∧
+    llvmCloneName (.array .string) ≠ llvmCloneName (.array (.borrow .string)) ∧
+    llvmDropName (.arena .string) ≠ llvmDropName (.arena (.borrow .string)) := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide⟩
 
 /-- Fieldless enums always compile to bare unboxed `i32`. -/
 theorem llvmTy_fieldless_enum (prog : CoreProgram) (name : String) (madt : MonoAdt)

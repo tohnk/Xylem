@@ -2419,7 +2419,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       if fn.params.any (fun (_, pty) => hasIoCapType tenv st.subst pty) || hasIoCapType tenv st.subst fn.retTy then
         throw { file := file, span := fn.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (inferred in `{fn.displayName}`)" }
 
-  -- 8b'. Validate entry-point `main` signature at compile time (must be 0-arg non-linear or `Console -> Console`).
+  -- 8b'. Validate entry-point `main` signature at compile time (must be a 0-arg printable
+  -- scalar/String/Unit value or `Console -> Console`, guaranteeing `eval` / native parity).
   if isEntryModule then
     if let some mf := checkedFns.find? (fun f => f.displayName == "main") then
       if !mf.quantVars.isEmpty then
@@ -2428,11 +2429,15 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       let resolvedRet := applySubst st.subst mf.retTy
       match resolvedParams, resolvedRet with
       | [.console], .console => pure ()
+      | [], .int | [], .byte | [], .float | [], .bool | [], .char | [], .string | [], .unit =>
+        pure ()
       | [], ret =>
         if classifyOwnership tenv [] st.subst ret == .linear then
           throw { file := file, span := mf.span, message := s!"`main` cannot return a linear type `{ret.render}` (discharge linear resources explicitly or use `main : Console -> Console` in a `shell` module)" }
+        else
+          throw { file := file, span := mf.span, message := s!"`main` return type `{ret.render}` is not a printable entry-point type (expected `Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`, or `Console -> Console`)" }
       | _, _ =>
-        throw { file := file, span := mf.span, message := "invalid `main` entry-point signature (expected a 0-argument non-linear value or `Console -> Console`)" }
+        throw { file := file, span := mf.span, message := "invalid `main` entry-point signature (expected a 0-argument printable value or `Console -> Console`)" }
 
   -- 8c. Fixed-point propagation of `eqVars` across forward and mutually recursive local calls!
   for _ in List.range (checkedFns.length + 1) do

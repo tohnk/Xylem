@@ -180,6 +180,36 @@ private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO 
           IO.eprintln err
           return 1
 
+private def isUsableFile (p : System.FilePath) : IO Bool := do
+  if !(<- p.pathExists) then return false
+  return !(<- p.isDir)
+
+/-- Locate `runtime/xylem_rt.c` robustly across working directories:
+    1. `XYLEM_RUNTIME_C` environment override (when non-empty),
+    2. `./runtime/xylem_rt.c` relative to CWD,
+    3. `<exeDir>/../.../runtime/xylem_rt.c` walking up from `IO.appPath` (covers `.lake/build/bin/xylem`). -/
+def resolveRuntimeCPath : IO (Except String System.FilePath) := do
+  if let some envP <- IO.getEnv "XYLEM_RUNTIME_C" then
+    let trimmed := envP.trimAscii.toString
+    if !trimmed.isEmpty then
+      let p : System.FilePath := trimmed
+      if (<- isUsableFile p) then
+        return .ok p
+      else
+        return .error s!"XYLEM_RUNTIME_C does not point to a readable file: {trimmed}"
+  let cwdCandidate : System.FilePath := "runtime/xylem_rt.c"
+  if (<- isUsableFile cwdCandidate) then
+    return .ok cwdCandidate
+  let exePath <- IO.appPath
+  let mut dir? := exePath.parent
+  for _ in List.range 6 do
+    if let some dir := dir? then
+      let cand := dir / "runtime" / "xylem_rt.c"
+      if (<- isUsableFile cand) then
+        return .ok cand
+      dir? := dir.parent
+  return .error "C runtime source `runtime/xylem_rt.c` not found (checked XYLEM_RUNTIME_C, ./runtime/xylem_rt.c, and executable ancestors)"
+
 def buildFiles (filePaths : List String) (outBin : System.FilePath)
     (cShims : List System.FilePath := [])
     (extraFlags : Array String := #["-O2"]) : IO (Except String Unit) := do
@@ -190,6 +220,10 @@ def buildFiles (filePaths : List String) (outBin : System.FilePath)
   let tc <-
     match <- discoverToolchain with
     | .ok t => pure t
+    | .error err => return .error err
+  let runtimeC <-
+    match <- resolveRuntimeCPath with
+    | .ok p => pure p
     | .error err => return .error err
   let llDir : System.FilePath := "out/build"
   IO.FS.createDirAll llDir
@@ -204,7 +238,7 @@ def buildFiles (filePaths : List String) (outBin : System.FilePath)
   match <- verifyLlvmIr tc llPath with
   | .error err => return .error err
   | .ok () => pure ()
-  compileLlvmIr tc llPath (("runtime/xylem_rt.c" : System.FilePath) :: cShims) outBin extraFlags
+  compileLlvmIr tc llPath (runtimeC :: cShims) outBin extraFlags
 
 private def runBuild (parsed : ParsedArgs) : IO UInt32 := do
   let outBin : System.FilePath := parsed.outPath?.getD "out/a.out"

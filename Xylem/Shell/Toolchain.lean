@@ -5,9 +5,15 @@ structure Toolchain where
   clangPath : String
   deriving Repr
 
+private def isUsableToolFile (path : String) : IO Bool := do
+  let fp : System.FilePath := path
+  if !(<- fp.pathExists) then
+    return false
+  return !(<- fp.isDir)
+
 private def firstExisting (candidates : List String) : IO (Option String) := do
   for c in candidates do
-    if (<- System.FilePath.pathExists c) then
+    if (<- isUsableToolFile c) then
       return some c
   return none
 
@@ -15,27 +21,34 @@ private def whichInPath (tool : String) : IO (Option String) := do
   let out <- IO.Process.output { cmd := "/usr/bin/which", args := #[tool] }
   if out.exitCode == 0 then
     let trimmed := out.stdout.trimAscii.toString
-    if trimmed.isEmpty then return none else return some trimmed
+    if trimmed.isEmpty then return none
+    else if (<- isUsableToolFile trimmed) then return some trimmed
+    else return none
   else
     return none
 
 /-- Discover `opt` and `clang`. Prefers a co-located `(opt, clang)` pair in the same bin
     directory (`XYLEM_LLVM_BIN`, `/opt/homebrew/opt/llvm/bin`, `/usr/local/opt/llvm/bin`,
     or `opt`'s directory from `$PATH`) so `opt` and `clang` share the same LLVM version,
-    before falling back to independent search. -/
+    before falling back to independent search. Treats empty `XYLEM_LLVM_BIN=""` as unset
+    and rejects directories (e.g. `/opt`). -/
 def discoverToolchain : IO (Except String Toolchain) := do
-  let envDir <- IO.getEnv "XYLEM_LLVM_BIN"
+  let envDir? <- match (<- IO.getEnv "XYLEM_LLVM_BIN") with
+    | some d =>
+      let trimmed := d.trimAscii.toString
+      pure (if trimmed.isEmpty then none else some trimmed)
+    | none => pure none
   let pairedDirs : List String :=
-    (match envDir with | some d => [d] | none => [])
+    (match envDir? with | some d => [d] | none => [])
     ++ ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
   for d in pairedDirs do
     let optP := s!"{d}/opt"
     let clangP := s!"{d}/clang"
-    if (<- System.FilePath.pathExists optP) && (<- System.FilePath.pathExists clangP) then
+    if (<- isUsableToolFile optP) && (<- isUsableToolFile clangP) then
       return .ok { optPath := optP, clangPath := clangP }
 
   let optCandidates : List String :=
-    (match envDir with | some d => [s!"{d}/opt"] | none => [])
+    (match envDir? with | some d => [s!"{d}/opt"] | none => [])
     ++ ["/opt/homebrew/opt/llvm/bin/opt", "/usr/local/opt/llvm/bin/opt"]
   let optPath? <- match <- firstExisting optCandidates with
     | some p => pure (some p)
@@ -47,12 +60,12 @@ def discoverToolchain : IO (Except String Toolchain) := do
       match (optP : System.FilePath).parent with
       | some parent =>
         let cand := (parent / "clang").toString
-        if (<- System.FilePath.pathExists cand) then pure (some cand) else pure none
+        if (<- isUsableToolFile cand) then pure (some cand) else pure none
       | none => pure none
     | none => pure none
 
   let clangCandidates : List String :=
-    (match envDir with | some d => [s!"{d}/clang"] | none => [])
+    (match envDir? with | some d => [s!"{d}/clang"] | none => [])
     ++ ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "/usr/bin/clang"]
   let clangPath? <- match siblingClang? with
     | some p => pure (some p)

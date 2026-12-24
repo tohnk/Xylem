@@ -1654,73 +1654,73 @@ private def emitClosureFunction (prog : CoreProgram) (strTbl : StrTable) (clo : 
   let st4 := emitLine "}" st3
   .ok (String.intercalate "\n" st4.lines.reverse)
 
-private def emitMainWrapper (prog : CoreProgram) (mainFn : CoreFn) : String :=
-  let bodyLines : List String :=
+private def emitMainWrapper (mainFn : CoreFn) : Except String String := do
+  let bodyLines : List String <-
     match mainFn.params, mainFn.retTy with
     | [(_, .console)], .console =>
-      [ "  %_c = call i8 @xy_fn_main(i8 0)"
-      , "  call void @xylem_check_leaks_if_enabled()"
-      , "  ret i32 0"
-      ]
+      .ok
+        [ "  %_c = call i8 @xy_fn_main(i8 0)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
     | [], .int =>
-      [ "  %res = call i64 @xy_fn_main()"
-      , "  call void @xylem_print_i64(i64 %res)"
-      , "  call void @xylem_check_leaks_if_enabled()"
-      , "  ret i32 0"
-      ]
+      .ok
+        [ "  %res = call i64 @xy_fn_main()"
+        , "  call void @xylem_print_i64(i64 %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
     | [], .byte =>
-      [ "  %res = call i8 @xy_fn_main()"
-      , "  call void @xylem_print_byte(i8 zeroext %res)"
-      , "  call void @xylem_check_leaks_if_enabled()"
-      , "  ret i32 0"
-      ]
+      .ok
+        [ "  %res = call i8 @xy_fn_main()"
+        , "  call void @xylem_print_byte(i8 zeroext %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
     | [], .float =>
-      [ "  %res = call double @xy_fn_main()"
-      , "  call void @xylem_print_f64(double %res)"
-      , "  call void @xylem_check_leaks_if_enabled()"
-      , "  ret i32 0"
-      ]
+      .ok
+        [ "  %res = call double @xy_fn_main()"
+        , "  call void @xylem_print_f64(double %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
     | [], .bool =>
-      [ "  %res = call i1 @xy_fn_main()"
-      , "  call void @xylem_print_bool(i1 zeroext %res)"
-      , "  call void @xylem_check_leaks_if_enabled()"
-      , "  ret i32 0"
-      ]
+      .ok
+        [ "  %res = call i1 @xy_fn_main()"
+        , "  call void @xylem_print_bool(i1 zeroext %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
     | [], .char =>
-      [ "  %res = call i32 @xy_fn_main()"
-      , "  call void @xylem_print_char(i32 %res)"
-      , "  call void @xylem_check_leaks_if_enabled()"
-      , "  ret i32 0"
-      ]
+      .ok
+        [ "  %res = call i32 @xy_fn_main()"
+        , "  call void @xylem_print_char(i32 %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
     | [], .string =>
-      [ "  %res = call ptr @xy_fn_main()"
-      , "  call void @xylem_print_str(ptr %res)"
-      , "  call void @xylem_str_free(ptr %res)"
-      , "  call void @xylem_check_leaks_if_enabled()"
-      , "  ret i32 0"
-      ]
+      .ok
+        [ "  %res = call ptr @xy_fn_main()"
+        , "  call void @xylem_print_str(ptr %res)"
+        , "  call void @xylem_str_free(ptr %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
     | [], .unit =>
-      [ "  %res = call i8 @xy_fn_main()"
-      , "  call void @xylem_print_unit()"
-      , "  call void @xylem_check_leaks_if_enabled()"
-      , "  ret i32 0"
-      ]
+      .ok
+        [ "  %res = call i8 @xy_fn_main()"
+        , "  call void @xylem_print_unit()"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
     | [], otherTy =>
-      let rty := llvmTy prog otherTy
-      let dropLine :=
-        if prog.needsDrop otherTy then [s!"  call void {llvmDropName otherTy}({rty} %_res)"]
-        else []
-      [ s!"  %_res = call {rty} @xy_fn_main()" ]
-      ++ dropLine
-      ++ [ "  call void @xylem_print_unit()"
-         , "  call void @xylem_check_leaks_if_enabled()"
-         , "  ret i32 0"
-         ]
+      .error s!"unsupported `main` return type `{repr otherTy}` for native entry wrapper (expected Int, Byte, Float, Bool, Char, String, Unit, or Console -> Console)"
     | _, _ =>
-      [ "  call void @xylem_trap(ptr @.str.trap.main)"
-      , "  unreachable"
-      ]
-  String.intercalate "\n"
+      .ok
+        [ "  call void @xylem_trap(ptr @.str.trap.main)"
+        , "  unreachable"
+        ]
+  .ok <| String.intercalate "\n"
     ([ "define i32 @main() {"
      , "entry:"
      ] ++ bodyLines ++ [ "}" ])
@@ -1848,12 +1848,14 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
   let cloSupportBlocks := prog.closures.map (emitClosureSupport prog)
   let cloBlocks <- prog.closures.mapM (emitClosureFunction prog strTbl)
   let fnBlocks <- prog.functions.mapM (emitFunction prog strTbl)
-  let mainBlock : List String :=
+  let mainBlock : List String <-
     if includeMainWrapper then
       match prog.functions.find? (fun f => f.name == "main") with
-      | some mf => [emitMainWrapper prog mf]
-      | none => []
-    else []
+      | some mf => do
+        let w <- emitMainWrapper mf
+        .ok [w]
+      | none => .ok []
+    else .ok []
   let allBlocks :=
     [String.intercalate "\n" preamble]
     ++ dropBlocks

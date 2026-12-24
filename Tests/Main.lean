@@ -458,6 +458,16 @@ private def testZeroCostRepresentations : IO Unit := do
     | .error err => throw <| IO.userError s!"FAIL [bad_main_check]: {err}"
   expect "unsupported main wrapper traps with trap.main (not trap.ovf)"
     (containsSubstr llBm "call void @xylem_trap(ptr @.str.trap.main)")
+  let badRetMainProg : CoreProgram :=
+    { layer := .core, moduleName := "BadRetMain", exports := ["main"]
+    , adts := [], records := [], foreigns := []
+    , functions := [{ name := "main", params := [], retTy := .tuple [.int, .int]
+                    , body := .makeTuple [.intLit 1, .intLit 2] (.tuple [.int, .int]), isCompilerGenerated := false }]
+    , closures := [] }
+  expect "C4-S1-6: emitLlvmModule fails closed on non-printable main return type"
+    (match emitLlvmModule badRetMainProg true with | .error _ => true | .ok _ => false)
+  expect "C4-S1-8: helpText documents -o option on run subcommand"
+    (containsSubstr helpText "run <file1.xy> [...] [--c-shim f.c] [-o out]")
 
   -- 5. Deep S1 Batch S1-3 IR invariants (`C4-S1-1`, `C2-S1-2`, `C2-S1-5`)
   let srcBorrowMangle :=
@@ -1290,6 +1300,9 @@ private def testRejections : IO Unit := do
   assertReject "s1_seam_1_main_returns_linear_file"
     "shell module BadMain2 exposing (main)\nmain : Result Int File\nmain = File.openRead &\"/dev/null\"\n"
     "`main` cannot return a linear type"
+  assertReject "s1_c4_6_main_nonprintable_tuple"
+    "pure module BadMain3 exposing (main)\nmain : (Int, Int)\nmain = (1, 2)\n"
+    "not a printable entry-point type"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -2194,6 +2207,26 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
      "  let ch = Boundary.retSurrogate 0\n" ++
      "  in Console.printInt c (Char.toInt ch)\n")
     "xylem trap: invalid unicode scalar"
+
+  -- 4. Deep S1 Batch S1-4 CLI & Toolchain hardening (`C4-S1-5`, `C4-S1-7`):
+  --    (a) Empty `XYLEM_LLVM_BIN=""` must NOT match `/opt` directory; falls through cleanly.
+  --    (b) `xylem run` invoked from a non-root working directory still resolves `runtime/xylem_rt.c`.
+  let cwdNow <- IO.currentDir
+  let xylemBin := cwdNow / ".lake" / "build" / "bin" / "xylem"
+  if (<- xylemBin.pathExists) then
+    let tcEmptyEnv <- IO.Process.output
+      { cmd := xylemBin.toString, args := #["check-toolchain"], env := #[("XYLEM_LLVM_BIN", some "")] }
+    if tcEmptyEnv.exitCode != 0 || containsSubstr tcEmptyEnv.stdout "opt:   /opt " then
+      throw <| IO.userError s!"FAIL [s1_c4_5_empty_llvm_bin]: exit={tcEmptyEnv.exitCode} out=`{tcEmptyEnv.stdout}` err=`{tcEmptyEnv.stderr}`"
+    let subDir := cwdNow / "out" / "tmp" / "s1_c4_7_cwd"
+    IO.FS.createDirAll subDir
+    let subXy := subDir / "hello.xy"
+    let subBin := subDir / "hello_bin"
+    IO.FS.writeFile subXy "core module CwdTest exposing (main)\n\nmain : Int\nmain = 42\n"
+    let runSub <- IO.Process.output
+      { cmd := xylemBin.toString, args := #["run", subXy.toString, "-o", subBin.toString], cwd := some subDir }
+    if runSub.exitCode != 0 || runSub.stdout != "42\n" then
+      throw <| IO.userError s!"FAIL [s1_c4_7_run_from_subdir]: exit={runSub.exitCode} out=`{runSub.stdout}` err=`{runSub.stderr}`"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do

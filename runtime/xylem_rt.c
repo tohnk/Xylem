@@ -549,11 +549,13 @@ void *xylem_file_open_read(const XyString *path, int64_t *out_err) {
 int64_t xylem_file_write(void *fp_raw, const XyString *data) {
     FILE *fp = (FILE *)fp_raw;
     if (data->len > 0) {
+        errno = 0;
         size_t written = fwrite(data->data, 1, (size_t)data->len, fp);
         if (written != (size_t)data->len) {
             return (errno > 0) ? (int64_t)errno : 1;
         }
     }
+    errno = 0;
     if (fflush(fp) != 0) {
         return (errno > 0) ? (int64_t)errno : 1;
     }
@@ -581,12 +583,14 @@ XyString *xylem_file_read_all(void *fp_raw, int64_t *out_err) {
             buf = nb;
             cap = new_cap;
         }
+        errno = 0;
         size_t n = fread(buf + len, 1, (size_t)(cap - len), fp);
         len += (int64_t)n;
         if (n == 0) {
             if (ferror(fp)) {
+                int saved_errno = errno;
                 xylem_free(buf);
-                *out_err = (errno > 0) ? (int64_t)errno : 1;
+                *out_err = (saved_errno > 0) ? (int64_t)saved_errno : 1;
                 return NULL;
             }
             break;
@@ -610,8 +614,10 @@ int64_t xylem_file_close(void *fp_raw) {
     if (g_live_files < 0) {
         xylem_trap("double close of File detected");
     }
+    errno = 0;
     if (fclose(fp) != 0) {
-        return (errno != 0) ? (int64_t)errno : 1;
+        int saved_errno = errno;
+        return (saved_errno > 0) ? (int64_t)saved_errno : 1;
     }
     return 0;
 }

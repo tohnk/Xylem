@@ -82,19 +82,62 @@ def stripCanonPrefix (canon : String) : String :=
   | [_, rest] => rest
   | _ => canon
 
-/-- Substitute type parameter names in a `HolTy` (for instantiating polymorphic ADT fields). -/
-def substHolTyExport (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) : HolTy :=
-  match fuel with
-  | 0 => t
-  | fuel' + 1 =>
-    match t with
-    | .tvar n => match env.find? (fun (k, _) => k == n) with | some (_, ty) => ty | none => .tvar n
-    | .array e => .array (substHolTyExport fuel' env e)
-    | .arena e => .arena (substHolTyExport fuel' env e)
-    | .tuple es => .tuple (es.map (substHolTyExport fuel' env))
-    | .adt n args => .adt n (args.map (substHolTyExport fuel' env))
-    | .arrow a b => .arrow (substHolTyExport fuel' env a) (substHolTyExport fuel' env b)
-    | other => other
+/-- Canonical Xylem surface name for every pure `BuiltinOp` (`SEAM-S1-3`: avoids leaking
+    Lean `repr` strings and unifies direct calls with first-class builtin references). -/
+def BuiltinOp.holName : BuiltinOp -> String
+  | .intQuot => "Int.quot"
+  | .intRem => "Int.rem"
+  | .intCompare => "Int.compare"
+  | .boolCompare => "Bool.compare"
+  | .unitCompare => "Unit.compare"
+  | .byteFromInt => "Byte.fromInt"
+  | .byteToInt => "Byte.toInt"
+  | .byteAdd => "Byte.add"
+  | .byteSub => "Byte.sub"
+  | .byteCompare => "Byte.compare"
+  | .charFromInt => "Char.fromInt"
+  | .charToInt => "Char.toInt"
+  | .charCompare => "Char.compare"
+  | .floatAdd => "Float.add"
+  | .floatSub => "Float.sub"
+  | .floatMul => "Float.mul"
+  | .floatDiv => "Float.div"
+  | .floatNeg => "Float.neg"
+  | .floatAbs => "Float.abs"
+  | .floatSqrt => "Float.sqrt"
+  | .floatFromInt => "Float.fromInt"
+  | .floatLt => "Float.lt"
+  | .floatLe => "Float.le"
+  | .floatGt => "Float.gt"
+  | .floatGe => "Float.ge"
+  | .floatCompare => "Float.compare"
+  | .stringLength => "String.length"
+  | .stringByteAt => "String.byteAt"
+  | .stringAppend => "String.append"
+  | .stringFromInt => "String.fromInt"
+  | .stringCompare => "String.compare"
+  | .stringFromUtf8 => "String.fromUtf8"
+  | .arrayLength => "Array.length"
+  | .arrayGet => "Array.get"
+  | .arraySet => "Array.set"
+  | .arrayPush => "Array.push"
+  | .arraySwap => "Array.swap"
+  | .arrayAppend => "Array.append"
+  | .arenaNew => "Arena.new"
+  | .arenaAlloc => "Arena.alloc"
+  | .arenaGet => "Arena.get"
+  | .arenaLen => "Arena.len"
+  | .consolePrint => "Console.print"
+  | .consolePrintInt => "Console.printInt"
+  | .fileOpenWrite => "File.openWrite"
+  | .fileOpenRead => "File.openRead"
+  | .fileWrite => "File.write"
+  | .fileReadAll => "File.readAll"
+  | .fileClose => "File.close"
+
+/-- Fail-closed type-parameter substitution in `HolExport` (`C3-S1-7`). -/
+def substHolTyExport (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) : Except String HolTy :=
+  substHolTyChecked fuel env t
 
 /-- Translate an `InferTy` to a lifetime-erased `HolTy` (fail-closed on fuel exhaustion). -/
 def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
@@ -161,10 +204,17 @@ def paramTypeHypsFor (ps : List (String × HolTy)) : List HolTerm :=
     | .byte => some (HolTerm.inByte (.var pn .byte))
     | _ => none
 
+/-- Resolve the HOL constant name for a function `canonName`:
+    - Local functions in `tm.functions` use their dot-free `f.displayName`.
+    - Imported functions preserve their injective module qualification (`$ → .`, e.g. `ModA.foo`),
+      so imported functions NEVER collide with same-named local or sibling-module functions (`C3-S1-2`)! -/
 private def findFnDisplay (tm : TModule) (canonName : String) : String :=
   match tm.functions.find? (fun f => f.name == canonName) with
   | some f => f.displayName
-  | none => stripCanonPrefix canonName
+  | none =>
+    match canonName.splitOn "$" with
+    | [modPart, fnPart] => s!"{modPart}.{fnPart}"
+    | _ => canonName
 
 private def findAdtByDisplay (tm : TModule) (disp : String) : Option AdtInfo :=
   tm.adts.find? (fun a => a.displayName == disp)
@@ -219,7 +269,7 @@ private def extractFlatRecordPats (tm : TModule) (tname : String) (recArgs : Lis
     let tyMap := (rinfo.typeParams.map (fun id => s!"a{id}")).zip hRecArgs
     let entries <- rinfo.fields.mapM fun (fname, fty) => do
       let rawTy <- inferTyToHol 64 [] fty
-      let instTy := substHolTyExport 32 tyMap rawTy
+      let instTy <- substHolTyExport 64 tyMap rawTy
       match fieldPats.find? (fun (fn, _, _) => fn == fname) with
       | none => .ok (none, instTy)
       | some (_, _, .var vn _ _) => .ok (some vn, instTy)
@@ -358,7 +408,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
         .error s!"HOL export: shell IO builtin `{repr op}` cannot appear in HOL export"
       else do
         let hty <- inferTyToHol 64 tm.subst ty
-        .ok (.const (toString (repr op)) hty)
+        .ok (.const op.holName hty)
     | .derivedCompareRef tname _ ty _ => do
       let hty <- inferTyToHol 64 tm.subst ty
       .ok (.const s!"{stripCanonPrefix tname}.compare" hty)
@@ -592,7 +642,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
               let tyMap := (adtInfo.typeParams.map (fun id => s!"a{id}")).zip adtArgs
               let hArms <- adtInfo.ctors.mapM fun cdef => do
                 let rawFieldTys <- cdef.fieldTys.mapM (inferTyToHol 64 [])
-                let instFieldTys := rawFieldTys.map (substHolTyExport 32 tyMap)
+                let instFieldTys <- rawFieldTys.mapM (substHolTyExport 64 tyMap)
                 match ctorArms.find? (fun (cn, _, _) => cn == cdef.name) with
                 | some (_, subPats, arm) =>
                   if subPats.length != instFieldTys.length then
@@ -959,7 +1009,7 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
               let tyMap := (adtInfo.typeParams.map (fun id => s!"a{id}")).zip adtArgs
               let armVCs <- adtInfo.ctors.foldlM (fun acc cdef => do
                 let rawFieldTys <- cdef.fieldTys.mapM (inferTyToHol 64 [])
-                let instFieldTys := rawFieldTys.map (substHolTyExport 32 tyMap)
+                let instFieldTys <- rawFieldTys.mapM (substHolTyExport 64 tyMap)
                 match ctorArms.find? (fun (cn, _, _) => cn == cdef.name) with
                 | some (_, subPats, arm) =>
                   if subPats.length != instFieldTys.length then
@@ -1096,10 +1146,17 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
     For Layer 2 (`pure`), exports definitions soundly with zero mandatory VCs. -/
 def exportModuleToHol (tm : TModule) (preconds : List FnPrecond := []) :
     Except String HolModuleExport := do
-  -- Reject colliding ADT/record display names across local & imported types (fail-closed!).
+  -- Reject colliding ADT/record display names, constructor names, or local function names (fail-closed!).
   let allTypeDisplayNames := tm.adts.map AdtInfo.displayName ++ tm.records.map RecordInfo.displayName
+  let allCtorNames :=
+    (tm.adts.flatMap (fun a => a.ctors.map (·.name))) ++ tm.records.map RecordInfo.displayName
+  let allFnDisplayNames := tm.functions.map (·.displayName)
   if hasDupStrings allTypeDisplayNames then
     .error "HOL export: ambiguous colliding ADT/record display name across local and imported types"
+  else if hasDupStrings allCtorNames then
+    .error "HOL export: ambiguous colliding constructor/record name across local and imported types"
+  else if hasDupStrings allFnDisplayNames then
+    .error "HOL export: duplicate local function display name"
   else do
     let holAdts <- do
       let a <- tm.adts.mapM adtInfoToHol

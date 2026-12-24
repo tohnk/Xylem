@@ -84,6 +84,7 @@ private def skipBlockCmt (fuel : Nat) (depth : Nat) (line : Nat) : List Char -> 
 private def takeStrLit (cs : List Char) (acc : List Char) : Option (String × List Char) :=
   match cs with
   | '"' :: rest => some (String.ofList acc.reverse, rest)
+  | '\n' :: _ | '\r' :: _ => none
   | '\\' :: c :: rest =>
     match c with
     | 'n' => takeStrLit rest ('\n' :: acc)
@@ -190,30 +191,45 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
                 (true, fs, r3)
               else (false, "", r1)
             | _ => (false, "", r1)
+          let hasTrailingIdent (rem : List Char) : Bool :=
+            match rem with
+            | nc :: _ => isIdStart nc || isDig nc
+            | [] => false
           match r2 with
           | 'e' :: re | 'E' :: re =>
-            let (expSign, signStr, rAfterSign) :=
-              match re with
-              | '+' :: r' => (1, "+", r')
-              | '-' :: r' => (-1, "-", r')
-              | _ => (1, "", re)
-            match rAfterSign with
-            | d :: r' =>
-              if isDig d then
-                let (expStr, rFinal) := takeWhileChars isDig (d :: r') []
-                let raw := if hasDot then s!"{numStr}.{fracStr}e{signStr}{expStr}" else s!"{numStr}e{signStr}{expStr}"
-                match buildFloatLit numStr fracStr expSign expStr with
-                | some fv => go fuel' line rFinal (ITok.mk (.floatLit raw fv) line :: acc)
-                | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
-              else
-                .error { file := "<proof>", line := line, message := "expected exponent digits in float literal" }
-            | [] => .error { file := "<proof>", line := line, message := "expected exponent digits in float literal" }
+            if !hasDot then
+              .error { file := "<proof>", line := line, message := "float literal with exponent requires a decimal fractional part in proof" }
+            else
+              let (expSign, signStr, rAfterSign) :=
+                match re with
+                | '+' :: r' => (1, "+", r')
+                | '-' :: r' => (-1, "-", r')
+                | _ => (1, "", re)
+              match rAfterSign with
+              | d :: r' =>
+                if isDig d then
+                  let (expStr, rFinal) := takeWhileChars isDig (d :: r') []
+                  let raw := s!"{numStr}.{fracStr}e{signStr}{expStr}"
+                  if hasTrailingIdent rFinal then
+                    .error { file := "<proof>", line := line, message := s!"unexpected identifier character immediately following float literal `{raw}`" }
+                  else
+                    match buildFloatLit numStr fracStr expSign expStr with
+                    | some fv => go fuel' line rFinal (ITok.mk (.floatLit raw fv) line :: acc)
+                    | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
+                else
+                  .error { file := "<proof>", line := line, message := "expected exponent digits in float literal" }
+              | [] => .error { file := "<proof>", line := line, message := "expected exponent digits in float literal" }
           | _ =>
             if hasDot then
               let raw := s!"{numStr}.{fracStr}"
-              match buildFloatLit numStr fracStr 1 "" with
-              | some fv => go fuel' line r2 (ITok.mk (.floatLit raw fv) line :: acc)
-              | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
+              if hasTrailingIdent r2 then
+                .error { file := "<proof>", line := line, message := s!"unexpected identifier character immediately following float literal `{raw}`" }
+              else
+                match buildFloatLit numStr fracStr 1 "" with
+                | some fv => go fuel' line r2 (ITok.mk (.floatLit raw fv) line :: acc)
+                | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
+            else if hasTrailingIdent r1 then
+              .error { file := "<proof>", line := line, message := s!"unexpected identifier character immediately following integer literal `{numStr}`" }
             else
               go fuel' line r1 (ITok.mk (.intLit (Int.ofNat (numStr.toNat?.getD 0))) line :: acc)
         else if isIdStart c then
@@ -310,6 +326,11 @@ private def peekKw (kw : String) (st : IPState) : Bool :=
   | .ident s => s == kw
   | _ => false
 
+private def isIsarKeyword (s : String) : Bool :=
+  ["proof", "qed", "by", "fix", "assume", "have", "unfold", "cases", "case",
+   "induction", "show", "theorem", "obligation", "requires", "discharge_all",
+   "then", "else", "forall", "exists", "if"].contains s
+
 private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy × IPState) :=
   match fuel with
   | 0 => .error { file := st.file, line := st.peek.line, message := "type parser fuel exhausted" }
@@ -317,9 +338,23 @@ private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy �
     let parseAtomTy (s : IPState) : Except VerifyError (HolTy × IPState) :=
       match s.peek.kind with
       | .lParen => do
-        let (inner, s1) <- parseHolTy fuel' s.advance
-        let (_, s2) <- expectKind .rParen "`)`" s1
-        return (inner, s2)
+        let (first, s1) <- parseHolTy fuel' s.advance
+        if s1.peek.kind == .comma then
+          let rec parseTupleTail (tf : Nat) (cur : IPState) (acc : List HolTy) :
+              Except VerifyError (List HolTy × IPState) :=
+            match tf with
+            | 0 => .error { file := cur.file, line := cur.peek.line, message := "tuple type too large" }
+            | tf' + 1 =>
+              if cur.peek.kind == .comma then do
+                let (nextTy, c1) <- parseHolTy fuel' cur.advance
+                parseTupleTail tf' c1 (nextTy :: acc)
+              else .ok (acc.reverse, cur)
+          let (elems, s2) <- parseTupleTail 32 s1 [first]
+          let (_, s3) <- expectKind .rParen "`)`" s2
+          return (.tuple elems, s3)
+        else
+          let (_, s2) <- expectKind .rParen "`)`" s1
+          return (first, s2)
       | .ident "Int" => .ok (.int, s.advance)
       | .ident "Bool" => .ok (.bool, s.advance)
       | .ident "Byte" => .ok (.byte, s.advance)
@@ -335,7 +370,7 @@ private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy �
         return (.arena elem, s1)
       | .ident name =>
         if name.front.isUpper then
-          -- Collect zero or more type arguments in parens or uppercase names
+          -- Collect zero or more type arguments (parens, primitives, user ADTs, or lowercase type vars)
           let rec collectArgs (af : Nat) (cur : IPState) (acc : List HolTy) :
               Except VerifyError (List HolTy × IPState) :=
             match af with
@@ -343,17 +378,32 @@ private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy �
             | af' + 1 =>
               match cur.peek.kind with
               | .lParen => do
-                let (a, c1) <- parseHolTy fuel' cur.advance
-                let (_, c2) <- expectKind .rParen "`)`" c1
-                collectArgs af' c2 (a :: acc)
+                let (first, c1) <- parseHolTy fuel' cur.advance
+                if c1.peek.kind == .comma then
+                  let rec parseTup (tf : Nat) (ts : IPState) (tacc : List HolTy) :
+                      Except VerifyError (List HolTy × IPState) :=
+                    match tf with
+                    | 0 => .error { file := ts.file, line := ts.peek.line, message := "tuple type too large" }
+                    | tf' + 1 =>
+                      if ts.peek.kind == .comma then do
+                        let (nt, ts1) <- parseHolTy fuel' ts.advance
+                        parseTup tf' ts1 (nt :: tacc)
+                      else .ok (tacc.reverse, ts)
+                  let (es, c2) <- parseTup 32 c1 [first]
+                  let (_, c3) <- expectKind .rParen "`)`" c2
+                  collectArgs af' c3 (.tuple es :: acc)
+                else
+                  let (_, c2) <- expectKind .rParen "`)`" c1
+                  collectArgs af' c2 (first :: acc)
               | .ident argN =>
-                if argN == "Int" || argN == "Bool" || argN == "Byte" || argN == "Float" ||
-                   argN == "String" || argN == "Char" || argN == "Unit" then
-                  let aTy := match argN with
+                if isIsarKeyword argN then .ok (acc.reverse, cur)
+                else
+                  let aTy :=
+                    match argN with
                     | "Int" => HolTy.int | "Bool" => .bool | "Byte" => .byte
-                    | "Float" => .float | "String" => .string | "Char" => .char | _ => .unit
+                    | "Float" => .float | "String" => .string | "Char" => .char | "Unit" => .unit
+                    | _ => if argN.front.isUpper then .adt argN [] else .tvar argN
                   collectArgs af' cur.advance (aTy :: acc)
-                else .ok (acc.reverse, cur)
               | _ => .ok (acc.reverse, cur)
           do
             let (args, s1) <- collectArgs 8 s.advance []
@@ -382,6 +432,54 @@ private def parseBinders (fuel : Nat) (st : IPState) (acc : List (String × HolT
       parseBinders fuel' s4 ((vn, vt) :: acc)
     else
       .ok (acc.reverse, st)
+
+/-- Match a polymorphic constructor's field pattern type against an actual argument type,
+    binding ADT `typeParams` consistently (`C3-S1-5`). -/
+private def matchHolTyParam (fuel : Nat) (paramNames : List String) (pat actual : HolTy)
+    (env : List (String × HolTy)) : Option (List (String × HolTy)) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match pat with
+    | .tvar n =>
+      if paramNames.contains n then
+        match env.find? (fun (k, _) => k == n) with
+        | some (_, prev) => if prev == actual then some env else none
+        | none => some ((n, actual) :: env)
+      else if pat == actual then some env else none
+    | .array pe =>
+      match actual with | .array ae => matchHolTyParam fuel' paramNames pe ae env | _ => none
+    | .arena pe =>
+      match actual with | .arena ae => matchHolTyParam fuel' paramNames pe ae env | _ => none
+    | .tuple pes =>
+      match actual with
+      | .tuple aes =>
+        if pes.length != aes.length then none
+        else (pes.zip aes).foldlM (fun acc (p, a) => matchHolTyParam fuel' paramNames p a acc) env
+      | _ => none
+    | .adt pn pas =>
+      match actual with
+      | .adt an aas =>
+        if pn != an || pas.length != aas.length then none
+        else (pas.zip aas).foldlM (fun acc (p, a) => matchHolTyParam fuel' paramNames p a acc) env
+      | _ => none
+    | .arrow p1 p2 =>
+      match actual with
+      | .arrow a1 a2 => do
+        let e1 <- matchHolTyParam fuel' paramNames p1 a1 env
+        matchHolTyParam fuel' paramNames p2 a2 e1
+      | _ => none
+    | other => if other == actual then some env else none
+
+private def inferCtorAdtArgs (adt : HolAdtDef) (cdef : HolCtorDef) (cargs : List HolTerm) :
+    Option (List HolTy) := do
+  if cargs.length != cdef.fieldTys.length then none
+  else if adt.typeParams.isEmpty then some []
+  else do
+    let argTys <- cargs.mapM (holTermTy? 1024)
+    let env <- (cdef.fieldTys.zip argTys).foldlM
+      (fun acc (pt, aty) => matchHolTyParam 64 adt.typeParams pt aty acc) []
+    adt.typeParams.mapM (fun tp => (env.find? (fun (k, _) => k == tp)).map Prod.snd)
 
 private def lookupCtorInTheory (thy : HolTheory) (cname : String) : Option (HolAdtDef × HolCtorDef) :=
   thy.adts.findSome? fun a =>
@@ -441,9 +539,8 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
           return (e, s2)
         | .ident "True" => .ok (.boolLit true, s.advance)
         | .ident "False" => .ok (.boolLit false, s.advance)
-        | .ident "i64Min" => .ok (.intLit i64Min, s.advance)
-        | .ident "i64Max" => .ok (.intLit i64Max, s.advance)
         | .ident name =>
+          -- Resolve lexical binders, user definitions, and ADT constructors BEFORE built-ins & `i64Min`/`i64Max` (`C3-S1-3`)!
           match varEnv.find? (fun (k, _) => k == name) with
           | some (_, ty) => .ok (.var name ty, s.advance)
           | none =>
@@ -455,21 +552,35 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
               match lookupCtorInTheory thy name with
               | some (adt, cdef) =>
                 if cdef.fieldTys.isEmpty then
-                  .ok (.ctorApp adt.name cdef.name [] (.adt adt.name []), s.advance)
+                  if adt.typeParams.isEmpty then
+                    .ok (.ctorApp adt.name cdef.name [] (.adt adt.name []), s.advance)
+                  else
+                    .error { file := s.file, line := s.peek.line
+                           , message := s!"nullary polymorphic constructor `{name}` requires concrete type arguments" }
                 else
-                  let cTy := cdef.fieldTys.foldr (fun pt acc => .arrow pt acc) (.adt adt.name [])
+                  let cTy := cdef.fieldTys.foldr (fun pt acc => .arrow pt acc) (.adt adt.name (adt.typeParams.map .tvar))
                   .ok (.const name cTy, s.advance)
               | none =>
-                -- Built-in HOL predicate/function heads (explicit allowlist — reject unknown identifiers!)
-                let builtinHeads :=
-                  ["inI64", "inByte", "Byte.toInt", "isFinite", "Float.isFinite",
-                   "Float.le", "Float.lt", "Float.add", "Float.sub", "Float.mul", "Float.div",
-                   "Float.neg", "Float.abs", "Float.sqrt", "Float.fromInt",
-                   "Array.length", "Arena.len", "String.length"]
-                if builtinHeads.contains name then
-                  .ok (.const name (.tvar "_builtin"), s.advance)
+                if name == "i64Min" then .ok (.intLit i64Min, s.advance)
+                else if name == "i64Max" then .ok (.intLit i64Max, s.advance)
                 else
-                  .error { file := s.file, line := s.peek.line, message := s!"unknown identifier `{name}`" }
+                  -- Built-in HOL predicate/function heads (explicit allowlist — reject unknown identifiers!)
+                  let builtinHeads :=
+                    ["inI64", "inByte", "isFinite", "Float.isFinite",
+                     "Int.quot", "Int.rem", "Int.compare", "Bool.compare", "Unit.compare",
+                     "Byte.toInt", "Byte.fromInt", "Byte.add", "Byte.sub", "Byte.compare",
+                     "Char.fromInt", "Char.toInt", "Char.compare",
+                     "Float.le", "Float.lt", "Float.gt", "Float.ge", "Float.compare",
+                     "Float.add", "Float.sub", "Float.mul", "Float.div",
+                     "Float.neg", "Float.abs", "Float.sqrt", "Float.fromInt",
+                     "String.length", "String.byteAt", "String.append", "String.fromInt",
+                     "String.compare", "String.fromUtf8",
+                     "Array.length", "Array.get", "Array.set", "Array.push", "Array.swap", "Array.append",
+                     "Arena.new", "Arena.alloc", "Arena.get", "Arena.len"]
+                  if builtinHeads.contains name then
+                    .ok (.const name (.tvar "_builtin"), s.advance)
+                  else
+                    .error { file := s.file, line := s.peek.line, message := s!"unknown identifier `{name}`" }
         | _ => .error { file := s.file, line := s.peek.line, message := "expected HOL term" }
 
       let parseApp (s : IPState) : Except VerifyError (HolTerm × IPState) := do
@@ -488,34 +599,114 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
         | .const name (.tvar "_builtin"), [] =>
           .error { file := s.file, line := s.peek.line, message := s!"built-in HOL operator `{name}` requires arguments" }
         | _, [] => return (head, s2)
-        | .const "inI64" _, [a] => return (HolTerm.inI64 a, s2)
-        | .const "inByte" _, [a] => return (HolTerm.inByte a, s2)
-        | .const "Byte.toInt" _, [a] => return (HolTerm.byteToInt a, s2)
-        | .const "isFinite" _, [a] | .const "Float.isFinite" _, [a] => return (HolTerm.isFinite a, s2)
-        | .const "Float.le" _, [a, b] => return (HolTerm.floatLe a b, s2)
-        | .const "Float.lt" _, [a, b] => return (HolTerm.floatLt a b, s2)
-        | .const "Float.add" _, [a, b] => return (HolTerm.floatAdd a b, s2)
-        | .const "Float.sub" _, [a, b] => return (HolTerm.floatSub a b, s2)
-        | .const "Float.mul" _, [a, b] => return (HolTerm.floatMul a b, s2)
-        | .const "Float.div" _, [a, b] => return (HolTerm.floatDiv a b, s2)
-        | .const "Float.neg" _, [a] => return (HolTerm.floatNeg a, s2)
-        | .const "Float.abs" _, [a] => return (HolTerm.floatAbs a, s2)
-        | .const "Float.sqrt" _, [a] => return (HolTerm.floatSqrt a, s2)
-        | .const "Float.fromInt" _, [a] => return (HolTerm.floatFromInt a, s2)
-        | .const "Array.length" _, [a] =>
+        | .const "inI64" (.tvar "_builtin"), [a] => return (HolTerm.inI64 a, s2)
+        | .const "inByte" (.tvar "_builtin"), [a] => return (HolTerm.inByte a, s2)
+        | .const "Byte.toInt" (.tvar "_builtin"), [a] => return (HolTerm.byteToInt a, s2)
+        | .const "isFinite" (.tvar "_builtin"), [a] | .const "Float.isFinite" (.tvar "_builtin"), [a] => return (HolTerm.isFinite a, s2)
+        | .const "Float.le" (.tvar "_builtin"), [a, b] => return (HolTerm.floatLe a b, s2)
+        | .const "Float.lt" (.tvar "_builtin"), [a, b] => return (HolTerm.floatLt a b, s2)
+        | .const "Float.gt" (.tvar "_builtin"), [a, b] => return (HolTerm.floatLt b a, s2)
+        | .const "Float.ge" (.tvar "_builtin"), [a, b] => return (HolTerm.floatLe b a, s2)
+        | .const "Float.add" (.tvar "_builtin"), [a, b] => return (HolTerm.floatAdd a b, s2)
+        | .const "Float.sub" (.tvar "_builtin"), [a, b] => return (HolTerm.floatSub a b, s2)
+        | .const "Float.mul" (.tvar "_builtin"), [a, b] => return (HolTerm.floatMul a b, s2)
+        | .const "Float.div" (.tvar "_builtin"), [a, b] => return (HolTerm.floatDiv a b, s2)
+        | .const "Float.neg" (.tvar "_builtin"), [a] => return (HolTerm.floatNeg a, s2)
+        | .const "Float.abs" (.tvar "_builtin"), [a] => return (HolTerm.floatAbs a, s2)
+        | .const "Float.sqrt" (.tvar "_builtin"), [a] => return (HolTerm.floatSqrt a, s2)
+        | .const "Float.fromInt" (.tvar "_builtin"), [a] => return (HolTerm.floatFromInt a, s2)
+        | .const "Int.quot" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Int.quot" (.arrow .int (.arrow .int .int))) a) b, s2)
+        | .const "Int.rem" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Int.rem" (.arrow .int (.arrow .int .int))) a) b, s2)
+        | .const "Int.compare" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Int.compare" (.arrow .int (.arrow .int (.adt "Ordering" [])))) a) b, s2)
+        | .const "Bool.compare" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Bool.compare" (.arrow .bool (.arrow .bool (.adt "Ordering" [])))) a) b, s2)
+        | .const "Unit.compare" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Unit.compare" (.arrow .unit (.arrow .unit (.adt "Ordering" [])))) a) b, s2)
+        | .const "Byte.add" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Byte.add" (.arrow .byte (.arrow .byte .byte))) a) b, s2)
+        | .const "Byte.sub" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Byte.sub" (.arrow .byte (.arrow .byte .byte))) a) b, s2)
+        | .const "Byte.fromInt" (.tvar "_builtin"), [a] =>
+          return (.app (.const "Byte.fromInt" (.arrow .int (.adt "Maybe" [.byte]))) a, s2)
+        | .const "Byte.compare" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Byte.compare" (.arrow .byte (.arrow .byte (.adt "Ordering" [])))) a) b, s2)
+        | .const "Char.fromInt" (.tvar "_builtin"), [a] =>
+          return (.app (.const "Char.fromInt" (.arrow .int (.adt "Maybe" [.char]))) a, s2)
+        | .const "Char.toInt" (.tvar "_builtin"), [a] =>
+          return (.app (.const "Char.toInt" (.arrow .char .int)) a, s2)
+        | .const "Char.compare" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Char.compare" (.arrow .char (.arrow .char (.adt "Ordering" [])))) a) b, s2)
+        | .const "Float.compare" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "Float.compare" (.arrow .float (.arrow .float (.adt "Ordering" [])))) a) b, s2)
+        | .const "String.length" (.tvar "_builtin"), [a] => return (HolTerm.strLen a, s2)
+        | .const "String.byteAt" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "String.byteAt" (.arrow .string (.arrow .int .byte))) a) b, s2)
+        | .const "String.append" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "String.append" (.arrow .string (.arrow .string .string))) a) b, s2)
+        | .const "String.fromInt" (.tvar "_builtin"), [a] =>
+          return (.app (.const "String.fromInt" (.arrow .int .string)) a, s2)
+        | .const "String.compare" (.tvar "_builtin"), [a, b] =>
+          return (.app (.app (.const "String.compare" (.arrow .string (.arrow .string (.adt "Ordering" [])))) a) b, s2)
+        | .const "String.fromUtf8" (.tvar "_builtin"), [a] =>
+          return (.app (.const "String.fromUtf8" (.arrow (.array .byte) (.adt "Result" [.int, .string]))) a, s2)
+        | .const "Array.length" (.tvar "_builtin"), [a] =>
           match holTermTy? 1024 a with
           | some (.array ety) => return (HolTerm.arrLen ety a, s2)
           | _ => .error { file := s.file, line := s.peek.line, message := "`Array.length` expects an Array argument" }
-        | .const "Arena.len" _, [a] =>
+        | .const "Array.get" (.tvar "_builtin"), [a, i] =>
+          match holTermTy? 1024 a with
+          | some (.array ety) => return (.app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int ety))) a) i, s2)
+          | _ => .error { file := s.file, line := s.peek.line, message := "`Array.get` expects an Array argument" }
+        | .const "Array.set" (.tvar "_builtin"), [a, i, v] =>
+          match holTermTy? 1024 a with
+          | some (.array ety) =>
+            return (.app (.app (.app (.const "Array.set" (.arrow (.array ety) (.arrow .int (.arrow ety (.array ety))))) a) i) v, s2)
+          | _ => .error { file := s.file, line := s.peek.line, message := "`Array.set` expects an Array argument" }
+        | .const "Array.push" (.tvar "_builtin"), [a, v] =>
+          match holTermTy? 1024 a with
+          | some (.array ety) =>
+            return (.app (.app (.const "Array.push" (.arrow (.array ety) (.arrow ety (.array ety)))) a) v, s2)
+          | _ => .error { file := s.file, line := s.peek.line, message := "`Array.push` expects an Array argument" }
+        | .const "Array.swap" (.tvar "_builtin"), [a, i, j] =>
+          match holTermTy? 1024 a with
+          | some (.array ety) =>
+            return (.app (.app (.app (.const "Array.swap" (.arrow (.array ety) (.arrow .int (.arrow .int (.array ety))))) a) i) j, s2)
+          | _ => .error { file := s.file, line := s.peek.line, message := "`Array.swap` expects an Array argument" }
+        | .const "Array.append" (.tvar "_builtin"), [a, b] =>
+          match holTermTy? 1024 a with
+          | some (.array ety) =>
+            return (.app (.app (.const "Array.append" (.arrow (.array ety) (.arrow (.array ety) (.array ety)))) a) b, s2)
+          | _ => .error { file := s.file, line := s.peek.line, message := "`Array.append` expects an Array argument" }
+        | .const "Arena.len" (.tvar "_builtin"), [a] =>
           match holTermTy? 1024 a with
           | some (.arena ety) => return (HolTerm.arnLen ety a, s2)
           | _ => .error { file := s.file, line := s.peek.line, message := "`Arena.len` expects an Arena argument" }
-        | .const "String.length" _, [a] => return (HolTerm.strLen a, s2)
+        | .const "Arena.get" (.tvar "_builtin"), [a, i] =>
+          match holTermTy? 1024 a with
+          | some (.arena ety) => return (.app (.app (.const "Arena.get" (.arrow (.arena ety) (.arrow .int ety))) a) i, s2)
+          | _ => .error { file := s.file, line := s.peek.line, message := "`Arena.get` expects an Arena argument" }
+        | .const "Arena.alloc" (.tvar "_builtin"), [a, v] =>
+          match holTermTy? 1024 a with
+          | some (.arena ety) =>
+            return (.app (.app (.const "Arena.alloc" (.arrow (.arena ety) (.arrow ety (.tuple [.arena ety, .int])))) a) v, s2)
+          | _ => .error { file := s.file, line := s.peek.line, message := "`Arena.alloc` expects an Arena argument" }
         | .const name (.tvar "_builtin"), _ =>
           .error { file := s.file, line := s.peek.line, message := s!"wrong arity for built-in HOL operator `{name}`" }
         | .const cname _, cargs =>
           match lookupCtorInTheory thy cname with
-          | some (adt, _) => return (.ctorApp adt.name cname cargs (.adt adt.name []), s2)
+          | some (adt, cdef) =>
+            if cargs.length != cdef.fieldTys.length then
+              .error { file := s.file, line := s.peek.line
+                     , message := s!"constructor `{cname}` expects {cdef.fieldTys.length} argument(s), got {cargs.length}" }
+            else
+              match inferCtorAdtArgs adt cdef cargs with
+              | some adtArgs => return (.ctorApp adt.name cname cargs (.adt adt.name adtArgs), s2)
+              | none =>
+                .error { file := s.file, line := s.peek.line
+                       , message := s!"cannot infer polymorphic type arguments for constructor `{cname}`" }
           | none => return (HolTerm.mkAppChain head cargs, s2)
         | _, _ => return (HolTerm.mkAppChain head args, s2)
 
@@ -947,7 +1138,10 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
     isar.decls.foldlM (fun (acc : List FnPrecond) d =>
       match d with
       | .requiresDecl fnName params prop ln =>
-        if fnName == "main" then
+        if tm.layer != .core then
+          .error { file := proofFile, line := ln
+                 , message := "`requires` preconditions are only supported on Layer 1 `core` modules (where caller precondition VCs are enforced)" }
+        else if fnName == "main" then
           .error { file := proofFile, line := ln, message := "entry point `main` cannot carry an unproved `requires` precondition" }
         else if acc.any (fun p => p.fnName == fnName) then
           .error { file := proofFile, line := ln, message := s!"duplicate `requires` declaration for function `{fnName}`" }

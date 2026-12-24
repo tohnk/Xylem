@@ -243,61 +243,65 @@ theorem exportModuleToHol_obligations_closed (tm : TModule) (preconds : List FnP
   split at hOk
   · cases hOk
   · split at hOk
-    · simp at hOk
+    · cases hOk
     · split at hOk
-      · simp at hOk
+      · cases hOk
       · split at hOk
         · simp at hOk
         · split at hOk
-          · simp only [Except.ok.injEq] at hOk
-            subst hOk
-            intro _ h; cases h
+          · simp at hOk
           · split at hOk
             · simp at hOk
-            · rename_i _ _ _ _ _ _ _ _ _ obls hObls
-              simp only [Except.ok.injEq] at hOk
-              subst hOk
-              refine foldlM_except_all _ (fun vc => freeVarNamesChecked 1024 vc.goal = .ok [])
-                ?_ tm.functions [] obls (by intro _ h; cases h) hObls
-              intro acc f acc' hAcc hStep
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
-              all_goals
-                rename_i numbered hNum
-                simp only [Except.ok.injEq] at hStep
-                subst hStep
-                have hNumClosed :
-                    ∀ vc ∈ numbered, freeVarNamesChecked 1024 vc.goal = .ok [] := by
-                  refine mapM_except_all _ (fun vc => freeVarNamesChecked 1024 vc.goal = .ok [])
-                    ?_ _ numbered hNum
-                  intro pair vc hItem
-                  try simp only [bind, Except.bind] at hItem
-                  split at hItem
-                  · cases hItem
-                  · rename_i strayFvs hFvs
-                    split at hItem
-                    · cases hItem
-                    · rename_i hNotNonEmpty
-                      simp only [Except.ok.injEq] at hItem
-                      subst hItem
-                      have hEmpty : strayFvs = [] := by
-                        cases strayFvs with
-                        | nil => rfl
-                        | cons _ _ => simp at hNotNonEmpty
-                      simpa [hEmpty] using hFvs
-                intro vc hMem
-                rcases List.mem_append.mp hMem with hLeft | hRight
-                · exact hAcc vc hLeft
-                · exact hNumClosed vc hRight
+            · split at hOk
+              · simp only [Except.ok.injEq] at hOk
+                subst hOk
+                intro _ h; cases h
+              · split at hOk
+                · simp at hOk
+                · rename_i _ _ _ _ _ _ _ _ _ obls hObls
+                  simp only [Except.ok.injEq] at hOk
+                  subst hOk
+                  refine foldlM_except_all _ (fun vc => freeVarNamesChecked 1024 vc.goal = .ok [])
+                    ?_ tm.functions [] obls (by intro _ h; cases h) hObls
+                  intro acc f acc' hAcc hStep
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals try (split at hStep <;> first | (simp at hStep; done) | skip)
+                  all_goals
+                    rename_i numbered hNum
+                    simp only [Except.ok.injEq] at hStep
+                    subst hStep
+                    have hNumClosed :
+                        ∀ vc ∈ numbered, freeVarNamesChecked 1024 vc.goal = .ok [] := by
+                      refine mapM_except_all _ (fun vc => freeVarNamesChecked 1024 vc.goal = .ok [])
+                        ?_ _ numbered hNum
+                      intro pair vc hItem
+                      try simp only [bind, Except.bind] at hItem
+                      split at hItem
+                      · cases hItem
+                      · rename_i strayFvs hFvs
+                        split at hItem
+                        · cases hItem
+                        · rename_i hNotNonEmpty
+                          simp only [Except.ok.injEq] at hItem
+                          subst hItem
+                          have hEmpty : strayFvs = [] := by
+                            cases strayFvs with
+                            | nil => rfl
+                            | cons _ _ => simp at hNotNonEmpty
+                          simpa [hEmpty] using hFvs
+                    intro vc hMem
+                    rcases List.mem_append.mp hMem with hLeft | hRight
+                    · exact hAcc vc hLeft
+                    · exact hNumClosed vc hRight
 
 /-- Layer 2 (`pure`) modules export with zero mandatory obligations. -/
 theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : List FnPrecond)
@@ -315,14 +319,18 @@ theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : Lis
   split at hOk
   · cases hOk
   · split at hOk
-    · simp at hOk
+    · cases hOk
     · split at hOk
-      · simp at hOk
+      · cases hOk
       · split at hOk
         · simp at hOk
-        · simp only [Except.ok.injEq] at hOk
-          subst hOk
-          rfl
+        · split at hOk
+          · simp at hOk
+          · split at hOk
+            · simp at hOk
+            · simp only [Except.ok.injEq] at hOk
+              subst hOk
+              rfl
 
 /-! ### 5. Semantic Soundness of `BuiltinOp.canTrap` Against `Eval.lean` -/
 

@@ -2430,6 +2430,87 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "proof FloatExpMod\ntheorem huge : Float.isFinite 1.0e999999999999999999 by arith\n"
     "not finite"
 
+  -- R32 (Deep S1 C3-S1-1..10, SEAM-S1-2..3, C2-S1-7):
+  -- C3-S1-1: uninhabited ADT induction rejected in HolKernel / Isar
+  assertVerifyReject "s1_c3_1_reject_uninhabited_loop_induction"
+    "core module LoopMod exposing (Loop(..))\n\ndata Loop = Mk Loop\n"
+    ("proof LoopMod\n" ++
+     "theorem bogus : forall (x : Loop). False\n" ++
+     "proof\n" ++
+     "  induction x\n" ++
+     "    case Mk (y : Loop) =>\n" ++
+     "      by arith\n" ++
+     "qed\n")
+    "not provably inhabited"
+  -- C3-S1-2 Counterexample A: local `foo` must NEVER collide with imported `ModA.foo`
+  let modAFoo := "pure module ModA exposing (foo)\n\nfoo : Int -> Int\nfoo x = x + 1\n"
+  let modBFoo := "pure module ModB exposing (foo, bar)\nimport ModA\n\nfoo : Int -> Int\nfoo _x = 0\n\nbar : Int -> Int\nbar x = ModA.foo x\n"
+  match verifyModulesWithProof [("ModA.xy", modAFoo), ("ModB.xy", modBFoo)] "ModB.hol"
+      "proof ModB\ntheorem bogus : bar 5 = 0 by simp [bar, foo]\n" with
+  | .ok _ => throw <| IO.userError "FAIL [s1_c3_2_local_vs_imported_fn]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e "arith failed to discharge goal" then
+      throw <| IO.userError s!"FAIL [s1_c3_2_local_vs_imported_fn]: unexpected error: {e}"
+  -- C3-S1-2 Counterexample B: `ModA.helper` vs `ModC.helper` must stay distinct
+  let modAHelp := "pure module ModA exposing (helper)\n\nhelper : Int -> Int\nhelper _x = 1\n"
+  let modCHelp := "pure module ModC exposing (helper)\n\nhelper : Int -> Int\nhelper _x = 0\n"
+  let modBDiff := "pure module ModB exposing (diff)\nimport ModA\nimport ModC\n\ndiff : Int -> Int\ndiff x = ModA.helper x - ModC.helper x\n"
+  match verifyModulesWithProof [("ModA.xy", modAHelp), ("ModC.xy", modCHelp), ("ModB.xy", modBDiff)] "ModB.hol"
+      "proof ModB\ntheorem bogus : forall (x : Int). diff x = 0 by simp [diff]\n" with
+  | .ok _ => throw <| IO.userError "FAIL [s1_c3_2_two_imported_fns]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e "arith failed to discharge goal" then
+      throw <| IO.userError s!"FAIL [s1_c3_2_two_imported_fns]: unexpected error: {e}"
+  -- C3-S1-3: user binder `i64Min` and user function `inI64` must NOT be hijacked
+  assertVerifyOk "s1_c3_3_user_inI64_and_i64Min_not_hijacked"
+    "core module HijackMod exposing (i64Min, inI64)\n\ni64Min : Int\ni64Min = 0\n\ninI64 : Int -> Bool\ninI64 _x = False\n"
+    ("proof HijackMod\n" ++
+     "theorem t_min : i64Min = 0 by simp [i64Min]\n" ++
+     "theorem t_fn : inI64 5 = False by simp [inI64]\n" ++
+     "theorem t_var : forall (i64Min : Int). i64Min = i64Min by arith\n")
+    0 3
+  -- C3-S1-4: raw newline in string, `1e2` without dot, and `123abc` rejected in Isar lexer
+  assertVerifyReject "s1_c3_4_isar_raw_newline_in_str"
+    floatIdXy "proof FloatExpMod\ntheorem t : \"a\nb\" = \"a\" by refl\n" "unterminated string literal"
+  assertVerifyReject "s1_c3_4_isar_sci_without_dot"
+    floatIdXy "proof FloatExpMod\ntheorem t : Float.isFinite 1e2 by arith\n" "requires a decimal fractional part"
+  assertVerifyReject "s1_c3_4_isar_int_word_boundary"
+    floatIdXy "proof FloatExpMod\ntheorem t : 123abc = 123 by refl\n" "immediately following integer literal"
+  -- C3-S1-5 & C3-S1-10: polymorphic `Just 1`, tuple type, and `Int.quot` work; colliding ctors rejected
+  assertVerifyOk "s1_c3_5_10_poly_ctor_tuple_and_quot"
+    "core module PolyHol exposing (wrap, fstPair)\n\nwrap : Int -> Maybe Int\nwrap x = Just x\n\nfstPair : (Int, Int) -> Int\nfstPair p = let (a, _b) = p in a\n"
+    ("proof PolyHol\n" ++
+     "theorem t_just : wrap 7 = Just 7 by simp [wrap]\n" ++
+     "theorem t_pair : forall (p : (Int, Int)). fstPair p = fstPair p by arith\n" ++
+     "theorem t_quot : Int.quot 6 2 = Int.quot 6 2 by refl\n")
+    0 3
+  -- C3-S1-9: `requires` on Layer 2 `pure` module rejected fail-closed
+  assertVerifyReject "s1_c3_9_reject_requires_on_pure"
+    "pure module PureReq exposing (f)\n\nf : Int -> Int\nf x = x\n"
+    "proof PureReq\nrequires f (x : Int) : False\n"
+    "only supported on Layer 1 `core` modules"
+  -- C2-S1-7: `proof\tMod`, `proof{-c-}Mod`, `proof\nMod` route cleanly in multi-module verify
+  let rModA := "core module RModA exposing (a)\na : Int\na = 1\n"
+  let rModB := "pure module RModB exposing (b)\nimport RModA\nb : Int\nb = RModA.a\n"
+  for (lbl, hdr) in [("tab", "proof\tRModA\n"), ("blk", "proof{-c-}RModA\n"), ("nl", "proof\nRModA\n")] do
+    match verifyModulesWithProof [("RModA.xy", rModA), ("RModB.xy", rModB)] "RModA.hol"
+        (hdr ++ "theorem ok : a = 1 by simp [a]\n") with
+    | .ok _ => pure ()
+    | .error e => throw <| IO.userError s!"FAIL [s1_c2_7_header_{lbl}]: {e}"
+  -- SEAM-S1-2: `exportModulesToHol` refuses to silently drop upstream `core` VCs
+  match exportModulesToHol [("RModA.xy", rModA), ("RModB.xy", rModB)] with
+  | .ok _ => throw <| IO.userError "FAIL [s1_seam_2_export_omits_core]: expected rejection, got ok"
+  | .error e =>
+    if !containsSubstr e.message "cannot silently omit upstream Layer 1 `core`" then
+      throw <| IO.userError s!"FAIL [s1_seam_2_export_omits_core]: unexpected error: {e.message}"
+  -- SEAM-S1-3: `HolExport` emits canonical builtin names (never Lean `Xylem.Core.BuiltinOp.*`)
+  match exportModulesToHol [("CmpHol.xy", "pure module CmpHol exposing (f)\nf : Float -> Float -> Ordering\nf a b = Float.compare a b\n")] with
+  | .error e => throw <| IO.userError s!"FAIL [s1_seam_3_hol_builtin_name]: {e.message}"
+  | .ok exp =>
+    let rendered := exp.render
+    if containsSubstr rendered "BuiltinOp." || !containsSubstr rendered "Float.compare" then
+      throw <| IO.userError s!"FAIL [s1_seam_3_hol_builtin_name]: bad rendered builtin name:\n{rendered}"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations

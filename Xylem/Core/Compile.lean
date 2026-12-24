@@ -100,53 +100,83 @@ def compileModulesToCore (sources : List (String × String)) : Except CompileErr
 def compileToCore (source : String) : Except CompileError CoreProgram :=
   compileModulesToCore [("<input>", source)]
 
-/-- Export the target (last / entry) module of `sources` to its HOL theory + automatic VCs. -/
+/-- Export the target (last / entry) module of `sources` to its HOL theory + automatic VCs.
+    Fails closed if non-target upstream Layer 1 `core` modules would have their mandatory VCs
+    silently omitted (`SEAM-S1-2`). -/
 def exportModulesToHol (sources : List (String × String)) : Except CompileError HolModuleExport := do
   let orderedTMods <- typeCheckModules sources
   match orderedTMods.getLast? with
   | none =>
     throw { file := "<input>", span := Span.point { offset := 0, line := 1, col := 1 }, message := "no modules to export to HOL" }
   | some tm =>
+    let upstreamCore := orderedTMods.dropLast.filter (fun m => m.layer == .core)
+    if !upstreamCore.isEmpty then
+      let names := String.intercalate ", " (upstreamCore.map (·.name))
+      throw { file := tm.file, span := Span.point { offset := 0, line := 1, col := 1 }
+            , message := s!"HOL export: multi-module export cannot silently omit upstream Layer 1 `core` module(s) ({names}); export each `core` module explicitly" }
     match exportModuleToHol tm [] with
     | .ok exp => return exp
     | .error msg =>
       throw { file := tm.file, span := Span.point { offset := 0, line := 1, col := 1 }, message := msg }
 
 private def stripProofComments (src : String) : String :=
-  let rec go (fuel : Nat) (depth : Nat) (cs : List Char) (acc : List Char) : List Char :=
+  let rec go (fuel : Nat) (depth : Nat) (inStr : Bool) (cs : List Char) (acc : List Char) : List Char :=
     match fuel with
     | 0 => acc.reverse
     | fuel' + 1 =>
       match cs with
       | [] => acc.reverse
-      | '{' :: '-' :: rest => go fuel' (depth + 1) rest acc
+      | '\\' :: c :: rest =>
+        if depth == 0 && inStr then go fuel' 0 true rest (c :: '\\' :: acc)
+        else if depth == 0 then go fuel' 0 false (c :: rest) ('\\' :: acc)
+        else go fuel' depth false (c :: rest) acc
+      | '"' :: rest =>
+        if depth == 0 then go fuel' 0 (!inStr) rest ('"' :: acc)
+        else go fuel' depth false rest acc
+      | '{' :: '-' :: rest =>
+        if !inStr then go fuel' (depth + 1) false rest acc
+        else go fuel' 0 true ('-' :: rest) ('{' :: acc)
       | '-' :: '}' :: rest =>
-        if depth > 0 then go fuel' (depth - 1) rest acc
-        else go fuel' 0 rest ('}' :: '-' :: acc)
+        if !inStr && depth > 0 then
+          -- Emit a separating space on block-comment close so `proof{-c-}Math` never glues tokens (`C2-S1-7`)!
+          let acc' := if depth == 1 then ' ' :: acc else acc
+          go fuel' (depth - 1) false rest acc'
+        else if depth == 0 then go fuel' 0 inStr ('}' :: rest) ('-' :: acc)
+        else go fuel' depth false ('}' :: rest) acc
       | '-' :: '-' :: rest =>
-        if depth == 0 then
+        if depth == 0 && !inStr then
           let rec skipLine : List Char -> List Char
             | [] => []
             | '\n' :: r => '\n' :: r
             | _ :: r => skipLine r
-          go fuel' 0 (skipLine rest) acc
-        else go fuel' depth rest acc
+          go fuel' 0 false (skipLine rest) (' ' :: acc)
+        else if depth == 0 then go fuel' 0 true ('-' :: rest) ('-' :: acc)
+        else go fuel' depth false rest acc
       | c :: rest =>
-        if depth == 0 then go fuel' 0 rest (c :: acc)
-        else go fuel' depth rest (if c == '\n' then '\n' :: acc else acc)
+        if depth == 0 then go fuel' 0 inStr rest (c :: acc)
+        else go fuel' depth false rest (if c == '\n' then '\n' :: acc else acc)
   let cs := src.toList
-  String.ofList (go (cs.length + 1) 0 cs [])
+  String.ofList (go (cs.length + 1) 0 false cs [])
+
+private def splitAsciiWhitespace (s : String) : List String :=
+  let rec go (cs : List Char) (cur : List Char) (acc : List String) : List String :=
+    match cs with
+    | [] =>
+      let acc' := if cur.isEmpty then acc else String.ofList cur.reverse :: acc
+      acc'.reverse
+    | c :: rest =>
+      if c == ' ' || c == '\t' || c == '\r' || c == '\n' then
+        let acc' := if cur.isEmpty then acc else String.ofList cur.reverse :: acc
+        go rest [] acc'
+      else
+        go rest (c :: cur) acc
+  go s.toList [] []
 
 private def extractProofHeaderName (proofSrc : String) : Option String :=
   let cleaned := stripProofComments proofSrc
-  let lines := cleaned.splitOn "\n"
-  lines.findSome? fun ln =>
-    let trimmed := ln.trimAscii.toString
-    if trimmed.isEmpty then none
-    else
-      match (trimmed.splitOn " ").filter (fun s => !s.isEmpty) with
-      | "proof" :: modName :: _ => some modName
-      | _ => none
+  match splitAsciiWhitespace cleaned with
+  | "proof" :: modName :: _ => some modName
+  | _ => none
 
 /-- Full Layer 1 (`core`) / optional Layer 2 (`pure`) formal verification pipeline:
     parse → 4-layer DAG → typecheck → ownership → totality → LCF HOL / Isar proof check. -/

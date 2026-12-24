@@ -347,18 +347,58 @@ def HolTheory.findAdt (thy : HolTheory) (name : String) : Option HolAdtDef :=
 def HolTheory.findDef (thy : HolTheory) (name : String) : Option HolFnDef :=
   thy.defs.find? (fun d => d.name == name)
 
-private def substHolTy (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) : HolTy :=
+/-- Fail-closed `HolTy` type-parameter substitution: returns `.error` on fuel exhaustion (`C3-S1-7`). -/
+def substHolTyChecked (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) : Except String HolTy :=
   match fuel with
-  | 0 => t
+  | 0 => .error "HOL kernel: type substitution depth exceeded"
   | fuel' + 1 =>
     match t with
-    | .tvar n => match env.find? (fun (k, _) => k == n) with | some (_, ty) => ty | none => .tvar n
-    | .array e => .array (substHolTy fuel' env e)
-    | .arena e => .arena (substHolTy fuel' env e)
-    | .tuple es => .tuple (es.map (substHolTy fuel' env))
-    | .adt n args => .adt n (args.map (substHolTy fuel' env))
-    | .arrow a b => .arrow (substHolTy fuel' env a) (substHolTy fuel' env b)
-    | other => other
+    | .tvar n => match env.find? (fun (k, _) => k == n) with | some (_, ty) => .ok ty | none => .ok (.tvar n)
+    | .array e => do .ok (.array (<- substHolTyChecked fuel' env e))
+    | .arena e => do .ok (.arena (<- substHolTyChecked fuel' env e))
+    | .tuple es => do .ok (.tuple (<- es.mapM (substHolTyChecked fuel' env)))
+    | .adt n args => do .ok (.adt n (<- args.mapM (substHolTyChecked fuel' env)))
+    | .arrow a b => do .ok (.arrow (<- substHolTyChecked fuel' env a) (<- substHolTyChecked fuel' env b))
+    | other => .ok other
+
+/-- Decide whether `ty` is provably inhabited given known parametrically-inhabited ADT names `inhab`
+    (`C3-S1-1`: prevents `adtInduction` + `forallElim` from deriving `[] ⊢ False` on uninhabited ADTs
+    such as `data Loop = Mk Loop` or mutual base-less cycles!). -/
+def holTyInhabitedUnder (fuel : Nat) (thy : HolTheory) (inhab : List String) (ty : HolTy) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    match ty with
+    | .int | .byte | .float | .bool | .char | .string | .unit | .tvar _ => true
+    | .array _ | .arena _ => true
+    | .tuple es => es.all (holTyInhabitedUnder fuel' thy inhab)
+    | .arrow _ b => holTyInhabitedUnder fuel' thy inhab b
+    | .adt name args =>
+      inhab.contains name &&
+      ((match thy.findAdt name with
+        | some ad => ad.ctors.any (fun c => c.fieldTys.isEmpty)
+        | none => false) ||
+       args.all (holTyInhabitedUnder fuel' thy inhab))
+
+/-- Least fixed point of ADT names in `thy` that have at least one well-founded base inhabitant. -/
+def inhabitedAdtNames (thy : HolTheory) : List String :=
+  let rec go (steps : Nat) (inhab : List String) : List String :=
+    match steps with
+    | 0 => inhab
+    | s' + 1 =>
+      let newly := thy.adts.filterMap fun a =>
+        if !inhab.contains a.name &&
+           a.ctors.any (fun c => c.fieldTys.all (holTyInhabitedUnder 64 thy inhab)) then
+          some a.name
+        else none
+      if newly.isEmpty then inhab
+      else go s' (newly ++ inhab)
+  go (thy.adts.length + 1) []
+
+/-- True iff concrete ADT instantiation `adtName adtArgs` is provably inhabited in `thy`. -/
+def adtIsInhabited (thy : HolTheory) (adtName : String) (adtArgs : List HolTy) : Bool :=
+  let inhab := inhabitedAdtNames thy
+  holTyInhabitedUnder 64 thy inhab (.adt adtName adtArgs)
 
 private def hasDupNames (xs : List String) : Bool :=
   let rec go (seen : List String) : List String -> Bool
@@ -737,9 +777,9 @@ def holTermTyInChecked (fuel : Nat) (thy? : Option HolTheory) (t : HolTerm) :
               else
                 match adtDef.ctors.find? (fun c => c.name == cname) with
                 | none => .error s!"HOL kernel: unknown constructor `{cname}` on ADT `{adtName}`"
-                | some cdef =>
+                | some cdef => do
                   let tyEnv := adtDef.typeParams.zip targs
-                  let instFields := cdef.fieldTys.map (substHolTy 32 tyEnv)
+                  let instFields <- cdef.fieldTys.mapM (substHolTyChecked 64 tyEnv)
                   if argTys.length != instFields.length ||
                      !(argTys.zip instFields).all (fun (a, b) => a == b) then
                     .error s!"HOL kernel: constructor `{cname}` argument types do not match ADT `{adtName}`"
@@ -776,13 +816,15 @@ def holTermTyInChecked (fuel : Nat) (thy? : Option HolTheory) (t : HolTerm) :
               | .adt tn targs =>
                 if tn != adtName || targs.length != adtDef.typeParams.length then
                   .error s!"HOL kernel: `matchCtor` scrutinee type does not match ADT `{adtName}`"
+                else if arms.length != adtDef.ctors.length then
+                  .error s!"HOL kernel: `matchCtor` on `{adtName}` has {arms.length} arm(s), expected {adtDef.ctors.length}"
                 else do
                   let tyEnv := adtDef.typeParams.zip targs
                   for cdef in adtDef.ctors do
                     match arms.find? (fun (cn, _, _) => cn == cdef.name) with
                     | none => throw s!"HOL kernel: non-exhaustive `matchCtor` on `{adtName}` (missing `{cdef.name}`)"
                     | some (_, ps, _) =>
-                      let instFields := cdef.fieldTys.map (substHolTy 32 tyEnv)
+                      let instFields <- cdef.fieldTys.mapM (substHolTyChecked 64 tyEnv)
                       if ps.length != instFields.length ||
                          !(ps.zip instFields).all (fun ((_, pt), ft) => pt == ft) then
                         throw s!"HOL kernel: `matchCtor` arm `{cdef.name}` binder types mismatch ADT `{adtName}`"
@@ -1376,6 +1418,8 @@ def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
     let adtTy := HolTy.adt adtName adtArgs
     if !adtIsStrictlyPositive thy adtName adtDef then
       .error s!"Thm.adtInduction: ADT `{adtName}` is not strictly positive"
+    else if !adtIsInhabited thy adtName adtArgs then
+      .error s!"Thm.adtInduction: ADT `{adtName}` is not provably inhabited"
     else if adtArgs.length != adtDef.typeParams.length then
       .error s!"Thm.adtInduction: ADT `{adtName}` expects {adtDef.typeParams.length} type arg(s), got {adtArgs.length}"
     else if hasDupNames (branches.map (fun (cn, _, _) => cn)) then
@@ -1385,6 +1429,10 @@ def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
       if gTy != .bool then
         .error "Thm.adtInduction: induction goal must have type Bool"
       else do
+        for oh in outerHyps do
+          let ohTy <- holTermWellTyped (some thy) oh
+          if ohTy != .bool then
+            throw s!"Thm.adtInduction: outer hypothesis `{oh.render}` must have type Bool"
         let goalFvTypes <- freeVarTypesChecked 1024 goal
         match goalFvTypes.find? (fun (k, _) => k == varName) with
         | some (_, vt) =>
@@ -1401,7 +1449,7 @@ def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
           match branches.find? (fun (cn, _, _) => cn == cdef.name) with
           | none => throw s!"Thm.adtInduction: missing induction branch for constructor `{cdef.name}`"
           | some (_, argVars, brThm) =>
-            let instFieldTys := cdef.fieldTys.map (substHolTy 32 tyEnv)
+            let instFieldTys <- cdef.fieldTys.mapM (substHolTyChecked 64 tyEnv)
             let argNames := argVars.map Prod.fst
             if argVars.length != instFieldTys.length then
               throw s!"Thm.adtInduction: branch `{cdef.name}` expects {instFieldTys.length} field(s), got {argVars.length}"

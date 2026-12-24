@@ -1036,4 +1036,69 @@ theorem vc_array_get_no_trap {es : List Val} {idx : Int}
   simp only [evalBinary, hCond, Bool.false_eq_true, ↓reduceIte]
   rw [List.getElem?_eq_getElem hNatLt]
 
+/-! ### Deep S1 Soundness Regression Proofs (`C3-S1-1`, `C3-S1-6`, `C3-S1-7`, `C3-S1-8`) -/
+
+/-- **Discriminating Soundness Proof (`C3-S1-1`):** `Thm.adtInduction` rejects uninhabited
+    `data Loop = Mk Loop` (preventing `adtInduction` + `forallElim` from deriving `[] ⊢ False`). -/
+theorem adtInduction_rejects_uninhabited_loop :
+    let loopDef : HolAdtDef :=
+      { name := "Loop", typeParams := [], ctors := [{ name := "Mk", fieldTys := [.adt "Loop" []] }] }
+    let thy : HolTheory := { adts := [loopDef], defs := [] }
+    match Thm.assume (.boolLit false) with
+    | .ok brThm =>
+      ∃ msg, Thm.adtInduction thy "Loop" [] "x" (.boolLit false) []
+        [("Mk", [("y", .adt "Loop" [])], brThm)] = .error msg
+    | .error _ => False := by
+  exact ⟨_, rfl⟩
+
+/-- **Discriminating Soundness Proof (`C3-S1-1` mutual cycle):** `adtIsInhabited` rejects mutually
+    uninhabited `data A = MkA B; data B = MkB A` and 0-ctor `Empty`, while accepting `MyNat = Z | S MyNat`. -/
+theorem adtIsInhabited_discriminates_mutual_empty_and_nat :
+    let thy : HolTheory :=
+      { adts :=
+          [ { name := "A", typeParams := [], ctors := [{ name := "MkA", fieldTys := [.adt "B" []] }] }
+          , { name := "B", typeParams := [], ctors := [{ name := "MkB", fieldTys := [.adt "A" []] }] }
+          , { name := "Empty", typeParams := [], ctors := [] }
+          , { name := "MyNat", typeParams := [], ctors :=
+                [ { name := "Z", fieldTys := [] }
+                , { name := "S", fieldTys := [.adt "MyNat" []] } ] } ]
+      , defs := [] }
+    adtIsInhabited thy "A" [] = false ∧
+    adtIsInhabited thy "B" [] = false ∧
+    adtIsInhabited thy "Empty" [] = false ∧
+    adtIsInhabited thy "MyNat" [] = true := by
+  decide
+
+/-- **Discriminating Soundness Proof (`C3-S1-6`):** `Thm.adtInduction` rejects non-Bool
+    `outerHyps` (`[.intLit 42]`) even on a valid inhabited ADT. -/
+theorem adtInduction_rejects_nonbool_outerHyps :
+    let natDef : HolAdtDef :=
+      { name := "MyNat", typeParams := []
+      , ctors := [{ name := "Z", fieldTys := [] }, { name := "S", fieldTys := [.adt "MyNat" []] }] }
+    let thy : HolTheory := { adts := [natDef], defs := [] }
+    ∃ msg, Thm.adtInduction thy "MyNat" [] "x" (.boolLit true) [.intLit 42]
+      [("Z", [], Thm.truthIntro), ("S", [("n", .adt "MyNat" [])], Thm.truthIntro)] = .error msg := by
+  exact ⟨_, rfl⟩
+
+/-- **Discriminating Fail-Closed Proof (`C3-S1-7`):** `substHolTyChecked` fails closed at fuel 0. -/
+theorem substHolTyChecked_zero_fails_closed (env : List (String × HolTy)) (t : HolTy) :
+    ∃ msg, substHolTyChecked 0 env t = .error msg :=
+  ⟨"HOL kernel: type substitution depth exceeded", rfl⟩
+
+/-- **Discriminating Typing Proof (`C3-S1-8`):** `holTermTyInChecked` rejects `.matchCtor` with
+    extra bogus constructor arms absent from the ADT definition. -/
+theorem holTermTyInChecked_rejects_extra_matchCtor_arm :
+    let natDef : HolAdtDef :=
+      { name := "MyNat", typeParams := []
+      , ctors := [{ name := "Z", fieldTys := [] }, { name := "S", fieldTys := [.adt "MyNat" []] }] }
+    let thy : HolTheory := { adts := [natDef], defs := [] }
+    let badMatch : HolTerm :=
+      .matchCtor (.var "n" (.adt "MyNat" [])) "MyNat"
+        [ ("Z", [], .intLit 0)
+        , ("S", [("k", .adt "MyNat" [])], .intLit 1)
+        , ("Fake", [("z", .int)], .intLit 2) ]
+        .int
+    ∃ msg, holTermTyInChecked 64 (some thy) badMatch = .error msg := by
+  exact ⟨_, rfl⟩
+
 end Xylem.Core

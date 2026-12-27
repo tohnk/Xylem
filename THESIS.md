@@ -68,8 +68,9 @@ Every failure mode belongs to the highest tier it can statically inhabit:
     Perceus runtime and no global tracing GC (avoiding LLVM stack maps, safepoints, and
     cross-heap taint). Specialized graphs, pools, and cyclic data structures live in isolated
     pay-as-you-go container heaps on top of the affine core (`Arena a` / `ArenaId a` with runtime
-    handle-identity verification, generational `SlotMap a` / `SlotId a`, and localized compacting
-    `GcArena a` / `GcId a`) so specialized workloads stay isolated and easy to verify.
+    handle-identity verification, linear-capable generational `SlotMap a` / opaque `SlotId a` +
+    `SecondaryMap a b`, and localized compacting `GcArena a` / `GcId a`) so specialized workloads
+    stay isolated and easy to verify.
 - **Layered parallelism & structured concurrency:**
   - **Layers 1 & 2 (`core`/`pure`):** deterministic scoped fork-join (`Par.join`, `Par.map`)
     sharing read-only `&'a T` across cores with zero `Arc` and unchanged HOL semantics.

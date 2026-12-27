@@ -52,7 +52,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   import Core.Array as Arr                -- aliased as Arr.map
   import Core.Parser exposing (Token(..)) -- brings Token, Ident, Eof into scope
   ```
-- **Automatic prelude:** built-in primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Array`, `Unit`), pay-as-you-go heap containers & typed handles (`Arena`, `ArenaId`, `SlotMap`, `SlotId`, `GcArena`, `GcId`), core sum types `Bool` (`True`, `False`), `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), and `Result` (`Ok`, `Err`), and (in `shell` modules) linear IO & concurrency capability types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`) are automatically in scope without explicit imports.
+- **Automatic prelude:** built-in primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Array`, `Unit`), pay-as-you-go heap containers & typed handles (`Arena`, `ArenaId`, `SlotMap`, `SlotId`, `SecondaryMap`, `GcArena`, `GcId`), core sum types `Bool` (`True`, `False`), `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), and `Result` (`Ok`, `Err`), and (in `shell` modules) linear IO & concurrency capability types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`) are automatically in scope without explicit imports.
 
 ### 2.2 Type & Value Declarations
 - **Algebraic data types (ADTs) & zero-cost wrappers:** declared with `data` (affine by default) or `linear data` (linear resource/capability). Any non-linear single-constructor, single-field `data` declaration (e.g., `data NodeId = NodeId Int`) automatically compiles with zero wrapper overhead (unboxed to the inner type's LLVM representation) and inherits `Copy` when its inner type is `Copy`; no separate `newtype` keyword exists.
@@ -115,7 +115,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   - `Bool` (`True | False`), `Char` (valid Unicode scalar value), `Unit` (`()`) — together with `Int`, `Byte`, and `Float`, these are the primitive scalar types.
   - `String` (valid UTF-8) and `Array a` (owned contiguous array) are heap-owning built-in types.
   - Arithmetic and ordering operators (`+`, `-`, `*`, `/`, `%`, `<`, `<=`, `>`, `>=`) operate strictly on `Int`; other numeric/ordered types (`Float`, `Byte`, `BigInt`, user types with `deriving (Ord)`) use explicit module functions (`Float.add`, `Float.lt`, `Byte.add`, `MyType.compare`, etc.).
-- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=` (still with zero user-defined type classes). It holds for primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`), typed heap handles (`ArenaId a`, `SlotId a`, `GcId a`), and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`), heap containers (`Arena`, `SlotMap`, `GcArena`), or opaque types without `Eq` with `==` is a compile-time error.
+- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=` (still with zero user-defined type classes). It holds for primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`), typed heap handles (`ArenaId a`, `SlotId a`, `GcId a`), and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`), heap containers (`Arena`, `SlotMap`, `SecondaryMap`, `GcArena`), or opaque types without `Eq` with `==` is a compile-time error.
   - On **unannotated** functions, HM infers `Eq a` automatically whenever the body uses `==`/`!=` on `a`.
   - On **written** signatures whose body uses `==`/`!=` on a polymorphic type variable `a`, the constraint must be stated explicitly (`Eq a => a -> a -> Bool`, or `(Eq a, Eq b) => ...`). Omitting `Eq a` from a written signature whose body compares `a` is a compile-time error (no hidden constraints). Combining `Eq a` with `linear a` is a compile-time error.
 - **Linearity kinding:**
@@ -155,14 +155,20 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
     - `Arena.tryGet : &'a Arena a -> ArenaId a -> Maybe (&'a a)` *(returns `Nothing` on wrong-arena or out-of-range ID)*
     - `Arena.len : &Arena a -> Int`
     - `ArenaId.index : ArenaId a -> Int`
-  - **`SlotMap a` / `SlotId a`** *(generational freelist pool with ABA protection, safe dynamic deletion, and full support for **linear** element types — `SlotMap File`, `SlotMap (Sender a)`, etc. are linear and must be drained before exit, while affine `SlotMap`s drop automatically)*:
+  - **`SlotMap a` / `SlotId a` (opaque) & `SecondaryMap a b`** *(generational freelist pool with ABA protection, safe dynamic deletion, full support for **linear** element types — `SlotMap File`, `SlotMap (Sender a)`, etc. are linear and must be drained before exit, while affine `SlotMap`s drop automatically — and an opaque `SlotId` with no raw `.index` escape hatch so side tables use `SecondaryMap` safely)*:
     - `SlotMap.new : Unit -> SlotMap (linear a)`
     - `SlotMap.insert : SlotMap (linear a) -> linear a -> (SlotMap (linear a), SlotId (linear a))`
     - `SlotMap.get : &'a SlotMap (linear a) -> SlotId (linear a) -> Maybe (&'a (linear a))` *(returns `Nothing` on wrong-map, freed, or stale-generation ID)*
     - `SlotMap.remove : SlotMap (linear a) -> SlotId (linear a) -> (SlotMap (linear a), Maybe (linear a))` *(returns owned element once — linear when `a` is linear — incrementing slot generation and freeing its slot)*
     - `SlotMap.len : &SlotMap (linear a) -> Int`
     - `SlotMap.drain : SlotMap (linear a) -> linear b -> (linear b -> linear a -> linear b) -> linear b` *(consumes the `SlotMap`, moves every live element in ascending slot-index order into the callback while threading a linear or affine accumulator, and frees the backing buffers)*
-    - `SlotId.index : SlotId (linear a) -> Int`
+    - `SlotId.compare : SlotId (linear a) -> SlotId (linear a) -> Ordering` *(total lexicographic ordering over `(uid, idx, gen)`, also supported in `deriving (Ord)`)*
+    - `SecondaryMap.new : &SlotMap (linear a) -> SecondaryMap (linear a) b` *(binds an affine generational side table to the primary `SlotMap`'s UID)*
+    - `SecondaryMap.set : SecondaryMap (linear a) b -> SlotId (linear a) -> b -> SecondaryMap (linear a) b` *(in-place update; drops overwritten value and traps `.invalidHandle` on wrong-map UID or stale older generation)*
+    - `SecondaryMap.get : &'a SecondaryMap (linear a) b -> SlotId (linear a) -> Maybe (&'a b)` *(returns `Nothing` on wrong-map, empty, or stale-generation slot)*
+    - `SecondaryMap.remove : SecondaryMap (linear a) b -> SlotId (linear a) -> (SecondaryMap (linear a) b, Maybe b)`
+    - `SecondaryMap.clear : SecondaryMap (linear a) b -> SecondaryMap (linear a) b` *(drops occupied entries and resets occupancy while reusing allocated storage for repeated passes)*
+    - `SecondaryMap.len : &SecondaryMap (linear a) b -> Int`
   - **`GcArena a` / `GcId a`** *(localized arena with in-place node updates for cycles and explicit-root Cheney BFS copying compaction; zero LLVM stack maps or compiler taint)*:
     - `GcArena.new : Unit -> GcArena a`
     - `GcArena.alloc : GcArena a -> a -> (GcArena a, GcId a)`
@@ -236,7 +242,7 @@ The following operations **never** produce undefined behavior or silent sentinel
 1. Signed `Int` overflow (`+`, `-`, `*`, unary `-`, `Int.min / -1`, `Int.min % -1`)
 2. Integer division or modulo by zero
 3. Invalid bit shifts (negative or `>= bitWidth`)
-4. Out-of-bounds `Array` / slice indexing or invalid/stale/wrong-arena handle access (`Arena.get`, `GcArena.get`, `GcArena.set`)
+4. Out-of-bounds `Array` / slice indexing or invalid/stale/wrong-arena handle access (`Arena.get`, `SecondaryMap.set`, `GcArena.get`, `GcArena.set`)
 5. `Float` operations producing `NaN` or `±Inf`
 6. Failed explicit assertions
 7. Stack or heap exhaustion *(runtime-only resource limit)*
@@ -346,7 +352,7 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
     - `HolKernel` soundness & VC-implies-trap-freedom theorem, plus optional Layer 2 (`Pure`) structural invariants (`Diag`, `LlvmEmit`).
 - **Staged Roadmap (Post-Milestone 5):**
   - **Stage 1 (Implemented — v1 Type Inference & Strict Contracts):** Global HM principal inference across all layers (including `core` and public exports, automatic `Eq` and `Affine`/`Linear` inference on unannotated functions, plus bidirectional lambda parameter type propagation), explicit `Eq a =>` / `(Eq a, Eq b) =>` built-in constraint syntax on written signatures, and strict written-signature checking with zero hidden inferred constraints.
-  - **Stage 2 (Implemented — Pay-as-You-Go Container Heaps & Handle Safety):** Runtime-UID-tagged `Arena a` / `ArenaId a` (`.invalidHandle` trap on `Arena.get`, `Maybe` on `Arena.tryGet`), linear-capable generational `SlotMap (linear a)` / `SlotId (linear a)` (ABA-safe dynamic deletion + `SlotMap.drain` for linear resource pools with verified `Eval` freelist `Nodup` + unoccupied-slot invariants and `DropReuse` preservation), and localized `GcArena a` / `GcId a` (explicit-root Cheney BFS copying compaction with zero LLVM stack maps or compiler taint, proven under `Eval` and `DropReuse` semantic preservation & heap-balance theorems). Optional stdlib immutable `Rc a` remains deferred unless real workloads demand it.
+  - **Stage 2 (Implemented — Pay-as-You-Go Container Heaps & Handle Safety):** Runtime-UID-tagged `Arena a` / `ArenaId a` (`.invalidHandle` trap on `Arena.get`, `Maybe` on `Arena.tryGet`), linear-capable generational `SlotMap (linear a)` / opaque `SlotId (linear a)` (with `SlotId.compare`, `deriving (Ord)`, `SlotMap.drain` for linear resource pools, ABA-safe generational `SecondaryMap (linear a) b` side tables, and verified `Eval` freelist `Nodup` + unoccupied-slot invariants and `DropReuse` preservation), and localized `GcArena a` / `GcId a` (explicit-root Cheney BFS copying compaction with zero LLVM stack maps or compiler taint, proven under `Eval` and `DropReuse` semantic preservation & heap-balance theorems). Optional stdlib immutable `Rc a` remains deferred unless real workloads demand it.
   - **Stage 3 (Implemented — Layered Parallelism & Structured Concurrency):**
     - Layers 1 & 2 (`core`/`pure`): deterministic scoped fork-join (`Par.join`, `Par.map`) sharing read-only `&'a T` across worker threads with zero `Arc`, atomic runtime alloc/FD/sync counters in `runtime/xylem_rt.c`, and unchanged sequential `Eval`/`HolExport` semantics (verified end-to-end in HOL/Isar and Lean `DropReuse` proofs).
     - Layer 3 (`shell`): structured concurrency (`Task.scope`, `Task.spawn` with compile-time scoped borrow barrier) + split linear channels (`Channel`, `Oneshot`, `ReqChannel`) with **zero `async`/`await` function coloring**, single-owner actors as a library pattern on top of pthreads (with optional future stackful green threads (`kqueue`/`epoll`) under the same API), and zero alloc/sync leaks verified under `-O3`, `ASan+UBSan`, and `XYLEM_CHECK_LEAKS=1`.

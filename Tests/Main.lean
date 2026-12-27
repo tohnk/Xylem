@@ -1381,6 +1381,90 @@ private def testRejections : IO Unit := do
     | .ok (.int 5) => pure ()
     | other => throw <| IO.userError s!"FAIL [reg_s1a_3_valid_destructure_and_selectFirst]: expected 5, got {repr other}"
 
+  -- REG-S1R2-2 & REG-S1R2-3: PosOrigins.fn closure-capture soundness, polymorphic tvBinds,
+  -- checkExpr outer-borrow-only stripping, recordUpdate/caseOf, and higher-order acceptance!
+  assertReject "reg_s1r2_2_scalar_lambda_captures_borrow"
+    ("pure module ScalarCap exposing (makeClos, main)\n\n" ++
+     "makeClos : &'a String -> (&'a String, Int -> Int)\n" ++
+     "makeClos a = (a, \\_x -> String.length a)\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r2_2_poly_pair_closure_capture_other_lt"
+    ("pure module PolyPairCap exposing (pairPoly, bad, main)\n\n" ++
+     "pairPoly : &'x String -> t -> (&'x String, t)\n" ++
+     "pairPoly x y = (x, y)\n\n" ++
+     "bad : &'a String -> &'b String -> (&'b String, Int -> Int)\n" ++
+     "bad a b = pairPoly b (\\_x -> String.length a)\n\nmain : Int\nmain = 0\n")
+    "returned borrow lifetime `'a` does not match declared return lifetime"
+  assertReject "reg_s1r2_2_poly_pair_closure_capture_same_lt"
+    ("pure module PolyPairCap2 exposing (pairPoly, bad, main)\n\n" ++
+     "pairPoly : &'x String -> t -> (&'x String, t)\n" ++
+     "pairPoly x y = (x, y)\n\n" ++
+     "bad : &'a String -> (&'a String, Int -> Int)\n" ++
+     "bad a = pairPoly a (\\_x -> String.length a)\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r2_2_dropFirst_closure_launder_uaf"
+    ("pure module DropFirstUaf exposing (dropFirst, bad, main)\n\n" ++
+     "dropFirst : (&'a String, Int -> Int) -> (Int -> Int)\n" ++
+     "dropFirst (_, g) = g\n\n" ++
+     "bad : &'a String -> &'b String -> (&'b String, Int -> Int)\n" ++
+     "bad a b = (b, dropFirst (a, \\_x -> String.length a))\n\nmain : Int\nmain = 0\n")
+    "returned borrow lifetime `'a` does not match declared return lifetime"
+  assertReject "reg_s1r2_2_idFn_closure_capture"
+    ("pure module IdFnCap exposing (idFn, bad, main)\n\n" ++
+     "idFn : (Int -> Int) -> (Int -> Int)\n" ++
+     "idFn g = g\n\n" ++
+     "bad : &'a String -> (&'a String, Int -> Int)\n" ++
+     "bad a = (a, idFn (\\_x -> String.length a))\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r2_2_swap_via_record_update"
+    ("pure module SwapRecUpd exposing (Pair(..), swap, main)\n\n" ++
+     "record Pair 'a 'b = { x : &'a String, y : &'b String }\n\n" ++
+     "swap : &'a String -> &'b String -> Pair 'a 'b\n" ++
+     "swap a b =\n  let p = Pair { x = a, y = b }\n  in { p | x = b, y = a }\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r2_2_swap_via_case_of"
+    ("pure module SwapCase exposing (swap, main)\n\n" ++
+     "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "swap a b =\n  case True of\n    True -> (b, a)\n    False -> (a, b)\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r2_3_reject_swapped_local_clos"
+    ("pure module SwapLocalClos exposing (bad, main)\n\n" ++
+     "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "bad a b =\n  let f = \\_x -> (b, a)\n  in f 0\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r2_3_reject_swapped_par_join"
+    ("pure module SwapParJoin exposing (bad, main)\n\n" ++
+     "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "bad a b = Par.join (\\_u -> b) (\\_u -> a)\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  match compileToCore
+      ("pure module ValidHigherOrderLt exposing (useFn, useBorrowFn, useLocalClos, useParJoin, main)\n\n" ++
+       "useFn : (Int -> (&'a String, &'b String)) -> (&'a String, &'b String)\n" ++
+       "useFn f = f 0\n\n" ++
+       "useBorrowFn : &'r (Int -> (&'a String, &'b String)) -> (&'a String, &'b String)\n" ++
+       "useBorrowFn f = f 0\n\n" ++
+       "useLocalClos : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+       "useLocalClos a b =\n  let f = \\_x -> (a, b)\n  in f 0\n\n" ++
+       "useParJoin : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+       "useParJoin a b = Par.join (\\_u -> a) (\\_u -> b)\n\n" ++
+       "main : Int\nmain =\n" ++
+       "  let s1 = \"hi\"\n" ++
+       "      s2 = \"bye\"\n" ++
+       "      r1 = &s1\n" ++
+       "      r2 = &s2\n" ++
+       "      (a1, b1) = useFn (\\_n -> (r1, r2))\n" ++
+       "      g = \\_n -> (r1, r2)\n" ++
+       "      (a2, b2) = useBorrowFn &g\n" ++
+       "      (a3, b3) = useLocalClos r1 r2\n" ++
+       "      (a4, b4) = useParJoin r1 r2\n" ++
+       "  in String.length a1 + String.length b1 + String.length a2 + String.length b2 +\n" ++
+       "     String.length a3 + String.length b3 + String.length a4 + String.length b4\n") with
+  | .error e => throw <| IO.userError s!"FAIL [reg_s1r2_3_valid_higher_order_lt]: {e.message}"
+  | .ok prog =>
+    match evalMain prog with
+    | .ok (.int 20) => pure ()
+    | other => throw <| IO.userError s!"FAIL [reg_s1r2_3_valid_higher_order_lt]: expected 20, got {repr other}"
+
   -- === Stage 1 rejections: explicit `Eq a =>` syntax, strict written contracts, principal Affine/Linear inference ===
   assertReject "stage1_eq_unknown_typeclass"
     "core module M exposing (main)\n\nf : Ord a => a -> Bool\nf _x = True\n\nmain = 0\n"

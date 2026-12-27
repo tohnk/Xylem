@@ -788,6 +788,19 @@ private def countElidedBorrows (te : TyExpr) : List (Option String) :=
     | .unit _ | .var _ _ _ => []
   go te
 
+/-- Collect ALL explicit named lifetimes (`'a`) anywhere in a parameter `TyExpr`, including
+    inside higher-order function-type parameters such as `(Int -> (&'a String, &'b String)) -> ...`. -/
+private def collectExplicitLts (te : TyExpr) : List String :=
+  let rec go : TyExpr -> List String
+    | .borrow (some lt) inner _ => lt :: go inner
+    | .borrow none inner _ => go inner
+    | .con _ lts args _ => lts ++ args.foldl (fun a e => a ++ go e) []
+    | .tuple es _ => es.foldl (fun a e => a ++ go e) []
+    | .arrow a b _ => go a ++ go b
+    | .paren inner _ => go inner
+    | .unit _ | .var _ _ _ => []
+  go te
+
 private def collectInferOuterBorrows (t : InferTy) : List String :=
   let rec go : InferTy -> List String
     | .borrow lt inner => lt :: go inner
@@ -974,8 +987,7 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
             | other => ([], other)
         let (restPs, retTe) := collectChain 64 b
         let paramTes := a :: restPs
-        let inputBorrows := paramTes.foldl (fun acc p => acc ++ countElidedBorrows p) []
-        let ownExplicitLts := inputBorrows.filterMap id
+        let ownExplicitLts := paramTes.foldl (fun acc p => acc ++ collectExplicitLts p) []
         let retHasElided := (countElidedBorrows retTe).any Option.isNone
         let mut idx := elidIdx
         let mut cParams : List InferTy := []

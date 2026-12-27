@@ -822,18 +822,34 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
         if !retCanHold then pure []
         else if retLts.isEmpty then
           -- Returning a closure or polymorphic type: keep all `.localOwner`s & callee captures,
-          -- and only strip a `.paramLifetime lt` that belonged strictly to a non-returned
-          -- parameter borrow (e.g. `&(a -> b)` in `mapTree : Tree a -> &(a -> b) -> Tree b`).
+          -- and ONLY strip a `.paramLifetime argLt` that belongs strictly to a non-returned
+          -- top-level outer borrow of the actual argument (e.g. `f : &'_elid0 (a -> b)` in
+          -- `mapTree : Tree a -> &(a -> b) -> Tree b`), NEVER stripping inner lifetimes inside
+          -- tuples/records/ADTs (closing `REG-S1R2-2` `dropFirst (makeClos a)` UAF) and NEVER
+          -- confusing callee formal lifetime names with caller lifetime names!
           let filteredArgOrigs <-
             match applySubst ctx.subst (texprTy callee) with
             | .fn paramTys calleeRetTy | .borrow _ (.fn paramTys calleeRetTy) => do
               let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
-              (paramTys.zip perArgOrigs).foldlM (fun acc (pty, aOrigs) => do
-                let pLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst pty
-                let kept := aOrigs.filter fun o =>
-                  match o with
-                  | .paramLifetime lt => !(pLts.contains lt && !sigRetLts.contains lt)
-                  | .localOwner _ _ _ => true
+              (args.zip (paramTys.zip perArgOrigs)).foldlM (fun acc (aExpr, (pty, aOrigs)) => do
+                let formalIsUnreturnedOuterBorrow <-
+                  match applySubst ctx.subst pty with
+                  | .borrow flt finner => do
+                    let fInnerLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst finner
+                    pure (!fInnerLts.contains flt && !sigRetLts.contains flt)
+                  | _ => pure false
+                let actualOuterOnlyLt? : Option String <-
+                  if !formalIsUnreturnedOuterBorrow then pure none
+                  else
+                    match applySubst ctx.subst (texprTy aExpr) with
+                    | .borrow alt ainner => do
+                      let aInnerLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst ainner
+                      pure (if !alt.isEmpty && !aInnerLts.contains alt then some alt else none)
+                    | _ => pure none
+                let kept :=
+                  match actualOuterOnlyLt? with
+                  | some alt => aOrigs.filter (fun o => o != .paramLifetime alt)
+                  | none => aOrigs
                 pure (unionOrigins acc kept)) []
             | _ => pure allArgOrigs
           pure (unionOrigins calCaptureOrigs filteredArgOrigs)
@@ -1016,108 +1032,202 @@ private def instLifetimesAndVars (fuel : Nat) (ltMap : List (String × String))
     | .fn ps r => .fn (ps.map (instLifetimesAndVars fuel' ltMap tvMap)) (instLifetimesAndVars fuel' ltMap tvMap r)
     | other => other
 
-/-- Structured positional param-lifetime origins (`C1-S1-4`, `REG-S1A-3`): preserves per-field
-    lifetime positions across tuples, records, constructors, destructuring `let`/`case`, and
-    function calls so valid `let (x, y) = (a, b) in (x, y)` passes while `(idStr b, idStr a)`,
-    `([b], [a])`, and `((\_ -> b) 0, a)` are rejected fail-closed! -/
+/-- Structured positional param-lifetime origins (`C1-S1-4`, `REG-S1A-3`, `REG-S1R2-1..3`):
+    preserves per-field lifetime positions across tuples, records, constructors, destructuring
+    `let`/`case`, closures (`.fn capLts ret` keeping closure-env captures strictly separated
+    from return value structure!), and polymorphic/higher-order calls (`tvBinds`), with
+    fail-closed fuel exhaustion throughout. -/
 private inductive PosOrigins where
   | leaf (lts : List String)
   | tuple (elems : List PosOrigins)
   | record (name : String) (fields : List (String × PosOrigins))
   | ctor (ctorName : String) (args : List PosOrigins)
+  | fn (capLts : List String) (ret : PosOrigins)
 
 private def addUniqueLts (acc xs : List String) : List String :=
   xs.foldl (fun a x => if a.contains x then a else a ++ [x]) acc
 
-private def posFlatten (fuel : Nat) (p : PosOrigins) : List String :=
+private def posFlatten (fuel : Nat) (file : String) (sp : Span) (p : PosOrigins) :
+    Except OwnershipError (List String) := do
   match fuel with
-  | 0 => []
+  | 0 => throw { file := file, span := sp, message := "lifetime positional analysis exceeded maximum tree depth" }
   | fuel' + 1 =>
     match p with
-    | .leaf lts => addUniqueLts [] lts
-    | .tuple es => es.foldl (fun acc e => addUniqueLts acc (posFlatten fuel' e)) []
-    | .record _ fs => fs.foldl (fun acc (_, fe) => addUniqueLts acc (posFlatten fuel' fe)) []
-    | .ctor _ args => args.foldl (fun acc a => addUniqueLts acc (posFlatten fuel' a)) []
+    | .leaf lts => pure (addUniqueLts [] lts)
+    | .tuple es =>
+      es.foldlM (fun acc e => do pure (addUniqueLts acc (<- posFlatten fuel' file sp e))) []
+    | .record _ fs =>
+      fs.foldlM (fun acc (_, fe) => do pure (addUniqueLts acc (<- posFlatten fuel' file sp fe))) []
+    | .ctor _ args =>
+      args.foldlM (fun acc a => do pure (addUniqueLts acc (<- posFlatten fuel' file sp a))) []
+    | .fn capLts ret =>
+      let rLts <- posFlatten fuel' file sp ret
+      pure (addUniqueLts (addUniqueLts [] capLts) rLts)
 
-private def posAddLts (fuel : Nat) (extra : List String) (p : PosOrigins) : PosOrigins :=
-  if extra.isEmpty then p
+/-- Add outer borrow lifetimes `extra` to a `PosOrigins` tree. For `.fn capLts ret`, adds `extra`
+    ONLY to `capLts` (never smearing an outer closure borrow `&'r (a -> b)` onto `ret`!). -/
+private def posAddLts (fuel : Nat) (file : String) (sp : Span) (extra : List String)
+    (p : PosOrigins) : Except OwnershipError PosOrigins := do
+  if extra.isEmpty then pure p
   else
     match fuel with
-    | 0 => .leaf (addUniqueLts extra (posFlatten 64 p))
+    | 0 => throw { file := file, span := sp, message := "lifetime positional analysis exceeded maximum tree depth" }
     | fuel' + 1 =>
       match p with
-      | .leaf lts => .leaf (addUniqueLts lts extra)
-      | .tuple es => .tuple (es.map (posAddLts fuel' extra))
-      | .record n fs => .record n (fs.map (fun (fn, fp) => (fn, posAddLts fuel' extra fp)))
-      | .ctor cn args => .ctor cn (args.map (posAddLts fuel' extra))
+      | .leaf lts => pure (.leaf (addUniqueLts lts extra))
+      | .tuple es => pure (.tuple (<- es.mapM (posAddLts fuel' file sp extra)))
+      | .record n fs =>
+        pure (.record n (<- fs.mapM (fun (fn, fp) => do pure (fn, <- posAddLts fuel' file sp extra fp))))
+      | .ctor cn args => pure (.ctor cn (<- args.mapM (posAddLts fuel' file sp extra)))
+      | .fn capLts ret => pure (.fn (addUniqueLts capLts extra) ret)
 
-private def posMerge (fuel : Nat) (a b : PosOrigins) : PosOrigins :=
+/-- Collect closure-environment capture lifetimes from any `.fn` node inside `p`. -/
+private def posCollectFnCaps (fuel : Nat) (file : String) (sp : Span) (p : PosOrigins) :
+    Except OwnershipError (List String) := do
   match fuel with
-  | 0 => .leaf (addUniqueLts (posFlatten 64 a) (posFlatten 64 b))
+  | 0 => throw { file := file, span := sp, message := "lifetime positional analysis exceeded maximum tree depth" }
+  | fuel' + 1 =>
+    match p with
+    | .leaf _ => pure []
+    | .tuple es =>
+      es.foldlM (fun acc e => do pure (addUniqueLts acc (<- posCollectFnCaps fuel' file sp e))) []
+    | .record _ fs =>
+      fs.foldlM (fun acc (_, fe) => do pure (addUniqueLts acc (<- posCollectFnCaps fuel' file sp fe))) []
+    | .ctor _ args =>
+      args.foldlM (fun acc a => do pure (addUniqueLts acc (<- posCollectFnCaps fuel' file sp a))) []
+    | .fn capLts ret =>
+      let inner <- posCollectFnCaps fuel' file sp ret
+      pure (addUniqueLts (addUniqueLts [] capLts) inner)
+
+/-- Attach closure-capture lifetimes `extraCaps` onto `.fn` (and opaque `.leaf`) positions of `p`
+    where `ty` can contain a closure/poly type, without smearing onto non-fn borrow siblings! -/
+private def posAddFnCaps (fuel : Nat) (ctx : OwnCtx) (sp : Span) (extraCaps : List String)
+    (p : PosOrigins) (ty : InferTy) : Except OwnershipError PosOrigins := do
+  if extraCaps.isEmpty then pure p
+  else
+    match fuel with
+    | 0 => throw { file := ctx.file, span := sp, message := "lifetime positional analysis exceeded maximum tree depth" }
+    | fuel' + 1 =>
+      let resTy := applySubst ctx.subst ty
+      if !tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst resTy then
+        pure p
+      else
+        match p, resTy with
+        | .fn capLts ret, .fn _ _ => pure (.fn (addUniqueLts capLts extraCaps) ret)
+        | .fn capLts ret, .borrow _ (.fn _ _) => pure (.fn (addUniqueLts capLts extraCaps) ret)
+        | .tuple es, .tuple etys =>
+          if es.length == etys.length then
+            pure (.tuple (<- (es.zip etys).mapM (fun (e, et) => posAddFnCaps fuel' ctx sp extraCaps e et)))
+          else posAddLts fuel' ctx.file sp extraCaps p
+        | .record rn fs, .con rn2 lts rargs =>
+          if rn == rn2 then
+            if let some rinfo := ctx.tenv.findRecord rn then
+              let ltMap := rinfo.lifetimeParams.zip lts
+              let tvMap := rinfo.typeParams.zip rargs
+              let fs' <- fs.mapM fun (fname, fp) => do
+                match rinfo.fields.find? (fun (n, _) => n == fname) with
+                | some (_, rawFty) =>
+                  let instFty := instLifetimesAndVars 64 ltMap tvMap rawFty
+                  pure (fname, <- posAddFnCaps fuel' ctx sp extraCaps fp instFty)
+                | none => pure (fname, fp)
+              pure (.record rn fs')
+            else posAddLts fuel' ctx.file sp extraCaps p
+          else posAddLts fuel' ctx.file sp extraCaps p
+        | .ctor cn args, .con an lts aargs =>
+          if let some adt := ctx.tenv.findAdt an then
+            if let some cinfo := adt.ctors.find? (fun c => c.name == cn) then
+              if args.length == cinfo.fieldTys.length then
+                let ltMap := cinfo.lifetimeParams.zip lts
+                let tvMap := cinfo.typeParams.zip aargs
+                let args' <- (args.zip cinfo.fieldTys).mapM fun (ap, rawFty) => do
+                  let instFty := instLifetimesAndVars 64 ltMap tvMap rawFty
+                  posAddFnCaps fuel' ctx sp extraCaps ap instFty
+                pure (.ctor cn args')
+              else posAddLts fuel' ctx.file sp extraCaps p
+            else posAddLts fuel' ctx.file sp extraCaps p
+          else posAddLts fuel' ctx.file sp extraCaps p
+        | .leaf lts, _ => pure (.leaf (addUniqueLts lts extraCaps))
+        | _, _ => posAddLts fuel' ctx.file sp extraCaps p
+
+private def posMerge (fuel : Nat) (file : String) (sp : Span) (a b : PosOrigins) :
+    Except OwnershipError PosOrigins := do
+  match fuel with
+  | 0 => throw { file := file, span := sp, message := "lifetime positional merge exceeded maximum tree depth" }
   | fuel' + 1 =>
     match a, b with
-    | .leaf l1, .leaf l2 => .leaf (addUniqueLts l1 l2)
+    | .leaf l1, .leaf l2 => pure (.leaf (addUniqueLts l1 l2))
     | .tuple e1, .tuple e2 =>
       if e1.length == e2.length then
-        .tuple ((e1.zip e2).map (fun (x, y) => posMerge fuel' x y))
-      else .leaf (addUniqueLts (posFlatten fuel' a) (posFlatten fuel' b))
+        pure (.tuple (<- (e1.zip e2).mapM (fun (x, y) => posMerge fuel' file sp x y)))
+      else
+        pure (.leaf (addUniqueLts (<- posFlatten fuel' file sp a) (<- posFlatten fuel' file sp b)))
     | .record n1 f1, .record n2 f2 =>
-      if n1 == n2 && f1.length == f2.length then
-        .record n1 (f1.map fun (fn, p1) =>
+      let sameKeys := n1 == n2 && f1.length == f2.length &&
+        f1.all (fun (k, _) => f2.any (fun (k2, _) => k2 == k)) &&
+        f2.all (fun (k, _) => f1.any (fun (k1, _) => k1 == k))
+      if sameKeys then
+        let merged <- f1.mapM fun (fn, p1) => do
           match f2.find? (fun (fn2, _) => fn2 == fn) with
-          | some (_, p2) => (fn, posMerge fuel' p1 p2)
-          | none => (fn, p1))
-      else .leaf (addUniqueLts (posFlatten fuel' a) (posFlatten fuel' b))
+          | some (_, p2) => pure (fn, <- posMerge fuel' file sp p1 p2)
+          | none => pure (fn, p1)
+        pure (.record n1 merged)
+      else
+        pure (.leaf (addUniqueLts (<- posFlatten fuel' file sp a) (<- posFlatten fuel' file sp b)))
     | .ctor c1 a1, .ctor c2 a2 =>
       if c1 == c2 && a1.length == a2.length then
-        .ctor c1 ((a1.zip a2).map (fun (x, y) => posMerge fuel' x y))
-      else .leaf (addUniqueLts (posFlatten fuel' a) (posFlatten fuel' b))
-    | _, _ => .leaf (addUniqueLts (posFlatten fuel' a) (posFlatten fuel' b))
+        pure (.ctor c1 (<- (a1.zip a2).mapM (fun (x, y) => posMerge fuel' file sp x y)))
+      else
+        pure (.leaf (addUniqueLts (<- posFlatten fuel' file sp a) (<- posFlatten fuel' file sp b)))
+    | .fn c1 r1, .fn c2 r2 =>
+      pure (.fn (addUniqueLts c1 c2) (<- posMerge fuel' file sp r1 r2))
+    | _, _ =>
+      pure (.leaf (addUniqueLts (<- posFlatten fuel' file sp a) (<- posFlatten fuel' file sp b)))
 
-private def bindTPatPos (fuel : Nat) (pat : TPat) (val : PosOrigins) : List (String × PosOrigins) :=
+private def bindTPatPos (fuel : Nat) (file : String) (sp : Span) (pat : TPat) (val : PosOrigins) :
+    Except OwnershipError (List (String × PosOrigins)) := do
   match fuel with
-  | 0 => []
+  | 0 => throw { file := file, span := sp, message := "lifetime pattern binding exceeded maximum pattern depth" }
   | fuel' + 1 =>
     match pat with
-    | .wild _ _ | .intLit _ _ | .boolLit _ _ | .charLit _ _ | .unitLit _ => []
-    | .var name _ _ => [(name, val)]
+    | .wild _ _ | .intLit _ _ | .boolLit _ _ | .charLit _ _ | .unitLit _ => pure []
+    | .var name _ _ => pure [(name, val)]
     | .tuple ps _ _ =>
       match val with
       | .tuple es =>
         if ps.length == es.length then
-          (ps.zip es).flatMap (fun (p, v) => bindTPatPos fuel' p v)
+          (ps.zip es).foldlM (fun acc (p, v) => do pure (acc ++ (<- bindTPatPos fuel' file sp p v))) []
         else
-          let flat := PosOrigins.leaf (posFlatten 64 val)
-          ps.flatMap (fun p => bindTPatPos fuel' p flat)
+          let flat := PosOrigins.leaf (<- posFlatten 256 file sp val)
+          ps.foldlM (fun acc p => do pure (acc ++ (<- bindTPatPos fuel' file sp p flat))) []
       | _ =>
-        let flat := PosOrigins.leaf (posFlatten 64 val)
-        ps.flatMap (fun p => bindTPatPos fuel' p flat)
+        let flat := PosOrigins.leaf (<- posFlatten 256 file sp val)
+        ps.foldlM (fun acc p => do pure (acc ++ (<- bindTPatPos fuel' file sp p flat))) []
     | .record rname _ fs _ _ _ =>
       match val with
       | .record vn vfs =>
         if vn == rname then
-          fs.flatMap fun (fname, _, fpat) =>
-            let fv := match vfs.find? (fun (n, _) => n == fname) with
-              | some (_, p) => p
-              | none => .leaf (posFlatten 64 val)
-            bindTPatPos fuel' fpat fv
+          fs.foldlM (fun acc (fname, _, fpat) => do
+            let fv <- match vfs.find? (fun (n, _) => n == fname) with
+              | some (_, p) => pure p
+              | none => pure (.leaf (<- posFlatten 256 file sp val))
+            pure (acc ++ (<- bindTPatPos fuel' file sp fpat fv))) []
         else
-          let flat := PosOrigins.leaf (posFlatten 64 val)
-          fs.flatMap (fun (_, _, fpat) => bindTPatPos fuel' fpat flat)
+          let flat := PosOrigins.leaf (<- posFlatten 256 file sp val)
+          fs.foldlM (fun acc (_, _, fpat) => do pure (acc ++ (<- bindTPatPos fuel' file sp fpat flat))) []
       | _ =>
-        let flat := PosOrigins.leaf (posFlatten 64 val)
-        fs.flatMap (fun (_, _, fpat) => bindTPatPos fuel' fpat flat)
+        let flat := PosOrigins.leaf (<- posFlatten 256 file sp val)
+        fs.foldlM (fun acc (_, _, fpat) => do pure (acc ++ (<- bindTPatPos fuel' file sp fpat flat))) []
     | .ctor cname _ _ ps _ _ =>
       match val with
       | .ctor vn vas =>
         if vn == cname && ps.length == vas.length then
-          (ps.zip vas).flatMap (fun (p, v) => bindTPatPos fuel' p v)
+          (ps.zip vas).foldlM (fun acc (p, v) => do pure (acc ++ (<- bindTPatPos fuel' file sp p v))) []
         else
-          let flat := PosOrigins.leaf (posFlatten 64 val)
-          ps.flatMap (fun p => bindTPatPos fuel' p flat)
+          let flat := PosOrigins.leaf (<- posFlatten 256 file sp val)
+          ps.foldlM (fun acc p => do pure (acc ++ (<- bindTPatPos fuel' file sp p flat))) []
       | _ =>
-        let flat := PosOrigins.leaf (posFlatten 64 val)
-        ps.flatMap (fun p => bindTPatPos fuel' p flat)
+        let flat := PosOrigins.leaf (<- posFlatten 256 file sp val)
+        ps.foldlM (fun acc p => do pure (acc ++ (<- bindTPatPos fuel' file sp p flat))) []
 
 private def inferTyToPosOrigins (fuel : Nat) (ctx : OwnCtx) (sp : Span) (ty : InferTy) :
     Except OwnershipError PosOrigins := do
@@ -1127,7 +1237,12 @@ private def inferTyToPosOrigins (fuel : Nat) (ctx : OwnCtx) (sp : Span) (ty : In
     match applySubst ctx.subst ty with
     | .borrow lt inner =>
       let innerPos <- inferTyToPosOrigins fuel' ctx sp inner
-      pure (posAddLts 64 [lt] innerPos)
+      posAddLts 256 ctx.file sp [lt] innerPos
+    | .fn _ retTy =>
+      -- A function-typed parameter carries its return lifetime structure in `ret` without
+      -- smearing return lifetimes into `capLts` (fixes `REG-S1R2-3` `useFn` / `useBorrowFn`!).
+      let retPos <- inferTyToPosOrigins fuel' ctx sp retTy
+      pure (.fn [] retPos)
     | .tuple es =>
       let ePos <- es.mapM (inferTyToPosOrigins fuel' ctx sp)
       pure (.tuple ePos)
@@ -1162,26 +1277,42 @@ private def inferTyToPosOrigins (fuel : Nat) (ctx : OwnCtx) (sp : Span) (ty : In
       let ltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst other
       pure (.leaf ltsAll)
 
-/-- Collect formal-to-actual lifetime bindings by structurally aligning a callee's parameter type
-    against an argument's `PosOrigins` (`REG-S1A-3`). -/
-private def collectParamLtBindings (fuel : Nat) (ctx : OwnCtx) (sp : Span)
-    (formalTy : InferTy) (actual : PosOrigins) :
-    Except OwnershipError (List (String × List String)) := do
+private structure CallPosBinds where
+  ltBinds : List (String × List String)
+  tvBinds : List (Nat × PosOrigins)
+
+private def mergeCallPosBinds (a b : CallPosBinds) : CallPosBinds :=
+  { ltBinds := a.ltBinds ++ b.ltBinds, tvBinds := a.tvBinds ++ b.tvBinds }
+
+/-- Collect formal→actual lifetime AND polymorphic type-variable bindings by structurally aligning
+    a callee's raw (pre-`subst`) parameter type against an argument's `PosOrigins`
+    (`REG-S1A-3`, `REG-S1R2-2`, `REG-S1R2-3`). -/
+private def collectParamBindings (fuel : Nat) (ctx : OwnCtx) (sp : Span)
+    (rawFormalTy : InferTy) (actual : PosOrigins) :
+    Except OwnershipError CallPosBinds := do
   match fuel with
   | 0 => throw { file := ctx.file, span := sp, message := "lifetime positional analysis exceeded maximum call type depth" }
   | fuel' + 1 =>
-    match applySubst ctx.subst formalTy, actual with
+    match rawFormalTy, actual with
+    | .tVar id, act =>
+      let resolved := applySubst ctx.subst (.tVar id)
+      let flts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resolved
+      let alts <- posFlatten 256 ctx.file sp act
+      pure { ltBinds := flts.map (fun flt => (flt, alts)), tvBinds := [(id, act)] }
     | .borrow flt inner, act =>
-      let innerBinds <- collectParamLtBindings fuel' ctx sp inner act
-      pure ((flt, posFlatten 64 act) :: innerBinds)
+      let innerBinds <- collectParamBindings fuel' ctx sp inner act
+      let alts <- posFlatten 256 ctx.file sp act
+      pure { ltBinds := (flt, alts) :: innerBinds.ltBinds, tvBinds := innerBinds.tvBinds }
+    | .fn _ fRet, .fn _ aRet =>
+      collectParamBindings fuel' ctx sp fRet aRet
     | .tuple ftys, .tuple aelems =>
       if ftys.length == aelems.length then
         (ftys.zip aelems).foldlM (fun acc (ft, ae) => do
-          pure (acc ++ (<- collectParamLtBindings fuel' ctx sp ft ae))) []
+          pure (mergeCallPosBinds acc (<- collectParamBindings fuel' ctx sp ft ae))) { ltBinds := [], tvBinds := [] }
       else
         let flts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst (.tuple ftys)
-        let alts := posFlatten 64 (.tuple aelems)
-        pure (flts.map (fun flt => (flt, alts)))
+        let alts <- posFlatten 256 ctx.file sp (.tuple aelems)
+        pure { ltBinds := flts.map (fun flt => (flt, alts)), tvBinds := [] }
     | .con rn flts fargs, .record vn vfs =>
       if rn == vn then
         if let some rinfo := ctx.tenv.findRecord rn then
@@ -1189,18 +1320,18 @@ private def collectParamLtBindings (fuel : Nat) (ctx : OwnCtx) (sp : Span)
           let tvMap := rinfo.typeParams.zip fargs
           rinfo.fields.foldlM (fun acc (fname, rawFty) => do
             let instFty := instLifetimesAndVars 64 ltMap tvMap rawFty
-            let fv := match vfs.find? (fun (n, _) => n == fname) with
-              | some (_, p) => p
-              | none => .leaf (posFlatten 64 (.record vn vfs))
-            pure (acc ++ (<- collectParamLtBindings fuel' ctx sp instFty fv))) []
+            let fv <- match vfs.find? (fun (n, _) => n == fname) with
+              | some (_, p) => pure p
+              | none => pure (.leaf (<- posFlatten 256 ctx.file sp (.record vn vfs)))
+            pure (mergeCallPosBinds acc (<- collectParamBindings fuel' ctx sp instFty fv))) { ltBinds := [], tvBinds := [] }
         else
           let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst (.con rn flts fargs)
-          let alts := posFlatten 64 (.record vn vfs)
-          pure (fltsAll.map (fun flt => (flt, alts)))
+          let alts <- posFlatten 256 ctx.file sp (.record vn vfs)
+          pure { ltBinds := fltsAll.map (fun flt => (flt, alts)), tvBinds := [] }
       else
         let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst (.con rn flts fargs)
-        let alts := posFlatten 64 (.record vn vfs)
-        pure (fltsAll.map (fun flt => (flt, alts)))
+        let alts <- posFlatten 256 ctx.file sp (.record vn vfs)
+        pure { ltBinds := fltsAll.map (fun flt => (flt, alts)), tvBinds := [] }
     | .con an flts fargs, .ctor cn aargs =>
       if let some adt := ctx.tenv.findAdt an then
         if let some cinfo := adt.ctors.find? (fun c => c.name == cn) then
@@ -1209,39 +1340,72 @@ private def collectParamLtBindings (fuel : Nat) (ctx : OwnCtx) (sp : Span)
             let tvMap := cinfo.typeParams.zip fargs
             (cinfo.fieldTys.zip aargs).foldlM (fun acc (rawFty, ae) => do
               let instFty := instLifetimesAndVars 64 ltMap tvMap rawFty
-              pure (acc ++ (<- collectParamLtBindings fuel' ctx sp instFty ae))) []
+              pure (mergeCallPosBinds acc (<- collectParamBindings fuel' ctx sp instFty ae))) { ltBinds := [], tvBinds := [] }
           else
             let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst (.con an flts fargs)
-            let alts := posFlatten 64 (.ctor cn aargs)
-            pure (fltsAll.map (fun flt => (flt, alts)))
+            let alts <- posFlatten 256 ctx.file sp (.ctor cn aargs)
+            pure { ltBinds := fltsAll.map (fun flt => (flt, alts)), tvBinds := [] }
         else
           let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst (.con an flts fargs)
-          let alts := posFlatten 64 (.ctor cn aargs)
-          pure (fltsAll.map (fun flt => (flt, alts)))
+          let alts <- posFlatten 256 ctx.file sp (.ctor cn aargs)
+          pure { ltBinds := fltsAll.map (fun flt => (flt, alts)), tvBinds := [] }
       else
         let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst (.con an flts fargs)
-        let alts := posFlatten 64 (.ctor cn aargs)
-        pure (fltsAll.map (fun flt => (flt, alts)))
+        let alts <- posFlatten 256 ctx.file sp (.ctor cn aargs)
+        pure { ltBinds := fltsAll.map (fun flt => (flt, alts)), tvBinds := [] }
+    | .array e, act | .arena e, act | .slotMap e, act | .gcArena e, act
+    | .sender e, act | .receiver e, act | .reply e, act | .awaiter e, act =>
+      let flatAct := PosOrigins.leaf (<- posFlatten 256 ctx.file sp act)
+      collectParamBindings fuel' ctx sp e flatAct
+    | .reqSender q r, act | .reqReceiver q r, act =>
+      let flatAct := PosOrigins.leaf (<- posFlatten 256 ctx.file sp act)
+      let bq <- collectParamBindings fuel' ctx sp q flatAct
+      let br <- collectParamBindings fuel' ctx sp r flatAct
+      pure (mergeCallPosBinds bq br)
     | other, act =>
       let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst other
-      let alts := posFlatten 64 act
-      pure (fltsAll.map (fun flt => (flt, alts)))
+      let alts <- posFlatten 256 ctx.file sp act
+      pure { ltBinds := fltsAll.map (fun flt => (flt, alts)), tvBinds := [] }
 
 private def lookupLtBinds (binds : List (String × List String)) (flt : String) : List String :=
   binds.foldl (fun acc (k, vs) => if k == flt then addUniqueLts acc vs else acc) []
 
-/-- Instantiate a callee's return type into a `PosOrigins` tree using collected formal→actual
-    lifetime bindings (`REG-S1A-3`). -/
+private def lookupTvBinds (file : String) (sp : Span) (binds : List (Nat × PosOrigins)) (id : Nat) :
+    Except OwnershipError (Option PosOrigins) := do
+  let mut acc? : Option PosOrigins := none
+  for (k, p) in binds do
+    if k == id then
+      match acc? with
+      | none => acc? := some p
+      | some prev =>
+        let m <- posMerge 256 file sp prev p
+        acc? := some m
+  pure acc?
+
+/-- Instantiate a callee's raw (pre-`subst`) return type into a `PosOrigins` tree using collected
+    formal→actual lifetime AND type-variable bindings (`REG-S1A-3`, `REG-S1R2-2`, `REG-S1R2-3`). -/
 private def projectRetPosOrigins (fuel : Nat) (ctx : OwnCtx) (sp : Span)
-    (binds : List (String × List String)) (retTy : InferTy) :
+    (binds : CallPosBinds) (rawRetTy : InferTy) :
     Except OwnershipError PosOrigins := do
   match fuel with
   | 0 => throw { file := ctx.file, span := sp, message := "lifetime positional analysis exceeded maximum return type depth" }
   | fuel' + 1 =>
-    match applySubst ctx.subst retTy with
+    match rawRetTy with
+    | .tVar id =>
+      match <- lookupTvBinds ctx.file sp binds.tvBinds id with
+      | some p => pure p
+      | none =>
+        let resolved := applySubst ctx.subst (.tVar id)
+        match resolved with
+        | .tVar _ => pure (.leaf [])
+        | other => projectRetPosOrigins fuel' ctx sp binds other
     | .borrow flt inner =>
       let innerPos <- projectRetPosOrigins fuel' ctx sp binds inner
-      pure (posAddLts 64 (lookupLtBinds binds flt) innerPos)
+      posAddLts 256 ctx.file sp (lookupLtBinds binds.ltBinds flt) innerPos
+    | .fn _ r =>
+      let rPos <- projectRetPosOrigins fuel' ctx sp binds r
+      let rFlat <- posFlatten 256 ctx.file sp rPos
+      pure (.fn rFlat rPos)
     | .tuple es =>
       let ePos <- es.mapM (projectRetPosOrigins fuel' ctx sp binds)
       pure (.tuple ePos)
@@ -1265,24 +1429,43 @@ private def projectRetPosOrigins (fuel : Nat) (ctx : OwnCtx) (sp : Span)
             pure (.ctor cinfo.name aPos)
           | _ =>
             let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst (.con rn flts rargs)
-            pure (.leaf (fltsAll.foldl (fun acc flt => addUniqueLts acc (lookupLtBinds binds flt)) []))
+            let fromLts := fltsAll.foldl (fun acc flt => addUniqueLts acc (lookupLtBinds binds.ltBinds flt)) []
+            let fromArgs <- rargs.foldlM (fun acc a => do
+              pure (addUniqueLts acc (<- posFlatten 256 ctx.file sp (<- projectRetPosOrigins fuel' ctx sp binds a)))) fromLts
+            pure (.leaf fromArgs)
         else
           let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst (.con rn flts rargs)
-          pure (.leaf (fltsAll.foldl (fun acc flt => addUniqueLts acc (lookupLtBinds binds flt)) []))
+          let fromLts := fltsAll.foldl (fun acc flt => addUniqueLts acc (lookupLtBinds binds.ltBinds flt)) []
+          let fromArgs <- rargs.foldlM (fun acc a => do
+            pure (addUniqueLts acc (<- posFlatten 256 ctx.file sp (<- projectRetPosOrigins fuel' ctx sp binds a)))) fromLts
+          pure (.leaf fromArgs)
       else
         let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst (.con rn flts rargs)
-        pure (.leaf (fltsAll.foldl (fun acc flt => addUniqueLts acc (lookupLtBinds binds flt)) []))
+        let fromLts := fltsAll.foldl (fun acc flt => addUniqueLts acc (lookupLtBinds binds.ltBinds flt)) []
+        let fromArgs <- rargs.foldlM (fun acc a => do
+          pure (addUniqueLts acc (<- posFlatten 256 ctx.file sp (<- projectRetPosOrigins fuel' ctx sp binds a)))) fromLts
+        pure (.leaf fromArgs)
+    | .array e | .arena e | .slotMap e | .gcArena e
+    | .sender e | .receiver e | .reply e | .awaiter e =>
+      let ePos <- projectRetPosOrigins fuel' ctx sp binds e
+      pure (.leaf (<- posFlatten 256 ctx.file sp ePos))
+    | .reqSender q r | .reqReceiver q r =>
+      let qPos <- projectRetPosOrigins fuel' ctx sp binds q
+      let rPos <- projectRetPosOrigins fuel' ctx sp binds r
+      pure (.leaf (addUniqueLts (<- posFlatten 256 ctx.file sp qPos) (<- posFlatten 256 ctx.file sp rPos)))
     | other =>
       let fltsAll <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst other
-      pure (.leaf (fltsAll.foldl (fun acc flt => addUniqueLts acc (lookupLtBinds binds flt)) []))
+      pure (.leaf (fltsAll.foldl (fun acc flt => addUniqueLts acc (lookupLtBinds binds.ltBinds flt)) []))
 
-/-- Exhaustive fail-closed evaluator computing structured `PosOrigins` for every `TExpr` (`REG-S1A-3`). -/
+/-- Exhaustive fail-closed evaluator computing structured `PosOrigins` for every `TExpr`
+    (`REG-S1A-3`, `REG-S1R2-1..3`). -/
 private def evalPosOrigins (fuel : Nat) (ctx : OwnCtx)
     (env : List (String × PosOrigins)) (e : TExpr) : Except OwnershipError PosOrigins := do
   match fuel with
   | 0 => throw { file := ctx.file, span := texprSpan e, message := "lifetime positional analysis exceeded maximum expression depth" }
   | fuel' + 1 =>
-    let canCarry <- tyCanCarryBorrowChecked 64 ctx.file (texprSpan e) ctx.tenv [] ctx.subst (texprTy e)
+    let sp := texprSpan e
+    let canCarry <- tyCanCarryBorrowChecked 64 ctx.file sp ctx.tenv [] ctx.subst (texprTy e)
     if !canCarry then
       pure (.leaf [])
     else
@@ -1303,8 +1486,8 @@ private def evalPosOrigins (fuel : Nat) (ctx : OwnCtx)
       | .record _ fs =>
         match fs.find? (fun (n, _) => n == fname) with
         | some (_, fp) => pure fp
-        | none => pure (.leaf (posFlatten 64 tPos))
-      | _ => pure (.leaf (posFlatten 64 tPos))
+        | none => pure (.leaf (<- posFlatten 256 ctx.file sp tPos))
+      | _ => pure (.leaf (<- posFlatten 256 ctx.file sp tPos))
     | .tupleLit elems _ _ =>
       pure (.tuple (<- elems.mapM (evalPosOrigins fuel' ctx env)))
     | .recordLit rname _ fs _ _ =>
@@ -1324,116 +1507,194 @@ private def evalPosOrigins (fuel : Nat) (ctx : OwnCtx)
             | none => (fn, fp)
           pure (.record vn bfs')
         else
-          let allFlat := updPos.foldl (fun acc (_, p) => addUniqueLts acc (posFlatten 64 p)) (posFlatten 64 bPos)
+          let baseFlat <- posFlatten 256 ctx.file sp bPos
+          let allFlat <- updPos.foldlM (fun acc (_, p) => do pure (addUniqueLts acc (<- posFlatten 256 ctx.file sp p))) baseFlat
           pure (.leaf allFlat)
       | _ =>
-        let allFlat := updPos.foldl (fun acc (_, p) => addUniqueLts acc (posFlatten 64 p)) (posFlatten 64 bPos)
+        let baseFlat <- posFlatten 256 ctx.file sp bPos
+        let allFlat <- updPos.foldlM (fun acc (_, p) => do pure (addUniqueLts acc (<- posFlatten 256 ctx.file sp p))) baseFlat
         pure (.leaf allFlat)
     | .ctorVal cname _ _ args _ _ =>
       pure (.ctor cname (<- args.mapM (evalPosOrigins fuel' ctx env)))
     | .arrayLit elems _ _ _ =>
       let flat <- elems.foldlM (fun acc el => do
-        pure (addUniqueLts acc (posFlatten 64 (<- evalPosOrigins fuel' ctx env el)))) []
+        pure (addUniqueLts acc (<- posFlatten 256 ctx.file sp (<- evalPosOrigins fuel' ctx env el)))) []
       pure (.leaf flat)
     | .unary _ _ _ _ => pure (.leaf [])
     | .binary _ _ _ _ _ _ => pure (.leaf [])
-    | .lambda params body _ _ =>
+    | .lambda params body _ lamSp =>
+      -- Scan ALL free outer vars in `body` (even inside scalar subexpressions like `String.length a`!)
+      -- into `capLts`, while keeping `bodyPos` structured in `.fn capLts bodyPos` (`REG-S1R2-2`, `REG-S1R2-3`)!
       let paramNames <- params.foldlM (fun acc (p, _) => do
-        pure (acc ++ (<- collectPatNamesChecked 128 ctx.file (texprSpan e) p))) []
+        pure (acc ++ (<- collectPatNamesChecked 128 ctx.file lamSp p))) []
+      let freeOuter <- collectUsedVarsChecked 1024 ctx.file lamSp paramNames body
+      let mut capLts : List String := []
+      for vname in freeOuter do
+        if let some (_, vp) := env.find? (fun (k, _) => k == vname) then
+          capLts := addUniqueLts capLts (<- posFlatten 256 ctx.file lamSp vp)
       let lamEnv := (paramNames.map (fun n => (n, PosOrigins.leaf []))) ++ env
       let bodyPos <- evalPosOrigins fuel' ctx lamEnv body
-      pure (.leaf (posFlatten 64 bodyPos))
-    | .letIn binds body _ _ =>
+      pure (.fn capLts bodyPos)
+    | .letIn binds body _ letSp =>
       let mut curEnv := env
       for b in binds do
         let rPos <- evalPosOrigins fuel' ctx curEnv b.rhs
-        curEnv := bindTPatPos 64 b.pat rPos ++ curEnv
+        let bound <- bindTPatPos 256 ctx.file letSp b.pat rPos
+        curEnv := bound ++ curEnv
       evalPosOrigins fuel' ctx curEnv body
-    | .caseGuards guards _ _ =>
+    | .caseGuards guards _ gSp =>
       let mut acc? : Option PosOrigins := none
       for g in guards do
         let gp <- evalPosOrigins fuel' ctx env g.body
-        acc? := match acc? with | none => some gp | some a => some (posMerge 64 a gp)
+        match acc? with
+        | none => acc? := some gp
+        | some a =>
+          let m <- posMerge 256 ctx.file gSp a gp
+          acc? := some m
       pure (acc?.getD (.leaf []))
-    | .caseOf scrut _ _ arms _ _ =>
+    | .caseOf scrut _ _ arms _ cSp =>
       let sPos <- evalPosOrigins fuel' ctx env scrut
       let mut acc? : Option PosOrigins := none
       for arm in arms do
-        let armEnv := bindTPatPos 64 arm.pat sPos ++ env
+        let bound <- bindTPatPos 256 ctx.file cSp arm.pat sPos
+        let armEnv := bound ++ env
         match arm.body with
         | some b =>
           let bp <- evalPosOrigins fuel' ctx armEnv b
-          acc? := match acc? with | none => some bp | some a => some (posMerge 64 a bp)
+          match acc? with
+          | none => acc? := some bp
+          | some a =>
+            let m <- posMerge 256 ctx.file cSp a bp
+            acc? := some m
         | none =>
           for g in arm.guards do
             let gp <- evalPosOrigins fuel' ctx armEnv g.body
-            acc? := match acc? with | none => some gp | some a => some (posMerge 64 a gp)
+            match acc? with
+            | none => acc? := some gp
+            | some a =>
+              let m <- posMerge 256 ctx.file cSp a gp
+              acc? := some m
       pure (acc?.getD (.leaf []))
-    | .call callee args retTy sp =>
-      let retCanHold <- tyCanCarryBorrowChecked 64 ctx.file sp ctx.tenv [] ctx.subst retTy
-      if !retCanHold then pure (.leaf [])
-      else
-        let calPos <- evalPosOrigins fuel' ctx env callee
-        let argPosList <- args.mapM (evalPosOrigins fuel' ctx env)
-        let retLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst retTy
-        let outerCalBorrowLt? : Option String :=
-          match applySubst ctx.subst (texprTy callee) with
-          | .borrow lt _ => some lt
-          | _ => none
-        let calFlat :=
-          match outerCalBorrowLt? with
-          | none => posFlatten 64 calPos
-          | some olt =>
-            if retLts.contains olt then posFlatten 64 calPos
-            else (posFlatten 64 calPos).filter (· != olt)
-        let allArgFlat := argPosList.foldl (fun acc p => addUniqueLts acc (posFlatten 64 p)) []
-        let calleeTy :=
+    | .call callee args retTy callSp =>
+      let calPos <- evalPosOrigins fuel' ctx env callee
+      let argPosList <- args.mapM (evalPosOrigins fuel' ctx env)
+      let retLts <- extractBorrowLifetimesChecked 128 ctx.file callSp ctx.subst retTy
+      let outerCalBorrowLt? : Option String :=
+        match applySubst ctx.subst (texprTy callee) with
+        | .borrow lt _ => some lt
+        | _ => none
+      -- Unsubstituted callee type preserves polymorphic `.tVar`s so `collectParamBindings` +
+      -- `projectRetPosOrigins` track polymorphic arguments (`pairPoly`, `Par.join`, `Task.scope`, `id`)!
+      let rawCalleeTy :=
+        let raw := match texprTy callee with | .borrow _ inner => inner | other => other
+        match raw with
+        | .fn _ _ => raw
+        | _ =>
           match applySubst ctx.subst (texprTy callee) with
           | .borrow _ inner => inner
           | other => other
-        match calleeTy with
-        | .fn paramTys calleeRetTy =>
-          let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
-          if sigRetLts.isEmpty then
-            -- Returning a closure/poly value: keep callee captures + args not strictly non-returned borrows.
-            let keptArgs <- (paramTys.zip argPosList).foldlM (fun acc (pty, aPos) => do
-              let pLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst pty
-              let aFlat := posFlatten 64 aPos
-              let kept := aFlat.filter (fun lt => !(pLts.contains lt && !sigRetLts.contains lt))
-              pure (addUniqueLts acc kept)) []
-            pure (.leaf (addUniqueLts calFlat keptArgs))
+      match rawCalleeTy with
+      | .fn paramTys calleeRetTy =>
+        let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file callSp ctx.subst calleeRetTy
+        let retHasFnOrVar := tyContainsFnOrVar 64 ctx.file callSp ctx.tenv [] ctx.subst calleeRetTy
+        let binds <- (paramTys.zip argPosList).foldlM (fun acc (pty, aPos) => do
+          pure (mergeCallPosBinds acc (<- collectParamBindings 128 ctx callSp pty aPos))) { ltBinds := [], tvBinds := [] }
+        let projBase <- projectRetPosOrigins 128 ctx callSp binds calleeRetTy
+        -- Propagate closure captures from arguments whose formal parameter carries `.fn`/`.tVar`
+        -- (closing `idFn (\_ -> String.length a)` and `dropFirst (a, \_ -> String.length a)`!),
+        -- while stripping ONLY an actual argument's top-level unreturned outer borrow (e.g. `mapTree l f`).
+        let extraFnCaps <-
+          if !retHasFnOrVar then pure []
           else
-            let ltBinds <- (paramTys.zip argPosList).foldlM (fun acc (pty, aPos) => do
-              pure (acc ++ (<- collectParamLtBindings 64 ctx sp pty aPos))) []
-            let projPos <- projectRetPosOrigins 64 ctx sp ltBinds calleeRetTy
-            let projFlat := posFlatten 64 projPos
-            if projFlat.isEmpty && !allArgFlat.isEmpty then
-              -- Fallback when callee signature lacks matching explicit lifetime binders.
-              pure (.leaf (addUniqueLts calFlat allArgFlat))
-            else
-              pure (posAddLts 64 calFlat projPos)
-        | _ =>
-          pure (.leaf (addUniqueLts calFlat allArgFlat))
+            (args.zip (paramTys.zip argPosList)).foldlM (fun acc (aExpr, (pty, aPos)) => do
+              if !tyContainsFnOrVar 64 ctx.file callSp ctx.tenv [] ctx.subst pty then
+                pure acc
+              else
+                let formalIsUnreturnedOuterBorrow <-
+                  match applySubst ctx.subst pty with
+                  | .borrow flt finner => do
+                    let fInnerLts <- extractBorrowLifetimesChecked 128 ctx.file callSp ctx.subst finner
+                    pure (!fInnerLts.contains flt && !sigRetLts.contains flt)
+                  | _ => pure false
+                let actualOuterOnlyLt? : Option String <-
+                  if !formalIsUnreturnedOuterBorrow then pure none
+                  else
+                    match applySubst ctx.subst (texprTy aExpr) with
+                    | .borrow alt ainner => do
+                      let aInnerLts <- extractBorrowLifetimesChecked 128 ctx.file callSp ctx.subst ainner
+                      pure (if !alt.isEmpty && !aInnerLts.contains alt then some alt else none)
+                    | _ => pure none
+                let caps <- posCollectFnCaps 256 ctx.file callSp aPos
+                let filteredCaps :=
+                  match actualOuterOnlyLt? with
+                  | some alt => caps.filter (· != alt)
+                  | none => caps
+                pure (addUniqueLts acc filteredCaps)) []
+        let projWithCaps <- posAddFnCaps 256 ctx callSp extraFnCaps projBase retTy
+        -- Combine with callee's structured return value if `calPos = .fn _ calRetPos`
+        -- (preserving `useFn`, `useBorrowFn`, `useLocalClos`, and catching `(\_ -> b) 0`!),
+        -- or add opaque non-fn callee origins (stripping outer borrow of `&'r (...)` if unreturned).
+        match calPos with
+        | .fn _ calRetPos =>
+          posMerge 256 ctx.file callSp calRetPos projWithCaps
+        | otherCal =>
+          let calFlat0 <- posFlatten 256 ctx.file callSp otherCal
+          let calFlat :=
+            match outerCalBorrowLt? with
+            | none => calFlat0
+            | some olt => if retLts.contains olt then calFlat0 else calFlat0.filter (· != olt)
+          let allArgFlat <- argPosList.foldlM (fun acc p => do
+            pure (addUniqueLts acc (<- posFlatten 256 ctx.file callSp p))) []
+          let projFlat <- posFlatten 256 ctx.file callSp projWithCaps
+          if !sigRetLts.isEmpty && projFlat.isEmpty && !allArgFlat.isEmpty then
+            -- Conservative fallback when a borrow-returning callee lacks matching formal lifetime binders.
+            pure (.leaf (addUniqueLts calFlat allArgFlat))
+          else
+            posAddLts 256 ctx.file callSp calFlat projWithCaps
+      | _ =>
+        let calFlat0 <- posFlatten 256 ctx.file callSp calPos
+        let calFlat :=
+          match outerCalBorrowLt? with
+          | none => calFlat0
+          | some olt => if retLts.contains olt then calFlat0 else calFlat0.filter (· != olt)
+        let allArgFlat <- argPosList.foldlM (fun acc p => do
+          pure (addUniqueLts acc (<- posFlatten 256 ctx.file callSp p))) []
+        pure (.leaf (addUniqueLts calFlat allArgFlat))
 
 /-- Structural positional explicit-lifetime check comparing computed `PosOrigins` against the
-    declared return `InferTy` (`C1-S1-4`, `REG-S1A-3`). Fails closed at fuel 0. -/
+    declared return `InferTy` (`C1-S1-4`, `REG-S1A-3`, `REG-S1R2-1..3`). Fails closed at fuel 0. -/
 private def checkPosOrigins (fuel : Nat) (ctx : OwnCtx) (fnName : String) (sp : Span)
     (actual : PosOrigins) (expTy : InferTy) : Except OwnershipError Unit := do
   match fuel with
   | 0 => throw { file := ctx.file, span := sp, message := "lifetime positional check exceeded maximum type depth" }
   | fuel' + 1 =>
     let resExp := applySubst ctx.subst expTy
+    let checkFlat : Except OwnershipError Unit := do
+      let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
+      for lt in (<- posFlatten 256 ctx.file sp actual) do
+        if !expLts.contains lt then
+          throw { file := ctx.file, span := sp
+                , message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime position in `{fnName}`" }
     match actual, resExp with
+    | .fn capLts retPos, .fn _ expRet =>
+      let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
+      for lt in capLts do
+        if !expLts.contains lt then
+          throw { file := ctx.file, span := sp
+                , message := s!"returned closure captures borrow lifetime `'{lt}` not declared in return function type of `{fnName}`" }
+      checkPosOrigins fuel' ctx fnName sp retPos expRet
+    | .fn capLts retPos, .borrow _ (.fn _ expRet) =>
+      let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
+      for lt in capLts do
+        if !expLts.contains lt then
+          throw { file := ctx.file, span := sp
+                , message := s!"returned closure captures borrow lifetime `'{lt}` not declared in return function type of `{fnName}`" }
+      checkPosOrigins fuel' ctx fnName sp retPos expRet
     | .tuple elems, .tuple expElems =>
       if elems.length == expElems.length then
         for (el, ety) in elems.zip expElems do
           checkPosOrigins fuel' ctx fnName sp el ety
-      else
-        let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
-        for lt in posFlatten 64 actual do
-          if !expLts.contains lt then
-            throw { file := ctx.file, span := sp
-                  , message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime position in `{fnName}`" }
+      else checkFlat
     | .record rname fs, .con rn lts rargs =>
       if rname == rn then
         if let some rinfo := ctx.tenv.findRecord rn then
@@ -1443,18 +1704,8 @@ private def checkPosOrigins (fuel : Nat) (ctx : OwnCtx) (fnName : String) (sp : 
             if let some (_, rawFty) := rinfo.fields.find? (fun (n, _) => n == fname) then
               let instFty := instLifetimesAndVars 64 ltMap tvMap rawFty
               checkPosOrigins fuel' ctx fnName sp fp instFty
-        else
-          let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
-          for lt in posFlatten 64 actual do
-            if !expLts.contains lt then
-              throw { file := ctx.file, span := sp
-                    , message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime position in `{fnName}`" }
-      else
-        let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
-        for lt in posFlatten 64 actual do
-          if !expLts.contains lt then
-            throw { file := ctx.file, span := sp
-                  , message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime position in `{fnName}`" }
+        else checkFlat
+      else checkFlat
     | .ctor cname args, .con an lts aargs =>
       if let some adt := ctx.tenv.findAdt an then
         if let some cinfo := adt.ctors.find? (fun c => c.name == cname) then
@@ -1464,30 +1715,10 @@ private def checkPosOrigins (fuel : Nat) (ctx : OwnCtx) (fnName : String) (sp : 
             for (ap, rawFty) in args.zip cinfo.fieldTys do
               let instFty := instLifetimesAndVars 64 ltMap tvMap rawFty
               checkPosOrigins fuel' ctx fnName sp ap instFty
-          else
-            let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
-            for lt in posFlatten 64 actual do
-              if !expLts.contains lt then
-                throw { file := ctx.file, span := sp
-                      , message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime position in `{fnName}`" }
-        else
-          let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
-          for lt in posFlatten 64 actual do
-            if !expLts.contains lt then
-              throw { file := ctx.file, span := sp
-                    , message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime position in `{fnName}`" }
-      else
-        let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
-        for lt in posFlatten 64 actual do
-          if !expLts.contains lt then
-            throw { file := ctx.file, span := sp
-                  , message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime position in `{fnName}`" }
-    | leafPos, _ =>
-      let expLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst resExp
-      for lt in posFlatten 64 leafPos do
-        if !expLts.contains lt then
-          throw { file := ctx.file, span := sp
-                , message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime position in `{fnName}`" }
+          else checkFlat
+        else checkFlat
+      else checkFlat
+    | _, _ => checkFlat
 
 /-- Verify affine ownership, read-only lifetimes, and linear discharge for every function in a `TModule`. -/
 def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
@@ -1502,8 +1733,9 @@ def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
     for (pp, pty) in f.params do
       let ps <- bindTPatSlots tm.file tenv f.linearVars tm.subst fnScope false [] pp
       paramSlots := ps ++ paramSlots
-      let pPos <- inferTyToPosOrigins 64 ctx f.span pty
-      paramPosEnv := bindTPatPos 64 pp pPos ++ paramPosEnv
+      let pPos <- inferTyToPosOrigins 128 ctx f.span pty
+      let bound <- bindTPatPos 256 tm.file f.span pp pPos
+      paramPosEnv := bound ++ paramPosEnv
     if let some decExpr := f.decreases then
       -- Ghost termination measure: verify borrow/move hygiene on an isolated snapshot of params.
       let _ <- checkExpr 2048 ctx paramSlots [] [] decExpr
@@ -1520,8 +1752,8 @@ def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
       | .paramLifetime lt =>
         if !expectedRetLts.contains lt then
           throw { file := tm.file, span := f.span, message := s!"returned borrow lifetime `'{lt}` does not match declared return lifetime in `{f.displayName}`" }
-    -- 3. Structural positional check for explicit return lifetimes (`C1-S1-4`, `REG-S1A-3`).
+    -- 3. Structural positional check for explicit return lifetimes (`C1-S1-4`, `REG-S1A-3`, `REG-S1R2-1..3`).
     let bodyPos <- evalPosOrigins 128 ctx paramPosEnv f.body
-    checkPosOrigins 64 ctx f.displayName (texprSpan f.body) bodyPos f.retTy
+    checkPosOrigins 128 ctx f.displayName (texprSpan f.body) bodyPos f.retTy
 
 end Xylem.Core

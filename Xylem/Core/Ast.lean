@@ -146,6 +146,7 @@ structure RecordDecl where
 
 structure SigDecl where
   name : String
+  eqConstraints : List String := []
   ty : TyExpr
   span : Span
   deriving Repr, BEq

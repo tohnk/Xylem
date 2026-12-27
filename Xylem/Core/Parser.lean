@@ -1187,6 +1187,85 @@ private def parseRecordAfterKw (fuel : Nat) (isLinear : Bool) (startSpan : Span)
   | _ =>
     .error { span := st.peek.span, message := s!"expected record type name after `record`, got {st.peek.kind.describe}" }
 
+private def findMatchingRParen (fuel : Nat) (st : PState) (delta depth : Nat) : Option Nat :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    let tok := st.peekAt delta
+    match tok.kind with
+    | .eof | .vClose => none
+    | .lParen => findMatchingRParen fuel' st (delta + 1) (depth + 1)
+    | .rParen =>
+      if depth == 1 then some delta
+      else findMatchingRParen fuel' st (delta + 1) (depth - 1)
+    | _ => findMatchingRParen fuel' st (delta + 1) depth
+
+private def parseParenEqConstraints (fuel : Nat) (st : PState) (acc : List String) : PResult (List String) :=
+  match fuel with
+  | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+  | fuel' + 1 =>
+    let tok := st.peek
+    match tok.kind with
+    | .upperIdent cname =>
+      if cname != "Eq" then
+        .error { span := tok.span, message := s!"unknown type constraint `{cname}` (Xylem has no user-defined type classes; only built-in `Eq` is supported)" }
+      else
+        let st1 := { st with pos := st.pos + 1 }
+        match st1.peek.kind with
+        | .lowerIdent tv =>
+          if acc.contains tv then
+            .error { span := st1.peek.span, message := s!"duplicate `Eq {tv}` constraint in signature" }
+          else
+            let st2 := { st1 with pos := st1.pos + 1 }
+            let acc' := tv :: acc
+            if st2.peek.kind == TokKind.comma then
+              parseParenEqConstraints fuel' { st2 with pos := st2.pos + 1 } acc'
+            else if st2.peek.kind == TokKind.rParen then
+              let st3 := { st2 with pos := st2.pos + 1 }
+              match expectTok .fatArrow st3 with
+              | .error e => .error e
+              | .ok (_, st4) => .ok (acc'.reverse, st4)
+            else
+              .error { span := st2.peek.span, message := s!"expected `,` or `)` in `Eq` constraint list, got {st2.peek.kind.describe}" }
+        | _ =>
+          .error { span := st1.peek.span, message := s!"expected type variable after `Eq` constraint, got {st1.peek.kind.describe}" }
+    | .rParen =>
+      if acc.isEmpty then
+        .error { span := tok.span, message := "empty constraint list before `=>`" }
+      else
+        .error { span := tok.span, message := "trailing comma in `Eq` constraint list" }
+    | _ =>
+      .error { span := tok.span, message := s!"expected `Eq <typeVar>` constraint, got {tok.kind.describe}" }
+
+private def parseSigConstraints (fuel : Nat) (st : PState) : PResult (List String) :=
+  let tok := st.peek
+  match tok.kind with
+  | .upperIdent cname =>
+    let t1 := st.peekAt 1
+    let t2 := st.peekAt 2
+    if t2.kind == TokKind.fatArrow then
+      if cname != "Eq" then
+        .error { span := tok.span, message := s!"unknown type constraint `{cname}` (Xylem has no user-defined type classes; only built-in `Eq` is supported)" }
+      else
+        match t1.kind with
+        | .lowerIdent tv =>
+          .ok ([tv], { st with pos := st.pos + 3 })
+        | _ =>
+          .error { span := t1.span, message := s!"expected type variable after `Eq` constraint, got {t1.kind.describe}" }
+    else if cname == "Eq" && t1.kind == TokKind.fatArrow then
+      .error { span := t1.span, message := "expected type variable after `Eq` constraint" }
+    else
+      .ok ([], st)
+  | .lParen =>
+    match findMatchingRParen fuel st 1 1 with
+    | some endDelta =>
+      if (st.peekAt (endDelta + 1)).kind == TokKind.fatArrow then
+        parseParenEqConstraints fuel { st with pos := st.pos + 1 } []
+      else
+        .ok ([], st)
+    | none => .ok ([], st)
+  | _ => .ok ([], st)
+
 private def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
   let tok := st.peek
   match tok.kind with
@@ -1238,10 +1317,16 @@ private def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
     let st1 := { st with pos := st.pos + 1 }
     if st1.peek.kind == TokKind.colon then
       let st2 := { st1 with pos := st1.pos + 1 }
-      match parseTyExpr fuel st2 with
+      match parseSigConstraints fuel st2 with
       | .error e => .error e
-      | .ok (ty, st3) =>
-        .ok (.sig { name := name, ty := ty, span := Span.merge tok.span ty.span }, st3)
+      | .ok (eqCs, st2b) =>
+        match parseTyExpr fuel st2b with
+        | .error e => .error e
+        | .ok (ty, st3) =>
+          if st3.peek.kind == TokKind.fatArrow then
+            .error { span := st3.peek.span, message := "unexpected `=>` in type signature (only top-level `Eq a => ...` or `(Eq a, Eq b) => ...` constraints are supported)" }
+          else
+            .ok (.sig { name := name, eqConstraints := eqCs, ty := ty, span := Span.merge tok.span ty.span }, st3)
     else
       match parseParamsAndDecreases fuel st1 [] with
       | .error e => .error e

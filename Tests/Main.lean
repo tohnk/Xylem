@@ -599,13 +599,13 @@ private def testRejections : IO Unit := do
     "pure module M exposing (main)\n\nmain : Bool\nmain = 1 < 2 < 3\n"
     "non-associative"
 
-  assertReject "core_requires_sig_private"
-    "core module M exposing (main)\n\nhelper x = x + 1\n\nmain : Int\nmain = helper 1\n"
-    "explicit type signature required"
+  assertReject "unannot_2_borrow_return_requires_sig"
+    "core module M exposing (main)\n\npick x y =\n  let _ = String.length x\n      _ = String.length y\n  in x\n\nmain = 0\n"
+    "explicit type signature with named lifetimes"
 
-  assertReject "export_requires_sig"
-    "pure module M exposing (main)\n\nmain = 42\n"
-    "explicit type signature required on exported function"
+  assertReject "unannot_higher_ranked_borrow_requires_sig"
+    "core module M exposing (main)\n\nwithTemp f =\n  let s = \"hi\"\n  in f &s\n\nmain = 0\n"
+    "higher-ranked borrow lifetime"
 
   assertReject "unused_let"
     "pure module M exposing (main)\n\nmain : Int\nmain =\n  let x = 1\n  in 2\n"
@@ -684,8 +684,12 @@ private def testRejections : IO Unit := do
     "pure module M exposing (main)\n\nmain : Bool\nmain = (\\x -> x + 1) == (\\y -> y + 1)\n"
     "function types do not satisfy `Eq`"
 
+  assertReject "eq_missing_on_written_sig_rejected"
+    "core module M exposing (main)\n\nsame : a -> a -> Bool\nsame x y = x == y\n\nmain : Bool\nmain = same 1 1\n"
+    "requires `Eq` in `same`"
+
   assertReject "eq_on_function_via_generic"
-    "core module M exposing (main)\n\nsame : a -> a -> Bool\nsame x y = x == y\n\nmain : Bool\nmain = same (\\x -> x + 1) (\\y -> y + 1)\n"
+    "core module M exposing (main)\n\nsame : Eq a => a -> a -> Bool\nsame x y = x == y\n\nmain : Bool\nmain = same (\\x -> x + 1) (\\y -> y + 1)\n"
     "do not satisfy `Eq`"
 
   assertReject "ord_without_deriving"
@@ -997,8 +1001,16 @@ private def testRejections : IO Unit := do
     "through a read-only borrow"
 
   assertReject "m5_tc_forward_eq_vars_propagation"
-    "core module M exposing (main)\n\ncaller : a -> a -> Bool\ncaller x y = eqLater x y\n\neqLater : b -> b -> Bool\neqLater u v = u == v\n\nmain : Bool\nmain = caller (\\x -> x + 1) (\\y -> y + 1)\n"
+    "core module M exposing (main)\n\ncaller x y = eqLater x y\n\neqLater u v = u == v\n\nmain : Bool\nmain = caller (\\x -> x + 1) (\\y -> y + 1)\n"
     "function types do not satisfy `Eq`"
+
+  assertReject "stage1_written_sig_missing_transitive_eq"
+    "core module M exposing (main)\n\ncaller : a -> a -> Bool\ncaller x y = eqLater x y\n\neqLater : Eq b => b -> b -> Bool\neqLater u v = u == v\n\nmain : Bool\nmain = caller 1 1\n"
+    "type variable `a` requires `Eq` in `caller`"
+
+  assertReject "stage1_written_sig_missing_unannot_callee_eq"
+    "core module M exposing (main)\n\ncaller : a -> a -> Bool\ncaller x y = eqLater x y\n\neqLater u v = u == v\n\nmain : Bool\nmain = caller 1 1\n"
+    "type variable `a` requires `Eq` in `caller`"
 
   assertReject "m5_tc_undeclared_return_lifetime"
     "core module M exposing (main)\n\nbad : Int -> &'a String\nbad _n = &\"hi\"\n\nmain : Int\nmain = 0\n"
@@ -1369,6 +1381,44 @@ private def testRejections : IO Unit := do
     | .ok (.int 5) => pure ()
     | other => throw <| IO.userError s!"FAIL [reg_s1a_3_valid_destructure_and_selectFirst]: expected 5, got {repr other}"
 
+  -- === Stage 1 rejections: explicit `Eq a =>` syntax, strict written contracts, principal Affine/Linear inference ===
+  assertReject "stage1_eq_unknown_typeclass"
+    "core module M exposing (main)\n\nf : Ord a => a -> Bool\nf _x = True\n\nmain = 0\n"
+    "no user-defined type classes"
+  assertReject "stage1_eq_paren_unknown_typeclass"
+    "core module M exposing (main)\n\nf : (Eq a, Ord b) => a -> b -> Bool\nf x _y = x == x\n\nmain = 0\n"
+    "no user-defined type classes"
+  assertReject "stage1_eq_unused_constraint"
+    "core module M exposing (main)\n\nf : Eq z => a -> a\nf x = x\n\nmain = f 1\n"
+    "unused `Eq` constraint on `z`"
+  assertReject "stage1_eq_linear_conflict"
+    "core module M exposing (main)\n\nf : Eq a => linear a -> Bool\nf _x = True\n\nmain = 0\n"
+    "cannot combine `Eq` and `linear`"
+  assertReject "stage1_eq_duplicate_constraint"
+    "core module M exposing (main)\n\nf : (Eq a, Eq a) => a -> a -> Bool\nf x y = x == y\n\nmain = f 1 1\n"
+    "duplicate `Eq a` constraint"
+  assertReject "stage1_eq_empty_constraint_list"
+    "core module M exposing (main)\n\nf : () => Int -> Int\nf x = x\n\nmain = f 1\n"
+    "empty constraint list"
+  assertReject "stage1_unannot_drop_param_rejects_linear"
+    "core module M exposing (main)\n\nlinear data Tx = Tx Int\n\ndropIt _x = 0\n\nmain = dropIt (Tx 5)\n"
+    "where a non-linear (affine) type is required"
+  assertReject "stage1_unannot_branch_drop_rejects_linear"
+    "core module M exposing (main)\n\nlinear data Tx = Tx Int\n\npick b x y =\n  case b of\n    True -> x\n    False -> y\n\ncommit (Tx n) = n\n\nmain = commit (pick True (Tx 1) (Tx 2))\n"
+    "where a non-linear (affine) type is required"
+  assertReject "stage1_unannot_closure_capture_rejects_linear"
+    "core module M exposing (main)\n\nlinear data Tx = Tx Int\n\nmkConst x = \\_u -> x\n\ncommit (Tx n) = n\n\nmain =\n  let f = mkConst (Tx 5)\n  in commit (f 0)\n"
+    "where a non-linear (affine) type is required"
+  assertReject "stage1_unannot_copy_rejects_linear"
+    "core module M exposing (main)\n\nlinear data Tx = Tx Int\n\ndupCopy x = (copy x, x)\n\nmain =\n  let (Tx a, Tx b) = dupCopy (Tx 1)\n  in a + b\n"
+    "where a non-linear (affine) type is required"
+  assertReject "stage1_unannot_eq_rejects_linear"
+    "core module M exposing (main)\n\nlinear data Tx = Tx Int\n\nisEq x y = x == y\n\nmain = isEq (Tx 1) (Tx 1)\n"
+    "does not opt in to `Eq`"
+  assertReject "stage1_unannot_local_borrow_escape_rejected"
+    "pure module M exposing (main)\n\nbad _n =\n  let s = \"hi\"\n  in &s\n\nmain = String.length (bad 0)\n"
+    "cannot return borrow referencing local variable"
+
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
   runDifferentialCase tc "arith_basic"
@@ -1557,7 +1607,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   runDifferentialCase tc "m2_polymorphic_eq"
     ("core module PolyEq exposing (main)\n\n" ++
      "record Pair = { a : Int, b : Bool } deriving (Eq)\n\n" ++
-     "same : a -> a -> Bool\n" ++
+     "same : Eq a => a -> a -> Bool\n" ++
      "same x y = x == y\n\n" ++
      "main : Bool\n" ++
      "main =\n" ++
@@ -1945,6 +1995,94 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
        "  in A_M_m.f 1 + A.m_M_f 2 + Array.length &a + n\n")
     ]
     (.ok (.int (11 + 22 + 3 + 3)))
+
+  -- === Stage 1 differential suite: global HM principal inference & explicit `Eq a =>` ===
+  runDifferentialCase tc "stage1_global_hm_inference_core_and_exports"
+    ("core module GlobalHm exposing (main, id, listLen, isEven)\n\n" ++
+     "data List a = Nil | Cons a (List a)\n\n" ++
+     "main =\n" ++
+     "  let n = id 10\n" ++
+     "      b = id True\n" ++
+     "      s = id \"hello\"\n" ++
+     "      xs = Cons 1 (Cons 2 (Cons 3 Nil))\n" ++
+     "      ys = Cons True (Cons False Nil)\n" ++
+     "      ev = isEven 6\n" ++
+     "  in case b && ev of\n" ++
+     "    True -> n + String.length &s + listLen xs + listLen ys\n" ++
+     "    False -> 0\n\n" ++
+     "id x = x\n\n" ++
+     "listLen xs =\n" ++
+     "  case xs of\n" ++
+     "    Nil -> 0\n" ++
+     "    Cons _ rest -> 1 + listLen rest\n\n" ++
+     "isEven n decreases n =\n" ++
+     "  case\n" ++
+     "    | n <= 0 -> True\n" ++
+     "    | otherwise -> isOdd (n - 1)\n\n" ++
+     "isOdd n decreases n =\n" ++
+     "  case\n" ++
+     "    | n <= 0 -> False\n" ++
+     "    | otherwise -> isEven (n - 1)\n")
+    (.ok (.int (10 + 5 + 3 + 2)))
+
+  runDifferentialCase tc "stage1_unannot_principal_linear_and_eq"
+    ("core module PrincipalKinds exposing (main)\n\n" ++
+     "linear data Tx = Tx Int\n\n" ++
+     "bothEq : (Eq a, Eq b) => a -> a -> b -> b -> Bool\n" ++
+     "bothEq x1 x2 y1 y2 = (x1 == x2) && (y1 == y2)\n\n" ++
+     "bumpTx (Tx k) = Tx (k + 1)\n\n" ++
+     "repeatApply n f x decreases n =\n" ++
+     "  case\n" ++
+     "    | n <= 0 -> x\n" ++
+     "    | otherwise ->\n" ++
+     "      let next = f x\n" ++
+     "      in repeatApply (n - 1) f next\n\n" ++
+     "main =\n" ++
+     "  let t1 = idVal (Tx 7)\n" ++
+     "      t1b = repeatApply 3 bumpTx t1\n" ++
+     "      t2 = keepFirst t1b \"dropped\"\n" ++
+     "      (s, Tx n) = swapPair (t2, \"ok\")\n" ++
+     "      ok1 = same 3 3 && same True True && bothEq 4 4 \"a\" \"a\"\n" ++
+     "  in case ok1 of\n" ++
+     "    True -> n + String.length &s + repeatApply 2 (\\k -> k + 5) 0\n" ++
+     "    False -> 0\n\n" ++
+     "idVal x = x\n" ++
+     "keepFirst x _y = x\n" ++
+     "swapPair p =\n" ++
+     "  let (a, b) = p\n" ++
+     "  in (b, a)\n" ++
+     "same x y = x == y\n")
+    (.ok (.int (10 + 2 + 10)))
+
+  runDifferentialCase tc "stage1_unannot_single_borrow_return_and_multi_borrow_non_return"
+    ("pure module BorrowInfer exposing (main, firstElem, sumLens, sumPair)\n\n" ++
+     "firstElem arr = Array.get arr 0\n\n" ++
+     "sumLens s1 s2 = String.length s1 + String.length s2\n\n" ++
+     "sumPair (a, b) = String.length a + String.length b\n\n" ++
+     "main =\n" ++
+     "  let xs = [\"alpha\", \"beta\"]\n" ++
+     "      h = firstElem &xs\n" ++
+     "      s = \"xy\"\n" ++
+     "  in sumLens h &s + sumPair (h, &s)\n")
+    (.ok (.int 14))
+
+  runDifferentialModules tc "stage1_multimodule_unannot_poly_export"
+    [ ("Lib.xy",
+       "core module Lib exposing (id, same)\n\n" ++
+       "id x = x\n\n" ++
+       "same x y = x == y\n")
+    , ("App.xy",
+       "core module App exposing (main)\n" ++
+       "import Lib\n\n" ++
+       "linear data Tx = Tx Int\n\n" ++
+       "main =\n" ++
+       "  let Tx n = Lib.id (Tx 9)\n" ++
+       "      m = Lib.id 4\n" ++
+       "  in case Lib.same m 4 && Lib.same \"k\" \"k\" of\n" ++
+       "    True -> n + m\n" ++
+       "    False -> 0\n")
+    ]
+    (.ok (.int 13))
 
   -- === Runtime Trap Differential Suite (Int + Float + Byte + Array/Arena/String OOB) ===
   runDifferentialCase tc "trap_add_overflow"
@@ -2997,6 +3135,15 @@ private def testMilestone4VerificationSuite : IO Unit := do
     if containsSubstr rendered "BuiltinOp." || !containsSubstr rendered "Float.compare" then
       throw <| IO.userError s!"FAIL [s1_seam_3_hol_builtin_name]: bad rendered builtin name:\n{rendered}"
 
+  -- Stage 1: unannotated `core` module verified end-to-end by built-in LCF HOL/Isar verifier
+  assertVerifyOk "stage1_hol_unannotated_core_module"
+    "core module UnannotHol exposing (double, id)\n\ndouble x = x + x\n\nid x = x\n"
+    ("proof UnannotHol\n" ++
+     "requires double (x : Int) : -4611686018427387904 <= x /\\ x <= 4611686018427387903\n" ++
+     "obligation double_int_overflow_1 : by arith\n" ++
+     "theorem t_double : double 21 = 42 by simp [double]\n")
+    1 1
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -3007,5 +3154,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 tests passed (unit + zero-cost/in-place IR checks + 82 rejection + 40 HOL/Isar verification & soundness regression + 45 differential + 2 native shell/FFI x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stage 1 tests passed (unit + zero-cost/in-place IR checks + 97 rejection + 41 HOL/Isar verification & soundness regression + 49 differential + 2 native shell/FFI x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

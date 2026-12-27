@@ -60,6 +60,7 @@ inductive TokKind where
   | amp
   | eq
   | arrow
+  | fatArrow
   | pipe
   | pipeGt
   -- Operators
@@ -132,6 +133,7 @@ def TokKind.describe : TokKind -> String
   | .amp => "`&`"
   | .eq => "`=`"
   | .arrow => "`->`"
+  | .fatArrow => "`=>`"
   | .pipe => "`|`"
   | .pipeGt => "`|>`"
   | .plus => "`+`"
@@ -522,6 +524,9 @@ private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
     | '&' :: '&' :: rest =>
       let p' := advancePos (advancePos p '&') '&'
       lexLoop fuel' rest p' (Token.mk .ampAmp { startPos := p, endPos := p' } :: acc)
+    | '=' :: '>' :: rest =>
+      let p' := advancePos (advancePos p '=') '>'
+      lexLoop fuel' rest p' (Token.mk .fatArrow { startPos := p, endPos := p' } :: acc)
     | '=' :: '=' :: rest =>
       let p' := advancePos (advancePos p '=') '='
       lexLoop fuel' rest p' (Token.mk .eqEq { startPos := p, endPos := p' } :: acc)

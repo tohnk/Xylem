@@ -805,7 +805,6 @@ private structure TCState where
   holes : List HoleRecord
   eqChecks : List EqConstraint
   affineChecks : List AffineKindConstraint
-  pendingCallInsts : List (String × String × List InferTy × Span) := []
 
 /-- Peel ALL outer `.borrow` layers from a resolved `InferTy`, returning the innermost explicit
     lifetime (if any) and the underlying non-borrow type. -/
@@ -1279,17 +1278,14 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             | some (_, mn, exn) => markExposedUsed mn exn st
             | none => st
           let ((instTy, instArgs), st1) := instantiateScheme sp sc stM
-          let st2 :=
-            if sc.isForeign || instArgs.isEmpty then st1
-            else { st1 with pendingCallInsts := (ctx.curFnName, canonName, instArgs, sp) :: st1.pendingCallInsts }
           if sc.isForeign then
-            return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st2)
+            return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st1)
           else
             match instTy with
             | .fn _ _ =>
-              return ((.topRef canonName instArgs instTy sp, instTy), st2)
+              return ((.topRef canonName instArgs instTy sp, instTy), st1)
             | _ =>
-              return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st2)
+              return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st1)
         | none =>
           throw { span := sp, message := s!"unbound identifier `{name}`" }
     | .qualVar modName member sp =>
@@ -1769,6 +1765,606 @@ private def hasIoCapType (tenv : TypeEnv) (s : Subst) (ty : InferTy) : Bool :=
             | none => false
       | _ => false
   check 64 [] ty
+
+/-!
+Stage 1 Global HM Principal Inference & Strict Written-Signature Helpers:
+- Dependency-ordered Kosaraju SCCs over unannotated top-level functions (callees first).
+- Principal `quantVars`, `eqVars`, and `linearVars` generalization for unannotated SCCs.
+- Explicit-signature enforcement for higher-ranked borrow lifetimes and 2+-input return borrows.
+- Intra-SCC recursive `.topRef` instantiation rewriting so `Lower.lean` receives matching `instArgs`.
+-/
+
+private def collectAstPatNames (fuel : Nat) (p : Pat) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match p with
+    | .wild _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => []
+    | .var name _ => [name]
+    | .tuple elems _ => elems.foldl (fun acc e => acc ++ collectAstPatNames fuel' e) []
+    | .ctor _ args _ => args.foldl (fun acc a => acc ++ collectAstPatNames fuel' a) []
+    | .record _ fields _ _ => fields.foldl (fun acc (_, fp) => acc ++ collectAstPatNames fuel' fp) []
+
+private def collectAstFreeVars (fuel : Nat) (bound : List String) (e : Expr) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match e with
+    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .qualVar _ _ _ | .ctor _ _ | .qualCtor _ _ _ | .hole _ _ => []
+    | .var name _ => if bound.contains name then [] else [name]
+    | .tuple elems _ | .arrayLit elems _ =>
+      elems.foldl (fun acc el => acc ++ collectAstFreeVars fuel' bound el) []
+    | .recordLit _ fields _ =>
+      fields.foldl (fun acc (_, fe) => acc ++ collectAstFreeVars fuel' bound fe) []
+    | .recordUpdate base updates _ =>
+      let bvs := collectAstFreeVars fuel' bound base
+      updates.foldl (fun acc (_, ue) => acc ++ collectAstFreeVars fuel' bound ue) bvs
+    | .fieldAccess target _ _ | .borrow target _ | .copyExpr target _ | .unary _ target _ =>
+      collectAstFreeVars fuel' bound target
+    | .binary _ lhs rhs _ =>
+      collectAstFreeVars fuel' bound lhs ++ collectAstFreeVars fuel' bound rhs
+    | .app fn arg _ =>
+      collectAstFreeVars fuel' bound fn ++ collectAstFreeVars fuel' bound arg
+    | .lambda params body _ =>
+      let pNames := params.foldl (fun acc p => acc ++ collectAstPatNames 64 p) []
+      collectAstFreeVars fuel' (pNames ++ bound) body
+    | .letIn binds body _ =>
+      let (curBound, accVars) := binds.foldl (fun (b, acc) lb =>
+        let rvs := collectAstFreeVars fuel' b lb.rhs
+        let pns := collectAstPatNames 64 lb.pat
+        (pns ++ b, acc ++ rvs)) (bound, [])
+      accVars ++ collectAstFreeVars fuel' curBound body
+    | .caseOf scrut arms _ =>
+      let svs := collectAstFreeVars fuel' bound scrut
+      arms.foldl (fun acc arm =>
+        let armBound := collectAstPatNames 64 arm.pat ++ bound
+        let gvs := arm.guards.foldl (fun gacc g =>
+          let cvs := match g.cond with | some c => collectAstFreeVars fuel' armBound c | none => []
+          gacc ++ cvs ++ collectAstFreeVars fuel' armBound g.body) []
+        let bvs := match arm.body with | some b => collectAstFreeVars fuel' armBound b | none => []
+        acc ++ gvs ++ bvs) svs
+    | .caseGuards guards _ =>
+      guards.foldl (fun acc g =>
+        let cvs := match g.cond with | some c => collectAstFreeVars fuel' bound c | none => []
+        acc ++ cvs ++ collectAstFreeVars fuel' bound g.body) []
+
+private def dedupStrings (xs : List String) : List String :=
+  xs.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) []
+
+/-- Pure fuel-bounded Kosaraju SCC algorithm returning SCCs in **callees-first** topological order. -/
+private def computeUnannotSccs (nodes : List String) (edges : List (String × List String)) :
+    List (List String) :=
+  let getAdj (g : List (String × List String)) (u : String) : List String :=
+    match g.find? (fun (k, _) => k == u) with
+    | some (_, nbrs) => nbrs
+    | none => []
+  let revEdges : List (String × List String) :=
+    nodes.map fun v =>
+      let callers := nodes.filter fun u => (getAdj edges u).contains v
+      (v, callers)
+  let rec dfs1 (fuel : Nat) (u : String) (vis : List String) (revPost : List String) :
+      List String × List String :=
+    match fuel with
+    | 0 => (vis, revPost)
+    | fuel' + 1 =>
+      if vis.contains u then (vis, revPost)
+      else
+        let vis1 := u :: vis
+        let (vis2, rp2) := (getAdj edges u).foldl (fun (vAcc, rAcc) w =>
+          dfs1 fuel' w vAcc rAcc) (vis1, revPost)
+        (vis2, u :: rp2)
+  let dfsFuel := nodes.length * (nodes.length + 2) + 32
+  let (_, revPost) := nodes.foldl (fun (vis, rp) u => dfs1 dfsFuel u vis rp) ([], [])
+  let rec dfs2 (fuel : Nat) (u : String) (vis : List String) (comp : List String) :
+      List String × List String :=
+    match fuel with
+    | 0 => (vis, comp)
+    | fuel' + 1 =>
+      if vis.contains u then (vis, comp)
+      else
+        let vis1 := u :: vis
+        let comp1 := comp ++ [u]
+        (getAdj revEdges u).foldl (fun (vAcc, cAcc) w =>
+          dfs2 fuel' w vAcc cAcc) (vis1, comp1)
+  let (_, sccsCalleesFirst) := revPost.foldl (fun (vis, sccs) u =>
+    if vis.contains u then (vis, sccs)
+    else
+      let (vis', comp) := dfs2 dfsFuel u vis []
+      (vis', comp :: sccs)) ([], [])
+  sccsCalleesFirst
+
+private def collectFreeTyVars (fuel : Nat) (s : Subst) (t : InferTy) (acc : List Nat) : List Nat :=
+  match fuel with
+  | 0 => acc
+  | fuel' + 1 =>
+    match applySubst s t with
+    | .tVar id => if acc.contains id then acc else acc ++ [id]
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file => acc
+    | .array e | .arena e | .borrow _ e => collectFreeTyVars fuel' s e acc
+    | .tuple es => es.foldl (fun a e => collectFreeTyVars fuel' s e a) acc
+    | .con _ _ args => args.foldl (fun a e => collectFreeTyVars fuel' s e a) acc
+    | .fn ps r =>
+      let a1 := ps.foldl (fun a p => collectFreeTyVars fuel' s p a) acc
+      collectFreeTyVars fuel' s r a1
+
+private def tyHasBorrowAny (fuel : Nat) (s : Subst) (t : InferTy) : Bool :=
+  match fuel with
+  | 0 => true -- fail-closed
+  | fuel' + 1 =>
+    match applySubst s t with
+    | .borrow _ _ => true
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .tVar _ => false
+    | .array e | .arena e => tyHasBorrowAny fuel' s e
+    | .tuple es => es.any (tyHasBorrowAny fuel' s)
+    | .con _ lts args => !lts.isEmpty || args.any (tyHasBorrowAny fuel' s)
+    | .fn ps r => ps.any (tyHasBorrowAny fuel' s) || tyHasBorrowAny fuel' s r
+
+private def hasHigherRankedBorrowTy (fuel : Nat) (s : Subst) (t : InferTy) : Bool :=
+  match fuel with
+  | 0 => true -- fail-closed
+  | fuel' + 1 =>
+    match applySubst s t with
+    | .fn ps r =>
+      ps.any (tyHasBorrowAny fuel' s) || tyHasBorrowAny fuel' s r
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .tVar _ => false
+    | .array e | .arena e | .borrow _ e => hasHigherRankedBorrowTy fuel' s e
+    | .tuple es => es.any (hasHigherRankedBorrowTy fuel' s)
+    | .con _ _ args => args.any (hasHigherRankedBorrowTy fuel' s)
+
+private def setOuterBorrowLtsConst (fuel : Nat) (ltName : String) (t : InferTy) : InferTy :=
+  match fuel with
+  | 0 => t
+  | fuel' + 1 =>
+    match t with
+    | .borrow _ inner => .borrow ltName (setOuterBorrowLtsConst fuel' ltName inner)
+    | .array e => .array (setOuterBorrowLtsConst fuel' ltName e)
+    | .arena e => .arena (setOuterBorrowLtsConst fuel' ltName e)
+    | .tuple es => .tuple (es.map (setOuterBorrowLtsConst fuel' ltName))
+    | .con n lts args =>
+      .con n (lts.map fun _ => ltName) (args.map (setOuterBorrowLtsConst fuel' ltName))
+    | .fn ps r => .fn ps r -- nested function types have independent lifetime scopes
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .tVar _ => t
+
+private def setOuterBorrowLtsFresh (fuel : Nat) (nextIdx : Nat) (t : InferTy) : InferTy × Nat :=
+  match fuel with
+  | 0 => (t, nextIdx)
+  | fuel' + 1 =>
+    match t with
+    | .borrow _ inner =>
+      let lt := s!"_elid{nextIdx}"
+      let (inner', idx') := setOuterBorrowLtsFresh fuel' (nextIdx + 1) inner
+      (.borrow lt inner', idx')
+    | .array e =>
+      let (e', idx') := setOuterBorrowLtsFresh fuel' nextIdx e
+      (.array e', idx')
+    | .arena e =>
+      let (e', idx') := setOuterBorrowLtsFresh fuel' nextIdx e
+      (.arena e', idx')
+    | .tuple es =>
+      let (es', idx') := es.foldl (fun (acc, idx) e =>
+        let (e', i') := setOuterBorrowLtsFresh fuel' idx e
+        (acc ++ [e'], i')) ([], nextIdx)
+      (.tuple es', idx')
+    | .con n lts args =>
+      let (lts', idx1) := lts.foldl (fun (acc, idx) _ =>
+        (acc ++ [s!"_elid{idx}"], idx + 1)) ([], nextIdx)
+      let (args', idx2) := args.foldl (fun (acc, idx) a =>
+        let (a', i') := setOuterBorrowLtsFresh fuel' idx a
+        (acc ++ [a'], i')) ([], idx1)
+      (.con n lts' args', idx2)
+    | .fn ps r => (.fn ps r, nextIdx)
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .tVar _ => (t, nextIdx)
+
+private def syncTPatWithTy (fuel : Nat) (s : Subst) (p : TPat) (targetTy : InferTy) : TPat :=
+  match fuel with
+  | 0 => p
+  | fuel' + 1 =>
+    match p with
+    | .wild _ sp => .wild targetTy sp
+    | .var n _ sp => .var n targetTy sp
+    | .boolLit v sp => .boolLit v sp
+    | .intLit v sp => .intLit v sp
+    | .charLit v sp => .charLit v sp
+    | .unitLit sp => .unitLit sp
+    | .tuple elems _ sp =>
+      match targetTy with
+      | .tuple ets =>
+        .tuple ((elems.zip ets).map fun (ep, et) => syncTPatWithTy fuel' s ep et) targetTy sp
+      | .borrow lt (.tuple ets) =>
+        .tuple ((elems.zip ets).map fun (ep, et) =>
+          syncTPatWithTy fuel' s ep (setOuterBorrowLtsConst 64 lt (applySubst s (match ep with
+            | .wild t _ | .var _ t _ | .tuple _ t _ | .ctor _ _ _ _ t _ | .record _ _ _ _ t _ => t
+            | _ => .borrow lt et)))) targetTy sp
+      | _ => .tuple elems targetTy sp
+    | .ctor cn tn ias args _ sp =>
+      let (newIas, ltOpt?) :=
+        match targetTy with
+        | .con _ _ tArgs => (tArgs, none)
+        | .borrow lt (.con _ _ tArgs) => (tArgs, some lt)
+        | _ => (ias.map (applySubst s), none)
+      let newArgs :=
+        match ltOpt? with
+        | some lt =>
+          args.map fun ap =>
+            let apt := applySubst s (match ap with
+              | .wild t _ | .var _ t _ | .tuple _ t _ | .ctor _ _ _ _ t _ | .record _ _ _ _ t _ => t
+              | _ => .unit)
+            syncTPatWithTy fuel' s ap (setOuterBorrowLtsConst 64 lt apt)
+        | none => args.map fun ap =>
+            let apt := applySubst s (match ap with
+              | .wild t _ | .var _ t _ | .tuple _ t _ | .ctor _ _ _ _ t _ | .record _ _ _ _ t _ => t
+              | _ => .unit)
+            syncTPatWithTy fuel' s ap apt
+      .ctor cn tn newIas newArgs targetTy sp
+    | .record tn ias fields om _ sp =>
+      let (newIas, ltOpt?) :=
+        match targetTy with
+        | .con _ _ tArgs => (tArgs, none)
+        | .borrow lt (.con _ _ tArgs) => (tArgs, some lt)
+        | _ => (ias.map (applySubst s), none)
+      let newFields :=
+        fields.map fun (fn, fi, fp) =>
+          let fpt := applySubst s (match fp with
+            | .wild t _ | .var _ t _ | .tuple _ t _ | .ctor _ _ _ _ t _ | .record _ _ _ _ t _ => t
+            | _ => .unit)
+          let fpt' := match ltOpt? with | some lt => setOuterBorrowLtsConst 64 lt fpt | none => fpt
+          (fn, fi, syncTPatWithTy fuel' s fp fpt')
+      .record tn newIas newFields om targetTy sp
+
+/-- Rewrite intra-SCC recursive `.topRef` calls to supply the generalized `instArgs` and normalized `ty`. -/
+private def rewriteSccTopRefs (fuel : Nat) (sccMap : List (String × List InferTy × InferTy)) (e : TExpr) : TExpr :=
+  match fuel with
+  | 0 => e
+  | fuel' + 1 =>
+    match e with
+    | .intLit v sp => .intLit v sp
+    | .floatLit v sp => .floatLit v sp
+    | .boolLit v sp => .boolLit v sp
+    | .charLit v sp => .charLit v sp
+    | .stringLit v sp => .stringLit v sp
+    | .unitLit sp => .unitLit sp
+    | .localVar n ty sp => .localVar n ty sp
+    | .foreignRef fn sym ty sp => .foreignRef fn sym ty sp
+    | .builtinRef op ias ty sp => .builtinRef op ias ty sp
+    | .derivedCompareRef tn ias ty sp => .derivedCompareRef tn ias ty sp
+    | .topRef fnName instArgs ty sp =>
+      match sccMap.find? (fun (cn, _, _) => cn == fnName) with
+      | some (_, newArgs, newSchemeTy) =>
+        if instArgs.isEmpty then
+          let newTy :=
+            match ty with
+            | .fn [] _ => .fn [] newSchemeTy
+            | _ => newSchemeTy
+          .topRef fnName newArgs newTy sp
+        else .topRef fnName instArgs ty sp
+      | none => .topRef fnName instArgs ty sp
+    | .ctorVal cn tn ias args ty sp =>
+      .ctorVal cn tn ias (args.map (rewriteSccTopRefs fuel' sccMap)) ty sp
+    | .tupleLit elems ty sp =>
+      .tupleLit (elems.map (rewriteSccTopRefs fuel' sccMap)) ty sp
+    | .arrayLit elems ety ty sp =>
+      .arrayLit (elems.map (rewriteSccTopRefs fuel' sccMap)) ety ty sp
+    | .recordLit tn ias fields ty sp =>
+      .recordLit tn ias (fields.map fun (k, v) => (k, rewriteSccTopRefs fuel' sccMap v)) ty sp
+    | .fieldAccess t vb rn ras fn fi ty sp =>
+      .fieldAccess (rewriteSccTopRefs fuel' sccMap t) vb rn ras fn fi ty sp
+    | .recordUpdate base rn ras updates ty sp =>
+      .recordUpdate (rewriteSccTopRefs fuel' sccMap base) rn ras
+        (updates.map fun (steps, v) => (steps, rewriteSccTopRefs fuel' sccMap v)) ty sp
+    | .borrow target ty sp => .borrow (rewriteSccTopRefs fuel' sccMap target) ty sp
+    | .copyExpr target sb ty sp => .copyExpr (rewriteSccTopRefs fuel' sccMap target) sb ty sp
+    | .lambda params body ty sp => .lambda params (rewriteSccTopRefs fuel' sccMap body) ty sp
+    | .call callee args rty sp =>
+      .call (rewriteSccTopRefs fuel' sccMap callee) (args.map (rewriteSccTopRefs fuel' sccMap)) rty sp
+    | .unary op arg ty sp => .unary op (rewriteSccTopRefs fuel' sccMap arg) ty sp
+    | .binary op lhs rhs oty rty sp =>
+      .binary op (rewriteSccTopRefs fuel' sccMap lhs) (rewriteSccTopRefs fuel' sccMap rhs) oty rty sp
+    | .letIn binds body ty sp =>
+      .letIn (binds.map fun b => { b with rhs := rewriteSccTopRefs fuel' sccMap b.rhs })
+        (rewriteSccTopRefs fuel' sccMap body) ty sp
+    | .caseOf scrut sty vb arms ty sp =>
+      .caseOf (rewriteSccTopRefs fuel' sccMap scrut) sty vb
+        (arms.map fun arm =>
+          { arm with
+            guards := arm.guards.map fun g =>
+              { cond := g.cond.map (rewriteSccTopRefs fuel' sccMap)
+              , body := rewriteSccTopRefs fuel' sccMap g.body }
+            body := arm.body.map (rewriteSccTopRefs fuel' sccMap) })
+        ty sp
+    | .caseGuards guards ty sp =>
+      .caseGuards (guards.map fun g =>
+        { cond := g.cond.map (rewriteSccTopRefs fuel' sccMap)
+        , body := rewriteSccTopRefs fuel' sccMap g.body }) ty sp
+
+/-! Exact linear-discharge check for inferring `Affine` vs `Linear` principal kinds on unannotated functions. -/
+
+private abbrev LinSlot := String × Nat × Bool × Bool -- `(name, scopeId, isLinear, isMoved)`
+private abbrev LinEnv := List LinSlot
+
+private def texprTyLocal : TExpr -> InferTy
+  | .intLit _ _ => .int
+  | .floatLit _ _ => .float
+  | .boolLit _ _ => .bool
+  | .charLit _ _ => .char
+  | .stringLit _ _ => .string
+  | .unitLit _ => .unit
+  | .localVar _ t _ | .topRef _ _ t _ | .foreignRef _ _ t _ | .builtinRef _ _ t _
+  | .derivedCompareRef _ _ t _ | .ctorVal _ _ _ _ t _ | .tupleLit _ t _ | .arrayLit _ _ t _
+  | .recordLit _ _ _ t _ | .fieldAccess _ _ _ _ _ _ t _ | .recordUpdate _ _ _ _ t _
+  | .borrow _ t _ | .copyExpr _ _ t _ | .lambda _ _ t _ | .call _ _ t _ | .unary _ _ t _
+  | .binary _ _ _ _ t _ | .letIn _ _ t _ | .caseOf _ _ _ _ t _ | .caseGuards _ t _ => t
+
+private def isTPlaceExprLocal : TExpr -> Bool
+  | .localVar _ _ _ => true
+  | .fieldAccess t _ _ _ _ _ _ _ => isTPlaceExprLocal t
+  | _ => false
+
+private def collectTPatNamesLocal (fuel : Nat) (p : TPat) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match p with
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => []
+    | .var name _ _ => [name]
+    | .tuple elems _ _ => elems.foldl (fun acc e => acc ++ collectTPatNamesLocal fuel' e) []
+    | .ctor _ _ _ args _ _ => args.foldl (fun acc a => acc ++ collectTPatNamesLocal fuel' a) []
+    | .record _ _ fields _ _ _ => fields.foldl (fun acc (_, _, fp) => acc ++ collectTPatNamesLocal fuel' fp) []
+
+private def collectTExprFreeVarsLocal (fuel : Nat) (bound : List String) (e : TExpr) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match e with
+    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => []
+    | .localVar n _ _ => if bound.contains n then [] else [n]
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
+      args.foldl (fun acc a => acc ++ collectTExprFreeVarsLocal fuel' bound a) []
+    | .recordLit _ _ fields _ _ =>
+      fields.foldl (fun acc (_, v) => acc ++ collectTExprFreeVarsLocal fuel' bound v) []
+    | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ =>
+      collectTExprFreeVarsLocal fuel' bound t
+    | .recordUpdate base _ _ updates _ _ =>
+      let bvs := collectTExprFreeVarsLocal fuel' bound base
+      updates.foldl (fun acc (_, v) => acc ++ collectTExprFreeVarsLocal fuel' bound v) bvs
+    | .binary _ lhs rhs _ _ _ =>
+      collectTExprFreeVarsLocal fuel' bound lhs ++ collectTExprFreeVarsLocal fuel' bound rhs
+    | .call callee args _ _ =>
+      let cvs := collectTExprFreeVarsLocal fuel' bound callee
+      args.foldl (fun acc a => acc ++ collectTExprFreeVarsLocal fuel' bound a) cvs
+    | .lambda params body _ _ =>
+      let pns := params.foldl (fun acc (p, _) => acc ++ collectTPatNamesLocal 64 p) []
+      collectTExprFreeVarsLocal fuel' (pns ++ bound) body
+    | .letIn binds body _ _ =>
+      let (curB, acc) := binds.foldl (fun (b, vs) lb =>
+        let rvs := collectTExprFreeVarsLocal fuel' b lb.rhs
+        (collectTPatNamesLocal 64 lb.pat ++ b, vs ++ rvs)) (bound, [])
+      acc ++ collectTExprFreeVarsLocal fuel' curB body
+    | .caseOf scrut _ _ arms _ _ =>
+      let svs := collectTExprFreeVarsLocal fuel' bound scrut
+      arms.foldl (fun acc arm =>
+        let ab := collectTPatNamesLocal 64 arm.pat ++ bound
+        let gvs := arm.guards.foldl (fun ga g =>
+          let cvs := match g.cond with | some c => collectTExprFreeVarsLocal fuel' ab c | none => []
+          ga ++ cvs ++ collectTExprFreeVarsLocal fuel' ab g.body) []
+        let bvs := match arm.body with | some b => collectTExprFreeVarsLocal fuel' ab b | none => []
+        acc ++ gvs ++ bvs) svs
+    | .caseGuards guards _ _ =>
+      guards.foldl (fun acc g =>
+        let cvs := match g.cond with | some c => collectTExprFreeVarsLocal fuel' bound c | none => []
+        acc ++ cvs ++ collectTExprFreeVarsLocal fuel' bound g.body) []
+
+private def lookupLinSlot (name : String) : LinEnv -> Option LinSlot
+  | [] => none
+  | sl :: rest => if sl.1 == name then some sl else lookupLinSlot name rest
+
+private def markLinSlotMoved (name : String) : LinEnv -> LinEnv
+  | [] => []
+  | (n, sid, isLin, isMv) :: rest =>
+    if n == name then (n, sid, isLin, true) :: rest
+    else (n, sid, isLin, isMv) :: markLinSlotMoved name rest
+
+private def linScopeDischarged (scopeId : Nat) (env : LinEnv) : Bool :=
+  env.all fun (_, sid, isLin, isMv) => !(sid == scopeId && isLin && !isMv)
+
+private def mergeLinBranchEnvs (baseEnv : LinEnv) (branches : List LinEnv) : Option LinEnv := do
+  let mut out : LinEnv := []
+  for (name, sid, isLin, wasMv) in baseEnv do
+    let states := branches.map fun bEnv =>
+      match bEnv.find? (fun (n, s, _, _) => n == name && s == sid) with
+      | some (_, _, _, mv) => mv
+      | none => wasMv
+    let anyMv := states.any id
+    let allMv := states.all id
+    if isLin && anyMv && !allMv then
+      none
+    out := out ++ [(name, sid, isLin, anyMv)]
+  return out
+
+private def bindLinPat (fuel : Nat) (tenv : TypeEnv) (linVars : List Nat) (s : Subst)
+    (scopeId : Nat) (inBorrow : Bool) (p : TPat) : Option LinEnv :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match p with
+    | .wild ty _ =>
+      if !inBorrow && classifyOwnership tenv linVars s ty == .linear then none
+      else some []
+    | .var name ty _ =>
+      let isLin := !inBorrow && classifyOwnership tenv linVars s ty == .linear
+      if isLin && name.startsWith "_" then none
+      else some [(name, scopeId, isLin, false)]
+    | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => some []
+    | .tuple elems _ _ =>
+      elems.foldlM (fun acc e => do
+        let ps <- bindLinPat fuel' tenv linVars s scopeId inBorrow e
+        some (ps ++ acc)) []
+    | .ctor _ _ _ args _ _ =>
+      args.foldlM (fun acc a => do
+        let ps <- bindLinPat fuel' tenv linVars s scopeId inBorrow a
+        some (ps ++ acc)) []
+    | .record recName instArgs fields omittedIndices _ _ => do
+      if !inBorrow then
+        if let some rinfo := tenv.findRecord recName then
+          let mapping := rinfo.typeParams.zip instArgs
+          for idx in omittedIndices do
+            if let some (_, rawFty) := rinfo.fields[idx]? then
+              let instFty := substVars mapping rawFty
+              if classifyOwnership tenv linVars s instFty == .linear then
+                none
+      fields.foldlM (fun acc (_, _, fp) => do
+        let ps <- bindLinPat fuel' tenv linVars s scopeId inBorrow fp
+        some (ps ++ acc)) []
+
+private def checkLinExpr (fuel : Nat) (tenv : TypeEnv) (linVars : List Nat) (s : Subst)
+    (scopeId : Nat) (env : LinEnv) (e : TExpr) : Option LinEnv :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match e with
+    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ =>
+      some env
+    | .localVar name _ _ =>
+      match lookupLinSlot name env with
+      | some (_, _, true, true) => none
+      | some (_, _, true, false) => some (markLinSlotMoved name env)
+      | _ => some env
+    | .borrow target _ _ =>
+      if isTPlaceExprLocal target then some env
+      else
+        if classifyOwnership tenv linVars s (texprTyLocal target) == .linear then none
+        else checkLinExpr fuel' tenv linVars s scopeId env target
+    | .copyExpr target srcIsBorrow ty _ =>
+      if classifyOwnership tenv linVars s ty == .linear then none
+      else if !srcIsBorrow && isTPlaceExprLocal target then some env
+      else checkLinExpr fuel' tenv linVars s scopeId env target
+    | .fieldAccess target viaBorrow recName recArgs _ fieldIdx ty _ =>
+      if viaBorrow then
+        checkLinExpr fuel' tenv linVars s scopeId env target
+      else do
+        let isCopyField := classifyOwnership tenv linVars s ty == .copy
+        if !isCopyField || !isTPlaceExprLocal target then
+          if let some rinfo := tenv.findRecord recName then
+            let mapping := rinfo.typeParams.zip recArgs
+            let mut idx : Nat := 0
+            for (_, rawFty) in rinfo.fields do
+              if idx != fieldIdx then
+                let instFty := substVars mapping rawFty
+                if classifyOwnership tenv linVars s instFty == .linear then
+                  none
+              idx := idx + 1
+        if isCopyField && isTPlaceExprLocal target then some env
+        else checkLinExpr fuel' tenv linVars s scopeId env target
+    | .recordUpdate base _ _ updates _ _ => do
+      let env1 <- updates.foldlM (fun cur (_, v) =>
+        checkLinExpr fuel' tenv linVars s scopeId cur v) env
+      checkLinExpr fuel' tenv linVars s scopeId env1 base
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
+      args.foldlM (fun cur a => checkLinExpr fuel' tenv linVars s scopeId cur a) env
+    | .recordLit _ _ fields _ _ =>
+      fields.foldlM (fun cur (_, v) => checkLinExpr fuel' tenv linVars s scopeId cur v) env
+    | .unary _ arg _ _ =>
+      checkLinExpr fuel' tenv linVars s scopeId env arg
+    | .binary .and lhs rhs _ _ _ | .binary .or lhs rhs _ _ _ => do
+      let env1 <- checkLinExpr fuel' tenv linVars s scopeId env lhs
+      let env2 <- checkLinExpr fuel' tenv linVars s scopeId env1 rhs
+      mergeLinBranchEnvs env1 [env1, env2]
+    | .binary .eq lhs rhs _ _ _ | .binary .neq lhs rhs _ _ _ => do
+      let env1 <-
+        if isTPlaceExprLocal lhs then some env
+        else if classifyOwnership tenv linVars s (texprTyLocal lhs) == .linear then none
+        else checkLinExpr fuel' tenv linVars s scopeId env lhs
+      if isTPlaceExprLocal rhs then some env1
+      else if classifyOwnership tenv linVars s (texprTyLocal rhs) == .linear then none
+      else checkLinExpr fuel' tenv linVars s scopeId env1 rhs
+    | .binary _ lhs rhs _ _ _ => do
+      let env1 <- checkLinExpr fuel' tenv linVars s scopeId env lhs
+      checkLinExpr fuel' tenv linVars s scopeId env1 rhs
+    | .call callee args _ _ => do
+      let env0 <- if isTPlaceExprLocal callee then some env else checkLinExpr fuel' tenv linVars s scopeId env callee
+      args.foldlM (fun cur a => checkLinExpr fuel' tenv linVars s scopeId cur a) env0
+    | .lambda params body _ _ => do
+      let pns := params.foldl (fun acc (p, _) => acc ++ collectTPatNamesLocal 64 p) []
+      let freeOuter := collectTExprFreeVarsLocal 1024 pns body
+      for vname in freeOuter do
+        match lookupLinSlot vname env with
+        | some (_, _, true, _) => none
+        | _ => pure ()
+      let lamScope := scopeId + 1
+      let lamParamEnv <- params.foldlM (fun acc (pp, _) => do
+        let ps <- bindLinPat 64 tenv linVars s lamScope false pp
+        some (ps ++ acc)) []
+      let nonLinOuter := env.filter (fun (_, _, isLin, _) => !isLin)
+      let lamEnd <- checkLinExpr fuel' tenv linVars s lamScope (lamParamEnv ++ nonLinOuter) body
+      if !linScopeDischarged lamScope lamEnd then none
+      else some env
+    | .letIn binds body _ _ => do
+      let letScope := scopeId + 1
+      let mut curEnv := env
+      for b in binds do
+        let e1 <- checkLinExpr fuel' tenv linVars s letScope curEnv b.rhs
+        let ps <- bindLinPat 64 tenv linVars s letScope false b.pat
+        curEnv := ps ++ e1
+      let endEnv <- checkLinExpr fuel' tenv linVars s letScope curEnv body
+      if !linScopeDischarged letScope endEnv then none
+      else some (endEnv.filter fun (_, sid, _, _) => sid != letScope)
+    | .caseOf scrut scrutTy viaBorrow arms _ _ => do
+      let envAfterScrut <-
+        if viaBorrow then
+          if isTPlaceExprLocal scrut then some env
+          else if classifyOwnership tenv linVars s scrutTy == .linear then none
+          else checkLinExpr fuel' tenv linVars s scopeId env scrut
+        else
+          checkLinExpr fuel' tenv linVars s scopeId env scrut
+      let armScope := scopeId + 1
+      let mut branchEnvs : List LinEnv := []
+      for arm in arms do
+        let ps <- bindLinPat 64 tenv linVars s armScope viaBorrow arm.pat
+        let mut armEnv := ps ++ envAfterScrut
+        if !arm.guards.isEmpty then
+          for g in arm.guards do
+            match g.cond with
+            | some c =>
+              armEnv <- checkLinExpr fuel' tenv linVars s armScope armEnv c
+            | none => pure ()
+            let bEnd <- checkLinExpr fuel' tenv linVars s armScope armEnv g.body
+            if !linScopeDischarged armScope bEnd then none
+            branchEnvs := branchEnvs ++ [bEnd.filter fun (_, sid, _, _) => sid != armScope]
+        else if let some ab := arm.body then
+          let bEnd <- checkLinExpr fuel' tenv linVars s armScope armEnv ab
+          if !linScopeDischarged armScope bEnd then none
+          branchEnvs := branchEnvs ++ [bEnd.filter fun (_, sid, _, _) => sid != armScope]
+      mergeLinBranchEnvs envAfterScrut branchEnvs
+    | .caseGuards guards _ _ => do
+      let mut curEnv := env
+      let mut branchEnvs : List LinEnv := []
+      for g in guards do
+        match g.cond with
+        | some c =>
+          curEnv <- checkLinExpr fuel' tenv linVars s scopeId curEnv c
+        | none => pure ()
+        let bEnd <- checkLinExpr fuel' tenv linVars s scopeId curEnv g.body
+        branchEnvs := branchEnvs ++ [bEnd]
+      mergeLinBranchEnvs env branchEnvs
+
+private def canVarsBeLinearInFn (tenv : TypeEnv) (s : Subst) (fn : TFn) (candLinVars : List Nat) : Bool :=
+  let fnScope : Nat := 1
+  match fn.params.foldlM (fun acc (pp, _) => do
+    let ps <- bindLinPat 64 tenv candLinVars s fnScope false pp
+    some (ps ++ acc)) [] with
+  | none => false
+  | some paramEnv =>
+    let decOk :=
+      match fn.decreases with
+      | none => true
+      | some d => (checkLinExpr 2048 tenv candLinVars s fnScope paramEnv d).isSome
+    if !decOk then false
+    else
+      match checkLinExpr 2048 tenv candLinVars s fnScope paramEnv fn.body with
+      | none => false
+      | some endEnv => linScopeDischarged fnScope endEnv
 
 /-- Typecheck a single module given already-checked upstream `ModuleInterface`s.
     Returns `(TModule, ModuleInterface)`. -/
@@ -2255,8 +2851,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   -- 7. Build top-level scheme environment (local foreigns & functions precede exposed imports!).
   let mut st : TCState :=
     { nextVar := 0, nextBindId := 0, rigidVars := [], linearRigidVars := []
-    , subst := [], usedBinds := [], usedImports := [], holes := [], eqChecks := [], affineChecks := []
-    , pendingCallInsts := [] }
+    , subst := [], usedBinds := [], usedImports := [], holes := [], eqChecks := [], affineChecks := [] }
   let mut localTopEnv : List (String × String × Scheme) := []
   let mut checkedForeigns : List TForeignFn := []
 
@@ -2270,10 +2865,11 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     localTopEnv := localTopEnv ++ [(fd.name, canon, sc)]
     checkedForeigns := checkedForeigns ++ [{ name := canon, cSymbol := fd.cSymbol, paramTys := pTys, retTy := rTy, span := fd.span }]
 
-  let mut fnPlan : List (FnDecl × String × List Nat × List Nat × List InferTy × InferTy × Bool) := []
+  -- `(decl, canon, qVars, linVars, declEqVars, tvMap, paramTys, retTy, hasSig)`
+  let mut signedPlan : List (FnDecl × String × List Nat × List Nat × List Nat × List (String × Nat) × List InferTy × InferTy) := []
+  let mut unannotPlan : List (FnDecl × String × List InferTy × InferTy) := []
   for f in fns do
     let sig? := sigs.find? (fun s => s.name == f.name)
-    let isExported := exportNames.contains f.name
     let canon := qualifyName m.name isEntryModule f.name
     match sig? with
     | some sig =>
@@ -2287,6 +2883,17 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         tvMap := tvMap ++ [(tvn, vid)]
         qVars := qVars ++ [vid]
         if isLin then linVars := linVars ++ [vid]
+      -- Validate explicit `Eq` constraints on written signature (SPEC.md Section 3).
+      let mut declEqVars : List Nat := []
+      for eqTv in sig.eqConstraints do
+        match tvMap.find? (fun (n, _) => n == eqTv) with
+        | none =>
+          throw { file := file, span := sig.span, message := s!"unused `Eq` constraint on `{eqTv}` (type variable does not appear in signature of `{f.name}`)" }
+        | some (_, vid) =>
+          if linVars.contains vid then
+            throw { file := file, span := sig.span, message := s!"type variable `{eqTv}` cannot combine `Eq` and `linear` in `{f.name}` (linear types do not satisfy `Eq`)" }
+          if !declEqVars.contains vid then
+            declEqVars := declEqVars ++ [vid]
       let fullTy <- liftErr (parseTyExprToInfer tenv typeLookup tvMap none none sig.ty true)
       let (sigParams, sigRet) :=
         match fullTy with
@@ -2298,18 +2905,14 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       if !m.layer.allowsLinearIoAndPartial && hasIoCapType tenv [] fullTy then
         throw { file := file, span := sig.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `{m.layer.name}` module `{m.name}`)" }
       let schemeTy := if sigParams.isEmpty then sigRet else InferTy.fn sigParams sigRet
-      fnPlan := fnPlan ++ [(f, canon, qVars, linVars, sigParams, sigRet, true)]
-      localTopEnv := localTopEnv ++ [(f.name, canon, { quantVars := qVars, linearVars := linVars, eqVars := [], ty := schemeTy })]
+      signedPlan := signedPlan ++ [(f, canon, qVars, linVars, declEqVars, tvMap, sigParams, sigRet)]
+      localTopEnv := localTopEnv ++ [(f.name, canon, { quantVars := qVars, linearVars := linVars, eqVars := declEqVars, ty := schemeTy })]
     | none =>
-      if m.layer == .core then
-        throw { file := file, span := f.span, message := s!"explicit type signature required on `{f.name}` in `core` module" }
-      if isExported then
-        throw { file := file, span := f.span, message := s!"explicit type signature required on exported function `{f.name}`" }
       let (pTys, st1) := freshTyVars f.params.length st
       let (rTy, st2) := freshTyVar st1
       st := st2
       let schemeTy := if pTys.isEmpty then rTy else InferTy.fn pTys rTy
-      fnPlan := fnPlan ++ [(f, canon, [], [], pTys, rTy, false)]
+      unannotPlan := unannotPlan ++ [(f, canon, pTys, rTy)]
       localTopEnv := localTopEnv ++ [(f.name, canon, { quantVars := [], linearVars := [], eqVars := [], ty := schemeTy })]
 
   let mut topEnv : List (String × String × Scheme) := localTopEnv ++ exposedValSchemes
@@ -2364,9 +2967,153 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         | some (r, mn, exn) => some (r, some (mn, some exn))
         | none => none
 
-  -- 8. Typecheck each local function body.
-  let mut checkedFns : List TFn := []
-  for (f, canon, qVars, linVars, paramTys, retTy, hasSig) in fnPlan do
+  -- 8a. Typecheck & generalize unannotated top-level functions in callees-first SCC dependency order.
+  let unannotNames : List String := unannotPlan.map (fun (f, _, _, _) => f.name)
+  let unannotEdges : List (String × List String) :=
+    unannotPlan.map fun (f, _, _, _) =>
+      let pBound := f.params.foldl (fun acc p => acc ++ collectAstPatNames 64 p) []
+      let bodyRefs := collectAstFreeVars 2048 pBound f.body
+      let decRefs :=
+        match f.decreases with
+        | some d => collectAstFreeVars 2048 pBound d
+        | none => []
+      let deps := dedupStrings ((bodyRefs ++ decRefs).filter (unannotNames.contains ·))
+      (f.name, deps)
+  let unannotSccs : List (List String) := computeUnannotSccs unannotNames unannotEdges
+
+  let mut checkedFnsUnordered : List TFn := []
+  for sccNames in unannotSccs do
+    let sccItems := sccNames.filterMap fun nm =>
+      unannotPlan.find? (fun (f, _, _, _) => f.name == nm)
+    let eqStart := st.eqChecks.length
+    let affStart := st.affineChecks.length
+    let mut rawSccFns : List (FnDecl × String × List (TPat × InferTy) × InferTy × Option TExpr × TExpr) := []
+    for (f, canon, paramTys, retTy) in sccItems do
+      st := { st with rigidVars := [], linearRigidVars := [] }
+      let mut paramLocals : List LocalBinding := []
+      let mut typedParams : List (TPat × InferTy) := []
+      for (pat, pty) in f.params.zip paramTys do
+        let ((tp, pBinds), st1) <- liftErr (checkPat 64 tenv ctorLookup recLookup true none pat pty st)
+        st := st1
+        paramLocals := pBinds ++ paramLocals
+        typedParams := typedParams ++ [(tp, pty)]
+      liftErr (checkDuplicatePatVars paramLocals)
+
+      let ctx : ResolveCtx :=
+        { curLayer := m.layer, curFnName := canon, tenv := tenv, tops := topEnv, imports := impScopes
+        , ctorLookup := ctorLookup, recLookup := recLookup, typeLookupWithOrigin := typeLookupWithOrigin
+        , exposedValOrigin := exposedValOrigin }
+      let tdecreases <-
+        match f.decreases with
+        | none => pure none
+        | some decExpr =>
+          let ((tdec, decTy), stDec) <- liftErr (inferExpr 2048 ctx paramLocals decExpr st)
+          let sDec <- liftErr (unify stDec.rigidVars decExpr.span .int decTy stDec.subst)
+          st := { stDec with subst := sDec }
+          pure (some tdec)
+      let ((tbody, bodyTy), st1) <- liftErr (inferExpr 2048 ctx paramLocals f.body st)
+      st := st1
+      let s' <- liftErr (unify st.rigidVars f.body.span retTy bodyTy st.subst)
+      st := { st with subst := s', rigidVars := [], linearRigidVars := [] }
+      liftErr (checkUnused paramLocals st)
+      rawSccFns := rawSccFns ++ [(f, canon, typedParams, retTy, tdecreases, tbody)]
+
+    -- Compute SCC `Eq` requirements & `Affine` constraints collected during this SCC.
+    let sccEqs := st.eqChecks.take (st.eqChecks.length - eqStart)
+    let sccAffs := st.affineChecks.take (st.affineChecks.length - affStart)
+    let mut sccReqEqVars : List Nat := []
+    for eqc in sccEqs do
+      let vs <- liftErr (checkTypeSatisfiesEq tenv eqc.span st.subst true eqc.ty)
+      for v in vs do
+        if !sccReqEqVars.contains v then
+          sccReqEqVars := sccReqEqVars ++ [v]
+    let mut sccForcedAffineVars : List Nat := sccReqEqVars
+    for affc in sccAffs do
+      let vs := collectFreeTyVars 64 st.subst affc.ty []
+      for v in vs do
+        if !sccForcedAffineVars.contains v then
+          sccForcedAffineVars := sccForcedAffineVars ++ [v]
+
+    -- Normalize borrow lifetimes, enforce explicit-sig rules for higher-ranked & 2+-borrow returns,
+    -- and generalize `quantVars` / `eqVars` for each function in the SCC.
+    let mut prelimSccFns : List TFn := []
+    let mut sccTopRefMap : List (String × List InferTy × InferTy) := []
+    for (f, canon, typedParams, retTy, tdecreases, tbody) in rawSccFns do
+      let resParamTys := typedParams.map (fun (_, pty) => applySubst st.subst pty)
+      let resRetTy := applySubst st.subst retTy
+      if resParamTys.any (hasHigherRankedBorrowTy 64 st.subst) || hasHigherRankedBorrowTy 64 st.subst resRetTy then
+        throw { file := file, span := f.span, message := s!"explicit type signature required on `{f.name}` (higher-ranked borrow lifetime in function type)" }
+      let inBorrows := resParamTys.foldl (fun acc pt => acc ++ collectInferOuterBorrows pt) []
+      let retBorrows := collectInferOuterBorrows resRetTy
+      if !retBorrows.isEmpty && inBorrows.length >= 2 then
+        throw { file := file, span := f.span, message := s!"explicit type signature with named lifetimes (`&'a`) required on `{f.name}` (function has 2+ input borrows and returns a borrow)" }
+      let (normParams, normRetTy) : List (TPat × InferTy) × InferTy :=
+        if !retBorrows.isEmpty && inBorrows.length == 1 then
+          let normFn := setOuterBorrowLtsConst 64 "_elid0"
+          let nps := typedParams.map fun (tp, pty) =>
+            let npty := normFn (applySubst st.subst pty)
+            (syncTPatWithTy 64 st.subst tp npty, npty)
+          (nps, normFn resRetTy)
+        else if !retBorrows.isEmpty then
+          let nps := typedParams.map fun (tp, pty) =>
+            let npty := applySubst st.subst pty
+            (syncTPatWithTy 64 st.subst tp npty, npty)
+          (nps, setOuterBorrowLtsConst 64 "_elid_ret" resRetTy)
+        else
+          let (nps, _) := typedParams.foldl (fun (acc, idx) (tp, pty) =>
+            let rpty := applySubst st.subst pty
+            let (npty, idx') := setOuterBorrowLtsFresh 64 idx rpty
+            (acc ++ [(syncTPatWithTy 64 st.subst tp npty, npty)], idx')) ([], 0)
+          (nps, resRetTy)
+      let qvFromParams := normParams.foldl (fun acc (_, pt) => collectFreeTyVars 64 st.subst pt acc) []
+      let qVars := collectFreeTyVars 64 st.subst normRetTy qvFromParams
+      let eqVars := qVars.filter (sccReqEqVars.contains ·)
+      let normParamTys := normParams.map Prod.snd
+      let schemeTy := if normParamTys.isEmpty then normRetTy else InferTy.fn normParamTys normRetTy
+      sccTopRefMap := sccTopRefMap ++ [(canon, qVars.map InferTy.tVar, schemeTy)]
+      prelimSccFns := prelimSccFns ++ [{
+        name := canon, displayName := f.name, isPartial := f.isPartial
+        quantVars := qVars, linearVars := [], eqVars := eqVars
+        params := normParams, retTy := normRetTy, decreases := tdecreases, body := tbody, span := f.span
+      }]
+
+    -- Rewrite intra-SCC recursive `.topRef` calls with generalized `instArgs` and normalized scheme types.
+    let rewrittenSccFns : List TFn :=
+      prelimSccFns.map fun tf =>
+        { tf with
+          decreases := tf.decreases.map (rewriteSccTopRefs 2048 sccTopRefMap)
+          body := rewriteSccTopRefs 2048 sccTopRefMap tf.body }
+
+    -- Infer principal `linearVars` (`Affine <: Linear`) for each generalized var in the SCC.
+    let sccAllQVars : List Nat :=
+      rewrittenSccFns.foldl (fun acc tf =>
+        tf.quantVars.foldl (fun a v => if a.contains v then a else a ++ [v]) acc) []
+    let mut sccValidLinVars : List Nat := []
+    for v in sccAllQVars do
+      if !sccForcedAffineVars.contains v then
+        let allOk := rewrittenSccFns.all fun tf =>
+          if tf.quantVars.contains v then canVarsBeLinearInFn tenv st.subst tf [v]
+          else true
+        if allOk then
+          sccValidLinVars := sccValidLinVars ++ [v]
+
+    for tf in rewrittenSccFns do
+      let candLin := tf.quantVars.filter (sccValidLinVars.contains ·)
+      let finalLin :=
+        if candLin.isEmpty || canVarsBeLinearInFn tenv st.subst tf candLin then candLin
+        else []
+      let finalTf : TFn := { tf with linearVars := finalLin }
+      let paramTysF := finalTf.params.map Prod.snd
+      let schemeTy := if paramTysF.isEmpty then finalTf.retTy else InferTy.fn paramTysF finalTf.retTy
+      let finalScheme : Scheme :=
+        { quantVars := finalTf.quantVars, linearVars := finalTf.linearVars
+        , eqVars := finalTf.eqVars, ty := schemeTy }
+      topEnv := topEnv.map fun (surf, cn, sc) =>
+        if cn == finalTf.name then (surf, cn, finalScheme) else (surf, cn, sc)
+      checkedFnsUnordered := checkedFnsUnordered ++ [finalTf]
+
+  -- 8b. Typecheck functions with explicit written signatures (strict contract: zero hidden constraints!).
+  for (f, canon, qVars, linVars, declEqVars, tvMap, paramTys, retTy) in signedPlan do
     st := { st with rigidVars := qVars, linearRigidVars := linVars }
     let eqStart := st.eqChecks.length
     let mut paramLocals : List LocalBinding := []
@@ -2396,30 +3143,36 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     st := { st with subst := s', rigidVars := [], linearRigidVars := [] }
     liftErr (checkUnused paramLocals st)
 
+    -- Strict written-signature `Eq` check: reject any rigid type variable needing `Eq` that was not declared!
     let fnEqs := st.eqChecks.take (st.eqChecks.length - eqStart)
-    let mut eqVars : List Nat := []
-    if hasSig && !qVars.isEmpty then
-      for eqc in fnEqs do
-        let vs <- liftErr (checkTypeSatisfiesEq tenv eqc.span st.subst true eqc.ty)
-        for v in vs do
-          if qVars.contains v && !eqVars.contains v then
-            eqVars := eqVars ++ [v]
-      topEnv := topEnv.map fun (surf, cn, sc) =>
-        if cn == canon then (surf, cn, { sc with eqVars := eqVars }) else (surf, cn, sc)
+    for eqc in fnEqs do
+      let vs <- liftErr (checkTypeSatisfiesEq tenv eqc.span st.subst true eqc.ty)
+      for v in vs do
+        if qVars.contains v && !declEqVars.contains v then
+          let tvName :=
+            match tvMap.find? (fun (_, id) => id == v) with
+            | some (n, _) => n
+            | none => s!"?t{v}"
+          throw { file := file, span := eqc.span
+                , message := s!"type variable `{tvName}` requires `Eq` in `{f.name}` (add `Eq {tvName} =>` to its signature)" }
 
-    checkedFns := checkedFns ++ [{
+    checkedFnsUnordered := checkedFnsUnordered ++ [{
       name := canon, displayName := f.name, isPartial := f.isPartial
-      quantVars := qVars, linearVars := linVars, eqVars := eqVars
+      quantVars := qVars, linearVars := linVars, eqVars := declEqVars
       params := typedParams, retTy := retTy, decreases := tdecreases, body := tbody, span := f.span
     }]
 
-  -- 8b. Enforce Layer 3 IO confinement on ALL local functions (including unannotated `pure` helpers!).
+  -- Preserve original source declaration order for deterministic IR / HOL / diagnostic output.
+  let checkedFns : List TFn :=
+    fns.filterMap fun f => checkedFnsUnordered.find? (fun tf => tf.displayName == f.name)
+
+  -- 8c. Enforce Layer 3 IO confinement on ALL local functions (including unannotated helpers!).
   if !m.layer.allowsLinearIoAndPartial then
     for fn in checkedFns do
       if fn.params.any (fun (_, pty) => hasIoCapType tenv st.subst pty) || hasIoCapType tenv st.subst fn.retTy then
         throw { file := file, span := fn.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (inferred in `{fn.displayName}`)" }
 
-  -- 8b'. Validate entry-point `main` signature at compile time (must be a 0-arg printable
+  -- 8d. Validate entry-point `main` signature at compile time (must be a 0-arg printable
   -- scalar/String/Unit value or `Console -> Console`, guaranteeing `eval` / native parity).
   if isEntryModule then
     if let some mf := checkedFns.find? (fun f => f.displayName == "main") then
@@ -2438,23 +3191,6 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           throw { file := file, span := mf.span, message := s!"`main` return type `{ret.render}` is not a printable entry-point type (expected `Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`, or `Console -> Console`)" }
       | _, _ =>
         throw { file := file, span := mf.span, message := "invalid `main` entry-point signature (expected a 0-argument printable value or `Console -> Console`)" }
-
-  -- 8c. Fixed-point propagation of `eqVars` across forward and mutually recursive local calls!
-  for _ in List.range (checkedFns.length + 1) do
-    for (callerCanon, calleeCanon, instArgs, callSp) in st.pendingCallInsts do
-      if let some calleeFn := checkedFns.find? (fun f => f.name == calleeCanon) then
-        for ev in calleeFn.eqVars do
-          if let some (_, instTy) := (calleeFn.quantVars.zip instArgs).find? (fun (qv, _) => qv == ev) then
-            let reqVars <- liftErr (checkTypeSatisfiesEq tenv callSp st.subst true instTy)
-            st := { st with eqChecks := { ty := instTy, span := callSp } :: st.eqChecks }
-            if let some callerFn := checkedFns.find? (fun f => f.name == callerCanon) then
-              let newEvs := reqVars.filter (fun rv => callerFn.quantVars.contains rv && !callerFn.eqVars.contains rv)
-              if !newEvs.isEmpty then
-                let mergedEvs := callerFn.eqVars ++ newEvs
-                checkedFns := checkedFns.map fun f =>
-                  if f.name == callerCanon then { f with eqVars := mergedEvs } else f
-                topEnv := topEnv.map fun (surf, cn, sc) =>
-                  if cn == callerCanon then (surf, cn, { sc with eqVars := mergedEvs }) else (surf, cn, sc)
 
   -- 9. Report any compile-time typed holes.
   match st.holes.reverse with

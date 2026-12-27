@@ -1931,6 +1931,51 @@ private def testRejections : IO Unit := do
      "      _ = Channel.closeReceiver rx\n" ++
      "  in c\n")
     "cannot pass linear type"
+  -- `!token` linear/state threading sugar negative rejections
+  assertReject "bang_outside_let_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c = Console.print !c &\"hi\"\n")
+    "`!var` linear/state threading is only permitted"
+  assertReject "bang_nested_in_subexpr_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "id : a -> a\nid x = x\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let xs = [1]\n" ++
+     "      _ = id (Array.push !xs 2)\n" ++
+     "  in Array.length &xs\n")
+    "`!var` linear/state threading is only permitted"
+  assertReject "bang_with_binop_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "inc : Int -> (Int, Int)\ninc n = (n + 1, n)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let n = 1\n" ++
+     "      _ = inc !n + 1\n" ++
+     "  in n\n")
+    "cannot combine `!var` threading with binary operator"
+  assertReject "bang_duplicate_var_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "swap : Int -> Int -> (Int, Int)\nswap a b = (b, a)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let a = 1\n" ++
+     "      swap !a !a\n" ++
+     "  in a\n")
+    "duplicate threaded variable `!a`"
+  assertReject "bang_ignored_var_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "bump : Int -> Int\nbump x = x + 1\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let _a = 1\n" ++
+     "      bump !_a\n" ++
+     "  in 0\n")
+    "cannot thread ignored binding `!_a`"
+  assertReject "bang_bare_stmt_without_eq_or_bang_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "bump : Int -> Int\nbump x = x + 1\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let a = 1\n" ++
+     "      bump a\n" ++
+     "  in a\n")
+    "expected `=` in `let` binding"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -2944,6 +2989,37 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "  in SecondaryMap.len &sec\n")
     (.trap .invalidHandle)
 
+  runDifferentialCase tc "bang_token_threading_pure_and_pipes"
+    ("pure module BangSugar exposing (main)\n\n" ++
+     "swap : Int -> Int -> (Int, Int)\n" ++
+     "swap a b = (b, a)\n\n" ++
+     "addAndSwap : Int -> Int -> (Int, Int, Int)\n" ++
+     "addAndSwap a b = (b, a, a + b)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let xs = [1]\n" ++
+     "      Array.push !xs 2\n" ++
+     "      !xs |> Array.push 3 |> Array.push 4\n" ++
+     "      sm = SlotMap.new ()\n" ++
+     "      id0 = SlotMap.insert !sm \"hello\"\n" ++
+     "      id1 = !sm |> SlotMap.insert \"world!\"\n" ++
+     "      sec = SecondaryMap.new &sm\n" ++
+     "      SecondaryMap.set !sec id1 100\n" ++
+     "      mb0 = SlotMap.remove !sm id0\n" ++
+     "      len0 = case mb0 of\n" ++
+     "        Just s -> String.length &s\n" ++
+     "        Nothing -> -1\n" ++
+     "      tag1 = case SecondaryMap.get &sec id1 of\n" ++
+     "        Just v -> copy v\n" ++
+     "        Nothing -> -1\n" ++
+     "      a = 10\n" ++
+     "      b = 20\n" ++
+     "      swap !a !b\n" ++
+     "      s = addAndSwap !a !b\n" ++
+     "  in Array.length &xs + SlotMap.len &sm + len0 + tag1 + a + b + s\n")
+    -- Array.length=4, SlotMap.len=1, len0=5, tag1=100, a=10, b=20, s=30 => 170
+    (.ok (.int 170))
+
   runDifferentialCase tc "stage2_gcarena_cyclic_graph_and_compaction"
     ("pure module Stage2GcArena exposing (main)\n\n" ++
      "record Node = { label : String, weight : Int, next : Maybe (GcId Node) }\n\n" ++
@@ -3445,6 +3521,45 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   runNativeCase tc "stage2_shell_linear_slotmap_files_and_senders_pool"
     [("LinearSlotMapPool.xy", linearPoolSrc)] []
     "closed\nclosed\n1\n10\n1\n2\n2\n19\n"
+
+  -- 7. `!token` linear threading sugar across `Console`, `File`, `Task.scope`, and `Channel`!
+  let bangShellSrc :=
+    "shell module BangShell exposing (main)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let path = \"out/bang_sugar_io.txt\"\n" ++
+    "      Console.print !c &\"start\"\n" ++
+    "      !c |> Console.print &\"pipe1\" |> Console.print &\"pipe2\"\n" ++
+    "      _ = case File.openWrite &path of\n" ++
+    "        Err _ -> ()\n" ++
+    "        Ok f ->\n" ++
+    "          let _ = File.write !f &\"bang-ok\"\n" ++
+    "          in let _ = File.close f in ()\n" ++
+    "      msg = Task.scope (\\sc ->\n" ++
+    "        let (tx, rx) = Channel.new ()\n" ++
+    "            Task.spawn !sc tx (\\s ->\n" ++
+    "              let _ = Channel.send !s \"from-worker\"\n" ++
+    "              in Channel.closeSender s)\n" ++
+    "            got = Channel.recv !rx\n" ++
+    "            _ = Channel.closeReceiver rx\n" ++
+    "            out = case got of\n" ++
+    "              Just s -> s\n" ++
+    "              Nothing -> \"none\"\n" ++
+    "        in (sc, out))\n" ++
+    "      Console.print !c &msg\n" ++
+    "      readOk = case File.openRead &path of\n" ++
+    "        Err _ -> \"err\"\n" ++
+    "        Ok f ->\n" ++
+    "          let r = File.readAll !f\n" ++
+    "              _ = File.close f\n" ++
+    "          in case r of\n" ++
+    "            Ok txt -> txt\n" ++
+    "            Err _ -> \"err\"\n" ++
+    "      Console.print !c &readOk\n" ++
+    "  in c\n"
+  runNativeCase tc "bang_token_shell_linear_io_and_scope"
+    [("BangShell.xy", bangShellSrc)] []
+    "start\npipe1\npipe2\nfrom-worker\nbang-ok\n"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
@@ -4179,5 +4294,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-3 tests passed (unit + zero-cost/in-place IR checks + 179 rejection + 70+ HOL/Isar verification & soundness regression + 72 differential + 6 native shell/FFI/concurrency + 2 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-3 tests passed (unit + zero-cost/in-place IR checks + 185 rejection + 70+ HOL/Isar verification & soundness regression + 73 differential + 7 native shell/FFI/concurrency + 2 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

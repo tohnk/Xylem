@@ -71,6 +71,7 @@ inductive TokKind where
   | percent
   | eqEq
   | bangEq
+  | bang
   | lt
   | ltEq
   | gt
@@ -143,6 +144,7 @@ def TokKind.describe : TokKind -> String
   | .percent => "`%`"
   | .eqEq => "`==`"
   | .bangEq => "`!=`"
+  | .bang => "`!`"
   | .lt => "`<`"
   | .ltEq => "`<=`"
   | .gt => "`>`"
@@ -533,6 +535,9 @@ private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
     | '!' :: '=' :: rest =>
       let p' := advancePos (advancePos p '!') '='
       lexLoop fuel' rest p' (Token.mk .bangEq { startPos := p, endPos := p' } :: acc)
+    | '!' :: rest =>
+      let p' := advancePos p '!'
+      lexLoop fuel' rest p' (Token.mk .bang { startPos := p, endPos := p' } :: acc)
     | '<' :: '=' :: rest =>
       let p' := advancePos (advancePos p '<') '='
       lexLoop fuel' rest p' (Token.mk .ltEq { startPos := p, endPos := p' } :: acc)

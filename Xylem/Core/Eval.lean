@@ -23,7 +23,13 @@ inductive Val where
   | string (s : String)
   | unit
   | array (elems : List Val)
-  | arena (elems : List Val)
+  | arena (uid : Int) (elems : List Val)
+  | arenaId (uid : Int) (idx : Int)
+  | slotMap (uid : Int) (slots : List (Int × Option Val)) (freeList : List Nat) (liveLen : Nat)
+  | slotId (uid : Int) (idx : Int) (gen : Int)
+  | gcArena (uid : Int) (elems : List Val)
+  | gcId (uid : Int) (idx : Int)
+  | gcRemapFn (oldUid : Int) (newUid : Int) (fwd : List (Nat × Nat))
   | tuple (elems : List Val)
   | record (monoName : String) (fields : List Val)
   | ctor (monoName : String) (tag : Nat) (fields : List Val)
@@ -40,7 +46,13 @@ def Val.render : Val -> String
   | .string s => s
   | .unit => "()"
   | .array es => "[" ++ String.intercalate ", " (es.map Val.render) ++ "]"
-  | .arena es => s!"<arena len={es.length}>"
+  | .arena uid es => s!"<arena#{uid} len={es.length}>"
+  | .arenaId uid idx => s!"<arenaId#{uid}:{idx}>"
+  | .slotMap uid _ _ liveLen => s!"<slotMap#{uid} len={liveLen}>"
+  | .slotId uid idx gen => s!"<slotId#{uid}:{idx}@{gen}>"
+  | .gcArena uid es => s!"<gcArena#{uid} len={es.length}>"
+  | .gcId uid idx => s!"<gcId#{uid}:{idx}>"
+  | .gcRemapFn _ _ _ => "<gcRemap>"
   | .tuple es => "(" ++ String.intercalate ", " (es.map Val.render) ++ ")"
   | .record name fs => s!"{name} \{ {String.intercalate ", " (fs.map Val.render)} }"
   | .ctor name tag fs =>
@@ -237,13 +249,46 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .array es => liftIntResult (checkedI64 (Int.ofNat es.length))
     | _ => .internalError "type error in Core IR arrayLength"
   | .arenaNew =>
-    .ok (.arena [])
+    match v with
+    | .int siteUid => .ok (.arena siteUid [])
+    | _ => .ok (.arena 1 [])
   | .arenaLen =>
     match v with
-    | .arena es => liftIntResult (checkedI64 (Int.ofNat es.length))
+    | .arena _ es => liftIntResult (checkedI64 (Int.ofNat es.length))
     | _ => .internalError "type error in Core IR arenaLen"
-  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose =>
-    .internalError "Layer 3 IO operations are not supported in the pure Core IR interpreter (compile and run natively)"
+  | .arenaIdIndex =>
+    match v with
+    | .arenaId _ idx => liftIntResult (checkedI64 idx)
+    | _ => .internalError "type error in Core IR arenaIdIndex"
+  | .slotMapNew =>
+    match v with
+    | .int siteUid => .ok (.slotMap siteUid [] [] 0)
+    | _ => .ok (.slotMap 1 [] [] 0)
+  | .slotMapLen =>
+    match v with
+    | .slotMap _ _ _ liveLen => liftIntResult (checkedI64 (Int.ofNat liveLen))
+    | _ => .internalError "type error in Core IR slotMapLen"
+  | .slotIdIndex =>
+    match v with
+    | .slotId _ idx _ => liftIntResult (checkedI64 idx)
+    | _ => .internalError "type error in Core IR slotIdIndex"
+  | .gcArenaNew =>
+    match v with
+    | .int siteUid => .ok (.gcArena siteUid [])
+    | _ => .ok (.gcArena 1 [])
+  | .gcArenaLen =>
+    match v with
+    | .gcArena _ es => liftIntResult (checkedI64 (Int.ofNat es.length))
+    | _ => .internalError "type error in Core IR gcArenaLen"
+  | .gcIdIndex =>
+    match v with
+    | .gcId _ idx => liftIntResult (checkedI64 idx)
+    | _ => .internalError "type error in Core IR gcIdIndex"
+  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
+  | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
+  | .oneshotNew | .oneshotRecv
+  | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver =>
+    .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
 def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   match op with
@@ -323,6 +368,30 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   | .neqString => match lhs, rhs with | .string a, .string b => .ok (.bool (a != b)) | _, _ => .internalError "type error in neqString"
   | .eqUnit => match lhs, rhs with | .unit, .unit => .ok (.bool true) | _, _ => .internalError "type error in eqUnit"
   | .neqUnit => match lhs, rhs with | .unit, .unit => .ok (.bool false) | _, _ => .internalError "type error in neqUnit"
+  | .eqArenaId =>
+    match lhs, rhs with
+    | .arenaId u1 i1, .arenaId u2 i2 => .ok (.bool (u1 == u2 && i1 == i2))
+    | _, _ => .internalError "type error in eqArenaId"
+  | .neqArenaId =>
+    match lhs, rhs with
+    | .arenaId u1 i1, .arenaId u2 i2 => .ok (.bool (!(u1 == u2 && i1 == i2)))
+    | _, _ => .internalError "type error in neqArenaId"
+  | .eqSlotId =>
+    match lhs, rhs with
+    | .slotId u1 i1 g1, .slotId u2 i2 g2 => .ok (.bool (u1 == u2 && i1 == i2 && g1 == g2))
+    | _, _ => .internalError "type error in eqSlotId"
+  | .neqSlotId =>
+    match lhs, rhs with
+    | .slotId u1 i1 g1, .slotId u2 i2 g2 => .ok (.bool (!(u1 == u2 && i1 == i2 && g1 == g2)))
+    | _, _ => .internalError "type error in neqSlotId"
+  | .eqGcId =>
+    match lhs, rhs with
+    | .gcId u1 i1, .gcId u2 i2 => .ok (.bool (u1 == u2 && i1 == i2))
+    | _, _ => .internalError "type error in eqGcId"
+  | .neqGcId =>
+    match lhs, rhs with
+    | .gcId u1 i1, .gcId u2 i2 => .ok (.bool (!(u1 == u2 && i1 == i2)))
+    | _, _ => .internalError "type error in neqGcId"
   | .lt => match lhs, rhs with | .int a, .int b => .ok (.bool (a < b)) | _, _ => .internalError "type error in lt"
   | .le => match lhs, rhs with | .int a, .int b => .ok (.bool (a <= b)) | _, _ => .internalError "type error in le"
   | .gt => match lhs, rhs with | .int a, .int b => .ok (.bool (a > b)) | _, _ => .internalError "type error in gt"
@@ -365,24 +434,65 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     | _, _ => .internalError "type error in arrayAppend"
   | .arenaAlloc =>
     match lhs with
-    | .arena es =>
+    | .arena uid es =>
       if es.length >= i64Max.toNat then .trap .intOverflow
       else
         match checkedI64 (Int.ofNat es.length) with
-        | .ok id => .ok (.tuple [.arena (es ++ [rhs]), .int id])
+        | .ok idx => .ok (.tuple [.arena uid (es ++ [rhs]), .arenaId uid idx])
         | .trap trap => .trap trap
     | _ => .internalError "type error in arenaAlloc"
   | .arenaGet =>
     match lhs, rhs with
-    | .arena es, .int idx =>
-      if idx < 0 || idx >= Int.ofNat es.length then .trap .indexOutOfBounds
+    | .arena uid es, .arenaId idUid idx =>
+      if idUid != uid || idx < 0 || idx >= Int.ofNat es.length then .trap .invalidHandle
       else
         match es[idx.toNat]? with
         | some v => .ok v
-        | none => .trap .indexOutOfBounds
+        | none => .trap .invalidHandle
     | _, _ => .internalError "type error in arenaGet"
-  | .consolePrint | .consolePrintInt | .fileWrite =>
-    .internalError "Layer 3 IO operations are not supported in the pure Core IR interpreter (compile and run natively)"
+  | .slotMapInsert =>
+    match lhs with
+    | .slotMap uid slots freeList liveLen =>
+      match freeList with
+      | reuseIdx :: restFree =>
+        match slots[reuseIdx]? with
+        | some (gen, none) =>
+          match checkedI64 (Int.ofNat reuseIdx) with
+          | .ok idx64 =>
+            let slots' := slots.set reuseIdx (gen, some rhs)
+            .ok (.tuple [.slotMap uid slots' restFree (liveLen + 1), .slotId uid idx64 gen])
+          | .trap trap => .trap trap
+        | _ => .internalError "corrupted freelist in SlotMap.insert"
+      | [] =>
+        if slots.length >= i64Max.toNat then .trap .intOverflow
+        else
+          match checkedI64 (Int.ofNat slots.length) with
+          | .ok idx64 =>
+            let slots' := slots ++ [(0, some rhs)]
+            .ok (.tuple [.slotMap uid slots' [] (liveLen + 1), .slotId uid idx64 0])
+          | .trap trap => .trap trap
+    | _ => .internalError "type error in slotMapInsert"
+  | .gcArenaAlloc =>
+    match lhs with
+    | .gcArena uid es =>
+      if es.length >= i64Max.toNat then .trap .intOverflow
+      else
+        match checkedI64 (Int.ofNat es.length) with
+        | .ok idx => .ok (.tuple [.gcArena uid (es ++ [rhs]), .gcId uid idx])
+        | .trap trap => .trap trap
+    | _ => .internalError "type error in gcArenaAlloc"
+  | .gcArenaGet =>
+    match lhs, rhs with
+    | .gcArena uid es, .gcId idUid idx =>
+      if idUid != uid || idx < 0 || idx >= Int.ofNat es.length then .trap .invalidHandle
+      else
+        match es[idx.toNat]? with
+        | some v => .ok v
+        | none => .trap .invalidHandle
+    | _, _ => .internalError "type error in gcArenaGet"
+  | .consolePrint | .consolePrintInt | .fileWrite
+  | .chanSend | .oneshotSend | .reqChanCall =>
+    .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
 def evalAtoms (env : ValEnv) (atoms : List Atom) (acc : List Val) :
     Except EvalResult (List Val) :=
@@ -396,6 +506,206 @@ def evalAtoms (env : ValEnv) (atoms : List Atom) (acc : List Val) :
 def findIntBranch (n : Int) : List (Int × CoreExpr) -> Option CoreExpr
   | [] => none
   | (k, e) :: rest => if k == n then some e else findIntBranch n rest
+
+def evalCloStep (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+    (cloVal : Val) (cArgs : List Val) : EvalResult :=
+  match cloVal with
+  | .closure cloFnName capVals =>
+    match lookupClo cloFnName prog.closures with
+    | none => .internalError s!"unknown closure function `{cloFnName}`"
+    | some clo =>
+      if capVals.length != clo.captures.length || cArgs.length != clo.params.length then
+        .internalError s!"arity mismatch invoking closure `{cloFnName}`"
+      else
+        let capEnv := (clo.captures.map Prod.fst).zip capVals
+        let paramEnv := (clo.params.map Prod.fst).zip cArgs
+        step (paramEnv ++ capEnv) clo.body
+  | .gcRemapFn oldUid newUid fwd =>
+    match cArgs with
+    | [.gcId idUid idx] =>
+      if idUid != oldUid || idx < 0 then .trap .invalidHandle
+      else
+        match fwd.find? (fun (o, _) => o == idx.toNat) with
+        | some (_, nIdx) => .ok (.gcId newUid (Int.ofNat nIdx))
+        | none => .trap .invalidHandle
+    | _ => .internalError "type error in GcArena remap closure"
+  | _ => .internalError "non-closure value in Core IR primCall"
+
+def evalGcAddNode (oldUid : Int) (oldLen : Nat)
+    (fwd : List (Nat × Nat)) (order queue : List Nat) (v : Val) :
+    Except EvalResult (List (Nat × Nat) × List Nat × List Nat) :=
+  match v with
+  | .gcId rUid rIdx =>
+    if rUid != oldUid || rIdx < 0 || rIdx >= Int.ofNat oldLen then
+      .error (.trap .invalidHandle)
+    else
+      let idx := rIdx.toNat
+      if fwd.any (fun (o, _) => o == idx) then .ok (fwd, order, queue)
+      else
+        let newIdx := order.length
+        .ok (fwd ++ [(idx, newIdx)], order ++ [idx], queue ++ [idx])
+  | _ => .error (.internalError "non-GcId in GcArena.compact roots/children")
+
+def evalGcBfs (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+    (oldUid : Int) (elems : List Val) (chFn : Val) :
+    Nat -> List (Nat × Nat) -> List Nat -> List Nat ->
+    Except EvalResult (List (Nat × Nat) × List Nat)
+  | 0, _, _, _ => .error .outOfSteps
+  | _ + 1, fwd, ord, [] => .ok (fwd, ord)
+  | fuel' + 1, fwd, ord, cur :: rest =>
+    match elems[cur]? with
+    | none => .error (.trap .invalidHandle)
+    | some curVal =>
+      match evalCloStep prog step chFn [curVal] with
+      | .ok (.array childVals) =>
+        match childVals.foldlM (fun (f, o, qAcc) c => evalGcAddNode oldUid elems.length f o qAcc c) (fwd, ord, rest) with
+        | .error res => .error res
+        | .ok (fwd1, ord1, q1) => evalGcBfs prog step oldUid elems chFn fuel' fwd1 ord1 q1
+      | .ok _ => .error (.internalError "GcArena.compact childrenFn must return Array (GcId a)")
+      | other => .error other
+
+def evalGcBuildNew (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+    (elems : List Val) (rmFn remapIdClo : Val) :
+    List Nat -> List Val -> Except EvalResult (List Val)
+  | [], acc => .ok acc.reverse
+  | oldIdx :: rest, acc =>
+    match elems[oldIdx]? with
+    | none => .error (.trap .invalidHandle)
+    | some oldVal =>
+      match evalCloStep prog step rmFn [oldVal, remapIdClo] with
+      | .ok nv => evalGcBuildNew prog step elems rmFn remapIdClo rest (nv :: acc)
+      | other => .error other
+
+def evalGcMapRoots (newUid : Int) (fwd : List (Nat × Nat)) :
+    List Val -> Except EvalResult (List Val)
+  | [] => .ok []
+  | rv :: rest =>
+    match rv with
+    | .gcId _ rIdx =>
+      match fwd.find? (fun (o, _) => o == rIdx.toNat) with
+      | some (_, nIdx) =>
+        match evalGcMapRoots newUid fwd rest with
+        | .ok restMapped => .ok (.gcId newUid (Int.ofNat nIdx) :: restMapped)
+        | .error e => .error e
+      | none => .error (.trap .invalidHandle)
+    | _ => .error (.internalError "non-GcId root in GcArena.compact")
+
+def evalParMapLoop (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+    (fVal : Val) : List Val -> List Val -> EvalResult
+  | [], acc => .ok (.array acc.reverse)
+  | x :: xs, acc =>
+    match evalCloStep prog step fVal [x] with
+    | .ok y => evalParMapLoop prog step fVal xs (y :: acc)
+    | other => other
+
+def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+    (op : CorePrimOp) (argVals : List Val) (retTy : Ty) : EvalResult :=
+  match op with
+  | .arenaTryGet =>
+    match argVals with
+    | [.arena uid es, .arenaId idUid idx] =>
+      match retTy with
+      | .adt maybeName =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat es.length then
+          .ok (.ctor maybeName 0 [])
+        else
+          match es[idx.toNat]? with
+          | some v => .ok (.ctor maybeName 1 [v])
+          | none => .ok (.ctor maybeName 0 [])
+      | _ => .internalError "unexpected return type for Arena.tryGet"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .slotMapGet =>
+    match argVals with
+    | [.slotMap uid slots _ _, .slotId idUid idx gen] =>
+      match retTy with
+      | .adt maybeName =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+          .ok (.ctor maybeName 0 [])
+        else
+          match slots[idx.toNat]? with
+          | some (slotGen, some v) =>
+            if slotGen == gen then .ok (.ctor maybeName 1 [v])
+            else .ok (.ctor maybeName 0 [])
+          | _ => .ok (.ctor maybeName 0 [])
+      | _ => .internalError "unexpected return type for SlotMap.get"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .slotMapRemove =>
+    match argVals with
+    | [.slotMap uid slots freeList liveLen, .slotId idUid idx gen] =>
+      match retTy with
+      | .tuple [_, .adt maybeName] =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+          .ok (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+        else
+          match slots[idx.toNat]? with
+          | some (slotGen, some v) =>
+            if slotGen == gen then
+              let nextGen := slotGen + 1
+              let slots' := slots.set idx.toNat (nextGen, none)
+              let free' := idx.toNat :: freeList
+              .ok (.tuple [.slotMap uid slots' free' (liveLen - 1), .ctor maybeName 1 [v]])
+            else
+              .ok (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+          | _ =>
+            .ok (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+      | _ => .internalError "unexpected return type for SlotMap.remove"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .gcArenaTryGet =>
+    match argVals with
+    | [.gcArena uid es, .gcId idUid idx] =>
+      match retTy with
+      | .adt maybeName =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat es.length then
+          .ok (.ctor maybeName 0 [])
+        else
+          match es[idx.toNat]? with
+          | some v => .ok (.ctor maybeName 1 [v])
+          | none => .ok (.ctor maybeName 0 [])
+      | _ => .internalError "unexpected return type for GcArena.tryGet"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .gcArenaSet =>
+    match argVals with
+    | [.gcArena uid es, .gcId idUid idx, newVal] =>
+      if idUid != uid || idx < 0 || idx >= Int.ofNat es.length then
+        .trap .invalidHandle
+      else
+        .ok (.gcArena uid (es.set idx.toNat newVal))
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .gcArenaCompact =>
+    match argVals with
+    | [.gcArena oldUid elems, .array rootVals, chFn, rmFn] =>
+      match rootVals.foldlM (fun (f, o, q) r => evalGcAddNode oldUid elems.length f o q r) ([], [], []) with
+      | .error res => res
+      | .ok (fwd0, ord0, q0) =>
+        match evalGcBfs prog step oldUid elems chFn (elems.length + rootVals.length + 16) fwd0 ord0 q0 with
+        | .error res => res
+        | .ok (fwdFin, ordFin) =>
+          let newUid := oldUid + 1000003
+          let remapIdClo := Val.gcRemapFn oldUid newUid fwdFin
+          match evalGcBuildNew prog step elems rmFn remapIdClo ordFin [] with
+          | .error res => res
+          | .ok newElems =>
+            match evalGcMapRoots newUid fwdFin rootVals with
+            | .error res => res
+            | .ok newRoots => .ok (.tuple [.gcArena newUid newElems, .array newRoots])
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .parJoin =>
+    match argVals with
+    | [fVal, gVal] =>
+      match evalCloStep prog step fVal [.unit] with
+      | .ok v1 =>
+        match evalCloStep prog step gVal [.unit] with
+        | .ok v2 => .ok (.tuple [v1, v2])
+        | other => other
+      | other => other
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .parMap =>
+    match argVals with
+    | [.array elems, fVal] =>
+      evalParMapLoop prog step fVal elems []
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .taskScope | .taskSpawn =>
+    .internalError "Layer 3 concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
 def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr) : EvalResult :=
   match budget with
@@ -429,6 +739,10 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
             evalExpr budget' prog callEnv fn.body
     | .callForeign cSym _ _ =>
       .internalError s!"Layer 4 foreign C call `{cSym}` is not supported in the pure Core IR interpreter (compile and run natively)"
+    | .primCall op args retTy =>
+      match evalAtoms env args [] with
+      | .error res => res
+      | .ok argVals => evalPrimCall prog (evalExpr budget' prog) op argVals retTy
     | .makeClosure cloFnName captures _ =>
       match evalAtoms env captures [] with
       | .error res => res
@@ -450,6 +764,16 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
               let capEnv := (clo.captures.map Prod.fst).zip capVals
               let paramEnv := (clo.params.map Prod.fst).zip argVals
               evalExpr budget' prog (paramEnv ++ capEnv) clo.body
+      | .ok (.gcRemapFn oldUid newUid fwd) =>
+        match evalAtoms env args [] with
+        | .error res => res
+        | .ok [.gcId idUid idx] =>
+          if idUid != oldUid || idx < 0 then .trap .invalidHandle
+          else
+            match fwd.find? (fun (o, _) => o == idx.toNat) with
+            | some (_, nIdx) => .ok (.gcId newUid (Int.ofNat nIdx))
+            | none => .trap .invalidHandle
+        | .ok _ => .internalError "type error in GcArena remap closure"
       | .ok _ => .internalError "non-closure value in Core IR callClosure"
       | other => other
     | .makeTuple elems _ =>

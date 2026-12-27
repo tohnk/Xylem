@@ -85,7 +85,12 @@ private def extractBorrowLifetimesChecked (fuel : Nat) (file : String) (sp : Spa
     | .tuple es =>
       es.foldlM (fun acc e => do
         .ok (acc ++ (<- extractBorrowLifetimesChecked fuel' file sp s e))) []
-    | .array e | .arena e => extractBorrowLifetimesChecked fuel' file sp s e
+    | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
+    | .sender e | .receiver e | .reply e | .awaiter e => extractBorrowLifetimesChecked fuel' file sp s e
+    | .reqSender q r | .reqReceiver q r => do
+      let lq <- extractBorrowLifetimesChecked fuel' file sp s q
+      let lr <- extractBorrowLifetimesChecked fuel' file sp s r
+      .ok (lq ++ lr)
     | .fn ps r => do
       let pLts <- ps.foldlM (fun acc e => do
         .ok (acc ++ (<- extractBorrowLifetimesChecked fuel' file sp s e))) []
@@ -107,6 +112,17 @@ private def instFieldTyChecked (file : String) (sp : Span) (mapping : List (Nat 
         | none => .ok (.tVar id)
       | .array e => .ok (.array (<- go f' e))
       | .arena e => .ok (.arena (<- go f' e))
+      | .arenaId e => .ok (.arenaId (<- go f' e))
+      | .slotMap e => .ok (.slotMap (<- go f' e))
+      | .slotId e => .ok (.slotId (<- go f' e))
+      | .gcArena e => .ok (.gcArena (<- go f' e))
+      | .gcId e => .ok (.gcId (<- go f' e))
+      | .sender e => .ok (.sender (<- go f' e))
+      | .receiver e => .ok (.receiver (<- go f' e))
+      | .reply e => .ok (.reply (<- go f' e))
+      | .awaiter e => .ok (.awaiter (<- go f' e))
+      | .reqSender q r => .ok (.reqSender (<- go f' q) (<- go f' r))
+      | .reqReceiver q r => .ok (.reqReceiver (<- go f' q) (<- go f' r))
       | .borrow lt e => .ok (.borrow lt (<- go f' e))
       | .tuple es => .ok (.tuple (<- es.mapM (go f')))
       | .con n ls as => .ok (.con n ls (<- as.mapM (go f')))
@@ -124,9 +140,14 @@ private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
   | 0 => .error { file := file, span := sp, message := "borrow-containment check recursion depth exceeded" }
   | fuel' + 1 =>
     match applySubst s t with
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file => .ok false
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope
+    | .arenaId _ | .slotId _ | .gcId _ => .ok false
     | .borrow _ _ | .fn _ _ | .tVar _ => .ok true
-    | .array e | .arena e => tyCanCarryBorrowChecked fuel' file sp tenv visited s e
+    | .array e | .arena e | .slotMap e | .gcArena e
+    | .sender e | .receiver e | .reply e | .awaiter e => tyCanCarryBorrowChecked fuel' file sp tenv visited s e
+    | .reqSender q r | .reqReceiver q r => do
+      let bq <- tyCanCarryBorrowChecked fuel' file sp tenv visited s q
+      if bq then .ok true else tyCanCarryBorrowChecked fuel' file sp tenv visited s r
     | .tuple es =>
       es.foldlM (fun acc e =>
         if acc then .ok true else tyCanCarryBorrowChecked fuel' file sp tenv visited s e) false
@@ -160,6 +181,48 @@ private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
                   tyCanCarryBorrowChecked fuel' file sp tenv vis' s instFty) false
             | none => .ok false
 
+/-- True iff resolved `InferTy` contains a `Scope` handle (directly or inside a container/ADT/record).
+    Fails CLOSED (`true`) on `fuel = 0` or unknown nominal type. -/
+private def tyContainsScope (fuel : Nat) (file : String) (sp : Span)
+    (tenv : TypeEnv) (visited : List String) (s : Subst) (t : InferTy) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    match applySubst s t with
+    | .scope => true
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file
+    | .arenaId _ | .slotId _ | .gcId _ => false
+    | .tVar _ => false
+    | .borrow _ inner | .array inner | .arena inner | .slotMap inner | .gcArena inner
+    | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
+      tyContainsScope fuel' file sp tenv visited s inner
+    | .reqSender q r | .reqReceiver q r =>
+      tyContainsScope fuel' file sp tenv visited s q || tyContainsScope fuel' file sp tenv visited s r
+    | .tuple es => es.any (tyContainsScope fuel' file sp tenv visited s)
+    | .fn ps r => ps.any (tyContainsScope fuel' file sp tenv visited s) || tyContainsScope fuel' file sp tenv visited s r
+    | .con n _ args =>
+      if args.any (tyContainsScope fuel' file sp tenv visited s) then true
+      else if visited.contains n then false
+      else
+        let vis' := n :: visited
+        match tenv.findAdt n with
+        | some adt =>
+          let mp := adt.typeParams.zip args
+          adt.ctors.any fun ci =>
+            ci.fieldTys.any fun fty =>
+              match instFieldTyChecked file sp mp fty with
+              | .ok inst => tyContainsScope fuel' file sp tenv vis' s inst
+              | .error _ => true
+        | none =>
+          match tenv.findRecord n with
+          | some r =>
+            let mp := r.typeParams.zip args
+            r.fields.any fun (_, fty) =>
+              match instFieldTyChecked file sp mp fty with
+              | .ok inst => tyContainsScope fuel' file sp tenv vis' s inst
+              | .error _ => true
+          | none => true
+
 /-- True iff resolved `InferTy` can carry an unlabeled closure or unresolved polymorphic value
     (`.fn` or `.tVar`), whose captured borrows are NOT indexed by explicit lifetime parameters.
     Fails CLOSED (`true`) on `fuel = 0` or unknown nominal type. -/
@@ -170,8 +233,13 @@ private def tyContainsFnOrVar (fuel : Nat) (file : String) (sp : Span)
   | fuel' + 1 =>
     match applySubst s t with
     | .fn _ _ | .tVar _ => true
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file => false
-    | .borrow _ inner | .array inner | .arena inner => tyContainsFnOrVar fuel' file sp tenv visited s inner
+    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope
+    | .arenaId _ | .slotId _ | .gcId _ => false
+    | .borrow _ inner | .array inner | .arena inner | .slotMap inner | .gcArena inner
+    | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
+      tyContainsFnOrVar fuel' file sp tenv visited s inner
+    | .reqSender q r | .reqReceiver q r =>
+      tyContainsFnOrVar fuel' file sp tenv visited s q || tyContainsFnOrVar fuel' file sp tenv visited s r
     | .tuple es => es.any (tyContainsFnOrVar fuel' file sp tenv visited s)
     | .con n _ args =>
       if args.any (tyContainsFnOrVar fuel' file sp tenv visited s) then true
@@ -460,6 +528,7 @@ structure OwnCtx where
   subst : Subst
   linVars : List Nat
   nextScope : Nat
+  taskScopeBarrier : Option Nat := none
 
 def isPlaceExpr : TExpr -> Bool
   | .localVar _ _ _ => true
@@ -686,15 +755,53 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
       let mut perArgOrigs : List (List BorrowOrigin) := []
       let mut allArgOrigs : List BorrowOrigin := []
       let mut rem := args
+      let isTaskScopeCall :=
+        match callee with
+        | .builtinRef .taskScope _ _ _ => true
+        | _ => false
+      let argCtx :=
+        if isTaskScopeCall then
+          match args with
+          | [.lambda _ _ _ _] => { ctx with taskScopeBarrier := some (ctx.nextScope + 2) }
+          | _ => { ctx with taskScopeBarrier := some (ctx.nextScope + 1) }
+        else ctx
       for a in args do
         rem := rem.drop 1
         let later <- rem.foldlM (fun acc x => do
           .ok (acc ++ (<- collectUsedVarsChecked 512 ctx.file sp [] x))) liveAfter
-        let (envNext, origs) <- checkExpr fuel' ctx curEnv later curBorrows a
+        let (envNext, origs) <- checkExpr fuel' argCtx curEnv later curBorrows a
         curEnv := envNext
         curBorrows := unionOrigins curBorrows origs
         perArgOrigs := perArgOrigs ++ [origs]
         allArgOrigs := unionOrigins allArgOrigs origs
+      -- Structured concurrency safety: spawned tasks join when `Task.scope` exits, so
+      -- `Task.spawn` (and any helper receiving a `Scope` handle) may NEVER borrow locals
+      -- declared inside the scope (or any local inside a separate `Scope`-taking helper).
+      let isTaskSpawnCall :=
+        match callee with
+        | .builtinRef .taskSpawn _ _ _ => true
+        | _ => false
+      let passesScopeArg :=
+        !isTaskScopeCall &&
+        args.any (fun a => tyContainsScope 64 ctx.file sp ctx.tenv [] ctx.subst (texprTy a))
+      if isTaskSpawnCall || passesScopeArg then
+        let checkOrigs := unionOrigins calCapOrigs allArgOrigs
+        match ctx.taskScopeBarrier with
+        | some barrier =>
+          for orig in checkOrigs do
+            match orig with
+            | .localOwner vname ownerScope _ =>
+              if ownerScope >= barrier then
+                throw { file := ctx.file, span := sp
+                      , message := s!"spawned task cannot borrow local variable `{vname}` declared inside `Task.scope` (declare it outside `Task.scope` or move it via the task payload)" }
+            | .paramLifetime _ => pure ()
+        | none =>
+          for orig in checkOrigs do
+            match orig with
+            | .localOwner vname _ _ =>
+              throw { file := ctx.file, span := sp
+                      , message := s!"spawned task cannot borrow local variable `{vname}` inside a `Scope`-receiving function (pass it as a `&'a` parameter from outside `Task.scope` or move it via the task payload)" }
+            | .paramLifetime _ => pure ()
       -- Propagate callee closure origins AND argument borrow origins whenever `retTy` can hold borrows/closures!
       let retCanHold <- tyCanCarryBorrowChecked 64 ctx.file sp ctx.tenv [] ctx.subst retTy
       let retLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst retTy
@@ -891,6 +998,17 @@ private def instLifetimesAndVars (fuel : Nat) (ltMap : List (String × String))
       .borrow lt' (instLifetimesAndVars fuel' ltMap tvMap inner)
     | .array e => .array (instLifetimesAndVars fuel' ltMap tvMap e)
     | .arena e => .arena (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .arenaId e => .arenaId (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .slotMap e => .slotMap (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .slotId e => .slotId (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .gcArena e => .gcArena (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .gcId e => .gcId (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .sender e => .sender (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .receiver e => .receiver (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .reply e => .reply (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .awaiter e => .awaiter (instLifetimesAndVars fuel' ltMap tvMap e)
+    | .reqSender q r => .reqSender (instLifetimesAndVars fuel' ltMap tvMap q) (instLifetimesAndVars fuel' ltMap tvMap r)
+    | .reqReceiver q r => .reqReceiver (instLifetimesAndVars fuel' ltMap tvMap q) (instLifetimesAndVars fuel' ltMap tvMap r)
     | .tuple es => .tuple (es.map (instLifetimesAndVars fuel' ltMap tvMap))
     | .con n lts args =>
       let lts' := lts.map (fun lt => match ltMap.find? (fun (k, _) => k == lt) with | some (_, r) => r | none => lt)
@@ -1377,7 +1495,8 @@ def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
   for f in tm.functions do
     let fnScope : Nat := 1
     let ctx : OwnCtx :=
-      { file := tm.file, tenv := tenv, subst := tm.subst, linVars := f.linearVars, nextScope := fnScope }
+      { file := tm.file, tenv := tenv, subst := tm.subst, linVars := f.linearVars, nextScope := fnScope
+      , taskScopeBarrier := none }
     let mut paramSlots : List VarSlot := []
     let mut paramPosEnv : List (String × PosOrigins) := []
     for (pp, pty) in f.params do

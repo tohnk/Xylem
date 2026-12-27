@@ -36,6 +36,7 @@ mutual
     | .binary _ l r _ => AtomVars P l ∧ AtomVars P r
     | .callDirect _ args _ => AtomsVars P args
     | .callForeign _ args _ => AtomsVars P args
+    | .primCall _ args _ => AtomsVars P args
     | .makeClosure _ caps _ => AtomsVars P caps
     | .callClosure cal args _ => AtomVars P cal ∧ AtomsVars P args
     | .makeTuple es _ => AtomsVars P es
@@ -139,6 +140,8 @@ theorem evalExpr_env_congr {P : String -> Prop} (budget : Nat) (prog : CoreProgr
     | callDirect fn args ty =>
       simp only [evalExpr, evalAtoms_envEquiv hEnv hVars]
     | callForeign cSym args ty => rfl
+    | primCall op args ty =>
+      simp only [evalExpr, evalAtoms_envEquiv hEnv hVars]
     | makeClosure clo caps ty =>
       simp only [evalExpr, evalAtoms_envEquiv hEnv hVars]
     | callClosure cal args ty =>
@@ -203,6 +206,241 @@ theorem evalExpr_env_congr {P : String -> Prop} (budget : Nat) (prog : CoreProgr
         | _ => rfl
       | trap _ | outOfSteps | internalError _ => rfl
 
+theorem evalCloStep_mono {prog : CoreProgram}
+    {step1 step2 : ValEnv -> CoreExpr -> EvalResult}
+    (hStep : ∀ env e res, res ≠ .outOfSteps -> step1 env e = res -> step2 env e = res)
+    {cloVal : Val} {cArgs : List Val} {res : EvalResult}
+    (hNe : res ≠ .outOfSteps) (h : evalCloStep prog step1 cloVal cArgs = res) :
+    evalCloStep prog step2 cloVal cArgs = res := by
+  unfold evalCloStep at h ⊢
+  cases cloVal with
+  | closure cloFnName capVals =>
+    simp only at h ⊢
+    cases hclo : lookupClo cloFnName prog.closures with
+    | none => simp [hclo] at h ⊢; exact h
+    | some clo =>
+      simp only [hclo] at h ⊢
+      by_cases hAr : (capVals.length != clo.captures.length || cArgs.length != clo.params.length) = true
+      · simp only [hAr, ↓reduceIte] at h ⊢; exact h
+      · simp only [hAr, Bool.false_eq_true, ↓reduceIte] at h ⊢
+        exact hStep _ _ res hNe h
+  | gcRemapFn _ _ _ => exact h
+  | _ => exact h
+
+theorem evalGcBfs_mono {prog : CoreProgram}
+    {step1 step2 : ValEnv -> CoreExpr -> EvalResult}
+    (hStep : ∀ env e res, res ≠ .outOfSteps -> step1 env e = res -> step2 env e = res)
+    (oldUid : Int) (elems : List Val) (chFn : Val)
+    (fuel : Nat) (fwd : List (Nat × Nat)) (ord q : List Nat)
+    {res : Except EvalResult (List (Nat × Nat) × List Nat)}
+    (hNe : res ≠ .error .outOfSteps)
+    (h : evalGcBfs prog step1 oldUid elems chFn fuel fwd ord q = res) :
+    evalGcBfs prog step2 oldUid elems chFn fuel fwd ord q = res := by
+  induction fuel generalizing fwd ord q with
+  | zero =>
+    simp [evalGcBfs] at h
+    exact absurd h.symm hNe
+  | succ f' ih =>
+    cases q with
+    | nil => exact h
+    | cons cur rest =>
+      simp only [evalGcBfs] at h ⊢
+      cases he : elems[cur]? with
+      | none => simp [he] at h ⊢; exact h
+      | some curVal =>
+        simp only [he] at h ⊢
+        cases hclo : evalCloStep prog step1 chFn [curVal] with
+        | outOfSteps =>
+          simp [hclo] at h
+          exact absurd h.symm hNe
+        | trap r =>
+          have hclo2 := evalCloStep_mono hStep (by simp) hclo
+          simp only [hclo] at h; rw [hclo2]; exact h
+        | internalError m =>
+          have hclo2 := evalCloStep_mono hStep (by simp) hclo
+          simp only [hclo] at h; rw [hclo2]; exact h
+        | ok v =>
+          have hclo2 := evalCloStep_mono hStep (by simp) hclo
+          simp only [hclo] at h; rw [hclo2]
+          cases v with
+          | array childVals =>
+            simp only at h ⊢
+            cases hfold : childVals.foldlM (fun x c => evalGcAddNode oldUid elems.length x.1 x.2.1 x.2.2 c) (fwd, ord, rest) with
+            | error er => simp [hfold] at h ⊢; exact h
+            | ok st1 =>
+              simp only [hfold] at h ⊢
+              exact ih st1.1 st1.2.1 st1.2.2 h
+          | _ => exact h
+
+theorem evalGcBuildNew_mono {prog : CoreProgram}
+    {step1 step2 : ValEnv -> CoreExpr -> EvalResult}
+    (hStep : ∀ env e res, res ≠ .outOfSteps -> step1 env e = res -> step2 env e = res)
+    (elems : List Val) (rmFn remapIdClo : Val)
+    (rem : List Nat) (acc : List Val)
+    {res : Except EvalResult (List Val)}
+    (hNe : res ≠ .error .outOfSteps)
+    (h : evalGcBuildNew prog step1 elems rmFn remapIdClo rem acc = res) :
+    evalGcBuildNew prog step2 elems rmFn remapIdClo rem acc = res := by
+  induction rem generalizing acc with
+  | nil => exact h
+  | cons oldIdx rest ih =>
+    simp only [evalGcBuildNew] at h ⊢
+    cases he : elems[oldIdx]? with
+    | none => simp [he] at h ⊢; exact h
+    | some oldVal =>
+      simp only [he] at h ⊢
+      cases hclo : evalCloStep prog step1 rmFn [oldVal, remapIdClo] with
+      | outOfSteps =>
+        simp [hclo] at h
+        exact absurd h.symm hNe
+      | trap r =>
+        have hclo2 := evalCloStep_mono hStep (by simp) hclo
+        simp only [hclo] at h; rw [hclo2]; exact h
+      | internalError m =>
+        have hclo2 := evalCloStep_mono hStep (by simp) hclo
+        simp only [hclo] at h; rw [hclo2]; exact h
+      | ok nv =>
+        have hclo2 := evalCloStep_mono hStep (by simp) hclo
+        simp only [hclo] at h; rw [hclo2]
+        exact ih (nv :: acc) h
+
+theorem evalParMapLoop_mono {prog : CoreProgram}
+    {step1 step2 : ValEnv -> CoreExpr -> EvalResult}
+    (hStep : ∀ env e res, res ≠ .outOfSteps -> step1 env e = res -> step2 env e = res)
+    (fVal : Val) (rem acc : List Val) {res : EvalResult}
+    (hNe : res ≠ .outOfSteps)
+    (h : evalParMapLoop prog step1 fVal rem acc = res) :
+    evalParMapLoop prog step2 fVal rem acc = res := by
+  induction rem generalizing acc with
+  | nil => exact h
+  | cons x xs ih =>
+    simp only [evalParMapLoop] at h ⊢
+    cases hclo : evalCloStep prog step1 fVal [x] with
+    | outOfSteps =>
+      simp [hclo] at h
+      exact absurd h.symm hNe
+    | trap r =>
+      have hclo2 := evalCloStep_mono hStep (by simp) hclo
+      simp only [hclo] at h; rw [hclo2]; exact h
+    | internalError m =>
+      have hclo2 := evalCloStep_mono hStep (by simp) hclo
+      simp only [hclo] at h; rw [hclo2]; exact h
+    | ok y =>
+      have hclo2 := evalCloStep_mono hStep (by simp) hclo
+      simp only [hclo] at h; rw [hclo2]
+      exact ih (y :: acc) h
+
+theorem evalPrimCall_mono {prog : CoreProgram}
+    {step1 step2 : ValEnv -> CoreExpr -> EvalResult}
+    (hStep : ∀ env e res, res ≠ .outOfSteps -> step1 env e = res -> step2 env e = res)
+    (op : CorePrimOp) (argVals : List Val) (retTy : Ty) {res : EvalResult}
+    (hNe : res ≠ .outOfSteps)
+    (h : evalPrimCall prog step1 op argVals retTy = res) :
+    evalPrimCall prog step2 op argVals retTy = res := by
+  cases op with
+  | arenaTryGet | slotMapGet | slotMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+    unfold evalPrimCall at h ⊢
+    exact h
+  | parJoin =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons fVal rest =>
+      cases rest with
+      | cons gVal rest2 =>
+        cases rest2 with
+        | nil =>
+          simp only at h ⊢
+          cases h1 : evalCloStep prog step1 fVal [.unit] with
+          | outOfSteps => simp [h1] at h; exact absurd h.symm hNe
+          | trap r =>
+            have h1' := evalCloStep_mono hStep (by simp) h1
+            simp only [h1] at h; rw [h1']; exact h
+          | internalError m =>
+            have h1' := evalCloStep_mono hStep (by simp) h1
+            simp only [h1] at h; rw [h1']; exact h
+          | ok v1 =>
+            have h1' := evalCloStep_mono hStep (by simp) h1
+            simp only [h1] at h; rw [h1']
+            cases h2 : evalCloStep prog step1 gVal [.unit] with
+            | outOfSteps => simp [h2] at h; exact absurd h.symm hNe
+            | trap r =>
+              have h2' := evalCloStep_mono hStep (by simp) h2
+              simp only [h2] at h; rw [h2']; exact h
+            | internalError m =>
+              have h2' := evalCloStep_mono hStep (by simp) h2
+              simp only [h2] at h; rw [h2']; exact h
+            | ok v2 =>
+              have h2' := evalCloStep_mono hStep (by simp) h2
+              simp only [h2] at h; rw [h2']; exact h
+        | cons _ _ => exact h
+      | nil => exact h
+    | nil => exact h
+  | parMap =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons aVal rest =>
+      cases aVal with
+      | array elems =>
+        cases rest with
+        | cons fVal rest2 =>
+          cases rest2 with
+          | nil => exact evalParMapLoop_mono hStep fVal elems [] hNe h
+          | cons _ _ => exact h
+        | nil => exact h
+      | _ => exact h
+    | nil => exact h
+  | gcArenaCompact =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons gcVal rest =>
+      cases gcVal with
+      | gcArena oldUid elems =>
+        cases rest with
+        | cons rootsVal rest2 =>
+          cases rootsVal with
+          | array rootVals =>
+            cases rest2 with
+            | cons chFn rest3 =>
+              cases rest3 with
+              | cons rmFn rest4 =>
+                cases rest4 with
+                | nil =>
+                  simp only at h ⊢
+                  cases hinit : rootVals.foldlM (fun x r => evalGcAddNode oldUid elems.length x.1 x.2.1 x.2.2 r) ([], [], []) with
+                  | error er => simp [hinit] at h ⊢; exact h
+                  | ok st0 =>
+                    simp only [hinit] at h ⊢
+                    cases hbfs : evalGcBfs prog step1 oldUid elems chFn (elems.length + rootVals.length + 16) st0.1 st0.2.1 st0.2.2 with
+                    | error er =>
+                      simp only [hbfs] at h
+                      subst h
+                      have hbfs2 := evalGcBfs_mono hStep oldUid elems chFn _ _ _ _ (by intro heq; injection heq with hOos; exact hNe hOos) hbfs
+                      rw [hbfs2]
+                    | ok bfsRes =>
+                      rcases bfsRes with ⟨fwdFin, ordFin⟩
+                      simp only [hbfs] at h
+                      have hbfs2 := evalGcBfs_mono hStep oldUid elems chFn _ _ _ _ (by simp) hbfs
+                      rw [hbfs2]
+                      dsimp only
+                      cases hbn : evalGcBuildNew prog step1 elems rmFn (.gcRemapFn oldUid (oldUid + 1000003) fwdFin) ordFin [] with
+                      | error er =>
+                        simp only [hbn] at h
+                        subst h
+                        have hbn2 := evalGcBuildNew_mono hStep elems rmFn _ _ _ (by intro heq; injection heq with hOos; exact hNe hOos) hbn
+                        rw [hbn2]
+                      | ok newElems =>
+                        simp only [hbn] at h
+                        have hbn2 := evalGcBuildNew_mono hStep elems rmFn _ _ _ (by simp) hbn
+                        rw [hbn2]
+                        exact h
+                | cons _ _ => exact h
+              | nil => exact h
+            | nil => exact h
+          | _ => exact h
+        | nil => exact h
+      | _ => exact h
+    | nil => exact h
+
 /-- **CompCert-Style Budget Monotonicity:**
     Any non-`.outOfSteps` evaluation result at budget `b1` is identical at every budget `b2 ≥ b1`. -/
 theorem evalExpr_budget_monotone {b1 b2 : Nat} {prog : CoreProgram} {env : ValEnv}
@@ -239,6 +477,13 @@ theorem evalExpr_budget_monotone {b1 b2 : Nat} {prog : CoreProgram} {env : ValEn
             | ok argVals =>
               simp only [hat] at h ⊢
               exact ih hle' hNe h
+      | primCall op args retTy =>
+        simp only [evalExpr] at h ⊢
+        cases hat : evalAtoms env args [] with
+        | error er => simp [hat] at h ⊢; exact h
+        | ok argVals =>
+          simp only [hat] at h ⊢
+          exact evalPrimCall_mono (fun env' e' r' hr' hev' => ih hle' hr' hev') op argVals retTy hNe h
       | callClosure callee args retTy =>
         simp only [evalExpr] at h ⊢
         cases hc : evalAtom env callee with
@@ -416,7 +661,9 @@ def stripBorrows : Ty -> Ty
 @[simp] theorem stripBorrows_idem : ∀ (t : Ty), stripBorrows (stripBorrows t) = stripBorrows t
   | .borrow inner => stripBorrows_idem inner
   | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file
-  | .array _ | .arena _ | .tuple _ | .adt _ | .record _ | .fn _ _ => rfl
+  | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .gcArena _ | .gcId _
+  | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
+  | .tuple _ | .adt _ | .record _ | .fn _ _ => rfl
 
 /-! Runtime value typing for `Eval.Val` under a `CoreProgram`, faithfully modeling lifetime erasure
     and `.unboxedWrapper` representation. -/
@@ -432,9 +679,25 @@ mutual
     | array (es : List Val) (elem : Ty) :
         (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
         ValHasTyCore prog (.array es) (.array elem)
-    | arena (es : List Val) (elem : Ty) :
+    | arena (uid : Int) (es : List Val) (elem : Ty) :
         (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
-        ValHasTyCore prog (.arena es) (.arena elem)
+        ValHasTyCore prog (.arena uid es) (.arena elem)
+    | arenaId (uid idx : Int) (elem : Ty) :
+        ValHasTyCore prog (.arenaId uid idx) (.arenaId elem)
+    | slotMap (uid : Int) (slots : List (Int × Option Val)) (freeList : List Nat) (liveLen : Nat) (elem : Ty) :
+        (∀ p ∈ slots, ∀ v, p.2 = some v -> ValHasTyCore prog v (stripBorrows elem)) ->
+        (∀ r ∈ freeList, ∃ g, slots[r]? = some (g, none)) ->
+        freeList.Nodup ->
+        ValHasTyCore prog (.slotMap uid slots freeList liveLen) (.slotMap elem)
+    | slotId (uid idx gen : Int) (elem : Ty) :
+        ValHasTyCore prog (.slotId uid idx gen) (.slotId elem)
+    | gcArena (uid : Int) (es : List Val) (elem : Ty) :
+        (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
+        ValHasTyCore prog (.gcArena uid es) (.gcArena elem)
+    | gcId (uid idx : Int) (elem : Ty) :
+        ValHasTyCore prog (.gcId uid idx) (.gcId elem)
+    | gcRemapFn (oldUid newUid : Int) (fwd : List (Nat × Nat)) (elem : Ty) :
+        ValHasTyCore prog (.gcRemapFn oldUid newUid fwd) (.fn [.gcId elem] (.gcId elem))
     | tuple (es : List Val) (ts : List Ty) :
         ListValHasTy prog es ts ->
         ValHasTyCore prog (.tuple es) (.tuple ts)
@@ -849,7 +1112,7 @@ theorem valHasTy_ordVal {prog : CoreProgram} (hOrd : OrderingValid prog) (cmp : 
     · exact valHasTy_ctor_of_adtHasCtor hOrd.2.1 .nil
     · exact valHasTy_ctor_of_adtHasCtor hOrd.2.2 .nil
 
-/-- Static typing for pure Core IR unary operators (all 16 non-IO unary ops). -/
+/-- Static typing for pure Core IR unary operators (all non-IO/concurrency unary ops). -/
 def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop :=
   match op with
   | .neg => stripBorrows argTy = .int ∧ stripBorrows resTy = .int
@@ -872,7 +1135,17 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .arrayLength => (∃ e, stripBorrows argTy = .array e) ∧ stripBorrows resTy = .int
   | .arenaNew => ∃ e, stripBorrows resTy = .arena e
   | .arenaLen => (∃ e, stripBorrows argTy = .arena e) ∧ stripBorrows resTy = .int
-  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose => False
+  | .arenaIdIndex => (∃ e, stripBorrows argTy = .arenaId e) ∧ stripBorrows resTy = .int
+  | .slotMapNew => ∃ e, stripBorrows resTy = .slotMap e
+  | .slotMapLen => (∃ e, stripBorrows argTy = .slotMap e) ∧ stripBorrows resTy = .int
+  | .slotIdIndex => (∃ e, stripBorrows argTy = .slotId e) ∧ stripBorrows resTy = .int
+  | .gcArenaNew => ∃ e, stripBorrows resTy = .gcArena e
+  | .gcArenaLen => (∃ e, stripBorrows argTy = .gcArena e) ∧ stripBorrows resTy = .int
+  | .gcIdIndex => (∃ e, stripBorrows argTy = .gcId e) ∧ stripBorrows resTy = .int
+  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
+  | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
+  | .oneshotNew | .oneshotRecv
+  | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => False
 
 theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {argTy resTy : Ty}
     (hv : ValHasTy prog v argTy) (hOp : PureUnOpHasTy prog op argTy resTy) :
@@ -978,13 +1251,36 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
     | array es _ _ => exact resultHasTy_liftCheckedI64 hR
   | arenaNew =>
     rcases hOp with ⟨e, hR⟩
-    exact by
-      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
-      exact .arena [] e (fun _ h => by cases h)
+    cases v <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .arena _ [] e (fun _ h => by cases h))
   | arenaLen =>
     rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
-    | arena es _ _ => exact resultHasTy_liftCheckedI64 hR
-  | fileOpenWrite | fileOpenRead | fileReadAll | fileClose => exact False.elim hOp
+    | arena _ es _ _ => exact resultHasTy_liftCheckedI64 hR
+  | arenaIdIndex =>
+    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | arenaId _ idx _ => exact resultHasTy_liftCheckedI64 hR
+  | slotMapNew =>
+    rcases hOp with ⟨e, hR⟩
+    cases v <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .slotMap _ [] [] 0 e (fun _ h => by cases h) (fun _ h => by cases h) List.nodup_nil)
+  | slotMapLen =>
+    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | slotMap _ _ _ liveLen _ _ _ _ => exact resultHasTy_liftCheckedI64 hR
+  | slotIdIndex =>
+    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | slotId _ idx _ _ => exact resultHasTy_liftCheckedI64 hR
+  | gcArenaNew =>
+    rcases hOp with ⟨e, hR⟩
+    cases v <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .gcArena _ [] e (fun _ h => by cases h))
+  | gcArenaLen =>
+    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | gcArena _ es _ _ => exact resultHasTy_liftCheckedI64 hR
+  | gcIdIndex =>
+    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | gcId _ idx _ => exact resultHasTy_liftCheckedI64 hR
+  | fileOpenWrite | fileOpenRead | fileReadAll | fileClose
+  | chanNew | chanCloneSender | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
+  | oneshotNew | oneshotRecv
+  | reqChanNew | reqChanCloneSender | reqChanCloseSender | reqChanAccept | reqChanCloseReceiver =>
+    exact False.elim hOp
 
 /-- Static typing for pure Core IR binary operators (all 46 non-IO binary ops). -/
 def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty) : Prop :=
@@ -1027,6 +1323,12 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
     stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .string ∧ stripBorrows resTy = .bool
   | .eqUnit | .neqUnit =>
     stripBorrows lhsTy = .unit ∧ stripBorrows rhsTy = .unit ∧ stripBorrows resTy = .bool
+  | .eqArenaId | .neqArenaId =>
+    ∃ e1 e2, stripBorrows lhsTy = .arenaId e1 ∧ stripBorrows rhsTy = .arenaId e2 ∧ stripBorrows resTy = .bool
+  | .eqSlotId | .neqSlotId =>
+    ∃ e1 e2, stripBorrows lhsTy = .slotId e1 ∧ stripBorrows rhsTy = .slotId e2 ∧ stripBorrows resTy = .bool
+  | .eqGcId | .neqGcId =>
+    ∃ e1 e2, stripBorrows lhsTy = .gcId e1 ∧ stripBorrows rhsTy = .gcId e2 ∧ stripBorrows resTy = .bool
   | .stringAppend =>
     stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .string ∧ stripBorrows resTy = .string
   | .stringCompare =>
@@ -1043,10 +1345,19 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
       stripBorrows resTy = .array e3 ∧ stripBorrows e1 = stripBorrows e3 ∧ stripBorrows e2 = stripBorrows e3
   | .arenaAlloc =>
     ∃ e, stripBorrows lhsTy = .arena e ∧ stripBorrows rhsTy = stripBorrows e ∧
-      stripBorrows resTy = .tuple [.arena e, .int]
+      stripBorrows resTy = .tuple [.arena e, .arenaId e]
   | .arenaGet =>
-    ∃ e, stripBorrows lhsTy = .arena e ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = stripBorrows e
-  | .consolePrint | .consolePrintInt | .fileWrite => False
+    ∃ e1 e2, stripBorrows lhsTy = .arena e1 ∧ stripBorrows rhsTy = .arenaId e2 ∧ stripBorrows resTy = stripBorrows e1
+  | .slotMapInsert =>
+    ∃ e, stripBorrows lhsTy = .slotMap e ∧ stripBorrows rhsTy = stripBorrows e ∧
+      stripBorrows resTy = .tuple [.slotMap e, .slotId e]
+  | .gcArenaAlloc =>
+    ∃ e, stripBorrows lhsTy = .gcArena e ∧ stripBorrows rhsTy = stripBorrows e ∧
+      stripBorrows resTy = .tuple [.gcArena e, .gcId e]
+  | .gcArenaGet =>
+    ∃ e1 e2, stripBorrows lhsTy = .gcArena e1 ∧ stripBorrows rhsTy = .gcId e2 ∧ stripBorrows resTy = stripBorrows e1
+  | .consolePrint | .consolePrintInt | .fileWrite
+  | .chanSend | .oneshotSend | .reqChanCall => False
 
 theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val}
     {lhsTy rhsTy resTy : Ty}
@@ -1164,6 +1475,18 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR
     exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | eqArenaId | neqArenaId =>
+    rcases hOp with ⟨_, _, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | eqSlotId | neqSlotId =>
+    rcases hOp with ⟨_, _, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | eqGcId | neqGcId =>
+    rcases hOp with ⟨_, _, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
   | stringAppend =>
     rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR
@@ -1222,7 +1545,7 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
   | arenaAlloc =>
     rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with
-    | arena es _ hElems =>
+    | arena uid es _ hElems =>
       simp only [evalBinary]
       split
       · trivial
@@ -1230,18 +1553,18 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
         | trap _ => trivial
         | ok id64 =>
           simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
-          refine .tuple _ _ (.cons ?_ (.cons (.int id64 (checkedI64_ok_eq hc).2) .nil))
+          refine .tuple _ _ (.cons ?_ (.cons (.arenaId uid id64 e) .nil))
           apply ValHasTyCore.arena
           intro v hv
           rcases List.mem_append.mp hv with hm | hm
           · exact hElems v hm
           · simp only [List.mem_singleton] at hm; subst hm; exact hR
   | arenaGet =>
-    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    rcases hOp with ⟨e1, e2, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with
-    | arena es _ hElems =>
+    | arena uid es _ hElems =>
       cases hR with
-      | int idx _ =>
+      | arenaId idUid idx _ =>
         simp only [evalBinary]; split
         · trivial
         · cases hget : es[idx.toNat]? with
@@ -1249,7 +1572,78 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
           | some v =>
             simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
             exact hElems v (List.mem_of_getElem? hget)
-  | consolePrint | consolePrintInt | fileWrite => exact False.elim hOp
+  | slotMapInsert =>
+    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | slotMap uid slots freeList liveLen _ hSlots hFree hNodup =>
+      simp only [evalBinary]
+      cases freeList with
+      | nil =>
+        dsimp only
+        split
+        · trivial
+        · cases hc : checkedI64 (Int.ofNat slots.length) with
+          | trap _ => trivial
+          | ok idx64 =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+            refine .tuple _ _ (.cons ?_ (.cons (.slotId uid idx64 0 e) .nil))
+            refine .slotMap uid (slots ++ [(0, some rv)]) [] (liveLen + 1) e ?_ (fun _ h => by cases h) List.nodup_nil
+            intro p hp v hv
+            rcases List.mem_append.mp hp with hm | hm
+            · exact hSlots p hm v hv
+            · simp only [List.mem_singleton] at hm; subst hm
+              injection hv with hveq; subst hveq; exact hR
+      | cons reuseIdx restFree =>
+        dsimp only
+        rcases hFree reuseIdx (List.Mem.head _) with ⟨gen, hGetReuse⟩
+        simp only [hGetReuse]
+        cases hc : checkedI64 (Int.ofNat reuseIdx) with
+        | trap _ => trivial
+        | ok idx64 =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+          have hNdParts := List.nodup_cons.mp hNodup
+          refine .tuple _ _ (.cons ?_ (.cons (.slotId uid idx64 gen e) .nil))
+          refine .slotMap uid (slots.set reuseIdx (gen, some rv)) restFree (liveLen + 1) e ?_ ?_ hNdParts.2
+          · intro p hp v hv
+            rcases mem_set_or hp with rfl | hm
+            · injection hv with hveq; subst hveq; exact hR
+            · exact hSlots p hm v hv
+          · intro r hr
+            have hNe : reuseIdx ≠ r := fun heq => hNdParts.1 (heq ▸ hr)
+            rw [List.getElem?_set_ne hNe]
+            exact hFree r (List.Mem.tail _ hr)
+  | gcArenaAlloc =>
+    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | gcArena uid es _ hElems =>
+      simp only [evalBinary]
+      split
+      · trivial
+      · cases hc : checkedI64 (Int.ofNat es.length) with
+        | trap _ => trivial
+        | ok id64 =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+          refine .tuple _ _ (.cons ?_ (.cons (.gcId uid id64 e) .nil))
+          apply ValHasTyCore.gcArena
+          intro v hv
+          rcases List.mem_append.mp hv with hm | hm
+          · exact hElems v hm
+          · simp only [List.mem_singleton] at hm; subst hm; exact hR
+  | gcArenaGet =>
+    rcases hOp with ⟨e1, e2, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | gcArena uid es _ hElems =>
+      cases hR with
+      | gcId idUid idx _ =>
+        simp only [evalBinary]; split
+        · trivial
+        · cases hget : es[idx.toNat]? with
+          | none => trivial
+          | some v =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+            exact hElems v (List.mem_of_getElem? hget)
+  | consolePrint | consolePrintInt | fileWrite
+  | chanSend | oneshotSend | reqChanCall => exact False.elim hOp
 
 /-- Tag refinement context tracking proven ADT tags from `ctorTag` + `caseInt` branches. -/
 structure TagCtx where
@@ -1607,6 +2001,21 @@ theorem evalExpr_type_sound
           unfold ValHasTy at hRes ⊢; rw [← hRet]; exact hRes
         | trap _ | outOfSteps => trivial
         | internalError _ => simp [hEv] at hRes
+      | gcRemapFn oldUid newUid fwd elem =>
+        rcases evalAtoms_type_sound hEnv hArgs with ⟨argVals, hArgEv, hArgTys⟩
+        cases hArgTys with
+        | cons hArg0 hNil =>
+          cases hNil
+          simp only [stripBorrows] at hArg0
+          cases hArg0 with
+          | gcId idUid idx _ =>
+            simp only [evalExpr, hcvEval, hArgEv]
+            split
+            · trivial
+            · cases fwd.find? (fun x => x.1 == idx.toNat) with
+              | none => trivial
+              | some pair =>
+                simp only [resultHasTy_ok]; unfold ValHasTy; rw [← hRet]; exact .gcId newUid (Int.ofNat pair.2) elem
     | makeTuple hElems hTy =>
       rcases evalAtoms_type_sound hEnv hElems with ⟨vals, hEv, hVs⟩
       simp only [evalExpr, hEv, resultHasTy_ok]

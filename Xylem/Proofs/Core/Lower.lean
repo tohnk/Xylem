@@ -95,7 +95,7 @@ mutual
     | .binary _ l r _, ⟨hl, hr⟩ =>
       ⟨by cases l with | var nm _ => exact hPQ nm hl | _ => trivial,
        by cases r with | var nm _ => exact hPQ nm hr | _ => trivial⟩
-    | .callDirect _ as _, h | .callForeign _ as _, h | .makeClosure _ as _, h
+    | .callDirect _ as _, h | .callForeign _ as _, h | .primCall _ as _, h | .makeClosure _ as _, h
     | .makeTuple as _, h | .makeRecord _ as _, h | .makeCtor _ _ as _, h | .makeArray as _, h =>
       fun a ha => by have := h a ha; cases a with | var nm _ => exact hPQ nm this | _ => trivial
     | .callClosure cal as _, ⟨hc, has⟩ =>
@@ -249,7 +249,9 @@ theorem ensureBorrowed_preserves_eval (a : Atom) (st : MonoState)
     dsimp only
     exact ⟨b + 1, hK env a ha (EnvEquiv.refl _ _), env, ha, EnvEquiv.refl _ _⟩
   | int | byte | float | bool | char | string | unit | console | file
-  | array _ | arena _ | tuple _ | adt _ | record _ | fn _ _ =>
+  | array _ | arena _ | arenaId _ | slotMap _ | slotId _ | gcArena _ | gcId _
+  | scope | sender _ | receiver _ | reply _ | awaiter _ | reqSender _ _ | reqReceiver _ _
+  | tuple _ | adt _ | record _ | fn _ _ =>
     dsimp only [freshName]
     let bName := s!"_ref_{st.nextTemp}"
     have hEquiv : EnvEquiv (fun s => ¬isRefName s) env ((bName, va) :: env) :=

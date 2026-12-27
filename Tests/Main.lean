@@ -1419,6 +1419,164 @@ private def testRejections : IO Unit := do
     "pure module M exposing (main)\n\nbad _n =\n  let s = \"hi\"\n  in &s\n\nmain = String.length (bad 0)\n"
     "cannot return borrow referencing local variable"
 
+  -- === Stage 2 rejections: typed heap handles prevent cross-type handle confusion ===
+  assertReject "stage2_arena_id_type_mismatch"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (a1, id1) = Arena.alloc (Arena.new ()) 42\n" ++
+     "      (a2, _id2) = Arena.alloc (Arena.new ()) \"hi\"\n" ++
+     "      _ = a1\n" ++
+     "  in String.length (Arena.get &a2 id1)\n")
+    "type mismatch"
+  assertReject "stage2_slot_id_type_mismatch"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (m1, id1) = SlotMap.insert (SlotMap.new ()) 42\n" ++
+     "      (m2, _id2) = SlotMap.insert (SlotMap.new ()) \"hi\"\n" ++
+     "      _ = m1\n" ++
+     "  in case SlotMap.get &m2 id1 of\n" ++
+     "    Just s -> String.length s\n" ++
+     "    Nothing -> 0\n")
+    "type mismatch"
+  assertReject "stage2_gc_id_type_mismatch"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (g1, id1) = GcArena.alloc (GcArena.new ()) 42\n" ++
+     "      (g2, _id2) = GcArena.alloc (GcArena.new ()) \"hi\"\n" ++
+     "      _ = g1\n" ++
+     "  in String.length (GcArena.get &g2 id1)\n")
+    "type mismatch"
+
+  -- === Stage 3 rejections: layer confinement, linear channel/scope discipline, scoped borrow safety ===
+  assertReject "stage3_task_scope_forbidden_in_pure"
+    "pure module M exposing (main)\n\nmain : Int\nmain = Task.scope (\\sc -> (sc, 1))\n"
+    "only permitted in a `shell` module"
+  assertReject "stage3_channel_forbidden_in_core"
+    ("core module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      _ = Channel.closeSender tx\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in 0\n")
+    "only permitted in a `shell` module"
+  assertReject "stage3_oneshot_forbidden_in_pure"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (rep, aw) = Oneshot.new ()\n" ++
+     "      _ = Oneshot.send rep 1\n" ++
+     "  in Oneshot.recv aw\n")
+    "only permitted in a `shell` module"
+  assertReject "stage3_reqchannel_forbidden_in_pure"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (tx, rx) = ReqChannel.new ()\n" ++
+     "      _ = ReqChannel.closeSender tx\n" ++
+     "      _ = ReqChannel.closeReceiver rx\n" ++
+     "  in 0\n")
+    "only permitted in a `shell` module"
+  assertReject "stage3_linear_sender_undischarged"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (_tx, rx) = Channel.new ()\n" ++
+     "      (rx, _m) = Channel.tryRecv rx\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in c\n")
+    "linear value"
+  assertReject "stage3_linear_receiver_undischarged"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, _rx) = Channel.new ()\n" ++
+     "      (tx, _ok) = Channel.send tx 1\n" ++
+     "      _ = Channel.closeSender tx\n" ++
+     "  in c\n")
+    "linear value"
+  assertReject "stage3_linear_sender_double_close"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      (tx, _ok) = Channel.send tx 1\n" ++
+     "      _ = Channel.closeSender tx\n" ++
+     "      _ = Channel.closeSender tx\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in c\n")
+    "use of moved value `tx`"
+  assertReject "stage3_linear_reply_undischarged"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (_rep, aw) = Oneshot.new ()\n" ++
+     "      n = Oneshot.recv aw\n" ++
+     "  in Console.printInt c n\n")
+    "linear value"
+  assertReject "stage3_linear_awaiter_undischarged"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (rep, _aw) = Oneshot.new ()\n" ++
+     "      _ = Oneshot.send rep 1\n" ++
+     "  in c\n")
+    "linear value"
+  assertReject "stage3_linear_req_sender_undischarged"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (_tx, rx) = ReqChannel.new ()\n" ++
+     "      (rx, _m) = ReqChannel.accept rx\n" ++
+     "      _ = ReqChannel.closeReceiver rx\n" ++
+     "  in c\n")
+    "linear value"
+  assertReject "stage3_linear_scope_undischarged"
+    ("shell module M exposing (main)\n\n" ++
+     "bad : Scope -> Int\nbad _sc = 1\n\n" ++
+     "main : Console -> Console\nmain c = c\n")
+    "linear value"
+  assertReject "stage3_spawn_borrow_inner_local_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let n = Task.scope (\\sc ->\n" ++
+     "    let inner = \"dangling\"\n" ++
+     "        r = &inner\n" ++
+     "        sc = Task.spawn sc () (\\_u -> let _ = String.length r in ())\n" ++
+     "    in (sc, 1))\n" ++
+     "  in Console.printInt c n\n")
+    "spawned task cannot borrow local variable `inner` declared inside `Task.scope`"
+  assertReject "stage3_spawn_via_helper_borrow_inner_local_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "spawnReader : Scope -> &'a String -> Scope\n" ++
+     "spawnReader sc s = Task.spawn sc () (\\_u -> let _ = String.length s in ())\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let n = Task.scope (\\sc ->\n" ++
+     "    let inner = \"dangling_via_helper\"\n" ++
+     "        sc = spawnReader sc &inner\n" ++
+     "    in (sc, 1))\n" ++
+     "  in Console.printInt c n\n")
+    "spawned task cannot borrow local variable `inner` declared inside `Task.scope`"
+  assertReject "stage3_spawn_helper_borrows_own_local_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "badHelper : Scope -> Scope\n" ++
+     "badHelper sc =\n" ++
+     "  let local = \"boom\"\n" ++
+     "      r = &local\n" ++
+     "  in Task.spawn sc () (\\_u -> let _ = String.length r in ())\n\n" ++
+     "main : Console -> Console\nmain c = c\n")
+    "spawned task cannot borrow local variable `local` inside a `Scope`-receiving function"
+  assertReject "stage3_spawn_helper_borrows_owned_param_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "badHelperParam : Scope -> String -> Scope\n" ++
+     "badHelperParam sc ownedStr =\n" ++
+     "  let r = &ownedStr\n" ++
+     "  in Task.spawn sc () (\\_u -> let _ = String.length r in ())\n\n" ++
+     "main : Console -> Console\nmain c = c\n")
+    "spawned task cannot borrow local variable `ownedStr` inside a `Scope`-receiving function"
+  assertReject "stage3_closure_cannot_capture_linear_sender"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      _ = Task.scope (\\sc ->\n" ++
+     "        let sc = Task.spawn sc () (\\_u -> Channel.closeSender tx)\n" ++
+     "        in (sc, ()))\n" ++
+     "      (rx, _m) = Channel.tryRecv rx\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in c\n")
+    "closures may not capture linear value `tx`"
+
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
   runDifferentialCase tc "arith_basic"
@@ -1725,30 +1883,35 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "    False -> -1\n")
     (.ok (.int (600 + 99 + 40)))
 
-  -- M3.3: Slab-backed `Arena a` (crossing 64-element slab boundary!) with `&'a` borrows & heap-owning nodes
+  -- M3.3: Slab-backed `Arena a` (crossing 64-element slab boundary!) with typed `ArenaId Node`, `&'a` borrows & heap-owning nodes
   runDifferentialCase tc "m3_arena_dag_borrows"
     ("pure module ArenaTest exposing (main)\n\n" ++
-     "record Node = { label : String, weight : Int, next : Int }\n\n" ++
-     "fillArena : Arena Node -> Int -> Int -> Arena Node\n" ++
+     "record Node = { label : String, weight : Int, next : Maybe (ArenaId Node) }\n\n" ++
+     "fillArena : Arena Node -> Int -> Maybe (ArenaId Node) -> (Arena Node, Maybe (ArenaId Node))\n" ++
      "fillArena arn n prev decreases n =\n" ++
      "  case n <= 0 of\n" ++
-     "    True -> arn\n" ++
+     "    True -> (arn, prev)\n" ++
      "    False ->\n" ++
      "      let node = Node { label = String.fromInt n, weight = n, next = prev }\n" ++
      "          (arn2, id) = Arena.alloc arn node\n" ++
-     "      in fillArena arn2 (n - 1) id\n\n" ++
-     "walkSum : &'a (Arena Node) -> Int -> Int -> Int -> Int\n" ++
+     "      in fillArena arn2 (n - 1) (Just id)\n\n" ++
+     "walkSum : &'a (Arena Node) -> ArenaId Node -> Int -> Int -> Int\n" ++
      "walkSum arn id fuel acc decreases fuel =\n" ++
-     "  case fuel <= 0 || id < 0 of\n" ++
+     "  case fuel <= 0 of\n" ++
      "    True -> acc\n" ++
      "    False ->\n" ++
      "      let n = Arena.get arn id\n" ++
-     "      in walkSum arn n.next (fuel - 1) (acc + n.weight + String.length n.label)\n\n" ++
+     "          acc2 = acc + n.weight + String.length n.label\n" ++
+     "      in case n.next of\n" ++
+     "        Nothing -> acc2\n" ++
+     "        Just nextId -> walkSum arn nextId (fuel - 1) acc2\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let a0 = Arena.new ()\n" ++
-     "      a1 = fillArena a0 70 (-1)\n" ++
-     "      total = walkSum &a1 (Arena.len &a1 - 1) (Arena.len &a1) 0\n" ++
+     "      (a1, head) = fillArena a0 70 Nothing\n" ++
+     "      total = case head of\n" ++
+     "        Nothing -> 0\n" ++
+     "        Just h -> walkSum &a1 h (Arena.len &a1) 0\n" ++
      "  in total + Arena.len &a1\n")
     -- sum(1..70) = 2485; digits len(1..9)=9, len(10..70)=61*2=122 => 131; total = 2616; + 70 = 2686
     (.ok (.int 2686))
@@ -2145,9 +2308,15 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     "pure module O1 exposing (main)\n\nmain : Int\nmain =\n  let xs = [1, 2, 3]\n  in copy (Array.get &xs 5)\n"
     (.trap .indexOutOfBounds)
 
-  runDifferentialCase tc "trap_arena_oob"
-    "pure module O2 exposing (main)\n\nmain : Int\nmain =\n  let a0 = Arena.new ()\n      (a1, _id) = Arena.alloc a0 7\n  in copy (Arena.get &a1 (-1))\n"
-    (.trap .indexOutOfBounds)
+  runDifferentialCase tc "trap_arena_wrong_arena_handle"
+    ("pure module O2 exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (a1, id1) = Arena.alloc (Arena.new ()) 7\n" ++
+     "      (a2, _id2) = Arena.alloc (Arena.new ()) 9\n" ++
+     "      _ = a1\n" ++
+     "  in copy (Arena.get &a2 id1)\n")
+    (.trap .invalidHandle)
 
   runDifferentialCase tc "trap_str_byte_oob"
     "pure module O3 exposing (main)\n\nmain : Int\nmain = Byte.toInt (String.byteAt &\"hi\" 2)\n"
@@ -2241,6 +2410,182 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      t2 = { t1 | mid.leaf.count = 5 }\n" ++
      "  in String.length &t2.mid.leaf.label + t2.mid.leaf.count + String.length &t2.mid.tag + String.length &t2.header\n")
     (.ok (.int 25))
+
+  -- === Stage 2 differential suite: runtime-tagged Arena, generational SlotMap, compacting GcArena ===
+  runDifferentialCase tc "stage2_arena_typed_handles_and_tryget"
+    ("pure module Stage2Arena exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (a1, id1) = Arena.alloc (Arena.new ()) \"alpha\"\n" ++
+     "      (a1, id2) = Arena.alloc a1 \"beta\"\n" ++
+     "      (a2, idOther) = Arena.alloc (Arena.new ()) \"gamma\"\n" ++
+     "      a1Copy = copy a1\n" ++
+     "      eqOk = (id1 == id1) && (id1 != id2) && (id1 != idOther)\n" ++
+     "      hit = case Arena.tryGet &a1 id2 of\n" ++
+     "        Just s -> String.length s\n" ++
+     "        Nothing -> -100\n" ++
+     "      copyHit = case Arena.tryGet &a1Copy id1 of\n" ++
+     "        Just s -> String.length s\n" ++
+     "        Nothing -> -200\n" ++
+     "      wrongMiss = case Arena.tryGet &a2 id1 of\n" ++
+     "        Just _ -> -300\n" ++
+     "        Nothing -> 10\n" ++
+     "      idxSum = ArenaId.index id1 + ArenaId.index id2 + ArenaId.index idOther\n" ++
+     "  in case eqOk of\n" ++
+     "    True -> hit + copyHit + wrongMiss + idxSum\n" ++
+     "    False -> -1\n")
+    -- 4 + 5 + 10 + (0 + 1 + 0) = 20
+    (.ok (.int 20))
+
+  runDifferentialCase tc "stage2_slotmap_generational_aba_and_strings"
+    ("pure module Stage2SlotMap exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) \"first\"\n" ++
+     "      (sm, id1) = SlotMap.insert sm \"second\"\n" ++
+     "      (sm2, idOther) = SlotMap.insert (SlotMap.new ()) \"other\"\n" ++
+     "      (sm, rem0) = SlotMap.remove sm id0\n" ++
+     "      remLen = case rem0 of\n" ++
+     "        Just s -> String.length &s\n" ++
+     "        Nothing -> -100\n" ++
+     "      -- Reinsert reuses slot 0 with bumped generation (ABA protection!)\n" ++
+     "      (sm, id0New) = SlotMap.insert sm \"reused_slot\"\n" ++
+     "      abaIdxOk = (SlotId.index id0 == SlotId.index id0New) && (id0 != id0New)\n" ++
+     "      staleGet = case SlotMap.get &sm id0 of\n" ++
+     "        Just _ -> -200\n" ++
+     "        Nothing -> 10\n" ++
+     "      (sm, staleRem) = SlotMap.remove sm id0\n" ++
+     "      staleRemScore = case staleRem of\n" ++
+     "        Just _ -> -300\n" ++
+     "        Nothing -> 20\n" ++
+     "      freshGet = case SlotMap.get &sm id0New of\n" ++
+     "        Just s -> String.length s\n" ++
+     "        Nothing -> -400\n" ++
+     "      wrongMapMiss = case SlotMap.get &sm2 id1 of\n" ++
+     "        Just _ -> -500\n" ++
+     "        Nothing -> 30\n" ++
+     "      smCopy = copy sm\n" ++
+     "      copyHit = case SlotMap.get &smCopy id1 of\n" ++
+     "        Just s -> String.length s\n" ++
+     "        Nothing -> -600\n" ++
+     "      _ = idOther\n" ++
+     "  in case abaIdxOk of\n" ++
+     "    True -> remLen + staleGet + staleRemScore + freshGet + wrongMapMiss + copyHit + SlotMap.len &sm\n" ++
+     "    False -> -1\n")
+    -- 5 + 10 + 20 + 11 + 30 + 6 + 2 = 84
+    (.ok (.int 84))
+
+  runDifferentialCase tc "stage2_gcarena_cyclic_graph_and_compaction"
+    ("pure module Stage2GcArena exposing (main)\n\n" ++
+     "record Node = { label : String, weight : Int, next : Maybe (GcId Node) }\n\n" ++
+     "nodeChildren : &Node -> Array (GcId Node)\n" ++
+     "nodeChildren n =\n" ++
+     "  case n.next of\n" ++
+     "    Nothing -> []\n" ++
+     "    Just gid -> [gid]\n\n" ++
+     "remapNode : Node -> (GcId Node -> GcId Node) -> Node\n" ++
+     "remapNode n remap =\n" ++
+     "  let Node { label, weight, next } = n\n" ++
+     "      next2 = case next of\n" ++
+     "        Nothing -> Nothing\n" ++
+     "        Just gid -> Just (remap gid)\n" ++
+     "  in Node { label = label, weight = weight, next = next2 }\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  -- Live cycle A <-> B and unreachable garbage cycle C <-> D (all own heap Strings!)\n" ++
+     "  let (gc, idA) = GcArena.alloc (GcArena.new ()) (Node { label = \"nodeA\", weight = 10, next = Nothing })\n" ++
+     "      (gc, idB) = GcArena.alloc gc (Node { label = \"nodeB!\", weight = 20, next = Just idA })\n" ++
+     "      gc = GcArena.set gc idA (Node { label = \"nodeA_updated\", weight = 15, next = Just idB })\n" ++
+     "      (gc, idC) = GcArena.alloc gc (Node { label = \"garbageC\", weight = 999, next = Nothing })\n" ++
+     "      (gc, idD) = GcArena.alloc gc (Node { label = \"garbageD\", weight = 888, next = Just idC })\n" ++
+     "      gc = GcArena.set gc idC (Node { label = \"garbageC_cycle\", weight = 777, next = Just idD })\n" ++
+     "      lenBefore = GcArena.len &gc\n" ++
+     "      -- First Cheney BFS compaction: frees unreachable cycle C <-> D with zero leaks!\n" ++
+     "      (gc1, roots1) = GcArena.compact gc [idA] nodeChildren remapNode\n" ++
+     "      lenAfter1 = GcArena.len &gc1\n" ++
+     "      staleOldA = case GcArena.tryGet &gc1 idA of\n" ++
+     "        Just _ -> -1000\n" ++
+     "        Nothing -> 100\n" ++
+     "      -- Second consecutive compaction on the surviving cycle!\n" ++
+     "      (gc2, roots2) = GcArena.compact gc1 roots1 nodeChildren remapNode\n" ++
+     "      lenAfter2 = GcArena.len &gc2\n" ++
+     "      rA = copy (Array.get &roots2 0)\n" ++
+     "      nA = GcArena.get &gc2 rA\n" ++
+     "      cycleSum = case nA.next of\n" ++
+     "        Nothing -> -500\n" ++
+     "        Just rB ->\n" ++
+     "          let nB = GcArena.get &gc2 rB\n" ++
+     "              backOk = case nB.next of\n" ++
+     "                Just rBack -> rBack == rA\n" ++
+     "                Nothing -> False\n" ++
+     "          in case backOk of\n" ++
+     "            True -> nA.weight + nB.weight + String.length nA.label + String.length nB.label + GcId.index rA + GcId.index rB\n" ++
+     "            False -> -600\n" ++
+     "  in lenBefore * 1000 + lenAfter1 * 100 + lenAfter2 * 10 + staleOldA + cycleSum\n")
+    -- lenBefore=4 -> 4000; lenAfter1=2 -> 200; lenAfter2=2 -> 20; staleOldA=100;
+    -- cycleSum = 15 + 20 + 13 + 6 + 0 + 1 = 55; total = 4375
+    (.ok (.int 4375))
+
+  runDifferentialCase tc "stage2_gcarena_stale_id_traps"
+    ("pure module Stage2GcTrap1 exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (gc, id0) = GcArena.alloc (GcArena.new ()) 42\n" ++
+     "      (gc1, _roots) = GcArena.compact gc [id0] (\\_n -> []) (\\n _r -> n)\n" ++
+     "  in copy (GcArena.get &gc1 id0)\n")
+    (.trap .invalidHandle)
+
+  runDifferentialCase tc "stage2_gcarena_wrong_arena_set_traps"
+    ("pure module Stage2GcTrap2 exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (gc1, id1) = GcArena.alloc (GcArena.new ()) 1\n" ++
+     "      (gc2, _id2) = GcArena.alloc (GcArena.new ()) 2\n" ++
+     "      _ = gc1\n" ++
+     "      gc3 = GcArena.set gc2 id1 99\n" ++
+     "  in GcArena.len &gc3\n")
+    (.trap .invalidHandle)
+
+  -- === Stage 3 (Layers 1 & 2) differential suite: deterministic scoped fork-join `Par.join` & `Par.map` ===
+  runDifferentialCase tc "stage3_par_join_and_par_map_borrows"
+    ("pure module Stage3Par exposing (main)\n\n" ++
+     "buildRange : Array Int -> Int -> Int -> Array Int\n" ++
+     "buildRange acc cur n decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> acc\n" ++
+     "    False -> buildRange (Array.push acc cur) (cur + 1) (n - 1)\n\n" ++
+     "sumStrLens : &Array String -> Int -> Int -> Int -> Int\n" ++
+     "sumStrLens xs i rem acc decreases rem =\n" ++
+     "  case rem <= 0 of\n" ++
+     "    True -> acc\n" ++
+     "    False -> sumStrLens xs (i + 1) (rem - 1) (acc + String.length (Array.get xs i))\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let prefix = \"xy:\"\n" ++
+     "      prefixRef = &prefix\n" ++
+     "      nums = buildRange [] 1 32\n" ++
+     "      numsRef = &nums\n" ++
+     "      -- Both branches borrow `prefixRef` and `numsRef` concurrently across OS threads!\n" ++
+     "      (leftStr, rightLen) = Par.join\n" ++
+     "        (\\_u -> String.append (copy prefixRef) (String.fromInt (Array.length numsRef)))\n" ++
+     "        (\\_u -> String.length prefixRef + Array.length numsRef)\n" ++
+     "      -- Parallel map across 4 pthread workers sharing `prefixRef` and allocating heap Strings!\n" ++
+     "      strs = Par.map numsRef (\\n -> String.append (copy prefixRef) (String.fromInt (copy n)))\n" ++
+     "      emptyIn = buildRange [] 1 0\n" ++
+     "      emptyOut = Par.map &emptyIn (\\n -> copy n + 1)\n" ++
+     "      singleIn = [7]\n" ++
+     "      singleOut = Par.map &singleIn (\\n -> copy n * 3)\n" ++
+     "      -- Check exact deterministic order: strs[0] == \"xy:1\", strs[31] == \"xy:32\"\n" ++
+     "      orderOk = (Array.get &strs 0 == &\"xy:1\") && (Array.get &strs 31 == &\"xy:32\")\n" ++
+     "  in case orderOk of\n" ++
+     "    True ->\n" ++
+     "      String.length &leftStr + rightLen + sumStrLens &strs 0 (Array.length &strs) 0\n" ++
+     "        + Array.length &emptyOut + copy (Array.get &singleOut 0)\n" ++
+     "    False -> -1\n")
+    -- leftStr="xy:32" (len 5), rightLen=35,
+    -- strs: 9 items of len 4 ("xy:1".."xy:9") = 36, 23 items of len 5 ("xy:10".."xy:32") = 115 => 151,
+    -- emptyOut len = 0, singleOut[0] = 21 => total = 5 + 35 + 151 + 0 + 21 = 212
+    (.ok (.int 212))
 
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
@@ -2430,6 +2775,128 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
       { cmd := xylemBin.toString, args := #["run", subXy.toString, "-o", subBin.toString], cwd := some subDir }
     if runSub.exitCode != 0 || runSub.stdout != "42\n" then
       throw <| IO.userError s!"FAIL [s1_c4_7_run_from_subdir]: exit={runSub.exitCode} out=`{runSub.stdout}` err=`{runSub.stderr}`"
+
+  -- 5. Stage 3 Layer 3 Structured Concurrency: `Task.scope` + `Task.spawn` sharing outer `&String`
+  --    + MPSC `Channel String` + drain on early `Channel.closeReceiver` + zero alloc/sync leaks!
+  let stage3ChanSrc :=
+    "shell module Stage3Chan exposing (main)\n\n" ++
+    "drainChan : Receiver String -> Int -> Int -> (Receiver String, Int, Int)\n" ++
+    "partial drainChan rx cnt tot =\n" ++
+    "  let (rx, msg) = Channel.recv rx\n" ++
+    "  in case msg of\n" ++
+    "    Nothing -> (rx, cnt, tot)\n" ++
+    "    Just s -> drainChan rx (cnt + 1) (tot + String.length &s)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let shared = \"prefix:\"\n" ++
+    "      sharedRef = &shared\n" ++
+    "      (rx, cnt, tot) = Task.scope (\\sc ->\n" ++
+    "        let (tx0, rx) = Channel.new ()\n" ++
+    "            tx1 = Channel.cloneSender &tx0\n" ++
+    "            tx2 = Channel.cloneSender &tx0\n" ++
+    "            sc = Task.spawn sc tx0 (\\tx ->\n" ++
+    "              let (tx, _ok1) = Channel.send tx (String.append (copy sharedRef) \"w0a\")\n" ++
+    "                  (tx, _ok2) = Channel.send tx (String.append (copy sharedRef) \"w0b\")\n" ++
+    "              in Channel.closeSender tx)\n" ++
+    "            sc = Task.spawn sc tx1 (\\tx ->\n" ++
+    "              let (tx, _ok) = Channel.send tx (String.append (copy sharedRef) \"w1\")\n" ++
+    "              in Channel.closeSender tx)\n" ++
+    "            sc = Task.spawn sc tx2 (\\tx ->\n" ++
+    "              let (tx, _ok) = Channel.send tx (String.append (copy sharedRef) \"w222\")\n" ++
+    "              in Channel.closeSender tx)\n" ++
+    "            (rx, cnt, tot) = drainChan rx 0 0\n" ++
+    "        in (sc, (rx, cnt, tot)))\n" ++
+    "      _ = Channel.closeReceiver rx\n" ++
+    "      -- Also test unread heap-String drain on closeReceiver AND send-to-closed-receiver!\n" ++
+    "      (dtx, drx) = Channel.new ()\n" ++
+    "      (dtx, ok1) = Channel.send dtx \"unread_dropped_by_close_receiver\"\n" ++
+    "      (drx, peek0) = Channel.tryRecv drx\n" ++
+    "      peekLen = case peek0 of\n" ++
+    "        Just s -> String.length &s\n" ++
+    "        Nothing -> 0\n" ++
+    "      (dtx, ok2) = Channel.send dtx \"still_unread_when_closed\"\n" ++
+    "      _ = Channel.closeReceiver drx\n" ++
+    "      (dtx, okAfterClose) = Channel.send dtx \"dropped_when_receiver_already_closed\"\n" ++
+    "      _ = Channel.closeSender dtx\n" ++
+    "      flagsOk = ok1 && ok2 && not okAfterClose && (String.length &shared == 7)\n" ++
+    "  in case flagsOk of\n" ++
+    "    True ->\n" ++
+    "      let c = Console.printInt c cnt\n" ++
+    "          c = Console.printInt c tot\n" ++
+    "      in Console.printInt c peekLen\n" ++
+    "    False -> Console.printInt c (-1)\n"
+  -- 4 messages: "prefix:w0a"(10) + "prefix:w0b"(10) + "prefix:w1"(9) + "prefix:w222"(11) = 40; peekLen = 32
+  runNativeCase tc "stage3_shell_scope_channel_mpsc_and_borrows"
+    [("Stage3Chan.xy", stage3ChanSrc)] []
+    "4\n40\n32\n"
+
+  -- 6. Stage 3 Layer 3 Linear `Oneshot` + Typed `ReqChannel` Single-Owner Actor Service + Safe Shutdown!
+  let stage3ActorSrc :=
+    "shell module Stage3Actor exposing (main)\n\n" ++
+    "serveLoop : ReqReceiver String Int -> Int -> (ReqReceiver String Int, Int)\n" ++
+    "partial serveLoop rx handled =\n" ++
+    "  let (rx, reqOpt) = ReqChannel.accept rx\n" ++
+    "  in case reqOpt of\n" ++
+    "    Nothing -> (rx, handled)\n" ++
+    "    Just (reqStr, rep) ->\n" ++
+    "      let ans = String.length &reqStr * 10 + 1\n" ++
+    "          _ = Oneshot.send rep ans\n" ++
+    "      in serveLoop rx (handled + 1)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  -- Part A: linear Oneshot across Task.spawn\n" ++
+    "  let osLen = Task.scope (\\sc ->\n" ++
+    "        let (osRep, osAw) = Oneshot.new ()\n" ++
+    "            sc = Task.spawn sc osRep (\\rep -> Oneshot.send rep \"oneshot_ok\")\n" ++
+    "            s = Oneshot.recv osAw\n" ++
+    "        in (sc, String.length &s))\n" ++
+    "      -- Part B: single-owner actor serving concurrent ReqChannel.call workers!\n" ++
+    "      (sumAns, handledCnt) = Task.scope (\\sc ->\n" ++
+    "        let (rtx1, rrx) = ReqChannel.new ()\n" ++
+    "            rtx2 = ReqChannel.cloneSender &rtx1\n" ++
+    "            (outRep1, outAw1) = Oneshot.new ()\n" ++
+    "            (outRep2, outAw2) = Oneshot.new ()\n" ++
+    "            sc = Task.spawn sc (rtx1, outRep1) (\\p ->\n" ++
+    "              let (tx, rep) = p\n" ++
+    "                  (tx, m1) = ReqChannel.call tx \"hi\"\n" ++
+    "                  (tx, m2) = ReqChannel.call tx \"hello\"\n" ++
+    "                  _ = ReqChannel.closeSender tx\n" ++
+    "                  v1 = case m1 of\n" ++
+    "                    Just n -> n\n" ++
+    "                    Nothing -> -100\n" ++
+    "                  v2 = case m2 of\n" ++
+    "                    Just n -> n\n" ++
+    "                    Nothing -> -100\n" ++
+    "              in Oneshot.send rep (v1 + v2))\n" ++
+    "            sc = Task.spawn sc (rtx2, outRep2) (\\p ->\n" ++
+    "              let (tx, rep) = p\n" ++
+    "                  (tx, m3) = ReqChannel.call tx \"abc\"\n" ++
+    "                  _ = ReqChannel.closeSender tx\n" ++
+    "                  v3 = case m3 of\n" ++
+    "                    Just n -> n\n" ++
+    "                    Nothing -> -100\n" ++
+    "              in Oneshot.send rep v3)\n" ++
+    "            (rrx, handled) = serveLoop rrx 0\n" ++
+    "            _ = ReqChannel.closeReceiver rrx\n" ++
+    "            a1 = Oneshot.recv outAw1\n" ++
+    "            a2 = Oneshot.recv outAw2\n" ++
+    "        in (sc, (a1 + a2, handled)))\n" ++
+    "      -- Part C: server early closeReceiver wakes/rejects ReqChannel.call safely with Nothing & 0 leaks!\n" ++
+    "      (stx, srx) = ReqChannel.new ()\n" ++
+    "      _ = ReqChannel.closeReceiver srx\n" ++
+    "      (stx, closedResp) = ReqChannel.call stx \"never_served_string_must_not_leak\"\n" ++
+    "      _ = ReqChannel.closeSender stx\n" ++
+    "      closedOk = case closedResp of\n" ++
+    "        Nothing -> 1\n" ++
+    "        Just n -> n - n\n" ++
+    "      c = Console.printInt c osLen\n" ++
+    "      c = Console.printInt c sumAns\n" ++
+    "      c = Console.printInt c handledCnt\n" ++
+    "  in Console.printInt c closedOk\n"
+  -- osLen=10; v1=21, v2=51, v3=31 => sumAns=103; handledCnt=3; closedOk=1
+  runNativeCase tc "stage3_shell_oneshot_and_reqchannel_actor"
+    [("Stage3Actor.xy", stage3ActorSrc)] []
+    "10\n103\n3\n1\n"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
@@ -3144,6 +3611,16 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "theorem t_double : double 21 = 42 by simp [double]\n")
     1 1
 
+  -- Stage 3: Layer 1 `core` `Par.join` verified end-to-end by built-in LCF HOL/Isar verifier!
+  assertVerifyOk "stage3_hol_par_join_core_verified"
+    ("core module ParHol exposing (bothInc)\n\n" ++
+     "bothInc : Int -> (Int, Int)\n" ++
+     "bothInc x = Par.join (\\_u -> x + 1) (\\_u -> x + 2)\n")
+    ("proof ParHol\n" ++
+     "requires bothInc (x : Int) : -1000 <= x /\\ x <= 1000\n" ++
+     "discharge_all by arith\n")
+    2 2
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -3154,5 +3631,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stage 1 tests passed (unit + zero-cost/in-place IR checks + 97 rejection + 41 HOL/Isar verification & soundness regression + 49 differential + 2 native shell/FFI x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-3 tests passed (unit + zero-cost/in-place IR checks + 170 rejection + 70+ HOL/Isar verification & soundness regression + 68 differential + 5 native shell/FFI/concurrency + 2 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

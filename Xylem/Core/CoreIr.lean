@@ -31,6 +31,18 @@ inductive Ty where
   | file
   | array (elem : Ty)
   | arena (elem : Ty)
+  | arenaId (elem : Ty)
+  | slotMap (elem : Ty)
+  | slotId (elem : Ty)
+  | gcArena (elem : Ty)
+  | gcId (elem : Ty)
+  | scope
+  | sender (elem : Ty)
+  | receiver (elem : Ty)
+  | reply (elem : Ty)
+  | awaiter (elem : Ty)
+  | reqSender (req : Ty) (resp : Ty)
+  | reqReceiver (req : Ty) (resp : Ty)
   | borrow (inner : Ty)
   | tuple (elems : List Ty)
   | adt (monoName : String)
@@ -63,6 +75,18 @@ def Ty.render : Ty -> String :=
       | .file => "File"
       | .array e => s!"Array ({go fuel' e})"
       | .arena e => s!"Arena ({go fuel' e})"
+      | .arenaId e => s!"ArenaId ({go fuel' e})"
+      | .slotMap e => s!"SlotMap ({go fuel' e})"
+      | .slotId e => s!"SlotId ({go fuel' e})"
+      | .gcArena e => s!"GcArena ({go fuel' e})"
+      | .gcId e => s!"GcId ({go fuel' e})"
+      | .scope => "Scope"
+      | .sender e => s!"Sender ({go fuel' e})"
+      | .receiver e => s!"Receiver ({go fuel' e})"
+      | .reply e => s!"Reply ({go fuel' e})"
+      | .awaiter e => s!"Awaiter ({go fuel' e})"
+      | .reqSender q r => s!"ReqSender ({go fuel' q}) ({go fuel' r})"
+      | .reqReceiver q r => s!"ReqReceiver ({go fuel' q}) ({go fuel' r})"
       | .borrow inner => s!"&{go fuel' inner}"
       | .tuple es => "(" ++ String.intercalate ", " (es.map (go fuel')) ++ ")"
       | .adt n => n
@@ -121,10 +145,30 @@ inductive CoreUnOp where
   | arrayLength
   | arenaNew
   | arenaLen
+  | arenaIdIndex
+  | slotMapNew
+  | slotMapLen
+  | slotIdIndex
+  | gcArenaNew
+  | gcArenaLen
+  | gcIdIndex
   | fileOpenWrite
   | fileOpenRead
   | fileReadAll
   | fileClose
+  | chanNew
+  | chanCloneSender
+  | chanCloseSender
+  | chanRecv
+  | chanTryRecv
+  | chanCloseReceiver
+  | oneshotNew
+  | oneshotRecv
+  | reqChanNew
+  | reqChanCloneSender
+  | reqChanCloseSender
+  | reqChanAccept
+  | reqChanCloseReceiver
   deriving Repr, BEq, DecidableEq
 
 inductive CoreBinOp where
@@ -165,6 +209,12 @@ inductive CoreBinOp where
   | neqString
   | eqUnit
   | neqUnit
+  | eqArenaId
+  | neqArenaId
+  | eqSlotId
+  | neqSlotId
+  | eqGcId
+  | neqGcId
   | lt
   | le
   | gt
@@ -177,9 +227,28 @@ inductive CoreBinOp where
   | arrayAppend
   | arenaAlloc
   | arenaGet
+  | slotMapInsert
+  | gcArenaAlloc
+  | gcArenaGet
   | consolePrint
   | consolePrintInt
   | fileWrite
+  | chanSend
+  | oneshotSend
+  | reqChanCall
+  deriving Repr, BEq, DecidableEq
+
+inductive CorePrimOp where
+  | arenaTryGet
+  | slotMapGet
+  | slotMapRemove
+  | gcArenaTryGet
+  | gcArenaSet
+  | gcArenaCompact
+  | parJoin
+  | parMap
+  | taskScope
+  | taskSpawn
   deriving Repr, BEq, DecidableEq
 
 /-- Pure atomic scalar/variable values (no heap allocation, no traps). -/
@@ -210,6 +279,7 @@ inductive CoreExpr where
   | binary (op : CoreBinOp) (lhs : Atom) (rhs : Atom) (ty : Ty)
   | callDirect (fnName : String) (args : List Atom) (retTy : Ty)
   | callForeign (cSymbol : String) (args : List Atom) (retTy : Ty)
+  | primCall (op : CorePrimOp) (args : List Atom) (retTy : Ty)
   | makeClosure (cloFnName : String) (captures : List Atom) (fnTy : Ty)
   | callClosure (callee : Atom) (args : List Atom) (retTy : Ty)
   | makeTuple (elems : List Atom) (ty : Ty)
@@ -241,6 +311,7 @@ def CoreExpr.ty : CoreExpr -> Ty
   | .binary _ _ _ t => t
   | .callDirect _ _ t => t
   | .callForeign _ _ t => t
+  | .primCall _ _ t => t
   | .makeClosure _ _ t => t
   | .callClosure _ _ t => t
   | .makeTuple _ t => t
@@ -300,8 +371,11 @@ def tyNeedsDrop (adts : List MonoAdt) (t : Ty) : Bool :=
     | 0 => true
     | fuel' + 1 =>
       match ty with
-      | .int | .byte | .float | .bool | .char | .unit | .console | .file | .borrow _ => false
-      | .string | .array _ | .arena _ | .tuple _ | .record _ | .fn _ _ => true
+      | .int | .byte | .float | .bool | .char | .unit | .console | .file
+      | .arenaId _ | .slotId _ | .gcId _
+      | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
+      | .borrow _ => false
+      | .string | .array _ | .arena _ | .slotMap _ | .gcArena _ | .tuple _ | .record _ | .fn _ _ => true
       | .adt monoName =>
         if visited.contains monoName then true
         else

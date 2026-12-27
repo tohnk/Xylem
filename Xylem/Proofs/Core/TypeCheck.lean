@@ -97,6 +97,7 @@ private theorem unifyLoop_preserves_rigid_and_extends
     · cases h; exact ⟨hR, SubstExtends.refl s⟩
     · cases h; exact ⟨hR, SubstExtends.refl s⟩
     · cases h; exact ⟨hR, SubstExtends.refl s⟩
+    · cases h; exact ⟨hR, SubstExtends.refl s⟩
     · rename_i i j _ _
       by_cases hij : i = j
       · subst hij; simp at h; subst h; exact ⟨hR, SubstExtends.refl s⟩
@@ -129,6 +130,17 @@ private theorem unifyLoop_preserves_rigid_and_extends
           exact ⟨hR.cons (fun hin => hrj (List.contains_iff_mem.mpr hin)), SubstExtends.cons _ _ s⟩
     · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ihList _ s s' h hR
+    · exact ihList _ s s' h hR
     · exact ih _ _ s s' h hR
     · split at h
       · cases h
@@ -179,37 +191,50 @@ theorem unify_rejects_rigid_int {rigidVars : List Nat} {sp : Span} {i : Nat}
   unfold unify unifyLoop at h
   have hInt : applySubst s .int = .int := by simp [applySubst, applySubstLoop]
   rw [applySubst_rigid_invariant hR hi, hInt] at h
-  simp [hi] at h
+  dsimp only at h
+  have hCont : rigidVars.contains i = true := List.contains_iff_mem.mpr hi
+  simp only [hCont, ↓reduceIte] at h
+  cases h
 
 /-! ### Ownership Kind Classification Soundness -/
 
 theorem classifyOwnership_borrow_is_copy (tenv : TypeEnv) (linVars : List Nat) (s : Subst)
     (lt : String) (inner : InferTy) :
     classifyOwnership tenv linVars s (.borrow lt inner) = .copy := by
-  simp [classifyOwnership, classifyOwnership.go, applySubst, applySubstLoop]
+  have hSub : applySubst s (.borrow lt inner) = .borrow lt (applySubstLoop (s.length + 31) s inner) := by
+    unfold applySubst applySubstLoop; rfl
+  unfold classifyOwnership classifyOwnership.go
+  rw [hSub]
 
 theorem classifyOwnership_int_is_copy (tenv : TypeEnv) (linVars : List Nat) (s : Subst) :
     classifyOwnership tenv linVars s .int = .copy := by
-  simp [classifyOwnership, classifyOwnership.go, applySubst, applySubstLoop]
+  have hSub : applySubst s .int = .int := by unfold applySubst applySubstLoop; rfl
+  unfold classifyOwnership classifyOwnership.go; rw [hSub]
 
 theorem classifyOwnership_console_is_linear (tenv : TypeEnv) (linVars : List Nat) (s : Subst) :
     classifyOwnership tenv linVars s .console = .linear := by
-  simp [classifyOwnership, classifyOwnership.go, applySubst, applySubstLoop]
+  have hSub : applySubst s .console = .console := by unfold applySubst applySubstLoop; rfl
+  unfold classifyOwnership classifyOwnership.go; rw [hSub]
 
 theorem classifyOwnership_file_is_linear (tenv : TypeEnv) (linVars : List Nat) (s : Subst) :
     classifyOwnership tenv linVars s .file = .linear := by
-  simp [classifyOwnership, classifyOwnership.go, applySubst, applySubstLoop]
+  have hSub : applySubst s .file = .file := by unfold applySubst applySubstLoop; rfl
+  unfold classifyOwnership classifyOwnership.go; rw [hSub]
 
 theorem classifyOwnership_string_is_affine (tenv : TypeEnv) (linVars : List Nat) (s : Subst) :
     classifyOwnership tenv linVars s .string = .affine := by
-  simp [classifyOwnership, classifyOwnership.go, applySubst, applySubstLoop]
+  have hSub : applySubst s .string = .string := by unfold applySubst applySubstLoop; rfl
+  unfold classifyOwnership classifyOwnership.go; rw [hSub]
 
 theorem classifyOwnership_linear_tvar (tenv : TypeEnv) (linVars : List Nat) (s : Subst) (id : Nat)
     (hUnbound : lookupSubst id s = none) (hLin : id ∈ linVars) :
     classifyOwnership tenv linVars s (.tVar id) = .linear := by
   have hSub : applySubst s (.tVar id) = .tVar id := by
-    simp [applySubst, applySubstLoop, hUnbound]
-  simp [classifyOwnership, classifyOwnership.go, hSub, hLin]
+    unfold applySubst applySubstLoop; simp [hUnbound]
+  unfold classifyOwnership classifyOwnership.go
+  rw [hSub]
+  have hCont : linVars.contains id = true := List.contains_iff_mem.mpr hLin
+  simp only [hCont, ↓reduceIte]
 
 /-- **Fail-Closed Ownership Depth:** exhausting fuel in `classifyOwnership.go` conservatively
     returns `.linear` (NEVER silently downgrades a deeply nested linear type to `.affine`). -/

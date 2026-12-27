@@ -389,7 +389,9 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
 def ValFitsI64Len : Val -> Prop
   | .string s => s.utf8ByteSize < i64Max.toNat
   | .array es => es.length ≤ i64Max.toNat
-  | .arena es => es.length ≤ i64Max.toNat
+  | .arena _ es => es.length ≤ i64Max.toNat
+  | .gcArena _ es => es.length ≤ i64Max.toNat
+  | .slotMap _ slots _ liveLen => slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat
   | _ => True
 
 /-- **Non-Vacuity Witness (`REG-S1A-4`):** Proves `ValFitsI64Len` is inhabited by realistic
@@ -397,7 +399,7 @@ def ValFitsI64Len : Val -> Prop
 theorem valFitsI64Len_non_vacuity_witness :
     ValFitsI64Len (.string "hello") ∧
     ValFitsI64Len (.array [.int 1, .int 2]) ∧
-    ValFitsI64Len (.arena [.string "node"]) ∧
+    ValFitsI64Len (.arena 1 [.string "node"]) ∧
     ValFitsI64Len (.int 42) := by
   refine ⟨by unfold ValFitsI64Len; decide,
           by unfold ValFitsI64Len; decide,
@@ -418,10 +420,10 @@ private theorem checkedI64_ofNat_ok_of_le (n : Nat) (h : n ≤ i64Max.toNat) :
 /-- **Inductivity Proof (`REG-S1A-4`):** When an arena has spare capacity (`es.length < i64Max.toNat`,
     matching `runtime/xylem_rt.c:453`), `evalBinary .arenaAlloc` succeeds and produces a new arena
     that STILL satisfies `ValFitsI64Len`! -/
-theorem evalBinary_arenaAlloc_preserves_valFitsI64Len (es : List Val) (rhs : Val)
+theorem evalBinary_arenaAlloc_preserves_valFitsI64Len (uid : Int) (es : List Val) (rhs : Val)
     (hCap : es.length < i64Max.toNat) :
-    evalBinary .arenaAlloc (.arena es) rhs = .ok (.tuple [.arena (es ++ [rhs]), .int (Int.ofNat es.length)]) ∧
-    ValFitsI64Len (.arena (es ++ [rhs])) := by
+    evalBinary .arenaAlloc (.arena uid es) rhs = .ok (.tuple [.arena uid (es ++ [rhs]), .arenaId uid (Int.ofNat es.length)]) ∧
+    ValFitsI64Len (.arena uid (es ++ [rhs])) := by
   have hNotGe : ¬ (es.length ≥ i64Max.toNat) := Nat.not_le.mpr hCap
   have hOk := checkedI64_ofNat_ok_of_le es.length (Nat.le_of_lt hCap)
   constructor
@@ -545,7 +547,7 @@ theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
 theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
     (hMap : builtinToCoreBinOp? op = some bop) (hNoTrap : op.canTrap = false)
     (v1 v2 : Val) (hFit1 : ValFitsI64Len v1)
-    (hCap : op = .arenaAlloc -> ∀ es, v1 = .arena es -> es.length < i64Max.toNat)
+    (hCap : op = .arenaAlloc -> ∀ uid es, v1 = .arena uid es -> es.length < i64Max.toNat)
     (tr : TrapReason) :
     evalBinary bop v1 v2 ≠ .trap tr := by
   cases op <;> simp [builtinToCoreBinOp?, BuiltinOp.canTrap] at hMap hNoTrap
@@ -553,8 +555,8 @@ theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
   all_goals cases v1 <;> simp [evalBinary]
   all_goals
     try (cases v2 <;> simp)
-  · rename_i elems
-    have hLt := hCap rfl elems rfl
+  · rename_i uid elems
+    have hLt := hCap rfl uid elems rfl
     have hMax : i64Max = 9223372036854775807 := rfl
     have hToNat : i64Max.toNat = 9223372036854775807 := by decide
     have hNotLe : ¬ i64Max ≤ (elems.length : Int) := by omega

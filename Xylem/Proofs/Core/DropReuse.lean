@@ -198,7 +198,7 @@ theorem insertDropsExpr_div_never_ok (fuel : Nat) (prog : CoreProgram)
     | succ b' =>
       cases e with
       | atom _ | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _ | callForeign _ _ _
-      | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _ | makeRecord _ _ _
+      | primCall _ _ _ | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _ | makeRecord _ _ _
       | recordProj _ _ _ _ | recordSetInPlace _ _ _ _ _ | makeCtor _ _ _ _ | ctorTag _ _
       | ctorProj _ _ _ _ _ | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _
       | borrowVal _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _ =>
@@ -369,7 +369,7 @@ private theorem insertDropsExpr_atom_safe {fuel : Nat} {prog : CoreProgram} {liv
       simp only [insertDropsExpr] at hEq
       split at hEq <;> cases hEq
     | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _ | callForeign _ _ _
-    | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _ | makeRecord _ _ _
+    | primCall _ _ _ | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _ | makeRecord _ _ _
     | recordProj _ _ _ _ | recordSetInPlace _ _ _ _ _ | makeCtor _ _ _ _ | ctorTag _ _
     | ctorProj _ _ _ _ _ | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _
     | borrowVal _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _ | trap _ _ =>
@@ -528,6 +528,264 @@ private theorem evalCloDrops_body
     exact ⟨b' + remLive.length + 2,
       evalExpr_wrapDropsAtExit_preserves remLive (insertProgramDrops prog) body1 uid1 b' env res hNe hAtomSafe hB⟩
 
+private theorem evalGcBfs_sim (prog : CoreProgram) (b' : Nat)
+    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
+      ∃ bOut, evalCloStep (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) cloVal cArgs = res)
+    (oldUid : Int) (elems : List Val) (chFn : Val)
+    (fuel : Nat) (fwd : List (Nat × Nat)) (ord q : List Nat)
+    {res : Except EvalResult (List (Nat × Nat) × List Nat)}
+    (hNe : res ≠ .error .outOfSteps)
+    (h : evalGcBfs prog (evalExpr b' prog) oldUid elems chFn fuel fwd ord q = res) :
+    ∃ bOut, evalGcBfs (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) oldUid elems chFn fuel fwd ord q = res := by
+  induction fuel generalizing fwd ord q with
+  | zero =>
+    simp [evalGcBfs] at h
+    exact absurd h.symm hNe
+  | succ f' ih =>
+    cases q with
+    | nil => exact ⟨0, h⟩
+    | cons cur rest =>
+      simp only [evalGcBfs] at h ⊢
+      cases he : elems[cur]? with
+      | none => simp [he] at h; exact ⟨0, by simp [h]⟩
+      | some curVal =>
+        simp only [he] at h
+        cases hstep : evalCloStep prog (evalExpr b' prog) chFn [curVal] with
+        | outOfSteps =>
+          simp [hstep] at h
+          exact absurd h.symm hNe
+        | trap r =>
+          simp only [hstep] at h; subst h
+          rcases hClo chFn [curVal] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
+          exact ⟨b1, by simp [hb1]⟩
+        | internalError m =>
+          simp only [hstep] at h; subst h
+          rcases hClo chFn [curVal] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
+          exact ⟨b1, by simp [hb1]⟩
+        | ok v =>
+          simp only [hstep] at h
+          rcases hClo chFn [curVal] (.ok v) (by simp) hstep with ⟨b1, hb1⟩
+          cases v with
+          | array childVals =>
+            simp only at h
+            cases hfold : childVals.foldlM (fun x c => evalGcAddNode oldUid elems.length x.1 x.2.1 x.2.2 c) (fwd, ord, rest) with
+            | error er =>
+              simp only [hfold] at h; subst h
+              exact ⟨b1, by simp [hb1, hfold]⟩
+            | ok st1 =>
+              rcases st1 with ⟨fwd1, ord1, q1⟩
+              simp only [hfold] at h
+              rcases ih fwd1 ord1 q1 h with ⟨b2, hb2⟩
+              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog))
+                (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
+                (by simp) hb1
+              have hb2' := evalGcBfs_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog))
+                (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
+                oldUid elems chFn f' fwd1 ord1 q1 hNe hb2
+              exact ⟨max b1 b2, by dsimp only; rw [hb1']; dsimp only; rw [hfold]; exact hb2'⟩
+          | _ =>
+            exact ⟨b1, by dsimp only; rw [hb1]; exact h⟩
+
+private theorem evalGcBuildNew_sim (prog : CoreProgram) (b' : Nat)
+    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
+      ∃ bOut, evalCloStep (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) cloVal cArgs = res)
+    (elems : List Val) (rmFn remapIdClo : Val) (rem : List Nat) (acc : List Val)
+    {res : Except EvalResult (List Val)}
+    (hNe : res ≠ .error .outOfSteps)
+    (h : evalGcBuildNew prog (evalExpr b' prog) elems rmFn remapIdClo rem acc = res) :
+    ∃ bOut, evalGcBuildNew (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) elems rmFn remapIdClo rem acc = res := by
+  induction rem generalizing acc with
+  | nil => exact ⟨0, h⟩
+  | cons oldIdx rest ih =>
+    simp only [evalGcBuildNew] at h ⊢
+    cases he : elems[oldIdx]? with
+    | none => simp [he] at h; exact ⟨0, by simp [h]⟩
+    | some oldVal =>
+      simp only [he] at h
+      cases hstep : evalCloStep prog (evalExpr b' prog) rmFn [oldVal, remapIdClo] with
+      | outOfSteps =>
+        simp [hstep] at h
+        exact absurd h.symm hNe
+      | trap r =>
+        simp only [hstep] at h; subst h
+        rcases hClo rmFn [oldVal, remapIdClo] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
+        exact ⟨b1, by simp [hb1]⟩
+      | internalError m =>
+        simp only [hstep] at h; subst h
+        rcases hClo rmFn [oldVal, remapIdClo] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
+        exact ⟨b1, by simp [hb1]⟩
+      | ok nv =>
+        simp only [hstep] at h
+        rcases hClo rmFn [oldVal, remapIdClo] (.ok nv) (by simp) hstep with ⟨b1, hb1⟩
+        rcases ih (nv :: acc) h with ⟨b2, hb2⟩
+        have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog))
+          (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
+          (by simp) hb1
+        have hb2' := evalGcBuildNew_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog))
+          (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
+          elems rmFn remapIdClo rest (nv :: acc) hNe hb2
+        exact ⟨max b1 b2, by dsimp only; rw [hb1']; exact hb2'⟩
+
+private theorem evalParMapLoop_sim (prog : CoreProgram) (b' : Nat)
+    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
+      ∃ bOut, evalCloStep (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) cloVal cArgs = res)
+    (fVal : Val) (rem acc : List Val) {res : EvalResult}
+    (hNe : res ≠ .outOfSteps)
+    (h : evalParMapLoop prog (evalExpr b' prog) fVal rem acc = res) :
+    ∃ bOut, evalParMapLoop (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) fVal rem acc = res := by
+  induction rem generalizing acc with
+  | nil => exact ⟨0, h⟩
+  | cons x xs ih =>
+    simp only [evalParMapLoop] at h ⊢
+    cases hstep : evalCloStep prog (evalExpr b' prog) fVal [x] with
+    | outOfSteps =>
+      simp [hstep] at h
+      exact absurd h.symm hNe
+    | trap r =>
+      simp only [hstep] at h; subst h
+      rcases hClo fVal [x] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
+      exact ⟨b1, by rw [hb1]⟩
+    | internalError m =>
+      simp only [hstep] at h; subst h
+      rcases hClo fVal [x] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
+      exact ⟨b1, by rw [hb1]⟩
+    | ok y =>
+      simp only [hstep] at h
+      rcases hClo fVal [x] (.ok y) (by simp) hstep with ⟨b1, hb1⟩
+      rcases ih (y :: acc) h with ⟨b2, hb2⟩
+      have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog))
+        (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
+        (by simp) hb1
+      have hb2' := evalParMapLoop_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog))
+        (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
+        fVal xs (y :: acc) hNe hb2
+      exact ⟨max b1 b2, by rw [hb1']; exact hb2'⟩
+
+private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
+    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
+      ∃ bOut, evalCloStep (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) cloVal cArgs = res)
+    (op : CorePrimOp) (argVals : List Val) (retTy : Ty) {res : EvalResult}
+    (hNe : res ≠ .outOfSteps)
+    (h : evalPrimCall prog (evalExpr b' prog) op argVals retTy = res) :
+    ∃ bOut, evalPrimCall (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) op argVals retTy = res := by
+  cases op with
+  | arenaTryGet | slotMapGet | slotMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+    exact ⟨0, h⟩
+  | parJoin =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons fVal rest =>
+      cases rest with
+      | cons gVal rest2 =>
+        cases rest2 with
+        | nil =>
+          simp only at h ⊢
+          cases h1 : evalCloStep prog (evalExpr b' prog) fVal [.unit] with
+          | outOfSteps => simp [h1] at h; exact absurd h.symm hNe
+          | trap r =>
+            simp only [h1] at h; subst h
+            rcases hClo fVal [.unit] (.trap r) (by simp) h1 with ⟨b1, hb1⟩
+            exact ⟨b1, by rw [hb1]⟩
+          | internalError m =>
+            simp only [h1] at h; subst h
+            rcases hClo fVal [.unit] (.internalError m) (by simp) h1 with ⟨b1, hb1⟩
+            exact ⟨b1, by rw [hb1]⟩
+          | ok v1 =>
+            simp only [h1] at h
+            rcases hClo fVal [.unit] (.ok v1) (by simp) h1 with ⟨b1, hb1⟩
+            cases h2 : evalCloStep prog (evalExpr b' prog) gVal [.unit] with
+            | outOfSteps => simp [h2] at h; exact absurd h.symm hNe
+            | trap r =>
+              simp only [h2] at h; subst h
+              rcases hClo gVal [.unit] (.trap r) (by simp) h2 with ⟨b2, hb2⟩
+              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) (by simp) hb1
+              have hb2' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) (by simp) hb2
+              exact ⟨max b1 b2, by rw [hb1', hb2']⟩
+            | internalError m =>
+              simp only [h2] at h; subst h
+              rcases hClo gVal [.unit] (.internalError m) (by simp) h2 with ⟨b2, hb2⟩
+              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) (by simp) hb1
+              have hb2' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) (by simp) hb2
+              exact ⟨max b1 b2, by rw [hb1', hb2']⟩
+            | ok v2 =>
+              simp only [h2] at h; subst h
+              rcases hClo gVal [.unit] (.ok v2) (by simp) h2 with ⟨b2, hb2⟩
+              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) (by simp) hb1
+              have hb2' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) (by simp) hb2
+              exact ⟨max b1 b2, by rw [hb1', hb2']⟩
+        | cons _ _ => exact ⟨0, h⟩
+      | nil => exact ⟨0, h⟩
+    | nil => exact ⟨0, h⟩
+  | parMap =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons aVal rest =>
+      cases aVal with
+      | array elems =>
+        cases rest with
+        | cons fVal rest2 =>
+          cases rest2 with
+          | nil => exact evalParMapLoop_sim prog b' hClo fVal elems [] hNe h
+          | cons _ _ => exact ⟨0, h⟩
+        | nil => exact ⟨0, h⟩
+      | _ => exact ⟨0, h⟩
+    | nil => exact ⟨0, h⟩
+  | gcArenaCompact =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons gcVal rest =>
+      cases gcVal with
+      | gcArena oldUid elems =>
+        cases rest with
+        | cons rootsVal rest2 =>
+          cases rootsVal with
+          | array rootVals =>
+            cases rest2 with
+            | cons chFn rest3 =>
+              cases rest3 with
+              | cons rmFn rest4 =>
+                cases rest4 with
+                | nil =>
+                  simp only at h ⊢
+                  cases hinit : rootVals.foldlM (fun x r => evalGcAddNode oldUid elems.length x.1 x.2.1 x.2.2 r) ([], [], []) with
+                  | error er => simp [hinit] at h; exact ⟨0, by simp [h]⟩
+                  | ok st0 =>
+                    rcases st0 with ⟨fwd0, ord0, q0⟩
+                    simp only [hinit] at h
+                    cases hbfs : evalGcBfs prog (evalExpr b' prog) oldUid elems chFn (elems.length + rootVals.length + 16) fwd0 ord0 q0 with
+                    | error er =>
+                      simp only [hbfs] at h; subst h
+                      rcases evalGcBfs_sim prog b' hClo oldUid elems chFn _ _ _ _ (by intro heq; injection heq with ho; exact hNe ho) hbfs with ⟨b1, hb1⟩
+                      exact ⟨b1, by dsimp only; rw [hb1]⟩
+                    | ok bfsRes =>
+                      rcases bfsRes with ⟨fwdFin, ordFin⟩
+                      simp only [hbfs] at h
+                      rcases evalGcBfs_sim prog b' hClo oldUid elems chFn _ _ _ _ (by simp) hbfs with ⟨b1, hb1⟩
+                      cases hbn : evalGcBuildNew prog (evalExpr b' prog) elems rmFn (.gcRemapFn oldUid (oldUid + 1000003) fwdFin) ordFin [] with
+                      | error er =>
+                        simp only [hbn] at h; subst h
+                        rcases evalGcBuildNew_sim prog b' hClo elems rmFn _ _ _ (by intro heq; injection heq with ho; exact hNe ho) hbn with ⟨b2, hb2⟩
+                        have hb1' := evalGcBfs_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) oldUid elems chFn _ _ _ _ (by simp) hb1
+                        have hb2' := evalGcBuildNew_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) elems rmFn _ _ _ (by intro heq; injection heq with ho; exact hNe ho) hb2
+                        exact ⟨max b1 b2, by dsimp only; rw [hb1']; dsimp only; rw [hb2']⟩
+                      | ok newElems =>
+                        simp only [hbn] at h
+                        rcases evalGcBuildNew_sim prog b' hClo elems rmFn _ _ _ (by simp) hbn with ⟨b2, hb2⟩
+                        have hb1' := evalGcBfs_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) oldUid elems chFn _ _ _ _ (by simp) hb1
+                        have hb2' := evalGcBuildNew_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog)) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) elems rmFn _ _ _ (by simp) hb2
+                        exact ⟨max b1 b2, by dsimp only; rw [hb1']; dsimp only; rw [hb2']; exact h⟩
+                | cons _ _ => exact ⟨0, h⟩
+              | nil => exact ⟨0, h⟩
+            | nil => exact ⟨0, h⟩
+          | _ => exact ⟨0, h⟩
+        | nil => exact ⟨0, h⟩
+      | _ => exact ⟨0, h⟩
+    | nil => exact ⟨0, h⟩
+
 /-- **Main CompCert-Style Operational Semantic Preservation Theorem:**
     For any program `prog` free of reserved internal `_drp_*`/`_ret_*` variable names,
     evaluating any transformed expression `(insertDropsExpr fuel prog liveIn uid e).1` inside
@@ -565,6 +823,46 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
           simp only [evalExpr] at hEval ⊢
           rw [← evalAtom_envEquiv hEnv hVars.1, ← evalAtom_envEquiv hEnv hVars.2]; exact hEval⟩
       | callForeign cSym args ty => exact ⟨1, by simpa [evalExpr] using hEval⟩
+      | primCall op args retTy =>
+        simp only [evalExpr] at hEval
+        cases hat : evalAtoms env1 args [] with
+        | error er =>
+          simp only [hat] at hEval
+          exact ⟨1, by simp only [evalExpr, ← evalAtoms_envEquiv hEnv hVars, hat]; exact hEval⟩
+        | ok argVals =>
+          simp only [hat] at hEval
+          have hCloSim : ∀ cloVal cArgs res', res' ≠ .outOfSteps ->
+              evalCloStep prog (evalExpr b' prog) cloVal cArgs = res' ->
+              ∃ bOut, evalCloStep (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) cloVal cArgs = res' := by
+            intro cloVal cArgs res' hNe' hStep
+            unfold evalCloStep at hStep ⊢
+            cases cloVal with
+            | closure cloName capVals =>
+              simp only at hStep ⊢
+              cases hclo : lookupClo cloName prog.closures with
+              | none =>
+                simp only [hclo] at hStep
+                exact ⟨0, by simp only [lookupClo_insertProgramDrops, hclo]; exact hStep⟩
+              | some clo =>
+                simp only [hclo] at hStep
+                have hCloVars : ExprVars notDropName clo.body := hProg.2 clo (lookupClo_mem hclo)
+                have hP : (insertCloDrops prog clo).params = clo.params := rfl
+                have hC : (insertCloDrops prog clo).captures = clo.captures := rfl
+                by_cases hAr : (capVals.length != clo.captures.length || cArgs.length != clo.params.length) = true
+                · simp only [hAr, ↓reduceIte] at hStep
+                  exact ⟨0, by simp only [lookupClo_insertProgramDrops, hclo, Option.map_some, hP, hC, hAr, ↓reduceIte]; exact hStep⟩
+                · simp only [hAr, Bool.false_eq_true, ↓reduceIte] at hStep
+                  let callEnv := (clo.params.map Prod.fst).zip cArgs ++ (clo.captures.map Prod.fst).zip capVals
+                  rcases evalCloDrops_body prog clo callEnv res' hCloVars hNe'
+                    (fun fuel liveIn => ih fuel liveIn 0 clo.body callEnv callEnv res' hCloVars (EnvEquiv.refl _ _) hNe' hStep)
+                    with ⟨bBody, hBody⟩
+                  exact ⟨bBody, by
+                    simp only [lookupClo_insertProgramDrops, hclo, Option.map_some, hP, hC, hAr, Bool.false_eq_true, ↓reduceIte]
+                    exact hBody⟩
+            | gcRemapFn _ _ _ => exact ⟨0, hStep⟩
+            | _ => exact ⟨0, hStep⟩
+          rcases evalPrimCall_sim prog b' hCloSim op argVals retTy hNe hEval with ⟨bOut, hbOut⟩
+          exact ⟨bOut + 1, by simp only [evalExpr, ← evalAtoms_envEquiv hEnv hVars, hat]; exact hbOut⟩
       | makeClosure clo caps ty =>
         exact ⟨1, by simp only [evalExpr] at hEval ⊢; rw [← evalAtoms_envEquiv hEnv hVars]; exact hEval⟩
       | makeTuple es ty =>
@@ -691,6 +989,8 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
                                  lookupClo_insertProgramDrops, hclo, Option.map_some, hP, hC, hcap, har,
                                  ← evalAtoms_envEquiv hEnv hVars.2, hat]
                       exact hBody⟩
+          | gcRemapFn _ _ _ =>
+            exact ⟨1, by simp only [evalExpr, hCalEq, hc, ← evalAtoms_envEquiv hEnv hVars.2]; exact hEval⟩
           | _ =>
             exact ⟨1, by simp only [evalExpr, hCalEq, hc]; exact hEval⟩
       | letVal name ty rhs body =>
@@ -770,7 +1070,7 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
     | succ fuel' =>
       cases e with
       | atom _ | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _ | callForeign _ _ _
-      | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _ | makeRecord _ _ _
+      | primCall _ _ _ | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _ | makeRecord _ _ _
       | recordProj _ _ _ _ | recordSetInPlace _ _ _ _ _ | makeCtor _ _ _ _ | ctorTag _ _
       | ctorProj _ _ _ _ _ | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _
       | borrowVal _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _ | trap _ _ =>
@@ -1264,9 +1564,12 @@ def tyCanCarryBorrowCore (prog : CoreProgram) (t : Ty) : Bool :=
     | 0 => true
     | fuel' + 1 =>
       match ty with
-      | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file => false
+      | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file
+      | .arenaId _ | .slotId _ | .gcId _ | .scope => false
       | .borrow _ | .fn _ _ => true
-      | .array e | .arena e => go fuel' visited e
+      | .array e | .arena e | .slotMap e | .gcArena e
+      | .sender e | .receiver e | .reply e | .awaiter e => go fuel' visited e
+      | .reqSender q r | .reqReceiver q r => go fuel' visited q || go fuel' visited r
       | .tuple es => es.any (go fuel' visited)
       | .record mn =>
         if visited.contains mn then false
@@ -1601,6 +1904,11 @@ inductive HeapBalanced (prog : CoreProgram) :
       HeapBalanced prog H S (.callForeign cSym args ty) H' S
         (if ty.isBorrow then { origins := args.flatMap (fun a => (borrowProv H S a).origins), hasUnknown := true }
          else carriedBorrowProv prog H S ty args)
+  | primCall {H H' S op args ty} :
+      HeapConsumeAtoms prog H S args H' ->
+      HeapBalanced prog H S (.primCall op args ty) H' S
+        (if ty.isBorrow then { origins := args.flatMap (fun a => (borrowProv H S a).origins), hasUnknown := true }
+         else carriedBorrowProv prog H S ty args)
   | makeClosure {H H' S clo caps ty} :
       HeapConsumeAtoms prog H S caps H' ->
       HeapBalanced prog H S (.makeClosure clo caps ty) H' S
@@ -1754,7 +2062,9 @@ private theorem needsDrop_implies_not_borrow (prog : CoreProgram) (t : Ty)
     unfold CoreProgram.needsDrop tyNeedsDrop tyNeedsDrop.go at h
     cases h
   | int | byte | float | bool | char | string | unit | console | file
-  | array _ | arena _ | tuple _ | adt _ | record _ | fn _ _ => rfl
+  | array _ | arena _ | arenaId _ | slotMap _ | slotId _ | gcArena _ | gcId _
+  | scope | sender _ | receiver _ | reply _ | awaiter _ | reqSender _ _ | reqReceiver _ _
+  | tuple _ | adt _ | record _ | fn _ _ => rfl
 
 private theorem list_filter_bind_cancel {α : Type} (p : α -> Bool) (xs ys : List α)
     (hXs : ∀ x ∈ xs, p x = false) (hYs : ∀ y ∈ ys, p y = true) :
@@ -1822,7 +2132,7 @@ theorem heapBalanced_slots_eq {prog : CoreProgram} {H H' : List String} {S S' : 
     {e : CoreExpr} {P : SlotProv}
     (hHB : HeapBalanced prog H S e H' S' P) : S'.slots = S.slots := by
   induction hHB with
-  | atom _ | stringLit | unary _ | binary _ | callDirect _ | callForeign _ | makeClosure _
+  | atom _ | stringLit | unary _ | binary _ | callDirect _ | callForeign _ | primCall _ | makeClosure _
   | callClosure _ _ _ | makeTuple _ | tupleProj _ | makeRecord _ | recordProj _
   | recordSetInPlace _ | makeCtor _ | ctorTag _ | ctorProj _ | makeArray _ | arraySet _ _ _
   | arraySwap _ _ _ _ _ | borrowVal _ | cloneVal _ | freeShallow _ | trap _ => rfl
@@ -1887,7 +2197,7 @@ theorem heapBalanced_prov_noncarry {prog : CoreProgram} {H H' : List String} {S 
     | false => rfl
     | true => rw [tyCanCarryBorrowCore_of_isBorrow prog e.ty h] at hNC; cases hNC
   induction hHB with
-  | atom _ | binary _ | callDirect _ | callForeign _ | callClosure _ _ _ | tupleProj _ | recordProj _
+  | atom _ | binary _ | callDirect _ | callForeign _ | primCall _ | callClosure _ _ _ | tupleProj _ | recordProj _
   | ctorProj _ =>
     simp only [CoreExpr.ty] at hNC hNB
     simp only [hNB, Bool.false_eq_true, ↓reduceIte, carriedBorrowProv, hNC]; rfl
@@ -1911,7 +2221,7 @@ theorem heapBalanced_prov_nonborrow {prog : CoreProgram} {H H' : List String} {S
     (hNB : e.ty.isBorrow = false) :
     (∀ o p cc, (o, p, cc) ∈ P.origins -> cc = false) ∧ (P.origins ≠ [] -> P.hasUnknown = true) := by
   induction hHB with
-  | atom _ | binary _ | callDirect _ | callForeign _ | callClosure _ _ _ | tupleProj _ | recordProj _
+  | atom _ | binary _ | callDirect _ | callForeign _ | primCall _ | callClosure _ _ _ | tupleProj _ | recordProj _
   | ctorProj _ =>
     simp only [CoreExpr.ty] at hNB
     simp only [hNB, Bool.false_eq_true, ↓reduceIte]
@@ -1954,7 +2264,7 @@ theorem heapBalanced_prov_norm {prog : CoreProgram} {H H' : List String} {S S' :
     split
     · exact normalizeProv_all_false _ (borrowProv_all_false _ _ _)
     · rfl
-  | callDirect _ | callForeign _ =>
+  | callDirect _ | callForeign _ | primCall _ =>
     split
     · apply normalizeProv_all_false
       intro o p cc hm
@@ -2766,7 +3076,7 @@ theorem heapBalanced_wrapDropsAtExit (prog : CoreProgram) (drops : LiveSet) (exp
               subst hC2
               simp only [hAnyRev]
     | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _ | callForeign _ _ _
-    | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _
+    | primCall _ _ _ | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _
     | makeRecord _ _ _ | recordProj _ _ _ _ | recordSetInPlace _ _ _ _ _ | makeCtor _ _ _ _
     | ctorTag _ _ | ctorProj _ _ _ _ _ | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _
     | borrowVal _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _
@@ -2798,7 +3108,7 @@ theorem insertDropsExpr_ty_eq (fuel : Nat) (prog : CoreProgram)
   | succ f' ih =>
     cases e with
     | atom _ | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _
-    | callForeign _ _ _ | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _
+    | callForeign _ _ _ | primCall _ _ _ | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _
     | tupleProj _ _ _ | makeRecord _ _ _ | recordProj _ _ _ _ | recordSetInPlace _ _ _ _ _
     | makeCtor _ _ _ _ | ctorTag _ _ | ctorProj _ _ _ _ _ | makeArray _ _
     | arraySet _ _ _ _ | arraySwap _ _ _ _ | borrowVal _ _ | takeOwned _ _
@@ -2936,7 +3246,7 @@ mutual
                      args.flatMap (fun a => (borrowProv (liveIn.map Prod.fst) S a).origins)
         , hasUnknown := true }
        else carriedBorrowProv prog (liveIn.map Prod.fst) S ty (cal :: args))
-    | .callDirect _ args ty, S_out, P_out | .callForeign _ args ty, S_out, P_out =>
+    | .callDirect _ args ty, S_out, P_out | .callForeign _ args ty, S_out, P_out | .primCall _ args ty, S_out, P_out =>
       HeapConsumeAtoms prog (liveIn.map Prod.fst) S args ((consumeAtoms prog liveIn args).map Prod.fst) ∧
       S_out = S ∧
       P_out = (if ty.isBorrow then
@@ -3154,7 +3464,7 @@ theorem insertDropsExpr_liveOut_sublist (fuel : Nat) (prog : CoreProgram)
     | binary _ l r _ =>
       unfold insertDropsExpr
       exact (consumeAtom_sublist prog _ r).trans (consumeAtom_sublist prog liveIn l)
-    | callDirect _ args _ | callForeign _ args _ | makeClosure _ args _ | callClosure _ args _
+    | callDirect _ args _ | callForeign _ args _ | primCall _ args _ | makeClosure _ args _ | callClosure _ args _
     | makeTuple args _ | makeRecord _ args _ | makeCtor _ _ args _ | makeArray args _ =>
       unfold insertDropsExpr; exact consumeAtoms_sublist prog liveIn args
     | recordSetInPlace t _ _ v _ =>
@@ -3263,7 +3573,7 @@ theorem insertDropsExpr_atom_not_in_liveOut (fuel : Nat) (prog : CoreProgram)
             rw [hBRes] at ha; dsimp only at ha
             cases dB <;> simp at ha
     | stringLit _ | unary _ _ _ | binary _ _ _ _ | callDirect _ _ _ | callForeign _ _ _
-    | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _
+    | primCall _ _ _ | makeClosure _ _ _ | callClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _
     | makeRecord _ _ _ | recordProj _ _ _ _ | recordSetInPlace _ _ _ _ _ | makeCtor _ _ _ _
     | ctorTag _ _ | ctorProj _ _ _ _ _ | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _
     | borrowVal _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _ | trap _ _ =>
@@ -3365,7 +3675,7 @@ theorem insertDropsExpr_liveOut_mem (fuel : Nat) (prog : CoreProgram)
     | binary _ l r _ =>
       unfold insertDropsExpr at hp
       exact consumeAtom_mem (consumeAtom_mem hp)
-    | callDirect _ args _ | callForeign _ args _ | makeClosure _ args _ | callClosure _ args _
+    | callDirect _ args _ | callForeign _ args _ | primCall _ args _ | makeClosure _ args _ | callClosure _ args _
     | makeTuple args _ | makeRecord _ args _ | makeCtor _ _ args _ | makeArray args _ =>
       unfold insertDropsExpr at hp; exact consumeAtoms_mem hp
     | recordSetInPlace t _ _ v _ =>
@@ -3578,6 +3888,17 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
     | callForeign _ args ty =>
       unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl, rfl⟩
       refine ⟨.callForeign hC, hNoRetS, ?_, ?_⟩
+      · split
+        · intro o p cc hm
+          rcases List.mem_flatMap.mp hm with ⟨a, _, ha⟩
+          exact hBorrowNoRet a o p cc ha
+        · exact hCarriedNoRet ty args
+      · split
+        · exact Or.inr rfl
+        · exact Or.inr (carriedBorrowProv_hasUnknown _ _ _ _ _)
+    | primCall _ args ty =>
+      unfold insertDropsExpr; dsimp only; rcases hAff with ⟨hC, rfl, rfl⟩
+      refine ⟨.primCall hC, hNoRetS, ?_, ?_⟩
       · split
         · intro o p cc hm
           rcases List.mem_flatMap.mp hm with ⟨a, _, ha⟩
@@ -4492,7 +4813,7 @@ mutual
     | .caseInt _ brs defBr _ => by
       simp [exprDepth, coreExprDepth, exprBranchesDepth_eq_coreBranchesDepth brs, exprDepth_eq_coreExprDepth defBr]
     | .atom _ | .stringLit _ | .unary _ _ _ | .binary _ _ _ _ | .callDirect _ _ _
-    | .callForeign _ _ _ | .makeClosure _ _ _ | .callClosure _ _ _ | .makeTuple _ _
+    | .callForeign _ _ _ | .primCall _ _ _ | .makeClosure _ _ _ | .callClosure _ _ _ | .makeTuple _ _
     | .tupleProj _ _ _ | .makeRecord _ _ _ | .recordProj _ _ _ _ | .recordSetInPlace _ _ _ _ _
     | .makeCtor _ _ _ _ | .ctorTag _ _ | .ctorProj _ _ _ _ _ | .makeArray _ _
     | .arraySet _ _ _ _ | .arraySwap _ _ _ _ | .borrowVal _ _ | .takeOwned _ _

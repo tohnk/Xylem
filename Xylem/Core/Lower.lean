@@ -45,6 +45,18 @@ def mangleTy : Ty -> String :=
       | .file => "File"
       | .array e => "Arr_" ++ go fuel' e ++ "_E"
       | .arena e => "Arn_" ++ go fuel' e ++ "_E"
+      | .arenaId e => "Aid_" ++ go fuel' e ++ "_E"
+      | .slotMap e => "Smp_" ++ go fuel' e ++ "_E"
+      | .slotId e => "Sid_" ++ go fuel' e ++ "_E"
+      | .gcArena e => "Gca_" ++ go fuel' e ++ "_E"
+      | .gcId e => "Gid_" ++ go fuel' e ++ "_E"
+      | .scope => "Scope"
+      | .sender e => "Snd_" ++ go fuel' e ++ "_E"
+      | .receiver e => "Rcv_" ++ go fuel' e ++ "_E"
+      | .reply e => "Rpl_" ++ go fuel' e ++ "_E"
+      | .awaiter e => "Awt_" ++ go fuel' e ++ "_E"
+      | .reqSender q r => "Rqs_" ++ go fuel' q ++ "_" ++ go fuel' r ++ "_E"
+      | .reqReceiver q r => "Rqr_" ++ go fuel' q ++ "_" ++ go fuel' r ++ "_E"
       | .borrow inner => "Ref_" ++ go fuel' inner
       | .tuple es => "Tup" ++ toString es.length ++ "_" ++ String.intercalate "_" (es.map (go fuel')) ++ "_E"
       | .adt n => "A" ++ toString n.length ++ "_" ++ n
@@ -117,9 +129,11 @@ def tyMentionsAdt (target : String) : Ty -> Bool :=
       match t with
       | .adt n => n == target
       | .tuple es => es.any (go fuel')
-      | .array e | .arena e | .borrow e => go fuel' e
+      | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
+      | .sender e | .receiver e | .reply e | .awaiter e | .borrow e => go fuel' e
+      | .reqSender q r | .reqReceiver q r => go fuel' q || go fuel' r
       | .fn ps r => ps.any (go fuel') || go fuel' r
-      | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .record _ => false
+      | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope | .record _ => false
   go 48
 
 /-- Select representation strategy for a monomorphized ADT:
@@ -148,13 +162,15 @@ def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
     | 0 => throw { span := sp, message := "Eq check recursion depth exceeded during lowering" }
     | fuel' + 1 =>
       match ty with
-      | .int | .byte | .float | .bool | .char | .string | .unit => return ()
+      | .int | .byte | .float | .bool | .char | .string | .unit
+      | .arenaId _ | .slotId _ | .gcId _ => return ()
       | .borrow inner => go fuel' visited inner
       | .array elem => go fuel' visited elem
-      | .arena _ =>
-        throw { span := sp, message := "`Arena` does not satisfy `Eq`" }
-      | .console | .file =>
-        throw { span := sp, message := "linear IO capability types do not satisfy `Eq`" }
+      | .arena _ | .slotMap _ | .gcArena _ =>
+        throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Eq`" }
+      | .console | .file | .scope
+      | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ =>
+        throw { span := sp, message := "linear IO/concurrency capability types do not satisfy `Eq`" }
       | .fn _ _ =>
         throw { span := sp, message := "cannot compare function values with `==` or `!=` (does not satisfy `Eq`)" }
       | .tuple es =>
@@ -224,12 +240,48 @@ def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     | .unit => return (.unit, st)
     | .console => return (.console, st)
     | .file => return (.file, st)
+    | .scope => return (.scope, st)
     | .array e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.array ce, s')
     | .arena e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.arena ce, s')
+    | .arenaId e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.arenaId ce, s')
+    | .slotMap e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.slotMap ce, s')
+    | .slotId e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.slotId ce, s')
+    | .gcArena e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.gcArena ce, s')
+    | .gcId e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.gcId ce, s')
+    | .sender e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.sender ce, s')
+    | .receiver e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.receiver ce, s')
+    | .reply e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.reply ce, s')
+    | .awaiter e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.awaiter ce, s')
+    | .reqSender q r =>
+      let (cq, s1) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp q st useSubst
+      let (cr, s2) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp r s1 useSubst
+      return (.reqSender cq cr, s2)
+    | .reqReceiver q r =>
+      let (cq, s1) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp q st useSubst
+      let (cr, s2) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp r s1 useSubst
+      return (.reqReceiver cq cr, s2)
     | .borrow _ inner =>
       let (ci, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp inner st useSubst
       return (.borrow ci, s')
@@ -345,11 +397,17 @@ private def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     | .bool => return (.binary .eqBool lhs rhs .bool, st)
     | .char => return (.binary .eqChar lhs rhs .bool, st)
     | .unit => return (.binary .eqUnit lhs rhs .bool, st)
+    | .arenaId _ => return (.binary .eqArenaId lhs rhs .bool, st)
+    | .slotId _ => return (.binary .eqSlotId lhs rhs .bool, st)
+    | .gcId _ => return (.binary .eqGcId lhs rhs .bool, st)
     | .string =>
       let ((bL, wL), st1) := ensureBorrowed lhs st
       let ((bR, wR), st2) := ensureBorrowed rhs st1
       return (wL (wR (.binary .eqString bL bR .bool)), st2)
-    | .console | .file | .arena _ | .fn _ _ =>
+    | .console | .file | .scope
+    | .arena _ | .slotMap _ | .gcArena _
+    | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
+    | .fn _ _ =>
       throw { span := sp, message := s!"type `{ty.render}` does not satisfy `Eq`" }
     | .array elemTy =>
       let eqFnName := s!"__eq_{mangleTy ty}"
@@ -564,7 +622,10 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       let ((bL, wL), st1) := ensureBorrowed lhs st0
       let ((bR, wR), st2) := ensureBorrowed rhs st1
       return (wL (wR (.binary .stringCompare bL bR ordTy)), st2)
-    | .console | .file | .array _ | .arena _ | .fn _ _ =>
+    | .console | .file | .scope | .array _
+    | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .gcArena _ | .gcId _
+    | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
+    | .fn _ _ =>
       throw { span := sp, message := s!"cannot compare `{ty.render}` values with `Ord`" }
     | .tuple es =>
       let cmpFnName := s!"__cmp_{mangleTy ty}"
@@ -730,7 +791,7 @@ private def freeVarsCore (fuel : Nat) (sp : Span) (bound : List String)
     | .stringLit _ => .ok acc
     | .unary _ a _ => .ok (freeVarsAtom bound acc a)
     | .binary _ l r _ => .ok (freeVarsAtom bound (freeVarsAtom bound acc l) r)
-    | .callDirect _ args _ | .callForeign _ args _ => .ok (args.foldl (freeVarsAtom bound) acc)
+    | .callDirect _ args _ | .callForeign _ args _ | .primCall _ args _ => .ok (args.foldl (freeVarsAtom bound) acc)
     | .makeClosure _ caps _ => .ok (caps.foldl (freeVarsAtom bound) acc)
     | .callClosure callee args _ =>
       .ok (args.foldl (freeVarsAtom bound) (freeVarsAtom bound acc callee))
@@ -893,20 +954,81 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .arrayAppend =>
     match args with | [a, b] => return (.binary .arrayAppend a b retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Array.append" }
-  -- Arena
+  -- Stage 2: Arena (runtime-tagged `ArenaId`), SlotMap (`SlotId`), & GcArena (`GcId`)
   | .arenaNew =>
-    match args with | [u] => return (.unary .arenaNew u retTy, curSt)
+    let siteUid := Int.ofNat (curSt.nextTemp + 1)
+    let st' := { curSt with nextTemp := curSt.nextTemp + 1 }
+    match args with | [_] => return (.unary .arenaNew (.intLit siteUid) retTy, st')
                     | _ => throw { span := sp, message := "arity mismatch for Arena.new" }
   | .arenaAlloc =>
     match args with | [a, v] => return (.binary .arenaAlloc a v retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Arena.alloc" }
   | .arenaGet =>
-    match args with | [a, idx] => return (.binary .arenaGet a idx retTy, curSt)
+    match args with | [a, id] => return (.binary .arenaGet a id retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Arena.get" }
+  | .arenaTryGet =>
+    match args with | [a, id] => return (.primCall .arenaTryGet [a, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Arena.tryGet" }
   | .arenaLen =>
     match args with | [a] => return (.unary .arenaLen a .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Arena.len" }
-  -- Layer 3 Linear IO
+  | .arenaIdIndex =>
+    match args with | [id] => return (.unary .arenaIdIndex id .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for ArenaId.index" }
+  | .slotMapNew =>
+    let siteUid := Int.ofNat (curSt.nextTemp + 1)
+    let st' := { curSt with nextTemp := curSt.nextTemp + 1 }
+    match args with | [_] => return (.unary .slotMapNew (.intLit siteUid) retTy, st')
+                    | _ => throw { span := sp, message := "arity mismatch for SlotMap.new" }
+  | .slotMapInsert =>
+    match args with | [sm, v] => return (.binary .slotMapInsert sm v retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SlotMap.insert" }
+  | .slotMapGet =>
+    match args with | [sm, id] => return (.primCall .slotMapGet [sm, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SlotMap.get" }
+  | .slotMapRemove =>
+    match args with | [sm, id] => return (.primCall .slotMapRemove [sm, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SlotMap.remove" }
+  | .slotMapLen =>
+    match args with | [sm] => return (.unary .slotMapLen sm .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SlotMap.len" }
+  | .slotIdIndex =>
+    match args with | [id] => return (.unary .slotIdIndex id .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SlotId.index" }
+  | .gcArenaNew =>
+    let siteUid := Int.ofNat (curSt.nextTemp + 1)
+    let st' := { curSt with nextTemp := curSt.nextTemp + 1 }
+    match args with | [_] => return (.unary .gcArenaNew (.intLit siteUid) retTy, st')
+                    | _ => throw { span := sp, message := "arity mismatch for GcArena.new" }
+  | .gcArenaAlloc =>
+    match args with | [gc, v] => return (.binary .gcArenaAlloc gc v retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for GcArena.alloc" }
+  | .gcArenaGet =>
+    match args with | [gc, id] => return (.binary .gcArenaGet gc id retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for GcArena.get" }
+  | .gcArenaTryGet =>
+    match args with | [gc, id] => return (.primCall .gcArenaTryGet [gc, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for GcArena.tryGet" }
+  | .gcArenaSet =>
+    match args with | [gc, id, v] => return (.primCall .gcArenaSet [gc, id, v] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for GcArena.set" }
+  | .gcArenaLen =>
+    match args with | [gc] => return (.unary .gcArenaLen gc .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for GcArena.len" }
+  | .gcIdIndex =>
+    match args with | [id] => return (.unary .gcIdIndex id .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for GcId.index" }
+  | .gcArenaCompact =>
+    match args with | [gc, roots, chFn, rmFn] => return (.primCall .gcArenaCompact [gc, roots, chFn, rmFn] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for GcArena.compact" }
+  -- Stage 3 (Layers 1 & 2): Scoped Fork-Join Parallelism
+  | .parJoin =>
+    match args with | [f, g] => return (.primCall .parJoin [f, g] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Par.join" }
+  | .parMap =>
+    match args with | [arr, f] => return (.primCall .parMap [arr, f] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Par.map" }
+  -- Layer 3 Linear IO & Structured Concurrency
   | .consolePrint =>
     match args with | [c, s] => return (.binary .consolePrint c s .console, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Console.print" }
@@ -933,6 +1055,60 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .unit]) curSt false
     match args with | [f] => return (.unary .fileClose f resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.close" }
+  | .taskScope =>
+    match args with | [bodyFn] => return (.primCall .taskScope [bodyFn] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Task.scope" }
+  | .taskSpawn =>
+    match args with | [sc, payload, fn] => return (.primCall .taskSpawn [sc, payload, fn] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Task.spawn" }
+  | .chanNew =>
+    match args with | [u] => return (.unary .chanNew u retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.new" }
+  | .chanCloneSender =>
+    match args with | [s] => return (.unary .chanCloneSender s retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.cloneSender" }
+  | .chanSend =>
+    match args with | [s, v] => return (.binary .chanSend s v retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.send" }
+  | .chanCloseSender =>
+    match args with | [s] => return (.unary .chanCloseSender s .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.closeSender" }
+  | .chanRecv =>
+    match args with | [r] => return (.unary .chanRecv r retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.recv" }
+  | .chanTryRecv =>
+    match args with | [r] => return (.unary .chanTryRecv r retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.tryRecv" }
+  | .chanCloseReceiver =>
+    match args with | [r] => return (.unary .chanCloseReceiver r .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.closeReceiver" }
+  | .oneshotNew =>
+    match args with | [u] => return (.unary .oneshotNew u retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Oneshot.new" }
+  | .oneshotSend =>
+    match args with | [rep, v] => return (.binary .oneshotSend rep v .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Oneshot.send" }
+  | .oneshotRecv =>
+    match args with | [aw] => return (.unary .oneshotRecv aw retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Oneshot.recv" }
+  | .reqChanNew =>
+    match args with | [u] => return (.unary .reqChanNew u retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for ReqChannel.new" }
+  | .reqChanCloneSender =>
+    match args with | [s] => return (.unary .reqChanCloneSender s retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for ReqChannel.cloneSender" }
+  | .reqChanCall =>
+    match args with | [s, req] => return (.binary .reqChanCall s req retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for ReqChannel.call" }
+  | .reqChanCloseSender =>
+    match args with | [s] => return (.unary .reqChanCloseSender s .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for ReqChannel.closeSender" }
+  | .reqChanAccept =>
+    match args with | [r] => return (.unary .reqChanAccept r retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for ReqChannel.accept" }
+  | .reqChanCloseReceiver =>
+    match args with | [r] => return (.unary .reqChanCloseReceiver r .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for ReqChannel.closeReceiver" }
 
 /-- Pending ownership actions committed atomically once a pattern fully matches. -/
 structure PatCommit where

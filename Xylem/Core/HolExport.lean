@@ -49,33 +49,52 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .intQuot | .intRem
   | .stringByteAt
   | .arrayGet | .arraySet | .arraySwap
-  | .arenaGet => true
+  | .arenaGet | .gcArenaGet | .gcArenaSet | .gcArenaCompact => true
   | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare
   | .byteFromInt | .byteToInt | .byteCompare
   | .charFromInt | .charToInt | .charCompare
   | .intCompare | .boolCompare | .unitCompare
   | .stringLength | .stringAppend | .stringFromInt | .stringCompare | .stringFromUtf8
   | .arrayLength | .arrayPush | .arrayAppend
-  | .arenaNew | .arenaAlloc | .arenaLen
+  | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex
+  | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotMapLen | .slotIdIndex
+  | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex
+  | .parJoin | .parMap
   | .consolePrint | .consolePrintInt
-  | .fileOpenWrite | .fileOpenRead | .fileWrite | .fileReadAll | .fileClose => false
+  | .fileOpenWrite | .fileOpenRead | .fileWrite | .fileReadAll | .fileClose
+  | .taskScope | .taskSpawn
+  | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
+  | .oneshotNew | .oneshotSend | .oneshotRecv
+  | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => false
 
 /-- Exhaustive expected argument arity for every `BuiltinOp`. -/
 def BuiltinOp.arity : BuiltinOp -> Nat
   | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt
   | .byteFromInt | .byteToInt | .charFromInt | .charToInt
   | .stringLength | .stringFromInt | .stringFromUtf8
-  | .arrayLength | .arenaNew | .arenaLen
-  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose => 1
+  | .arrayLength
+  | .arenaNew | .arenaLen | .arenaIdIndex
+  | .slotMapNew | .slotMapLen | .slotIdIndex
+  | .gcArenaNew | .gcArenaLen | .gcIdIndex
+  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
+  | .taskScope
+  | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
+  | .oneshotNew | .oneshotRecv
+  | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => 1
   | .floatAdd | .floatSub | .floatMul | .floatDiv
   | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare
   | .byteAdd | .byteSub | .byteCompare | .charCompare
   | .intQuot | .intRem | .intCompare | .boolCompare | .unitCompare
   | .stringAppend | .stringCompare | .stringByteAt
   | .arrayGet | .arrayPush | .arrayAppend
-  | .arenaAlloc | .arenaGet
-  | .consolePrint | .consolePrintInt | .fileWrite => 2
-  | .arraySet | .arraySwap => 3
+  | .arenaAlloc | .arenaGet | .arenaTryGet
+  | .slotMapInsert | .slotMapGet | .slotMapRemove
+  | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet
+  | .parJoin | .parMap
+  | .consolePrint | .consolePrintInt | .fileWrite
+  | .chanSend | .oneshotSend | .reqChanCall => 2
+  | .arraySet | .arraySwap | .gcArenaSet | .taskSpawn => 3
+  | .gcArenaCompact => 4
 
 def stripCanonPrefix (canon : String) : String :=
   match canon.splitOn "$" with
@@ -126,7 +145,25 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .arenaNew => "Arena.new"
   | .arenaAlloc => "Arena.alloc"
   | .arenaGet => "Arena.get"
+  | .arenaTryGet => "Arena.tryGet"
   | .arenaLen => "Arena.len"
+  | .arenaIdIndex => "ArenaId.index"
+  | .slotMapNew => "SlotMap.new"
+  | .slotMapInsert => "SlotMap.insert"
+  | .slotMapGet => "SlotMap.get"
+  | .slotMapRemove => "SlotMap.remove"
+  | .slotMapLen => "SlotMap.len"
+  | .slotIdIndex => "SlotId.index"
+  | .gcArenaNew => "GcArena.new"
+  | .gcArenaAlloc => "GcArena.alloc"
+  | .gcArenaGet => "GcArena.get"
+  | .gcArenaTryGet => "GcArena.tryGet"
+  | .gcArenaSet => "GcArena.set"
+  | .gcArenaLen => "GcArena.len"
+  | .gcIdIndex => "GcId.index"
+  | .gcArenaCompact => "GcArena.compact"
+  | .parJoin => "Par.join"
+  | .parMap => "Par.map"
   | .consolePrint => "Console.print"
   | .consolePrintInt => "Console.printInt"
   | .fileOpenWrite => "File.openWrite"
@@ -134,6 +171,24 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .fileWrite => "File.write"
   | .fileReadAll => "File.readAll"
   | .fileClose => "File.close"
+  | .taskScope => "Task.scope"
+  | .taskSpawn => "Task.spawn"
+  | .chanNew => "Channel.new"
+  | .chanCloneSender => "Channel.cloneSender"
+  | .chanSend => "Channel.send"
+  | .chanCloseSender => "Channel.closeSender"
+  | .chanRecv => "Channel.recv"
+  | .chanTryRecv => "Channel.tryRecv"
+  | .chanCloseReceiver => "Channel.closeReceiver"
+  | .oneshotNew => "Oneshot.new"
+  | .oneshotSend => "Oneshot.send"
+  | .oneshotRecv => "Oneshot.recv"
+  | .reqChanNew => "ReqChannel.new"
+  | .reqChanCloneSender => "ReqChannel.cloneSender"
+  | .reqChanCall => "ReqChannel.call"
+  | .reqChanCloseSender => "ReqChannel.closeSender"
+  | .reqChanAccept => "ReqChannel.accept"
+  | .reqChanCloseReceiver => "ReqChannel.closeReceiver"
 
 /-- Fail-closed type-parameter substitution in `HolExport` (`C3-S1-7`). -/
 def substHolTyExport (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) : Except String HolTy :=
@@ -154,8 +209,20 @@ def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
     | .unit => .ok .unit
     | .console => .ok (.adt "Console" [])
     | .file => .ok (.adt "File" [])
+    | .scope => .ok (.adt "Scope" [])
     | .array e => do .ok (.array (<- inferTyToHol fuel' s e))
     | .arena e => do .ok (.arena (<- inferTyToHol fuel' s e))
+    | .arenaId e => do .ok (.adt "ArenaId" [<- inferTyToHol fuel' s e])
+    | .slotMap e => do .ok (.adt "SlotMap" [<- inferTyToHol fuel' s e])
+    | .slotId e => do .ok (.adt "SlotId" [<- inferTyToHol fuel' s e])
+    | .gcArena e => do .ok (.adt "GcArena" [<- inferTyToHol fuel' s e])
+    | .gcId e => do .ok (.adt "GcId" [<- inferTyToHol fuel' s e])
+    | .sender e => do .ok (.adt "Sender" [<- inferTyToHol fuel' s e])
+    | .receiver e => do .ok (.adt "Receiver" [<- inferTyToHol fuel' s e])
+    | .reply e => do .ok (.adt "Reply" [<- inferTyToHol fuel' s e])
+    | .awaiter e => do .ok (.adt "Awaiter" [<- inferTyToHol fuel' s e])
+    | .reqSender q r => do .ok (.adt "ReqSender" [<- inferTyToHol fuel' s q, <- inferTyToHol fuel' s r])
+    | .reqReceiver q r => do .ok (.adt "ReqReceiver" [<- inferTyToHol fuel' s q, <- inferTyToHol fuel' s r])
     | .borrow _ inner => inferTyToHol fuel' s inner -- Lifetimes erased completely!
     | .tuple es => do
       let hes <- es.mapM (inferTyToHol fuel' s)
@@ -562,8 +629,11 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             | _ => .error "HOL export: `Arena.len` argument must have Arena type"
           | .arenaGet, [a, i] =>
             match holTermTy? 1024 a with
-            | some (.arena e) => .ok (.app (.app (.const "Arena.get" (.arrow (.arena e) (.arrow .int e))) a) i)
+            | some (.arena e) => .ok (.app (.app (.const "Arena.get" (.arrow (.arena e) (.arrow (.adt "ArenaId" [e]) e))) a) i)
             | _ => .error "HOL export: `Arena.get` argument must have Arena type"
+          | .parJoin, [f, g] => do
+            let hRetTy <- inferTyToHol 64 tm.subst retTy
+            .ok (.ctorApp "_Tuple" "_Tuple" [.app f (.const "()" .unit), .app g (.const "()" .unit)] hRetTy)
           | _, _ => do
             let cH <- texprToHol fuel' tm env used callee
             .ok (HolTerm.mkAppChain cH argHs)
@@ -884,10 +954,24 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
                   (.and (.and (.le (.intLit 0) i) (.lt i (.arrLen ety arr)))
                         (.and (.le (.intLit 0) j) (.lt j (.arrLen ety arr))))]
               | _ => .error "HOL VC generation: `Array.swap` argument must have Array type"
-            | .arenaGet, [arn, idx] =>
+            | .arenaGet, [arn, idH] =>
               match holTermTy? 1024 arn with
-              | some (.arena ety) => .ok [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.arnLen ety arn)))]
+              | some (.arena ety) =>
+                .ok [mk "handle_valid" sp
+                  (.app (.app (.const "Arena.valid" (.arrow (.arena ety) (.arrow (.adt "ArenaId" [ety]) .bool))) arn) idH)]
               | _ => .error "HOL VC generation: `Arena.get` argument must have Arena type"
+            | .gcArenaGet, [arn, idH] | .gcArenaSet, [arn, idH, _] =>
+              match holTermTy? 1024 arn with
+              | some (.adt "GcArena" [ety]) =>
+                .ok [mk "handle_valid" sp
+                  (.app (.app (.const "GcArena.valid" (.arrow (.adt "GcArena" [ety]) (.arrow (.adt "GcId" [ety]) .bool))) arn) idH)]
+              | _ => .error "HOL VC generation: `GcArena` argument must have GcArena type"
+            | .gcArenaCompact, [arn, rootsH, _, _] =>
+              match holTermTy? 1024 arn with
+              | some (.adt "GcArena" [ety]) =>
+                .ok [mk "handle_valid" sp
+                  (.app (.app (.const "GcArena.rootsValid" (.arrow (.adt "GcArena" [ety]) (.arrow (.array (.adt "GcId" [ety])) .bool))) arn) rootsH)]
+              | _ => .error "HOL VC generation: `GcArena.compact` argument must have GcArena type"
             | .stringByteAt, [str, idx] =>
               .ok [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.strLen str)))]
             | op', _ =>

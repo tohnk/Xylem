@@ -93,6 +93,8 @@ mutual
         (expr, consumeAtoms prog liveIn args, false, uid)
       | .callForeign _ args _ =>
         (expr, consumeAtoms prog liveIn args, false, uid)
+      | .primCall _ args _ =>
+        (expr, consumeAtoms prog liveIn args, false, uid)
       | .makeClosure _ captures _ =>
         (expr, consumeAtoms prog liveIn captures, false, uid)
       | .callClosure _callee args _ =>

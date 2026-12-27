@@ -52,7 +52,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   import Core.Array as Arr                -- aliased as Arr.map
   import Core.Parser exposing (Token(..)) -- brings Token, Ident, Eof into scope
   ```
-- **Automatic prelude:** built-in primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Array`, `Unit`, `Arena`) plus core sum types `Bool` (`True`, `False`), `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), and `Result` (`Ok`, `Err`) are automatically in scope without explicit imports.
+- **Automatic prelude:** built-in primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Array`, `Unit`), pay-as-you-go heap containers & typed handles (`Arena`, `ArenaId`, `SlotMap`, `SlotId`, `GcArena`, `GcId`), core sum types `Bool` (`True`, `False`), `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), and `Result` (`Ok`, `Err`), and (in `shell` modules) linear IO & concurrency capability types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`) are automatically in scope without explicit imports.
 
 ### 2.2 Type & Value Declarations
 - **Algebraic data types (ADTs) & zero-cost wrappers:** declared with `data` (affine by default) or `linear data` (linear resource/capability). Any non-linear single-constructor, single-field `data` declaration (e.g., `data NodeId = NodeId Int`) automatically compiles with zero wrapper overhead (unboxed to the inner type's LLVM representation) and inherits `Copy` when its inner type is `Copy`; no separate `newtype` keyword exists.
@@ -115,7 +115,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   - `Bool` (`True | False`), `Char` (valid Unicode scalar value), `Unit` (`()`) — together with `Int`, `Byte`, and `Float`, these are the primitive scalar types.
   - `String` (valid UTF-8) and `Array a` (owned contiguous array) are heap-owning built-in types.
   - Arithmetic and ordering operators (`+`, `-`, `*`, `/`, `%`, `<`, `<=`, `>`, `>=`) operate strictly on `Int`; other numeric/ordered types (`Float`, `Byte`, `BigInt`, user types with `deriving (Ord)`) use explicit module functions (`Float.add`, `Float.lt`, `Byte.add`, `MyType.compare`, etc.).
-- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=` (still with zero user-defined type classes). It holds for primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`) and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types, `Arena`, or opaque types without `Eq` with `==` is a compile-time error.
+- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=` (still with zero user-defined type classes). It holds for primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`), typed heap handles (`ArenaId a`, `SlotId a`, `GcId a`), and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`), heap containers (`Arena`, `SlotMap`, `GcArena`), or opaque types without `Eq` with `==` is a compile-time error.
   - On **unannotated** functions, HM infers `Eq a` automatically whenever the body uses `==`/`!=` on `a`.
   - On **written** signatures whose body uses `==`/`!=` on a polymorphic type variable `a`, the constraint must be stated explicitly (`Eq a => a -> a -> Bool`, or `(Eq a, Eq b) => ...`). Omitting `Eq a` from a written signature whose body compares `a` is a compile-time error (no hidden constraints). Combining `Eq a` with `linear a` is a compile-time error.
 - **Linearity kinding:**
@@ -143,17 +143,68 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - Lifetimes exist solely for static memory safety and are **completely erased** before monomorphization and before exporting Layer 1 (`core`) code to the HOL verifier.
 
 ### 4.3 Copying Rules
-- **Implicitly `Copy`:** primitive scalars (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`), fieldless enums, non-linear single-constructor single-field `data` wrapping a `Copy` type (e.g., typed scalar arena IDs like `NodeId`), and read-only borrows (`&'a T`).
+- **Implicitly `Copy`:** primitive scalars (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`), typed runtime-tagged heap handles (`ArenaId a`, `SlotId a`, `GcId a`), fieldless enums, non-linear single-constructor single-field `data` wrapping a `Copy` type (e.g., `NodeId`), and read-only borrows (`&'a T`).
 - **Explicit `copy` required:** all `record` types (including all-scalar records like `Point` — no `deriving (Copy)` in v1), multi-field/multi-constructor ADTs, and heap-owning built-ins (`String`, `Array`). Allocations and bulk struct copies are never hidden behind implicit copies.
 
-### 4.4 Arenas & Post-v1 Pay-as-You-Go Heaps (No Global GC / RC)
-- No compiler-wide Perceus runtime, no global tracing GC, and no `Rc` in v1.
-- Graphs, DAGs, ASTs, and string interners use affine arenas (`Arena a`) yielding typed scalar IDs and `&'a` borrows tied to the arena's lifetime.
-- **Post-v1 Stage 2 direction:** keep the compiler core strictly affine + `&'a T` + `linear`, and add isolated pay-as-you-go stdlib container heaps on top: arena-handle identity safety (preventing wrong-arena ID reads), generational `SlotMap a` for safe dynamic deletion without ABA bugs, and localized `GcArena a` (explicit-root copying compaction scoped to one arena for cyclic/churning graphs, requiring zero LLVM stack maps).
+### 4.4 Arenas & Pay-as-You-Go Heaps (No Global GC / RC)
+- No compiler-wide Perceus runtime, no global tracing GC, and no `Rc` in v1. The compiler core remains strictly affine + `&'a T` + `linear`, while specialized graphs, dynamic pools, and cyclic structures use three isolated pay-as-you-go container heaps whose handles are implicitly `Copy`, support `Eq`, and carry runtime arena-identity tags (and generation counters for `SlotId`) so wrong-arena or stale handles can never silently read the wrong slot:
+  - **`Arena a` / `ArenaId a`** *(bump-allocated immutable arena with runtime UID verification)*:
+    - `Arena.new : Unit -> Arena a`
+    - `Arena.alloc : Arena a -> a -> (Arena a, ArenaId a)`
+    - `Arena.get : &'a Arena a -> ArenaId a -> &'a a` *(traps `.invalidHandle` on wrong-arena or out-of-range ID)*
+    - `Arena.tryGet : &'a Arena a -> ArenaId a -> Maybe (&'a a)` *(returns `Nothing` on wrong-arena or out-of-range ID)*
+    - `Arena.len : &Arena a -> Int`
+    - `ArenaId.index : ArenaId a -> Int`
+  - **`SlotMap a` / `SlotId a`** *(generational freelist pool with ABA protection & safe dynamic deletion)*:
+    - `SlotMap.new : Unit -> SlotMap a`
+    - `SlotMap.insert : SlotMap a -> a -> (SlotMap a, SlotId a)`
+    - `SlotMap.get : &'a SlotMap a -> SlotId a -> Maybe (&'a a)` *(returns `Nothing` on wrong-map, freed, or stale-generation ID)*
+    - `SlotMap.remove : SlotMap a -> SlotId a -> (SlotMap a, Maybe a)` *(returns owned element once, incrementing slot generation and freeing its slot)*
+    - `SlotMap.len : &SlotMap a -> Int`
+    - `SlotId.index : SlotId a -> Int`
+  - **`GcArena a` / `GcId a`** *(localized arena with in-place node updates for cycles and explicit-root Cheney BFS copying compaction; zero LLVM stack maps or compiler taint)*:
+    - `GcArena.new : Unit -> GcArena a`
+    - `GcArena.alloc : GcArena a -> a -> (GcArena a, GcId a)`
+    - `GcArena.get : &'a GcArena a -> GcId a -> &'a a` *(traps `.invalidHandle` on wrong-arena, pre-compaction stale, or out-of-range ID)*
+    - `GcArena.tryGet : &'a GcArena a -> GcId a -> Maybe (&'a a)`
+    - `GcArena.set : GcArena a -> GcId a -> a -> GcArena a` *(in-place update; traps `.invalidHandle` on invalid handle)*
+    - `GcArena.len : &GcArena a -> Int`
+    - `GcId.index : GcId a -> Int`
+    - `GcArena.compact : GcArena a -> Array (GcId a) -> (&a -> Array (GcId a)) -> (a -> (GcId a -> GcId a) -> a) -> (GcArena a, Array (GcId a))` *(BFS-traces reachable nodes from `roots`, remaps every live handle via the user `remap` callback, drops unreachable garbage, and mints a fresh arena UID so old pre-compaction `GcId`s fail cleanly)*
 
 ### 4.5 Linear Resources (`linear data` / `linear record`)
-- Values of `linear data` and `linear record` types (`File`, `Console`, `Tx`, etc.) **cannot** be implicitly dropped or duplicated.
-- Every control-flow path (including all `case` arms and guard branches) must consume each live linear value **exactly once** via a discharging operation (`File.close`, `Tx.commit` / `Tx.rollback`, or returning it to the caller).
+- Values of `linear data` and `linear record` types (`File`, `Console`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`, `Tx`, etc.) **cannot** be implicitly dropped or duplicated.
+- Every control-flow path (including all `case` arms and guard branches) must consume each live linear value **exactly once** via a discharging operation (`File.close`, `Channel.closeSender` / `Channel.closeReceiver`, `Oneshot.send` / `Oneshot.recv`, `ReqChannel.closeSender` / `ReqChannel.closeReceiver`, `Tx.commit` / `Tx.rollback`, or returning it to the caller).
+
+### 4.6 Layered Parallelism & Structured Concurrency
+- **Layers 1 & 2 (`core` & `pure`) — Deterministic Scoped Fork-Join:**
+  - `Par.join : (Unit -> a) -> (Unit -> b) -> (a, b)`
+  - `Par.map : &'a Array a -> (&'a a -> b) -> Array b`
+  - Read-only `&'a T` borrows are shared across worker threads with zero `Arc` and zero data races (runtime allocation/FD/sync counters in `runtime/xylem_rt.c` are C11 `_Atomic`). Both operations have purely sequential functional semantics in `Eval` and `HolExport` (`core` modules verify `Par.join` trap-freedom directly in HOL/Isar).
+- **Layer 3 (`shell` only) — Structured Concurrency & Linear Channels (Zero `async`/`await` Coloring):**
+  - **Scoped tasks (`Scope`, linear):**
+    - `Task.scope : (Scope -> (Scope, linear a)) -> linear a` *(joins all spawned workers before returning and before dropping outer borrows)*
+    - `Task.spawn : Scope -> linear b -> (linear b -> Unit) -> Scope` *(passes a linear payload explicitly into the worker body, preserving the single `->` function arrow with no linear closure capture)*
+    - **Scoped borrow safety:** ownership checking enforces a `Task.scope` barrier forbidding spawned closures (and calls passing `Scope` into helpers) from capturing borrows of locals declared inside `Task.scope` or of owned locals/by-value parameters inside a `Scope`-receiving helper, while allowing borrows of values living strictly outside `Task.scope` (and `&'a` parameters) with zero `Arc`.
+  - **Split linear MPSC channels (`Sender a`, `Receiver a`):**
+    - `Channel.new : Unit -> (Sender a, Receiver a)`
+    - `Channel.cloneSender : &Sender a -> Sender a`
+    - `Channel.send : Sender a -> a -> (Sender a, Bool)` *(moves `a` zero-copy; returns `False` and drops `a` cleanly if receiver already closed)*
+    - `Channel.closeSender : Sender a -> Unit`
+    - `Channel.recv : Receiver a -> (Receiver a, Maybe a)` *(blocks until an item arrives or all senders close)*
+    - `Channel.tryRecv : Receiver a -> (Receiver a, Maybe a)` *(non-blocking poll)*
+    - `Channel.closeReceiver : Receiver a -> Unit` *(drains and drops any unread queued elements)*
+  - **Linear one-shot reply channels (`Reply a`, `Awaiter a`):**
+    - `Oneshot.new : Unit -> (Reply a, Awaiter a)`
+    - `Oneshot.send : Reply a -> a -> Unit` *(linearly guarantees every reply is sent exactly once)*
+    - `Oneshot.recv : Awaiter a -> a`
+  - **Request-reply channels (`ReqSender req resp`, `ReqReceiver req resp`, single-owner actor pattern):**
+    - `ReqChannel.new : Unit -> (ReqSender req resp, ReqReceiver req resp)`
+    - `ReqChannel.cloneSender : &ReqSender req resp -> ReqSender req resp`
+    - `ReqChannel.call : ReqSender req resp -> req -> (ReqSender req resp, Maybe resp)` *(returns `Nothing` cleanly if the actor closes before replying)*
+    - `ReqChannel.closeSender : ReqSender req resp -> Unit`
+    - `ReqChannel.accept : ReqReceiver req resp -> (ReqReceiver req resp, Maybe (req, Reply resp))` *(delivers a linear `Reply resp` token the actor must discharge)*
+    - `ReqChannel.closeReceiver : ReqReceiver req resp -> Unit`
 
 ---
 
@@ -184,7 +235,7 @@ The following operations **never** produce undefined behavior or silent sentinel
 1. Signed `Int` overflow (`+`, `-`, `*`, unary `-`, `Int.min / -1`, `Int.min % -1`)
 2. Integer division or modulo by zero
 3. Invalid bit shifts (negative or `>= bitWidth`)
-4. Out-of-bounds `Array` / slice indexing
+4. Out-of-bounds `Array` / slice indexing or invalid/stale/wrong-arena handle access (`Arena.get`, `GcArena.get`, `GcArena.set`)
 5. `Float` operations producing `NaN` or `±Inf`
 6. Failed explicit assertions
 7. Stack or heap exhaustion *(runtime-only resource limit)*
@@ -293,8 +344,8 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
     - `Lower` semantic preservation (`TModule → CoreProgram`).
     - `HolKernel` soundness & VC-implies-trap-freedom theorem, plus optional Layer 2 (`Pure`) structural invariants (`Diag`, `LlvmEmit`).
 - **Staged Roadmap (Post-Milestone 5):**
-  - **Stage 1 (v1 Type Inference & Strict Contracts):** Global HM principal inference across all layers (including `core` and public exports, automatic `Eq` and `Affine`/`Linear` inference on unannotated functions), explicit `Eq a =>` / `(Eq a, Eq b) =>` built-in constraint syntax on written signatures, and strict written-signature checking with zero hidden inferred constraints.
-  - **Stage 2 (Post-v1 — Stdlib Container Heaps & Handle Safety):** Arena handle identity safety (preventing wrong-arena IDs), generational `SlotMap a` (dynamic deletion + safe `Maybe` lookup), and localized `GcArena a` (explicit-root Cheney copying compaction for cyclic/churning graphs with zero LLVM stack maps or compiler taint; optional stdlib immutable `Rc a` only if real workloads demand it).
-  - **Stage 3 (Post-v1 — Layered Parallelism & Structured Concurrency):**
-    - Layers 1 & 2 (`core`/`pure`): deterministic scoped fork-join (`Par.join`, `Par.map`) sharing read-only `&'a T` across worker threads with zero `Arc` and unchanged HOL semantics (making runtime allocation/FD counters atomic in `runtime/xylem_rt.c`).
-    - Layer 3 (`shell`): structured concurrency (`Task.scope`, supporting top-level and nested scopes) + split linear channels (`Sender a`, `Receiver a`, and one-shot linear `Reply a`) with **zero `async`/`await` function coloring**, single-owner actors as a library pattern on top, starting on an OS thread pool with optional future stackful green threads (`kqueue`/`epoll`) under the same API.
+  - **Stage 1 (Implemented — v1 Type Inference & Strict Contracts):** Global HM principal inference across all layers (including `core` and public exports, automatic `Eq` and `Affine`/`Linear` inference on unannotated functions, plus bidirectional lambda parameter type propagation), explicit `Eq a =>` / `(Eq a, Eq b) =>` built-in constraint syntax on written signatures, and strict written-signature checking with zero hidden inferred constraints.
+  - **Stage 2 (Implemented — Pay-as-You-Go Container Heaps & Handle Safety):** Runtime-UID-tagged `Arena a` / `ArenaId a` (`.invalidHandle` trap on `Arena.get`, `Maybe` on `Arena.tryGet`), generational `SlotMap a` / `SlotId a` (ABA-safe dynamic deletion with verified `Eval` freelist `Nodup` + unoccupied-slot invariants), and localized `GcArena a` / `GcId a` (explicit-root Cheney BFS copying compaction with zero LLVM stack maps or compiler taint, proven under `Eval` and `DropReuse` semantic preservation & heap-balance theorems). Optional stdlib immutable `Rc a` remains deferred unless real workloads demand it.
+  - **Stage 3 (Implemented — Layered Parallelism & Structured Concurrency):**
+    - Layers 1 & 2 (`core`/`pure`): deterministic scoped fork-join (`Par.join`, `Par.map`) sharing read-only `&'a T` across worker threads with zero `Arc`, atomic runtime alloc/FD/sync counters in `runtime/xylem_rt.c`, and unchanged sequential `Eval`/`HolExport` semantics (verified end-to-end in HOL/Isar and Lean `DropReuse` proofs).
+    - Layer 3 (`shell`): structured concurrency (`Task.scope`, `Task.spawn` with compile-time scoped borrow barrier) + split linear channels (`Channel`, `Oneshot`, `ReqChannel`) with **zero `async`/`await` function coloring**, single-owner actors as a library pattern on top of pthreads (with optional future stackful green threads (`kqueue`/`epoll`) under the same API), and zero alloc/sync leaks verified under `-O3`, `ASan+UBSan`, and `XYLEM_CHECK_LEAKS=1`.

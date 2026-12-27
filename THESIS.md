@@ -66,19 +66,19 @@ Every failure mode belongs to the highest tier it can statically inhabit:
     requires an explicit copy so allocations are never hidden.
   - **Centralized ownership & pay-as-you-go stdlib heaps over global GC/RC:** no compiler-wide
     Perceus runtime and no global tracing GC (avoiding LLVM stack maps, safepoints, and
-    cross-heap taint). v1 uses affine `Arena a` with typed scalar IDs and arena-tied borrows;
-    post-v1 expands the same affine core with pay-as-you-go stdlib heaps (`SlotMap a`, localized
-    compacting `GcArena a`, and stronger arena-handle identity) so specialized workloads stay
-    isolated and easy to verify.
-- **Layered parallelism & structured concurrency (post-v1 direction):**
+    cross-heap taint). Specialized graphs, pools, and cyclic data structures live in isolated
+    pay-as-you-go container heaps on top of the affine core (`Arena a` / `ArenaId a` with runtime
+    handle-identity verification, generational `SlotMap a` / `SlotId a`, and localized compacting
+    `GcArena a` / `GcId a`) so specialized workloads stay isolated and easy to verify.
+- **Layered parallelism & structured concurrency:**
   - **Layers 1 & 2 (`core`/`pure`):** deterministic scoped fork-join (`Par.join`, `Par.map`)
     sharing read-only `&'a T` across cores with zero `Arc` and unchanged HOL semantics.
-  - **Layer 3 (`shell`):** structured concurrency (`Task.scope`) + split linear channel endpoints
-    (`Sender`, `Receiver`, one-shot linear `Reply`) with **no `async`/`await` function coloring**—
-    moving affine values zero-copy across tasks, sharing outer `&'a T` without `Arc`, preventing
-    double-close/send-after-close/forgotten-reply at compile time, and supporting single-owner
-    actors as a library pattern on top of an OS thread pool (with optional stackful green threads
-    later).
+  - **Layer 3 (`shell`):** structured concurrency (`Task.scope`, `Task.spawn`) + split linear
+    channel endpoints (`Channel`, `Oneshot`, `ReqChannel`) with **no `async`/`await` function
+    coloring**—moving affine values zero-copy across tasks, sharing outer `&'a T` without `Arc`,
+    preventing double-close/send-after-close/forgotten-reply at compile time, and supporting
+    single-owner actors as a library pattern on top of OS threads (with optional stackful green
+    threads later).
 - **Linear resources & no algebraic effects.**
   - OS/IO resources and capabilities are **linear types** that cannot be implicitly dropped and
     must be explicitly discharged on every path.

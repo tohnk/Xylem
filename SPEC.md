@@ -106,7 +106,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 
 ## 3. Type System & Primitives
 
-- **Hindley–Milner core:** simple types + rank-1 polymorphism (let-generalization for pure values, subject to value restriction if needed). No type classes, no instance resolution, no superclasses, no coherence rules, no numeric defaulting, no GADTs, no HKTs, no dependent types in the executable language.
+- **Hindley–Milner core:** simple types + rank-1 polymorphism (global principal generalization for top-level functions; local `let` bindings are monomorphic). No type classes, no instance resolution, no superclasses, no coherence rules, no numeric defaulting, no GADTs, no HKTs, no dependent types in the executable language.
 - **Monomorphization:** whole-program monomorphization specializes all polymorphic functions before LLVM lowering. Polymorphic recursion is rejected at compile time.
 - **Primitive types:**
   - `Int`: signed 64-bit integer (`i64`). Operators `+`, `-`, `*`, `/`, `%`, unary `-` operate strictly on `Int` and trap on overflow (Layers 2 & 3) / generate VCs (Layer 1). Signed `/` and `%` use **Euclidean** semantics (`0 <= a % b < |b|` for all `b != 0`, satisfying `a == (a / b) * b + (a % b)`), trapping on `b == 0` and `(Int.min, -1)`. Truncated-toward-zero operations are provided as `Int.quot` and `Int.rem`.

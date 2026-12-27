@@ -27,6 +27,7 @@ inductive Val where
   | arenaId (uid : Int) (idx : Int)
   | slotMap (uid : Int) (slots : List (Int × Option Val)) (freeList : List Nat) (liveLen : Nat)
   | slotId (uid : Int) (idx : Int) (gen : Int)
+  | secondaryMap (uid : Int) (slots : List (Int × Option Val)) (liveLen : Nat)
   | gcArena (uid : Int) (elems : List Val)
   | gcId (uid : Int) (idx : Int)
   | gcRemapFn (oldUid : Int) (newUid : Int) (fwd : List (Nat × Nat))
@@ -50,6 +51,7 @@ def Val.render : Val -> String
   | .arenaId uid idx => s!"<arenaId#{uid}:{idx}>"
   | .slotMap uid _ _ liveLen => s!"<slotMap#{uid} len={liveLen}>"
   | .slotId uid idx gen => s!"<slotId#{uid}:{idx}@{gen}>"
+  | .secondaryMap uid _ liveLen => s!"<secondaryMap#{uid} len={liveLen}>"
   | .gcArena uid es => s!"<gcArena#{uid} len={es.length}>"
   | .gcId uid idx => s!"<gcId#{uid}:{idx}>"
   | .gcRemapFn _ _ _ => "<gcRemap>"
@@ -268,10 +270,19 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .slotMap _ _ _ liveLen => liftIntResult (checkedI64 (Int.ofNat liveLen))
     | _ => .internalError "type error in Core IR slotMapLen"
-  | .slotIdIndex =>
+  | .secMapNew =>
     match v with
-    | .slotId _ idx _ => liftIntResult (checkedI64 idx)
-    | _ => .internalError "type error in Core IR slotIdIndex"
+    | .slotMap uid _ _ _ => .ok (.secondaryMap uid [] 0)
+    | _ => .internalError "type error in Core IR secMapNew"
+  | .secMapLen =>
+    match v with
+    | .secondaryMap _ _ liveLen => liftIntResult (checkedI64 (Int.ofNat liveLen))
+    | _ => .internalError "type error in Core IR secMapLen"
+  | .secMapClear =>
+    match v with
+    | .secondaryMap uid slots _ =>
+      .ok (.secondaryMap uid (slots.map (fun (g, _) => (g, none))) 0)
+    | _ => .internalError "type error in Core IR secMapClear"
   | .gcArenaNew =>
     match v with
     | .int siteUid => .ok (.gcArena siteUid [])
@@ -384,6 +395,15 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     match lhs, rhs with
     | .slotId u1 i1 g1, .slotId u2 i2 g2 => .ok (.bool (!(u1 == u2 && i1 == i2 && g1 == g2)))
     | _, _ => .internalError "type error in neqSlotId"
+  | .slotIdCompare =>
+    match lhs, rhs with
+    | .slotId u1 i1 g1, .slotId u2 i2 g2 =>
+      let c :=
+        if u1 < u2 then -1 else if u1 > u2 then 1
+        else if i1 < i2 then -1 else if i1 > i2 then 1
+        else if g1 < g2 then -1 else if g1 > g2 then 1 else 0
+      .ok (ordVal c)
+    | _, _ => .internalError "type error in slotIdCompare"
   | .eqGcId =>
     match lhs, rhs with
     | .gcId u1 i1, .gcId u2 i2 => .ok (.bool (u1 == u2 && i1 == i2))
@@ -663,6 +683,60 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
     match argVals with
     | [.slotMap _ slots _ _, initVal, fnVal] =>
       evalSlotMapDrainLoop prog step fnVal slots initVal
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .secMapSet =>
+    match argVals with
+    | [.secondaryMap uid slots liveLen, .slotId idUid idx gen, newVal] =>
+      if idUid != uid || idx < 0 then
+        .trap .invalidHandle
+      else
+        let i := idx.toNat
+        let padded :=
+          if slots.length >= i + 1 then slots
+          else slots ++ List.replicate (i + 1 - slots.length) (-1, none)
+        match padded[i]? with
+        | some (slotGen, oldOpt) =>
+          if gen < slotGen then
+            .trap .invalidHandle
+          else
+            let slots' := padded.set i (gen, some newVal)
+            let liveLen' := if oldOpt.isSome then liveLen else liveLen + 1
+            .ok (.secondaryMap uid slots' liveLen')
+        | none => .trap .invalidHandle
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .secMapGet =>
+    match argVals with
+    | [.secondaryMap uid slots _, .slotId idUid idx gen] =>
+      match retTy with
+      | .adt maybeName =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+          .ok (.ctor maybeName 0 [])
+        else
+          match slots[idx.toNat]? with
+          | some (slotGen, some v) =>
+            if slotGen == gen then .ok (.ctor maybeName 1 [v])
+            else .ok (.ctor maybeName 0 [])
+          | _ => .ok (.ctor maybeName 0 [])
+      | _ => .internalError "unexpected return type for SecondaryMap.get"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .secMapRemove =>
+    match argVals with
+    | [.secondaryMap uid slots liveLen, .slotId idUid idx gen] =>
+      match retTy with
+      | .tuple [_, .adt maybeName] =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+          .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+        else
+          match slots[idx.toNat]? with
+          | some (slotGen, some v) =>
+            if slotGen == gen then
+              let slots' := slots.set idx.toNat (slotGen, none)
+              .ok (.tuple [.secondaryMap uid slots' (liveLen - 1), .ctor maybeName 1 [v]])
+            else
+              .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+          | _ =>
+            .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+      | _ => .internalError "unexpected return type for SecondaryMap.remove"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .gcArenaTryGet =>
     match argVals with

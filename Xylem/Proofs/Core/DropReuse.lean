@@ -715,7 +715,7 @@ private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
     (h : evalPrimCall prog (evalExpr b' prog) op argVals retTy = res) :
     ∃ bOut, evalPrimCall (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) op argVals retTy = res := by
   cases op with
-  | arenaTryGet | slotMapGet | slotMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+  | arenaTryGet | slotMapGet | slotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
     exact ⟨0, h⟩
   | slotMapDrain =>
     unfold evalPrimCall at h ⊢
@@ -1628,6 +1628,7 @@ def tyCanCarryBorrowCore (prog : CoreProgram) (t : Ty) : Bool :=
       | .borrow _ | .fn _ _ => true
       | .array e | .arena e | .slotMap e | .gcArena e
       | .sender e | .receiver e | .reply e | .awaiter e => go fuel' visited e
+      | .secondaryMap _ v => go fuel' visited v
       | .reqSender q r | .reqReceiver q r => go fuel' visited q || go fuel' visited r
       | .tuple es => es.any (go fuel' visited)
       | .record mn =>
@@ -2121,7 +2122,7 @@ private theorem needsDrop_implies_not_borrow (prog : CoreProgram) (t : Ty)
     unfold CoreProgram.needsDrop tyNeedsDrop tyNeedsDrop.go at h
     cases h
   | int | byte | float | bool | char | string | unit | console | file
-  | array _ | arena _ | arenaId _ | slotMap _ | slotId _ | gcArena _ | gcId _
+  | array _ | arena _ | arenaId _ | slotMap _ | slotId _ | secondaryMap _ _ | gcArena _ | gcId _
   | scope | sender _ | receiver _ | reply _ | awaiter _ | reqSender _ _ | reqReceiver _ _
   | tuple _ | adt _ | record _ | fn _ _ => rfl
 

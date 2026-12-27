@@ -34,6 +34,7 @@ inductive Ty where
   | arenaId (elem : Ty)
   | slotMap (elem : Ty)
   | slotId (elem : Ty)
+  | secondaryMap (keyElem : Ty) (valElem : Ty)
   | gcArena (elem : Ty)
   | gcId (elem : Ty)
   | scope
@@ -78,6 +79,7 @@ def Ty.render : Ty -> String :=
       | .arenaId e => s!"ArenaId ({go fuel' e})"
       | .slotMap e => s!"SlotMap ({go fuel' e})"
       | .slotId e => s!"SlotId ({go fuel' e})"
+      | .secondaryMap k v => s!"SecondaryMap ({go fuel' k}) ({go fuel' v})"
       | .gcArena e => s!"GcArena ({go fuel' e})"
       | .gcId e => s!"GcId ({go fuel' e})"
       | .scope => "Scope"
@@ -148,7 +150,9 @@ inductive CoreUnOp where
   | arenaIdIndex
   | slotMapNew
   | slotMapLen
-  | slotIdIndex
+  | secMapNew
+  | secMapLen
+  | secMapClear
   | gcArenaNew
   | gcArenaLen
   | gcIdIndex
@@ -213,6 +217,7 @@ inductive CoreBinOp where
   | neqArenaId
   | eqSlotId
   | neqSlotId
+  | slotIdCompare
   | eqGcId
   | neqGcId
   | lt
@@ -243,6 +248,9 @@ inductive CorePrimOp where
   | slotMapGet
   | slotMapRemove
   | slotMapDrain
+  | secMapSet
+  | secMapGet
+  | secMapRemove
   | gcArenaTryGet
   | gcArenaSet
   | gcArenaCompact
@@ -376,7 +384,7 @@ def tyNeedsDrop (adts : List MonoAdt) (t : Ty) : Bool :=
       | .arenaId _ | .slotId _ | .gcId _
       | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
       | .borrow _ => false
-      | .string | .array _ | .arena _ | .slotMap _ | .gcArena _ | .tuple _ | .record _ | .fn _ _ => true
+      | .string | .array _ | .arena _ | .slotMap _ | .secondaryMap _ _ | .gcArena _ | .tuple _ | .record _ | .fn _ _ => true
       | .adt monoName =>
         if visited.contains monoName then true
         else

@@ -370,7 +370,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     (h : evalPrimCall prog step1 op argVals retTy = res) :
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
-  | arenaTryGet | slotMapGet | slotMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+  | arenaTryGet | slotMapGet | slotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
     unfold evalPrimCall at h ⊢
     exact h
   | slotMapDrain =>
@@ -710,7 +710,7 @@ def stripBorrows : Ty -> Ty
 @[simp] theorem stripBorrows_idem : ∀ (t : Ty), stripBorrows (stripBorrows t) = stripBorrows t
   | .borrow inner => stripBorrows_idem inner
   | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file
-  | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .gcArena _ | .gcId _
+  | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
   | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
   | .tuple _ | .adt _ | .record _ | .fn _ _ => rfl
 
@@ -740,6 +740,9 @@ mutual
         ValHasTyCore prog (.slotMap uid slots freeList liveLen) (.slotMap elem)
     | slotId (uid idx gen : Int) (elem : Ty) :
         ValHasTyCore prog (.slotId uid idx gen) (.slotId elem)
+    | secondaryMap (uid : Int) (slots : List (Int × Option Val)) (liveLen : Nat) (keyElem valElem : Ty) :
+        (∀ p ∈ slots, ∀ v, p.2 = some v -> ValHasTyCore prog v (stripBorrows valElem)) ->
+        ValHasTyCore prog (.secondaryMap uid slots liveLen) (.secondaryMap keyElem valElem)
     | gcArena (uid : Int) (es : List Val) (elem : Ty) :
         (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
         ValHasTyCore prog (.gcArena uid es) (.gcArena elem)
@@ -1187,7 +1190,9 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .arenaIdIndex => (∃ e, stripBorrows argTy = .arenaId e) ∧ stripBorrows resTy = .int
   | .slotMapNew => ∃ e, stripBorrows resTy = .slotMap e
   | .slotMapLen => (∃ e, stripBorrows argTy = .slotMap e) ∧ stripBorrows resTy = .int
-  | .slotIdIndex => (∃ e, stripBorrows argTy = .slotId e) ∧ stripBorrows resTy = .int
+  | .secMapNew => ∃ k v, stripBorrows argTy = .slotMap k ∧ stripBorrows resTy = .secondaryMap k v
+  | .secMapLen => (∃ k v, stripBorrows argTy = .secondaryMap k v) ∧ stripBorrows resTy = .int
+  | .secMapClear => ∃ k v, stripBorrows argTy = .secondaryMap k v ∧ stripBorrows resTy = .secondaryMap k v
   | .gcArenaNew => ∃ e, stripBorrows resTy = .gcArena e
   | .gcArenaLen => (∃ e, stripBorrows argTy = .gcArena e) ∧ stripBorrows resTy = .int
   | .gcIdIndex => (∃ e, stripBorrows argTy = .gcId e) ∧ stripBorrows resTy = .int
@@ -1313,9 +1318,23 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | slotMapLen =>
     rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
     | slotMap _ _ _ liveLen _ _ _ _ => exact resultHasTy_liftCheckedI64 hR
-  | slotIdIndex =>
-    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
-    | slotId _ idx _ _ => exact resultHasTy_liftCheckedI64 hR
+  | secMapNew =>
+    rcases hOp with ⟨k, valTy, hA, hR⟩; rw [hA] at hv; cases hv with
+    | slotMap uid _ _ _ _ _ _ _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .secondaryMap uid [] 0 k valTy (fun _ h => by cases h)
+  | secMapLen =>
+    rcases hOp with ⟨⟨k, valTy, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | secondaryMap _ _ liveLen _ _ _ => exact resultHasTy_liftCheckedI64 hR
+  | secMapClear =>
+    rcases hOp with ⟨k, valTy, hA, hR⟩; rw [hA] at hv; cases hv with
+    | secondaryMap uid slots _ _ _ _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      refine .secondaryMap uid (slots.map (fun (g, _) => (g, none))) 0 k valTy ?_
+      intro p hp v hvEq
+      rcases List.mem_map.mp hp with ⟨⟨g, _⟩, _, hEq⟩
+      cases hEq
+      cases hvEq
   | gcArenaNew =>
     rcases hOp with ⟨e, hR⟩
     cases v <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .gcArena _ [] e (fun _ h => by cases h))
@@ -1376,6 +1395,9 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
     ∃ e1 e2, stripBorrows lhsTy = .arenaId e1 ∧ stripBorrows rhsTy = .arenaId e2 ∧ stripBorrows resTy = .bool
   | .eqSlotId | .neqSlotId =>
     ∃ e1 e2, stripBorrows lhsTy = .slotId e1 ∧ stripBorrows rhsTy = .slotId e2 ∧ stripBorrows resTy = .bool
+  | .slotIdCompare =>
+    ∃ e1 e2, stripBorrows lhsTy = .slotId e1 ∧ stripBorrows rhsTy = .slotId e2 ∧
+      stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
   | .eqGcId | .neqGcId =>
     ∃ e1 e2, stripBorrows lhsTy = .gcId e1 ∧ stripBorrows rhsTy = .gcId e2 ∧ stripBorrows resTy = .bool
   | .stringAppend =>
@@ -1532,6 +1554,11 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     rcases hOp with ⟨_, _, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR
     exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | slotIdCompare =>
+    rcases hOp with ⟨_, _, hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
   | eqGcId | neqGcId =>
     rcases hOp with ⟨_, _, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR

@@ -40,6 +40,7 @@ inductive InferTy where
   | arenaId (elem : InferTy)
   | slotMap (elem : InferTy)
   | slotId (elem : InferTy)
+  | secondaryMap (keyElem : InferTy) (valElem : InferTy)
   | gcArena (elem : InferTy)
   | gcId (elem : InferTy)
   | scope
@@ -84,6 +85,7 @@ def applySubstLoop (fuel : Nat) (s : Subst) (t : InferTy) : InferTy :=
     | .arenaId e => .arenaId (applySubstLoop fuel' s e)
     | .slotMap e => .slotMap (applySubstLoop fuel' s e)
     | .slotId e => .slotId (applySubstLoop fuel' s e)
+    | .secondaryMap k v => .secondaryMap (applySubstLoop fuel' s k) (applySubstLoop fuel' s v)
     | .gcArena e => .gcArena (applySubstLoop fuel' s e)
     | .gcId e => .gcId (applySubstLoop fuel' s e)
     | .scope => .scope
@@ -122,6 +124,7 @@ def InferTy.render : InferTy -> String :=
       | .arenaId e => s!"ArenaId {go fuel' e}"
       | .slotMap e => s!"SlotMap {go fuel' e}"
       | .slotId e => s!"SlotId {go fuel' e}"
+      | .secondaryMap k v => s!"SecondaryMap ({go fuel' k}) ({go fuel' v})"
       | .gcArena e => s!"GcArena {go fuel' e}"
       | .gcId e => s!"GcId {go fuel' e}"
       | .scope => "Scope"
@@ -142,7 +145,7 @@ def InferTy.render : InferTy -> String :=
           let s := go fuel' a
           match a with
           | .con _ _ (_ :: _) | .fn _ _ | .array _ | .arena _
-          | .arenaId _ | .slotMap _ | .slotId _ | .gcArena _ | .gcId _
+          | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
           | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => s!"({s})"
           | _ => s
         n ++ " " ++ String.intercalate " " (ltParts ++ argParts)
@@ -164,7 +167,7 @@ def occursInLoop (fuel : Nat) (id : Nat) (s : Subst) (t : InferTy) : Bool :=
     | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope => false
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => occursInLoop fuel' id s e
-    | .reqSender q r | .reqReceiver q r => occursInLoop fuel' id s q || occursInLoop fuel' id s r
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => occursInLoop fuel' id s q || occursInLoop fuel' id s r
     | .tuple es => es.any (occursInLoop fuel' id s)
     | .con _ _ args => args.any (occursInLoop fuel' id s)
     | .fn ps ret => ps.any (occursInLoop fuel' id s) || occursInLoop fuel' id s ret
@@ -216,6 +219,8 @@ mutual
       | .arenaId e1, .arenaId e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .slotMap e1, .slotMap e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .slotId e1, .slotId e2 => unifyLoop fuel' rigidVars sp e1 e2 s
+      | .secondaryMap k1 v1, .secondaryMap k2 v2 =>
+        unifyListLoop fuel' rigidVars sp [(k1, k2), (v1, v2)] s
       | .gcArena e1, .gcArena e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .gcId e1, .gcId e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .sender e1, .sender e2 => unifyLoop fuel' rigidVars sp e1 e2 s
@@ -314,7 +319,8 @@ inductive BuiltinOp where
   | stringLength | stringAppend | stringFromInt | stringCompare | stringByteAt | stringFromUtf8
   | arrayLength | arrayGet | arraySet | arrayPush | arraySwap | arrayAppend
   | arenaNew | arenaAlloc | arenaGet | arenaTryGet | arenaLen | arenaIdIndex
-  | slotMapNew | slotMapInsert | slotMapGet | slotMapRemove | slotMapLen | slotMapDrain | slotIdIndex
+  | slotMapNew | slotMapInsert | slotMapGet | slotMapRemove | slotMapLen | slotMapDrain | slotIdCompare
+  | secMapNew | secMapSet | secMapGet | secMapRemove | secMapClear | secMapLen
   | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcArenaCompact
   | parJoin | parMap
   | consolePrint | consolePrintInt
@@ -469,6 +475,7 @@ private def substVars (mapping : List (Nat × InferTy)) (t : InferTy) : InferTy 
       | .arenaId e => .arenaId (go fuel' e)
       | .slotMap e => .slotMap (go fuel' e)
       | .slotId e => .slotId (go fuel' e)
+      | .secondaryMap k v => .secondaryMap (go fuel' k) (go fuel' v)
       | .gcArena e => .gcArena (go fuel' e)
       | .gcId e => .gcId (go fuel' e)
       | .sender e => .sender (go fuel' e)
@@ -522,6 +529,10 @@ def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : 
       | .string => .affine
       | .array e | .arena e | .slotMap e | .gcArena e =>
         match go fuel' visited e with
+        | .linear => .linear
+        | _ => .affine
+      | .secondaryMap _ v =>
+        match go fuel' visited v with
         | .linear => .linear
         | _ => .affine
       | .tVar id =>
@@ -668,8 +679,27 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "SlotMap", "drain" =>
     some (.slotMapDrain, { quantVars := [0, 1], linearVars := [0, 1], eqVars := []
                          , ty := .fn [.slotMap (.tVar 0), .tVar 1, .fn [.tVar 1, .tVar 0] (.tVar 1)] (.tVar 1) })
-  | "SlotId", "index" =>
-    some (.slotIdIndex, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slotId (.tVar 0)] .int })
+  | "SlotId", "compare" =>
+    some (.slotIdCompare, { quantVars := [0], linearVars := [0], eqVars := []
+                          , ty := .fn [.slotId (.tVar 0), .slotId (.tVar 0)] ordTy })
+  | "SecondaryMap", "new" =>
+    some (.secMapNew, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                      , ty := .fn [.borrow "_elid0" (.slotMap (.tVar 0))] (.secondaryMap (.tVar 0) (.tVar 1)) })
+  | "SecondaryMap", "set" =>
+    some (.secMapSet, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                      , ty := .fn [.secondaryMap (.tVar 0) (.tVar 1), .slotId (.tVar 0), .tVar 1] (.secondaryMap (.tVar 0) (.tVar 1)) })
+  | "SecondaryMap", "get" =>
+    some (.secMapGet, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                      , ty := .fn [.borrow "a" (.secondaryMap (.tVar 0) (.tVar 1)), .slotId (.tVar 0)] (.con "Maybe" [] [.borrow "a" (.tVar 1)]) })
+  | "SecondaryMap", "remove" =>
+    some (.secMapRemove, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                         , ty := .fn [.secondaryMap (.tVar 0) (.tVar 1), .slotId (.tVar 0)] (.tuple [.secondaryMap (.tVar 0) (.tVar 1), .con "Maybe" [] [.tVar 1]]) })
+  | "SecondaryMap", "clear" =>
+    some (.secMapClear, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                        , ty := .fn [.secondaryMap (.tVar 0) (.tVar 1)] (.secondaryMap (.tVar 0) (.tVar 1)) })
+  | "SecondaryMap", "len" =>
+    some (.secMapLen, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                      , ty := .fn [.borrow "_elid0" (.secondaryMap (.tVar 0) (.tVar 1))] .int })
   | "GcArena", "new" =>
     some (.gcArenaNew, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.unit] (.gcArena (.tVar 0)) })
   | "GcArena", "alloc" =>
@@ -810,7 +840,7 @@ private def collectInferOuterBorrows (t : InferTy) : List String :=
     | .con _ lts args => lts ++ args.foldl (fun a e => a ++ go e) []
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e => go e
-    | .reqSender q r | .reqReceiver q r => go q ++ go r
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => go q ++ go r
     | .tuple es => es.foldl (fun a e => a ++ go e) []
     | .fn _ _ => [] -- Nested function types have independent lifetime elision scopes
     | _ => []
@@ -905,6 +935,12 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
         return (.slotId ce, idx')
       | .con "SlotId" _ args sp =>
         throw { span := sp, message := s!"`SlotId` expects 1 type argument, got {args.length}" }
+      | .con "SecondaryMap" [] [keyT, valT] _ =>
+        let (ck, idx1) <- go fuel' elidIdx retLt? isReturnPos inScopeLts keyT
+        let (cv, idx2) <- go fuel' idx1 retLt? isReturnPos inScopeLts valT
+        return (.secondaryMap ck cv, idx2)
+      | .con "SecondaryMap" _ args sp =>
+        throw { span := sp, message := s!"`SecondaryMap` expects 2 type arguments, got {args.length}" }
       | .con "GcArena" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
         return (.gcArena ce, idx')
@@ -1130,7 +1166,7 @@ private def checkTypeSatisfiesEq (tenv : TypeEnv) (sp : Span) (s : Subst)
         throw { span := sp, message := "linear IO/concurrency capability types do not satisfy `Eq`" }
       | .borrow _ inner => go fuel' inner
       | .array elem => go fuel' elem
-      | .arena _ | .slotMap _ | .gcArena _ =>
+      | .arena _ | .slotMap _ | .secondaryMap _ _ | .gcArena _ =>
         throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Eq`" }
       | .tVar id =>
         if allowVars then return [id]
@@ -1166,9 +1202,9 @@ private def checkTypeSupportsOrd (tenv : TypeEnv) (sp : Span) (t : InferTy) : Ex
     | 0 => throw { span := sp, message := "Ord check depth exceeded" }
     | fuel' + 1 =>
       match ty with
-      | .int | .byte | .float | .bool | .char | .string | .unit => return ()
+      | .int | .byte | .float | .bool | .char | .string | .unit | .slotId _ => return ()
       | .console | .file | .scope
-      | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .gcArena _ | .gcId _
+      | .arena _ | .arenaId _ | .slotMap _ | .secondaryMap _ _ | .gcArena _ | .gcId _
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
       | .array _ | .borrow _ _ =>
         throw { span := sp, message := s!"cannot derive `Ord` for field type `{ty.render}`" }
@@ -1364,7 +1400,7 @@ private def inferToMColTy (fuel : Nat) (s : Subst) (t : InferTy) : MColTy :=
     | .borrow _ inner => inferToMColTy fuel' s inner
     | .tuple es => .tuple (es.map (inferToMColTy fuel' s))
     | .con n _ args => .nominal n (args.map (inferToMColTy fuel' s))
-    | .string | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .gcArena _ | .gcId _
+    | .string | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
     | .console | .file | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
     | .fn _ _ | .tVar _ => .other
 
@@ -1410,7 +1446,7 @@ private def substInferToMCol (paramMap : List (Nat × MColTy)) : InferTy -> MCol
   | .borrow _ inner => substInferToMCol paramMap inner
   | .tuple es => .tuple (es.map (substInferToMCol paramMap))
   | .con n _ as => .nominal n (as.map (substInferToMCol paramMap))
-  | .string | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .gcArena _ | .gcId _
+  | .string | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
   | .console | .file | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
   | .fn _ _ => .other
 
@@ -2054,6 +2090,7 @@ private def hasIoCapType (tenv : TypeEnv) (s : Subst) (ty : InferTy) : Bool :=
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => true
       | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e | .borrow _ e =>
         check fuel' visited e
+      | .secondaryMap k v => check fuel' visited k || check fuel' visited v
       | .tuple es => es.any (check fuel' visited)
       | .fn ps r => ps.any (check fuel' visited) || check fuel' visited r
       | .con n _ args =>
@@ -2187,7 +2224,7 @@ private def collectFreeTyVars (fuel : Nat) (s : Subst) (t : InferTy) (acc : List
     | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope => acc
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => collectFreeTyVars fuel' s e acc
-    | .reqSender q r | .reqReceiver q r =>
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
       let a1 := collectFreeTyVars fuel' s q acc
       collectFreeTyVars fuel' s r a1
     | .tuple es => es.foldl (fun a e => collectFreeTyVars fuel' s e a) acc
@@ -2205,7 +2242,7 @@ private def tyHasBorrowAny (fuel : Nat) (s : Subst) (t : InferTy) : Bool :=
     | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => false
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e => tyHasBorrowAny fuel' s e
-    | .reqSender q r | .reqReceiver q r => tyHasBorrowAny fuel' s q || tyHasBorrowAny fuel' s r
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => tyHasBorrowAny fuel' s q || tyHasBorrowAny fuel' s r
     | .tuple es => es.any (tyHasBorrowAny fuel' s)
     | .con _ lts args => !lts.isEmpty || args.any (tyHasBorrowAny fuel' s)
     | .fn ps r => ps.any (tyHasBorrowAny fuel' s) || tyHasBorrowAny fuel' s r
@@ -2220,7 +2257,7 @@ private def hasHigherRankedBorrowTy (fuel : Nat) (s : Subst) (t : InferTy) : Boo
     | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => false
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => hasHigherRankedBorrowTy fuel' s e
-    | .reqSender q r | .reqReceiver q r =>
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
       hasHigherRankedBorrowTy fuel' s q || hasHigherRankedBorrowTy fuel' s r
     | .tuple es => es.any (hasHigherRankedBorrowTy fuel' s)
     | .con _ _ args => args.any (hasHigherRankedBorrowTy fuel' s)
@@ -2236,6 +2273,7 @@ private def setOuterBorrowLtsConst (fuel : Nat) (ltName : String) (t : InferTy) 
     | .arenaId e => .arenaId (setOuterBorrowLtsConst fuel' ltName e)
     | .slotMap e => .slotMap (setOuterBorrowLtsConst fuel' ltName e)
     | .slotId e => .slotId (setOuterBorrowLtsConst fuel' ltName e)
+    | .secondaryMap k v => .secondaryMap (setOuterBorrowLtsConst fuel' ltName k) (setOuterBorrowLtsConst fuel' ltName v)
     | .gcArena e => .gcArena (setOuterBorrowLtsConst fuel' ltName e)
     | .gcId e => .gcId (setOuterBorrowLtsConst fuel' ltName e)
     | .sender e => .sender (setOuterBorrowLtsConst fuel' ltName e)
@@ -2274,6 +2312,10 @@ private def setOuterBorrowLtsFresh (fuel : Nat) (nextIdx : Nat) (t : InferTy) : 
     | .slotId e =>
       let (e', idx') := setOuterBorrowLtsFresh fuel' nextIdx e
       (.slotId e', idx')
+    | .secondaryMap k v =>
+      let (k', idx1) := setOuterBorrowLtsFresh fuel' nextIdx k
+      let (v', idx2) := setOuterBorrowLtsFresh fuel' idx1 v
+      (.secondaryMap k' v', idx2)
     | .gcArena e =>
       let (e', idx') := setOuterBorrowLtsFresh fuel' nextIdx e
       (.gcArena e', idx')
@@ -2775,7 +2817,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
   let builtinModNames :=
     ["Int", "Byte", "Float", "Bool", "Char", "String", "Array",
-     "Arena", "ArenaId", "SlotMap", "SlotId", "GcArena", "GcId",
+     "Arena", "ArenaId", "SlotMap", "SlotId", "SecondaryMap", "GcArena", "GcId",
      "Par", "Task", "Channel", "Oneshot", "ReqChannel",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
      "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result"]
@@ -2858,7 +2900,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   -- 3. Register local type names (placeholders first for recursive/mutually recursive types).
   let builtinTypeNames :=
     ["Int", "Byte", "Float", "Bool", "Char", "String", "Array",
-     "Arena", "ArenaId", "SlotMap", "SlotId", "GcArena", "GcId",
+     "Arena", "ArenaId", "SlotMap", "SlotId", "SecondaryMap", "GcArena", "GcId",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
      "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result"]
   let mut localTypeMap : List (String × String) := []
@@ -2988,7 +3030,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           some (acc ++ ds)) [n]
       | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => collectTyCons fuel' e
-      | .reqSender q r | .reqReceiver q r => do
+      | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
         let dq <- collectTyCons fuel' q
         let dr <- collectTyCons fuel' r
         some (dq ++ dr)
@@ -3045,7 +3087,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       | .con _ _ args => args.any (mentionsVar fuel' tv)
       | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => mentionsVar fuel' tv e
-      | .reqSender q r | .reqReceiver q r => mentionsVar fuel' tv q || mentionsVar fuel' tv r
+      | .reqSender q r | .reqReceiver q r | .secondaryMap q r => mentionsVar fuel' tv q || mentionsVar fuel' tv r
       | .tuple es => es.any (mentionsVar fuel' tv)
       | .fn ps r => ps.any (mentionsVar fuel' tv) || mentionsVar fuel' tv r
       | _ => false
@@ -3072,7 +3114,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
               else checkVarInTy cf' tv m r
             | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
             | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => checkVarInTy cf' tv m e
-            | .reqSender q r | .reqReceiver q r =>
+            | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
               let (ok1, d1, m1) := checkVarInTy cf' tv m q
               if !ok1 then (false, d1, m1)
               else
@@ -3133,7 +3175,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         | .con n _ args => canReach n root || args.any (mentionsScc fuel')
         | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
         | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => mentionsScc fuel' e
-        | .reqSender q r | .reqReceiver q r => mentionsScc fuel' q || mentionsScc fuel' r
+        | .reqSender q r | .reqReceiver q r | .secondaryMap q r => mentionsScc fuel' q || mentionsScc fuel' r
         | .tuple es => es.any (mentionsScc fuel')
         | .fn ps r => ps.any (mentionsScc fuel') || mentionsScc fuel' r
         | _ => false
@@ -3148,7 +3190,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           else checkPos fuel' memo r
         | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
         | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => checkPos fuel' memo e
-        | .reqSender q r | .reqReceiver q r =>
+        | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
           let (ok1, m1) := checkPos fuel' memo q
           if !ok1 then (false, m1) else checkPos fuel' m1 r
         | .tuple es =>

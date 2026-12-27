@@ -87,7 +87,7 @@ private def extractBorrowLifetimesChecked (fuel : Nat) (file : String) (sp : Spa
         .ok (acc ++ (<- extractBorrowLifetimesChecked fuel' file sp s e))) []
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e => extractBorrowLifetimesChecked fuel' file sp s e
-    | .reqSender q r | .reqReceiver q r => do
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
       let lq <- extractBorrowLifetimesChecked fuel' file sp s q
       let lr <- extractBorrowLifetimesChecked fuel' file sp s r
       .ok (lq ++ lr)
@@ -115,6 +115,7 @@ private def instFieldTyChecked (file : String) (sp : Span) (mapping : List (Nat 
       | .arenaId e => .ok (.arenaId (<- go f' e))
       | .slotMap e => .ok (.slotMap (<- go f' e))
       | .slotId e => .ok (.slotId (<- go f' e))
+      | .secondaryMap k v => .ok (.secondaryMap (<- go f' k) (<- go f' v))
       | .gcArena e => .ok (.gcArena (<- go f' e))
       | .gcId e => .ok (.gcId (<- go f' e))
       | .sender e => .ok (.sender (<- go f' e))
@@ -148,6 +149,7 @@ private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
     | .reqSender q r | .reqReceiver q r => do
       let bq <- tyCanCarryBorrowChecked fuel' file sp tenv visited s q
       if bq then .ok true else tyCanCarryBorrowChecked fuel' file sp tenv visited s r
+    | .secondaryMap _ v => tyCanCarryBorrowChecked fuel' file sp tenv visited s v
     | .tuple es =>
       es.foldlM (fun acc e =>
         if acc then .ok true else tyCanCarryBorrowChecked fuel' file sp tenv visited s e) false
@@ -196,7 +198,7 @@ private def tyContainsScope (fuel : Nat) (file : String) (sp : Span)
     | .borrow _ inner | .array inner | .arena inner | .slotMap inner | .gcArena inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
       tyContainsScope fuel' file sp tenv visited s inner
-    | .reqSender q r | .reqReceiver q r =>
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
       tyContainsScope fuel' file sp tenv visited s q || tyContainsScope fuel' file sp tenv visited s r
     | .tuple es => es.any (tyContainsScope fuel' file sp tenv visited s)
     | .fn ps r => ps.any (tyContainsScope fuel' file sp tenv visited s) || tyContainsScope fuel' file sp tenv visited s r
@@ -243,7 +245,7 @@ private def extractBorrowLifetimesRawChecked (fuel : Nat) (file : String) (sp : 
         .ok (acc ++ (<- extractBorrowLifetimesRawChecked fuel' file sp e))) []
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e => extractBorrowLifetimesRawChecked fuel' file sp e
-    | .reqSender q r | .reqReceiver q r => do
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
       let lq <- extractBorrowLifetimesRawChecked fuel' file sp q
       let lr <- extractBorrowLifetimesRawChecked fuel' file sp r
       .ok (lq ++ lr)
@@ -266,7 +268,7 @@ private def extractTVarsRawChecked (fuel : Nat) (file : String) (sp : Span)
     | .slotMap inner | .slotId inner | .gcArena inner | .gcId inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
       extractTVarsRawChecked fuel' file sp inner
-    | .reqSender q r | .reqReceiver q r => do
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
       let lq <- extractTVarsRawChecked fuel' file sp q
       let lr <- extractTVarsRawChecked fuel' file sp r
       .ok (lq ++ lr)
@@ -292,7 +294,7 @@ private def tyContainsRawFnChecked (fuel : Nat) (file : String) (sp : Span)
     | .borrow _ inner | .array inner | .arena inner | .slotMap inner | .gcArena inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
       tyContainsRawFnChecked fuel' file sp tenv visited inner
-    | .reqSender q r | .reqReceiver q r => do
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
       if <- tyContainsRawFnChecked fuel' file sp tenv visited q then .ok true
       else tyContainsRawFnChecked fuel' file sp tenv visited r
     | .tuple es =>
@@ -333,7 +335,7 @@ private def tyContainsFnOrVar (fuel : Nat) (file : String) (sp : Span)
     | .borrow _ inner | .array inner | .arena inner | .slotMap inner | .gcArena inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
       tyContainsFnOrVar fuel' file sp tenv visited s inner
-    | .reqSender q r | .reqReceiver q r =>
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
       tyContainsFnOrVar fuel' file sp tenv visited s q || tyContainsFnOrVar fuel' file sp tenv visited s r
     | .tuple es => es.any (tyContainsFnOrVar fuel' file sp tenv visited s)
     | .con n _ args =>
@@ -1153,6 +1155,7 @@ private inductive RTy where
   | array (elem : RTy)
   | arena (elem : RTy)
   | slotMap (elem : RTy)
+  | secondaryMap (keyElem : RTy) (valElem : RTy)
   | gcArena (elem : RTy)
   | sender (elem : RTy)
   | receiver (elem : RTy)
@@ -1239,7 +1242,7 @@ mutual
       | .borrow _ e | .array e | .arena e | .slotMap e | .gcArena e
       | .sender e | .receiver e | .reply e | .awaiter e =>
         collectTyFnSubsets fuel' ctx sp visited formalLts e
-      | .reqSender q r | .reqReceiver q r => do
+      | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
         let sq <- collectTyFnSubsets fuel' ctx sp visited formalLts q
         let sr <- collectTyFnSubsets fuel' ctx sp visited formalLts r
         .ok (mergeUniqueNatSets sq sr)
@@ -1292,6 +1295,8 @@ private def tyContainsMonoChannel (fuel : Nat) (ctx : OwnCtx) (sp : Span)
     | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => .ok true
     | .borrow _ e | .array e | .arena e | .slotMap e | .gcArena e =>
       tyContainsMonoChannel fuel' ctx sp visited e
+    | .secondaryMap _ v =>
+      tyContainsMonoChannel fuel' ctx sp visited v
     | .tuple es =>
       es.foldlM (fun acc e => if acc then .ok true else tyContainsMonoChannel fuel' ctx sp visited e) false
     | .con subName _ subArgs => do
@@ -1343,6 +1348,7 @@ private def freshRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (ty : InferTy) : Re
     | .array e => pure (.array (<- freshRTy fuel' ctx sp e))
     | .arena e => pure (.arena (<- freshRTy fuel' ctx sp e))
     | .slotMap e => pure (.slotMap (<- freshRTy fuel' ctx sp e))
+    | .secondaryMap k v => pure (.secondaryMap (<- freshRTy fuel' ctx sp k) (<- freshRTy fuel' ctx sp v))
     | .gcArena e => pure (.gcArena (<- freshRTy fuel' ctx sp e))
     | .sender e => pure (.sender (<- freshRTy fuel' ctx sp e))
     | .receiver e => pure (.receiver (<- freshRTy fuel' ctx sp e))
@@ -1392,6 +1398,9 @@ private def namedRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
     | .array e => pure (.array (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
     | .arena e => pure (.arena (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
     | .slotMap e => pure (.slotMap (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
+    | .secondaryMap k v =>
+      pure (.secondaryMap (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam k)
+                          (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam v))
     | .gcArena e => pure (.gcArena (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
     | .sender e => pure (.sender (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e))
     | .receiver e => pure (.receiver (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e))
@@ -1457,6 +1466,8 @@ private def collectRegionsAtPolarity (fuel : Nat) (file : String) (sp : Span)
       .ok (if pos then r :: rest else rest)
     | .array e | .arena e | .slotMap e | .gcArena e =>
       collectRegionsAtPolarity fuel' file sp pos e
+    | .secondaryMap _ v =>
+      collectRegionsAtPolarity fuel' file sp pos v
     | .sender e | .receiver e | .reply e | .awaiter e =>
       collectRegionsAtPolarity fuel' file sp true e
     | .reqSender q r | .reqReceiver q r => do
@@ -1490,6 +1501,9 @@ private def addSubFlow (fuel : Nat) (ctx : OwnCtx) (sp : Span) (src dst : RTy) :
     | .array e1, .array e2 | .arena e1, .arena e2
     | .slotMap e1, .slotMap e2 | .gcArena e1, .gcArena e2 =>
       addSubFlow fuel' ctx sp e1 e2
+    | .secondaryMap k1 v1, .secondaryMap k2 v2 =>
+      addSubFlow fuel' ctx sp k1 k2
+      addSubFlow fuel' ctx sp v1 v2
     | .sender e1, .sender e2 | .receiver e1, .receiver e2
     | .reply e1, .reply e2 | .awaiter e1, .awaiter e2 =>
       addSubFlow fuel' ctx sp e1 e2
@@ -1556,6 +1570,9 @@ private def instFieldRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
     | .array e => pure (.array (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps e))
     | .arena e => pure (.arena (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps e))
     | .slotMap e => pure (.slotMap (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps e))
+    | .secondaryMap k v =>
+      pure (.secondaryMap (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps k)
+                          (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps v))
     | .gcArena e => pure (.gcArena (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps e))
     | .sender e => pure (.sender (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps e))
     | .receiver e => pure (.receiver (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps e))
@@ -1642,6 +1659,10 @@ private def instCallRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (rawTy : InferTy
         let (er, l1) <- go f' isOut e loc; pure (.arena er, l1)
       | .slotMap e =>
         let (er, l1) <- go f' isOut e loc; pure (.slotMap er, l1)
+      | .secondaryMap k v =>
+        let (kr, l1) <- go f' isOut k loc
+        let (vr, l2) <- go f' isOut v l1
+        pure (.secondaryMap kr vr, l2)
       | .gcArena e =>
         let (er, l1) <- go f' isOut e loc; pure (.gcArena er, l1)
       | .sender e =>

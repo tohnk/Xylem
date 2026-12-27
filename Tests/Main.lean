@@ -1905,6 +1905,32 @@ private def testRejections : IO Unit := do
      "      r = &sm\n" ++
      "  in SlotMap.drain sm 0 (\\acc x -> acc + x + SlotMap.len r)\n")
     "while borrow"
+  assertReject "stage2_slotid_index_removed_opaque"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (_sm, id) = SlotMap.insert (SlotMap.new ()) 42\n" ++
+     "  in SlotId.index id\n")
+    "unknown qualified identifier `SlotId.index`"
+  assertReject "stage2_secmap_key_type_mismatch_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (sm1, _id1) = SlotMap.insert (SlotMap.new ()) 42\n" ++
+     "      (_sm2, id2) = SlotMap.insert (SlotMap.new ()) \"hi\"\n" ++
+     "      sec = SecondaryMap.new &sm1\n" ++
+     "  in case SecondaryMap.get &sec id2 of\n" ++
+     "    Just n -> n + 0\n" ++
+     "    Nothing -> 0\n")
+    "type mismatch"
+  assertReject "stage2_secmap_linear_value_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (sm, id) = SlotMap.insert (SlotMap.new ()) 1\n" ++
+     "      (tx, rx) = Channel.new ()\n" ++
+     "      sec = SecondaryMap.set (SecondaryMap.new &sm) id tx\n" ++
+     "      _ = SecondaryMap.len &sec\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in c\n")
+    "cannot pass linear type"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -2777,9 +2803,24 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      remLen = case rem0 of\n" ++
      "        Just s -> String.length &s\n" ++
      "        Nothing -> -100\n" ++
-     "      -- Reinsert reuses slot 0 with bumped generation (ABA protection!)\n" ++
+     "      -- Reinsert reuses slot 0 with bumped generation (ABA protection + SlotId.compare ordering!)\n" ++
      "      (sm, id0New) = SlotMap.insert sm \"reused_slot\"\n" ++
-     "      abaIdxOk = (SlotId.index id0 == SlotId.index id0New) && (id0 != id0New)\n" ++
+     "      cmpLt1 = case SlotId.compare id0 id0New of\n" ++
+     "        LT -> True\n" ++
+     "        _ -> False\n" ++
+     "      cmpLt2 = case SlotId.compare id0New id1 of\n" ++
+     "        LT -> True\n" ++
+     "        _ -> False\n" ++
+     "      cmpEq = case SlotId.compare id0 id0 of\n" ++
+     "        EQ -> True\n" ++
+     "        _ -> False\n" ++
+     "      cmpGt = case SlotId.compare id1 id0New of\n" ++
+     "        GT -> True\n" ++
+     "        _ -> False\n" ++
+     "      cmpOther = case SlotId.compare id1 idOther of\n" ++
+     "        LT -> True\n" ++
+     "        _ -> False\n" ++
+     "      abaIdxOk = (id0 != id0New) && cmpLt1 && cmpLt2 && cmpEq && cmpGt && cmpOther\n" ++
      "      staleGet = case SlotMap.get &sm id0 of\n" ++
      "        Just _ -> -200\n" ++
      "        Nothing -> 10\n" ++
@@ -2822,6 +2863,86 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "  in weighted * 10 + emptyRes\n")
     -- weighted = (0*10 + 5)*10 + 3 = 53; 53*10 + 7 = 537
     (.ok (.int 537))
+
+  runDifferentialCase tc "stage2_secondary_map_aba_clear_copy_strings"
+    ("pure module Stage2SecMap exposing (Entry(..), main)\n\n" ++
+     "record Entry = { id : SlotId String, rank : Int } deriving (Ord)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) \"node0\"\n" ++
+     "      (sm, id1) = SlotMap.insert sm \"node1\"\n" ++
+     "      (_sm2, idOther) = SlotMap.insert (SlotMap.new ()) \"other\"\n" ++
+     "      sec = SecondaryMap.new &sm\n" ++
+     "      sec = SecondaryMap.set sec id0 \"alpha\"\n" ++
+     "      sec = SecondaryMap.set sec id1 \"beta\"\n" ++
+     "      -- Overwriting an occupied slot drops old String cleanly\n" ++
+     "      sec = SecondaryMap.set sec id0 \"alpha_v2\"\n" ++
+     "      -- Remove id0 from primary SlotMap (forgetting to clean sec!) and reuse slot 0\n" ++
+     "      (sm, _old0) = SlotMap.remove sm id0\n" ++
+     "      (_sm, id0New) = SlotMap.insert sm \"node0_new\"\n" ++
+     "      -- Stale side-table check: new entity in recycled slot 0 must NOT inherit old mark!\n" ++
+     "      abaMiss = case SecondaryMap.get &sec id0New of\n" ++
+     "        Just _ -> -100\n" ++
+     "        Nothing -> 10\n" ++
+     "      wrongMapMiss = case SecondaryMap.get &sec idOther of\n" ++
+     "        Just _ -> -200\n" ++
+     "        Nothing -> 20\n" ++
+     "      -- Writing id0New supersedes old slot 0 cleanly (drops \"alpha_v2\")\n" ++
+     "      sec = SecondaryMap.set sec id0New \"fresh\"\n" ++
+     "      oldAfterSupersede = case SecondaryMap.get &sec id0 of\n" ++
+     "        Just _ -> -300\n" ++
+     "        Nothing -> 30\n" ++
+     "      freshHit = case SecondaryMap.get &sec id0New of\n" ++
+     "        Just s -> String.length s\n" ++
+     "        Nothing -> -400\n" ++
+     "      secCopy = copy sec\n" ++
+     "      copyHit = case SecondaryMap.get &secCopy id1 of\n" ++
+     "        Just s -> String.length s\n" ++
+     "        Nothing -> -500\n" ++
+     "      (sec, rem1) = SecondaryMap.remove sec id1\n" ++
+     "      rem1Len = case rem1 of\n" ++
+     "        Just s -> String.length &s\n" ++
+     "        Nothing -> -600\n" ++
+     "      lenAfterRem = SecondaryMap.len &sec\n" ++
+     "      sec = SecondaryMap.clear sec\n" ++
+     "      lenAfterClr = SecondaryMap.len &sec\n" ++
+     "      sec = SecondaryMap.set sec id0New \"pass2!\"\n" ++
+     "      pass2Hit = case SecondaryMap.get &sec id0New of\n" ++
+     "        Just s -> String.length s\n" ++
+     "        Nothing -> -700\n" ++
+     "      -- Also test `deriving (Ord)` on records holding `SlotId`\n" ++
+     "      eA = Entry { id = id0, rank = 1 }\n" ++
+     "      eB = Entry { id = id0New, rank = 1 }\n" ++
+     "      ordOk = case Entry.compare &eA &eB of\n" ++
+     "        LT -> 1\n" ++
+     "        _ -> -800\n" ++
+     "  in abaMiss + wrongMapMiss + oldAfterSupersede + freshHit + copyHit + rem1Len + lenAfterRem + lenAfterClr + pass2Hit + ordOk\n")
+    -- 10 + 20 + 30 + 5 + 4 + 4 + 1 + 0 + 6 + 1 = 81
+    (.ok (.int 81))
+
+  runDifferentialCase tc "trap_secmap_wrong_map_set"
+    ("pure module TrapSecWrongMap exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (sm1, _id1) = SlotMap.insert (SlotMap.new ()) 1\n" ++
+     "      (_sm2, id2) = SlotMap.insert (SlotMap.new ()) 2\n" ++
+     "      sec = SecondaryMap.new &sm1\n" ++
+     "      sec = SecondaryMap.set sec id2 \"wrong_map\"\n" ++
+     "  in SecondaryMap.len &sec\n")
+    (.trap .invalidHandle)
+
+  runDifferentialCase tc "trap_secmap_stale_gen_set"
+    ("pure module TrapSecStaleGen exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) 1\n" ++
+     "      sec = SecondaryMap.new &sm\n" ++
+     "      (sm, _r) = SlotMap.remove sm id0\n" ++
+     "      (_sm, id0New) = SlotMap.insert sm 2\n" ++
+     "      sec = SecondaryMap.set sec id0New \"new\"\n" ++
+     "      sec = SecondaryMap.set sec id0 \"stale\"\n" ++
+     "  in SecondaryMap.len &sec\n")
+    (.trap .invalidHandle)
 
   runDifferentialCase tc "stage2_gcarena_cyclic_graph_and_compaction"
     ("pure module Stage2GcArena exposing (main)\n\n" ++
@@ -3272,6 +3393,12 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      (pool, _id1) = SlotMap.insert (SlotMap.new ()) f1\n" ++
     "      (pool, id2) = SlotMap.insert pool f2\n" ++
     "      (pool, id3) = SlotMap.insert pool f3\n" ++
+    "      -- Attach an affine `SecondaryMap File String` side table to the linear `SlotMap File`!\n" ++
+    "      labels = SecondaryMap.new &pool\n" ++
+    "      labels = SecondaryMap.set labels id3 \"file_three\"\n" ++
+    "      label3Len = case SecondaryMap.get &labels id3 of\n" ++
+    "        Just lbl -> String.length lbl\n" ++
+    "        Nothing -> -1\n" ++
     "      hasId3 = case SlotMap.get &pool id3 of\n" ++
     "        Just _ref -> 1\n" ++
     "        Nothing -> 0\n" ++
@@ -3309,14 +3436,15 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      (rx, totalChars) = drainAllRecv rx 0\n" ++
     "      _ = Channel.closeReceiver rx\n" ++
     "      c = Console.printInt c hasId3\n" ++
+    "      c = Console.printInt c label3Len\n" ++
     "      c = Console.printInt c removedOk\n" ++
     "      c = Console.printInt c remLen\n" ++
     "      c = Console.printInt c sentPooled\n" ++
     "  in Console.printInt c totalChars\n"
-  -- 2 "closed" lines + hasId3=1, removedOk=1, remLen=2, sentPooled=2, totalChars=7+6+6=19
+  -- 2 "closed" lines + hasId3=1, label3Len=10, removedOk=1, remLen=2, sentPooled=2, totalChars=7+6+6=19
   runNativeCase tc "stage2_shell_linear_slotmap_files_and_senders_pool"
     [("LinearSlotMapPool.xy", linearPoolSrc)] []
-    "closed\nclosed\n1\n1\n2\n2\n19\n"
+    "closed\nclosed\n1\n10\n1\n2\n2\n19\n"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
@@ -4051,5 +4179,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-3 tests passed (unit + zero-cost/in-place IR checks + 176 rejection + 70+ HOL/Isar verification & soundness regression + 69 differential + 6 native shell/FFI/concurrency + 2 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-3 tests passed (unit + zero-cost/in-place IR checks + 179 rejection + 70+ HOL/Isar verification & soundness regression + 72 differential + 6 native shell/FFI/concurrency + 2 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

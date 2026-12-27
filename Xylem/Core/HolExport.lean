@@ -49,7 +49,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .intQuot | .intRem
   | .stringByteAt
   | .arrayGet | .arraySet | .arraySwap
-  | .arenaGet | .gcArenaGet | .gcArenaSet | .gcArenaCompact => true
+  | .arenaGet | .secMapSet | .gcArenaGet | .gcArenaSet | .gcArenaCompact => true
   | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare
   | .byteFromInt | .byteToInt | .byteCompare
   | .charFromInt | .charToInt | .charCompare
@@ -57,7 +57,8 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .stringLength | .stringAppend | .stringFromInt | .stringCompare | .stringFromUtf8
   | .arrayLength | .arrayPush | .arrayAppend
   | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex
-  | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdIndex
+  | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
+  | .secMapNew | .secMapGet | .secMapRemove | .secMapClear | .secMapLen
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex
   | .parJoin | .parMap
   | .consolePrint | .consolePrintInt
@@ -74,7 +75,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .stringLength | .stringFromInt | .stringFromUtf8
   | .arrayLength
   | .arenaNew | .arenaLen | .arenaIdIndex
-  | .slotMapNew | .slotMapLen | .slotIdIndex
+  | .slotMapNew | .slotMapLen | .secMapNew | .secMapClear | .secMapLen
   | .gcArenaNew | .gcArenaLen | .gcIdIndex
   | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
   | .taskScope
@@ -88,12 +89,12 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .stringAppend | .stringCompare | .stringByteAt
   | .arrayGet | .arrayPush | .arrayAppend
   | .arenaAlloc | .arenaGet | .arenaTryGet
-  | .slotMapInsert | .slotMapGet | .slotMapRemove
+  | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotIdCompare | .secMapGet | .secMapRemove
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet
   | .parJoin | .parMap
   | .consolePrint | .consolePrintInt | .fileWrite
   | .chanSend | .oneshotSend | .reqChanCall => 2
-  | .arraySet | .arraySwap | .slotMapDrain | .gcArenaSet | .taskSpawn => 3
+  | .arraySet | .arraySwap | .slotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
   | .gcArenaCompact => 4
 
 def stripCanonPrefix (canon : String) : String :=
@@ -154,7 +155,13 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .slotMapRemove => "SlotMap.remove"
   | .slotMapLen => "SlotMap.len"
   | .slotMapDrain => "SlotMap.drain"
-  | .slotIdIndex => "SlotId.index"
+  | .slotIdCompare => "SlotId.compare"
+  | .secMapNew => "SecondaryMap.new"
+  | .secMapSet => "SecondaryMap.set"
+  | .secMapGet => "SecondaryMap.get"
+  | .secMapRemove => "SecondaryMap.remove"
+  | .secMapClear => "SecondaryMap.clear"
+  | .secMapLen => "SecondaryMap.len"
   | .gcArenaNew => "GcArena.new"
   | .gcArenaAlloc => "GcArena.alloc"
   | .gcArenaGet => "GcArena.get"
@@ -216,6 +223,7 @@ def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
     | .arenaId e => do .ok (.adt "ArenaId" [<- inferTyToHol fuel' s e])
     | .slotMap e => do .ok (.adt "SlotMap" [<- inferTyToHol fuel' s e])
     | .slotId e => do .ok (.adt "SlotId" [<- inferTyToHol fuel' s e])
+    | .secondaryMap k v => do .ok (.adt "SecondaryMap" [<- inferTyToHol fuel' s k, <- inferTyToHol fuel' s v])
     | .gcArena e => do .ok (.adt "GcArena" [<- inferTyToHol fuel' s e])
     | .gcId e => do .ok (.adt "GcId" [<- inferTyToHol fuel' s e])
     | .sender e => do .ok (.adt "Sender" [<- inferTyToHol fuel' s e])

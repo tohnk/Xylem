@@ -249,7 +249,7 @@ theorem ensureBorrowed_preserves_eval (a : Atom) (st : MonoState)
     dsimp only
     exact ⟨b + 1, hK env a ha (EnvEquiv.refl _ _), env, ha, EnvEquiv.refl _ _⟩
   | int | byte | float | bool | char | string | unit | console | file
-  | array _ | arena _ | arenaId _ | slotMap _ | slotId _ | gcArena _ | gcId _
+  | array _ | arena _ | arenaId _ | slotMap _ | slotId _ | secondaryMap _ _ | gcArena _ | gcId _
   | scope | sender _ | receiver _ | reply _ | awaiter _ | reqSender _ _ | reqReceiver _ _
   | tuple _ | adt _ | record _ | fn _ _ =>
     dsimp only [freshName]

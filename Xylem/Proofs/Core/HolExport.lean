@@ -380,6 +380,7 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .arrayAppend => some .arrayAppend
   | .arenaAlloc => some .arenaAlloc
   | .arenaGet => some .arenaGet
+  | .slotIdCompare => some .slotIdCompare
   | _ => none
 
 /-- Machine 64-bit container-length bound matching `runtime/xylem_rt.c:151,453`:
@@ -392,6 +393,7 @@ def ValFitsI64Len : Val -> Prop
   | .arena _ es => es.length ≤ i64Max.toNat
   | .gcArena _ es => es.length ≤ i64Max.toNat
   | .slotMap _ slots _ liveLen => slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat
+  | .secondaryMap _ slots liveLen => slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat
   | _ => True
 
 /-- **Non-Vacuity Witness (`REG-S1A-4`):** Proves `ValFitsI64Len` is inhabited by realistic

@@ -48,6 +48,7 @@ def mangleTy : Ty -> String :=
       | .arenaId e => "Aid_" ++ go fuel' e ++ "_E"
       | .slotMap e => "Smp_" ++ go fuel' e ++ "_E"
       | .slotId e => "Sid_" ++ go fuel' e ++ "_E"
+      | .secondaryMap k v => "Sec_" ++ go fuel' k ++ "_" ++ go fuel' v ++ "_E"
       | .gcArena e => "Gca_" ++ go fuel' e ++ "_E"
       | .gcId e => "Gid_" ++ go fuel' e ++ "_E"
       | .scope => "Scope"
@@ -131,7 +132,7 @@ def tyMentionsAdt (target : String) : Ty -> Bool :=
       | .tuple es => es.any (go fuel')
       | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow e => go fuel' e
-      | .reqSender q r | .reqReceiver q r => go fuel' q || go fuel' r
+      | .reqSender q r | .reqReceiver q r | .secondaryMap q r => go fuel' q || go fuel' r
       | .fn ps r => ps.any (go fuel') || go fuel' r
       | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope | .record _ => false
   go 48
@@ -166,7 +167,7 @@ def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
       | .arenaId _ | .slotId _ | .gcId _ => return ()
       | .borrow inner => go fuel' visited inner
       | .array elem => go fuel' visited elem
-      | .arena _ | .slotMap _ | .gcArena _ =>
+      | .arena _ | .slotMap _ | .secondaryMap _ _ | .gcArena _ =>
         throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Eq`" }
       | .console | .file | .scope
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ =>
@@ -256,6 +257,10 @@ def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     | .slotId e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.slotId ce, s')
+    | .secondaryMap k v =>
+      let (ck, s1) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp k st useSubst
+      let (cv, s2) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp v s1 useSubst
+      return (.secondaryMap ck cv, s2)
     | .gcArena e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.gcArena ce, s')
@@ -405,7 +410,7 @@ private def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       let ((bR, wR), st2) := ensureBorrowed rhs st1
       return (wL (wR (.binary .eqString bL bR .bool)), st2)
     | .console | .file | .scope
-    | .arena _ | .slotMap _ | .gcArena _
+    | .arena _ | .slotMap _ | .secondaryMap _ _ | .gcArena _
     | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
     | .fn _ _ =>
       throw { span := sp, message := s!"type `{ty.render}` does not satisfy `Eq`" }
@@ -622,8 +627,9 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       let ((bL, wL), st1) := ensureBorrowed lhs st0
       let ((bR, wR), st2) := ensureBorrowed rhs st1
       return (wL (wR (.binary .stringCompare bL bR ordTy)), st2)
+    | .slotId _ => return (.binary .slotIdCompare lhs rhs ordTy, st0)
     | .console | .file | .scope | .array _
-    | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .gcArena _ | .gcId _
+    | .arena _ | .arenaId _ | .slotMap _ | .secondaryMap _ _ | .gcArena _ | .gcId _
     | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
     | .fn _ _ =>
       throw { span := sp, message := s!"cannot compare `{ty.render}` values with `Ord`" }
@@ -995,9 +1001,28 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .slotMapDrain =>
     match args with | [sm, init, fn] => return (.primCall .slotMapDrain [sm, init, fn] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for SlotMap.drain" }
-  | .slotIdIndex =>
-    match args with | [id] => return (.unary .slotIdIndex id .int, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for SlotId.index" }
+  | .slotIdCompare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary .slotIdCompare a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for SlotId.compare" }
+  | .secMapNew =>
+    match args with | [sm] => return (.unary .secMapNew sm retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SecondaryMap.new" }
+  | .secMapSet =>
+    match args with | [sec, id, v] => return (.primCall .secMapSet [sec, id, v] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SecondaryMap.set" }
+  | .secMapGet =>
+    match args with | [sec, id] => return (.primCall .secMapGet [sec, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SecondaryMap.get" }
+  | .secMapRemove =>
+    match args with | [sec, id] => return (.primCall .secMapRemove [sec, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SecondaryMap.remove" }
+  | .secMapClear =>
+    match args with | [sec] => return (.unary .secMapClear sec retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SecondaryMap.clear" }
+  | .secMapLen =>
+    match args with | [sec] => return (.unary .secMapLen sec .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SecondaryMap.len" }
   | .gcArenaNew =>
     let siteUid := Int.ofNat (curSt.nextTemp + 1)
     let st' := { curSt with nextTemp := curSt.nextTemp + 1 }

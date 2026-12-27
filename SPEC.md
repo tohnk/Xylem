@@ -23,11 +23,11 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - **Operators & fixed precedence.** No user-defined operators, no `infixl`/`infixr` fixity declarations, no operator sections (`(+ 1)`), and no `++` concatenation operator (use named `String.append` / `Array.append` so heap allocations stay explicit). From tightest to loosest:
   1. Tight prefix `&` (`&x`, `&u.name`, `&(expr)`) and record field access (`u.name`)
   2. Function application (`f x y`) and `copy x` *(negative arguments use parens `f (-1)` to avoid ambiguity with subtraction `f - 1`)*
-  3. Unary `-` *(prefix `Int` negation)*
-  4. `*`, `/`, `%` *(left-associative, Euclidean `Int`)*
-  5. `+`, `-` *(left-associative, `Int`)*
+  3. Unary `-` *(prefix negation on signed primitive numerics `Int`/`Int32`/`Float`/`Float32` and SIMD vectors `Vec2`/`Vec3`/`Vec4`)*
+  4. `*`, `/`, `%` *(left-associative: `*`/`/` on primitive numerics & SIMD vectors; `%` on integer types only; Euclidean on signed integers)*
+  5. `+`, `-` *(left-associative: primitive numerics & SIMD vectors)*
   6. `|>` *(left-associative, syntactic data-first pipe — tighter than comparisons so `xs |> Array.length == 0` works directly in guards)*
-  7. `==`, `!=` *(built-in `Eq`)* and `<`, `<=`, `>`, `>=` *(`Int`)* — **non-associative** (`a == b == c` is a syntax error)
+  7. `==`, `!=` *(built-in `Eq`)* and `<`, `<=`, `>`, `>=` *(scalar primitive numerics)* — **non-associative** (`a == b == c` is a syntax error)
   8. `&&` *(right-associative, short-circuiting `Bool`)*
   9. `||` *(right-associative, short-circuiting `Bool`)*
   - Boolean negation is prefix `not` (`not flag`). Short-circuiting `&&` / `||` expose the left-hand condition as an assumption when checking Layer 1 (`core`) VCs on the right-hand side.
@@ -52,7 +52,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   import Core.Array as Arr                -- aliased as Arr.map
   import Core.Parser exposing (Token(..)) -- brings Token, Ident, Eof into scope
   ```
-- **Automatic prelude:** built-in primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Array`, `Unit`), pay-as-you-go heap containers & typed handles (`Arena`, `ArenaId`, `SlotMap`, `SlotId`, `SecondaryMap`, `GcArena`, `GcId`), core sum types `Bool` (`True`, `False`), `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), and `Result` (`Ok`, `Err`), and (in `shell` modules) linear IO & concurrency capability types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`) are automatically in scope without explicit imports.
+- **Automatic prelude:** built-in primitives (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Vec2`, `Vec3`, `Vec4`, `Bool`, `Char`, `String`, `Array`, `Unit`), built-in assertion (`assert : Bool -> Unit`), pay-as-you-go heap containers & typed handles (`Arena`, `ArenaId`, `SlotMap`, `SlotId`, `SecondaryMap`, `GcArena`, `GcId`), core sum types `Bool` (`True`, `False`), `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), and `Result` (`Ok`, `Err`), and (in `shell` modules) linear IO & concurrency capability types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`) are automatically in scope without explicit imports.
 
 ### 2.2 Type & Value Declarations
 - **Algebraic data types (ADTs) & zero-cost wrappers:** declared with `data` (affine by default) or `linear data` (linear resource/capability). Any non-linear single-constructor, single-field `data` declaration (e.g., `data NodeId = NodeId Int`) automatically compiles with zero wrapper overhead (unboxed to the inner type's LLVM representation) and inherits `Copy` when its inner type is `Copy`; no separate `newtype` keyword exists.
@@ -113,13 +113,13 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - **Hindley–Milner core:** simple types + rank-1 polymorphism (global principal generalization for top-level functions; local `let` bindings are monomorphic). No type classes, no instance resolution, no superclasses, no coherence rules, no numeric defaulting, no GADTs, no HKTs, no dependent types in the executable language.
 - **Monomorphization:** whole-program monomorphization specializes all polymorphic functions before LLVM lowering. Polymorphic recursion is rejected at compile time.
 - **Primitive types:**
-  - `Int`: signed 64-bit integer (`i64`). Operators `+`, `-`, `*`, `/`, `%`, unary `-` operate strictly on `Int` and trap on overflow (Layers 2 & 3) / generate VCs (Layer 1). Signed `/` and `%` use **Euclidean** semantics (`0 <= a % b < |b|` for all `b != 0`, satisfying `a == (a / b) * b + (a % b)`), trapping on `b == 0` and `(Int.min, -1)`. Truncated-toward-zero operations are provided as `Int.quot` and `Int.rem`.
-  - `Byte`: unsigned 8-bit integer (`u8`) for raw binary data, UTF-8 decoding, and C FFI buffers (`Array Byte`). Conversions between `Int` and `Byte` are explicit (`Byte.toInt`, checked `Byte.fromInt : Int -> Maybe Byte`); other fixed-width integer types may be added post-v1 if needed.
-  - `Float` (IEEE 754 `f64` constrained to **finite values only** — no `NaN`, no `±Inf`). Arithmetic uses named functions (`Float.add`, `Float.sub`, `Float.mul`, `Float.div`, etc.). Producing `NaN` or `±Inf` traps in Layers 2 & 3 and emits a finiteness verification condition (VC) in Layer 1 (`core`). Because `Float` is strictly finite, `==` and `Float.compare` are total and well-behaved.
-  - `Bool` (`True | False`), `Char` (valid Unicode scalar value), `Unit` (`()`) — together with `Int`, `Byte`, and `Float`, these are the primitive scalar types.
+  - **Fixed-width integers:** `Int` (`i64`, default integer literal type), `Int32` (`i32`), `UInt32` (`u32`), `UInt64` (`u64`), and `Byte` (`u8`). Every integer type provides named bounds constants (`*.min`, `*.max`), trapping checked operators (`+`, `-`, `*`, `/`, `%`, plus unary `-` on signed `Int`/`Int32`), ordering operators (`<`, `<=`, `>`, `>=`, `*.compare`), explicit conversions (`fromInt`, `toInt`, plus `UInt64.wrappingFromInt` / `UInt64.wrappingToInt`), explicit wrapping arithmetic (`wrappingAdd`, `wrappingSub`, `wrappingMul`), and bitwise logic (`bitAnd`, `bitOr`, `bitXor`, `bitNot`). Signed `/` and `%` use **Euclidean** semantics (`0 <= a % b < |b|` for all `b != 0`, satisfying `a == (a / b) * b + (a % b)`), trapping on `b == 0` and `(min, -1)`; truncated-toward-zero operations are `Int.quot`/`Int.rem` and `Int32.quot`/`Int32.rem`.
+  - **Finite-only floating-point:** `Float` (IEEE 754 `f64`, default float literal type) and `Float32` (IEEE 754 `f32`, GPU/game precision) — both strictly constrained to **finite values only** (no `NaN`, no `±Inf`). Producing `NaN` or `±Inf` traps in Layers 2 & 3 and emits a finiteness verification condition (VC) in Layer 1 (`core`). Both support built-in `+`, `-`, `*`, `/`, unary `-`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `compare`, explicit conversions (`Float.fromInt`, `Float.toInt`, `Float.toFloat32`, `Float32.fromInt`, `Float32.fromFloat`, `Float32.toFloat`, `Float32.toInt`), `abs`, `sqrt`, and trig/math builtins (`sin`, `cos`, `tan`, `asin`, `acos`, `atan2`, `floor`, `ceil`, `round`, `min`, `max`, `pow`, `exp`, `log`). Because values are strictly finite, `==` and `compare` are total and well-behaved.
+  - **SIMD game vectors:** `Vec2` (`<2 x float>`), `Vec3` (`<3 x float>`), and `Vec4` (`<4 x float>`), all finite-only and `Copy`. They support built-in element-wise `+`, `-`, `*`, `/`, unary `-`, `==`, `!=`, component field projection (`.x`, `.y`, `.z`, `.w` on both owned and `&Vec*` borrows), and named vector operations (`Vec{2,3,4}.new`, `scale`, `dot`, `length`, plus `Vec3.cross`).
+  - `Bool` (`True | False`), `Char` (valid Unicode scalar value), `Unit` (`()`) — together with the integer, float, and SIMD vector types above, these are the primitive `Copy` value types.
   - `String` (valid UTF-8) and `Array a` (owned contiguous array) are heap-owning built-in types.
-  - Arithmetic and ordering operators (`+`, `-`, `*`, `/`, `%`, `<`, `<=`, `>`, `>=`) operate strictly on `Int`; other numeric/ordered types (`Float`, `Byte`, `BigInt`, user types with `deriving (Ord)`) use explicit module functions (`Float.add`, `Float.lt`, `Byte.add`, `MyType.compare`, etc.).
-- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=` (still with zero user-defined type classes). It holds for primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`), typed heap handles (`ArenaId a`, `SlotId a`, `GcId a`), and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`), heap containers (`Arena`, `SlotMap`, `SecondaryMap`, `GcArena`), or opaque types without `Eq` with `==` is a compile-time error.
+  - **Built-in primitive/SIMD operators only (Odin/Zig approach):** `+`, `-`, `*`, `/`, `%`, unary `-`, and `<`, `<=`, `>`, `>=` are compiler-defined exclusively on the fixed set of built-in numeric/vector primitives above. **User-defined operator overloading on `record`/`data` types is forbidden** (zero type classes, zero hidden allocations). Operators require a concretely resolved operand type — ambiguous polymorphic/unresolved numeric variables are a compile-time error (zero silent numeric defaulting). User types with `deriving (Ord)` use explicit `MyType.compare`.
+- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=` (still with zero user-defined type classes). It holds for primitives (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Vec2`, `Vec3`, `Vec4`, `Bool`, `Char`, `String`, `Unit`), typed heap handles (`ArenaId a`, `SlotId a`, `GcId a`), and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`), heap containers (`Arena`, `SlotMap`, `SecondaryMap`, `GcArena`), or opaque types without `Eq` with `==` is a compile-time error.
   - On **unannotated** functions, HM infers `Eq a` automatically whenever the body uses `==`/`!=` on `a`.
   - On **written** signatures whose body uses `==`/`!=` on a polymorphic type variable `a`, the constraint must be stated explicitly (`Eq a => a -> a -> Bool`, or `(Eq a, Eq b) => ...`). Omitting `Eq a` from a written signature whose body compares `a` is a compile-time error (no hidden constraints). Combining `Eq a` with `linear a` is a compile-time error.
 - **Linearity kinding:**
@@ -147,7 +147,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - Lifetimes exist solely for static memory safety and are **completely erased** before monomorphization and before exporting Layer 1 (`core`) code to the HOL verifier.
 
 ### 4.3 Copying Rules
-- **Implicitly `Copy`:** primitive scalars (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`), typed runtime-tagged heap handles (`ArenaId a`, `SlotId a`, `GcId a`), fieldless enums, non-linear single-constructor single-field `data` wrapping a `Copy` type (e.g., `NodeId`), and read-only borrows (`&'a T`).
+- **Implicitly `Copy`:** primitive scalars & SIMD vectors (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Vec2`, `Vec3`, `Vec4`, `Bool`, `Char`, `Unit`), typed runtime-tagged heap handles (`ArenaId a`, `SlotId a`, `GcId a`), fieldless enums, non-linear single-constructor single-field `data` wrapping a `Copy` type (e.g., `NodeId`), and read-only borrows (`&'a T`).
 - **Explicit `copy` required:** all `record` types (including all-scalar records like `Point` — no `deriving (Copy)` in v1), multi-field/multi-constructor ADTs, and heap-owning built-ins (`String`, `Array`). Allocations and bulk struct copies are never hidden behind implicit copies.
 
 ### 4.4 Arenas & Pay-as-You-Go Heaps (No Global GC / RC)
@@ -232,8 +232,8 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 
 - Cycles in the module import graph are rejected at compile time.
 - **FFI boundary contract (`ffi` layer):**
-  - Only primitive C-safe types (`Int`, `Byte`, `Bool`, `Char`, `Float`, raw byte/string pointer+length views) cross `foreign` declarations.
-  - External bytes decoded into `String` must be validated as UTF-8 and return `Result` on malformed input — never silently substituting `U+FFFD`.
+  - Only primitive C-safe types (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Bool`, `Char`, `Float`, `Float32`, and `&String`) cross `foreign` declarations; returned `Float`/`Float32` values are checked finite and returned `Char` values are checked as valid Unicode scalars at the boundary.
+  - External bytes decoded into `String` (including `File.readAll` and `Console.readLine : Console -> (Console, Result Int String)`, where `Err 0` signals clean EOF, `Err errno > 0` signals OS I/O error, and `Err -(bad + 1) < 0` reports the invalid UTF-8 byte offset) are validated as strict RFC 3629 UTF-8 and return `Result` on malformed input — never silently substituting `U+FFFD`.
 
 ### 5.2 Totality (Layers 1 & 2)
 - Every recursive function in `core` and `pure` must terminate:
@@ -243,12 +243,12 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 
 ### 5.3 Trap Catalog & Layer 1 Verification Conditions
 The following operations **never** produce undefined behavior or silent sentinel values:
-1. Signed `Int` overflow (`+`, `-`, `*`, unary `-`, `Int.min / -1`, `Int.min % -1`)
+1. Signed/unsigned integer overflow or underflow (`+`, `-`, `*`, signed unary `-`, `Int.min / -1`, `Int.min % -1`, `Int32.min / -1`, `Int32.min % -1`)
 2. Integer division or modulo by zero
 3. Invalid bit shifts (negative or `>= bitWidth`)
 4. Out-of-bounds `Array` / slice indexing or invalid/stale/wrong-arena handle access (`Arena.get`, `SecondaryMap.set`, `GcArena.get`, `GcArena.set`)
-5. `Float` operations producing `NaN` or `±Inf`
-6. Failed explicit assertions
+5. `Float`, `Float32`, or `Vec2`/`Vec3`/`Vec4` operations producing `NaN` or `±Inf`
+6. Failed explicit assertions (`assert : Bool -> Unit` — traps `.assertionFailed` in Layers 2 & 3; emits a mandatory `[assertion]` HOL VC in Layer 1 `core`)
 7. Stack or heap exhaustion *(runtime-only resource limit)*
 
 - **In `pure` and `shell` (Layers 2 & 3):** conditions 1–6 trap immediately at runtime (abort cleanly).

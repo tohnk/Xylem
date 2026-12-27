@@ -42,10 +42,14 @@ Every failure mode belongs to the highest tier it can statically inhabit:
   indentation (`let`/`in`, `case`, and guards—no `where`), algebraic data types, immutable record
   updates, syntactic data-first `|>` pipelines, and explicit lambdas without implicit partial
   application.
-  - **No type classes.** No instance resolution, superclasses, coherence rules, or numeric
-    defaulting. Equality (`==`) is opt-in (`deriving (Eq)`), ordering is explicit
-    (`deriving (Ord)`), and `Float` is strictly **finite-only** (no `NaN`, no `±Inf`) so equality
-    and ordering stay clean and total.
+  - **No type classes or user-defined operator overloading.** No instance resolution, superclasses,
+    coherence rules, or numeric defaulting. Standard arithmetic and comparison operators (`+`, `-`,
+    `*`, `/`, `%`, `<`, `<=`, `>`, `>=`) are compiler-defined exclusively on built-in primitive
+    numbers (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`) and SIMD vectors
+    (`Vec2`, `Vec3`, `Vec4`)—following Zig/Odin—and strictly forbidden on user structs/ADTs.
+    Equality (`==`) is opt-in (`deriving (Eq)`), ordering is explicit (`deriving (Ord)`), and
+    `Float`/`Float32`/`Vec*` are strictly **finite-only** (no `NaN`, no `±Inf`) so equality and
+    ordering stay clean and total.
   - **Exhaustive conditionals only.** Structural pattern matching is statically exhaustive with no
     fall-through; guards must be self-contained and syntactically exhaustive.
 - **Types & compilation.** Global Hindley–Milner type inference (simple types + rank-1

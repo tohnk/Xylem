@@ -48,11 +48,15 @@ Every failure mode belongs to the highest tier it can statically inhabit:
     and ordering stay clean and total.
   - **Exhaustive conditionals only.** Structural pattern matching is statically exhaustive with no
     fall-through; guards must be self-contained and syntactically exhaustive.
-- **Types & compilation.** Hindley–Milner type inference (simple types + rank-1 polymorphism, no
-  dependent types in the executable language) with **whole-program monomorphization** (no
-  polymorphic recursion). Read-only lifetimes erase completely before monomorphization and before
-  formal verification. Public/`core` exports and higher-ranked lifetime functions carry explicit
-  signatures while private helpers and locals stay inferred.
+- **Types & compilation.** Global Hindley–Milner type inference (simple types + rank-1
+  polymorphism, no dependent types in the executable language) with **whole-program
+  monomorphization** (no polymorphic recursion). Read-only lifetimes erase completely before
+  monomorphization and before formal verification. Inference applies globally—including top-level
+  exports and `core` functions—whenever a single principal type exists (ordinary types, built-in
+  `Eq`, and `Affine`/`Linear` kind usage); explicit annotations are required only where no unique
+  answer can be inferred (`record`/`data` lifetimes, 2+-input return lifetime ties, and
+  higher-ranked lifetimes). Whenever a signature *is* written, it is enforced strictly with no
+  hidden inferred constraints.
 - **Affine ownership & read-only lifetimes.**
   - Ordinary values are **affine by default** (single owner, move semantics, deterministic scope
     drops, zero-check in-place reuse).
@@ -60,8 +64,21 @@ Every failure mode belongs to the highest tier it can statically inhabit:
     storable in data structures—with no `&mut` aliasing complexity.
   - **Explicit cost of copying:** scalars and read-only borrows copy implicitly; heap-owning data
     requires an explicit copy so allocations are never hidden.
-  - **Arenas over reference counting:** no Perceus runtime and no `Rc` in v1; graphs, DAGs, and
-    ASTs use affine arenas with typed scalar IDs and arena-tied borrows.
+  - **Centralized ownership & pay-as-you-go stdlib heaps over global GC/RC:** no compiler-wide
+    Perceus runtime and no global tracing GC (avoiding LLVM stack maps, safepoints, and
+    cross-heap taint). v1 uses affine `Arena a` with typed scalar IDs and arena-tied borrows;
+    post-v1 expands the same affine core with pay-as-you-go stdlib heaps (`SlotMap a`, localized
+    compacting `GcArena a`, and stronger arena-handle identity) so specialized workloads stay
+    isolated and easy to verify.
+- **Layered parallelism & structured concurrency (post-v1 direction):**
+  - **Layers 1 & 2 (`core`/`pure`):** deterministic scoped fork-join (`Par.join`, `Par.map`)
+    sharing read-only `&'a T` across cores with zero `Arc` and unchanged HOL semantics.
+  - **Layer 3 (`shell`):** structured concurrency (`Task.scope`) + split linear channel endpoints
+    (`Sender`, `Receiver`, one-shot linear `Reply`) with **no `async`/`await` function coloring**—
+    moving affine values zero-copy across tasks, sharing outer `&'a T` without `Arc`, preventing
+    double-close/send-after-close/forgotten-reply at compile time, and supporting single-owner
+    actors as a library pattern on top of an OS thread pool (with optional stackful green threads
+    later).
 - **Linear resources & no algebraic effects.**
   - OS/IO resources and capabilities are **linear types** that cannot be implicitly dropped and
     must be explicitly discharged on every path.

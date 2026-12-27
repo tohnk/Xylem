@@ -71,9 +71,10 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - **Deriving:**
   - `deriving (Eq)` opts a type into built-in `==` / `!=` (only valid if all fields satisfy `Eq`; forbidden on functions, linear types, and opaque abstract types without opt-in).
   - `deriving (Ord)` generates an explicit `MyType.compare` function returning `Ordering` (`LT | EQ | GT`).
-- **Functions & annotations:**
-  - Top-level type signatures are **required** on all `core` functions, all public module exports, and any function using higher-ranked lifetimes.
-  - Private helpers (in `pure`/`shell`) and local `let` bindings / lambdas are HM-inferred.
+- **Functions & annotations (global principal inference + strict written contracts):**
+  - **Global HM inference where a unique principal type exists:** top-level type signatures are optional across all layers (including `core` functions and public exports) as well as local `let` bindings and lambdas whenever HM can infer a single principal type (ordinary ML types, rank-1 polymorphism, built-in `Eq`, and `Affine`/`Linear` kind usage).
+  - **Explicit annotations required where no single answer can be inferred:** `record`/`data` lifetime declarations, functions with 2+ input borrows returning a borrow, higher-ranked lifetime functions, and `foreign` declarations require explicit signatures.
+  - **Strict written-signature contract (no hidden constraints):** whenever a function carries an explicit signature, the body is checked strictly against what is written—the compiler never attaches hidden inferred constraints (such as undeclared `Eq` requirements) behind a written signature.
   - Non-structural recursion in Layers 1 & 2 requires an explicit `decreases <expr>` clause.
   - Potentially non-terminating functions require `partial` and are permitted **only in Layer 3 (`shell`)**.
   - `foreign` declarations are permitted **only in Layer 4 (`ffi`)**.
@@ -114,10 +115,12 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   - `Bool` (`True | False`), `Char` (valid Unicode scalar value), `Unit` (`()`) — together with `Int`, `Byte`, and `Float`, these are the primitive scalar types.
   - `String` (valid UTF-8) and `Array a` (owned contiguous array) are heap-owning built-in types.
   - Arithmetic and ordering operators (`+`, `-`, `*`, `/`, `%`, `<`, `<=`, `>`, `>=`) operate strictly on `Int`; other numeric/ordered types (`Float`, `Byte`, `BigInt`, user types with `deriving (Ord)`) use explicit module functions (`Float.add`, `Float.lt`, `Byte.add`, `MyType.compare`, etc.).
-- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=`. It holds for primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`) and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types, or opaque types without `Eq` with `==` is a compile-time error.
+- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=` (still with zero user-defined type classes). It holds for primitives (`Int`, `Byte`, `Float`, `Bool`, `Char`, `String`, `Unit`) and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types, `Arena`, or opaque types without `Eq` with `==` is a compile-time error.
+  - On **unannotated** functions, HM infers `Eq a` automatically whenever the body uses `==`/`!=` on `a`.
+  - On **written** signatures whose body uses `==`/`!=` on a polymorphic type variable `a`, the constraint must be stated explicitly (`Eq a => a -> a -> Bool`, or `(Eq a, Eq b) => ...`). Omitting `Eq a` from a written signature whose body compares `a` is a compile-time error (no hidden constraints). Combining `Eq a` with `linear a` is a compile-time error.
 - **Linearity kinding:**
-  - Unannotated type variables (`a`) default to ordinary **affine** kind (`Affine`), which permits implicit drop.
-  - Functions accepting linear resources annotate the parameter explicitly (`linear a`), checked by a tiny built-in kind check (`Affine <: Linear` subkinding or explicit `linear` polymorphism so affine values can also be passed where `linear a` is accepted, while linear values cannot be passed where affine `a` is required).
+  - On **unannotated** functions, HM infers the principal kind under `Affine <: Linear` (`Linear` when a polymorphic parameter is passed through/discharged linearly without dropping, copying, or comparing; `Affine` otherwise).
+  - On **written** signatures, unannotated type variables (`a`) default to ordinary **affine** kind (`Affine`), which permits implicit drop; functions accepting linear resources annotate the parameter explicitly (`linear a`), checked strictly against the body (`Affine <: Linear` so affine values can also be passed where `linear a` is accepted, while linear values cannot be passed where affine `a` is required).
 - **Single function arrow (`->`):**
   - Functions and lambdas may accept `linear` parameters (e.g., `\c line -> Console.print c line`).
   - Closures **may not capture** `linear` values from an enclosing scope, preserving a single `->` function type throughout the language and stdlib.
@@ -143,9 +146,10 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - **Implicitly `Copy`:** primitive scalars (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`), fieldless enums, non-linear single-constructor single-field `data` wrapping a `Copy` type (e.g., typed scalar arena IDs like `NodeId`), and read-only borrows (`&'a T`).
 - **Explicit `copy` required:** all `record` types (including all-scalar records like `Point` — no `deriving (Copy)` in v1), multi-field/multi-constructor ADTs, and heap-owning built-ins (`String`, `Array`). Allocations and bulk struct copies are never hidden behind implicit copies.
 
-### 4.4 Arenas (No RC in v1)
-- No Perceus runtime and no `Rc` in v1.
+### 4.4 Arenas & Post-v1 Pay-as-You-Go Heaps (No Global GC / RC)
+- No compiler-wide Perceus runtime, no global tracing GC, and no `Rc` in v1.
 - Graphs, DAGs, ASTs, and string interners use affine arenas (`Arena a`) yielding typed scalar IDs and `&'a` borrows tied to the arena's lifetime.
+- **Post-v1 Stage 2 direction:** keep the compiler core strictly affine + `&'a T` + `linear`, and add isolated pay-as-you-go stdlib container heaps on top: arena-handle identity safety (preventing wrong-arena ID reads), generational `SlotMap a` for safe dynamic deletion without ABA bugs, and localized `GcArena a` (explicit-root copying compaction scoped to one arena for cyclic/churning graphs, requiring zero LLVM stack maps).
 
 ### 4.5 Linear Resources (`linear data` / `linear record`)
 - Values of `linear data` and `linear record` types (`File`, `Console`, `Tx`, etc.) **cannot** be implicitly dropped or duplicated.
@@ -288,3 +292,9 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
     - `DropReuse` semantic preservation under `Eval` + heap-balance (no leak / no double-free).
     - `Lower` semantic preservation (`TModule → CoreProgram`).
     - `HolKernel` soundness & VC-implies-trap-freedom theorem, plus optional Layer 2 (`Pure`) structural invariants (`Diag`, `LlvmEmit`).
+- **Staged Roadmap (Post-Milestone 5):**
+  - **Stage 1 (v1 Type Inference & Strict Contracts):** Global HM principal inference across all layers (including `core` and public exports, automatic `Eq` and `Affine`/`Linear` inference on unannotated functions), explicit `Eq a =>` / `(Eq a, Eq b) =>` built-in constraint syntax on written signatures, and strict written-signature checking with zero hidden inferred constraints.
+  - **Stage 2 (Post-v1 — Stdlib Container Heaps & Handle Safety):** Arena handle identity safety (preventing wrong-arena IDs), generational `SlotMap a` (dynamic deletion + safe `Maybe` lookup), and localized `GcArena a` (explicit-root Cheney copying compaction for cyclic/churning graphs with zero LLVM stack maps or compiler taint; optional stdlib immutable `Rc a` only if real workloads demand it).
+  - **Stage 3 (Post-v1 — Layered Parallelism & Structured Concurrency):**
+    - Layers 1 & 2 (`core`/`pure`): deterministic scoped fork-join (`Par.join`, `Par.map`) sharing read-only `&'a T` across worker threads with zero `Arc` and unchanged HOL semantics (making runtime allocation/FD counters atomic in `runtime/xylem_rt.c`).
+    - Layer 3 (`shell`): structured concurrency (`Task.scope`, supporting top-level and nested scopes) + split linear channels (`Sender a`, `Receiver a`, and one-shot linear `Reply a`) with **zero `async`/`await` function coloring**, single-owner actors as a library pattern on top, starting on an OS thread pool with optional future stackful green threads (`kqueue`/`epoll`) under the same API.

@@ -155,13 +155,14 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
     - `Arena.tryGet : &'a Arena a -> ArenaId a -> Maybe (&'a a)` *(returns `Nothing` on wrong-arena or out-of-range ID)*
     - `Arena.len : &Arena a -> Int`
     - `ArenaId.index : ArenaId a -> Int`
-  - **`SlotMap a` / `SlotId a`** *(generational freelist pool with ABA protection & safe dynamic deletion)*:
-    - `SlotMap.new : Unit -> SlotMap a`
-    - `SlotMap.insert : SlotMap a -> a -> (SlotMap a, SlotId a)`
-    - `SlotMap.get : &'a SlotMap a -> SlotId a -> Maybe (&'a a)` *(returns `Nothing` on wrong-map, freed, or stale-generation ID)*
-    - `SlotMap.remove : SlotMap a -> SlotId a -> (SlotMap a, Maybe a)` *(returns owned element once, incrementing slot generation and freeing its slot)*
-    - `SlotMap.len : &SlotMap a -> Int`
-    - `SlotId.index : SlotId a -> Int`
+  - **`SlotMap a` / `SlotId a`** *(generational freelist pool with ABA protection, safe dynamic deletion, and full support for **linear** element types — `SlotMap File`, `SlotMap (Sender a)`, etc. are linear and must be drained before exit, while affine `SlotMap`s drop automatically)*:
+    - `SlotMap.new : Unit -> SlotMap (linear a)`
+    - `SlotMap.insert : SlotMap (linear a) -> linear a -> (SlotMap (linear a), SlotId (linear a))`
+    - `SlotMap.get : &'a SlotMap (linear a) -> SlotId (linear a) -> Maybe (&'a (linear a))` *(returns `Nothing` on wrong-map, freed, or stale-generation ID)*
+    - `SlotMap.remove : SlotMap (linear a) -> SlotId (linear a) -> (SlotMap (linear a), Maybe (linear a))` *(returns owned element once — linear when `a` is linear — incrementing slot generation and freeing its slot)*
+    - `SlotMap.len : &SlotMap (linear a) -> Int`
+    - `SlotMap.drain : SlotMap (linear a) -> linear b -> (linear b -> linear a -> linear b) -> linear b` *(consumes the `SlotMap`, moves every live element in ascending slot-index order into the callback while threading a linear or affine accumulator, and frees the backing buffers)*
+    - `SlotId.index : SlotId (linear a) -> Int`
   - **`GcArena a` / `GcId a`** *(localized arena with in-place node updates for cycles and explicit-root Cheney BFS copying compaction; zero LLVM stack maps or compiler taint)*:
     - `GcArena.new : Unit -> GcArena a`
     - `GcArena.alloc : GcArena a -> a -> (GcArena a, GcId a)`
@@ -345,7 +346,7 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
     - `HolKernel` soundness & VC-implies-trap-freedom theorem, plus optional Layer 2 (`Pure`) structural invariants (`Diag`, `LlvmEmit`).
 - **Staged Roadmap (Post-Milestone 5):**
   - **Stage 1 (Implemented — v1 Type Inference & Strict Contracts):** Global HM principal inference across all layers (including `core` and public exports, automatic `Eq` and `Affine`/`Linear` inference on unannotated functions, plus bidirectional lambda parameter type propagation), explicit `Eq a =>` / `(Eq a, Eq b) =>` built-in constraint syntax on written signatures, and strict written-signature checking with zero hidden inferred constraints.
-  - **Stage 2 (Implemented — Pay-as-You-Go Container Heaps & Handle Safety):** Runtime-UID-tagged `Arena a` / `ArenaId a` (`.invalidHandle` trap on `Arena.get`, `Maybe` on `Arena.tryGet`), generational `SlotMap a` / `SlotId a` (ABA-safe dynamic deletion with verified `Eval` freelist `Nodup` + unoccupied-slot invariants), and localized `GcArena a` / `GcId a` (explicit-root Cheney BFS copying compaction with zero LLVM stack maps or compiler taint, proven under `Eval` and `DropReuse` semantic preservation & heap-balance theorems). Optional stdlib immutable `Rc a` remains deferred unless real workloads demand it.
+  - **Stage 2 (Implemented — Pay-as-You-Go Container Heaps & Handle Safety):** Runtime-UID-tagged `Arena a` / `ArenaId a` (`.invalidHandle` trap on `Arena.get`, `Maybe` on `Arena.tryGet`), linear-capable generational `SlotMap (linear a)` / `SlotId (linear a)` (ABA-safe dynamic deletion + `SlotMap.drain` for linear resource pools with verified `Eval` freelist `Nodup` + unoccupied-slot invariants and `DropReuse` preservation), and localized `GcArena a` / `GcId a` (explicit-root Cheney BFS copying compaction with zero LLVM stack maps or compiler taint, proven under `Eval` and `DropReuse` semantic preservation & heap-balance theorems). Optional stdlib immutable `Rc a` remains deferred unless real workloads demand it.
   - **Stage 3 (Implemented — Layered Parallelism & Structured Concurrency):**
     - Layers 1 & 2 (`core`/`pure`): deterministic scoped fork-join (`Par.join`, `Par.map`) sharing read-only `&'a T` across worker threads with zero `Arc`, atomic runtime alloc/FD/sync counters in `runtime/xylem_rt.c`, and unchanged sequential `Eval`/`HolExport` semantics (verified end-to-end in HOL/Isar and Lean `DropReuse` proofs).
     - Layer 3 (`shell`): structured concurrency (`Task.scope`, `Task.spawn` with compile-time scoped borrow barrier) + split linear channels (`Channel`, `Oneshot`, `ReqChannel`) with **zero `async`/`await` function coloring**, single-owner actors as a library pattern on top of pthreads (with optional future stackful green threads (`kqueue`/`epoll`) under the same API), and zero alloc/sync leaks verified under `-O3`, `ASan+UBSan`, and `XYLEM_CHECK_LEAKS=1`.

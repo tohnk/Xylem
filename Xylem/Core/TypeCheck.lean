@@ -314,7 +314,7 @@ inductive BuiltinOp where
   | stringLength | stringAppend | stringFromInt | stringCompare | stringByteAt | stringFromUtf8
   | arrayLength | arrayGet | arraySet | arrayPush | arraySwap | arrayAppend
   | arenaNew | arenaAlloc | arenaGet | arenaTryGet | arenaLen | arenaIdIndex
-  | slotMapNew | slotMapInsert | slotMapGet | slotMapRemove | slotMapLen | slotIdIndex
+  | slotMapNew | slotMapInsert | slotMapGet | slotMapRemove | slotMapLen | slotMapDrain | slotIdIndex
   | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcArenaCompact
   | parJoin | parMap
   | consolePrint | consolePrintInt
@@ -656,17 +656,20 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "ArenaId", "index" =>
     some (.arenaIdIndex, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.arenaId (.tVar 0)] .int })
   | "SlotMap", "new" =>
-    some (.slotMapNew, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.unit] (.slotMap (.tVar 0)) })
+    some (.slotMapNew, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.unit] (.slotMap (.tVar 0)) })
   | "SlotMap", "insert" =>
-    some (.slotMapInsert, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.slotMap (.tVar 0), .tVar 0] (.tuple [.slotMap (.tVar 0), .slotId (.tVar 0)]) })
+    some (.slotMapInsert, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slotMap (.tVar 0), .tVar 0] (.tuple [.slotMap (.tVar 0), .slotId (.tVar 0)]) })
   | "SlotMap", "get" =>
-    some (.slotMapGet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.borrow "a" (.slotMap (.tVar 0)), .slotId (.tVar 0)] (.con "Maybe" [] [.borrow "a" (.tVar 0)]) })
+    some (.slotMapGet, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "a" (.slotMap (.tVar 0)), .slotId (.tVar 0)] (.con "Maybe" [] [.borrow "a" (.tVar 0)]) })
   | "SlotMap", "remove" =>
-    some (.slotMapRemove, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.slotMap (.tVar 0), .slotId (.tVar 0)] (.tuple [.slotMap (.tVar 0), .con "Maybe" [] [.tVar 0]]) })
+    some (.slotMapRemove, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slotMap (.tVar 0), .slotId (.tVar 0)] (.tuple [.slotMap (.tVar 0), .con "Maybe" [] [.tVar 0]]) })
   | "SlotMap", "len" =>
-    some (.slotMapLen, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.borrow "_elid0" (.slotMap (.tVar 0))] .int })
+    some (.slotMapLen, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "_elid0" (.slotMap (.tVar 0))] .int })
+  | "SlotMap", "drain" =>
+    some (.slotMapDrain, { quantVars := [0, 1], linearVars := [0, 1], eqVars := []
+                         , ty := .fn [.slotMap (.tVar 0), .tVar 1, .fn [.tVar 1, .tVar 0] (.tVar 1)] (.tVar 1) })
   | "SlotId", "index" =>
-    some (.slotIdIndex, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.slotId (.tVar 0)] .int })
+    some (.slotIdIndex, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slotId (.tVar 0)] .int })
   | "GcArena", "new" =>
     some (.gcArenaNew, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.unit] (.gcArena (.tVar 0)) })
   | "GcArena", "alloc" =>

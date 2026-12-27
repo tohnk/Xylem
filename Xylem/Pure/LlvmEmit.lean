@@ -1257,6 +1257,59 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitLine s!"  {okReg} = call zeroext i1 @xylem_slotmap_remove_slot(ptr {smStr}, i64 {uid}, i64 {idx}, i64 {gen}, ptr {outSlot})" st
     let (mbPtr, st) <- emitMaybeFromBoolSlot prog mbName okReg outSlot elemLlvm st
     .ok (emitMakePair "ptr" smStr "ptr" mbPtr st)
+  | .slotMapDrain, [smAtom, initAtom, fnAtom] => do
+    let elemTy <-
+      match smAtom.ty.unborrow with
+      | .slotMap e => .ok e
+      | _ => .error "SlotMap.drain target must be SlotMap"
+    let accTy := retTy
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let accLlvm <- llvmTyChecked prog accTy
+    let smStr <- renderAtom vmap smAtom
+    let initStr <- renderAtom vmap initAtom
+    let fnStr <- renderAtom vmap fnAtom
+    let (capR, st) := freshReg "smdcap" st
+    let st := emitLine s!"  {capR} = call i64 @xylem_slotmap_cap(ptr {smStr})" st
+    let (vtab, st) := emitLoadField "{ ptr, ptr }" fnStr 0 "ptr" st
+    let (env, st) := emitLoadField "{ ptr, ptr }" fnStr 1 "ptr" st
+    let (callp, st) := emitLoadField "{ ptr, ptr, ptr }" vtab 0 "ptr" st
+    let preBlk := st.currentBlock
+    let (loopLbl, st) := freshLbl "smd_loop" st
+    let (bodyLbl, st) := freshLbl "smd_body" st
+    let (occLbl, st) := freshLbl "smd_occ" st
+    let (nextLbl, st) := freshLbl "smd_next" st
+    let (doneLbl, st) := freshLbl "smd_done" st
+    let (iPhi, st) := freshReg "smdi" st
+    let (accPhi, st) := freshReg "smda" st
+    let (condR, st) := freshReg "smdc" st
+    let (occR, st) := freshReg "smdo" st
+    let (slotR, st) := freshReg "smds" st
+    let (elemR, st) := freshReg "smde" st
+    let (accCallR, st) := freshReg "smdac" st
+    let (accNextPhi, st) := freshReg "smdax" st
+    let (niR, st) := freshReg "smdni" st
+    let st := emitLine s!"  br label %{loopLbl}" st
+    let st := emitLabel loopLbl st
+    let st := emitLine s!"  {iPhi} = phi i64 [ 0, %{preBlk} ], [ {niR}, %{nextLbl} ]" st
+    let st := emitLine s!"  {accPhi} = phi {accLlvm} [ {initStr}, %{preBlk} ], [ {accNextPhi}, %{nextLbl} ]" st
+    let st := emitLine s!"  {condR} = icmp slt i64 {iPhi}, {capR}" st
+    let st := emitLine s!"  br i1 {condR}, label %{bodyLbl}, label %{doneLbl}" st
+    let st := emitLabel bodyLbl st
+    let st := emitLine s!"  {occR} = call zeroext i1 @xylem_slotmap_slot_occupied(ptr {smStr}, i64 {iPhi})" st
+    let st := emitLine s!"  br i1 {occR}, label %{occLbl}, label %{nextLbl}" st
+    let st := emitLabel occLbl st
+    let st := emitLine s!"  {slotR} = call ptr @xylem_slotmap_slot_ptr_raw(ptr {smStr}, i64 {iPhi})" st
+    let st := emitLine s!"  {elemR} = load {elemLlvm}, ptr {slotR}" st
+    let st := emitLine s!"  {accCallR} = call {accLlvm} {callp}(ptr {env}, {accLlvm} {accPhi}, {elemLlvm} {elemR})" st
+    let st := emitLine s!"  br label %{nextLbl}" st
+    let st := emitLabel nextLbl st
+    let st := emitLine s!"  {accNextPhi} = phi {accLlvm} [ {accPhi}, %{bodyLbl} ], [ {accCallR}, %{occLbl} ]" st
+    let st := emitLine s!"  {niR} = add i64 {iPhi}, 1" st
+    let st := emitLine s!"  br label %{loopLbl}" st
+    let st := emitLabel doneLbl st
+    let st := emitLine s!"  call void @xylem_slotmap_free(ptr {smStr})" st
+    let st := emitLine s!"  call void {llvmDropName fnAtom.ty}(ptr {fnStr})" st
+    .ok (accPhi, st)
   | .gcArenaSet, [gcAtom, idAtom, valAtom] => do
     let elemTy <- match retTy with | .gcArena e => .ok e | _ => .error "unexpected return type for GcArena.set"
     let elemLlvm <- llvmTyChecked prog elemTy
@@ -1931,6 +1984,7 @@ private def collectExprMeta (fuel : Nat) (acc : MetaAcc) (e : CoreExpr) : Except
     | .arraySet _ _ _ ety => .ok (acc.addDrop ety)
     | .unary .chanNew _ (.tuple [.sender eTy, _]) => .ok (acc.addDrop eTy)
     | .unary .reqChanNew _ (.tuple [.reqSender qTy _, _]) => .ok (acc.addDrop qTy)
+    | .primCall .slotMapDrain [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
     | .primCall .gcArenaSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
     | .primCall .gcArenaCompact [_, _, chFnAtom, rmFnAtom] (.tuple [.gcArena eTy, _]) =>
       .ok ({ acc.addDrop eTy |>.addDrop chFnAtom.ty |>.addDrop rmFnAtom.ty with hasGcCompact := true })

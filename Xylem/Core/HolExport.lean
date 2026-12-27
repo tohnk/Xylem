@@ -57,7 +57,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .stringLength | .stringAppend | .stringFromInt | .stringCompare | .stringFromUtf8
   | .arrayLength | .arrayPush | .arrayAppend
   | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex
-  | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotMapLen | .slotIdIndex
+  | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdIndex
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex
   | .parJoin | .parMap
   | .consolePrint | .consolePrintInt
@@ -93,7 +93,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .parJoin | .parMap
   | .consolePrint | .consolePrintInt | .fileWrite
   | .chanSend | .oneshotSend | .reqChanCall => 2
-  | .arraySet | .arraySwap | .gcArenaSet | .taskSpawn => 3
+  | .arraySet | .arraySwap | .slotMapDrain | .gcArenaSet | .taskSpawn => 3
   | .gcArenaCompact => 4
 
 def stripCanonPrefix (canon : String) : String :=
@@ -153,6 +153,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .slotMapGet => "SlotMap.get"
   | .slotMapRemove => "SlotMap.remove"
   | .slotMapLen => "SlotMap.len"
+  | .slotMapDrain => "SlotMap.drain"
   | .slotIdIndex => "SlotId.index"
   | .gcArenaNew => "GcArena.new"
   | .gcArenaAlloc => "GcArena.alloc"

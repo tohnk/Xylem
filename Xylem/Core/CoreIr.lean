@@ -242,6 +242,7 @@ inductive CorePrimOp where
   | arenaTryGet
   | slotMapGet
   | slotMapRemove
+  | slotMapDrain
   | gcArenaTryGet
   | gcArenaSet
   | gcArenaCompact

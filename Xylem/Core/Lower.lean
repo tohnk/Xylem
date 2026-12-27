@@ -992,6 +992,9 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .slotMapLen =>
     match args with | [sm] => return (.unary .slotMapLen sm .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for SlotMap.len" }
+  | .slotMapDrain =>
+    match args with | [sm, init, fn] => return (.primCall .slotMapDrain [sm, init, fn] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SlotMap.drain" }
   | .slotIdIndex =>
     match args with | [id] => return (.unary .slotIdIndex id .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for SlotId.index" }

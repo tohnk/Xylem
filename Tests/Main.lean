@@ -1850,6 +1850,61 @@ private def testRejections : IO Unit := do
      "      _ = Channel.closeReceiver rx\n" ++
      "  in c\n")
     "closures may not capture linear value `tx`"
+  -- Stage 2 (linear SlotMap + SlotMap.drain) rejections
+  assertReject "stage2_linear_slotmap_undischarged_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      (sm, _id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
+     "      _ = SlotMap.len &sm\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in c\n")
+    "linear"
+  assertReject "stage2_linear_slotmap_underscore_ignore_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      (_sm, _id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in c\n")
+    "linear"
+  assertReject "stage2_linear_slotmap_copy_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      (sm, _id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
+     "      sm2 = copy sm\n" ++
+     "      _ = SlotMap.drain sm () (\\_u s -> Channel.closeSender s)\n" ++
+     "      _ = SlotMap.drain sm2 () (\\_u s -> Channel.closeSender s)\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in c\n")
+    "cannot `copy` linear type"
+  assertReject "stage2_linear_slotmap_drain_drops_elem_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      (sm, _id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
+     "      _ = SlotMap.drain sm () (\\_u _s -> ())\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in c\n")
+    "linear"
+  assertReject "stage2_linear_slotmap_remove_drops_maybe_linear_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      (sm, id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
+     "      (sm, _mb) = SlotMap.remove sm id\n" ++
+     "      _ = SlotMap.drain sm () (\\_u s -> Channel.closeSender s)\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in c\n")
+    "linear"
+  assertReject "stage2_linear_slotmap_borrow_during_drain_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (sm, _id) = SlotMap.insert (SlotMap.new ()) 42\n" ++
+     "      r = &sm\n" ++
+     "  in SlotMap.drain sm 0 (\\acc x -> acc + x + SlotMap.len r)\n")
+    "while borrow"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -2749,6 +2804,25 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     -- 5 + 10 + 20 + 11 + 30 + 6 + 2 = 84
     (.ok (.int 84))
 
+  runDifferentialCase tc "stage2_slotmap_drain_affine_strings_and_order"
+    ("pure module Stage2SlotMapDrain exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) \"aa\"\n" ++
+     "      (sm, id1) = SlotMap.insert sm \"bbbb\"\n" ++
+     "      (sm, _id2) = SlotMap.insert sm \"ccc\"\n" ++
+     "      (sm, _r1) = SlotMap.remove sm id1\n" ++
+     "      -- Leave slot 1 empty, remove slot 0 then reuse slot 0\n" ++
+     "      (sm, _r0) = SlotMap.remove sm id0\n" ++
+     "      (sm, _id0b) = SlotMap.insert sm \"ddddd\"\n" ++
+     "      -- Occupied slots in ascending index order: slot 0 (\"ddddd\", len 5), slot 2 (\"ccc\", len 3)\n" ++
+     "      weighted = SlotMap.drain sm 0 (\\acc s -> acc * 10 + String.length &s)\n" ++
+     "      emptySm = SlotMap.new ()\n" ++
+     "      emptyRes = SlotMap.drain emptySm 7 (\\acc x -> acc + x)\n" ++
+     "  in weighted * 10 + emptyRes\n")
+    -- weighted = (0*10 + 5)*10 + 3 = 53; 53*10 + 7 = 537
+    (.ok (.int 537))
+
   runDifferentialCase tc "stage2_gcarena_cyclic_graph_and_compaction"
     ("pure module Stage2GcArena exposing (main)\n\n" ++
      "record Node = { label : String, weight : Int, next : Maybe (GcId Node) }\n\n" ++
@@ -3171,6 +3245,78 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   runNativeCase tc "stage3_shell_oneshot_and_reqchannel_actor"
     [("Stage3Actor.xy", stage3ActorSrc)] []
     "10\n103\n3\n1\n"
+
+  -- 6. Stage 2+3: Linear `SlotMap File` & `SlotMap (Sender String)` pools + `SlotMap.drain` with linear `Console` accumulator!
+  let linearPoolSrc :=
+    "shell module LinearSlotMapPool exposing (main)\n\n" ++
+    "openOrTrap : &String -> File\n" ++
+    "partial openOrTrap path =\n" ++
+    "  case File.openWrite path of\n" ++
+    "    Ok f -> f\n" ++
+    "    Err _ ->\n" ++
+    "      let _ = 1 / 0\n" ++
+    "      in openOrTrap path\n\n" ++
+    "drainAllRecv : Receiver String -> Int -> (Receiver String, Int)\n" ++
+    "partial drainAllRecv rx acc =\n" ++
+    "  let (rx, m) = Channel.recv rx\n" ++
+    "  in case m of\n" ++
+    "    Nothing -> (rx, acc)\n" ++
+    "    Just s -> drainAllRecv rx (acc + String.length &s)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  -- Part A: Pool of linear `File` handles stored in `SlotMap File`,\n" ++
+    "  -- with early `SlotMap.remove`, read-only `SlotMap.get`, and `SlotMap.drain` threading linear `Console`.\n" ++
+    "  let f1 = openOrTrap &\"out/stage2_lin_pool_1.txt\"\n" ++
+    "      f2 = openOrTrap &\"out/stage2_lin_pool_2.txt\"\n" ++
+    "      f3 = openOrTrap &\"out/stage2_lin_pool_3.txt\"\n" ++
+    "      (pool, _id1) = SlotMap.insert (SlotMap.new ()) f1\n" ++
+    "      (pool, id2) = SlotMap.insert pool f2\n" ++
+    "      (pool, id3) = SlotMap.insert pool f3\n" ++
+    "      hasId3 = case SlotMap.get &pool id3 of\n" ++
+    "        Just _ref -> 1\n" ++
+    "        Nothing -> 0\n" ++
+    "      (pool, mbF2) = SlotMap.remove pool id2\n" ++
+    "      removedOk = case mbF2 of\n" ++
+    "        Nothing -> 0\n" ++
+    "        Just f ->\n" ++
+    "          let (f, _w) = File.write f &\"early\"\n" ++
+    "              _ = File.close f\n" ++
+    "          in 1\n" ++
+    "      remLen = SlotMap.len &pool\n" ++
+    "      c = SlotMap.drain pool c (\\con f ->\n" ++
+    "        let (f, _w) = File.write f &\"drained\"\n" ++
+    "            _ = File.close f\n" ++
+    "        in Console.print con &\"closed\")\n" ++
+    "      -- Part B: Pool of linear `Sender String` endpoints drained across a real channel!\n" ++
+    "      (tx0, rx) = Channel.new ()\n" ++
+    "      tx1 = Channel.cloneSender &tx0\n" ++
+    "      tx2 = Channel.cloneSender &tx0\n" ++
+    "      (txPool, _sid0) = SlotMap.insert (SlotMap.new ()) tx0\n" ++
+    "      (txPool, sid1) = SlotMap.insert txPool tx1\n" ++
+    "      (txPool, _sid2) = SlotMap.insert txPool tx2\n" ++
+    "      (txPool, mbTx1) = SlotMap.remove txPool sid1\n" ++
+    "      _ = case mbTx1 of\n" ++
+    "        Nothing -> ()\n" ++
+    "        Just s ->\n" ++
+    "          let (s, _ok) = Channel.send s \"removed\"\n" ++
+    "          in Channel.closeSender s\n" ++
+    "      sentPooled = SlotMap.drain txPool 0 (\\cnt s ->\n" ++
+    "        let (s, ok) = Channel.send s \"pooled\"\n" ++
+    "            _ = Channel.closeSender s\n" ++
+    "        in case ok of\n" ++
+    "          True -> cnt + 1\n" ++
+    "          False -> cnt)\n" ++
+    "      (rx, totalChars) = drainAllRecv rx 0\n" ++
+    "      _ = Channel.closeReceiver rx\n" ++
+    "      c = Console.printInt c hasId3\n" ++
+    "      c = Console.printInt c removedOk\n" ++
+    "      c = Console.printInt c remLen\n" ++
+    "      c = Console.printInt c sentPooled\n" ++
+    "  in Console.printInt c totalChars\n"
+  -- 2 "closed" lines + hasId3=1, removedOk=1, remLen=2, sentPooled=2, totalChars=7+6+6=19
+  runNativeCase tc "stage2_shell_linear_slotmap_files_and_senders_pool"
+    [("LinearSlotMapPool.xy", linearPoolSrc)] []
+    "closed\nclosed\n1\n1\n2\n2\n19\n"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
@@ -3905,5 +4051,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-3 tests passed (unit + zero-cost/in-place IR checks + 170 rejection + 70+ HOL/Isar verification & soundness regression + 68 differential + 5 native shell/FFI/concurrency + 2 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-3 tests passed (unit + zero-cost/in-place IR checks + 176 rejection + 70+ HOL/Isar verification & soundness regression + 69 differential + 6 native shell/FFI/concurrency + 2 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

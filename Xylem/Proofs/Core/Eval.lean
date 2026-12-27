@@ -330,6 +330,38 @@ theorem evalParMapLoop_mono {prog : CoreProgram}
       simp only [hclo] at h; rw [hclo2]
       exact ih (y :: acc) h
 
+theorem evalSlotMapDrainLoop_mono {prog : CoreProgram}
+    {step1 step2 : ValEnv -> CoreExpr -> EvalResult}
+    (hStep : ∀ env e res, res ≠ .outOfSteps -> step1 env e = res -> step2 env e = res)
+    (fnVal : Val) (slots : List (Int × Option Val)) (acc : Val) {res : EvalResult}
+    (hNe : res ≠ .outOfSteps)
+    (h : evalSlotMapDrainLoop prog step1 fnVal slots acc = res) :
+    evalSlotMapDrainLoop prog step2 fnVal slots acc = res := by
+  induction slots generalizing acc with
+  | nil => exact h
+  | cons entry rest ih =>
+    rcases entry with ⟨gen, optV⟩
+    cases optV with
+    | none =>
+      simp only [evalSlotMapDrainLoop] at h ⊢
+      exact ih acc h
+    | some v =>
+      simp only [evalSlotMapDrainLoop] at h ⊢
+      cases hclo : evalCloStep prog step1 fnVal [acc, v] with
+      | outOfSteps =>
+        simp [hclo] at h
+        exact absurd h.symm hNe
+      | trap r =>
+        have hclo2 := evalCloStep_mono hStep (by simp) hclo
+        simp only [hclo] at h; rw [hclo2]; exact h
+      | internalError m =>
+        have hclo2 := evalCloStep_mono hStep (by simp) hclo
+        simp only [hclo] at h; rw [hclo2]; exact h
+      | ok acc' =>
+        have hclo2 := evalCloStep_mono hStep (by simp) hclo
+        simp only [hclo] at h; rw [hclo2]
+        exact ih acc' h
+
 theorem evalPrimCall_mono {prog : CoreProgram}
     {step1 step2 : ValEnv -> CoreExpr -> EvalResult}
     (hStep : ∀ env e res, res ≠ .outOfSteps -> step1 env e = res -> step2 env e = res)
@@ -341,6 +373,23 @@ theorem evalPrimCall_mono {prog : CoreProgram}
   | arenaTryGet | slotMapGet | slotMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
     unfold evalPrimCall at h ⊢
     exact h
+  | slotMapDrain =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons smVal rest =>
+      cases smVal with
+      | slotMap _ slots _ _ =>
+        cases rest with
+        | cons initVal rest2 =>
+          cases rest2 with
+          | cons fnVal rest3 =>
+            cases rest3 with
+            | nil => exact evalSlotMapDrainLoop_mono hStep fnVal slots initVal hNe h
+            | cons _ _ => exact h
+          | nil => exact h
+        | nil => exact h
+      | _ => exact h
+    | nil => exact h
   | parJoin =>
     unfold evalPrimCall at h ⊢
     cases argVals with

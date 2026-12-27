@@ -664,6 +664,48 @@ private theorem evalParMapLoop_sim (prog : CoreProgram) (b' : Nat)
         fVal xs (y :: acc) hNe hb2
       exact ⟨max b1 b2, by rw [hb1']; exact hb2'⟩
 
+private theorem evalSlotMapDrainLoop_sim (prog : CoreProgram) (b' : Nat)
+    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
+      ∃ bOut, evalCloStep (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) cloVal cArgs = res)
+    (fnVal : Val) (slots : List (Int × Option Val)) (acc : Val) {res : EvalResult}
+    (hNe : res ≠ .outOfSteps)
+    (h : evalSlotMapDrainLoop prog (evalExpr b' prog) fnVal slots acc = res) :
+    ∃ bOut, evalSlotMapDrainLoop (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) fnVal slots acc = res := by
+  induction slots generalizing acc with
+  | nil => exact ⟨0, h⟩
+  | cons entry rest ih =>
+    rcases entry with ⟨gen, optV⟩
+    cases optV with
+    | none =>
+      simp only [evalSlotMapDrainLoop] at h ⊢
+      exact ih acc h
+    | some v =>
+      simp only [evalSlotMapDrainLoop] at h ⊢
+      cases hstep : evalCloStep prog (evalExpr b' prog) fnVal [acc, v] with
+      | outOfSteps =>
+        simp [hstep] at h
+        exact absurd h.symm hNe
+      | trap r =>
+        simp only [hstep] at h; subst h
+        rcases hClo fnVal [acc, v] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
+        exact ⟨b1, by rw [hb1]⟩
+      | internalError m =>
+        simp only [hstep] at h; subst h
+        rcases hClo fnVal [acc, v] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
+        exact ⟨b1, by rw [hb1]⟩
+      | ok acc' =>
+        simp only [hstep] at h
+        rcases hClo fnVal [acc, v] (.ok acc') (by simp) hstep with ⟨b1, hb1⟩
+        rcases ih acc' h with ⟨b2, hb2⟩
+        have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog))
+          (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
+          (by simp) hb1
+        have hb2' := evalSlotMapDrainLoop_mono (step2 := evalExpr (max b1 b2) (insertProgramDrops prog))
+          (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
+          fnVal rest acc' hNe hb2
+        exact ⟨max b1 b2, by rw [hb1']; exact hb2'⟩
+
 private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
     (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
       evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
@@ -675,6 +717,23 @@ private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
   cases op with
   | arenaTryGet | slotMapGet | slotMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
     exact ⟨0, h⟩
+  | slotMapDrain =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons smVal rest =>
+      cases smVal with
+      | slotMap _ slots _ _ =>
+        cases rest with
+        | cons initVal rest2 =>
+          cases rest2 with
+          | cons fnVal rest3 =>
+            cases rest3 with
+            | nil => exact evalSlotMapDrainLoop_sim prog b' hClo fnVal slots initVal hNe h
+            | cons _ _ => exact ⟨0, h⟩
+          | nil => exact ⟨0, h⟩
+        | nil => exact ⟨0, h⟩
+      | _ => exact ⟨0, h⟩
+    | nil => exact ⟨0, h⟩
   | parJoin =>
     unfold evalPrimCall at h ⊢
     cases argVals with

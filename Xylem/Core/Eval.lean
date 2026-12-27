@@ -598,6 +598,15 @@ def evalParMapLoop (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult
     | .ok y => evalParMapLoop prog step fVal xs (y :: acc)
     | other => other
 
+def evalSlotMapDrainLoop (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+    (fnVal : Val) : List (Int × Option Val) -> Val -> EvalResult
+  | [], acc => .ok acc
+  | (_, none) :: rest, acc => evalSlotMapDrainLoop prog step fnVal rest acc
+  | (_, some v) :: rest, acc =>
+    match evalCloStep prog step fnVal [acc, v] with
+    | .ok acc' => evalSlotMapDrainLoop prog step fnVal rest acc'
+    | other => other
+
 def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
     (op : CorePrimOp) (argVals : List Val) (retTy : Ty) : EvalResult :=
   match op with
@@ -649,6 +658,11 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           | _ =>
             .ok (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
       | _ => .internalError "unexpected return type for SlotMap.remove"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .slotMapDrain =>
+    match argVals with
+    | [.slotMap _ slots _ _, initVal, fnVal] =>
+      evalSlotMapDrainLoop prog step fnVal slots initVal
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .gcArenaTryGet =>
     match argVals with

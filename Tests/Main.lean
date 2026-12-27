@@ -1465,6 +1465,196 @@ private def testRejections : IO Unit := do
     | .ok (.int 20) => pure ()
     | other => throw <| IO.userError s!"FAIL [reg_s1r2_3_valid_higher_order_lt]: expected 20, got {repr other}"
 
+  -- REG-S1R3-1..6: Directed Region-Flow lifetime & closure-capture regression suite!
+  -- REG-S1R3-1: polymorphic identity lambda, multi-ctor ADT (`Maybe`), Arena, Array (zero `.leaf` flattening!)
+  assertReject "reg_s1r3_1_id_lambda_swap_pair"
+    ("pure module IdLamSwap exposing (bad, main)\n\n" ++
+     "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "bad a b = (\\p -> p) (b, a)\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r3_1_id_lambda_closure_capture"
+    ("pure module IdLamCap exposing (bad, main)\n\n" ++
+     "bad : &'a String -> (&'a String, Int -> Int)\n" ++
+     "bad a = (\\p -> p) (a, \\_x -> String.length a)\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r3_1_maybe_multi_ctor_swap"
+    ("pure module MaybeSwap exposing (idMaybe, bad, main)\n\n" ++
+     "idMaybe : Maybe t -> Maybe t\n" ++
+     "idMaybe m = m\n\n" ++
+     "bad : &'a String -> &'b String -> Maybe (&'a String, &'b String)\n" ++
+     "bad a b = idMaybe (Just (b, a))\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r3_1_arena_get_swap"
+    ("pure module ArenaSwap exposing (bad, main)\n\n" ++
+     "bad : &'a (Arena (&'b String, &'a String)) -> ArenaId (&'b String, &'a String) -> (&'a String, &'b String)\n" ++
+     "bad ar id = copy (Arena.get ar id)\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r3_1_slotmap_get_swap"
+    ("pure module SlotMapSwap exposing (bad, main)\n\n" ++
+     "bad : &'a (SlotMap (&'b String, &'a String)) -> SlotId (&'b String, &'a String) -> Maybe (&'a String, &'b String)\n" ++
+     "bad sm id =\n" ++
+     "  case SlotMap.get sm id of\n" ++
+     "    Just p -> Just (copy p)\n" ++
+     "    Nothing -> Nothing\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r3_1_gcarena_tryget_swap"
+    ("pure module GcArenaSwap exposing (bad, main)\n\n" ++
+     "bad : &'a (GcArena (&'b String, &'a String)) -> GcId (&'b String, &'a String) -> Maybe (&'a String, &'b String)\n" ++
+     "bad gc id =\n" ++
+     "  case GcArena.tryGet gc id of\n" ++
+     "    Just p -> Just (copy p)\n" ++
+     "    Nothing -> Nothing\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r3_1_array_lit_swap"
+    ("pure module ArrSwap exposing (bad, main)\n\n" ++
+     "bad : &'a String -> &'b String -> Array (&'a String, &'b String)\n" ++
+     "bad a b = [(b, a)]\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  -- REG-S1R3-2: curried closures (`idCurried`, `makePair` curried bypass)
+  assertReject "reg_s1r3_2_idCurried_nested_fn_cap"
+    ("pure module IdCurriedCap exposing (idCurried, bad, main)\n\n" ++
+     "idCurried : (Int -> (Int -> Int)) -> (Int -> (Int -> Int))\n" ++
+     "idCurried f = f\n\n" ++
+     "bad : &'a String -> (&'a String, Int -> Int)\n" ++
+     "bad a =\n  let cur = idCurried (\\_x -> \\_y -> String.length a)\n  in (a, cur 0)\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r3_2_curried_return_swap"
+    ("pure module CurriedSwap exposing (bad, main)\n\n" ++
+     "bad : &'a String -> &'b String -> (Int -> (Int -> (&'a String, &'b String)))\n" ++
+     "bad a b = \\_x -> \\_y -> (b, a)\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  -- REG-S1R3-3: higher-order callback param swaps & callback closure captures (`Par.map`, `applyWith*`)
+  assertReject "reg_s1r3_3_callback_param_swap"
+    ("pure module CbSwap exposing (applyWithPair, bad, main)\n\n" ++
+     "applyWithPair : t1 -> t2 -> (t1 -> t2 -> r) -> r\n" ++
+     "applyWithPair x y f = f x y\n\n" ++
+     "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "bad a b = applyWithPair a b (\\x y -> (y, x))\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r3_3_callback_closure_capture"
+    ("pure module CbCap exposing (applyWith, bad, main)\n\n" ++
+     "applyWith : t -> (t -> r) -> r\n" ++
+     "applyWith x f = f x\n\n" ++
+     "bad : &'a String -> (&'a String, Int -> Int)\n" ++
+     "bad a = (a, applyWith a (\\x -> \\_n -> String.length x))\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r3_3_par_map_callback_capture"
+    ("pure module ParMapCap exposing (bad, main)\n\n" ++
+     "bad : &'a (Array String) -> (&'a (Array String), Array (Int -> Int))\n" ++
+     "bad xs = (xs, Par.map xs (\\x -> \\_n -> String.length x))\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  -- REG-S1R3-4: multi-segment nested `recordUpdate` swaps & nested closure-field captures
+  assertReject "reg_s1r3_4_nested_record_update_swap"
+    ("pure module NestedRecSwap exposing (Inner(..), Outer(..), bad, main)\n\n" ++
+     "record Inner 'a 'b = { x : &'a String, y : &'b String }\n" ++
+     "record Outer 'a 'b = { inner : Inner 'a 'b }\n\n" ++
+     "bad : &'a String -> &'b String -> Outer 'a 'b\n" ++
+     "bad a b =\n" ++
+     "  let o = Outer { inner = Inner { x = a, y = b } }\n" ++
+     "  in { o | inner.x = b, inner.y = a }\n\nmain : Int\nmain = 0\n")
+    "does not match declared return lifetime position"
+  assertReject "reg_s1r3_4_nested_record_update_closure_cap"
+    ("pure module NestedRecCap exposing (Inner(..), Outer(..), bad, main)\n\n" ++
+     "record Inner 'a = { s : &'a String, f : Int -> Int }\n" ++
+     "record Outer 'a = { inner : Inner 'a }\n\n" ++
+     "bad : &'a String -> Outer 'a\n" ++
+     "bad a =\n" ++
+     "  let o = Outer { inner = Inner { s = a, f = \\_x -> 0 } }\n" ++
+     "  in { o | inner.f = \\_x -> String.length a }\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  -- Additional adversarial soundness tests: polymorphic capture smuggling, contravariant closure
+  -- smuggling, Dual record closure fields, and invariant Channel endpoint swap!
+  assertReject "reg_s1r3_capture_poly_into_monomorphic_fn"
+    ("pure module CapPoly exposing (capturePoly, bad, main)\n\n" ++
+     "capturePoly : t -> (Int -> Int)\n" ++
+     "capturePoly x = \\_z -> let _ = copy x in 0\n\n" ++
+     "bad : &'a String -> (&'a String, Int -> Int)\n" ++
+     "bad a = (a, capturePoly a)\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r3_smuggle_contravariant_fn_cap"
+    ("pure module SmuggleFn exposing (smuggleFn, main)\n\n" ++
+     "smuggleFn : &'a String -> (&'a String -> Int) -> (&'a String, Int -> Int)\n" ++
+     "smuggleFn a g = (a, \\_z -> let s = \"hi\" in g &s)\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r3_smuggle_contravariant_record_cap"
+    ("pure module SmuggleRec exposing (ContraWrap(..), smuggle, main)\n\n" ++
+     "record ContraWrap 'a = { f : &'a String -> Int }\n\n" ++
+     "smuggle : &'a String -> &'b String -> ContraWrap 'a -> (&'a String, ContraWrap 'b)\n" ++
+     "smuggle a _b c =\n  let g = c.f\n  in (a, ContraWrap { f = \\x -> g x })\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r3_dual_record_bad_pure_field"
+    ("pure module DualBad exposing (Dual(..), bad, main)\n\n" ++
+     "record Dual 'a = { f : Int -> Int, g : Int -> &'a String }\n\n" ++
+     "bad : &'a String -> Dual 'a\n" ++
+     "bad a = Dual { f = \\_x -> String.length a, g = \\_x -> a }\n\nmain : Int\nmain = 0\n")
+    "returned closure captures borrow lifetime"
+  assertReject "reg_s1r3_channel_invariant_swap"
+    ("shell module ChanSwap exposing (bad, main)\n\n" ++
+     "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "bad a b =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      (tx, _) = Channel.send tx (b, a)\n" ++
+     "      _ = Channel.closeSender tx\n" ++
+     "      (rx, m) = Channel.recv rx\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in case m of\n" ++
+     "       Just p -> p\n" ++
+     "       Nothing -> (a, b)\n\nmain : Console -> Console\nmain c = c\n")
+    "does not match declared return lifetime position"
+  -- REG-S1R3-5 & REG-S1R3-6 positive acceptance tests (zero false positives!):
+  -- `selectFirst b a`, `Par.join` pure sibling closure, `pairClos`, `Task.scope` pure sibling,
+  -- `Dual` record valid field capture, `fixSwap` full overwrite, `applyWithPair` valid order,
+  -- local `case` borrow join!
+  match compileToCore
+      ("shell module ValidRegionFlow exposing (Pair(..), Dual(..), selectFirst, pairClos, applyWithPair, okSelect, okParJoin, okPairClos, okTaskScope, okDual, okFixSwap, okApply, okLocalJoin, main)\n\n" ++
+       "record Pair 'a 'b = { x : &'a String, y : &'b String }\n" ++
+       "record Dual 'a = { f : Int -> Int, g : Int -> &'a String }\n\n" ++
+       "selectFirst : &'a String -> t -> &'a String\n" ++
+       "selectFirst x _y = x\n\n" ++
+       "pairClos : (Int -> &'a String) -> (Int -> (Int -> Int)) -> (&'a String, Int -> Int)\n" ++
+       "pairClos f g = (f 0, g 0)\n\n" ++
+       "applyWithPair : t1 -> t2 -> (t1 -> t2 -> r) -> r\n" ++
+       "applyWithPair x y f = f x y\n\n" ++
+       "okSelect : &'a String -> &'b String -> &'b String\n" ++
+       "okSelect a b = selectFirst b a\n\n" ++
+       "okParJoin : &'a String -> (&'a String, Int -> Int)\n" ++
+       "okParJoin a = Par.join (\\_u -> a) (\\_u -> \\_y -> 7)\n\n" ++
+       "okPairClos : &'a String -> (&'a String, Int -> Int)\n" ++
+       "okPairClos a = pairClos (\\_x -> a) (\\_y -> \\_z -> 11)\n\n" ++
+       "okTaskScope : &'a String -> (&'a String, Int -> Int)\n" ++
+       "okTaskScope a = Task.scope (\\sc -> (sc, (a, \\_x -> 13)))\n\n" ++
+       "okDual : &'a String -> Dual 'a\n" ++
+       "okDual a = Dual { f = \\_x -> 5, g = \\_x -> a }\n\n" ++
+       "okFixSwap : &'a String -> &'b String -> Pair 'a 'b\n" ++
+       "okFixSwap a b =\n" ++
+       "  let p = Pair { x = b, y = a }\n" ++
+       "  in { p | x = a, y = b }\n\n" ++
+       "okApply : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+       "okApply a b = applyWithPair a b (\\x y -> (x, y))\n\n" ++
+       "okLocalJoin : &'a String -> &'b String -> Int\n" ++
+       "okLocalJoin a b =\n" ++
+       "  let s = case True of\n" ++
+       "            True -> a\n" ++
+       "            False -> b\n" ++
+       "  in String.length s\n\n" ++
+       "main : Console -> Console\nmain c =\n" ++
+       "  let s1 = \"hi\"\n" ++
+       "      s2 = \"bye\"\n" ++
+       "      r1 = okSelect &s1 &s2\n" ++
+       "      (r2, f2) = okParJoin &s1\n" ++
+       "      (r3, f3) = okPairClos &s1\n" ++
+       "      (r4, f4) = okTaskScope &s1\n" ++
+       "      d = okDual &s1\n" ++
+       "      p = okFixSwap &s1 &s2\n" ++
+       "      (a5, b5) = okApply &s1 &s2\n" ++
+       "      lj = okLocalJoin &s1 &s2\n" ++
+       "      tot = String.length r1 + String.length r2 + f2 0 + String.length r3 + f3 0 +\n" ++
+       "            String.length r4 + f4 0 + (d.f) 0 + String.length ((d.g) 0) +\n" ++
+       "            String.length p.x + String.length p.y + String.length a5 + String.length b5 + lj\n" ++
+       "  in Console.printInt c tot\n") with
+  | .error e => throw <| IO.userError s!"FAIL [reg_s1r3_valid_region_flow]: {e.message}"
+  | .ok _ => pure ()
+
   -- === Stage 1 rejections: explicit `Eq a =>` syntax, strict written contracts, principal Affine/Linear inference ===
   assertReject "stage1_eq_unknown_typeclass"
     "core module M exposing (main)\n\nf : Ord a => a -> Bool\nf _x = True\n\nmain = 0\n"

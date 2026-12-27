@@ -43,14 +43,28 @@ structure HolModuleExport where
 
 /-- Exhaustive classification of whether a `BuiltinOp` can trap at runtime. -/
 def BuiltinOp.canTrap : BuiltinOp -> Bool
+  | .assertCond
+  | .int32Quot | .int32Rem
   | .floatAdd | .floatSub | .floatMul | .floatDiv
-  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt
+  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt | .floatToFloat32
+  | .float32Add | .float32Sub | .float32Mul | .float32Div
+  | .float32Neg | .float32Abs | .float32Sqrt | .float32FromInt | .float32FromFloat | .float32ToFloat
+  | .floatMathUn _ _ | .floatMathBin _ _
+  | .vecScale _ | .vecDot _ | .vecLength _ | .vec3Cross
   | .byteAdd | .byteSub
   | .intQuot | .intRem
   | .stringByteAt
   | .arrayGet | .arraySet | .arraySwap
   | .arenaGet | .secMapSet | .gcArenaGet | .gcArenaSet | .gcArenaCompact => true
-  | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare
+  | .intConst _ _
+  | .intWrapAdd _ | .intWrapSub _ | .intWrapMul _
+  | .intBitAnd _ | .intBitOr _ | .intBitXor _ | .intBitNot _
+  | .int32FromInt | .int32ToInt | .int32Compare
+  | .uint32FromInt | .uint32ToInt | .uint32Compare
+  | .uint64FromInt | .uint64ToInt | .uint64WrapFromInt | .uint64WrapToInt | .uint64Compare
+  | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare | .floatToInt
+  | .float32Lt | .float32Le | .float32Gt | .float32Ge | .float32Compare | .float32ToInt
+  | .vecNew _
   | .byteFromInt | .byteToInt | .byteCompare
   | .charFromInt | .charToInt | .charCompare
   | .intCompare | .boolCompare | .unitCompare
@@ -61,7 +75,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .secMapNew | .secMapGet | .secMapRemove | .secMapClear | .secMapLen
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintInt
+  | .consolePrint | .consolePrintInt | .consoleReadLine
   | .fileOpenWrite | .fileOpenRead | .fileWrite | .fileReadAll | .fileClose
   | .taskScope | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
@@ -70,20 +84,38 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
 
 /-- Exhaustive expected argument arity for every `BuiltinOp`. -/
 def BuiltinOp.arity : BuiltinOp -> Nat
-  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt
+  | .intConst _ _ => 0
+  | .assertCond
+  | .intBitNot _
+  | .int32FromInt | .int32ToInt
+  | .uint32FromInt | .uint32ToInt
+  | .uint64FromInt | .uint64ToInt | .uint64WrapFromInt | .uint64WrapToInt
+  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt | .floatToFloat32 | .floatToInt
+  | .float32Neg | .float32Abs | .float32Sqrt | .float32FromInt | .float32FromFloat | .float32ToFloat | .float32ToInt
+  | .floatMathUn _ _
+  | .vecLength _
   | .byteFromInt | .byteToInt | .charFromInt | .charToInt
   | .stringLength | .stringFromInt | .stringFromUtf8
   | .arrayLength
   | .arenaNew | .arenaLen | .arenaIdIndex
   | .slotMapNew | .slotMapLen | .secMapNew | .secMapClear | .secMapLen
   | .gcArenaNew | .gcArenaLen | .gcIdIndex
+  | .consoleReadLine
   | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
   | .taskScope
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => 1
+  | .intWrapAdd _ | .intWrapSub _ | .intWrapMul _
+  | .intBitAnd _ | .intBitOr _ | .intBitXor _
+  | .int32Quot | .int32Rem | .int32Compare
+  | .uint32Compare | .uint64Compare
   | .floatAdd | .floatSub | .floatMul | .floatDiv
   | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare
+  | .float32Add | .float32Sub | .float32Mul | .float32Div
+  | .float32Lt | .float32Le | .float32Gt | .float32Ge | .float32Compare
+  | .floatMathBin _ _
+  | .vecScale _ | .vecDot _ | .vec3Cross
   | .byteAdd | .byteSub | .byteCompare | .charCompare
   | .intQuot | .intRem | .intCompare | .boolCompare | .unitCompare
   | .stringAppend | .stringCompare | .stringByteAt
@@ -94,8 +126,23 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .parJoin | .parMap
   | .consolePrint | .consolePrintInt | .fileWrite
   | .chanSend | .oneshotSend | .reqChanCall => 2
+  | .vecNew dim => dim
   | .arraySet | .arraySwap | .slotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
   | .gcArenaCompact => 4
+
+def intWidthPrefix : IntWidth -> String
+  | .i64 => "Int"
+  | .i32 => "Int32"
+  | .u32 => "UInt32"
+  | .u64 => "UInt64"
+  | .u8 => "Byte"
+
+def floatMathUnName : FloatMathUnOp -> String
+  | .sin => "sin" | .cos => "cos" | .tan => "tan" | .asin => "asin" | .acos => "acos"
+  | .floor => "floor" | .ceil => "ceil" | .round => "round" | .exp => "exp" | .log => "log"
+
+def floatMathBinName : FloatMathBinOp -> String
+  | .atan2 => "atan2" | .min => "min" | .max => "max" | .pow => "pow"
 
 def stripCanonPrefix (canon : String) : String :=
   match canon.splitOn "$" with
@@ -105,6 +152,28 @@ def stripCanonPrefix (canon : String) : String :=
 /-- Canonical Xylem surface name for every pure `BuiltinOp` (`SEAM-S1-3`: avoids leaking
     Lean `repr` strings and unifies direct calls with first-class builtin references). -/
 def BuiltinOp.holName : BuiltinOp -> String
+  | .assertCond => "assert"
+  | .intConst w isMax => s!"{intWidthPrefix w}.{if isMax then "max" else "min"}"
+  | .intWrapAdd w => s!"{intWidthPrefix w}.wrappingAdd"
+  | .intWrapSub w => s!"{intWidthPrefix w}.wrappingSub"
+  | .intWrapMul w => s!"{intWidthPrefix w}.wrappingMul"
+  | .intBitAnd w => s!"{intWidthPrefix w}.bitAnd"
+  | .intBitOr w => s!"{intWidthPrefix w}.bitOr"
+  | .intBitXor w => s!"{intWidthPrefix w}.bitXor"
+  | .intBitNot w => s!"{intWidthPrefix w}.bitNot"
+  | .int32FromInt => "Int32.fromInt"
+  | .int32ToInt => "Int32.toInt"
+  | .int32Quot => "Int32.quot"
+  | .int32Rem => "Int32.rem"
+  | .int32Compare => "Int32.compare"
+  | .uint32FromInt => "UInt32.fromInt"
+  | .uint32ToInt => "UInt32.toInt"
+  | .uint32Compare => "UInt32.compare"
+  | .uint64FromInt => "UInt64.fromInt"
+  | .uint64ToInt => "UInt64.toInt"
+  | .uint64WrapFromInt => "UInt64.wrappingFromInt"
+  | .uint64WrapToInt => "UInt64.wrappingToInt"
+  | .uint64Compare => "UInt64.compare"
   | .intQuot => "Int.quot"
   | .intRem => "Int.rem"
   | .intCompare => "Int.compare"
@@ -126,11 +195,36 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .floatAbs => "Float.abs"
   | .floatSqrt => "Float.sqrt"
   | .floatFromInt => "Float.fromInt"
+  | .floatToFloat32 => "Float.toFloat32"
+  | .floatToInt => "Float.toInt"
   | .floatLt => "Float.lt"
   | .floatLe => "Float.le"
   | .floatGt => "Float.gt"
   | .floatGe => "Float.ge"
   | .floatCompare => "Float.compare"
+  | .float32Add => "Float32.add"
+  | .float32Sub => "Float32.sub"
+  | .float32Mul => "Float32.mul"
+  | .float32Div => "Float32.div"
+  | .float32Neg => "Float32.neg"
+  | .float32Abs => "Float32.abs"
+  | .float32Sqrt => "Float32.sqrt"
+  | .float32Lt => "Float32.lt"
+  | .float32Le => "Float32.le"
+  | .float32Gt => "Float32.gt"
+  | .float32Ge => "Float32.ge"
+  | .float32Compare => "Float32.compare"
+  | .float32FromInt => "Float32.fromInt"
+  | .float32FromFloat => "Float32.fromFloat"
+  | .float32ToFloat => "Float32.toFloat"
+  | .float32ToInt => "Float32.toInt"
+  | .floatMathUn isF32 mop => s!"{if isF32 then "Float32" else "Float"}.{floatMathUnName mop}"
+  | .floatMathBin isF32 mop => s!"{if isF32 then "Float32" else "Float"}.{floatMathBinName mop}"
+  | .vecNew dim => s!"Vec{dim}.new"
+  | .vecScale dim => s!"Vec{dim}.scale"
+  | .vecDot dim => s!"Vec{dim}.dot"
+  | .vecLength dim => s!"Vec{dim}.length"
+  | .vec3Cross => "Vec3.cross"
   | .stringLength => "String.length"
   | .stringByteAt => "String.byteAt"
   | .stringAppend => "String.append"
@@ -174,6 +268,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .parMap => "Par.map"
   | .consolePrint => "Console.print"
   | .consolePrintInt => "Console.printInt"
+  | .consoleReadLine => "Console.readLine"
   | .fileOpenWrite => "File.openWrite"
   | .fileOpenRead => "File.openRead"
   | .fileWrite => "File.write"
@@ -209,8 +304,15 @@ def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
   | fuel' + 1 =>
     match applySubst s t with
     | .int => .ok .int
+    | .int32 => .ok (.adt "Int32" [])
+    | .uint32 => .ok (.adt "UInt32" [])
+    | .uint64 => .ok (.adt "UInt64" [])
     | .byte => .ok .byte
     | .float => .ok .float
+    | .float32 => .ok (.adt "Float32" [])
+    | .vec2 => .ok (.adt "Vec2" [])
+    | .vec3 => .ok (.adt "Vec3" [])
+    | .vec4 => .ok (.adt "Vec4" [])
     | .bool => .ok .bool
     | .char => .ok .char
     | .string => .ok .string
@@ -479,6 +581,8 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
       .ok (.const (findFnDisplay tm fnName) hty)
     | .foreignRef fnName _ _ _ =>
       .error s!"HOL export: foreign function `{stripCanonPrefix fnName}` cannot appear in HOL export"
+    | .builtinRef (.intConst .i64 false) _ _ _ => .ok (.intLit i64Min)
+    | .builtinRef (.intConst .i64 true) _ _ _ => .ok (.intLit i64Max)
     | .builtinRef op _ ty _ => do
       if op.requiresShellLayer then
         .error s!"HOL export: shell IO builtin `{repr op}` cannot appear in HOL export"
@@ -514,7 +618,12 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
         match holTermTy? 1024 tH with
         | some rt => .ok rt
         | none => .error s!"HOL export: ill-typed target for field `{stripCanonPrefix recName}.{fieldName}`"
-      .ok (.app (.const s!"{stripCanonPrefix recName}.{fieldName}" (.arrow rty fty)) tH)
+      let recDisp :=
+        if recName == "$Vec2" then "Vec2"
+        else if recName == "$Vec3" then "Vec3"
+        else if recName == "$Vec4" then "Vec4"
+        else stripCanonPrefix recName
+      .ok (.app (.const s!"{recDisp}.{fieldName}" (.arrow rty fty)) tH)
     | .recordUpdate base recName _ updates ty _ => do
       let bH <- texprToHol fuel' tm env used base
       let rty <- inferTyToHol 64 tm.subst ty
@@ -571,29 +680,129 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
           ([], env, used)
       let bodyH <- texprToHol fuel' tm finalEnv finalUsed body
       .ok (wrapsRev.foldl (fun acc w => w acc) bodyH)
-    | .unary op arg _ _ => do
+    | .unary op arg ty _ => do
       let aH <- texprToHol fuel' tm env used arg
       match op with
-      | .neg => .ok (.neg aH)
       | .not => .ok (.not aH)
-    | .binary op lhs rhs _ _ _ => do
+      | .neg =>
+        match applySubst tm.subst ty with
+        | .int => .ok (.neg aH)
+        | .float => .ok (.floatNeg aH)
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let name := match other with
+            | .int32 => "Int32.neg" | .float32 => "Float32.neg"
+            | .vec2 => "Vec2.neg" | .vec3 => "Vec3.neg" | .vec4 => "Vec4.neg"
+            | _ => "neg"
+          .ok (.app (.const name (.arrow hty hty)) aH)
+    | .binary op lhs rhs opTy _ _ => do
       let lH <- texprToHol fuel' tm env used lhs
       let rH <- texprToHol fuel' tm env used rhs
+      let resolvedOpTy := applySubst tm.subst opTy
       match op with
-      | .add => .ok (.add lH rH)
-      | .sub => .ok (.sub lH rH)
-      | .mul => .ok (.mul lH rH)
-      | .div => .ok (.ediv lH rH)
-      | .mod => .ok (.emod lH rH)
       | .eq => .ok (.eq lH rH)
       | .neq => .ok (.neq lH rH)
-      | .lt => .ok (.lt lH rH)
-      | .le => .ok (.le lH rH)
-      | .gt => .ok (.gt lH rH)
-      | .ge => .ok (.ge lH rH)
       | .and => .ok (.and lH rH)
       | .or => .ok (.or lH rH)
       | .pipe => .error "HOL export: unexpected undesugared `|>` operator"
+      | .add =>
+        match resolvedOpTy with
+        | .int => .ok (.add lH rH)
+        | .float => .ok (.floatAdd lH rH)
+        | .byte => .ok (.app (.app (.const "Byte.add" (.arrow .byte (.arrow .byte .byte))) lH) rH)
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let pfx := match other with
+            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
+            | .float32 => "Float32" | .vec2 => "Vec2" | .vec3 => "Vec3" | .vec4 => "Vec4"
+            | _ => "Num"
+          .ok (.app (.app (.const s!"{pfx}.add" (.arrow hty (.arrow hty hty))) lH) rH)
+      | .sub =>
+        match resolvedOpTy with
+        | .int => .ok (.sub lH rH)
+        | .float => .ok (.floatSub lH rH)
+        | .byte => .ok (.app (.app (.const "Byte.sub" (.arrow .byte (.arrow .byte .byte))) lH) rH)
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let pfx := match other with
+            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
+            | .float32 => "Float32" | .vec2 => "Vec2" | .vec3 => "Vec3" | .vec4 => "Vec4"
+            | _ => "Num"
+          .ok (.app (.app (.const s!"{pfx}.sub" (.arrow hty (.arrow hty hty))) lH) rH)
+      | .mul =>
+        match resolvedOpTy with
+        | .int => .ok (.mul lH rH)
+        | .float => .ok (.floatMul lH rH)
+        | .byte => .ok (.app (.app (.const "Byte.mul" (.arrow .byte (.arrow .byte .byte))) lH) rH)
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let pfx := match other with
+            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
+            | .float32 => "Float32" | .vec2 => "Vec2" | .vec3 => "Vec3" | .vec4 => "Vec4"
+            | _ => "Num"
+          .ok (.app (.app (.const s!"{pfx}.mul" (.arrow hty (.arrow hty hty))) lH) rH)
+      | .div =>
+        match resolvedOpTy with
+        | .int => .ok (.ediv lH rH)
+        | .float => .ok (.floatDiv lH rH)
+        | .byte => .ok (.app (.app (.const "Byte.div" (.arrow .byte (.arrow .byte .byte))) lH) rH)
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let pfx := match other with
+            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
+            | .float32 => "Float32" | .vec2 => "Vec2" | .vec3 => "Vec3" | .vec4 => "Vec4"
+            | _ => "Num"
+          .ok (.app (.app (.const s!"{pfx}.div" (.arrow hty (.arrow hty hty))) lH) rH)
+      | .mod =>
+        match resolvedOpTy with
+        | .int => .ok (.emod lH rH)
+        | .byte => .ok (.app (.app (.const "Byte.mod" (.arrow .byte (.arrow .byte .byte))) lH) rH)
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let pfx := match other with
+            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
+            | _ => "Num"
+          .ok (.app (.app (.const s!"{pfx}.mod" (.arrow hty (.arrow hty hty))) lH) rH)
+      | .lt =>
+        match resolvedOpTy with
+        | .int => .ok (.lt lH rH)
+        | .float => .ok (.floatLt lH rH)
+        | .byte => .ok (.lt (.byteToInt lH) (.byteToInt rH))
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let pfx := match other with
+            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
+          .ok (.app (.app (.const s!"{pfx}.lt" (.arrow hty (.arrow hty .bool))) lH) rH)
+      | .le =>
+        match resolvedOpTy with
+        | .int => .ok (.le lH rH)
+        | .float => .ok (.floatLe lH rH)
+        | .byte => .ok (.le (.byteToInt lH) (.byteToInt rH))
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let pfx := match other with
+            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
+          .ok (.app (.app (.const s!"{pfx}.le" (.arrow hty (.arrow hty .bool))) lH) rH)
+      | .gt =>
+        match resolvedOpTy with
+        | .int => .ok (.gt lH rH)
+        | .float => .ok (.floatLt rH lH)
+        | .byte => .ok (.gt (.byteToInt lH) (.byteToInt rH))
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let pfx := match other with
+            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
+          .ok (.app (.app (.const s!"{pfx}.gt" (.arrow hty (.arrow hty .bool))) lH) rH)
+      | .ge =>
+        match resolvedOpTy with
+        | .int => .ok (.ge lH rH)
+        | .float => .ok (.floatLe rH lH)
+        | .byte => .ok (.ge (.byteToInt lH) (.byteToInt rH))
+        | other => do
+          let hty <- inferTyToHol 64 tm.subst other
+          let pfx := match other with
+            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
+          .ok (.app (.app (.const s!"{pfx}.ge" (.arrow hty (.arrow hty .bool))) lH) rH)
     | .call callee args retTy _ => do
       let argHs <- args.mapM (texprToHol fuel' tm env used)
       let _ <- inferTyToHol 64 tm.subst retTy
@@ -888,12 +1097,25 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
             | _ => .error "HOL VC generation: unsupported lambda parameter pattern")
           (env, allBinders, extraBinders, pathHyps)
       collectExprVCs fuel' tm caller callerDecH preconds lEnv lAll lExtra lHyps body
-    | .unary op arg _ sp => do
+    | .unary op arg ty sp => do
       let subVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps arg
       match op with
       | .neg => do
         let aH <- toH arg
-        .ok (subVCs ++ [mk "int_overflow" sp (HolTerm.inI64 (.neg aH))])
+        match applySubst tm.subst ty with
+        | .int => .ok (subVCs ++ [mk "int_overflow" sp (HolTerm.inI64 (.neg aH))])
+        | .float => .ok (subVCs ++ [mk "float_finite" sp (.isFinite (.floatNeg aH))])
+        | .int32 =>
+          let i32Ty := HolTy.adt "Int32" []
+          .ok (subVCs ++ [mk "int_overflow" sp (.app (.const "Int32.negSafe" (.arrow i32Ty .bool)) aH)])
+        | .float32 =>
+          let f32Ty := HolTy.adt "Float32" []
+          .ok (subVCs ++ [mk "float_finite" sp (.app (.const "Float32.isFinite" (.arrow f32Ty .bool)) (.app (.const "Float32.neg" (.arrow f32Ty f32Ty)) aH))])
+        | .vec2 | .vec3 | .vec4 => do
+          let hty <- inferTyToHol 64 tm.subst ty
+          let pfx := match applySubst tm.subst ty with | .vec2 => "Vec2" | .vec3 => "Vec3" | _ => "Vec4"
+          .ok (subVCs ++ [mk "float_finite" sp (.app (.const s!"{pfx}.isFinite" (.arrow hty .bool)) (.app (.const s!"{pfx}.neg" (.arrow hty hty)) aH))])
+        | _ => .error "HOL VC generation: unary `-` on unsupported type"
       | .not => .ok subVCs
     | .binary .and l r _ _ _ => do
       let lVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps l
@@ -905,22 +1127,73 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
       let lH <- toH l
       let rVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders (pathHyps ++ [.not lH]) r
       .ok (lVCs ++ rVCs)
-    | .binary op l r _ _ sp => do
+    | .binary op l r opTy _ sp => do
       let lVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps l
       let rVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps r
       let lH <- toH l
       let rH <- toH r
+      let resolvedOpTy := applySubst tm.subst opTy
       let here <-
         match op with
-        | .add => .ok [mk "int_overflow" sp (HolTerm.inI64 (.add lH rH))]
-        | .sub => .ok [mk "int_overflow" sp (HolTerm.inI64 (.sub lH rH))]
-        | .mul => .ok [mk "int_overflow" sp (HolTerm.inI64 (.mul lH rH))]
-        | .div | .mod =>
-          .ok [mk "div_by_zero" sp
-            (.and (.neq rH (.intLit 0))
-              (.not (.and (.eq lH (.intLit i64Min)) (.eq rH (.intLit (-1))))))]
         | .eq | .neq | .lt | .le | .gt | .ge | .and | .or => .ok []
         | .pipe => .error "HOL VC generation: unexpected undesugared `|>` operator"
+        | .add =>
+          match resolvedOpTy with
+          | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.add lH rH))]
+          | .float => .ok [mk "float_finite" sp (.isFinite (.floatAdd lH rH))]
+          | .byte => .ok [mk "byte_overflow" sp (.le (.add (.byteToInt lH) (.byteToInt rH)) (.intLit 255))]
+          | other => do
+            let hty <- inferTyToHol 64 tm.subst other
+            let (kind, pfx) := match other with
+              | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
+              | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
+              | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
+              | _ => ("int_overflow", "Num")
+            .ok [mk kind sp (.app (.app (.const s!"{pfx}.addSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
+        | .sub =>
+          match resolvedOpTy with
+          | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.sub lH rH))]
+          | .float => .ok [mk "float_finite" sp (.isFinite (.floatSub lH rH))]
+          | .byte => .ok [mk "byte_overflow" sp (.le (.byteToInt rH) (.byteToInt lH))]
+          | other => do
+            let hty <- inferTyToHol 64 tm.subst other
+            let (kind, pfx) := match other with
+              | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
+              | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
+              | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
+              | _ => ("int_overflow", "Num")
+            .ok [mk kind sp (.app (.app (.const s!"{pfx}.subSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
+        | .mul =>
+          match resolvedOpTy with
+          | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.mul lH rH))]
+          | .float => .ok [mk "float_finite" sp (.isFinite (.floatMul lH rH))]
+          | .byte => .ok [mk "byte_overflow" sp (.le (.mul (.byteToInt lH) (.byteToInt rH)) (.intLit 255))]
+          | other => do
+            let hty <- inferTyToHol 64 tm.subst other
+            let (kind, pfx) := match other with
+              | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
+              | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
+              | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
+              | _ => ("int_overflow", "Num")
+            .ok [mk kind sp (.app (.app (.const s!"{pfx}.mulSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
+        | .div | .mod =>
+          match resolvedOpTy with
+          | .int =>
+            .ok [mk "div_by_zero" sp
+              (.and (.neq rH (.intLit 0))
+                (.not (.and (.eq lH (.intLit i64Min)) (.eq rH (.intLit (-1))))))]
+          | .float =>
+            .ok [mk "float_finite" sp (.and (.neq rH (.floatLit "0.0" 0.0)) (.isFinite (.floatDiv lH rH)))]
+          | .byte =>
+            .ok [mk "div_by_zero" sp (.neq (.byteToInt rH) (.intLit 0))]
+          | other => do
+            let hty <- inferTyToHol 64 tm.subst other
+            let (kind, pfx) := match other with
+              | .int32 => ("div_by_zero", "Int32") | .uint32 => ("div_by_zero", "UInt32")
+              | .uint64 => ("div_by_zero", "UInt64") | .float32 => ("float_finite", "Float32")
+              | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
+              | _ => ("div_by_zero", "Num")
+            .ok [mk kind sp (.app (.app (.const s!"{pfx}.divSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
       .ok (lVCs ++ rVCs ++ here)
     | .call callee args _ sp => do
       let argVCs <- walkList args
@@ -934,6 +1207,53 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
             .error s!"HOL VC generation: arity mismatch calling builtin `{repr op}`"
           else
             match op, argHs with
+            | .assertCond, [condH] =>
+              .ok [mk "assertion" sp condH]
+            | .int32Quot, [a, b] | .int32Rem, [a, b] =>
+              let i32Ty := HolTy.adt "Int32" []
+              .ok [mk "div_by_zero" sp (.app (.app (.const "Int32.divSafe" (.arrow i32Ty (.arrow i32Ty .bool))) a) b)]
+            | .floatToFloat32, [a] | .float32FromFloat, [a] =>
+              .ok [mk "float_finite" sp (.app (.const "Float32.fromFloatFinite" (.arrow .float .bool)) a)]
+            | .float32Add, [a, b] =>
+              let f32Ty := HolTy.adt "Float32" []
+              .ok [mk "float_finite" sp (.app (.app (.const "Float32.addSafe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
+            | .float32Sub, [a, b] =>
+              let f32Ty := HolTy.adt "Float32" []
+              .ok [mk "float_finite" sp (.app (.app (.const "Float32.subSafe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
+            | .float32Mul, [a, b] =>
+              let f32Ty := HolTy.adt "Float32" []
+              .ok [mk "float_finite" sp (.app (.app (.const "Float32.mulSafe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
+            | .float32Div, [a, b] =>
+              let f32Ty := HolTy.adt "Float32" []
+              .ok [mk "float_finite" sp (.app (.app (.const "Float32.divSafe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
+            | .float32Neg, [a] | .float32Abs, [a] | .float32Sqrt, [a] | .float32ToFloat, [a] =>
+              let f32Ty := HolTy.adt "Float32" []
+              .ok [mk "float_finite" sp (.app (.const s!"{op.holName}.safe" (.arrow f32Ty .bool)) a)]
+            | .float32FromInt, [a] =>
+              .ok [mk "float_finite" sp (.app (.const "Float32.fromIntFinite" (.arrow .int .bool)) a)]
+            | .floatMathUn false mop, [a] =>
+              .ok [mk "float_finite" sp (.isFinite (.app (.const s!"Float.{floatMathUnName mop}" (.arrow .float .float)) a))]
+            | .floatMathUn true mop, [a] =>
+              let f32Ty := HolTy.adt "Float32" []
+              .ok [mk "float_finite" sp (.app (.const s!"Float32.{floatMathUnName mop}.safe" (.arrow f32Ty .bool)) a)]
+            | .floatMathBin false mop, [a, b] =>
+              .ok [mk "float_finite" sp (.isFinite (.app (.app (.const s!"Float.{floatMathBinName mop}" (.arrow .float (.arrow .float .float))) a) b))]
+            | .floatMathBin true mop, [a, b] =>
+              let f32Ty := HolTy.adt "Float32" []
+              .ok [mk "float_finite" sp (.app (.app (.const s!"Float32.{floatMathBinName mop}.safe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
+            | .vecScale dim, [v, s] =>
+              let vTy := HolTy.adt s!"Vec{dim}" []
+              let f32Ty := HolTy.adt "Float32" []
+              .ok [mk "float_finite" sp (.app (.app (.const s!"Vec{dim}.scaleSafe" (.arrow vTy (.arrow f32Ty .bool))) v) s)]
+            | .vecDot dim, [a, b] =>
+              let vTy := HolTy.adt s!"Vec{dim}" []
+              .ok [mk "float_finite" sp (.app (.app (.const s!"Vec{dim}.dotSafe" (.arrow vTy (.arrow vTy .bool))) a) b)]
+            | .vecLength dim, [v] =>
+              let vTy := HolTy.adt s!"Vec{dim}" []
+              .ok [mk "float_finite" sp (.app (.const s!"Vec{dim}.lengthSafe" (.arrow vTy .bool)) v)]
+            | .vec3Cross, [a, b] =>
+              let vTy := HolTy.adt "Vec3" []
+              .ok [mk "float_finite" sp (.app (.app (.const "Vec3.crossSafe" (.arrow vTy (.arrow vTy .bool))) a) b)]
             | .intQuot, [a, b] | .intRem, [a, b] =>
               .ok [mk "div_by_zero" sp
                 (.and (.neq b (.intLit 0))

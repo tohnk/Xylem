@@ -353,6 +353,56 @@ private def runNativeCase (tc : Toolchain) (name : String) (files : List (String
     if runOut.stdout != expectedStdout then
       throw <| IO.userError s!"FAIL [{name}/{modeName}]: stdout mismatch: got `{runOut.stdout}`, expected `{expectedStdout}`"
 
+private def runNativeCaseWithStdin (tc : Toolchain) (name : String) (files : List (String × String))
+    (cShims : List System.FilePath) (stdinBytes : ByteArray) (expectedStdout : String) : IO Unit := do
+  let prog <-
+    match compileModulesToCore files with
+    | .ok p => pure p
+    | .error e =>
+      throw <| IO.userError s!"FAIL [{name}]: unexpected compile error at {e.file}:{e.span.startPos.line}:{e.span.startPos.col}: {e.message}"
+  let outDir : System.FilePath := "out/m3_native"
+  IO.FS.createDirAll outDir
+  let llPath := outDir / s!"{name}.ll"
+  let rtPath : System.FilePath := "runtime/xylem_rt.c"
+  let ll <-
+    match emitLlvmModule prog true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [{name}]: emitLlvmModule failed: {err}"
+  IO.FS.writeFile llPath ll
+  match <- verifyLlvmIr tc llPath with
+  | .ok () => pure ()
+  | .error err => throw <| IO.userError s!"FAIL [{name}]: opt verify failed:\n{err}"
+  let modes : List (String × Array String) :=
+    [ ("O3", #["-O3"])
+    , ("asan", #["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
+    ]
+  for (modeName, flags) in modes do
+    let binPath := outDir / s!"{name}_{modeName}"
+    match <- compileLlvmIr tc llPath (rtPath :: cShims) binPath flags with
+    | .ok () => pure ()
+    | .error err => throw <| IO.userError s!"FAIL [{name}/{modeName}]: clang failed:\n{err}"
+    let child <- IO.Process.spawn {
+      cmd := binPath.toString
+      args := #[]
+      env := leakEnv
+      stdin := .piped
+      stdout := .piped
+      stderr := .piped
+    }
+    let child <- do
+      let (stdinHandle, child') <- child.takeStdin
+      stdinHandle.write stdinBytes
+      stdinHandle.flush
+      pure child'
+    let stdoutTask <- IO.asTask child.stdout.readToEnd Task.Priority.dedicated
+    let stderrStr <- child.stderr.readToEnd
+    let exitCode <- child.wait
+    let stdoutStr <- IO.ofExcept stdoutTask.get
+    if exitCode != 0 then
+      throw <| IO.userError s!"FAIL [{name}/{modeName}]: expected exit 0, got {exitCode}\nstderr: {stderrStr}"
+    if stdoutStr != expectedStdout then
+      throw <| IO.userError s!"FAIL [{name}/{modeName}]: stdout mismatch: got `{stdoutStr}`, expected `{expectedStdout}`"
+
 private def testZeroCostRepresentations : IO Unit := do
   -- 1. Single-constructor single-field non-linear ADT -> bare `i64`, zero `xylem_alloc`
   let srcNodeId :=
@@ -1976,6 +2026,61 @@ private def testRejections : IO Unit := do
      "      bump a\n" ++
      "  in a\n")
     "expected `=` in `let` binding"
+  -- Odin/Zig built-in numeric/vector operators + assert + Console.readLine negative rejections
+  assertReject "odin_zig_ambiguous_unannotated_num_op_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let _f = \\x y -> x + y\n" ++
+     "  in 0\n")
+    "ambiguous numeric type"
+  assertReject "odin_zig_polymorphic_num_op_rejected"
+    ("pure module M exposing (add)\n\n" ++
+     "add : a -> a -> a\nadd x y = x + y\n")
+    "ambiguous numeric type"
+  assertReject "odin_zig_no_struct_operator_overload_rejected"
+    ("pure module M exposing (addPts)\n\n" ++
+     "record Point = { x : Int, y : Int }\n\n" ++
+     "addPts : Point -> Point -> Point\naddPts a b = a + b\n")
+    "user-defined operator overloading is not supported"
+  assertReject "odin_zig_no_adt_operator_overload_rejected"
+    ("pure module M exposing (addM)\n\n" ++
+     "data Meter = Meter Int\n\n" ++
+     "addM : Meter -> Meter -> Meter\naddM a b = a + b\n")
+    "user-defined operator overloading is not supported"
+  assertReject "odin_zig_unsigned_uint32_neg_rejected"
+    ("pure module M exposing (negU)\n\n" ++
+     "negU : UInt32 -> UInt32\nnegU x = -x\n")
+    "unary `-`"
+  assertReject "odin_zig_unsigned_byte_neg_rejected"
+    ("pure module M exposing (negB)\n\n" ++
+     "negB : Byte -> Byte\nnegB x = -x\n")
+    "unary `-`"
+  assertReject "odin_zig_float_mod_rejected"
+    ("pure module M exposing (fmod)\n\n" ++
+     "fmod : Float -> Float -> Float\nfmod a b = a % b\n")
+    "`%`"
+  assertReject "odin_zig_vec3_ordering_rejected"
+    ("pure module M exposing (vlt)\n\n" ++
+     "vlt : Vec3 -> Vec3 -> Bool\nvlt a b = a < b\n")
+    "`<`"
+  assertReject "odin_zig_vec2_bad_field_z_rejected"
+    ("pure module M exposing (badZ)\n\n" ++
+     "badZ : Vec2 -> Float32\nbadZ v = v.z\n")
+    "`Vec2` has no field"
+  assertReject "odin_zig_vec3_bad_field_w_rejected"
+    ("pure module M exposing (badW)\n\n" ++
+     "badW : Vec3 -> Float32\nbadW v = v.w\n")
+    "`Vec3` has no field"
+  assertReject "console_readline_forbidden_in_pure_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let _f = Console.readLine\n" ++
+     "  in 0\n")
+    "shell"
+  assertReject "assert_non_bool_rejected"
+    ("pure module M exposing (main)\n\n" ++
+     "main : Unit\nmain = assert 1\n")
+    "type mismatch"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -2004,7 +2109,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.bool true))
 
   runDifferentialCase tc "nested_let_and_hm_helper"
-    "pure module Nested exposing (main)\n\nscale x k = x * k\n\nmain : Int\nmain =\n  let _unused = 999\n      _ = 123\n      a =\n        let b = 3\n            b = b + 4\n        in scale b 2\n      c = a + 6\n  in c\n"
+    "pure module Nested exposing (main)\n\nscale x k = x * k + 0\n\nmain : Int\nmain =\n  let _unused = 999\n      _ = 123\n      a =\n        let b = 3\n            b = b + 4\n        in scale b 2\n      c = a + 6\n  in c\n"
     (.ok (.int 20))
 
   runDifferentialCase tc "pipe_data_first"
@@ -3132,6 +3237,249 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     -- emptyOut len = 0, singleOut[0] = 21 => total = 5 + 35 + 151 + 0 + 21 = 212
     (.ok (.int 212))
 
+  -- === Straightforward v1 items + Odin/Zig fixed-width ints, Float/Float32 math, SIMD Vec2/3/4 ===
+  runDifferentialCase tc "v1_assert_and_named_int_bounds"
+    ("pure module BoundsAssert exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let () = assert True\n" ++
+     "      () = assert (Int.min < Int.max)\n" ++
+     "      () = assert (Int.wrappingAdd Int.max 1 == Int.min)\n" ++
+     "      () = assert (Int32.toInt Int32.min == -2147483648)\n" ++
+     "      () = assert (Int32.toInt Int32.max == 2147483647)\n" ++
+     "      () = assert (UInt32.toInt UInt32.min == 0)\n" ++
+     "      () = assert (UInt32.toInt UInt32.max == 4294967295)\n" ++
+     "      () = assert (UInt64.wrappingToInt UInt64.min == 0)\n" ++
+     "      () = assert (UInt64.wrappingToInt UInt64.max == -1)\n" ++
+     "      () = assert (Byte.toInt Byte.min == 0)\n" ++
+     "      () = assert (Byte.toInt Byte.max == 255)\n" ++
+     "  in Byte.toInt Byte.max + 1\n")
+    (.ok (.int 256))
+
+  runDifferentialCase tc "v1_assert_false_traps"
+    ("pure module AssertTrap exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let () = assert (2 + 2 == 5)\n" ++
+     "  in 0\n")
+    (.trap .assertionFailed)
+
+  runDifferentialCase tc "odin_zig_fixed_width_ints_ops_wrapping_bitwise"
+    ("pure module FixedInts exposing (main)\n\n" ++
+     "record Packet = { a : Int32, b : UInt32, c : UInt64, d : Float32 } deriving (Eq, Ord)\n\n" ++
+     "u32 : Int -> UInt32\n" ++
+     "u32 n = case UInt32.fromInt n of\n" ++
+     "  Just x -> x\n" ++
+     "  Nothing -> UInt32.min\n\n" ++
+     "i32 : Int -> Int32\n" ++
+     "i32 n = case Int32.fromInt n of\n" ++
+     "  Just x -> x\n" ++
+     "  Nothing -> Int32.min\n\n" ++
+     "u64 : Int -> UInt64\n" ++
+     "u64 n = case UInt64.fromInt n of\n" ++
+     "  Just x -> x\n" ++
+     "  Nothing -> UInt64.min\n\n" ++
+     "b8 : Int -> Byte\n" ++
+     "b8 n = case Byte.fromInt n of\n" ++
+     "  Just x -> x\n" ++
+     "  Nothing -> Byte.min\n\n" ++
+     "isNothing : Maybe a -> Bool\n" ++
+     "isNothing m = case m of\n" ++
+     "  Nothing -> True\n" ++
+     "  Just _ -> False\n\n" ++
+     "unwrapOr : a -> Maybe a -> a\n" ++
+     "unwrapOr d m = case m of\n" ++
+     "  Just x -> x\n" ++
+     "  Nothing -> d\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let -- Int32 built-in operators (+ - * / % unary - < <= > >= == !=), quot/rem, wrapping, bitwise\n" ++
+     "      x32 = i32 (-7)\n" ++
+     "      y32 = i32 3\n" ++
+     "      () = assert (Int32.toInt (x32 + y32) == -4)\n" ++
+     "      () = assert (Int32.toInt (x32 - y32) == -10)\n" ++
+     "      () = assert (Int32.toInt (x32 * y32) == -21)\n" ++
+     "      () = assert (Int32.toInt (x32 / y32) == -3)\n" ++
+     "      () = assert (Int32.toInt (x32 % y32) == 2)\n" ++
+     "      () = assert (Int32.toInt (Int32.quot x32 y32) == -2)\n" ++
+     "      () = assert (Int32.toInt (Int32.rem x32 y32) == -1)\n" ++
+     "      () = assert (Int32.toInt (-x32) == 7)\n" ++
+     "      () = assert (x32 < y32 && x32 <= y32 && y32 > x32 && y32 >= x32)\n" ++
+     "      () = assert (Int32.wrappingAdd Int32.max (i32 1) == Int32.min)\n" ++
+     "      () = assert (Int32.bitAnd (i32 0xF0) (i32 0x3C) == i32 0x30)\n" ++
+     "      () = assert (Int32.bitOr (i32 0xA0) (i32 0x05) == i32 0xA5)\n" ++
+     "      () = assert (Int32.bitXor (i32 0xFF) (i32 0x0F) == i32 0xF0)\n" ++
+     "      () = assert (Int32.bitNot (i32 0) == i32 (-1))\n" ++
+     "      () = assert (isNothing (Int32.fromInt 3000000000))\n" ++
+     "      -- UInt32 built-in operators, wrapping, bitwise\n" ++
+     "      a32 = u32 100\n" ++
+     "      b32 = u32 30\n" ++
+     "      () = assert (UInt32.toInt (a32 + b32) == 130)\n" ++
+     "      () = assert (UInt32.toInt (a32 - b32) == 70)\n" ++
+     "      () = assert (UInt32.toInt (a32 * b32) == 3000)\n" ++
+     "      () = assert (UInt32.toInt (a32 / b32) == 3)\n" ++
+     "      () = assert (UInt32.toInt (a32 % b32) == 10)\n" ++
+     "      () = assert (b32 < a32 && UInt32.wrappingSub UInt32.min (u32 1) == UInt32.max)\n" ++
+     "      () = assert (UInt32.bitNot UInt32.min == UInt32.max)\n" ++
+     "      () = assert (isNothing (UInt32.fromInt (-1)))\n" ++
+     "      -- UInt64 built-in operators, conversions, wrapping, bitwise\n" ++
+     "      a64 = u64 1000\n" ++
+     "      b64 = u64 300\n" ++
+     "      () = assert (unwrapOr (-1) (UInt64.toInt (a64 + b64)) == 1300)\n" ++
+     "      () = assert (unwrapOr (-1) (UInt64.toInt (a64 / b64)) == 3)\n" ++
+     "      () = assert (unwrapOr (-1) (UInt64.toInt (a64 % b64)) == 100)\n" ++
+     "      () = assert (UInt64.wrappingFromInt (-1) == UInt64.max)\n" ++
+     "      () = assert (isNothing (UInt64.toInt UInt64.max))\n" ++
+     "      () = assert (UInt64.wrappingAdd UInt64.max (u64 1) == UInt64.min)\n" ++
+     "      () = assert (UInt64.bitNot UInt64.min == UInt64.max)\n" ++
+     "      () = assert (b64 < UInt64.max)\n" ++
+     "      -- Byte built-in operators, wrapping, bitwise\n" ++
+     "      () = assert (Byte.toInt (b8 20 * b8 5 / b8 3) == 33)\n" ++
+     "      () = assert (Byte.toInt (b8 20 % b8 6) == 2)\n" ++
+     "      () = assert (b8 10 < b8 200 && Byte.wrappingAdd (b8 250) (b8 10) == b8 4)\n" ++
+     "      () = assert (Byte.bitNot (b8 0) == b8 255)\n" ++
+     "      -- Int wrapping & bitwise\n" ++
+     "      () = assert (Int.bitAnd 0xFF0F 0x0FFF == 0x0F0F)\n" ++
+     "      () = assert (Int.bitXor 0xAA 0x55 == 0xFF)\n" ++
+     "      () = assert (Int.bitNot 0 == -1)\n" ++
+     "      -- Derived Eq & Ord across Int32/UInt32/UInt64/Float32\n" ++
+     "      p1 = Packet { a = i32 1, b = u32 2, c = u64 3, d = Float32.fromInt 4 }\n" ++
+     "      p2 = Packet { a = i32 1, b = u32 2, c = u64 3, d = Float32.fromInt 5 }\n" ++
+     "      () = assert (p1 != p2 && Packet.compare &p1 &p2 == LT)\n" ++
+     "  in 777\n")
+    (.ok (.int 777))
+
+  runDifferentialCase tc "odin_zig_int32_overflow_traps"
+    ("pure module I32Ovf exposing (main)\n\n" ++
+     "main : Int32\n" ++
+     "main =\n" ++
+     "  let one = case Int32.fromInt 1 of\n" ++
+     "        Just x -> x\n" ++
+     "        Nothing -> Int32.min\n" ++
+     "  in Int32.max + one\n")
+    (.trap .intOverflow)
+
+  runDifferentialCase tc "odin_zig_uint32_underflow_traps"
+    ("pure module U32Und exposing (main)\n\n" ++
+     "main : UInt32\n" ++
+     "main =\n" ++
+     "  let one = case UInt32.fromInt 1 of\n" ++
+     "        Just x -> x\n" ++
+     "        Nothing -> UInt32.min\n" ++
+     "  in UInt32.min - one\n")
+    (.trap .intOverflow)
+
+  runDifferentialCase tc "odin_zig_float_and_float32_operators_and_math"
+    ("pure module FloatMath exposing (main)\n\n" ++
+     "near64 : Float -> Float -> Float -> Bool\n" ++
+     "near64 a b eps = Float.abs (a - b) < eps\n\n" ++
+     "near32 : Float32 -> Float32 -> Float32 -> Bool\n" ++
+     "near32 a b eps = Float32.abs (a - b) < eps\n\n" ++
+     "unwrapOr : Int -> Maybe Int -> Int\n" ++
+     "unwrapOr d m = case m of\n" ++
+     "  Just n -> n\n" ++
+     "  Nothing -> d\n\n" ++
+     "isNothing : Maybe Int -> Bool\n" ++
+     "isNothing m = case m of\n" ++
+     "  Nothing -> True\n" ++
+     "  Just _ -> False\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let -- Float built-in operators + unary -\n" ++
+     "      x = 1.5 + 2.5 * 3.0 - 4.0 / 2.0\n" ++
+     "      () = assert (x == 7.0 && -x == -7.0 && 1.0 < 2.0 && 2.0 <= 2.0 && 3.0 > 2.0 && 3.0 >= 3.0)\n" ++
+     "      -- Float.toInt truncation & out-of-range check\n" ++
+     "      () = assert (unwrapOr 0 (Float.toInt (-3.7)) == -3)\n" ++
+     "      () = assert (unwrapOr 0 (Float.toInt 3.9) == 3)\n" ++
+     "      () = assert (isNothing (Float.toInt 1.0e30))\n" ++
+     "      -- Float trig & math\n" ++
+     "      () = assert (near64 (Float.sin 0.0) 0.0 1.0e-9)\n" ++
+     "      () = assert (near64 (Float.cos 0.0) 1.0 1.0e-9)\n" ++
+     "      () = assert (near64 (Float.tan 0.0) 0.0 1.0e-9)\n" ++
+     "      () = assert (near64 (Float.asin 0.0) 0.0 1.0e-9)\n" ++
+     "      () = assert (near64 (Float.acos 1.0) 0.0 1.0e-9)\n" ++
+     "      () = assert (near64 (Float.atan2 1.0 1.0) 0.7853981633974483 1.0e-9)\n" ++
+     "      () = assert (Float.floor (-2.3) == -3.0 && Float.ceil (-2.3) == -2.0)\n" ++
+     "      () = assert (Float.round 2.5 == 3.0 && Float.round (-2.5) == -3.0)\n" ++
+     "      () = assert (Float.min 3.0 1.5 == 1.5 && Float.max 3.0 1.5 == 3.0)\n" ++
+     "      () = assert (near64 (Float.pow 2.0 10.0) 1024.0 1.0e-9)\n" ++
+     "      () = assert (near64 (Float.log (Float.exp 2.5)) 2.5 1.0e-9)\n" ++
+     "      -- Float32 built-in operators, conversions, & math\n" ++
+     "      f1 = Float.toFloat32 1.5\n" ++
+     "      f2 = Float32.fromInt 2\n" ++
+     "      f3 = f1 * f2 + Float32.fromInt 1\n" ++
+     "      () = assert (f3 == Float32.fromInt 4 && -f3 == Float32.fromInt (-4))\n" ++
+     "      () = assert (f1 < f2 && Float32.toFloat f3 == 4.0)\n" ++
+     "      () = assert (unwrapOr 0 (Float32.toInt (Float.toFloat32 (-3.7))) == -3)\n" ++
+     "      () = assert (near32 (Float32.sqrt (Float32.fromInt 9)) (Float32.fromInt 3) (Float.toFloat32 1.0e-5))\n" ++
+     "      () = assert (near32 (Float32.sin (Float32.fromInt 0)) (Float32.fromInt 0) (Float.toFloat32 1.0e-5))\n" ++
+     "      () = assert (near32 (Float32.cos (Float32.fromInt 0)) (Float32.fromInt 1) (Float.toFloat32 1.0e-5))\n" ++
+     "      () = assert (Float32.round (Float.toFloat32 2.5) == Float32.fromInt 3)\n" ++
+     "      () = assert (Float32.min f1 f2 == f1 && Float32.max f1 f2 == f2)\n" ++
+     "      () = assert (near32 (Float32.pow (Float32.fromInt 2) (Float32.fromInt 8)) (Float32.fromInt 256) (Float.toFloat32 1.0e-4))\n" ++
+     "  in 888\n")
+    (.ok (.int 888))
+
+  runDifferentialCase tc "odin_zig_float32_narrow_overflow_traps"
+    ("pure module F32Ovf exposing (main)\n\n" ++
+     "main : Float32\n" ++
+     "main = Float.toFloat32 1.0e300\n")
+    (.trap .nonFiniteFloat)
+
+  runDifferentialCase tc "odin_zig_float_log_neg_traps"
+    ("pure module FLogTrap exposing (main)\n\n" ++
+     "main : Float\n" ++
+     "main = Float.log (-1.0)\n")
+    (.trap .nonFiniteFloat)
+
+  runDifferentialCase tc "odin_zig_simd_vec2_vec3_vec4_ops"
+    ("pure module SimdVecs exposing (main)\n\n" ++
+     "f32 : Float -> Float32\n" ++
+     "f32 x = Float.toFloat32 x\n\n" ++
+     "sumBorrowed3 : &Vec3 -> Float32\n" ++
+     "sumBorrowed3 v = v.x + v.y + v.z\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let -- Vec2 arithmetic, scale, dot, length, field access\n" ++
+     "      v2a = Vec2.new (f32 3.0) (f32 4.0)\n" ++
+     "      v2b = Vec2.new (f32 1.0) (f32 2.0)\n" ++
+     "      v2sum = v2a + v2b\n" ++
+     "      () = assert (v2sum.x == f32 4.0 && v2sum.y == f32 6.0)\n" ++
+     "      () = assert (Vec2.length v2a == f32 5.0)\n" ++
+     "      () = assert (Vec2.dot v2a v2b == f32 11.0)\n" ++
+     "      () = assert (Vec2.scale v2b (f32 3.0) == Vec2.new (f32 3.0) (f32 6.0))\n" ++
+     "      () = assert (-v2b == Vec2.new (f32 (-1.0)) (f32 (-2.0)))\n" ++
+     "      -- Vec3 game physics step, cross product, borrowed field access\n" ++
+     "      pos = Vec3.new (f32 1.0) (f32 2.0) (f32 3.0)\n" ++
+     "      vel = Vec3.new (f32 2.0) (f32 (-1.0)) (f32 4.0)\n" ++
+     "      nextPos = pos + Vec3.scale vel (f32 0.5)\n" ++
+     "      () = assert (nextPos == Vec3.new (f32 2.0) (f32 1.5) (f32 5.0))\n" ++
+     "      () = assert (nextPos != pos)\n" ++
+     "      () = assert (sumBorrowed3 &nextPos == f32 8.5)\n" ++
+     "      ex = Vec3.new (f32 1.0) (f32 0.0) (f32 0.0)\n" ++
+     "      ey = Vec3.new (f32 0.0) (f32 1.0) (f32 0.0)\n" ++
+     "      ez = Vec3.cross ex ey\n" ++
+     "      () = assert (ez == Vec3.new (f32 0.0) (f32 0.0) (f32 1.0))\n" ++
+     "      -- Vec4 element-wise mul/div/sub & dot\n" ++
+     "      v4a = Vec4.new (f32 2.0) (f32 4.0) (f32 6.0) (f32 8.0)\n" ++
+     "      v4b = Vec4.new (f32 2.0) (f32 2.0) (f32 2.0) (f32 2.0)\n" ++
+     "      v4q = v4a / v4b\n" ++
+     "      v4p = v4q * v4b - v4a\n" ++
+     "      () = assert (v4p.x == f32 0.0 && v4p.y == f32 0.0 && v4p.z == f32 0.0 && v4p.w == f32 0.0)\n" ++
+     "      () = assert (Vec4.dot v4q v4b == f32 20.0)\n" ++
+     "  in 999\n")
+    (.ok (.int 999))
+
+  runDifferentialCase tc "odin_zig_vec3_div_zero_traps"
+    ("pure module VecDivZero exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let a = Vec3.new (Float32.fromInt 1) (Float32.fromInt 2) (Float32.fromInt 3)\n" ++
+     "      z = Vec3.new (Float32.fromInt 0) (Float32.fromInt 1) (Float32.fromInt 1)\n" ++
+     "      _v = a / z\n" ++
+     "  in 0\n")
+    (.trap .nonFiniteFloat)
+
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
   IO.FS.createDirAll "out"
@@ -3560,6 +3908,109 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   runNativeCase tc "bang_token_shell_linear_io_and_scope"
     [("BangShell.xy", bangShellSrc)] []
     "start\npipe1\npipe2\nfrom-worker\nbang-ok\n"
+
+  -- 8. Layer 3 `Console.readLine`: valid UTF-8, CRLF stripping, clean EOF (Err 0), and invalid UTF-8 (Err -(bad+1))!
+  let readLineSrc :=
+    "shell module ReadLineShell exposing (main)\n\n" ++
+    "printLineRes : Console -> Result Int String -> Console\n" ++
+    "printLineRes c res = case res of\n" ++
+    "  Ok s -> Console.print c &s\n" ++
+    "  Err code -> Console.printInt c code\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let r1 = Console.readLine !c\n" ++
+    "      printLineRes !c r1\n" ++
+    "      r2 = Console.readLine !c\n" ++
+    "      printLineRes !c r2\n" ++
+    "      r3 = Console.readLine !c\n" ++
+    "      printLineRes !c r3\n" ++
+    "  in c\n"
+  runNativeCaseWithStdin tc "v1_console_readline_valid_and_eof"
+    [("ReadLineShell.xy", readLineSrc)] []
+    ("hello world\nsecond line\r\n".toUTF8)
+    "hello world\nsecond line\n0\n"
+  runNativeCaseWithStdin tc "v1_console_readline_invalid_utf8"
+    [("ReadLineShell.xy", readLineSrc)] []
+    (ByteArray.mk #[0x41, 0xFF, 0x0A])
+    "-2\n0\n0\n"
+
+  -- 9. Layer 4 FFI with Int32, UInt32, UInt64, Float32 + Float32 NaN boundary trap!
+  let fixedFfiShimPath : System.FilePath := "out/v1_fixed_ffi_shim.c"
+  let fixedFfiShimSrc :=
+    "#include <math.h>\n" ++
+    "#include <stdint.h>\n" ++
+    "int32_t xy_c_i32_add(int32_t a, int32_t b) { return a + b; }\n" ++
+    "uint32_t xy_c_u32_mul(uint32_t a, uint32_t b) { return a * b; }\n" ++
+    "uint64_t xy_c_u64_xor(uint64_t a, uint64_t b) { return a ^ b; }\n" ++
+    "float xy_c_f32_scale(float x, float s) { return x * s; }\n" ++
+    "float xy_c_ret_nan_f32(int64_t _x) { return NAN; }\n"
+  IO.FS.writeFile fixedFfiShimPath fixedFfiShimSrc
+  let fixedFfiMod :=
+    "ffi module Ffi.Fixed exposing (i32Add, u32Mul, u64Xor, f32Scale, retNanF32)\n\n" ++
+    "foreign i32Add \"xy_c_i32_add\" : Int32 -> Int32 -> Int32\n" ++
+    "foreign u32Mul \"xy_c_u32_mul\" : UInt32 -> UInt32 -> UInt32\n" ++
+    "foreign u64Xor \"xy_c_u64_xor\" : UInt64 -> UInt64 -> UInt64\n" ++
+    "foreign f32Scale \"xy_c_f32_scale\" : Float32 -> Float32 -> Float32\n" ++
+    "foreign retNanF32 \"xy_c_ret_nan_f32\" : Int -> Float32\n"
+  let fixedFfiShell :=
+    "shell module Main exposing (main)\n" ++
+    "import Ffi.Fixed\n\n" ++
+    "i32 : Int -> Int32\n" ++
+    "i32 n = case Int32.fromInt n of\n" ++
+    "  Just x -> x\n" ++
+    "  Nothing -> Int32.min\n\n" ++
+    "u32 : Int -> UInt32\n" ++
+    "u32 n = case UInt32.fromInt n of\n" ++
+    "  Just x -> x\n" ++
+    "  Nothing -> UInt32.min\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let a = i32 (-10)\n" ++
+    "      b = i32 52\n" ++
+    "      Console.printInt !c (Int32.toInt (Fixed.i32Add a b))\n" ++
+    "      u1 = u32 6\n" ++
+    "      u2 = u32 7\n" ++
+    "      Console.printInt !c (UInt32.toInt (Fixed.u32Mul u1 u2))\n" ++
+    "      k1 = UInt64.wrappingFromInt 0xF0\n" ++
+    "      k2 = UInt64.wrappingFromInt 0x0F\n" ++
+    "      Console.printInt !c (UInt64.wrappingToInt (Fixed.u64Xor k1 k2))\n" ++
+    "      f = Fixed.f32Scale (Float32.fromInt 3) (Float32.fromInt 4)\n" ++
+    "      fi = case Float32.toInt f of\n" ++
+    "        Just n -> n\n" ++
+    "        Nothing -> -1\n" ++
+    "      Console.printInt !c fi\n" ++
+    "  in c\n"
+  runNativeCase tc "v1_ffi_fixed_width_and_float32"
+    [("FfiFixed.xy", fixedFfiMod), ("Main.xy", fixedFfiShell)]
+    [fixedFfiShimPath]
+    "42\n42\n255\n12\n"
+  -- Verify FFI Float32 NaN return traps deterministically at the FFI boundary!
+  let f32NanTrapShell :=
+    "shell module Main exposing (main)\nimport Ffi.Fixed\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let _x = Fixed.retNanF32 0\n" ++
+    "  in Console.printInt c 0\n"
+  let progF32Nan <-
+    match compileModulesToCore [("FfiFixed.xy", fixedFfiMod), ("Main.xy", f32NanTrapShell)] with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [v1_ffi_f32_nan_traps]: compile error: {e.message}"
+  let llF32NanPath : System.FilePath := "out/m3_native/v1_ffi_f32_nan_traps.ll"
+  let llF32Nan <-
+    match emitLlvmModule progF32Nan true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [v1_ffi_f32_nan_traps]: emitLlvmModule failed: {err}"
+  IO.FS.writeFile llF32NanPath llF32Nan
+  match <- verifyLlvmIr tc llF32NanPath with
+  | .ok () => pure ()
+  | .error err => throw <| IO.userError s!"FAIL [v1_ffi_f32_nan_traps]: opt verify failed:\n{err}"
+  let binF32NanPath : System.FilePath := "out/m3_native/v1_ffi_f32_nan_traps_O3"
+  match <- compileLlvmIr tc llF32NanPath [("runtime/xylem_rt.c" : System.FilePath), fixedFfiShimPath] binF32NanPath #["-O3"] with
+  | .ok () => pure ()
+  | .error err => throw <| IO.userError s!"FAIL [v1_ffi_f32_nan_traps]: clang failed:\n{err}"
+  let f32NanOut <- IO.Process.output { cmd := binF32NanPath.toString, args := #[], env := leakEnv }
+  if f32NanOut.exitCode == 0 || !containsSubstr f32NanOut.stderr "non-finite float" then
+    throw <| IO.userError s!"FAIL [v1_ffi_f32_nan_traps]: expected trap `non-finite float`, got exit={f32NanOut.exitCode} stderr=`{f32NanOut.stderr}`"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
@@ -4267,7 +4718,7 @@ private def testMilestone4VerificationSuite : IO Unit := do
 
   -- Stage 1: unannotated `core` module verified end-to-end by built-in LCF HOL/Isar verifier
   assertVerifyOk "stage1_hol_unannotated_core_module"
-    "core module UnannotHol exposing (double, id)\n\ndouble x = x + x\n\nid x = x\n"
+    "core module UnannotHol exposing (double, id)\n\ndouble x = x * 2\n\nid x = x\n"
     ("proof UnannotHol\n" ++
      "requires double (x : Int) : -4611686018427387904 <= x /\\ x <= 4611686018427387903\n" ++
      "obligation double_int_overflow_1 : by arith\n" ++
@@ -4284,6 +4735,33 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "discharge_all by arith\n")
     2 2
 
+  -- Layer 1 `core` `assert` VC + `Int.min`/`Int.max` constants discharged by `arith`!
+  assertVerifyOk "v1_hol_assert_and_int_bounds_verified"
+    ("core module AssertHol exposing (checkedPos, boundsOk)\n\n" ++
+     "checkedPos : Int -> Int\n" ++
+     "checkedPos x =\n" ++
+     "  let () = assert (x >= 0)\n" ++
+     "  in x + 1\n\n" ++
+     "boundsOk : Int -> Bool\n" ++
+     "boundsOk x =\n" ++
+     "  let () = assert (Int.min < Int.max)\n" ++
+     "  in x >= Int.min\n")
+    ("proof AssertHol\n" ++
+     "requires checkedPos (x : Int) : 0 <= x /\\ x <= 1000\n" ++
+     "discharge_all by arith\n")
+    3 3
+
+  assertVerifyReject "v1_hol_unprovable_assert_rejected"
+    ("core module BadAssertHol exposing (badCheck)\n\n" ++
+     "badCheck : Int -> Int\n" ++
+     "badCheck x =\n" ++
+     "  let () = assert (x > 100)\n" ++
+     "  in x\n")
+    ("proof BadAssertHol\n" ++
+     "requires badCheck (x : Int) : 0 <= x /\\ x <= 1000\n" ++
+     "discharge_all by arith\n")
+    "badCheck_assertion_1"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -4294,5 +4772,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-3 tests passed (unit + zero-cost/in-place IR checks + 185 rejection + 70+ HOL/Isar verification & soundness regression + 73 differential + 7 native shell/FFI/concurrency + 2 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-3 + Odin/Zig numerics/SIMD tests passed (unit + zero-cost/in-place IR checks + 197 rejection + 72+ HOL/Isar verification & soundness regression + 82 differential + 10 native shell/FFI/concurrency + 3 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

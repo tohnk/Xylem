@@ -715,7 +715,7 @@ private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
     (h : evalPrimCall prog (evalExpr b' prog) op argVals retTy = res) :
     ∃ bOut, evalPrimCall (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) op argVals retTy = res := by
   cases op with
-  | arenaTryGet | slotMapGet | slotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
     exact ⟨0, h⟩
   | slotMapDrain =>
     unfold evalPrimCall at h ⊢
@@ -1623,7 +1623,8 @@ def tyCanCarryBorrowCore (prog : CoreProgram) (t : Ty) : Bool :=
     | 0 => true
     | fuel' + 1 =>
       match ty with
-      | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+      | .vec2 | .vec3 | .vec4 | .bool | .char | .string | .unit | .console | .file
       | .arenaId _ | .slotId _ | .gcId _ | .scope => false
       | .borrow _ | .fn _ _ => true
       | .array e | .arena e | .slotMap e | .gcArena e
@@ -2121,7 +2122,8 @@ private theorem needsDrop_implies_not_borrow (prog : CoreProgram) (t : Ty)
   | borrow _ =>
     unfold CoreProgram.needsDrop tyNeedsDrop tyNeedsDrop.go at h
     cases h
-  | int | byte | float | bool | char | string | unit | console | file
+  | int | int32 | uint32 | uint64 | byte | float | float32 | vec2 | vec3 | vec4
+  | bool | char | string | unit | console | file
   | array _ | arena _ | arenaId _ | slotMap _ | slotId _ | secondaryMap _ _ | gcArena _ | gcId _
   | scope | sender _ | receiver _ | reply _ | awaiter _ | reqSender _ _ | reqReceiver _ _
   | tuple _ | adt _ | record _ | fn _ _ => rfl

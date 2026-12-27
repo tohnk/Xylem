@@ -69,8 +69,15 @@ mutual
       with owned containers (`(Int, String)`, `Array String`) in `@xy_drop_*`/`@xy_clone_*` (`C4-S1-1`). -/
   def mangleLlvmTy : Ty -> String
     | .int => "Int"
+    | .int32 => "Int32"
+    | .uint32 => "UInt32"
+    | .uint64 => "UInt64"
     | .byte => "Byte"
     | .float => "Float"
+    | .float32 => "Float32"
+    | .vec2 => "Vec2"
+    | .vec3 => "Vec3"
+    | .vec4 => "Vec4"
     | .bool => "Bool"
     | .char => "Char"
     | .string => "String"
@@ -116,8 +123,15 @@ def llvmTyLoop (fuel : Nat) (prog : CoreProgram) (t : Ty) : String :=
   | fuel' + 1 =>
     match t with
     | .int => "i64"
+    | .int32 => "i32"
+    | .uint32 => "i32"
+    | .uint64 => "i64"
     | .byte => "i8"
     | .float => "double"
+    | .float32 => "float"
+    | .vec2 => "<2 x float>"
+    | .vec3 => "<3 x float>"
+    | .vec4 => "<4 x float>"
     | .bool => "i1"
     | .char => "i32"
     | .string => "ptr"
@@ -231,7 +245,8 @@ private def checkTyRepresentable (fuel : Nat) (unboxFuel : Nat)
     | .fn ps r => do
       ps.forM (checkTyRepresentable fuel' 32 [] boxedVisited prog)
       checkTyRepresentable fuel' 32 [] boxedVisited prog r
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope => .ok ()
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+    | .vec2 | .vec3 | .vec4 | .bool | .char | .string | .unit | .console | .file | .scope => .ok ()
 
 private def llvmTyChecked (prog : CoreProgram) (t : Ty) : Except String String := do
   checkTyRepresentable 64 32 [] [] prog t
@@ -354,6 +369,149 @@ private def emitCheckFinite (valReg : String) (st : EmitState) : String × EmitS
   let st := emitTrapBranch "@.str.trap.nan" st
   let st := emitLabel okLbl st
   (valReg, st)
+
+private def emitCheckFiniteF32 (valReg : String) (st : EmitState) : String × EmitState :=
+  let (absReg, st) := freshReg "fabsf" st
+  let (finReg, st) := freshReg "finf" st
+  let (trapLbl, st) := freshLbl "trap_nan" st
+  let (okLbl, st) := freshLbl "ok_fin" st
+  let st := emitLine s!"  {absReg} = call float @llvm.fabs.f32(float {valReg})" st
+  let st := emitLine s!"  {finReg} = fcmp olt float {absReg}, 0x7FF0000000000000" st
+  let st := emitLine s!"  br i1 {finReg}, label %{okLbl}, label %{trapLbl}" st
+  let st := emitLabel trapLbl st
+  let st := emitTrapBranch "@.str.trap.nan" st
+  let st := emitLabel okLbl st
+  (valReg, st)
+
+private def vecLlvmTy (dim : Nat) : String :=
+  s!"<{dim} x float>"
+
+private def emitCheckFiniteVec (dim : Nat) (vecReg : String) (st : EmitState) : String × EmitState :=
+  let vty := vecLlvmTy dim
+  let checkLane (k : Nat) (s : EmitState) : String × EmitState :=
+    let (el, s) := freshReg "vfel" s
+    let (ab, s) := freshReg "vfab" s
+    let (ok, s) := freshReg "vfok" s
+    let s := emitLine s!"  {el} = extractelement {vty} {vecReg}, i32 {k}" s
+    let s := emitLine s!"  {ab} = call float @llvm.fabs.f32(float {el})" s
+    let s := emitLine s!"  {ok} = fcmp olt float {ab}, 0x7FF0000000000000" s
+    (ok, s)
+  let (allOk, st) :=
+    (List.range dim).foldl
+      (fun (acc : Option String × EmitState) k =>
+        let (prev?, s) := acc
+        let (okK, s) := checkLane k s
+        match prev? with
+        | none => (some okK, s)
+        | some p =>
+          let (comb, s) := freshReg "vfall" s
+          (some comb, emitLine s!"  {comb} = and i1 {p}, {okK}" s))
+      (none, st)
+  let condReg := allOk.getD "true"
+  let (trapLbl, st) := freshLbl "trap_vnan" st
+  let (okLbl, st) := freshLbl "ok_vfin" st
+  let st := emitLine s!"  br i1 {condReg}, label %{okLbl}, label %{trapLbl}" st
+  let st := emitLabel trapLbl st
+  let st := emitTrapBranch "@.str.trap.nan" st
+  let st := emitLabel okLbl st
+  (vecReg, st)
+
+private def intWidthLlvm : IntWidth -> String
+  | .i64 => "i64"
+  | .i32 => "i32"
+  | .u32 => "i32"
+  | .u64 => "i64"
+  | .u8 => "i8"
+
+private def intWidthTrapStr : IntWidth -> String
+  | .u8 => "@.str.trap.bovf"
+  | _ => "@.str.trap.ovf"
+
+private def intWidthSigned : IntWidth -> Bool
+  | .i64 | .i32 => true
+  | .u32 | .u64 | .u8 => false
+
+private def floatMathUnCName (isF32 : Bool) (op : FloatMathUnOp) : String :=
+  let pfx := if isF32 then "@xylem_f32_" else "@xylem_f64_"
+  match op with
+  | .sin => pfx ++ "sin"
+  | .cos => pfx ++ "cos"
+  | .tan => pfx ++ "tan"
+  | .asin => pfx ++ "asin"
+  | .acos => pfx ++ "acos"
+  | .floor => pfx ++ "floor"
+  | .ceil => pfx ++ "ceil"
+  | .round => pfx ++ "round"
+  | .exp => pfx ++ "exp"
+  | .log => pfx ++ "log"
+
+private def emitDivModGuardI32 (lhs rhs : String) (st : EmitState) : EmitState :=
+  let (is0, st) := freshReg "is0" st
+  let (trap0Lbl, st) := freshLbl "trap_div0" st
+  let (chkOvfLbl, st) := freshLbl "chk_divovf" st
+  let (isMin, st) := freshReg "ismin" st
+  let (isM1, st) := freshReg "ism1" st
+  let (isOvf, st) := freshReg "isovf" st
+  let (trapOvfLbl, st) := freshLbl "trap_ovf" st
+  let (doDivLbl, st) := freshLbl "do_div" st
+  let st := emitLine s!"  {is0} = icmp eq i32 {rhs}, 0" st
+  let st := emitLine s!"  br i1 {is0}, label %{trap0Lbl}, label %{chkOvfLbl}" st
+  let st := emitLabel trap0Lbl st
+  let st := emitTrapBranch "@.str.trap.div0" st
+  let st := emitLabel chkOvfLbl st
+  let st := emitLine s!"  {isMin} = icmp eq i32 {lhs}, -2147483648" st
+  let st := emitLine s!"  {isM1} = icmp eq i32 {rhs}, -1" st
+  let st := emitLine s!"  {isOvf} = and i1 {isMin}, {isM1}" st
+  let st := emitLine s!"  br i1 {isOvf}, label %{trapOvfLbl}, label %{doDivLbl}" st
+  let st := emitLabel trapOvfLbl st
+  let st := emitTrapBranch "@.str.trap.ovf" st
+  emitLabel doDivLbl st
+
+private def emitEuclidDivModI32 (wantMod : Bool) (lhs rhs : String) (st : EmitState) :
+    String × EmitState :=
+  let st := emitDivModGuardI32 lhs rhs st
+  let (q0, st) := freshReg "q0" st
+  let (r0, st) := freshReg "r0" st
+  let (rNeg, st) := freshReg "rneg" st
+  let (bPos, st) := freshReg "bpos" st
+  let st := emitLine s!"  {q0} = sdiv i32 {lhs}, {rhs}" st
+  let st := emitLine s!"  {r0} = srem i32 {lhs}, {rhs}" st
+  let st := emitLine s!"  {rNeg} = icmp slt i32 {r0}, 0" st
+  let st := emitLine s!"  {bPos} = icmp sgt i32 {rhs}, 0" st
+  if !wantMod then
+    let (qDec, st) := freshReg "qdec" st
+    let (qInc, st) := freshReg "qinc" st
+    let (qAdj, st) := freshReg "qadj" st
+    let (qRes, st) := freshReg "qres" st
+    let st := emitLine s!"  {qDec} = sub i32 {q0}, 1" st
+    let st := emitLine s!"  {qInc} = add i32 {q0}, 1" st
+    let st := emitLine s!"  {qAdj} = select i1 {bPos}, i32 {qDec}, i32 {qInc}" st
+    let st := emitLine s!"  {qRes} = select i1 {rNeg}, i32 {qAdj}, i32 {q0}" st
+    (qRes, st)
+  else
+    let (rAdd, st) := freshReg "radd" st
+    let (rSub, st) := freshReg "rsub" st
+    let (rAdj, st) := freshReg "radj" st
+    let (rRes, st) := freshReg "rres" st
+    let st := emitLine s!"  {rAdd} = add i32 {r0}, {rhs}" st
+    let st := emitLine s!"  {rSub} = sub i32 {r0}, {rhs}" st
+    let st := emitLine s!"  {rAdj} = select i1 {bPos}, i32 {rAdd}, i32 {rSub}" st
+    let st := emitLine s!"  {rRes} = select i1 {rNeg}, i32 {rAdj}, i32 {r0}" st
+    (rRes, st)
+
+private def emitUnsignedDivMod (wantMod : Bool) (tyStr lhs rhs : String) (st : EmitState) :
+    String × EmitState :=
+  let (is0, st) := freshReg "uis0" st
+  let (trapLbl, st) := freshLbl "trap_udiv0" st
+  let (okLbl, st) := freshLbl "do_udiv" st
+  let st := emitLine s!"  {is0} = icmp eq {tyStr} {rhs}, 0" st
+  let st := emitLine s!"  br i1 {is0}, label %{trapLbl}, label %{okLbl}" st
+  let st := emitLabel trapLbl st
+  let st := emitTrapBranch "@.str.trap.div0" st
+  let st := emitLabel okLbl st
+  let (r, st) := freshReg (if wantMod then "urem" else "udiv") st
+  let instr := if wantMod then "urem" else "udiv"
+  (r, emitLine s!"  {r} = {instr} {tyStr} {lhs}, {rhs}" st)
 
 /-- Validate that a `Char` returned across the C FFI boundary is a valid Unicode scalar value
     (`0..0x10FFFF` excluding UTF-16 surrogates `0xD800..0xDFFF`). -/
@@ -639,6 +797,134 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (re
   | .not =>
     let (r, st) := freshReg "not" st
     .ok (r, emitLine s!"  {r} = xor i1 {aStr}, true" st)
+  | .assertCond =>
+    let (okLbl, st) := freshLbl "assert_ok" st
+    let (trapLbl, st) := freshLbl "assert_fail" st
+    let st := emitLine s!"  br i1 {aStr}, label %{okLbl}, label %{trapLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.assert" st
+    let st := emitLabel okLbl st
+    .ok ("0", st)
+  | .intConst w isMax =>
+    let valStr :=
+      match w, isMax with
+      | .i64, false => "-9223372036854775808"
+      | .i64, true => "9223372036854775807"
+      | .i32, false => "-2147483648"
+      | .i32, true => "2147483647"
+      | .u32, false => "0"
+      | .u32, true => "4294967295"
+      | .u64, false => "0"
+      | .u64, true => "18446744073709551615"
+      | .u8, false => "0"
+      | .u8, true => "255"
+    .ok (valStr, st)
+  | .intBitNot w =>
+    let tyStr := intWidthLlvm w
+    let (r, st) := freshReg "bnot" st
+    .ok (r, emitLine s!"  {r} = xor {tyStr} {aStr}, -1" st)
+  | .int32Neg =>
+    .ok (emitOverflowBin "llvm.ssub.with.overflow.i32" "i32" "@.str.trap.ovf" "0" aStr st)
+  | .int32FromInt => do
+    let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Int32.fromInt"
+    let (geMin, st) := freshReg "i32ge" st
+    let (leMax, st) := freshReg "i32le" st
+    let (okCond, st) := freshReg "i32ok" st
+    let (justLbl, st) := freshLbl "i32_just" st
+    let (nothLbl, st) := freshLbl "i32_noth" st
+    let (mergeLbl, st) := freshLbl "i32_merge" st
+    let st := emitLine s!"  {geMin} = icmp sge i64 {aStr}, -2147483648" st
+    let st := emitLine s!"  {leMax} = icmp sle i64 {aStr}, 2147483647" st
+    let st := emitLine s!"  {okCond} = and i1 {geMin}, {leMax}" st
+    let st := emitLine s!"  br i1 {okCond}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (v32, st) := freshReg "i32tr" st
+    let st := emitLine s!"  {v32} = trunc i64 {aStr} to i32" st
+    let (jPtr, st) <- emitMakeCtor prog mbName 1 [("i32", v32)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nPtr, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "mi32" st
+    let st := emitLine s!"  {phiR} = phi ptr [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
+    .ok (phiR, st)
+  | .int32ToInt =>
+    let (r, st) := freshReg "i32sext" st
+    .ok (r, emitLine s!"  {r} = sext i32 {aStr} to i64" st)
+  | .uint32FromInt => do
+    let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for UInt32.fromInt"
+    let (ge0, st) := freshReg "u32ge" st
+    let (leMax, st) := freshReg "u32le" st
+    let (okCond, st) := freshReg "u32ok" st
+    let (justLbl, st) := freshLbl "u32_just" st
+    let (nothLbl, st) := freshLbl "u32_noth" st
+    let (mergeLbl, st) := freshLbl "u32_merge" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {aStr}, 0" st
+    let st := emitLine s!"  {leMax} = icmp sle i64 {aStr}, 4294967295" st
+    let st := emitLine s!"  {okCond} = and i1 {ge0}, {leMax}" st
+    let st := emitLine s!"  br i1 {okCond}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (v32, st) := freshReg "u32tr" st
+    let st := emitLine s!"  {v32} = trunc i64 {aStr} to i32" st
+    let (jPtr, st) <- emitMakeCtor prog mbName 1 [("i32", v32)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nPtr, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "mu32" st
+    let st := emitLine s!"  {phiR} = phi ptr [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
+    .ok (phiR, st)
+  | .uint32ToInt =>
+    let (r, st) := freshReg "u32zext" st
+    .ok (r, emitLine s!"  {r} = zext i32 {aStr} to i64" st)
+  | .uint64FromInt => do
+    let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for UInt64.fromInt"
+    let (okCond, st) := freshReg "u64ok" st
+    let (justLbl, st) := freshLbl "u64_just" st
+    let (nothLbl, st) := freshLbl "u64_noth" st
+    let (mergeLbl, st) := freshLbl "u64_merge" st
+    let st := emitLine s!"  {okCond} = icmp sge i64 {aStr}, 0" st
+    let st := emitLine s!"  br i1 {okCond}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (jPtr, st) <- emitMakeCtor prog mbName 1 [("i64", aStr)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nPtr, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "mu64" st
+    let st := emitLine s!"  {phiR} = phi ptr [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
+    .ok (phiR, st)
+  | .uint64ToInt => do
+    let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for UInt64.toInt"
+    let (okCond, st) := freshReg "u64iok" st
+    let (justLbl, st) := freshLbl "u64i_just" st
+    let (nothLbl, st) := freshLbl "u64i_noth" st
+    let (mergeLbl, st) := freshLbl "u64i_merge" st
+    let st := emitLine s!"  {okCond} = icmp ule i64 {aStr}, 9223372036854775807" st
+    let st := emitLine s!"  br i1 {okCond}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (jPtr, st) <- emitMakeCtor prog mbName 1 [("i64", aStr)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nPtr, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "mu64i" st
+    let st := emitLine s!"  {phiR} = phi ptr [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
+    .ok (phiR, st)
+  | .uint64WrapFromInt | .uint64WrapToInt =>
+    .ok (aStr, st)
   | .floatNeg =>
     let (r, st) := freshReg "fneg" st
     let st := emitLine s!"  {r} = fneg double {aStr}" st
@@ -662,6 +948,125 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (re
   | .floatFromInt =>
     let (r, st) := freshReg "sitofp" st
     .ok (r, emitLine s!"  {r} = sitofp i64 {aStr} to double" st)
+  | .floatToFloat32 =>
+    let (r, st) := freshReg "fptrunc" st
+    let st := emitLine s!"  {r} = fptrunc double {aStr} to float" st
+    .ok (emitCheckFiniteF32 r st)
+  | .floatToInt => do
+    let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Float.toInt"
+    let (geMin, st) := freshReg "f2ige" st
+    let (ltMax, st) := freshReg "f2ilt" st
+    let (okCond, st) := freshReg "f2iok" st
+    let (justLbl, st) := freshLbl "f2i_just" st
+    let (nothLbl, st) := freshLbl "f2i_noth" st
+    let (mergeLbl, st) := freshLbl "f2i_merge" st
+    let st := emitLine s!"  {geMin} = fcmp oge double {aStr}, 0xC3E0000000000000" st
+    let st := emitLine s!"  {ltMax} = fcmp olt double {aStr}, 0x43E0000000000000" st
+    let st := emitLine s!"  {okCond} = and i1 {geMin}, {ltMax}" st
+    let st := emitLine s!"  br i1 {okCond}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (iv, st) := freshReg "f2iv" st
+    let st := emitLine s!"  {iv} = fptosi double {aStr} to i64" st
+    let (jPtr, st) <- emitMakeCtor prog mbName 1 [("i64", iv)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nPtr, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "mf2i" st
+    let st := emitLine s!"  {phiR} = phi ptr [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
+    .ok (phiR, st)
+  | .float32Neg =>
+    let (r, st) := freshReg "f32neg" st
+    let st := emitLine s!"  {r} = fneg float {aStr}" st
+    .ok (emitCheckFiniteF32 r st)
+  | .float32Abs =>
+    let (r, st) := freshReg "f32abs" st
+    let st := emitLine s!"  {r} = call float @llvm.fabs.f32(float {aStr})" st
+    .ok (emitCheckFiniteF32 r st)
+  | .float32Sqrt =>
+    let (isNeg, st) := freshReg "f32nchk" st
+    let (trapLbl, st) := freshLbl "trap_f32sqrt" st
+    let (okLbl, st) := freshLbl "ok_f32sqrt" st
+    let st := emitLine s!"  {isNeg} = fcmp olt float {aStr}, 0x0000000000000000" st
+    let st := emitLine s!"  br i1 {isNeg}, label %{trapLbl}, label %{okLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.nan" st
+    let st := emitLabel okLbl st
+    let (r, st) := freshReg "f32sqrt" st
+    let st := emitLine s!"  {r} = call float @llvm.sqrt.f32(float {aStr})" st
+    .ok (emitCheckFiniteF32 r st)
+  | .float32FromInt =>
+    let (r, st) := freshReg "i2f32" st
+    let st := emitLine s!"  {r} = sitofp i64 {aStr} to float" st
+    .ok (emitCheckFiniteF32 r st)
+  | .float32ToFloat =>
+    let (r, st) := freshReg "fpext" st
+    .ok (r, emitLine s!"  {r} = fpext float {aStr} to double" st)
+  | .float32ToInt => do
+    let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Float32.toInt"
+    let (geMin, st) := freshReg "f32ige" st
+    let (ltMax, st) := freshReg "f32ilt" st
+    let (okCond, st) := freshReg "f32iok" st
+    let (justLbl, st) := freshLbl "f32i_just" st
+    let (nothLbl, st) := freshLbl "f32i_noth" st
+    let (mergeLbl, st) := freshLbl "f32i_merge" st
+    let st := emitLine s!"  {geMin} = fcmp oge float {aStr}, 0xC3E0000000000000" st
+    let st := emitLine s!"  {ltMax} = fcmp olt float {aStr}, 0x43E0000000000000" st
+    let st := emitLine s!"  {okCond} = and i1 {geMin}, {ltMax}" st
+    let st := emitLine s!"  br i1 {okCond}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (iv, st) := freshReg "f32iv" st
+    let st := emitLine s!"  {iv} = fptosi float {aStr} to i64" st
+    let (jPtr, st) <- emitMakeCtor prog mbName 1 [("i64", iv)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nPtr, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "mf32i" st
+    let st := emitLine s!"  {phiR} = phi ptr [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
+    .ok (phiR, st)
+  | .floatMathUn isF32 mop =>
+    let ft := if isF32 then "float" else "double"
+    let cfn := floatMathUnCName isF32 mop
+    let (r, st) := freshReg "fmath" st
+    let st := emitLine s!"  {r} = call {ft} {cfn}({ft} {aStr})" st
+    if isF32 then .ok (emitCheckFiniteF32 r st)
+    else .ok (emitCheckFinite r st)
+  | .vecNeg dim =>
+    let vty := vecLlvmTy dim
+    let (r, st) := freshReg "vneg" st
+    let st := emitLine s!"  {r} = fneg {vty} {aStr}" st
+    .ok (emitCheckFiniteVec dim r st)
+  | .vecLength dim =>
+    let vty := vecLlvmTy dim
+    let (sqV, st) := freshReg "vsq" st
+    let st := emitLine s!"  {sqV} = fmul {vty} {aStr}, {aStr}" st
+    let (sumR, st) :=
+      (List.range dim).foldl
+        (fun (acc : Option String × EmitState) k =>
+          let (prev?, s) := acc
+          let (el, s) := freshReg "vl" s
+          let s := emitLine s!"  {el} = extractelement {vty} {sqV}, i32 {k}" s
+          match prev? with
+          | none => (some el, s)
+          | some p =>
+            let (sm, s) := freshReg "vsm" s
+            (some sm, emitLine s!"  {sm} = fadd float {p}, {el}" s))
+        (none, st)
+    let sqSum := sumR.getD "0x0000000000000000"
+    let (r, st) := freshReg "vlen" st
+    let st := emitLine s!"  {r} = call float @llvm.sqrt.f32(float {sqSum})" st
+    .ok (emitCheckFiniteF32 r st)
+  | .vecProj dim idx =>
+    let vty := vecLlvmTy dim
+    let (r, st) := freshReg "vproj" st
+    .ok (r, emitLine s!"  {r} = extractelement {vty} {aStr}, i32 {idx}" st)
   | .byteToInt =>
     let (r, st) := freshReg "b2i" st
     .ok (r, emitLine s!"  {r} = zext i8 {aStr} to i64" st)
@@ -938,6 +1343,16 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (re
     .ok (emitMakePair "ptr" aStr "ptr" phiR st)
   | .reqChanCloseReceiver =>
     .ok ("0", emitLine s!"  call void @xylem_reqchan_close_receiver(ptr {aStr})" st)
+  | .consoleReadLine => do
+    let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for Console.readLine"
+    let (errSlot, st) := freshReg "rlerrp" st
+    let (sPtr, st) := freshReg "rlstr" st
+    let (errVal, st) := freshReg "rlerr" st
+    let st := emitLine s!"  {errSlot} = alloca i64" st
+    let st := emitLine s!"  {sPtr} = call ptr @xylem_console_read_line(ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    let (resPtr, st) <- emitResultPtrNonNull prog resName sPtr errVal st
+    .ok (emitMakePair "i8" aStr "ptr" resPtr st)
   | .fileOpenWrite => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.openWrite"
     let (errSlot, st) := freshReg "ferrp" st
@@ -1024,6 +1439,261 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let st := emitLine s!"  {ltR} = fcmp olt double {lhs}, {rhs}" st
     let st := emitLine s!"  {eqR} = fcmp oeq double {lhs}, {rhs}" st
     .ok (emitOrderingFromPreds ltR eqR st)
+  | .float32Add =>
+    let (r, st) := freshReg "f32add" st
+    .ok (emitCheckFiniteF32 r (emitLine s!"  {r} = fadd float {lhs}, {rhs}" st))
+  | .float32Sub =>
+    let (r, st) := freshReg "f32sub" st
+    .ok (emitCheckFiniteF32 r (emitLine s!"  {r} = fsub float {lhs}, {rhs}" st))
+  | .float32Mul =>
+    let (r, st) := freshReg "f32mul" st
+    .ok (emitCheckFiniteF32 r (emitLine s!"  {r} = fmul float {lhs}, {rhs}" st))
+  | .float32Div =>
+    let (r, st) := freshReg "f32div" st
+    .ok (emitCheckFiniteF32 r (emitLine s!"  {r} = fdiv float {lhs}, {rhs}" st))
+  | .float32Lt =>
+    let (r, st) := freshReg "f32cmp" st
+    .ok (r, emitLine s!"  {r} = fcmp olt float {lhs}, {rhs}" st)
+  | .float32Le =>
+    let (r, st) := freshReg "f32cmp" st
+    .ok (r, emitLine s!"  {r} = fcmp ole float {lhs}, {rhs}" st)
+  | .float32Gt =>
+    let (r, st) := freshReg "f32cmp" st
+    .ok (r, emitLine s!"  {r} = fcmp ogt float {lhs}, {rhs}" st)
+  | .float32Ge =>
+    let (r, st) := freshReg "f32cmp" st
+    .ok (r, emitLine s!"  {r} = fcmp oge float {lhs}, {rhs}" st)
+  | .float32Eq =>
+    let (r, st) := freshReg "f32cmp" st
+    .ok (r, emitLine s!"  {r} = fcmp oeq float {lhs}, {rhs}" st)
+  | .float32Neq =>
+    let (r, st) := freshReg "f32cmp" st
+    .ok (r, emitLine s!"  {r} = fcmp one float {lhs}, {rhs}" st)
+  | .float32Compare =>
+    let (ltR, st) := freshReg "f32lt" st
+    let (eqR, st) := freshReg "f32eq" st
+    let st := emitLine s!"  {ltR} = fcmp olt float {lhs}, {rhs}" st
+    let st := emitLine s!"  {eqR} = fcmp oeq float {lhs}, {rhs}" st
+    .ok (emitOrderingFromPreds ltR eqR st)
+  | .floatMathBin isF32 mop =>
+    let ft := if isF32 then "float" else "double"
+    let chk := if isF32 then emitCheckFiniteF32 else emitCheckFinite
+    match mop with
+    | .min =>
+      let (cmp, st) := freshReg "fminc" st
+      let (r, st) := freshReg "fmin" st
+      let st := emitLine s!"  {cmp} = fcmp ole {ft} {lhs}, {rhs}" st
+      let st := emitLine s!"  {r} = select i1 {cmp}, {ft} {lhs}, {ft} {rhs}" st
+      .ok (chk r st)
+    | .max =>
+      let (cmp, st) := freshReg "fmaxc" st
+      let (r, st) := freshReg "fmax" st
+      let st := emitLine s!"  {cmp} = fcmp oge {ft} {lhs}, {rhs}" st
+      let st := emitLine s!"  {r} = select i1 {cmp}, {ft} {lhs}, {ft} {rhs}" st
+      .ok (chk r st)
+    | .atan2 =>
+      let cfn := if isF32 then "@xylem_f32_atan2" else "@xylem_f64_atan2"
+      let (r, st) := freshReg "atan2" st
+      let st := emitLine s!"  {r} = call {ft} {cfn}({ft} {lhs}, {ft} {rhs})" st
+      .ok (chk r st)
+    | .pow =>
+      let cfn := if isF32 then "@xylem_f32_pow" else "@xylem_f64_pow"
+      let (r, st) := freshReg "fpow" st
+      let st := emitLine s!"  {r} = call {ft} {cfn}({ft} {lhs}, {ft} {rhs})" st
+      .ok (chk r st)
+  | .fixedAdd w =>
+    let tyStr := intWidthLlvm w
+    let pfx := if intWidthSigned w then "s" else "u"
+    .ok (emitOverflowBin s!"llvm.{pfx}add.with.overflow.{tyStr}" tyStr (intWidthTrapStr w) lhs rhs st)
+  | .fixedSub w =>
+    let tyStr := intWidthLlvm w
+    let pfx := if intWidthSigned w then "s" else "u"
+    .ok (emitOverflowBin s!"llvm.{pfx}sub.with.overflow.{tyStr}" tyStr (intWidthTrapStr w) lhs rhs st)
+  | .fixedMul w =>
+    let tyStr := intWidthLlvm w
+    let pfx := if intWidthSigned w then "s" else "u"
+    .ok (emitOverflowBin s!"llvm.{pfx}mul.with.overflow.{tyStr}" tyStr (intWidthTrapStr w) lhs rhs st)
+  | .fixedDiv w =>
+    match w with
+    | .i64 => .ok (emitEuclidDivMod false lhs rhs st)
+    | .i32 => .ok (emitEuclidDivModI32 false lhs rhs st)
+    | .u32 | .u64 | .u8 => .ok (emitUnsignedDivMod false (intWidthLlvm w) lhs rhs st)
+  | .fixedMod w =>
+    match w with
+    | .i64 => .ok (emitEuclidDivMod true lhs rhs st)
+    | .i32 => .ok (emitEuclidDivModI32 true lhs rhs st)
+    | .u32 | .u64 | .u8 => .ok (emitUnsignedDivMod true (intWidthLlvm w) lhs rhs st)
+  | .int32Quot =>
+    let st := emitDivModGuardI32 lhs rhs st
+    let (r, st) := freshReg "quot32" st
+    .ok (r, emitLine s!"  {r} = sdiv i32 {lhs}, {rhs}" st)
+  | .int32Rem =>
+    let st := emitDivModGuardI32 lhs rhs st
+    let (r, st) := freshReg "rem32" st
+    .ok (r, emitLine s!"  {r} = srem i32 {lhs}, {rhs}" st)
+  | .fixedEq w =>
+    let (r, st) := freshReg "feq" st
+    .ok (r, emitLine s!"  {r} = icmp eq {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .fixedNeq w =>
+    let (r, st) := freshReg "fne" st
+    .ok (r, emitLine s!"  {r} = icmp ne {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .fixedLt w =>
+    let pred := if intWidthSigned w then "slt" else "ult"
+    let (r, st) := freshReg "flt" st
+    .ok (r, emitLine s!"  {r} = icmp {pred} {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .fixedLe w =>
+    let pred := if intWidthSigned w then "sle" else "ule"
+    let (r, st) := freshReg "fle" st
+    .ok (r, emitLine s!"  {r} = icmp {pred} {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .fixedGt w =>
+    let pred := if intWidthSigned w then "sgt" else "ugt"
+    let (r, st) := freshReg "fgt" st
+    .ok (r, emitLine s!"  {r} = icmp {pred} {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .fixedGe w =>
+    let pred := if intWidthSigned w then "sge" else "uge"
+    let (r, st) := freshReg "fge" st
+    .ok (r, emitLine s!"  {r} = icmp {pred} {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .fixedCompare w =>
+    let tyStr := intWidthLlvm w
+    let ltPred := if intWidthSigned w then "slt" else "ult"
+    let (ltR, st) := freshReg "fclt" st
+    let (eqR, st) := freshReg "fceq" st
+    let st := emitLine s!"  {ltR} = icmp {ltPred} {tyStr} {lhs}, {rhs}" st
+    let st := emitLine s!"  {eqR} = icmp eq {tyStr} {lhs}, {rhs}" st
+    .ok (emitOrderingFromPreds ltR eqR st)
+  | .intWrapAdd w =>
+    let (r, st) := freshReg "wadd" st
+    .ok (r, emitLine s!"  {r} = add {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .intWrapSub w =>
+    let (r, st) := freshReg "wsub" st
+    .ok (r, emitLine s!"  {r} = sub {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .intWrapMul w =>
+    let (r, st) := freshReg "wmul" st
+    .ok (r, emitLine s!"  {r} = mul {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .intBitAnd w =>
+    let (r, st) := freshReg "band" st
+    .ok (r, emitLine s!"  {r} = and {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .intBitOr w =>
+    let (r, st) := freshReg "bor" st
+    .ok (r, emitLine s!"  {r} = or {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .intBitXor w =>
+    let (r, st) := freshReg "bxor" st
+    .ok (r, emitLine s!"  {r} = xor {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .vecAdd dim =>
+    let vty := vecLlvmTy dim
+    let (r, st) := freshReg "vadd" st
+    .ok (emitCheckFiniteVec dim r (emitLine s!"  {r} = fadd {vty} {lhs}, {rhs}" st))
+  | .vecSub dim =>
+    let vty := vecLlvmTy dim
+    let (r, st) := freshReg "vsub" st
+    .ok (emitCheckFiniteVec dim r (emitLine s!"  {r} = fsub {vty} {lhs}, {rhs}" st))
+  | .vecMul dim =>
+    let vty := vecLlvmTy dim
+    let (r, st) := freshReg "vmul" st
+    .ok (emitCheckFiniteVec dim r (emitLine s!"  {r} = fmul {vty} {lhs}, {rhs}" st))
+  | .vecDiv dim =>
+    let vty := vecLlvmTy dim
+    let (r, st) := freshReg "vdiv" st
+    .ok (emitCheckFiniteVec dim r (emitLine s!"  {r} = fdiv {vty} {lhs}, {rhs}" st))
+  | .vecEq dim =>
+    let vty := vecLlvmTy dim
+    let (cmpV, st) := freshReg "veqc" st
+    let st := emitLine s!"  {cmpV} = fcmp oeq {vty} {lhs}, {rhs}" st
+    let (allEq, st) :=
+      (List.range dim).foldl
+        (fun (acc : Option String × EmitState) k =>
+          let (prev?, s) := acc
+          let (el, s) := freshReg "veqe" s
+          let s := emitLine s!"  {el} = extractelement <{dim} x i1> {cmpV}, i32 {k}" s
+          match prev? with
+          | none => (some el, s)
+          | some p =>
+            let (comb, s) := freshReg "veqa" s
+            (some comb, emitLine s!"  {comb} = and i1 {p}, {el}" s))
+        (none, st)
+    .ok (allEq.getD "true", st)
+  | .vecNeq dim =>
+    let vty := vecLlvmTy dim
+    let (cmpV, st) := freshReg "vnec" st
+    let st := emitLine s!"  {cmpV} = fcmp oeq {vty} {lhs}, {rhs}" st
+    let (allEq, st) :=
+      (List.range dim).foldl
+        (fun (acc : Option String × EmitState) k =>
+          let (prev?, s) := acc
+          let (el, s) := freshReg "vnee" s
+          let s := emitLine s!"  {el} = extractelement <{dim} x i1> {cmpV}, i32 {k}" s
+          match prev? with
+          | none => (some el, s)
+          | some p =>
+            let (comb, s) := freshReg "vnea" s
+            (some comb, emitLine s!"  {comb} = and i1 {p}, {el}" s))
+        (none, st)
+    let (r, st) := freshReg "vne" st
+    .ok (r, emitLine s!"  {r} = xor i1 {allEq.getD "true"}, true" st)
+  | .vecScale dim =>
+    let vty := vecLlvmTy dim
+    let (sp0, st) := freshReg "vsp0" st
+    let (sp, st) := freshReg "vsp" st
+    let (r, st) := freshReg "vscl" st
+    let st := emitLine s!"  {sp0} = insertelement {vty} undef, float {rhs}, i32 0" st
+    let st := emitLine s!"  {sp} = shufflevector {vty} {sp0}, {vty} poison, <{dim} x i32> zeroinitializer" st
+    let st := emitLine s!"  {r} = fmul {vty} {lhs}, {sp}" st
+    .ok (emitCheckFiniteVec dim r st)
+  | .vecDot dim =>
+    let vty := vecLlvmTy dim
+    let (pr, st) := freshReg "vdp" st
+    let st := emitLine s!"  {pr} = fmul {vty} {lhs}, {rhs}" st
+    let (sumR, st) :=
+      (List.range dim).foldl
+        (fun (acc : Option String × EmitState) k =>
+          let (prev?, s) := acc
+          let (el, s) := freshReg "vde" s
+          let s := emitLine s!"  {el} = extractelement {vty} {pr}, i32 {k}" s
+          match prev? with
+          | none => (some el, s)
+          | some p =>
+            let (sm, s) := freshReg "vds" s
+            (some sm, emitLine s!"  {sm} = fadd float {p}, {el}" s))
+        (none, st)
+    .ok (emitCheckFiniteF32 (sumR.getD "0x0000000000000000") st)
+  | .vec3Cross =>
+    let (x1, st) := freshReg "cx1" st
+    let (y1, st) := freshReg "cy1" st
+    let (z1, st) := freshReg "cz1" st
+    let (x2, st) := freshReg "cx2" st
+    let (y2, st) := freshReg "cy2" st
+    let (z2, st) := freshReg "cz2" st
+    let (m1, st) := freshReg "cm1" st
+    let (m2, st) := freshReg "cm2" st
+    let (rx, st) := freshReg "crx" st
+    let (m3, st) := freshReg "cm3" st
+    let (m4, st) := freshReg "cm4" st
+    let (ry, st) := freshReg "cry" st
+    let (m5, st) := freshReg "cm5" st
+    let (m6, st) := freshReg "cm6" st
+    let (rz, st) := freshReg "crz" st
+    let (v0, st) := freshReg "cv0" st
+    let (v1, st) := freshReg "cv1" st
+    let (v2, st) := freshReg "cv2" st
+    let st := emitLine s!"  {x1} = extractelement <3 x float> {lhs}, i32 0" st
+    let st := emitLine s!"  {y1} = extractelement <3 x float> {lhs}, i32 1" st
+    let st := emitLine s!"  {z1} = extractelement <3 x float> {lhs}, i32 2" st
+    let st := emitLine s!"  {x2} = extractelement <3 x float> {rhs}, i32 0" st
+    let st := emitLine s!"  {y2} = extractelement <3 x float> {rhs}, i32 1" st
+    let st := emitLine s!"  {z2} = extractelement <3 x float> {rhs}, i32 2" st
+    let st := emitLine s!"  {m1} = fmul float {y1}, {z2}" st
+    let st := emitLine s!"  {m2} = fmul float {z1}, {y2}" st
+    let st := emitLine s!"  {rx} = fsub float {m1}, {m2}" st
+    let st := emitLine s!"  {m3} = fmul float {z1}, {x2}" st
+    let st := emitLine s!"  {m4} = fmul float {x1}, {z2}" st
+    let st := emitLine s!"  {ry} = fsub float {m3}, {m4}" st
+    let st := emitLine s!"  {m5} = fmul float {x1}, {y2}" st
+    let st := emitLine s!"  {m6} = fmul float {y1}, {x2}" st
+    let st := emitLine s!"  {rz} = fsub float {m5}, {m6}" st
+    let st := emitLine s!"  {v0} = insertelement <3 x float> undef, float {rx}, i32 0" st
+    let st := emitLine s!"  {v1} = insertelement <3 x float> {v0}, float {ry}, i32 1" st
+    let st := emitLine s!"  {v2} = insertelement <3 x float> {v1}, float {rz}, i32 2" st
+    .ok (emitCheckFiniteVec 3 v2 st)
   | .byteAdd => .ok (emitOverflowBin "llvm.uadd.with.overflow.i8" "i8" "@.str.trap.bovf" lhs rhs st)
   | .byteSub => .ok (emitOverflowBin "llvm.usub.with.overflow.i8" "i8" "@.str.trap.bovf" lhs rhs st)
   | .byteCompare =>
@@ -1253,13 +1923,14 @@ private def trapGlobalFor : TrapReason -> String
   | .byteOverflow => "@.str.trap.bovf"
   | .indexOutOfBounds => "@.str.trap.oob"
   | .invalidHandle => "@.str.trap.handle"
+  | .assertionFailed => "@.str.trap.assert"
   | .unreachable => "@.str.trap.unreach"
 
 private def dummyValFor (llvmT : String) : String :=
   if llvmT == "ptr" then "null"
-  else if llvmT == "double" then "0x0000000000000000"
+  else if llvmT == "double" || llvmT == "float" then "0x0000000000000000"
   else if llvmT == "i1" then "false"
-  else if llvmT.startsWith "{" then "zeroinitializer"
+  else if llvmT.startsWith "{" || llvmT.startsWith "<" then "zeroinitializer"
   else "0"
 
 private def ffiParamTyStr (prog : CoreProgram) (t : Ty) : String :=
@@ -1286,6 +1957,20 @@ private def dedupIntBranches (brs : List (Int × CoreExpr)) : List (Int × CoreE
 private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     (args : List Atom) (retTy : Ty) (st : EmitState) : Except String (String × EmitState) :=
   match op, args with
+  | .vecNew dim, elems => do
+    if elems.length != dim then
+      .error s!"arity mismatch in Vec{dim}.new LLVM emission"
+    else
+      let vty := vecLlvmTy dim
+      let rendered <- elems.mapM (renderAtom vmap)
+      let (resReg, st') :=
+        ((List.range dim).zip rendered).foldl
+          (fun (acc : String × EmitState) (k, fv) =>
+            let (curV, s) := acc
+            let (nv, s) := freshReg "vnew" s
+            (nv, emitLine s!"  {nv} = insertelement {vty} {curV}, float {fv}, i32 {k}" s))
+          ("undef", st)
+      .ok (resReg, st')
   | .arenaTryGet, [aAtom, idAtom] | .gcArenaTryGet, [aAtom, idAtom] => do
     let mbName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for tryGet"
     let elemTy <-
@@ -1822,6 +2507,10 @@ private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap
         let (r, st) := freshReg "ffi" st
         let st := emitLine s!"  {r} = call {ffiRetTyStr prog retTy} @{cSymbol}({String.intercalate ", " argStrs})" st
         .ok (emitCheckFinite r st)
+      | .float32 =>
+        let (r, st) := freshReg "ffi" st
+        let st := emitLine s!"  {r} = call {ffiRetTyStr prog retTy} @{cSymbol}({String.intercalate ", " argStrs})" st
+        .ok (emitCheckFiniteF32 r st)
       | .char =>
         let (r, st) := freshReg "ffi" st
         let st := emitLine s!"  {r} = call {ffiRetTyStr prog retTy} @{cSymbol}({String.intercalate ", " argStrs})" st
@@ -2203,7 +2892,8 @@ private def expandTransitiveTys (prog : CoreProgram) (seeds : List Ty) : Except 
                 | .unboxedWrapper inner => .ok [inner]
                 | .boxedTagged => .ok (a.ctors.foldl (fun acc c => acc ++ c.fields) [])
               | none => .error s!"unknown monomorphic ADT `{mn}` during drop/clone expansion"
-            | .string | .fn _ _ | .int | .byte | .float | .bool | .char | .unit
+            | .string | .fn _ _ | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+            | .vec2 | .vec3 | .vec4 | .bool | .char | .unit
             | .console | .file | .arenaId _ | .slotId _ | .gcId _
             | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _
             | .reqSender _ _ | .reqReceiver _ _ | .borrow _ => .ok []
@@ -2411,7 +3101,8 @@ private def emitDropHelper (prog : CoreProgram) (ty : Ty) : String :=
       let (dropFn, s3) := emitLoadField "{ ptr, ptr, ptr }" vtab 1 "ptr" s2
       let s4 := emitLine s!"  call void {dropFn}(ptr {env})" s3
       emitLine "  call void @xylem_free(ptr %v)" s4
-    | .int | .byte | .float | .bool | .char | .unit | .console | .file
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+    | .vec2 | .vec3 | .vec4 | .bool | .char | .unit | .console | .file
     | .arenaId _ | .slotId _ | .gcId _ | .scope
     | .sender _ | .receiver _ | .reply _ | .awaiter _
     | .reqSender _ _ | .reqReceiver _ _ | .borrow _ => st0
@@ -2784,7 +3475,8 @@ private def emitCloneHelper (prog : CoreProgram) (ty : Ty) : String :=
       let s7 := emitStoreField "{ ptr, ptr }" newClo 0 "ptr" vtab s6
       let s8 := emitStoreField "{ ptr, ptr }" newClo 1 "ptr" newEnv s7
       (newClo, s8)
-    | .int | .byte | .float | .bool | .char | .unit | .console | .file
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+    | .vec2 | .vec3 | .vec4 | .bool | .char | .unit | .console | .file
     | .arenaId _ | .slotId _ | .gcId _ | .scope
     | .sender _ | .receiver _ | .reply _ | .awaiter _
     | .reqSender _ _ | .reqReceiver _ _ | .borrow _ => ("%v", st0)
@@ -2893,6 +3585,27 @@ private def emitMainWrapper (mainFn : CoreFn) : Except String String := do
         , "  call void @xylem_check_leaks_if_enabled()"
         , "  ret i32 0"
         ]
+    | [], .int32 =>
+      .ok
+        [ "  %res = call i32 @xy_fn_main()"
+        , "  call void @xylem_print_i32(i32 %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
+    | [], .uint32 =>
+      .ok
+        [ "  %res = call i32 @xy_fn_main()"
+        , "  call void @xylem_print_u32(i32 %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
+    | [], .uint64 =>
+      .ok
+        [ "  %res = call i64 @xy_fn_main()"
+        , "  call void @xylem_print_u64(i64 %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
     | [], .byte =>
       .ok
         [ "  %res = call i8 @xy_fn_main()"
@@ -2904,6 +3617,13 @@ private def emitMainWrapper (mainFn : CoreFn) : Except String String := do
       .ok
         [ "  %res = call double @xy_fn_main()"
         , "  call void @xylem_print_f64(double %res)"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 0"
+        ]
+    | [], .float32 =>
+      .ok
+        [ "  %res = call float @xy_fn_main()"
+        , "  call void @xylem_print_f32(float %res)"
         , "  call void @xylem_check_leaks_if_enabled()"
         , "  ret i32 0"
         ]
@@ -3004,6 +3724,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
     , "@.str.trap.bovf = private unnamed_addr constant [14 x i8] c\"byte overflow\\00\""
     , "@.str.trap.oob = private unnamed_addr constant [20 x i8] c\"index out of bounds\\00\""
     , "@.str.trap.handle = private unnamed_addr constant [15 x i8] c\"invalid handle\\00\""
+    , "@.str.trap.assert = private unnamed_addr constant [17 x i8] c\"assertion failed\\00\""
     , "@.str.trap.unreach = private unnamed_addr constant [20 x i8] c\"unreachable pattern\\00\""
     , "@.str.trap.char = private unnamed_addr constant [23 x i8] c\"invalid unicode scalar\\00\""
     , "@.str.trap.main = private unnamed_addr constant [25 x i8] c\"invalid main entry point\\00\""
@@ -3015,8 +3736,36 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare void @xylem_free(ptr)"
        , "declare void @xylem_check_leaks_if_enabled()"
        , "declare void @xylem_print_i64(i64)"
+       , "declare void @xylem_print_i32(i32)"
+       , "declare void @xylem_print_u32(i32)"
+       , "declare void @xylem_print_u64(i64)"
        , "declare void @xylem_print_byte(i8 zeroext)"
        , "declare void @xylem_print_f64(double)"
+       , "declare void @xylem_print_f32(float)"
+       , "declare double @xylem_f64_sin(double)"
+       , "declare double @xylem_f64_cos(double)"
+       , "declare double @xylem_f64_tan(double)"
+       , "declare double @xylem_f64_asin(double)"
+       , "declare double @xylem_f64_acos(double)"
+       , "declare double @xylem_f64_floor(double)"
+       , "declare double @xylem_f64_ceil(double)"
+       , "declare double @xylem_f64_round(double)"
+       , "declare double @xylem_f64_exp(double)"
+       , "declare double @xylem_f64_log(double)"
+       , "declare double @xylem_f64_atan2(double, double)"
+       , "declare double @xylem_f64_pow(double, double)"
+       , "declare float @xylem_f32_sin(float)"
+       , "declare float @xylem_f32_cos(float)"
+       , "declare float @xylem_f32_tan(float)"
+       , "declare float @xylem_f32_asin(float)"
+       , "declare float @xylem_f32_acos(float)"
+       , "declare float @xylem_f32_floor(float)"
+       , "declare float @xylem_f32_ceil(float)"
+       , "declare float @xylem_f32_round(float)"
+       , "declare float @xylem_f32_exp(float)"
+       , "declare float @xylem_f32_log(float)"
+       , "declare float @xylem_f32_atan2(float, float)"
+       , "declare float @xylem_f32_pow(float, float)"
        , "declare void @xylem_print_bool(i1 zeroext)"
        , "declare void @xylem_print_char(i32)"
        , "declare void @xylem_print_str(ptr)"
@@ -3103,6 +3852,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare void @xylem_reqchan_close_receiver(ptr)"
        , "declare void @xylem_console_print(ptr)"
        , "declare void @xylem_console_print_int(i64)"
+       , "declare ptr @xylem_console_read_line(ptr)"
        , "declare ptr @xylem_file_open_write(ptr, ptr)"
        , "declare ptr @xylem_file_open_read(ptr, ptr)"
        , "declare i64 @xylem_file_write(ptr, ptr)"
@@ -3111,10 +3861,22 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)"
        , "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)"
        , "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)"
+       , "declare { i32, i1 } @llvm.sadd.with.overflow.i32(i32, i32)"
+       , "declare { i32, i1 } @llvm.ssub.with.overflow.i32(i32, i32)"
+       , "declare { i32, i1 } @llvm.smul.with.overflow.i32(i32, i32)"
+       , "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)"
+       , "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64)"
+       , "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)"
+       , "declare { i32, i1 } @llvm.uadd.with.overflow.i32(i32, i32)"
+       , "declare { i32, i1 } @llvm.usub.with.overflow.i32(i32, i32)"
+       , "declare { i32, i1 } @llvm.umul.with.overflow.i32(i32, i32)"
        , "declare { i8, i1 } @llvm.uadd.with.overflow.i8(i8, i8)"
        , "declare { i8, i1 } @llvm.usub.with.overflow.i8(i8, i8)"
+       , "declare { i8, i1 } @llvm.umul.with.overflow.i8(i8, i8)"
        , "declare double @llvm.fabs.f64(double)"
        , "declare double @llvm.sqrt.f64(double)"
+       , "declare float @llvm.fabs.f32(float)"
+       , "declare float @llvm.sqrt.f32(float)"
        ]
     ++ foreignDeclLines
     ++ [""]

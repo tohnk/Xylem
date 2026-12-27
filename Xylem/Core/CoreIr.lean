@@ -21,8 +21,15 @@ Monomorphic, explicitly typed ANF Core IR for Xylem v1 (Milestone 3).
 
 inductive Ty where
   | int
+  | int32
+  | uint32
+  | uint64
   | byte
   | float
+  | float32
+  | vec2
+  | vec3
+  | vec4
   | bool
   | char
   | string
@@ -66,8 +73,15 @@ def Ty.render : Ty -> String :=
     | fuel' + 1 =>
       match t with
       | .int => "Int"
+      | .int32 => "Int32"
+      | .uint32 => "UInt32"
+      | .uint64 => "UInt64"
       | .byte => "Byte"
       | .float => "Float"
+      | .float32 => "Float32"
+      | .vec2 => "Vec2"
+      | .vec3 => "Vec3"
+      | .vec4 => "Vec4"
       | .bool => "Bool"
       | .char => "Char"
       | .string => "String"
@@ -133,10 +147,34 @@ structure CoreForeignFn where
 inductive CoreUnOp where
   | neg
   | not
+  | assertCond
+  | intConst (w : IntWidth) (isMax : Bool)
+  | intBitNot (w : IntWidth)
+  | int32Neg
+  | int32FromInt
+  | int32ToInt
+  | uint32FromInt
+  | uint32ToInt
+  | uint64FromInt
+  | uint64ToInt
+  | uint64WrapFromInt
+  | uint64WrapToInt
   | floatNeg
   | floatAbs
   | floatSqrt
   | floatFromInt
+  | floatToFloat32
+  | floatToInt
+  | float32Neg
+  | float32Abs
+  | float32Sqrt
+  | float32FromInt
+  | float32ToFloat
+  | float32ToInt
+  | floatMathUn (isF32 : Bool) (op : FloatMathUnOp)
+  | vecNeg (dim : Nat)
+  | vecLength (dim : Nat)
+  | vecProj (dim : Nat) (idx : Nat)
   | byteToInt
   | byteFromInt
   | charToInt
@@ -156,6 +194,7 @@ inductive CoreUnOp where
   | gcArenaNew
   | gcArenaLen
   | gcIdIndex
+  | consoleReadLine
   | fileOpenWrite
   | fileOpenRead
   | fileReadAll
@@ -193,6 +232,47 @@ inductive CoreBinOp where
   | floatGt
   | floatGe
   | floatCompare
+  | float32Add
+  | float32Sub
+  | float32Mul
+  | float32Div
+  | float32Lt
+  | float32Le
+  | float32Gt
+  | float32Ge
+  | float32Eq
+  | float32Neq
+  | float32Compare
+  | floatMathBin (isF32 : Bool) (op : FloatMathBinOp)
+  | fixedAdd (w : IntWidth)
+  | fixedSub (w : IntWidth)
+  | fixedMul (w : IntWidth)
+  | fixedDiv (w : IntWidth)
+  | fixedMod (w : IntWidth)
+  | int32Quot
+  | int32Rem
+  | fixedEq (w : IntWidth)
+  | fixedNeq (w : IntWidth)
+  | fixedLt (w : IntWidth)
+  | fixedLe (w : IntWidth)
+  | fixedGt (w : IntWidth)
+  | fixedGe (w : IntWidth)
+  | fixedCompare (w : IntWidth)
+  | intWrapAdd (w : IntWidth)
+  | intWrapSub (w : IntWidth)
+  | intWrapMul (w : IntWidth)
+  | intBitAnd (w : IntWidth)
+  | intBitOr (w : IntWidth)
+  | intBitXor (w : IntWidth)
+  | vecAdd (dim : Nat)
+  | vecSub (dim : Nat)
+  | vecMul (dim : Nat)
+  | vecDiv (dim : Nat)
+  | vecEq (dim : Nat)
+  | vecNeq (dim : Nat)
+  | vecScale (dim : Nat)
+  | vecDot (dim : Nat)
+  | vec3Cross
   | byteAdd
   | byteSub
   | byteCompare
@@ -258,6 +338,7 @@ inductive CorePrimOp where
   | parMap
   | taskScope
   | taskSpawn
+  | vecNew (dim : Nat)
   deriving Repr, BEq, DecidableEq
 
 /-- Pure atomic scalar/variable values (no heap allocation, no traps). -/
@@ -380,7 +461,8 @@ def tyNeedsDrop (adts : List MonoAdt) (t : Ty) : Bool :=
     | 0 => true
     | fuel' + 1 =>
       match ty with
-      | .int | .byte | .float | .bool | .char | .unit | .console | .file
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+      | .bool | .char | .unit | .console | .file
       | .arenaId _ | .slotId _ | .gcId _
       | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
       | .borrow _ => false

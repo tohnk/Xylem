@@ -370,7 +370,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     (h : evalPrimCall prog step1 op argVals retTy = res) :
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
-  | arenaTryGet | slotMapGet | slotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
     unfold evalPrimCall at h ⊢
     exact h
   | slotMapDrain =>
@@ -709,7 +709,8 @@ def stripBorrows : Ty -> Ty
 
 @[simp] theorem stripBorrows_idem : ∀ (t : Ty), stripBorrows (stripBorrows t) = stripBorrows t
   | .borrow inner => stripBorrows_idem inner
-  | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file
+  | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+  | .bool | .char | .string | .unit | .console | .file
   | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
   | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
   | .tuple _ | .adt _ | .record _ | .fn _ _ => rfl
@@ -719,8 +720,18 @@ def stripBorrows : Ty -> Ty
 mutual
   inductive ValHasTyCore (prog : CoreProgram) : Val -> Ty -> Prop where
     | int (n : Int) (hRange : inI64Range n = true) : ValHasTyCore prog (.int n) .int
+    | int32 (n : Int) (hRange : inI32Range n = true) : ValHasTyCore prog (.int32 n) .int32
+    | uint32 (n : Nat) (hRange : n ≤ u32Max) : ValHasTyCore prog (.uint32 n) .uint32
+    | uint64 (n : Nat) (hRange : n ≤ u64Max) : ValHasTyCore prog (.uint64 n) .uint64
     | byte (n : Nat) (hRange : n ≤ 255) : ValHasTyCore prog (.byte n) .byte
     | float (f : Float) (hFinite : (!f.isNaN && !f.isInf) = true) : ValHasTyCore prog (.float f) .float
+    | float32 (f : Float32) (hFinite : (!f.isNaN && !f.isInf) = true) : ValHasTyCore prog (.float32 f) .float32
+    | vec2 (x y : Float32) (hx : (!x.isNaN && !x.isInf) = true) (hy : (!y.isNaN && !y.isInf) = true) :
+        ValHasTyCore prog (.vec2 x y) .vec2
+    | vec3 (x y z : Float32) (hx : (!x.isNaN && !x.isInf) = true) (hy : (!y.isNaN && !y.isInf) = true)
+        (hz : (!z.isNaN && !z.isInf) = true) : ValHasTyCore prog (.vec3 x y z) .vec3
+    | vec4 (x y z w : Float32) (hx : (!x.isNaN && !x.isInf) = true) (hy : (!y.isNaN && !y.isInf) = true)
+        (hz : (!z.isNaN && !z.isInf) = true) (hw : (!w.isNaN && !w.isInf) = true) : ValHasTyCore prog (.vec4 x y z w) .vec4
     | bool (b : Bool) : ValHasTyCore prog (.bool b) .bool
     | char (c : Char) : ValHasTyCore prog (.char c) .char
     | string (s : String) : ValHasTyCore prog (.string s) .string
@@ -880,6 +891,156 @@ theorem resultHasTy_checkFiniteFloat {prog : CoreProgram} {f : Float} {ty : Ty}
     have hFin : (!f.isNaN && !f.isInf) = true := by
       cases h1 : f.isNaN <;> cases h2 : f.isInf <;> simp [h1, h2] at hNot ⊢
     simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .float f hFin
+
+theorem checkedI32_ok_eq {n m : Int} (h : checkedI32 n = .ok m) :
+    m = n ∧ inI32Range m = true := by
+  unfold checkedI32 at h
+  split at h
+  · rename_i hR; injection h with hm; subst hm; exact ⟨rfl, hR⟩
+  · cases h
+
+theorem resultHasTy_liftInt32Result {prog : CoreProgram} {r : IntResult} {ty : Ty}
+    (hTy : stripBorrows ty = .int32)
+    (hRange : ∀ n, r = .ok n -> inI32Range n = true) :
+    ResultHasTy prog (liftInt32Result r) ty := by
+  cases r with
+  | ok n =>
+    simp only [liftInt32Result, resultHasTy_ok]; unfold ValHasTy; rw [hTy]
+    exact .int32 n (hRange n rfl)
+  | trap _ => trivial
+
+theorem resultHasTy_liftCheckedI32 {prog : CoreProgram} {n : Int} {ty : Ty}
+    (hTy : stripBorrows ty = .int32) :
+    ResultHasTy prog (liftInt32Result (checkedI32 n)) ty :=
+  resultHasTy_liftInt32Result hTy (fun _ h => (checkedI32_ok_eq h).2)
+
+theorem i32Op_ok_inRange :
+    (∀ a m, i32Neg a = .ok m -> inI32Range m = true) ∧
+    (∀ a b m, i32Add a b = .ok m -> inI32Range m = true) ∧
+    (∀ a b m, i32Sub a b = .ok m -> inI32Range m = true) ∧
+    (∀ a b m, i32Mul a b = .ok m -> inI32Range m = true) ∧
+    (∀ a b m, i32EDiv a b = .ok m -> inI32Range m = true) ∧
+    (∀ a b m, i32EMod a b = .ok m -> inI32Range m = true) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro a m h; exact (checkedI32_ok_eq h).2
+  · intro a b m h; exact (checkedI32_ok_eq h).2
+  · intro a b m h; exact (checkedI32_ok_eq h).2
+  · intro a b m h; exact (checkedI32_ok_eq h).2
+  · intro a b m h
+    unfold i32EDiv at h; split at h
+    · cases h
+    · split at h
+      · cases h
+      · exact (checkedI32_ok_eq h).2
+  · intro a b m h
+    unfold i32EMod at h; split at h
+    · cases h
+    · split at h
+      · cases h
+      · exact (checkedI32_ok_eq h).2
+
+theorem resultHasTy_checkFiniteFloat32 {prog : CoreProgram} {f : Float32} {ty : Ty}
+    (hTy : stripBorrows ty = .float32) :
+    ResultHasTy prog (checkFiniteFloat32 f) ty := by
+  unfold checkFiniteFloat32
+  split
+  · trivial
+  · rename_i hNot
+    have hFin : (!f.isNaN && !f.isInf) = true := by
+      cases h1 : f.isNaN <;> cases h2 : f.isInf <;> simp [h1, h2] at hNot ⊢
+    simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .float32 f hFin
+
+theorem resultHasTy_checkFiniteVec2 {prog : CoreProgram} {x y : Float32} {ty : Ty}
+    (hTy : stripBorrows ty = .vec2) :
+    ResultHasTy prog (checkFiniteVec2 x y) ty := by
+  unfold checkFiniteVec2
+  split
+  · trivial
+  · rename_i hNot
+    have hx : (!x.isNaN && !x.isInf) = true := by
+      cases h1 : x.isNaN <;> cases h2 : x.isInf <;> simp [h1, h2] at hNot ⊢
+    have hy : (!y.isNaN && !y.isInf) = true := by
+      cases h1 : y.isNaN <;> cases h2 : y.isInf <;> simp [h1, h2] at hNot ⊢
+    simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .vec2 x y hx hy
+
+theorem resultHasTy_checkFiniteVec3 {prog : CoreProgram} {x y z : Float32} {ty : Ty}
+    (hTy : stripBorrows ty = .vec3) :
+    ResultHasTy prog (checkFiniteVec3 x y z) ty := by
+  unfold checkFiniteVec3
+  split
+  · trivial
+  · rename_i hNot
+    have hx : (!x.isNaN && !x.isInf) = true := by
+      cases h1 : x.isNaN <;> cases h2 : x.isInf <;> simp [h1, h2] at hNot ⊢
+    have hy : (!y.isNaN && !y.isInf) = true := by
+      cases h1 : y.isNaN <;> cases h2 : y.isInf <;> simp [h1, h2] at hNot ⊢
+    have hz : (!z.isNaN && !z.isInf) = true := by
+      cases h1 : z.isNaN <;> cases h2 : z.isInf <;> simp [h1, h2] at hNot ⊢
+    simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .vec3 x y z hx hy hz
+
+theorem resultHasTy_checkFiniteVec4 {prog : CoreProgram} {x y z w : Float32} {ty : Ty}
+    (hTy : stripBorrows ty = .vec4) :
+    ResultHasTy prog (checkFiniteVec4 x y z w) ty := by
+  unfold checkFiniteVec4
+  split
+  · trivial
+  · rename_i hNot
+    have hx : (!x.isNaN && !x.isInf) = true := by
+      cases h1 : x.isNaN <;> cases h2 : x.isInf <;> simp [h1, h2] at hNot ⊢
+    have hy : (!y.isNaN && !y.isInf) = true := by
+      cases h1 : y.isNaN <;> cases h2 : y.isInf <;> simp [h1, h2] at hNot ⊢
+    have hz : (!z.isNaN && !z.isInf) = true := by
+      cases h1 : z.isNaN <;> cases h2 : z.isInf <;> simp [h1, h2] at hNot ⊢
+    have hw : (!w.isNaN && !w.isInf) = true := by
+      cases h1 : w.isNaN <;> cases h2 : w.isInf <;> simp [h1, h2] at hNot ⊢
+    simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]; exact .vec4 x y z w hx hy hz hw
+
+theorem int64_toInt_inI64Range (x : Int64) : inI64Range x.toInt = true := by
+  have h1 := x.le_toInt
+  have h2 := x.toInt_le
+  have hMax : Int64.maxValue.toInt = 9223372036854775807 := by decide
+  have hI64Min : i64Min = -9223372036854775808 := rfl
+  have hI64Max : i64Max = 9223372036854775807 := rfl
+  unfold inI64Range
+  rw [hI64Min, hI64Max, decide_eq_true_eq]
+  omega
+
+theorem int32_toInt_inI32Range (x : Int32) : inI32Range x.toInt = true := by
+  have h1 := x.le_toInt
+  have h2 := x.toInt_le
+  have hMax : Int32.maxValue.toInt = 2147483647 := by decide
+  have hI32Min : i32Min = -2147483648 := rfl
+  have hI32Max : i32Max = 2147483647 := rfl
+  unfold inI32Range
+  rw [hI32Min, hI32Max, decide_eq_true_eq]
+  omega
+
+theorem uint32_toNat_le_u32Max (x : UInt32) : x.toNat ≤ u32Max := by
+  have h := x.toNat_lt
+  have hMax : u32Max = 4294967295 := rfl
+  omega
+
+theorem uint64_toNat_le_u64Max (x : UInt64) : x.toNat ≤ u64Max := by
+  have h := x.toNat_lt
+  have hMax : u64Max = 18446744073709551615 := rfl
+  omega
+
+theorem uint8_toNat_le_255 (x : UInt8) : x.toNat ≤ 255 := by
+  have h := x.toNat_lt
+  omega
+
+def intWidthTy : IntWidth -> Ty
+  | .i64 => .int
+  | .i32 => .int32
+  | .u32 => .uint32
+  | .u64 => .uint64
+  | .u8 => .byte
+
+def vecDimTy : Nat -> Option Ty
+  | 2 => some .vec2
+  | 3 => some .vec3
+  | 4 => some .vec4
+  | _ => none
 
 theorem listValHasTy_length {prog : CoreProgram} {vs : List Val} {ts : List Ty}
     (h : ListValHasTy prog vs ts) : vs.length = ts.length := by
@@ -1169,8 +1330,43 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   match op with
   | .neg => stripBorrows argTy = .int ∧ stripBorrows resTy = .int
   | .not => stripBorrows argTy = .bool ∧ stripBorrows resTy = .bool
+  | .assertCond => stripBorrows argTy = .bool ∧ stripBorrows resTy = .unit
+  | .intConst w _ => stripBorrows resTy = intWidthTy w
+  | .intBitNot w => stripBorrows argTy = intWidthTy w ∧ stripBorrows resTy = intWidthTy w
+  | .int32Neg => stripBorrows argTy = .int32 ∧ stripBorrows resTy = .int32
+  | .int32FromInt =>
+    stripBorrows argTy = .int ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.int32]
+  | .int32ToInt => stripBorrows argTy = .int32 ∧ stripBorrows resTy = .int
+  | .uint32FromInt =>
+    stripBorrows argTy = .int ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.uint32]
+  | .uint32ToInt => stripBorrows argTy = .uint32 ∧ stripBorrows resTy = .int
+  | .uint64FromInt =>
+    stripBorrows argTy = .int ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.uint64]
+  | .uint64ToInt =>
+    stripBorrows argTy = .uint64 ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.int]
+  | .uint64WrapFromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .uint64
+  | .uint64WrapToInt => stripBorrows argTy = .uint64 ∧ stripBorrows resTy = .int
   | .floatNeg | .floatAbs | .floatSqrt => stripBorrows argTy = .float ∧ stripBorrows resTy = .float
   | .floatFromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .float
+  | .floatToFloat32 => stripBorrows argTy = .float ∧ stripBorrows resTy = .float32
+  | .floatToInt =>
+    stripBorrows argTy = .float ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.int]
+  | .float32Neg | .float32Abs | .float32Sqrt => stripBorrows argTy = .float32 ∧ stripBorrows resTy = .float32
+  | .float32FromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .float32
+  | .float32ToFloat => stripBorrows argTy = .float32 ∧ stripBorrows resTy = .float
+  | .float32ToInt =>
+    stripBorrows argTy = .float32 ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.int]
+  | .floatMathUn false _ => stripBorrows argTy = .float ∧ stripBorrows resTy = .float
+  | .floatMathUn true _ => stripBorrows argTy = .float32 ∧ stripBorrows resTy = .float32
+  | .vecNeg dim => ∃ vt, vecDimTy dim = some vt ∧ stripBorrows argTy = vt ∧ stripBorrows resTy = vt
+  | .vecLength dim => ∃ vt, vecDimTy dim = some vt ∧ stripBorrows argTy = vt ∧ stripBorrows resTy = .float32
+  | .vecProj dim idx => ∃ vt, vecDimTy dim = some vt ∧ idx < dim ∧ stripBorrows argTy = vt ∧ stripBorrows resTy = .float32
   | .byteToInt => stripBorrows argTy = .byte ∧ stripBorrows resTy = .int
   | .byteFromInt =>
     stripBorrows argTy = .int ∧
@@ -1196,7 +1392,7 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .gcArenaNew => ∃ e, stripBorrows resTy = .gcArena e
   | .gcArenaLen => (∃ e, stripBorrows argTy = .gcArena e) ∧ stripBorrows resTy = .int
   | .gcIdIndex => (∃ e, stripBorrows argTy = .gcId e) ∧ stripBorrows resTy = .int
-  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
+  | .consoleReadLine | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => False
@@ -1212,6 +1408,104 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | not =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | bool b => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .bool (!b)
+  | assertCond =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | bool b =>
+      cases b
+      · trivial
+      · simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .unit
+  | intConst w isMax =>
+    cases w <;> cases isMax <;> (
+      simp only [PureUnOpHasTy, intWidthTy] at hOp
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hOp]
+      first
+      | exact .int _ (by decide)
+      | exact .int32 _ (by decide)
+      | exact .uint32 _ (by decide)
+      | exact .uint64 _ (by decide)
+      | exact .byte _ (by decide))
+  | intBitNot w =>
+    cases w <;> (
+      rcases hOp with ⟨hA, hR⟩; simp only [intWidthTy] at hA hR; rw [hA] at hv; cases hv
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      first
+      | exact .int _ (int64_toInt_inI64Range _)
+      | exact .int32 _ (int32_toInt_inI32Range _)
+      | exact .uint32 _ (uint32_toNat_le_u32Max _)
+      | exact .uint64 _ (uint64_toNat_le_u64Max _)
+      | exact .byte _ (uint8_toNat_le_255 _))
+  | int32Neg =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int32 n _ => exact resultHasTy_liftInt32Result hR (i32Op_ok_inRange.1 n)
+  | int32FromInt =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | int n _ =>
+      simp only [evalUnary]; split
+      · rename_i hIn
+        exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.int32 n hIn) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | int32ToInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int32 n hIn =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      refine .int n ?_
+      have h1 : i32Min = -2147483648 := rfl
+      have h2 : i32Max = 2147483647 := rfl
+      have h3 : i64Min = -9223372036854775808 := rfl
+      have h4 : i64Max = 9223372036854775807 := rfl
+      unfold inI32Range at hIn; rw [h1, h2, decide_eq_true_eq] at hIn
+      unfold inI64Range; rw [h3, h4, decide_eq_true_eq]; omega
+  | uint32FromInt =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | int n _ =>
+      simp only [evalUnary]; split
+      · rename_i hCond
+        have hLe : n.toNat ≤ u32Max := by
+          simp only [Bool.and_eq_true, decide_eq_true_eq, Int.ofNat_eq_natCast] at hCond; omega
+        exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.uint32 n.toNat hLe) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | uint32ToInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | uint32 n hLe =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      refine .int (Int.ofNat n) ?_
+      have hMaxU : u32Max = 4294967295 := rfl
+      have hMin : i64Min = -9223372036854775808 := rfl
+      have hMax : i64Max = 9223372036854775807 := rfl
+      unfold inI64Range; rw [hMin, hMax, Int.ofNat_eq_natCast, decide_eq_true_eq]; omega
+  | uint64FromInt =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | int n hIn =>
+      simp only [evalUnary]; split
+      · rename_i hGe
+        have hLe : n.toNat ≤ u64Max := by
+          have hMaxI : i64Max = 9223372036854775807 := rfl
+          have hMaxU : u64Max = 18446744073709551615 := rfl
+          unfold inI64Range at hIn; rw [hMaxI, decide_eq_true_eq] at hIn; omega
+        exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.uint64 n.toNat hLe) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | uint64ToInt =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | uint64 n _ =>
+      simp only [evalUnary]; split
+      · rename_i hLe
+        have hIn : inI64Range (Int.ofNat n) = true := by
+          have hMin : i64Min = -9223372036854775808 := rfl
+          have hMax : i64Max = 9223372036854775807 := rfl
+          unfold inI64Range; rw [hMin, hMax, Int.ofNat_eq_natCast, decide_eq_true_eq]
+          rw [hMax, Int.ofNat_eq_natCast] at hLe; omega
+        exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.int (Int.ofNat n) hIn) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | uint64WrapFromInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int n _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .uint64 _ (uint64_toNat_le_u64Max _)
+  | uint64WrapToInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | uint64 n _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .int _ (int64_toInt_inI64Range _)
   | floatNeg =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | float f _ => exact resultHasTy_checkFiniteFloat hR
@@ -1227,6 +1521,87 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | floatFromInt =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | int n _ => exact resultHasTy_checkFiniteFloat hR
+  | floatToFloat32 =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float f _ => exact resultHasTy_checkFiniteFloat32 hR
+  | floatToInt =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | float f _ =>
+      simp only [evalUnary]; split
+      · exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.int _ (int64_toInt_inI64Range _)) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | float32Neg =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float32 f _ => exact resultHasTy_checkFiniteFloat32 hR
+  | float32Abs =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float32 f _ => exact resultHasTy_checkFiniteFloat32 hR
+  | float32Sqrt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float32 f _ =>
+      simp only [evalUnary]; split
+      · trivial
+      · exact resultHasTy_checkFiniteFloat32 hR
+  | float32FromInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int n _ => exact resultHasTy_checkFiniteFloat32 hR
+  | float32ToFloat =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float32 f _ => exact resultHasTy_checkFiniteFloat hR
+  | float32ToInt =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | float32 f _ =>
+      simp only [evalUnary]; split
+      · exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.int _ (int64_toInt_inI64Range _)) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | floatMathUn isF32 mop =>
+    cases isF32
+    · rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+      | float f _ => exact resultHasTy_checkFiniteFloat hR
+    · rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+      | float32 f _ => exact resultHasTy_checkFiniteFloat32 hR
+  | vecNeg dim =>
+    rcases hOp with ⟨vt, hDim, hA, hR⟩
+    match dim, hDim with
+    | 2, hEq =>
+      injection hEq with hVt; subst hVt; rw [hA] at hv; cases hv; exact resultHasTy_checkFiniteVec2 hR
+    | 3, hEq =>
+      injection hEq with hVt; subst hVt; rw [hA] at hv; cases hv; exact resultHasTy_checkFiniteVec3 hR
+    | 4, hEq =>
+      injection hEq with hVt; subst hVt; rw [hA] at hv; cases hv; exact resultHasTy_checkFiniteVec4 hR
+  | vecLength dim =>
+    rcases hOp with ⟨vt, hDim, hA, hR⟩
+    match dim, hDim with
+    | 2, hEq =>
+      injection hEq with hVt; subst hVt; rw [hA] at hv; cases hv; exact resultHasTy_checkFiniteFloat32 hR
+    | 3, hEq =>
+      injection hEq with hVt; subst hVt; rw [hA] at hv; cases hv; exact resultHasTy_checkFiniteFloat32 hR
+    | 4, hEq =>
+      injection hEq with hVt; subst hVt; rw [hA] at hv; cases hv; exact resultHasTy_checkFiniteFloat32 hR
+  | vecProj dim idx =>
+    rcases hOp with ⟨vt, hDim, hIdx, hA, hR⟩
+    match dim, hDim with
+    | 2, hEq =>
+      injection hEq with hVt; subst hVt; rw [hA] at hv; cases hv with
+      | vec2 x y hx hy =>
+        match idx, hIdx with
+        | 0, _ => simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .float32 x hx
+        | 1, _ => simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .float32 y hy
+    | 3, hEq =>
+      injection hEq with hVt; subst hVt; rw [hA] at hv; cases hv with
+      | vec3 x y z hx hy hz =>
+        match idx, hIdx with
+        | 0, _ => simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .float32 x hx
+        | 1, _ => simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .float32 y hy
+        | 2, _ => simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .float32 z hz
+    | 4, hEq =>
+      injection hEq with hVt; subst hVt; rw [hA] at hv; cases hv with
+      | vec4 x y z w hx hy hz hw =>
+        match idx, hIdx with
+        | 0, _ => simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .float32 x hx
+        | 1, _ => simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .float32 y hy
+        | 2, _ => simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .float32 z hz
+        | 3, _ => simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .float32 w hw
   | byteToInt =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | byte n hB =>
@@ -1344,7 +1719,7 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | gcIdIndex =>
     rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
     | gcId _ idx _ => exact resultHasTy_liftCheckedI64 hR
-  | fileOpenWrite | fileOpenRead | fileReadAll | fileClose
+  | consoleReadLine | fileOpenWrite | fileOpenRead | fileReadAll | fileClose
   | chanNew | chanCloneSender | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
   | oneshotNew | oneshotRecv
   | reqChanNew | reqChanCloneSender | reqChanCloseSender | reqChanAccept | reqChanCloseReceiver =>
@@ -1365,6 +1740,38 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
   | .floatCompare =>
     stripBorrows lhsTy = .float ∧ stripBorrows rhsTy = .float ∧
     stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .float32Add | .float32Sub | .float32Mul | .float32Div =>
+    stripBorrows lhsTy = .float32 ∧ stripBorrows rhsTy = .float32 ∧ stripBorrows resTy = .float32
+  | .float32Lt | .float32Le | .float32Gt | .float32Ge | .float32Eq | .float32Neq =>
+    stripBorrows lhsTy = .float32 ∧ stripBorrows rhsTy = .float32 ∧ stripBorrows resTy = .bool
+  | .float32Compare =>
+    stripBorrows lhsTy = .float32 ∧ stripBorrows rhsTy = .float32 ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .floatMathBin false _ =>
+    stripBorrows lhsTy = .float ∧ stripBorrows rhsTy = .float ∧ stripBorrows resTy = .float
+  | .floatMathBin true _ =>
+    stripBorrows lhsTy = .float32 ∧ stripBorrows rhsTy = .float32 ∧ stripBorrows resTy = .float32
+  | .fixedAdd w | .fixedSub w | .fixedMul w | .fixedDiv w | .fixedMod w
+  | .intWrapAdd w | .intWrapSub w | .intWrapMul w
+  | .intBitAnd w | .intBitOr w | .intBitXor w =>
+    stripBorrows lhsTy = intWidthTy w ∧ stripBorrows rhsTy = intWidthTy w ∧ stripBorrows resTy = intWidthTy w
+  | .int32Quot | .int32Rem =>
+    stripBorrows lhsTy = .int32 ∧ stripBorrows rhsTy = .int32 ∧ stripBorrows resTy = .int32
+  | .fixedEq w | .fixedNeq w | .fixedLt w | .fixedLe w | .fixedGt w | .fixedGe w =>
+    stripBorrows lhsTy = intWidthTy w ∧ stripBorrows rhsTy = intWidthTy w ∧ stripBorrows resTy = .bool
+  | .fixedCompare w =>
+    stripBorrows lhsTy = intWidthTy w ∧ stripBorrows rhsTy = intWidthTy w ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .vecAdd dim | .vecSub dim | .vecMul dim | .vecDiv dim =>
+    ∃ vt, vecDimTy dim = some vt ∧ stripBorrows lhsTy = vt ∧ stripBorrows rhsTy = vt ∧ stripBorrows resTy = vt
+  | .vecEq dim | .vecNeq dim =>
+    ∃ vt, vecDimTy dim = some vt ∧ stripBorrows lhsTy = vt ∧ stripBorrows rhsTy = vt ∧ stripBorrows resTy = .bool
+  | .vecScale dim =>
+    ∃ vt, vecDimTy dim = some vt ∧ stripBorrows lhsTy = vt ∧ stripBorrows rhsTy = .float32 ∧ stripBorrows resTy = vt
+  | .vecDot dim =>
+    ∃ vt, vecDimTy dim = some vt ∧ stripBorrows lhsTy = vt ∧ stripBorrows rhsTy = vt ∧ stripBorrows resTy = .float32
+  | .vec3Cross =>
+    stripBorrows lhsTy = .vec3 ∧ stripBorrows rhsTy = .vec3 ∧ stripBorrows resTy = .vec3
   | .byteAdd | .byteSub =>
     stripBorrows lhsTy = .byte ∧ stripBorrows rhsTy = .byte ∧ stripBorrows resTy = .byte
   | .byteCompare =>
@@ -1487,6 +1894,179 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     cases hL; cases hR
     simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
     exact valHasTy_ordVal hOrd _
+  | float32Add | float32Sub | float32Mul | float32Div =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR; exact resultHasTy_checkFiniteFloat32 hRes
+  | float32Lt | float32Le | float32Gt | float32Ge | float32Eq | float32Neq =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | float32Compare =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
+  | floatMathBin isF32 mop =>
+    cases isF32
+    · rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+      cases hL; cases hR; exact resultHasTy_checkFiniteFloat hRes
+    · rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+      cases hL; cases hR; exact resultHasTy_checkFiniteFloat32 hRes
+  | fixedAdd w =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (simp only [intWidthTy] at hLt hRt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR)
+    · exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.1 _ _)
+    · exact resultHasTy_liftInt32Result hRes (i32Op_ok_inRange.2.1 _ _)
+    · simp only [evalBinary]; split
+      · rename_i hLe; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .uint32 _ hLe
+      · trivial
+    · simp only [evalBinary]; split
+      · rename_i hLe; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .uint64 _ hLe
+      · trivial
+    · simp only [evalBinary]; split
+      · rename_i hLe; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _ hLe
+      · trivial
+  | fixedSub w =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (simp only [intWidthTy] at hLt hRt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR)
+    · exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.2.1 _ _)
+    · exact resultHasTy_liftInt32Result hRes (i32Op_ok_inRange.2.2.1 _ _)
+    · simp only [evalBinary]; split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .uint32 _ (by omega)
+      · trivial
+    · simp only [evalBinary]; split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .uint64 _ (by omega)
+      · trivial
+    · simp only [evalBinary]; split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _ (by omega)
+      · trivial
+  | fixedMul w =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (simp only [intWidthTy] at hLt hRt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR)
+    · exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.2.2.1 _ _)
+    · exact resultHasTy_liftInt32Result hRes (i32Op_ok_inRange.2.2.2.1 _ _)
+    · simp only [evalBinary]; split
+      · rename_i hLe; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .uint32 _ hLe
+      · trivial
+    · simp only [evalBinary]; split
+      · rename_i hLe; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .uint64 _ hLe
+      · trivial
+    · simp only [evalBinary]; split
+      · rename_i hLe; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .byte _ hLe
+      · trivial
+  | fixedDiv w =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (simp only [intWidthTy] at hLt hRt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR)
+    · exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.2.2.2.1 _ _)
+    · exact resultHasTy_liftInt32Result hRes (i32Op_ok_inRange.2.2.2.2.1 _ _)
+    · simp only [evalBinary]; split
+      · trivial
+      · rename_i ha _ _ _; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        exact .uint32 _ (Nat.le_trans (Nat.div_le_self _ _) ha)
+    · simp only [evalBinary]; split
+      · trivial
+      · rename_i ha _ _ _; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        exact .uint64 _ (Nat.le_trans (Nat.div_le_self _ _) ha)
+    · simp only [evalBinary]; split
+      · trivial
+      · rename_i ha _ _ _; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        exact .byte _ (Nat.le_trans (Nat.div_le_self _ _) ha)
+  | fixedMod w =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (simp only [intWidthTy] at hLt hRt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR)
+    · exact resultHasTy_liftIntResult hRes (i64Op_ok_inRange.2.2.2.2.2 _ _)
+    · exact resultHasTy_liftInt32Result hRes (i32Op_ok_inRange.2.2.2.2.2 _ _)
+    · simp only [evalBinary]; split
+      · trivial
+      · rename_i ha _ _ _; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        exact .uint32 _ (Nat.le_trans (Nat.mod_le _ _) ha)
+    · simp only [evalBinary]; split
+      · trivial
+      · rename_i ha _ _ _; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        exact .uint64 _ (Nat.le_trans (Nat.mod_le _ _) ha)
+    · simp only [evalBinary]; split
+      · trivial
+      · rename_i ha _ _ _; simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        exact .byte _ (Nat.le_trans (Nat.mod_le _ _) ha)
+  | int32Quot | int32Rem =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR; simp only [evalBinary]; split
+    · trivial
+    · split
+      · trivial
+      · exact resultHasTy_liftCheckedI32 hRes
+  | fixedEq w | fixedNeq w | fixedLt w | fixedLe w | fixedGt w | fixedGe w =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (
+      simp only [intWidthTy] at hLt hRt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _)
+  | fixedCompare w =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩
+    cases w <;> (
+      simp only [intWidthTy] at hLt hRt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact valHasTy_ordVal hOrd _)
+  | intWrapAdd w | intWrapSub w | intWrapMul w | intBitAnd w | intBitOr w | intBitXor w =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (
+      simp only [intWidthTy] at hLt hRt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+      first
+      | exact .int _ (int64_toInt_inI64Range _)
+      | exact .int32 _ (int32_toInt_inI32Range _)
+      | exact .uint32 _ (uint32_toNat_le_u32Max _)
+      | exact .uint64 _ (uint64_toNat_le_u64Max _)
+      | exact .byte _ (uint8_toNat_le_255 _))
+  | vecAdd dim | vecSub dim | vecMul dim | vecDiv dim =>
+    rcases hOp with ⟨vt, hDim, hLt, hRt, hRes⟩
+    match dim, hDim with
+    | 2, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      exact resultHasTy_checkFiniteVec2 hRes
+    | 3, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      exact resultHasTy_checkFiniteVec3 hRes
+    | 4, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      exact resultHasTy_checkFiniteVec4 hRes
+  | vecEq dim | vecNeq dim =>
+    rcases hOp with ⟨vt, hDim, hLt, hRt, hRes⟩
+    match dim, hDim with
+    | 2, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+    | 3, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+    | 4, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | vecScale dim =>
+    rcases hOp with ⟨vt, hDim, hLt, hRt, hRes⟩
+    match dim, hDim with
+    | 2, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      exact resultHasTy_checkFiniteVec2 hRes
+    | 3, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      exact resultHasTy_checkFiniteVec3 hRes
+    | 4, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      exact resultHasTy_checkFiniteVec4 hRes
+  | vecDot dim =>
+    rcases hOp with ⟨vt, hDim, hLt, hRt, hRes⟩
+    match dim, hDim with
+    | 2, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      exact resultHasTy_checkFiniteFloat32 hRes
+    | 3, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      exact resultHasTy_checkFiniteFloat32 hRes
+    | 4, hEq =>
+      injection hEq with hVt; subst hVt; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      exact resultHasTy_checkFiniteFloat32 hRes
+  | vec3Cross =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+    exact resultHasTy_checkFiniteVec3 hRes
   | byteAdd =>
     rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with | byte a _ => cases hR with | byte b _ =>

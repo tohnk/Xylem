@@ -35,8 +35,15 @@ def mangleTy : Ty -> String :=
     | fuel' + 1 =>
       match t with
       | .int => "Int"
+      | .int32 => "Int32"
+      | .uint32 => "UInt32"
+      | .uint64 => "UInt64"
       | .byte => "Byte"
       | .float => "Float"
+      | .float32 => "Float32"
+      | .vec2 => "Vec2"
+      | .vec3 => "Vec3"
+      | .vec4 => "Vec4"
       | .bool => "Bool"
       | .char => "Char"
       | .string => "String"
@@ -134,7 +141,8 @@ def tyMentionsAdt (target : String) : Ty -> Bool :=
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow e => go fuel' e
       | .reqSender q r | .reqReceiver q r | .secondaryMap q r => go fuel' q || go fuel' r
       | .fn ps r => ps.any (go fuel') || go fuel' r
-      | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope | .record _ => false
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+      | .bool | .char | .string | .unit | .console | .file | .scope | .record _ => false
   go 48
 
 /-- Select representation strategy for a monomorphized ADT:
@@ -163,7 +171,8 @@ def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
     | 0 => throw { span := sp, message := "Eq check recursion depth exceeded during lowering" }
     | fuel' + 1 =>
       match ty with
-      | .int | .byte | .float | .bool | .char | .string | .unit
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+      | .bool | .char | .string | .unit
       | .arenaId _ | .slotId _ | .gcId _ => return ()
       | .borrow inner => go fuel' visited inner
       | .array elem => go fuel' visited elem
@@ -233,8 +242,15 @@ def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     let resolved := if useSubst then applySubst fnSubst t else t
     match resolved with
     | .int => return (.int, st)
+    | .int32 => return (.int32, st)
+    | .uint32 => return (.uint32, st)
+    | .uint64 => return (.uint64, st)
     | .byte => return (.byte, st)
     | .float => return (.float, st)
+    | .float32 => return (.float32, st)
+    | .vec2 => return (.vec2, st)
+    | .vec3 => return (.vec3, st)
+    | .vec4 => return (.vec4, st)
     | .bool => return (.bool, st)
     | .char => return (.char, st)
     | .string => return (.string, st)
@@ -397,8 +413,15 @@ private def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     match ty with
     | .borrow inner => synthesizeEqExpr fuel' pctx sp inner lhs rhs st
     | .int => return (.binary .eqInt lhs rhs .bool, st)
+    | .int32 => return (.binary (.fixedEq .i32) lhs rhs .bool, st)
+    | .uint32 => return (.binary (.fixedEq .u32) lhs rhs .bool, st)
+    | .uint64 => return (.binary (.fixedEq .u64) lhs rhs .bool, st)
     | .byte => return (.binary .eqByte lhs rhs .bool, st)
     | .float => return (.binary .eqFloat lhs rhs .bool, st)
+    | .float32 => return (.binary .float32Eq lhs rhs .bool, st)
+    | .vec2 => return (.binary (.vecEq 2) lhs rhs .bool, st)
+    | .vec3 => return (.binary (.vecEq 3) lhs rhs .bool, st)
+    | .vec4 => return (.binary (.vecEq 4) lhs rhs .bool, st)
     | .bool => return (.binary .eqBool lhs rhs .bool, st)
     | .char => return (.binary .eqChar lhs rhs .bool, st)
     | .unit => return (.binary .eqUnit lhs rhs .bool, st)
@@ -618,8 +641,14 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     match ty with
     | .borrow inner => synthesizeCompareExpr fuel' pctx sp inner lhs rhs st0
     | .int => return (.binary .intCompare lhs rhs ordTy, st0)
+    | .int32 => return (.binary (.fixedCompare .i32) lhs rhs ordTy, st0)
+    | .uint32 => return (.binary (.fixedCompare .u32) lhs rhs ordTy, st0)
+    | .uint64 => return (.binary (.fixedCompare .u64) lhs rhs ordTy, st0)
     | .byte => return (.binary .byteCompare lhs rhs ordTy, st0)
     | .float => return (.binary .floatCompare lhs rhs ordTy, st0)
+    | .float32 => return (.binary .float32Compare lhs rhs ordTy, st0)
+    | .vec2 | .vec3 | .vec4 =>
+      throw { span := sp, message := s!"cannot compare `{ty.render}` values with `Ord`" }
     | .bool => return (.binary .boolCompare lhs rhs ordTy, st0)
     | .char => return (.binary .charCompare lhs rhs ordTy, st0)
     | .unit => return (.binary .unitCompare lhs rhs ordTy, st0)
@@ -832,6 +861,150 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     (sp : Span) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   let curSt := st
   match op with
+  | .assertCond =>
+    match args with | [b] => return (.unary .assertCond b .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for `assert`" }
+  | .intConst w isMax =>
+    match args with | [] => return (.unary (.intConst w isMax) .unitLit retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for integer constant" }
+  | .intWrapAdd w =>
+    match args with | [a, b] => return (.binary (.intWrapAdd w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for wrappingAdd" }
+  | .intWrapSub w =>
+    match args with | [a, b] => return (.binary (.intWrapSub w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for wrappingSub" }
+  | .intWrapMul w =>
+    match args with | [a, b] => return (.binary (.intWrapMul w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for wrappingMul" }
+  | .intBitAnd w =>
+    match args with | [a, b] => return (.binary (.intBitAnd w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for bitAnd" }
+  | .intBitOr w =>
+    match args with | [a, b] => return (.binary (.intBitOr w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for bitOr" }
+  | .intBitXor w =>
+    match args with | [a, b] => return (.binary (.intBitXor w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for bitXor" }
+  | .intBitNot w =>
+    match args with | [a] => return (.unary (.intBitNot w) a retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for bitNot" }
+  | .int32FromInt =>
+    match args with | [a] => return (.unary .int32FromInt a retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Int32.fromInt" }
+  | .int32ToInt =>
+    match args with | [a] => return (.unary .int32ToInt a .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Int32.toInt" }
+  | .int32Quot =>
+    match args with | [a, b] => return (.binary .int32Quot a b .int32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Int32.quot" }
+  | .int32Rem =>
+    match args with | [a, b] => return (.binary .int32Rem a b .int32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Int32.rem" }
+  | .int32Compare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary (.fixedCompare .i32) a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Int32.compare" }
+  | .uint32FromInt =>
+    match args with | [a] => return (.unary .uint32FromInt a retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for UInt32.fromInt" }
+  | .uint32ToInt =>
+    match args with | [a] => return (.unary .uint32ToInt a .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for UInt32.toInt" }
+  | .uint32Compare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary (.fixedCompare .u32) a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for UInt32.compare" }
+  | .uint64FromInt =>
+    match args with | [a] => return (.unary .uint64FromInt a retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for UInt64.fromInt" }
+  | .uint64ToInt =>
+    match args with | [a] => return (.unary .uint64ToInt a retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for UInt64.toInt" }
+  | .uint64WrapFromInt =>
+    match args with | [a] => return (.unary .uint64WrapFromInt a .uint64, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for UInt64.wrappingFromInt" }
+  | .uint64WrapToInt =>
+    match args with | [a] => return (.unary .uint64WrapToInt a .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for UInt64.wrappingToInt" }
+  | .uint64Compare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary (.fixedCompare .u64) a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for UInt64.compare" }
+  | .floatToFloat32 | .float32FromFloat =>
+    match args with | [a] => return (.unary .floatToFloat32 a .float32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float/Float32 conversion" }
+  | .floatToInt =>
+    match args with | [a] => return (.unary .floatToInt a retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float.toInt" }
+  | .float32Add =>
+    match args with | [a, b] => return (.binary .float32Add a b .float32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.add" }
+  | .float32Sub =>
+    match args with | [a, b] => return (.binary .float32Sub a b .float32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.sub" }
+  | .float32Mul =>
+    match args with | [a, b] => return (.binary .float32Mul a b .float32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.mul" }
+  | .float32Div =>
+    match args with | [a, b] => return (.binary .float32Div a b .float32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.div" }
+  | .float32Neg =>
+    match args with | [a] => return (.unary .float32Neg a .float32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.neg" }
+  | .float32Abs =>
+    match args with | [a] => return (.unary .float32Abs a .float32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.abs" }
+  | .float32Sqrt =>
+    match args with | [a] => return (.unary .float32Sqrt a .float32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.sqrt" }
+  | .float32Lt =>
+    match args with | [a, b] => return (.binary .float32Lt a b .bool, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.lt" }
+  | .float32Le =>
+    match args with | [a, b] => return (.binary .float32Le a b .bool, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.le" }
+  | .float32Gt =>
+    match args with | [a, b] => return (.binary .float32Gt a b .bool, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.gt" }
+  | .float32Ge =>
+    match args with | [a, b] => return (.binary .float32Ge a b .bool, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.ge" }
+  | .float32Compare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary .float32Compare a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.compare" }
+  | .float32FromInt =>
+    match args with | [a] => return (.unary .float32FromInt a .float32, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.fromInt" }
+  | .float32ToFloat =>
+    match args with | [a] => return (.unary .float32ToFloat a .float, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.toFloat" }
+  | .float32ToInt =>
+    match args with | [a] => return (.unary .float32ToInt a retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Float32.toInt" }
+  | .floatMathUn isF32 mop =>
+    match args with | [a] => return (.unary (.floatMathUn isF32 mop) a retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for float math unary op" }
+  | .floatMathBin isF32 mop =>
+    match args with | [a, b] => return (.binary (.floatMathBin isF32 mop) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for float math binary op" }
+  | .vecNew dim =>
+    if args.length != dim then
+      throw { span := sp, message := s!"arity mismatch for Vec{dim}.new" }
+    else
+      return (.primCall (.vecNew dim) args retTy, curSt)
+  | .vecScale dim =>
+    match args with | [v, s] => return (.binary (.vecScale dim) v s retTy, curSt)
+                    | _ => throw { span := sp, message := s!"arity mismatch for Vec{dim}.scale" }
+  | .vecDot dim =>
+    match args with | [a, b] => return (.binary (.vecDot dim) a b .float32, curSt)
+                    | _ => throw { span := sp, message := s!"arity mismatch for Vec{dim}.dot" }
+  | .vecLength dim =>
+    match args with | [v] => return (.unary (.vecLength dim) v .float32, curSt)
+                    | _ => throw { span := sp, message := s!"arity mismatch for Vec{dim}.length" }
+  | .vec3Cross =>
+    match args with | [a, b] => return (.binary .vec3Cross a b .vec3, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Vec3.cross" }
   | .floatAdd =>
     match args with | [a, b] => return (.binary .floatAdd a b .float, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Float.add" }
@@ -1063,6 +1236,9 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .consolePrintInt =>
     match args with | [c, n] => return (.binary .consolePrintInt c n .console, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Console.printInt" }
+  | .consoleReadLine =>
+    match args with | [c] => return (.unary .consoleReadLine c retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Console.readLine" }
   | .fileOpenWrite =>
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .file]) curSt false
     match args with | [p] => return (.unary .fileOpenWrite p resTy, s')
@@ -1683,16 +1859,22 @@ mutual
           | .borrow inner _ _ =>
             lowerPlaceBorrowed pf' inner curSt
           | .fieldAccess inner _ recName recArgs _ fieldIdx ty sp =>
-            let (recTy, s0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp (.con recName [] recArgs) curSt
-            let (fTy, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty s0
-            let monoName := match recTy.unborrow with | .record n => n | _ => ""
-            let ((atInner, wInner), s2) <- lowerPlaceBorrowed pf' inner s1
-            let projTy :=
-              if fTy.isBorrow then fTy
-              else if tyNeedsDrop s2.adts fTy then Ty.borrow fTy
-              else fTy
-            let (tmp, s3) := freshName "_bf" s2
-            return ((.var tmp projTy, fun k => wInner (.letVal tmp projTy (.recordProj atInner monoName fieldIdx projTy) k)), s3)
+            if recName == "$Vec2" || recName == "$Vec3" || recName == "$Vec4" then
+              let dim := if recName == "$Vec2" then 2 else if recName == "$Vec3" then 3 else 4
+              let ((atInner, wInner), s1) <- lowerPlaceBorrowed pf' inner curSt
+              let (tmp, s2) := freshName "_vf" s1
+              return ((.var tmp .float32, fun k => wInner (.letVal tmp .float32 (.unary (.vecProj dim fieldIdx) atInner .float32) k)), s2)
+            else
+              let (recTy, s0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp (.con recName [] recArgs) curSt
+              let (fTy, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty s0
+              let monoName := match recTy.unborrow with | .record n => n | _ => ""
+              let ((atInner, wInner), s2) <- lowerPlaceBorrowed pf' inner s1
+              let projTy :=
+                if fTy.isBorrow then fTy
+                else if tyNeedsDrop s2.adts fTy then Ty.borrow fTy
+                else fTy
+              let (tmp, s3) := freshName "_bf" s2
+              return ((.var tmp projTy, fun k => wInner (.letVal tmp projTy (.recordProj atInner monoName fieldIdx projTy) k)), s3)
           | other =>
             let ((atO, wO), s1) <- toAtom other curSt
             let ((bO, wB), s2) := ensureBorrowed atO s1
@@ -1798,7 +1980,7 @@ mutual
             { name := cloName, captures := [], params := pNames, retTy := retTy, body := body }
           let st3 := { st2 with closures := st2.closures ++ [cloFn] }
           return (.makeClosure cloName [] fnTy, st3)
-        | _ => throw { span := sp, message := "internal error: non-function builtin ref" }
+        | _ => lowerBuiltinCall pctx op [] fnTy sp st0
       | .derivedCompareRef typeName _instArgs ty sp =>
         let (fnTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         match fnTy with
@@ -1871,6 +2053,11 @@ mutual
           curSt := s1
         return (wrap (.makeRecord monoName fieldAtoms cty), curSt)
       | .fieldAccess target viaBorrow recName recArgs _ fieldIdx ty sp =>
+        if recName == "$Vec2" || recName == "$Vec3" || recName == "$Vec4" then
+          let dim := if recName == "$Vec2" then 2 else if recName == "$Vec3" then 3 else 4
+          let ((atTarget, wrap), st1) <- lowerPlaceBorrowed 64 target st
+          return (wrap (.unary (.vecProj dim fieldIdx) atTarget .float32), st1)
+        else
         let (recTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp (.con recName [] recArgs) st
         let (fTy, st1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st0
         let monoName := match recTy.unborrow with | .record n => n | _ => ""
@@ -2019,7 +2206,19 @@ mutual
       | .unary op arg ty sp =>
         let (cTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         let ((aArg, wrap), st1) <- toAtom arg st0
-        let cop := match op with | .neg => CoreUnOp.neg | .not => CoreUnOp.not
+        let cop <-
+          match op with
+          | .not => pure CoreUnOp.not
+          | .neg =>
+            match cTy.unborrow with
+            | .int => pure CoreUnOp.neg
+            | .int32 => pure CoreUnOp.int32Neg
+            | .float => pure CoreUnOp.floatNeg
+            | .float32 => pure CoreUnOp.float32Neg
+            | .vec2 => pure (CoreUnOp.vecNeg 2)
+            | .vec3 => pure (CoreUnOp.vecNeg 3)
+            | .vec4 => pure (CoreUnOp.vecNeg 4)
+            | other => throw { span := sp, message := s!"internal error: unary `-` on unsupported type `{other.render}`" }
         return (wrap (.unary cop aArg cTy), st1)
       | .binary .and lhs rhs _ _ _ =>
         let ((aLhs, wrapL), st1) <- toAtom lhs st
@@ -2044,21 +2243,86 @@ mutual
         let (eqExpr, st3) <- synthesizeEqExpr 64 pctx sp cOpTy aLhs aRhs st2
         let (tmp, st4) := freshName "_eq" st3
         return (wrapL (wrapR (.letVal tmp .bool eqExpr (.unary .not (.var tmp .bool) .bool))), st4)
-      | .binary op lhs rhs _ resTy sp =>
-        let (cResTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp resTy st
+      | .binary op lhs rhs operandTy resTy sp =>
+        let (cOpTy, st0a) <- resolveConcreteTy 64 pctx fnSubst tyMap sp operandTy st
+        let (cResTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp resTy st0a
         let cop <-
-          match op with
-          | .add => pure CoreBinOp.add
-          | .sub => pure CoreBinOp.sub
-          | .mul => pure CoreBinOp.mul
-          | .div => pure CoreBinOp.div
-          | .mod => pure CoreBinOp.mod
-          | .lt => pure CoreBinOp.lt
-          | .le => pure CoreBinOp.le
-          | .gt => pure CoreBinOp.gt
-          | .ge => pure CoreBinOp.ge
-          | .eq | .neq | .and | .or | .pipe =>
-            throw { span := sp, message := "internal error: unexpected binary operator in lowering" }
+          match cOpTy.unborrow, op with
+          | .int, .add => pure CoreBinOp.add
+          | .int, .sub => pure CoreBinOp.sub
+          | .int, .mul => pure CoreBinOp.mul
+          | .int, .div => pure CoreBinOp.div
+          | .int, .mod => pure CoreBinOp.mod
+          | .int, .lt => pure CoreBinOp.lt
+          | .int, .le => pure CoreBinOp.le
+          | .int, .gt => pure CoreBinOp.gt
+          | .int, .ge => pure CoreBinOp.ge
+          | .int32, .add => pure (.fixedAdd .i32)
+          | .int32, .sub => pure (.fixedSub .i32)
+          | .int32, .mul => pure (.fixedMul .i32)
+          | .int32, .div => pure (.fixedDiv .i32)
+          | .int32, .mod => pure (.fixedMod .i32)
+          | .int32, .lt => pure (.fixedLt .i32)
+          | .int32, .le => pure (.fixedLe .i32)
+          | .int32, .gt => pure (.fixedGt .i32)
+          | .int32, .ge => pure (.fixedGe .i32)
+          | .uint32, .add => pure (.fixedAdd .u32)
+          | .uint32, .sub => pure (.fixedSub .u32)
+          | .uint32, .mul => pure (.fixedMul .u32)
+          | .uint32, .div => pure (.fixedDiv .u32)
+          | .uint32, .mod => pure (.fixedMod .u32)
+          | .uint32, .lt => pure (.fixedLt .u32)
+          | .uint32, .le => pure (.fixedLe .u32)
+          | .uint32, .gt => pure (.fixedGt .u32)
+          | .uint32, .ge => pure (.fixedGe .u32)
+          | .uint64, .add => pure (.fixedAdd .u64)
+          | .uint64, .sub => pure (.fixedSub .u64)
+          | .uint64, .mul => pure (.fixedMul .u64)
+          | .uint64, .div => pure (.fixedDiv .u64)
+          | .uint64, .mod => pure (.fixedMod .u64)
+          | .uint64, .lt => pure (.fixedLt .u64)
+          | .uint64, .le => pure (.fixedLe .u64)
+          | .uint64, .gt => pure (.fixedGt .u64)
+          | .uint64, .ge => pure (.fixedGe .u64)
+          | .byte, .add => pure .byteAdd
+          | .byte, .sub => pure .byteSub
+          | .byte, .mul => pure (.fixedMul .u8)
+          | .byte, .div => pure (.fixedDiv .u8)
+          | .byte, .mod => pure (.fixedMod .u8)
+          | .byte, .lt => pure (.fixedLt .u8)
+          | .byte, .le => pure (.fixedLe .u8)
+          | .byte, .gt => pure (.fixedGt .u8)
+          | .byte, .ge => pure (.fixedGe .u8)
+          | .float, .add => pure .floatAdd
+          | .float, .sub => pure .floatSub
+          | .float, .mul => pure .floatMul
+          | .float, .div => pure .floatDiv
+          | .float, .lt => pure .floatLt
+          | .float, .le => pure .floatLe
+          | .float, .gt => pure .floatGt
+          | .float, .ge => pure .floatGe
+          | .float32, .add => pure .float32Add
+          | .float32, .sub => pure .float32Sub
+          | .float32, .mul => pure .float32Mul
+          | .float32, .div => pure .float32Div
+          | .float32, .lt => pure .float32Lt
+          | .float32, .le => pure .float32Le
+          | .float32, .gt => pure .float32Gt
+          | .float32, .ge => pure .float32Ge
+          | .vec2, .add => pure (.vecAdd 2)
+          | .vec2, .sub => pure (.vecSub 2)
+          | .vec2, .mul => pure (.vecMul 2)
+          | .vec2, .div => pure (.vecDiv 2)
+          | .vec3, .add => pure (.vecAdd 3)
+          | .vec3, .sub => pure (.vecSub 3)
+          | .vec3, .mul => pure (.vecMul 3)
+          | .vec3, .div => pure (.vecDiv 3)
+          | .vec4, .add => pure (.vecAdd 4)
+          | .vec4, .sub => pure (.vecSub 4)
+          | .vec4, .mul => pure (.vecMul 4)
+          | .vec4, .div => pure (.vecDiv 4)
+          | other, _ =>
+            throw { span := sp, message := s!"internal error: unexpected binary operator on `{other.render}` in lowering" }
         let ((aLhs, wrapL), st1) <- toAtom lhs st0
         let ((aRhs, wrapR), st2) <- toAtom rhs st1
         return (wrapL (wrapR (.binary cop aLhs aRhs cResTy)), st2)

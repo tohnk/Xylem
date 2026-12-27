@@ -32,8 +32,12 @@ def isUnitTyExpr (t : TyExpr) : Bool :=
 
 def isFfiSafeTy : TyExpr -> Bool
   | .con "Int" [] [] _ => true
+  | .con "Int32" [] [] _ => true
+  | .con "UInt32" [] [] _ => true
+  | .con "UInt64" [] [] _ => true
   | .con "Byte" [] [] _ => true
   | .con "Float" [] [] _ => true
+  | .con "Float32" [] [] _ => true
   | .con "Bool" [] [] _ => true
   | .con "Char" [] [] _ => true
   | .con "Unit" [] [] _ => true
@@ -85,11 +89,11 @@ def checkFfiSignature (file : String) (fd : ForeignDecl) : Except ModuleError Un
     else do
       for p in paramTys do
         if !isFfiSafeTy p then
-          throw { file := file, span := p.span, message := s!"`foreign` function `{fd.name}` parameter must be a primitive C-safe type (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`, or `&String`)" }
+          throw { file := file, span := p.span, message := s!"`foreign` function `{fd.name}` parameter must be a primitive C-safe type (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Bool`, `Char`, `Unit`, or `&String`)" }
         if isUnitTyExpr p && paramTys.length != 1 then
           throw { file := file, span := p.span, message := s!"`foreign` function `{fd.name}` may only use `Unit` as the sole parameter of a 0-arg C function (`Unit -> T`)" }
       if !isFfiSafeTy retTy then
-        throw { file := file, span := retTy.span, message := s!"`foreign` function `{fd.name}` return type must be a primitive C-safe type (`Int`, `Byte`, `Float`, `Bool`, `Char`, `Unit`)" }
+        throw { file := file, span := retTy.span, message := s!"`foreign` function `{fd.name}` return type must be a primitive C-safe type (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Bool`, `Char`, `Unit`)" }
       -- Return type cannot be `&String` (even parenthesized — no borrowed C pointer escaping without validation)
       match unwrapTyParens retTy with
       | .borrow _ _ sp =>

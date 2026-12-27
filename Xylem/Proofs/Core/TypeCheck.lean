@@ -98,6 +98,13 @@ private theorem unifyLoop_preserves_rigid_and_extends
     · cases h; exact ⟨hR, SubstExtends.refl s⟩
     · cases h; exact ⟨hR, SubstExtends.refl s⟩
     · cases h; exact ⟨hR, SubstExtends.refl s⟩
+    · cases h; exact ⟨hR, SubstExtends.refl s⟩
+    · cases h; exact ⟨hR, SubstExtends.refl s⟩
+    · cases h; exact ⟨hR, SubstExtends.refl s⟩
+    · cases h; exact ⟨hR, SubstExtends.refl s⟩
+    · cases h; exact ⟨hR, SubstExtends.refl s⟩
+    · cases h; exact ⟨hR, SubstExtends.refl s⟩
+    · cases h; exact ⟨hR, SubstExtends.refl s⟩
     · rename_i i j _ _
       by_cases hij : i = j
       · subst hij; simp at h; subst h; exact ⟨hR, SubstExtends.refl s⟩

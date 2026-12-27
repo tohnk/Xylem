@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -106,6 +107,18 @@ void xylem_print_i64(int64_t val) {
     printf("%" PRId64 "\n", val);
 }
 
+void xylem_print_i32(int32_t val) {
+    printf("%" PRId32 "\n", val);
+}
+
+void xylem_print_u32(uint32_t val) {
+    printf("%" PRIu32 "\n", val);
+}
+
+void xylem_print_u64(uint64_t val) {
+    printf("%" PRIu64 "\n", val);
+}
+
 void xylem_print_byte(uint8_t val) {
     printf("%u\n", (unsigned)val);
 }
@@ -113,6 +126,38 @@ void xylem_print_byte(uint8_t val) {
 void xylem_print_f64(double val) {
     printf("%f\n", val);
 }
+
+void xylem_print_f32(float val) {
+    printf("%f\n", (double)val);
+}
+
+/* ========================== Floating-point math shims ========================== */
+
+double xylem_f64_sin(double x) { return sin(x); }
+double xylem_f64_cos(double x) { return cos(x); }
+double xylem_f64_tan(double x) { return tan(x); }
+double xylem_f64_asin(double x) { return asin(x); }
+double xylem_f64_acos(double x) { return acos(x); }
+double xylem_f64_floor(double x) { return floor(x); }
+double xylem_f64_ceil(double x) { return ceil(x); }
+double xylem_f64_round(double x) { return round(x); }
+double xylem_f64_exp(double x) { return exp(x); }
+double xylem_f64_log(double x) { return log(x); }
+double xylem_f64_atan2(double y, double x) { return atan2(y, x); }
+double xylem_f64_pow(double a, double b) { return pow(a, b); }
+
+float xylem_f32_sin(float x) { return sinf(x); }
+float xylem_f32_cos(float x) { return cosf(x); }
+float xylem_f32_tan(float x) { return tanf(x); }
+float xylem_f32_asin(float x) { return asinf(x); }
+float xylem_f32_acos(float x) { return acosf(x); }
+float xylem_f32_floor(float x) { return floorf(x); }
+float xylem_f32_ceil(float x) { return ceilf(x); }
+float xylem_f32_round(float x) { return roundf(x); }
+float xylem_f32_exp(float x) { return expf(x); }
+float xylem_f32_log(float x) { return logf(x); }
+float xylem_f32_atan2(float y, float x) { return atan2f(y, x); }
+float xylem_f32_pow(float a, float b) { return powf(a, b); }
 
 void xylem_print_bool(bool val) {
     printf("%s\n", val ? "True" : "False");
@@ -1518,6 +1563,66 @@ void xylem_console_print(const XyString *s) {
 
 void xylem_console_print_int(int64_t n) {
     xylem_print_i64(n);
+}
+
+/* Read one line from stdin (stripping trailing \n and optional \r\n).
+ * On Ok: returns non-NULL XyString* and sets *out_err = 0.
+ * On clean EOF (0 bytes before EOF): returns NULL and sets *out_err = 0.
+ * On OS I/O error: returns NULL and sets *out_err > 0 (POSIX errno).
+ * On invalid UTF-8 at byte offset `bad`: returns NULL and sets *out_err = -(bad + 1) (< 0). */
+XyString *xylem_console_read_line(int64_t *out_err) {
+    int64_t cap = 128;
+    int64_t len = 0;
+    uint8_t *buf = (uint8_t *)xylem_alloc(cap);
+    bool got_any = false;
+    for (;;) {
+        errno = 0;
+        int ch = fgetc(stdin);
+        if (ch == EOF) {
+            if (ferror(stdin)) {
+                int saved_errno = errno;
+                xylem_free(buf);
+                *out_err = (saved_errno > 0) ? (int64_t)saved_errno : 1;
+                return NULL;
+            }
+            if (!got_any) {
+                xylem_free(buf);
+                *out_err = 0;
+                return NULL;
+            }
+            break;
+        }
+        got_any = true;
+        if (ch == '\n') {
+            break;
+        }
+        if (len == cap) {
+            if (cap > INT64_MAX / 2) {
+                xylem_free(buf);
+                xylem_trap("console readLine buffer overflow");
+            }
+            int64_t new_cap = cap * 2;
+            uint8_t *nb = (uint8_t *)xylem_alloc(new_cap);
+            memcpy(nb, buf, (size_t)len);
+            xylem_free(buf);
+            buf = nb;
+            cap = new_cap;
+        }
+        buf[len++] = (uint8_t)ch;
+    }
+    if (len > 0 && buf[len - 1] == '\r') {
+        len--;
+    }
+    int64_t bad = xylem_utf8_validate(buf, len);
+    if (bad >= 0) {
+        xylem_free(buf);
+        *out_err = (bad == INT64_MAX) ? INT64_MIN : -(bad + 1);
+        return NULL;
+    }
+    XyString *s = xylem_str_from_lit(buf, len);
+    xylem_free(buf);
+    *out_err = 0;
+    return s;
 }
 
 void *xylem_file_open_write(const XyString *path, int64_t *out_err) {

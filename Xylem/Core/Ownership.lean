@@ -141,7 +141,8 @@ private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
   | 0 => .error { file := file, span := sp, message := "borrow-containment check recursion depth exceeded" }
   | fuel' + 1 =>
     match applySubst s t with
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .gcId _ => .ok false
     | .borrow _ _ | .fn _ _ | .tVar _ => .ok true
     | .array e | .arena e | .slotMap e | .gcArena e
@@ -192,7 +193,8 @@ private def tyContainsScope (fuel : Nat) (file : String) (sp : Span)
   | fuel' + 1 =>
     match applySubst s t with
     | .scope => true
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file
     | .arenaId _ | .slotId _ | .gcId _ => false
     | .tVar _ => false
     | .borrow _ inner | .array inner | .arena inner | .slotMap inner | .gcArena inner
@@ -289,7 +291,8 @@ private def tyContainsRawFnChecked (fuel : Nat) (file : String) (sp : Span)
   | fuel' + 1 =>
     match t with
     | .fn _ _ => .ok true
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .gcId _ | .tVar _ => .ok false
     | .borrow _ inner | .array inner | .arena inner | .slotMap inner | .gcArena inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
@@ -330,7 +333,8 @@ private def tyContainsFnOrVar (fuel : Nat) (file : String) (sp : Span)
   | fuel' + 1 =>
     match applySubst s t with
     | .fn _ _ | .tVar _ => true
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .gcId _ => false
     | .borrow _ inner | .array inner | .arena inner | .slotMap inner | .gcArena inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
@@ -1342,7 +1346,8 @@ private def freshRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (ty : InferTy) : Re
   | 0 => throw { file := ctx.file, span := sp, message := "region-flow analysis exceeded maximum type depth" }
   | fuel' + 1 =>
     match applySubst ctx.subst ty with
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .gcId _ | .tVar _ => pure .scalar
     | .borrow _ inner => pure (.borrow (<- freshRegion) (<- freshRTy fuel' ctx sp inner))
     | .array e => pure (.array (<- freshRTy fuel' ctx sp e))
@@ -1389,7 +1394,8 @@ private def namedRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
       else if !(inFnParam && lt.startsWith "_elid" && !enclosingFnRetLts.contains lt) then
         addSink { region := r, allowedLts := [lt], isFnCap := false, span := sp }
     match resTy with
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .gcId _ | .tVar _ => pure .scalar
     | .borrow lt inner =>
       let r <- freshRegion
@@ -1556,7 +1562,8 @@ private def instFieldRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
   | 0 => throw { file := ctx.file, span := sp, message := "region-flow field instantiation exceeded maximum type depth" }
   | fuel' + 1 =>
     match rawFty with
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .gcId _ => pure .scalar
     | .tVar id =>
       match tvMap.find? (fun (k, _) => k == id) with
@@ -1629,7 +1636,8 @@ private def instCallRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (rawTy : InferTy
     | 0 => throw { file := ctx.file, span := sp, message := "region-flow call instantiation exceeded maximum type depth" }
     | f' + 1 =>
       match t with
-      | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+      | .bool | .char | .string | .unit | .console | .file | .scope
       | .arenaId _ | .slotId _ | .gcId _ => pure (.scalar, loc)
       | .tVar id =>
         let (rty, loc1) <-
@@ -1948,8 +1956,11 @@ private def evalRTy (fuel : Nat) (ctx : OwnCtx) (env : List (String × RTy))
         pure tRTy
     | .fieldAccess target viaBorrow recName _ _ fieldIdx ty _ =>
       let tRTy <- evalRTy fuel' ctx env target
-      let (peeledR?, baseRTy) := peelRTyBorrows 64 tRTy
-      match baseRTy with
+      if recName == "$Vec2" || recName == "$Vec3" || recName == "$Vec4" then
+        pure .scalar
+      else
+        let (peeledR?, baseRTy) := peelRTyBorrows 64 tRTy
+        match baseRTy with
       | .con rn lts args extraCaps =>
         if rn != recName then
           throw { file := ctx.file, span := sp, message := s!"internal region-flow field access record mismatch (`{rn}` vs `{recName}`)" }

@@ -1,4 +1,5 @@
 import Xylem.Core.Ast
+import Xylem.Core.Int64
 import Xylem.Core.Maranget
 import Xylem.Core.ModuleGraph
 
@@ -27,8 +28,15 @@ structure TypeError where
 inductive InferTy where
   | tVar (id : Nat)
   | int
+  | int32
+  | uint32
+  | uint64
   | byte
   | float
+  | float32
+  | vec2
+  | vec3
+  | vec4
   | bool
   | char
   | string
@@ -72,8 +80,15 @@ def applySubstLoop (fuel : Nat) (s : Subst) (t : InferTy) : InferTy :=
       | some t' => applySubstLoop fuel' s t'
       | none => .tVar id
     | .int => .int
+    | .int32 => .int32
+    | .uint32 => .uint32
+    | .uint64 => .uint64
     | .byte => .byte
     | .float => .float
+    | .float32 => .float32
+    | .vec2 => .vec2
+    | .vec3 => .vec3
+    | .vec4 => .vec4
     | .bool => .bool
     | .char => .char
     | .string => .string
@@ -111,8 +126,15 @@ def InferTy.render : InferTy -> String :=
       match t with
       | .tVar id => s!"?t{id}"
       | .int => "Int"
+      | .int32 => "Int32"
+      | .uint32 => "UInt32"
+      | .uint64 => "UInt64"
       | .byte => "Byte"
       | .float => "Float"
+      | .float32 => "Float32"
+      | .vec2 => "Vec2"
+      | .vec3 => "Vec3"
+      | .vec4 => "Vec4"
       | .bool => "Bool"
       | .char => "Char"
       | .string => "String"
@@ -164,7 +186,8 @@ def occursInLoop (fuel : Nat) (id : Nat) (s : Subst) (t : InferTy) : Bool :=
   | fuel' + 1 =>
     match applySubst s t with
     | .tVar id' => id == id'
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope => false
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope => false
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => occursInLoop fuel' id s e
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r => occursInLoop fuel' id s q || occursInLoop fuel' id s r
@@ -189,7 +212,10 @@ mutual
       let a := applySubst s t1
       let b := applySubst s t2
       match a, b with
-      | .int, .int | .byte, .byte | .float, .float | .bool, .bool | .char, .char
+      | .int, .int | .int32, .int32 | .uint32, .uint32 | .uint64, .uint64
+      | .byte, .byte | .float, .float | .float32, .float32
+      | .vec2, .vec2 | .vec3, .vec3 | .vec4, .vec4
+      | .bool, .bool | .char, .char
       | .string, .string | .unit, .unit | .console, .console | .file, .file | .scope, .scope =>
         .ok s
       | .tVar i, .tVar j =>
@@ -309,8 +335,20 @@ structure Scheme where
   deriving Repr
 
 inductive BuiltinOp where
+  | assertCond
+  | intConst (w : IntWidth) (isMax : Bool)
+  | intWrapAdd (w : IntWidth) | intWrapSub (w : IntWidth) | intWrapMul (w : IntWidth)
+  | intBitAnd (w : IntWidth) | intBitOr (w : IntWidth) | intBitXor (w : IntWidth) | intBitNot (w : IntWidth)
+  | int32FromInt | int32ToInt | int32Quot | int32Rem | int32Compare
+  | uint32FromInt | uint32ToInt | uint32Compare
+  | uint64FromInt | uint64ToInt | uint64WrapFromInt | uint64WrapToInt | uint64Compare
   | floatAdd | floatSub | floatMul | floatDiv | floatNeg | floatAbs | floatSqrt
-  | floatLt | floatLe | floatGt | floatGe | floatCompare | floatFromInt
+  | floatLt | floatLe | floatGt | floatGe | floatCompare | floatFromInt | floatToFloat32 | floatToInt
+  | float32Add | float32Sub | float32Mul | float32Div | float32Neg | float32Abs | float32Sqrt
+  | float32Lt | float32Le | float32Gt | float32Ge | float32Compare | float32FromInt | float32FromFloat | float32ToFloat | float32ToInt
+  | floatMathUn (isF32 : Bool) (op : FloatMathUnOp)
+  | floatMathBin (isF32 : Bool) (op : FloatMathBinOp)
+  | vecNew (dim : Nat) | vecScale (dim : Nat) | vecDot (dim : Nat) | vecLength (dim : Nat) | vec3Cross
   | byteFromInt | byteToInt | byteAdd | byteSub | byteCompare
   | charFromInt | charToInt | charCompare
   | intQuot | intRem | intCompare
@@ -323,7 +361,7 @@ inductive BuiltinOp where
   | secMapNew | secMapSet | secMapGet | secMapRemove | secMapClear | secMapLen
   | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcArenaCompact
   | parJoin | parMap
-  | consolePrint | consolePrintInt
+  | consolePrint | consolePrintInt | consoleReadLine
   | fileOpenWrite | fileOpenRead | fileWrite | fileReadAll | fileClose
   | taskScope | taskSpawn
   | chanNew | chanCloneSender | chanSend | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
@@ -332,7 +370,7 @@ inductive BuiltinOp where
   deriving Repr, BEq, DecidableEq
 
 def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
-  | .consolePrint | .consolePrintInt
+  | .consolePrint | .consolePrintInt | .consoleReadLine
   | .fileOpenWrite | .fileOpenRead | .fileWrite | .fileReadAll | .fileClose
   | .taskScope | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
@@ -467,7 +505,9 @@ private def substVars (mapping : List (Nat × InferTy)) (t : InferTy) : InferTy 
         match mapping.find? (fun (k, _) => k == id) with
         | some (_, v) => v
         | none => .tVar id
-      | .int => .int | .byte => .byte | .float => .float | .bool => .bool
+      | .int => .int | .int32 => .int32 | .uint32 => .uint32 | .uint64 => .uint64
+      | .byte => .byte | .float => .float | .float32 => .float32
+      | .vec2 => .vec2 | .vec3 => .vec3 | .vec4 => .vec4 | .bool => .bool
       | .char => .char | .string => .string | .unit => .unit
       | .console => .console | .file => .file | .scope => .scope
       | .array e => .array (go fuel' e)
@@ -522,7 +562,8 @@ def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : 
     | 0 => .linear
     | fuel' + 1 =>
       match applySubst s ty with
-      | .int | .byte | .float | .bool | .char | .unit | .borrow _ _
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+      | .vec2 | .vec3 | .vec4 | .bool | .char | .unit | .borrow _ _
       | .arenaId _ | .slotId _ | .gcId _ => .copy
       | .console | .file | .scope
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => .linear
@@ -602,6 +643,10 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   let ordTy := InferTy.con "Ordering" [] []
   let maybeByte := InferTy.con "Maybe" [] [.byte]
   let maybeChar := InferTy.con "Maybe" [] [.char]
+  let maybeInt := InferTy.con "Maybe" [] [.int]
+  let maybeI32 := InferTy.con "Maybe" [] [.int32]
+  let maybeU32 := InferTy.con "Maybe" [] [.uint32]
+  let maybeU64 := InferTy.con "Maybe" [] [.uint64]
   let resIntStr := InferTy.con "Result" [] [.int, .string]
   let resIntFile := InferTy.con "Result" [] [.int, .file]
   let resIntUnit := InferTy.con "Result" [] [.int, .unit]
@@ -620,17 +665,134 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Float", "ge" => some (.floatGe, mono (.fn [.float, .float] .bool))
   | "Float", "compare" => some (.floatCompare, mono (.fn [.float, .float] ordTy))
   | "Float", "fromInt" => some (.floatFromInt, mono (.fn [.int] .float))
+  | "Float", "toFloat32" => some (.floatToFloat32, mono (.fn [.float] .float32))
+  | "Float", "toInt" => some (.floatToInt, mono (.fn [.float] maybeInt))
+  | "Float", "sin" => some (.floatMathUn false .sin, mono (.fn [.float] .float))
+  | "Float", "cos" => some (.floatMathUn false .cos, mono (.fn [.float] .float))
+  | "Float", "tan" => some (.floatMathUn false .tan, mono (.fn [.float] .float))
+  | "Float", "asin" => some (.floatMathUn false .asin, mono (.fn [.float] .float))
+  | "Float", "acos" => some (.floatMathUn false .acos, mono (.fn [.float] .float))
+  | "Float", "floor" => some (.floatMathUn false .floor, mono (.fn [.float] .float))
+  | "Float", "ceil" => some (.floatMathUn false .ceil, mono (.fn [.float] .float))
+  | "Float", "round" => some (.floatMathUn false .round, mono (.fn [.float] .float))
+  | "Float", "exp" => some (.floatMathUn false .exp, mono (.fn [.float] .float))
+  | "Float", "log" => some (.floatMathUn false .log, mono (.fn [.float] .float))
+  | "Float", "atan2" => some (.floatMathBin false .atan2, mono (.fn [.float, .float] .float))
+  | "Float", "min" => some (.floatMathBin false .min, mono (.fn [.float, .float] .float))
+  | "Float", "max" => some (.floatMathBin false .max, mono (.fn [.float, .float] .float))
+  | "Float", "pow" => some (.floatMathBin false .pow, mono (.fn [.float, .float] .float))
+  | "Float32", "add" => some (.float32Add, mono (.fn [.float32, .float32] .float32))
+  | "Float32", "sub" => some (.float32Sub, mono (.fn [.float32, .float32] .float32))
+  | "Float32", "mul" => some (.float32Mul, mono (.fn [.float32, .float32] .float32))
+  | "Float32", "div" => some (.float32Div, mono (.fn [.float32, .float32] .float32))
+  | "Float32", "neg" => some (.float32Neg, mono (.fn [.float32] .float32))
+  | "Float32", "abs" => some (.float32Abs, mono (.fn [.float32] .float32))
+  | "Float32", "sqrt" => some (.float32Sqrt, mono (.fn [.float32] .float32))
+  | "Float32", "lt" => some (.float32Lt, mono (.fn [.float32, .float32] .bool))
+  | "Float32", "le" => some (.float32Le, mono (.fn [.float32, .float32] .bool))
+  | "Float32", "gt" => some (.float32Gt, mono (.fn [.float32, .float32] .bool))
+  | "Float32", "ge" => some (.float32Ge, mono (.fn [.float32, .float32] .bool))
+  | "Float32", "compare" => some (.float32Compare, mono (.fn [.float32, .float32] ordTy))
+  | "Float32", "fromInt" => some (.float32FromInt, mono (.fn [.int] .float32))
+  | "Float32", "fromFloat" => some (.float32FromFloat, mono (.fn [.float] .float32))
+  | "Float32", "toFloat" => some (.float32ToFloat, mono (.fn [.float32] .float))
+  | "Float32", "toInt" => some (.float32ToInt, mono (.fn [.float32] maybeInt))
+  | "Float32", "sin" => some (.floatMathUn true .sin, mono (.fn [.float32] .float32))
+  | "Float32", "cos" => some (.floatMathUn true .cos, mono (.fn [.float32] .float32))
+  | "Float32", "tan" => some (.floatMathUn true .tan, mono (.fn [.float32] .float32))
+  | "Float32", "asin" => some (.floatMathUn true .asin, mono (.fn [.float32] .float32))
+  | "Float32", "acos" => some (.floatMathUn true .acos, mono (.fn [.float32] .float32))
+  | "Float32", "floor" => some (.floatMathUn true .floor, mono (.fn [.float32] .float32))
+  | "Float32", "ceil" => some (.floatMathUn true .ceil, mono (.fn [.float32] .float32))
+  | "Float32", "round" => some (.floatMathUn true .round, mono (.fn [.float32] .float32))
+  | "Float32", "exp" => some (.floatMathUn true .exp, mono (.fn [.float32] .float32))
+  | "Float32", "log" => some (.floatMathUn true .log, mono (.fn [.float32] .float32))
+  | "Float32", "atan2" => some (.floatMathBin true .atan2, mono (.fn [.float32, .float32] .float32))
+  | "Float32", "min" => some (.floatMathBin true .min, mono (.fn [.float32, .float32] .float32))
+  | "Float32", "max" => some (.floatMathBin true .max, mono (.fn [.float32, .float32] .float32))
+  | "Float32", "pow" => some (.floatMathBin true .pow, mono (.fn [.float32, .float32] .float32))
+  | "Vec2", "new" => some (.vecNew 2, mono (.fn [.float32, .float32] .vec2))
+  | "Vec2", "scale" => some (.vecScale 2, mono (.fn [.vec2, .float32] .vec2))
+  | "Vec2", "dot" => some (.vecDot 2, mono (.fn [.vec2, .vec2] .float32))
+  | "Vec2", "length" => some (.vecLength 2, mono (.fn [.vec2] .float32))
+  | "Vec3", "new" => some (.vecNew 3, mono (.fn [.float32, .float32, .float32] .vec3))
+  | "Vec3", "scale" => some (.vecScale 3, mono (.fn [.vec3, .float32] .vec3))
+  | "Vec3", "dot" => some (.vecDot 3, mono (.fn [.vec3, .vec3] .float32))
+  | "Vec3", "cross" => some (.vec3Cross, mono (.fn [.vec3, .vec3] .vec3))
+  | "Vec3", "length" => some (.vecLength 3, mono (.fn [.vec3] .float32))
+  | "Vec4", "new" => some (.vecNew 4, mono (.fn [.float32, .float32, .float32, .float32] .vec4))
+  | "Vec4", "scale" => some (.vecScale 4, mono (.fn [.vec4, .float32] .vec4))
+  | "Vec4", "dot" => some (.vecDot 4, mono (.fn [.vec4, .vec4] .float32))
+  | "Vec4", "length" => some (.vecLength 4, mono (.fn [.vec4] .float32))
+  | "Byte", "min" => some (.intConst .u8 false, mono .byte)
+  | "Byte", "max" => some (.intConst .u8 true, mono .byte)
   | "Byte", "fromInt" => some (.byteFromInt, mono (.fn [.int] maybeByte))
   | "Byte", "toInt" => some (.byteToInt, mono (.fn [.byte] .int))
   | "Byte", "add" => some (.byteAdd, mono (.fn [.byte, .byte] .byte))
   | "Byte", "sub" => some (.byteSub, mono (.fn [.byte, .byte] .byte))
+  | "Byte", "wrappingAdd" => some (.intWrapAdd .u8, mono (.fn [.byte, .byte] .byte))
+  | "Byte", "wrappingSub" => some (.intWrapSub .u8, mono (.fn [.byte, .byte] .byte))
+  | "Byte", "wrappingMul" => some (.intWrapMul .u8, mono (.fn [.byte, .byte] .byte))
+  | "Byte", "bitAnd" => some (.intBitAnd .u8, mono (.fn [.byte, .byte] .byte))
+  | "Byte", "bitOr" => some (.intBitOr .u8, mono (.fn [.byte, .byte] .byte))
+  | "Byte", "bitXor" => some (.intBitXor .u8, mono (.fn [.byte, .byte] .byte))
+  | "Byte", "bitNot" => some (.intBitNot .u8, mono (.fn [.byte] .byte))
   | "Byte", "compare" => some (.byteCompare, mono (.fn [.byte, .byte] ordTy))
   | "Char", "fromInt" => some (.charFromInt, mono (.fn [.int] maybeChar))
   | "Char", "toInt" => some (.charToInt, mono (.fn [.char] .int))
   | "Char", "compare" => some (.charCompare, mono (.fn [.char, .char] ordTy))
+  | "Int", "min" => some (.intConst .i64 false, mono .int)
+  | "Int", "max" => some (.intConst .i64 true, mono .int)
   | "Int", "quot" => some (.intQuot, mono (.fn [.int, .int] .int))
   | "Int", "rem" => some (.intRem, mono (.fn [.int, .int] .int))
+  | "Int", "wrappingAdd" => some (.intWrapAdd .i64, mono (.fn [.int, .int] .int))
+  | "Int", "wrappingSub" => some (.intWrapSub .i64, mono (.fn [.int, .int] .int))
+  | "Int", "wrappingMul" => some (.intWrapMul .i64, mono (.fn [.int, .int] .int))
+  | "Int", "bitAnd" => some (.intBitAnd .i64, mono (.fn [.int, .int] .int))
+  | "Int", "bitOr" => some (.intBitOr .i64, mono (.fn [.int, .int] .int))
+  | "Int", "bitXor" => some (.intBitXor .i64, mono (.fn [.int, .int] .int))
+  | "Int", "bitNot" => some (.intBitNot .i64, mono (.fn [.int] .int))
   | "Int", "compare" => some (.intCompare, mono (.fn [.int, .int] ordTy))
+  | "Int32", "min" => some (.intConst .i32 false, mono .int32)
+  | "Int32", "max" => some (.intConst .i32 true, mono .int32)
+  | "Int32", "fromInt" => some (.int32FromInt, mono (.fn [.int] maybeI32))
+  | "Int32", "toInt" => some (.int32ToInt, mono (.fn [.int32] .int))
+  | "Int32", "quot" => some (.int32Quot, mono (.fn [.int32, .int32] .int32))
+  | "Int32", "rem" => some (.int32Rem, mono (.fn [.int32, .int32] .int32))
+  | "Int32", "wrappingAdd" => some (.intWrapAdd .i32, mono (.fn [.int32, .int32] .int32))
+  | "Int32", "wrappingSub" => some (.intWrapSub .i32, mono (.fn [.int32, .int32] .int32))
+  | "Int32", "wrappingMul" => some (.intWrapMul .i32, mono (.fn [.int32, .int32] .int32))
+  | "Int32", "bitAnd" => some (.intBitAnd .i32, mono (.fn [.int32, .int32] .int32))
+  | "Int32", "bitOr" => some (.intBitOr .i32, mono (.fn [.int32, .int32] .int32))
+  | "Int32", "bitXor" => some (.intBitXor .i32, mono (.fn [.int32, .int32] .int32))
+  | "Int32", "bitNot" => some (.intBitNot .i32, mono (.fn [.int32] .int32))
+  | "Int32", "compare" => some (.int32Compare, mono (.fn [.int32, .int32] ordTy))
+  | "UInt32", "min" => some (.intConst .u32 false, mono .uint32)
+  | "UInt32", "max" => some (.intConst .u32 true, mono .uint32)
+  | "UInt32", "fromInt" => some (.uint32FromInt, mono (.fn [.int] maybeU32))
+  | "UInt32", "toInt" => some (.uint32ToInt, mono (.fn [.uint32] .int))
+  | "UInt32", "wrappingAdd" => some (.intWrapAdd .u32, mono (.fn [.uint32, .uint32] .uint32))
+  | "UInt32", "wrappingSub" => some (.intWrapSub .u32, mono (.fn [.uint32, .uint32] .uint32))
+  | "UInt32", "wrappingMul" => some (.intWrapMul .u32, mono (.fn [.uint32, .uint32] .uint32))
+  | "UInt32", "bitAnd" => some (.intBitAnd .u32, mono (.fn [.uint32, .uint32] .uint32))
+  | "UInt32", "bitOr" => some (.intBitOr .u32, mono (.fn [.uint32, .uint32] .uint32))
+  | "UInt32", "bitXor" => some (.intBitXor .u32, mono (.fn [.uint32, .uint32] .uint32))
+  | "UInt32", "bitNot" => some (.intBitNot .u32, mono (.fn [.uint32] .uint32))
+  | "UInt32", "compare" => some (.uint32Compare, mono (.fn [.uint32, .uint32] ordTy))
+  | "UInt64", "min" => some (.intConst .u64 false, mono .uint64)
+  | "UInt64", "max" => some (.intConst .u64 true, mono .uint64)
+  | "UInt64", "fromInt" => some (.uint64FromInt, mono (.fn [.int] maybeU64))
+  | "UInt64", "toInt" => some (.uint64ToInt, mono (.fn [.uint64] maybeInt))
+  | "UInt64", "wrappingFromInt" => some (.uint64WrapFromInt, mono (.fn [.int] .uint64))
+  | "UInt64", "wrappingToInt" => some (.uint64WrapToInt, mono (.fn [.uint64] .int))
+  | "UInt64", "wrappingAdd" => some (.intWrapAdd .u64, mono (.fn [.uint64, .uint64] .uint64))
+  | "UInt64", "wrappingSub" => some (.intWrapSub .u64, mono (.fn [.uint64, .uint64] .uint64))
+  | "UInt64", "wrappingMul" => some (.intWrapMul .u64, mono (.fn [.uint64, .uint64] .uint64))
+  | "UInt64", "bitAnd" => some (.intBitAnd .u64, mono (.fn [.uint64, .uint64] .uint64))
+  | "UInt64", "bitOr" => some (.intBitOr .u64, mono (.fn [.uint64, .uint64] .uint64))
+  | "UInt64", "bitXor" => some (.intBitXor .u64, mono (.fn [.uint64, .uint64] .uint64))
+  | "UInt64", "bitNot" => some (.intBitNot .u64, mono (.fn [.uint64] .uint64))
+  | "UInt64", "compare" => some (.uint64Compare, mono (.fn [.uint64, .uint64] ordTy))
   | "Bool", "compare" => some (.boolCompare, mono (.fn [.bool, .bool] ordTy))
   | "Unit", "compare" => some (.unitCompare, mono (.fn [.unit, .unit] ordTy))
   -- String
@@ -731,6 +893,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   -- Layer 3 `shell` linear IO & structured concurrency
   | "Console", "print" => some (.consolePrint, mono (.fn [.console, .borrow "_elid0" .string] .console))
   | "Console", "printInt" => some (.consolePrintInt, mono (.fn [.console, .int] .console))
+  | "Console", "readLine" => some (.consoleReadLine, mono (.fn [.console] (.tuple [.console, resIntStr])))
   | "File", "openWrite" => some (.fileOpenWrite, mono (.fn [.borrow "_elid0" .string] resIntFile))
   | "File", "openRead" => some (.fileOpenRead, mono (.fn [.borrow "_elid0" .string] resIntFile))
   | "File", "write" => some (.fileWrite, mono (.fn [.file, .borrow "_elid0" .string] (.tuple [.file, resIntUnit])))
@@ -901,8 +1064,15 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
           idx := idx'
         return (.tuple out, idx)
       | .con "Int" [] [] _ => return (.int, elidIdx)
+      | .con "Int32" [] [] _ => return (.int32, elidIdx)
+      | .con "UInt32" [] [] _ => return (.uint32, elidIdx)
+      | .con "UInt64" [] [] _ => return (.uint64, elidIdx)
       | .con "Byte" [] [] _ => return (.byte, elidIdx)
       | .con "Float" [] [] _ => return (.float, elidIdx)
+      | .con "Float32" [] [] _ => return (.float32, elidIdx)
+      | .con "Vec2" [] [] _ => return (.vec2, elidIdx)
+      | .con "Vec3" [] [] _ => return (.vec3, elidIdx)
+      | .con "Vec4" [] [] _ => return (.vec4, elidIdx)
       | .con "Bool" [] [] _ => return (.bool, elidIdx)
       | .con "Char" [] [] _ => return (.char, elidIdx)
       | .con "String" [] [] _ => return (.string, elidIdx)
@@ -1070,6 +1240,17 @@ private structure AffineKindConstraint where
   ty : InferTy
   span : Span
 
+private inductive NumOpKind where
+  | arith (opName : String)
+  | intMod
+  | ordered (opName : String)
+  | signedNeg
+
+private structure NumOpConstraint where
+  kind : NumOpKind
+  ty : InferTy
+  span : Span
+
 private structure LocalBinding where
   id : Nat
   name : String
@@ -1094,6 +1275,7 @@ private structure TCState where
   holes : List HoleRecord
   eqChecks : List EqConstraint
   affineChecks : List AffineKindConstraint
+  numChecks : List NumOpConstraint := []
 
 /-- Peel ALL outer `.borrow` layers from a resolved `InferTy`, returning the innermost explicit
     lifetime (if any) and the underlying non-borrow type. -/
@@ -1159,7 +1341,8 @@ private def checkTypeSatisfiesEq (tenv : TypeEnv) (sp : Span) (s : Subst)
     | 0 => throw { span := sp, message := "Eq constraint check depth exceeded" }
     | fuel' + 1 =>
       match applySubst s ty with
-      | .int | .byte | .float | .bool | .char | .string | .unit
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+      | .vec2 | .vec3 | .vec4 | .bool | .char | .string | .unit
       | .arenaId _ | .slotId _ | .gcId _ => return []
       | .console | .file | .scope
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ =>
@@ -1202,8 +1385,9 @@ private def checkTypeSupportsOrd (tenv : TypeEnv) (sp : Span) (t : InferTy) : Ex
     | 0 => throw { span := sp, message := "Ord check depth exceeded" }
     | fuel' + 1 =>
       match ty with
-      | .int | .byte | .float | .bool | .char | .string | .unit | .slotId _ => return ()
-      | .console | .file | .scope
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+      | .bool | .char | .string | .unit | .slotId _ => return ()
+      | .console | .file | .scope | .vec2 | .vec3 | .vec4
       | .arena _ | .arenaId _ | .slotMap _ | .secondaryMap _ _ | .gcArena _ | .gcId _
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
       | .array _ | .borrow _ _ =>
@@ -1400,7 +1584,8 @@ private def inferToMColTy (fuel : Nat) (s : Subst) (t : InferTy) : MColTy :=
     | .borrow _ inner => inferToMColTy fuel' s inner
     | .tuple es => .tuple (es.map (inferToMColTy fuel' s))
     | .con n _ args => .nominal n (args.map (inferToMColTy fuel' s))
-    | .string | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+    | .string | .int32 | .uint32 | .uint64 | .float32 | .vec2 | .vec3 | .vec4
+    | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
     | .console | .file | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
     | .fn _ _ | .tVar _ => .other
 
@@ -1446,7 +1631,8 @@ private def substInferToMCol (paramMap : List (Nat × MColTy)) : InferTy -> MCol
   | .borrow _ inner => substInferToMCol paramMap inner
   | .tuple es => .tuple (es.map (substInferToMCol paramMap))
   | .con n _ as => .nominal n (as.map (substInferToMCol paramMap))
-  | .string | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+  | .string | .int32 | .uint32 | .uint64 | .float32 | .vec2 | .vec3 | .vec4
+    | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
   | .console | .file | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
   | .fn _ _ => .other
 
@@ -1510,6 +1696,24 @@ private def resolveRecordField (tenv : TypeEnv) (linearVars : List Nat) (sp : Sp
   let (borrowLt?, unwrapped) := peelBorrows 32 s targetTy
   let viaBorrow := borrowLt?.isSome
   match unwrapped with
+  | .vec2 =>
+    match fieldName with
+    | "x" => return (viaBorrow, { recName := "$Vec2", recArgs := [], fieldName := "x", fieldIdx := 0, fieldTy := .float32 })
+    | "y" => return (viaBorrow, { recName := "$Vec2", recArgs := [], fieldName := "y", fieldIdx := 1, fieldTy := .float32 })
+    | _ => throw { span := sp, message := s!"`Vec2` has no field `{fieldName}` (expected `x` or `y`)" }
+  | .vec3 =>
+    match fieldName with
+    | "x" => return (viaBorrow, { recName := "$Vec3", recArgs := [], fieldName := "x", fieldIdx := 0, fieldTy := .float32 })
+    | "y" => return (viaBorrow, { recName := "$Vec3", recArgs := [], fieldName := "y", fieldIdx := 1, fieldTy := .float32 })
+    | "z" => return (viaBorrow, { recName := "$Vec3", recArgs := [], fieldName := "z", fieldIdx := 2, fieldTy := .float32 })
+    | _ => throw { span := sp, message := s!"`Vec3` has no field `{fieldName}` (expected `x`, `y`, or `z`)" }
+  | .vec4 =>
+    match fieldName with
+    | "x" => return (viaBorrow, { recName := "$Vec4", recArgs := [], fieldName := "x", fieldIdx := 0, fieldTy := .float32 })
+    | "y" => return (viaBorrow, { recName := "$Vec4", recArgs := [], fieldName := "y", fieldIdx := 1, fieldTy := .float32 })
+    | "z" => return (viaBorrow, { recName := "$Vec4", recArgs := [], fieldName := "z", fieldIdx := 2, fieldTy := .float32 })
+    | "w" => return (viaBorrow, { recName := "$Vec4", recArgs := [], fieldName := "w", fieldIdx := 3, fieldTy := .float32 })
+    | _ => throw { span := sp, message := s!"`Vec4` has no field `{fieldName}` (expected `x`, `y`, `z`, or `w`)" }
   | .con rname _ rargs =>
     match tenv.findRecord rname with
     | none => throw { span := sp, message := s!"type `{rname}` is not a record (cannot access field `.{fieldName}`)" }
@@ -1585,7 +1789,11 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             | _ =>
               return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st1)
         | none =>
-          throw { span := sp, message := s!"unbound identifier `{name}`" }
+          if name == "assert" then
+            let assertTy := InferTy.fn [.bool] .unit
+            return ((.builtinRef .assertCond [] assertTy sp, assertTy), st)
+          else
+            throw { span := sp, message := s!"unbound identifier `{name}`" }
     | .qualVar modName member sp =>
       -- 1. Check imported module aliases first
       match ctx.imports.find? (fun imp => imp.aliasName == modName) with
@@ -1930,21 +2138,31 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         return ((.call thead targs retTy sp, retTy), { st3 with subst := s' })
     | .unary op arg sp =>
       let ((targ, argTy), st1) <- inferExpr fuel' ctx locals arg st
-      let reqTy := match op with | .neg => InferTy.int | .not => InferTy.bool
-      let s' <- unify st1.rigidVars arg.span reqTy argTy st1.subst
-      return ((.unary op targ reqTy sp, reqTy), { st1 with subst := s' })
+      match op with
+      | .not =>
+        let s' <- unify st1.rigidVars arg.span .bool argTy st1.subst
+        return ((.unary .not targ .bool sp, .bool), { st1 with subst := s' })
+      | .neg =>
+        let nc : NumOpConstraint := { kind := .signedNeg, ty := argTy, span := sp }
+        return ((.unary .neg targ argTy sp, argTy), { st1 with numChecks := nc :: st1.numChecks })
     | .binary op lhs rhs sp =>
       let ((tlhs, lhsTy), st1) <- inferExpr fuel' ctx locals lhs st
       let ((trhs, rhsTy), st2) <- inferExpr fuel' ctx locals rhs st1
       match op with
-      | .add | .sub | .mul | .div | .mod =>
-        let s1 <- unify st2.rigidVars lhs.span .int lhsTy st2.subst
-        let s2 <- unify st2.rigidVars rhs.span .int rhsTy s1
-        return ((.binary op tlhs trhs .int .int sp, .int), { st2 with subst := s2 })
+      | .add | .sub | .mul | .div =>
+        let s1 <- unify st2.rigidVars sp lhsTy rhsTy st2.subst
+        let opName := match op with | .add => "+" | .sub => "-" | .mul => "*" | _ => "/"
+        let nc : NumOpConstraint := { kind := .arith opName, ty := lhsTy, span := sp }
+        return ((.binary op tlhs trhs lhsTy lhsTy sp, lhsTy), { st2 with subst := s1, numChecks := nc :: st2.numChecks })
+      | .mod =>
+        let s1 <- unify st2.rigidVars sp lhsTy rhsTy st2.subst
+        let nc : NumOpConstraint := { kind := .intMod, ty := lhsTy, span := sp }
+        return ((.binary .mod tlhs trhs lhsTy lhsTy sp, lhsTy), { st2 with subst := s1, numChecks := nc :: st2.numChecks })
       | .lt | .le | .gt | .ge =>
-        let s1 <- unify st2.rigidVars lhs.span .int lhsTy st2.subst
-        let s2 <- unify st2.rigidVars rhs.span .int rhsTy s1
-        return ((.binary op tlhs trhs .int .bool sp, .bool), { st2 with subst := s2 })
+        let s1 <- unify st2.rigidVars sp lhsTy rhsTy st2.subst
+        let opName := match op with | .lt => "<" | .le => "<=" | .gt => ">" | _ => ">="
+        let nc : NumOpConstraint := { kind := .ordered opName, ty := lhsTy, span := sp }
+        return ((.binary op tlhs trhs lhsTy .bool sp, .bool), { st2 with subst := s1, numChecks := nc :: st2.numChecks })
       | .and | .or =>
         let s1 <- unify st2.rigidVars lhs.span .bool lhsTy st2.subst
         let s2 <- unify st2.rigidVars rhs.span .bool rhsTy s1
@@ -2221,7 +2439,8 @@ private def collectFreeTyVars (fuel : Nat) (s : Subst) (t : InferTy) (acc : List
   | fuel' + 1 =>
     match applySubst s t with
     | .tVar id => if acc.contains id then acc else acc ++ [id]
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope => acc
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope => acc
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => collectFreeTyVars fuel' s e acc
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
@@ -2239,7 +2458,8 @@ private def tyHasBorrowAny (fuel : Nat) (s : Subst) (t : InferTy) : Bool :=
   | fuel' + 1 =>
     match applySubst s t with
     | .borrow _ _ => true
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => false
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => false
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e => tyHasBorrowAny fuel' s e
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r => tyHasBorrowAny fuel' s q || tyHasBorrowAny fuel' s r
@@ -2254,7 +2474,8 @@ private def hasHigherRankedBorrowTy (fuel : Nat) (s : Subst) (t : InferTy) : Boo
     match applySubst s t with
     | .fn ps r =>
       ps.any (tyHasBorrowAny fuel' s) || tyHasBorrowAny fuel' s r
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => false
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => false
     | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => hasHigherRankedBorrowTy fuel' s e
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
@@ -2286,7 +2507,8 @@ private def setOuterBorrowLtsConst (fuel : Nat) (ltName : String) (t : InferTy) 
     | .con n lts args =>
       .con n (lts.map fun _ => ltName) (args.map (setOuterBorrowLtsConst fuel' ltName))
     | .fn ps r => .fn ps r -- nested function types have independent lifetime scopes
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => t
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => t
 
 private def setOuterBorrowLtsFresh (fuel : Nat) (nextIdx : Nat) (t : InferTy) : InferTy × Nat :=
   match fuel with
@@ -2355,7 +2577,8 @@ private def setOuterBorrowLtsFresh (fuel : Nat) (nextIdx : Nat) (t : InferTy) : 
         (acc ++ [a'], i')) ([], idx1)
       (.con n lts' args', idx2)
     | .fn ps r => (.fn ps r, nextIdx)
-    | .int | .byte | .float | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => (t, nextIdx)
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => (t, nextIdx)
 
 private def syncTPatWithTy (fuel : Nat) (s : Subst) (p : TPat) (targetTy : InferTy) : TPat :=
   match fuel with
@@ -2816,7 +3039,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   let mut exposedOpenRecs : List (RecordInfo × String × String) := [] -- `(rec, modName, exName)`
 
   let builtinModNames :=
-    ["Int", "Byte", "Float", "Bool", "Char", "String", "Array",
+    ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
+     "Bool", "Char", "String", "Array",
      "Arena", "ArenaId", "SlotMap", "SlotId", "SecondaryMap", "GcArena", "GcId",
      "Par", "Task", "Channel", "Oneshot", "ReqChannel",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
@@ -2899,7 +3123,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
   -- 3. Register local type names (placeholders first for recursive/mutually recursive types).
   let builtinTypeNames :=
-    ["Int", "Byte", "Float", "Bool", "Char", "String", "Array",
+    ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
+     "Bool", "Char", "String", "Array",
      "Arena", "ArenaId", "SlotMap", "SlotId", "SecondaryMap", "GcArena", "GcId",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
      "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result"]
@@ -3610,7 +3835,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       let resolvedRet := applySubst st.subst mf.retTy
       match resolvedParams, resolvedRet with
       | [.console], .console => pure ()
-      | [], .int | [], .byte | [], .float | [], .bool | [], .char | [], .string | [], .unit =>
+      | [], .int | [], .int32 | [], .uint32 | [], .uint64 | [], .byte
+      | [], .float | [], .float32 | [], .bool | [], .char | [], .string | [], .unit =>
         pure ()
       | [], ret =>
         if classifyOwnership tenv [] st.subst ret == .linear then
@@ -3668,6 +3894,37 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     let resolved := applySubst st.subst affc.ty
     if classifyOwnership tenv allLinVars st.subst resolved == .linear then
       throw { file := file, span := affc.span, message := s!"cannot pass linear type `{resolved.render}` where a non-linear (affine) type is required (use `linear a` kind annotation)" }
+  -- Validate Odin/Zig built-in primitive numeric/vector operators (no user-defined overloading, no defaulting!)
+  for nc in st.numChecks do
+    let resolved := applySubst st.subst nc.ty
+    match resolved with
+    | .tVar id =>
+      let opLbl := match nc.kind with
+        | .arith s | .ordered s => s | .intMod => "%" | .signedNeg => "unary `-`"
+      throw { file := file, span := nc.span, message := s!"ambiguous numeric type `?t{id}` for `{opLbl}` (annotate a concrete numeric type such as `Int`, `Float32`, or `Vec3`; Xylem never silently defaults numeric types)" }
+    | other =>
+      let ok :=
+        match nc.kind with
+        | .arith _ =>
+          match other with
+          | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4 => true
+          | _ => false
+        | .intMod =>
+          match other with
+          | .int | .int32 | .uint32 | .uint64 | .byte => true
+          | _ => false
+        | .ordered _ =>
+          match other with
+          | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 => true
+          | _ => false
+        | .signedNeg =>
+          match other with
+          | .int | .int32 | .float | .float32 | .vec2 | .vec3 | .vec4 => true
+          | _ => false
+      if !ok then
+        let opLbl := match nc.kind with
+          | .arith s | .ordered s => s | .intMod => "%" | .signedNeg => "unary `-`"
+        throw { file := file, span := nc.span, message := s!"operator `{opLbl}` is only built in for primitive numeric/vector types, not `{other.render}` (user-defined operator overloading is not supported)" }
 
   let localFnSchemes : List (String × String × Scheme) :=
     topEnv.take localTopEnv.length

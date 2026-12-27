@@ -108,7 +108,7 @@ def compileLlvmIr (tc : Toolchain) (llPath : System.FilePath)
     (extraFlags : Array String := #["-O2"]) : IO (Except String Unit) := do
   let args : Array String :=
     extraFlags
-    ++ #["-pthread", "-Wno-override-module", llPath.toString]
+    ++ #["-pthread", "-lm", "-Wno-override-module", llPath.toString]
     ++ (cSources.map (·.toString)).toArray
     ++ #["-o", outBin.toString]
   let out <- runExternalTool tc.clangPath args

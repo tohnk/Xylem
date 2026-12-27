@@ -16,8 +16,15 @@ Pure, total Core IR reference interpreter (Milestone 3).
 
 inductive Val where
   | int (n : Int)
+  | int32 (n : Int)
+  | uint32 (n : Nat)
+  | uint64 (n : Nat)
   | byte (n : Nat)
   | float (f : Float)
+  | float32 (f : Float32)
+  | vec2 (x y : Float32)
+  | vec3 (x y z : Float32)
+  | vec4 (x y z w : Float32)
   | bool (b : Bool)
   | char (c : Char)
   | string (s : String)
@@ -39,8 +46,15 @@ inductive Val where
 
 def Val.render : Val -> String
   | .int n => toString n
+  | .int32 n => toString n
+  | .uint32 n => toString n
+  | .uint64 n => toString n
   | .byte n => toString n
   | .float f => toString f
+  | .float32 f => toString f.toFloat
+  | .vec2 x y => s!"Vec2({x.toFloat}, {y.toFloat})"
+  | .vec3 x y z => s!"Vec3({x.toFloat}, {y.toFloat}, {z.toFloat})"
+  | .vec4 x y z w => s!"Vec4({x.toFloat}, {y.toFloat}, {z.toFloat}, {w.toFloat})"
   | .bool true => "True"
   | .bool false => "False"
   | .char c => s!"'{c}'"
@@ -99,8 +113,75 @@ def liftIntResult : IntResult -> EvalResult
   | .ok n => .ok (.int n)
   | .trap r => .trap r
 
+def liftInt32Result : IntResult -> EvalResult
+  | .ok n => .ok (.int32 n)
+  | .trap r => .trap r
+
 def checkFiniteFloat (f : Float) : EvalResult :=
   if f.isNaN || f.isInf then .trap .nonFiniteFloat else .ok (.float f)
+
+def checkFiniteFloat32 (f : Float32) : EvalResult :=
+  if f.isNaN || f.isInf then .trap .nonFiniteFloat else .ok (.float32 f)
+
+def checkFiniteVec2 (x y : Float32) : EvalResult :=
+  if x.isNaN || x.isInf || y.isNaN || y.isInf then .trap .nonFiniteFloat
+  else .ok (.vec2 x y)
+
+def checkFiniteVec3 (x y z : Float32) : EvalResult :=
+  if x.isNaN || x.isInf || y.isNaN || y.isInf || z.isNaN || z.isInf then .trap .nonFiniteFloat
+  else .ok (.vec3 x y z)
+
+def checkFiniteVec4 (x y z w : Float32) : EvalResult :=
+  if x.isNaN || x.isInf || y.isNaN || y.isInf || z.isNaN || z.isInf || w.isNaN || w.isInf then .trap .nonFiniteFloat
+  else .ok (.vec4 x y z w)
+
+def evalFloatMathUn64 (op : FloatMathUnOp) (f : Float) : EvalResult :=
+  let r :=
+    match op with
+    | .sin => f.sin
+    | .cos => f.cos
+    | .tan => f.tan
+    | .asin => f.asin
+    | .acos => f.acos
+    | .floor => f.floor
+    | .ceil => f.ceil
+    | .round => f.round
+    | .exp => f.exp
+    | .log => f.log
+  checkFiniteFloat r
+
+def evalFloatMathUn32 (op : FloatMathUnOp) (f : Float32) : EvalResult :=
+  let r :=
+    match op with
+    | .sin => f.sin
+    | .cos => f.cos
+    | .tan => f.tan
+    | .asin => f.asin
+    | .acos => f.acos
+    | .floor => f.floor
+    | .ceil => f.ceil
+    | .round => f.round
+    | .exp => f.exp
+    | .log => f.log
+  checkFiniteFloat32 r
+
+def evalFloatMathBin64 (op : FloatMathBinOp) (a b : Float) : EvalResult :=
+  let r :=
+    match op with
+    | .atan2 => Float.atan2 a b
+    | .min => if a <= b then a else b
+    | .max => if a >= b then a else b
+    | .pow => Float.pow a b
+  checkFiniteFloat r
+
+def evalFloatMathBin32 (op : FloatMathBinOp) (a b : Float32) : EvalResult :=
+  let r :=
+    match op with
+    | .atan2 => Float32.atan2 a b
+    | .min => if a <= b then a else b
+    | .max => if a >= b then a else b
+    | .pow => Float32.pow a b
+  checkFiniteFloat32 r
 
 def ordVal (cmp : Int) : Val :=
   let tag := if cmp < 0 then 0 else if cmp == 0 then 1 else 2
@@ -173,6 +254,79 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .bool b => .ok (.bool (!b))
     | _ => .internalError "type error in Core IR unary not"
+  | .assertCond =>
+    match v with
+    | .bool true => .ok .unit
+    | .bool false => .trap .assertionFailed
+    | _ => .internalError "type error in Core IR assertCond"
+  | .intConst w isMax =>
+    match w, isMax with
+    | .i64, false => .ok (.int i64Min)
+    | .i64, true => .ok (.int i64Max)
+    | .i32, false => .ok (.int32 i32Min)
+    | .i32, true => .ok (.int32 i32Max)
+    | .u32, false => .ok (.uint32 0)
+    | .u32, true => .ok (.uint32 u32Max)
+    | .u64, false => .ok (.uint64 0)
+    | .u64, true => .ok (.uint64 u64Max)
+    | .u8, false => .ok (.byte 0)
+    | .u8, true => .ok (.byte 255)
+  | .intBitNot w =>
+    match w, v with
+    | .i64, .int n => .ok (.int (~~~(Int64.ofInt n)).toInt)
+    | .i32, .int32 n => .ok (.int32 (~~~(Int32.ofInt n)).toInt)
+    | .u32, .uint32 n => .ok (.uint32 (~~~(UInt32.ofNat n)).toNat)
+    | .u64, .uint64 n => .ok (.uint64 (~~~(UInt64.ofNat n)).toNat)
+    | .u8, .byte n => .ok (.byte (~~~(UInt8.ofNat n)).toNat)
+    | _, _ => .internalError "type error in Core IR intBitNot"
+  | .int32Neg =>
+    match v with
+    | .int32 n => liftInt32Result (i32Neg n)
+    | _ => .internalError "type error in Core IR int32Neg"
+  | .int32FromInt =>
+    let mName := match resTy with | .adt n => n | _ => "Maybe$$1_Int32"
+    match v with
+    | .int n =>
+      if inI32Range n then .ok (.ctor mName 1 [.int32 n])
+      else .ok (.ctor mName 0 [])
+    | _ => .internalError "type error in Core IR int32FromInt"
+  | .int32ToInt =>
+    match v with
+    | .int32 n => .ok (.int n)
+    | _ => .internalError "type error in Core IR int32ToInt"
+  | .uint32FromInt =>
+    let mName := match resTy with | .adt n => n | _ => "Maybe$$1_UInt32"
+    match v with
+    | .int n =>
+      if 0 <= n && n <= Int.ofNat u32Max then .ok (.ctor mName 1 [.uint32 n.toNat])
+      else .ok (.ctor mName 0 [])
+    | _ => .internalError "type error in Core IR uint32FromInt"
+  | .uint32ToInt =>
+    match v with
+    | .uint32 n => .ok (.int (Int.ofNat n))
+    | _ => .internalError "type error in Core IR uint32ToInt"
+  | .uint64FromInt =>
+    let mName := match resTy with | .adt n => n | _ => "Maybe$$1_UInt64"
+    match v with
+    | .int n =>
+      if 0 <= n then .ok (.ctor mName 1 [.uint64 n.toNat])
+      else .ok (.ctor mName 0 [])
+    | _ => .internalError "type error in Core IR uint64FromInt"
+  | .uint64ToInt =>
+    let mName := match resTy with | .adt n => n | _ => "Maybe$$1_Int"
+    match v with
+    | .uint64 n =>
+      if Int.ofNat n <= i64Max then .ok (.ctor mName 1 [.int (Int.ofNat n)])
+      else .ok (.ctor mName 0 [])
+    | _ => .internalError "type error in Core IR uint64ToInt"
+  | .uint64WrapFromInt =>
+    match v with
+    | .int n => .ok (.uint64 (Int64.ofInt n).toUInt64.toNat)
+    | _ => .internalError "type error in Core IR uint64WrapFromInt"
+  | .uint64WrapToInt =>
+    match v with
+    | .uint64 n => .ok (.int (UInt64.ofNat n).toInt64.toInt)
+    | _ => .internalError "type error in Core IR uint64WrapToInt"
   | .floatNeg =>
     match v with
     | .float f => checkFiniteFloat (-f)
@@ -193,6 +347,82 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
       let f := if n >= 0 then Float.ofNat n.toNat else -(Float.ofNat (-n).toNat)
       checkFiniteFloat f
     | _ => .internalError "type error in Core IR floatFromInt"
+  | .floatToFloat32 =>
+    match v with
+    | .float f => checkFiniteFloat32 f.toFloat32
+    | _ => .internalError "type error in Core IR floatToFloat32"
+  | .floatToInt =>
+    let mName := match resTy with | .adt n => n | _ => "Maybe$$1_Int"
+    match v with
+    | .float f =>
+      if !f.isNaN && !f.isInf && f >= -9223372036854775808.0 && f < 9223372036854775808.0 then
+        .ok (.ctor mName 1 [.int f.toInt64.toInt])
+      else
+        .ok (.ctor mName 0 [])
+    | _ => .internalError "type error in Core IR floatToInt"
+  | .float32Neg =>
+    match v with
+    | .float32 f => checkFiniteFloat32 (-f)
+    | _ => .internalError "type error in Core IR float32Neg"
+  | .float32Abs =>
+    match v with
+    | .float32 f => checkFiniteFloat32 (Float32.abs f)
+    | _ => .internalError "type error in Core IR float32Abs"
+  | .float32Sqrt =>
+    match v with
+    | .float32 f =>
+      if f < (0.0 : Float32) then .trap .nonFiniteFloat
+      else checkFiniteFloat32 (Float32.sqrt f)
+    | _ => .internalError "type error in Core IR float32Sqrt"
+  | .float32FromInt =>
+    match v with
+    | .int n => checkFiniteFloat32 (Float32.ofInt n)
+    | _ => .internalError "type error in Core IR float32FromInt"
+  | .float32ToFloat =>
+    match v with
+    | .float32 f => checkFiniteFloat f.toFloat
+    | _ => .internalError "type error in Core IR float32ToFloat"
+  | .float32ToInt =>
+    let mName := match resTy with | .adt n => n | _ => "Maybe$$1_Int"
+    match v with
+    | .float32 f =>
+      if !f.isNaN && !f.isInf && f >= (-9223372036854775808.0 : Float32) && f < (9223372036854775808.0 : Float32) then
+        .ok (.ctor mName 1 [.int f.toInt64.toInt])
+      else
+        .ok (.ctor mName 0 [])
+    | _ => .internalError "type error in Core IR float32ToInt"
+  | .floatMathUn false mop =>
+    match v with
+    | .float f => evalFloatMathUn64 mop f
+    | _ => .internalError "type error in Core IR floatMathUn64"
+  | .floatMathUn true mop =>
+    match v with
+    | .float32 f => evalFloatMathUn32 mop f
+    | _ => .internalError "type error in Core IR floatMathUn32"
+  | .vecNeg dim =>
+    match dim, v with
+    | 2, .vec2 x y => checkFiniteVec2 (-x) (-y)
+    | 3, .vec3 x y z => checkFiniteVec3 (-x) (-y) (-z)
+    | 4, .vec4 x y z w => checkFiniteVec4 (-x) (-y) (-z) (-w)
+    | _, _ => .internalError "type error in Core IR vecNeg"
+  | .vecLength dim =>
+    match dim, v with
+    | 2, .vec2 x y => checkFiniteFloat32 (Float32.sqrt (x * x + y * y))
+    | 3, .vec3 x y z => checkFiniteFloat32 (Float32.sqrt (x * x + y * y + z * z))
+    | 4, .vec4 x y z w => checkFiniteFloat32 (Float32.sqrt (x * x + y * y + z * z + w * w))
+    | _, _ => .internalError "type error in Core IR vecLength"
+  | .vecProj dim idx =>
+    match dim, idx, v with
+    | 2, 0, .vec2 x _ => .ok (.float32 x)
+    | 2, 1, .vec2 _ y => .ok (.float32 y)
+    | 3, 0, .vec3 x _ _ => .ok (.float32 x)
+    | 3, 1, .vec3 _ y _ => .ok (.float32 y)
+    | 3, 2, .vec3 _ _ z => .ok (.float32 z)
+    | 4, 0, .vec4 x _ _ _ => .ok (.float32 x)
+    | 4, 1, .vec4 _ y _ _ => .ok (.float32 y)
+    | 4, 2, .vec4 _ _ z _ => .ok (.float32 z)
+    | 4, 3, .vec4 _ _ _ w => .ok (.float32 w)
+    | _, _, _ => .internalError "type error in Core IR vecProj"
   | .byteToInt =>
     match v with
     | .byte n => .ok (.int (Int.ofNat n))
@@ -295,7 +525,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .gcId _ idx => liftIntResult (checkedI64 idx)
     | _ => .internalError "type error in Core IR gcIdIndex"
-  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
+  | .consoleReadLine | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver =>
@@ -338,6 +568,239 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     match lhs, rhs with
     | .float a, .float b => .ok (ordVal (if a < b then -1 else if a == b then 0 else 1))
     | _, _ => .internalError "type error in floatCompare"
+  | .float32Add => match lhs, rhs with | .float32 a, .float32 b => checkFiniteFloat32 (a + b) | _, _ => .internalError "type error in float32Add"
+  | .float32Sub => match lhs, rhs with | .float32 a, .float32 b => checkFiniteFloat32 (a - b) | _, _ => .internalError "type error in float32Sub"
+  | .float32Mul => match lhs, rhs with | .float32 a, .float32 b => checkFiniteFloat32 (a * b) | _, _ => .internalError "type error in float32Mul"
+  | .float32Div => match lhs, rhs with | .float32 a, .float32 b => checkFiniteFloat32 (a / b) | _, _ => .internalError "type error in float32Div"
+  | .float32Lt => match lhs, rhs with | .float32 a, .float32 b => .ok (.bool (a < b)) | _, _ => .internalError "type error in float32Lt"
+  | .float32Le => match lhs, rhs with | .float32 a, .float32 b => .ok (.bool (a <= b)) | _, _ => .internalError "type error in float32Le"
+  | .float32Gt => match lhs, rhs with | .float32 a, .float32 b => .ok (.bool (a > b)) | _, _ => .internalError "type error in float32Gt"
+  | .float32Ge => match lhs, rhs with | .float32 a, .float32 b => .ok (.bool (a >= b)) | _, _ => .internalError "type error in float32Ge"
+  | .float32Eq => match lhs, rhs with | .float32 a, .float32 b => .ok (.bool (a == b)) | _, _ => .internalError "type error in float32Eq"
+  | .float32Neq => match lhs, rhs with | .float32 a, .float32 b => .ok (.bool (a != b)) | _, _ => .internalError "type error in float32Neq"
+  | .float32Compare =>
+    match lhs, rhs with
+    | .float32 a, .float32 b => .ok (ordVal (if a < b then -1 else if a == b then 0 else 1))
+    | _, _ => .internalError "type error in float32Compare"
+  | .floatMathBin false mop =>
+    match lhs, rhs with
+    | .float a, .float b => evalFloatMathBin64 mop a b
+    | _, _ => .internalError "type error in floatMathBin64"
+  | .floatMathBin true mop =>
+    match lhs, rhs with
+    | .float32 a, .float32 b => evalFloatMathBin32 mop a b
+    | _, _ => .internalError "type error in floatMathBin32"
+  | .fixedAdd w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => liftIntResult (i64Add a b)
+    | .i32, .int32 a, .int32 b => liftInt32Result (i32Add a b)
+    | .u32, .uint32 a, .uint32 b => if a + b <= u32Max then .ok (.uint32 (a + b)) else .trap .intOverflow
+    | .u64, .uint64 a, .uint64 b => if a + b <= u64Max then .ok (.uint64 (a + b)) else .trap .intOverflow
+    | .u8, .byte a, .byte b => if a + b <= 255 then .ok (.byte (a + b)) else .trap .byteOverflow
+    | _, _, _ => .internalError "type error in fixedAdd"
+  | .fixedSub w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => liftIntResult (i64Sub a b)
+    | .i32, .int32 a, .int32 b => liftInt32Result (i32Sub a b)
+    | .u32, .uint32 a, .uint32 b => if a >= b then .ok (.uint32 (a - b)) else .trap .intOverflow
+    | .u64, .uint64 a, .uint64 b => if a >= b then .ok (.uint64 (a - b)) else .trap .intOverflow
+    | .u8, .byte a, .byte b => if a >= b then .ok (.byte (a - b)) else .trap .byteOverflow
+    | _, _, _ => .internalError "type error in fixedSub"
+  | .fixedMul w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => liftIntResult (i64Mul a b)
+    | .i32, .int32 a, .int32 b => liftInt32Result (i32Mul a b)
+    | .u32, .uint32 a, .uint32 b => if a * b <= u32Max then .ok (.uint32 (a * b)) else .trap .intOverflow
+    | .u64, .uint64 a, .uint64 b => if a * b <= u64Max then .ok (.uint64 (a * b)) else .trap .intOverflow
+    | .u8, .byte a, .byte b => if a * b <= 255 then .ok (.byte (a * b)) else .trap .byteOverflow
+    | _, _, _ => .internalError "type error in fixedMul"
+  | .fixedDiv w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => liftIntResult (i64EDiv a b)
+    | .i32, .int32 a, .int32 b => liftInt32Result (i32EDiv a b)
+    | .u32, .uint32 a, .uint32 b => if b == 0 then .trap .divByZero else .ok (.uint32 (a / b))
+    | .u64, .uint64 a, .uint64 b => if b == 0 then .trap .divByZero else .ok (.uint64 (a / b))
+    | .u8, .byte a, .byte b => if b == 0 then .trap .divByZero else .ok (.byte (a / b))
+    | _, _, _ => .internalError "type error in fixedDiv"
+  | .fixedMod w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => liftIntResult (i64EMod a b)
+    | .i32, .int32 a, .int32 b => liftInt32Result (i32EMod a b)
+    | .u32, .uint32 a, .uint32 b => if b == 0 then .trap .divByZero else .ok (.uint32 (a % b))
+    | .u64, .uint64 a, .uint64 b => if b == 0 then .trap .divByZero else .ok (.uint64 (a % b))
+    | .u8, .byte a, .byte b => if b == 0 then .trap .divByZero else .ok (.byte (a % b))
+    | _, _, _ => .internalError "type error in fixedMod"
+  | .int32Quot =>
+    match lhs, rhs with
+    | .int32 a, .int32 b =>
+      if b == 0 then .trap .divByZero
+      else if a == i32Min && b == -1 then .trap .intOverflow
+      else liftInt32Result (checkedI32 (Int.tdiv a b))
+    | _, _ => .internalError "type error in int32Quot"
+  | .int32Rem =>
+    match lhs, rhs with
+    | .int32 a, .int32 b =>
+      if b == 0 then .trap .divByZero
+      else if a == i32Min && b == -1 then .trap .intOverflow
+      else liftInt32Result (checkedI32 (Int.tmod a b))
+    | _, _ => .internalError "type error in int32Rem"
+  | .fixedEq w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.bool (a == b))
+    | .i32, .int32 a, .int32 b => .ok (.bool (a == b))
+    | .u32, .uint32 a, .uint32 b => .ok (.bool (a == b))
+    | .u64, .uint64 a, .uint64 b => .ok (.bool (a == b))
+    | .u8, .byte a, .byte b => .ok (.bool (a == b))
+    | _, _, _ => .internalError "type error in fixedEq"
+  | .fixedNeq w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.bool (a != b))
+    | .i32, .int32 a, .int32 b => .ok (.bool (a != b))
+    | .u32, .uint32 a, .uint32 b => .ok (.bool (a != b))
+    | .u64, .uint64 a, .uint64 b => .ok (.bool (a != b))
+    | .u8, .byte a, .byte b => .ok (.bool (a != b))
+    | _, _, _ => .internalError "type error in fixedNeq"
+  | .fixedLt w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.bool (a < b))
+    | .i32, .int32 a, .int32 b => .ok (.bool (a < b))
+    | .u32, .uint32 a, .uint32 b => .ok (.bool (a < b))
+    | .u64, .uint64 a, .uint64 b => .ok (.bool (a < b))
+    | .u8, .byte a, .byte b => .ok (.bool (a < b))
+    | _, _, _ => .internalError "type error in fixedLt"
+  | .fixedLe w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.bool (a <= b))
+    | .i32, .int32 a, .int32 b => .ok (.bool (a <= b))
+    | .u32, .uint32 a, .uint32 b => .ok (.bool (a <= b))
+    | .u64, .uint64 a, .uint64 b => .ok (.bool (a <= b))
+    | .u8, .byte a, .byte b => .ok (.bool (a <= b))
+    | _, _, _ => .internalError "type error in fixedLe"
+  | .fixedGt w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.bool (a > b))
+    | .i32, .int32 a, .int32 b => .ok (.bool (a > b))
+    | .u32, .uint32 a, .uint32 b => .ok (.bool (a > b))
+    | .u64, .uint64 a, .uint64 b => .ok (.bool (a > b))
+    | .u8, .byte a, .byte b => .ok (.bool (a > b))
+    | _, _, _ => .internalError "type error in fixedGt"
+  | .fixedGe w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.bool (a >= b))
+    | .i32, .int32 a, .int32 b => .ok (.bool (a >= b))
+    | .u32, .uint32 a, .uint32 b => .ok (.bool (a >= b))
+    | .u64, .uint64 a, .uint64 b => .ok (.bool (a >= b))
+    | .u8, .byte a, .byte b => .ok (.bool (a >= b))
+    | _, _, _ => .internalError "type error in fixedGe"
+  | .fixedCompare w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (ordVal (if a < b then -1 else if a == b then 0 else 1))
+    | .i32, .int32 a, .int32 b => .ok (ordVal (if a < b then -1 else if a == b then 0 else 1))
+    | .u32, .uint32 a, .uint32 b => .ok (ordVal (if a < b then -1 else if a == b then 0 else 1))
+    | .u64, .uint64 a, .uint64 b => .ok (ordVal (if a < b then -1 else if a == b then 0 else 1))
+    | .u8, .byte a, .byte b => .ok (ordVal (if a < b then -1 else if a == b then 0 else 1))
+    | _, _, _ => .internalError "type error in fixedCompare"
+  | .intWrapAdd w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.int (Int64.ofInt a + Int64.ofInt b).toInt)
+    | .i32, .int32 a, .int32 b => .ok (.int32 (Int32.ofInt a + Int32.ofInt b).toInt)
+    | .u32, .uint32 a, .uint32 b => .ok (.uint32 (UInt32.ofNat a + UInt32.ofNat b).toNat)
+    | .u64, .uint64 a, .uint64 b => .ok (.uint64 (UInt64.ofNat a + UInt64.ofNat b).toNat)
+    | .u8, .byte a, .byte b => .ok (.byte (UInt8.ofNat a + UInt8.ofNat b).toNat)
+    | _, _, _ => .internalError "type error in intWrapAdd"
+  | .intWrapSub w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.int (Int64.ofInt a - Int64.ofInt b).toInt)
+    | .i32, .int32 a, .int32 b => .ok (.int32 (Int32.ofInt a - Int32.ofInt b).toInt)
+    | .u32, .uint32 a, .uint32 b => .ok (.uint32 (UInt32.ofNat a - UInt32.ofNat b).toNat)
+    | .u64, .uint64 a, .uint64 b => .ok (.uint64 (UInt64.ofNat a - UInt64.ofNat b).toNat)
+    | .u8, .byte a, .byte b => .ok (.byte (UInt8.ofNat a - UInt8.ofNat b).toNat)
+    | _, _, _ => .internalError "type error in intWrapSub"
+  | .intWrapMul w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.int (Int64.ofInt a * Int64.ofInt b).toInt)
+    | .i32, .int32 a, .int32 b => .ok (.int32 (Int32.ofInt a * Int32.ofInt b).toInt)
+    | .u32, .uint32 a, .uint32 b => .ok (.uint32 (UInt32.ofNat a * UInt32.ofNat b).toNat)
+    | .u64, .uint64 a, .uint64 b => .ok (.uint64 (UInt64.ofNat a * UInt64.ofNat b).toNat)
+    | .u8, .byte a, .byte b => .ok (.byte (UInt8.ofNat a * UInt8.ofNat b).toNat)
+    | _, _, _ => .internalError "type error in intWrapMul"
+  | .intBitAnd w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.int (Int64.ofInt a &&& Int64.ofInt b).toInt)
+    | .i32, .int32 a, .int32 b => .ok (.int32 (Int32.ofInt a &&& Int32.ofInt b).toInt)
+    | .u32, .uint32 a, .uint32 b => .ok (.uint32 (UInt32.ofNat a &&& UInt32.ofNat b).toNat)
+    | .u64, .uint64 a, .uint64 b => .ok (.uint64 (UInt64.ofNat a &&& UInt64.ofNat b).toNat)
+    | .u8, .byte a, .byte b => .ok (.byte (UInt8.ofNat a &&& UInt8.ofNat b).toNat)
+    | _, _, _ => .internalError "type error in intBitAnd"
+  | .intBitOr w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.int (Int64.ofInt a ||| Int64.ofInt b).toInt)
+    | .i32, .int32 a, .int32 b => .ok (.int32 (Int32.ofInt a ||| Int32.ofInt b).toInt)
+    | .u32, .uint32 a, .uint32 b => .ok (.uint32 (UInt32.ofNat a ||| UInt32.ofNat b).toNat)
+    | .u64, .uint64 a, .uint64 b => .ok (.uint64 (UInt64.ofNat a ||| UInt64.ofNat b).toNat)
+    | .u8, .byte a, .byte b => .ok (.byte (UInt8.ofNat a ||| UInt8.ofNat b).toNat)
+    | _, _, _ => .internalError "type error in intBitOr"
+  | .intBitXor w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int b => .ok (.int (Int64.ofInt a ^^^ Int64.ofInt b).toInt)
+    | .i32, .int32 a, .int32 b => .ok (.int32 (Int32.ofInt a ^^^ Int32.ofInt b).toInt)
+    | .u32, .uint32 a, .uint32 b => .ok (.uint32 (UInt32.ofNat a ^^^ UInt32.ofNat b).toNat)
+    | .u64, .uint64 a, .uint64 b => .ok (.uint64 (UInt64.ofNat a ^^^ UInt64.ofNat b).toNat)
+    | .u8, .byte a, .byte b => .ok (.byte (UInt8.ofNat a ^^^ UInt8.ofNat b).toNat)
+    | _, _, _ => .internalError "type error in intBitXor"
+  | .vecAdd dim =>
+    match dim, lhs, rhs with
+    | 2, .vec2 x1 y1, .vec2 x2 y2 => checkFiniteVec2 (x1 + x2) (y1 + y2)
+    | 3, .vec3 x1 y1 z1, .vec3 x2 y2 z2 => checkFiniteVec3 (x1 + x2) (y1 + y2) (z1 + z2)
+    | 4, .vec4 x1 y1 z1 w1, .vec4 x2 y2 z2 w2 => checkFiniteVec4 (x1 + x2) (y1 + y2) (z1 + z2) (w1 + w2)
+    | _, _, _ => .internalError "type error in vecAdd"
+  | .vecSub dim =>
+    match dim, lhs, rhs with
+    | 2, .vec2 x1 y1, .vec2 x2 y2 => checkFiniteVec2 (x1 - x2) (y1 - y2)
+    | 3, .vec3 x1 y1 z1, .vec3 x2 y2 z2 => checkFiniteVec3 (x1 - x2) (y1 - y2) (z1 - z2)
+    | 4, .vec4 x1 y1 z1 w1, .vec4 x2 y2 z2 w2 => checkFiniteVec4 (x1 - x2) (y1 - y2) (z1 - z2) (w1 - w2)
+    | _, _, _ => .internalError "type error in vecSub"
+  | .vecMul dim =>
+    match dim, lhs, rhs with
+    | 2, .vec2 x1 y1, .vec2 x2 y2 => checkFiniteVec2 (x1 * x2) (y1 * y2)
+    | 3, .vec3 x1 y1 z1, .vec3 x2 y2 z2 => checkFiniteVec3 (x1 * x2) (y1 * y2) (z1 * z2)
+    | 4, .vec4 x1 y1 z1 w1, .vec4 x2 y2 z2 w2 => checkFiniteVec4 (x1 * x2) (y1 * y2) (z1 * z2) (w1 * w2)
+    | _, _, _ => .internalError "type error in vecMul"
+  | .vecDiv dim =>
+    match dim, lhs, rhs with
+    | 2, .vec2 x1 y1, .vec2 x2 y2 => checkFiniteVec2 (x1 / x2) (y1 / y2)
+    | 3, .vec3 x1 y1 z1, .vec3 x2 y2 z2 => checkFiniteVec3 (x1 / x2) (y1 / y2) (z1 / z2)
+    | 4, .vec4 x1 y1 z1 w1, .vec4 x2 y2 z2 w2 => checkFiniteVec4 (x1 / x2) (y1 / y2) (z1 / z2) (w1 / w2)
+    | _, _, _ => .internalError "type error in vecDiv"
+  | .vecEq dim =>
+    match dim, lhs, rhs with
+    | 2, .vec2 x1 y1, .vec2 x2 y2 => .ok (.bool (x1 == x2 && y1 == y2))
+    | 3, .vec3 x1 y1 z1, .vec3 x2 y2 z2 => .ok (.bool (x1 == x2 && y1 == y2 && z1 == z2))
+    | 4, .vec4 x1 y1 z1 w1, .vec4 x2 y2 z2 w2 => .ok (.bool (x1 == x2 && y1 == y2 && z1 == z2 && w1 == w2))
+    | _, _, _ => .internalError "type error in vecEq"
+  | .vecNeq dim =>
+    match dim, lhs, rhs with
+    | 2, .vec2 x1 y1, .vec2 x2 y2 => .ok (.bool (!(x1 == x2 && y1 == y2)))
+    | 3, .vec3 x1 y1 z1, .vec3 x2 y2 z2 => .ok (.bool (!(x1 == x2 && y1 == y2 && z1 == z2)))
+    | 4, .vec4 x1 y1 z1 w1, .vec4 x2 y2 z2 w2 => .ok (.bool (!(x1 == x2 && y1 == y2 && z1 == z2 && w1 == w2)))
+    | _, _, _ => .internalError "type error in vecNeq"
+  | .vecScale dim =>
+    match dim, lhs, rhs with
+    | 2, .vec2 x y, .float32 s => checkFiniteVec2 (x * s) (y * s)
+    | 3, .vec3 x y z, .float32 s => checkFiniteVec3 (x * s) (y * s) (z * s)
+    | 4, .vec4 x y z w, .float32 s => checkFiniteVec4 (x * s) (y * s) (z * s) (w * s)
+    | _, _, _ => .internalError "type error in vecScale"
+  | .vecDot dim =>
+    match dim, lhs, rhs with
+    | 2, .vec2 x1 y1, .vec2 x2 y2 => checkFiniteFloat32 (x1 * x2 + y1 * y2)
+    | 3, .vec3 x1 y1 z1, .vec3 x2 y2 z2 => checkFiniteFloat32 (x1 * x2 + y1 * y2 + z1 * z2)
+    | 4, .vec4 x1 y1 z1 w1, .vec4 x2 y2 z2 w2 => checkFiniteFloat32 (x1 * x2 + y1 * y2 + z1 * z2 + w1 * w2)
+    | _, _, _ => .internalError "type error in vecDot"
+  | .vec3Cross =>
+    match lhs, rhs with
+    | .vec3 x1 y1 z1, .vec3 x2 y2 z2 =>
+      checkFiniteVec3 (y1 * z2 - z1 * y2) (z1 * x2 - x1 * z2) (x1 * y2 - y1 * x2)
+    | _, _ => .internalError "type error in vec3Cross"
   | .byteAdd =>
     match lhs, rhs with
     | .byte a, .byte b => if a + b <= 255 then .ok (.byte (a + b)) else .trap .byteOverflow
@@ -630,6 +1093,12 @@ def evalSlotMapDrainLoop (prog : CoreProgram) (step : ValEnv -> CoreExpr -> Eval
 def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
     (op : CorePrimOp) (argVals : List Val) (retTy : Ty) : EvalResult :=
   match op with
+  | .vecNew dim =>
+    match dim, argVals with
+    | 2, [.float32 x, .float32 y] => checkFiniteVec2 x y
+    | 3, [.float32 x, .float32 y, .float32 z] => checkFiniteVec3 x y z
+    | 4, [.float32 x, .float32 y, .float32 z, .float32 w] => checkFiniteVec4 x y z w
+    | _, _ => .internalError "type/arity mismatch in Core IR vecNew"
   | .arenaTryGet =>
     match argVals with
     | [.arena uid es, .arenaId idUid idx] =>

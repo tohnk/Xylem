@@ -336,10 +336,31 @@ theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : Lis
 
 /-- Map every pure unary `BuiltinOp` to its `CoreUnOp` (mirroring `Lower.lean`). -/
 def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
+  | .assertCond => some .assertCond
+  | .intBitNot w => some (.intBitNot w)
+  | .int32FromInt => some .int32FromInt
+  | .int32ToInt => some .int32ToInt
+  | .uint32FromInt => some .uint32FromInt
+  | .uint32ToInt => some .uint32ToInt
+  | .uint64FromInt => some .uint64FromInt
+  | .uint64ToInt => some .uint64ToInt
+  | .uint64WrapFromInt => some .uint64WrapFromInt
+  | .uint64WrapToInt => some .uint64WrapToInt
   | .floatNeg => some .floatNeg
   | .floatAbs => some .floatAbs
   | .floatSqrt => some .floatSqrt
   | .floatFromInt => some .floatFromInt
+  | .floatToFloat32 => some .floatToFloat32
+  | .floatToInt => some .floatToInt
+  | .float32Neg => some .float32Neg
+  | .float32Abs => some .float32Abs
+  | .float32Sqrt => some .float32Sqrt
+  | .float32FromInt => some .float32FromInt
+  | .float32FromFloat => some .floatToFloat32
+  | .float32ToFloat => some .float32ToFloat
+  | .float32ToInt => some .float32ToInt
+  | .floatMathUn isF32 mop => some (.floatMathUn isF32 mop)
+  | .vecLength dim => some (.vecLength dim)
   | .byteFromInt => some .byteFromInt
   | .byteToInt => some .byteToInt
   | .charFromInt => some .charFromInt
@@ -354,6 +375,17 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
 
 /-- Map every pure binary `BuiltinOp` to its `CoreBinOp` (mirroring `Lower.lean`). -/
 def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
+  | .intWrapAdd w => some (.intWrapAdd w)
+  | .intWrapSub w => some (.intWrapSub w)
+  | .intWrapMul w => some (.intWrapMul w)
+  | .intBitAnd w => some (.intBitAnd w)
+  | .intBitOr w => some (.intBitOr w)
+  | .intBitXor w => some (.intBitXor w)
+  | .int32Quot => some .int32Quot
+  | .int32Rem => some .int32Rem
+  | .int32Compare => some (.fixedCompare .i32)
+  | .uint32Compare => some (.fixedCompare .u32)
+  | .uint64Compare => some (.fixedCompare .u64)
   | .floatAdd => some .floatAdd
   | .floatSub => some .floatSub
   | .floatMul => some .floatMul
@@ -363,6 +395,19 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .floatGt => some .floatGt
   | .floatGe => some .floatGe
   | .floatCompare => some .floatCompare
+  | .float32Add => some .float32Add
+  | .float32Sub => some .float32Sub
+  | .float32Mul => some .float32Mul
+  | .float32Div => some .float32Div
+  | .float32Lt => some .float32Lt
+  | .float32Le => some .float32Le
+  | .float32Gt => some .float32Gt
+  | .float32Ge => some .float32Ge
+  | .float32Compare => some .float32Compare
+  | .floatMathBin isF32 mop => some (.floatMathBin isF32 mop)
+  | .vecScale dim => some (.vecScale dim)
+  | .vecDot dim => some (.vecDot dim)
+  | .vec3Cross => some .vec3Cross
   | .byteAdd => some .byteAdd
   | .byteSub => some .byteSub
   | .byteCompare => some .byteCompare
@@ -515,9 +560,9 @@ theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
     evalUnary uop v resTy ≠ .trap tr := by
   cases op <;> simp [builtinToCoreUnOp?, BuiltinOp.canTrap] at hMap hNoTrap
   all_goals subst hMap
+  all_goals try (rename_i w; cases w)
   all_goals cases v <;> simp [evalUnary]
-  · intro hEq; split at hEq <;> cases hEq
-  · intro hEq; split at hEq <;> cases hEq
+  all_goals try (intro hEq; split at hEq <;> cases hEq)
   · rename_i s
     have hOk := checkedI64_ofNat_ok_of_le s.utf8ByteSize (Nat.le_of_lt hFit)
     simp [liftIntResult, hOk]
@@ -554,9 +599,11 @@ theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
     evalBinary bop v1 v2 ≠ .trap tr := by
   cases op <;> simp [builtinToCoreBinOp?, BuiltinOp.canTrap] at hMap hNoTrap
   all_goals subst hMap
-  all_goals cases v1 <;> simp [evalBinary]
+  all_goals try (rename_i w; cases w)
   all_goals
-    try (cases v2 <;> simp)
+    unfold evalBinary
+    dsimp only
+    split <;> try simp
   · rename_i uid elems
     have hLt := hCap rfl uid elems rfl
     have hMax : i64Max = 9223372036854775807 := rfl

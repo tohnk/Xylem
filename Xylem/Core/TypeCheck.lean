@@ -538,6 +538,8 @@ structure ModuleInterface where
   exports : List ExportItem
   adts : List AdtInfo
   records : List RecordInfo
+  transitiveAdts : List AdtInfo := []
+  transitiveRecords : List RecordInfo := []
   fnSchemes : List (String × String × Scheme) -- `(surfaceName, canonicalName, scheme)`
   deriving Repr
 
@@ -3719,6 +3721,17 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
               exposedOpenRecs := ({ r with isOpaqueExternal := false }, imp.moduleName, ex.name) :: exposedOpenRecs
             | none => throw { file := file, span := ex.span, message := s!"type `{ex.name}` missing from `{imp.moduleName}`" }
 
+  -- 2b. Load transitive upstream structural ADT/record definitions (always marked opaque) so
+  -- ownership, borrow, closure, and Scope checks can inspect opaque wrappers (e.g. BTreeSet -> BTreeMap -> Node)
+  -- without altering direct import opacity or surface visibility.
+  for impScope in impScopes do
+    for adt in impScope.iface.transitiveAdts do
+      if !adt.isBuiltin && !importedAdts.any (fun a => a.name == adt.name) then
+        importedAdts := importedAdts ++ [{ adt with isOpaqueExternal := true }]
+    for rinfo in impScope.iface.transitiveRecords do
+      if !importedRecs.any (fun r => r.name == rinfo.name) then
+        importedRecs := importedRecs ++ [{ rinfo with isOpaqueExternal := true }]
+
   -- 3. Register local type names (placeholders first for recursive/mutually recursive types).
   let builtinTypeNames :=
     ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
@@ -4658,6 +4671,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   let iface : ModuleInterface :=
     { name := m.name, layer := m.layer, exports := m.exports
     , adts := localAdts, records := localRecords
+    , transitiveAdts := importedAdts.map (fun a => { a with isOpaqueExternal := true })
+    , transitiveRecords := importedRecs.map (fun r => { r with isOpaqueExternal := true })
     , fnSchemes := localFnSchemes.map fun (surf, cn, sc) => (surf, cn, { sc with ty := applySubst st.subst sc.ty }) }
 
   return (tmod, iface)

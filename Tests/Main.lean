@@ -2538,6 +2538,64 @@ private def testRejections : IO Unit := do
      "  in x\n")
     "linear"
 
+  -- === Block 6 Stress-Test Compiler Bugfix Regressions ===
+  -- 1. `copyExpr` outer-borrow precision: copying `StrSlice 'a` out of `Array (StrSlice 'a)` or local place preserves `'a`
+  --    while STILL rejecting escaping inner borrows to local `String`!
+  match compileModulesToCore
+      [("CopyOk.xy",
+        "core module CopyOk exposing (firstField, dupSlice)\n\n" ++
+        "firstField : StrSlice 'a -> StrSlice 'a\n" ++
+        "firstField raw =\n" ++
+        "  let parts = StrSlice.split raw '|'\n" ++
+        "  in copy (Array.get &parts 0)\n\n" ++
+        "dupSlice : StrSlice 'a -> (StrSlice 'a, StrSlice 'a)\n" ++
+        "dupSlice raw =\n" ++
+        "  let s = raw\n" ++
+        "  in (copy s, s)\n")] with
+  | .ok _ => pure ()
+  | .error e => throw <| IO.userError s!"FAIL [block6_reg_copy_strslice_from_array_borrow_ok]: {e.message}"
+
+  assertReject "block6_reg_copy_strslice_from_local_string_array_rejected"
+    ("core module CopyBad exposing (bad)\n\n" ++
+     "bad : StrSlice 'a -> StrSlice 'a\n" ++
+     "bad _raw =\n" ++
+     "  let localS = \"a|b\"\n" ++
+     "      parts = StrSlice.split (String.asSlice &localS) '|'\n" ++
+     "  in copy (Array.get &parts 0)\n")
+    "cannot return borrow referencing local variable `localS`"
+
+  -- 2. Transitive opaque types propagated into downstream `tenv`: no false `Scope` error when importing wrapper of opaque type!
+  let transModA :=
+    "core module TransA exposing (Inner, makeInner)\n\n" ++
+    "record Inner = { val : Int }\n" ++
+    "makeInner : Int -> Inner\nmakeInner n = Inner { val = n }\n"
+  let transModB :=
+    "core module TransB exposing (Outer, makeOuter)\n" ++
+    "import TransA\n\n" ++
+    "record Outer = { inner : TransA.Inner }\n" ++
+    "makeOuter : Int -> Outer\nmakeOuter n = Outer { inner = TransA.makeInner n }\n"
+  let transModC :=
+    "core module TransC exposing (useOuter)\n" ++
+    "import TransB\n\n" ++
+    "helper : &Array Int -> TransB.Outer -> Int\n" ++
+    "helper xs _o = Array.length xs\n\n" ++
+    "useOuter : Int -> Int\n" ++
+    "useOuter n =\n" ++
+    "  let arr = [n, n + 1]\n" ++
+    "  in helper &arr (TransB.makeOuter n)\n"
+  match compileModulesToCore [("TransA.xy", transModA), ("TransB.xy", transModB), ("TransC.xy", transModC)] with
+  | .ok _ => pure ()
+  | .error e => throw <| IO.userError s!"FAIL [block6_reg_transitive_opaque_type_no_false_scope]: {e.message}"
+
+  assertRejectModules "block6_reg_transitive_opaque_type_still_opaque"
+    [("TransA.xy", transModA), ("TransB.xy", transModB),
+     ("TransCBad.xy",
+      "core module TransCBad exposing (bad)\n" ++
+      "import TransB\n\n" ++
+      "bad : TransB.Outer -> Int\n" ++
+      "bad o = o.inner\n")]
+    "opaque"
+
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
   runDifferentialCase tc "arith_basic"
@@ -5698,10 +5756,14 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "core module TupDestruct exposing (fstPair, main)\n\nfstPair : (Int, Int) -> Int\nfstPair p =\n  let (a, _b) = p\n  in a\n\nmain : Int\nmain = fstPair (1, 2)\n"
     "proof TupDestruct\ntheorem main_is_one : main = 1\nproof\n  unfold main\n  by simp [fstPair]\nqed\n"
     0 1
-  assertVerifyReject "m5_reject_nested_tuple_destruct"
-    "core module NestedTup exposing (getA)\n\ngetA : ((Int, Int), Int) -> Int\ngetA t =\n  let ((a, _b), _c) = t\n  in a\n"
-    "proof NestedTup\n"
-    "nested sub-patterns are not supported"
+  assertVerifyOk "m5_verify_nested_tuple_destruct_true_thm"
+    "core module NestedTup exposing (getA, main)\n\ngetA : ((Int, Int), Int) -> Int\ngetA t =\n  let ((a, _b), _c) = t\n  in a\n\nmain : Int\nmain = getA ((1, 2), 3)\n"
+    "proof NestedTup\ntheorem main_is_one : main = 1\nproof\n  unfold main\n  by simp [getA]\nqed\n"
+    0 1
+  assertVerifyReject "m5_verify_nested_tuple_destruct_false_thm"
+    "core module NestedTup exposing (getA, main)\n\ngetA : ((Int, Int), Int) -> Int\ngetA t =\n  let ((a, _b), _c) = t\n  in a\n\nmain : Int\nmain = getA ((1, 2), 3)\n"
+    "proof NestedTup\ntheorem bogus : main = 99\nproof\n  unfold main\n  by simp [getA]\nqed\n"
+    "failed"
 
   -- R19: Byte arithmetic VCs (`HolTerm.inByte` / `HolTerm.byteToInt`)
   let byteArithXy :=
@@ -6384,6 +6446,83 @@ private def testMilestone4VerificationSuite : IO Unit := do
   | .error e =>
     if !containsSubstr e "f_div_by_zero" then
       throw <| IO.userError s!"FAIL [stage8_no_traps_true_rejects_unguarded]: unexpected `{e}`"
+
+  -- === Block 6 HOL Export Bugfix Regressions ===
+  -- 1. Opaque external modules with colliding private ctors (`Empty`) & private type (`Slot`) do NOT collide in downstream HOL export!
+  let holOpA :=
+    "core module HolOpA exposing (MapA, newA)\n\n" ++
+    "data Slot = Empty | Full Int\n" ++
+    "record MapA = { s : Slot }\n" ++
+    "newA : Int -> MapA\nnewA n = MapA { s = Full n }\n"
+  let holOpB :=
+    "core module HolOpB exposing (MapB, newB)\n\n" ++
+    "data Node = Empty | Leaf Int\n" ++
+    "record MapB = { n : Node }\n" ++
+    "newB : Int -> MapB\nnewB n = MapB { n = Leaf n }\n"
+  let holOpC :=
+    "core module HolOpC exposing (Slot(..), useBoth)\n" ++
+    "import HolOpA\n" ++
+    "import HolOpB\n\n" ++
+    "data Slot = LocalA | LocalB\n" ++
+    "useBoth : Int -> (HolOpA.MapA, HolOpB.MapB, Int)\n" ++
+    "useBoth x =\n" ++
+    "  let s = LocalA\n" ++
+    "      tag = case s of\n" ++
+    "        LocalA -> 1\n" ++
+    "        LocalB -> 2\n" ++
+    "  in (HolOpA.newA x, HolOpB.newB x, tag)\n"
+  match verifyProjectModules
+      [("HolOpA.xy", holOpA), ("HolOpB.xy", holOpB), ("HolOpC.xy", holOpC)]
+      []
+      false with
+  | .error e => throw <| IO.userError s!"FAIL [block6_reg_hol_opaque_private_ctors_no_collision]: {e}"
+  | .ok _ => pure ()
+
+  -- 2. Referenced opaque external type whose display name collides with a local type MUST still fail closed in HOL export!
+  let holOpCollision :=
+    "core module HolOpColl exposing (MapA(..), bad)\n" ++
+    "import HolOpA\n\n" ++
+    "record MapA = { v : Int }\n" ++
+    "bad : Int -> (HolOpA.MapA, MapA)\n" ++
+    "bad x = (HolOpA.newA x, MapA { v = x })\n"
+  match verifyProjectModules
+      [("HolOpA.xy", holOpA), ("HolOpColl.xy", holOpCollision)]
+      []
+      false with
+  | .ok _ => throw <| IO.userError "FAIL [block6_reg_hol_referenced_opaque_display_collision_rejected]: expected failure"
+  | .error e =>
+    if !containsSubstr e "ambiguous colliding ADT/record display name" then
+      throw <| IO.userError s!"FAIL [block6_reg_hol_referenced_opaque_display_collision_rejected]: unexpected `{e}`"
+
+  -- 3. Nested irrefutable sub-patterns (`tuple`/`record` inside ADT ctor) export cleanly to HOL & prove VCs/theorems!
+  assertVerifyOk "block6_reg_hol_nested_irrefutable_subpattern_ok"
+    ("core module NestedIrref exposing (Pair(..), extractSum, sampleVal)\n\n" ++
+     "record Pair = { x : Int, y : Int }\n\n" ++
+     "extractSum : Maybe (Int, Pair) -> Int\n" ++
+     "extractSum m =\n" ++
+     "  case m of\n" ++
+     "    Just (a, Pair { x, y }) ->\n" ++
+     "      case a >= 0 && a <= 100 && x >= 0 && x <= 100 && y >= 0 && y <= 100 of\n" ++
+     "        True -> a + x + y\n" ++
+     "        False -> 0\n" ++
+     "    Nothing -> 0\n\n" ++
+     "sampleVal : Int\n" ++
+     "sampleVal = extractSum (Just (10, Pair { x = 20, y = 30 }))\n")
+    ("proof NestedIrref\n" ++
+     "discharge_all by arith\n" ++
+     "theorem sample_eq : sampleVal = 60 by simp [sampleVal, extractSum]\n")
+    2 3
+
+  -- 4. Nested refutable ADT sub-patterns (`Just (Just x)`) MUST still fail closed in HOL export!
+  assertVerifyReject "block6_reg_hol_nested_refutable_subpattern_still_rejected"
+    ("core module NestedRefut exposing (f)\n\n" ++
+     "f : Maybe (Maybe Int) -> Int\n" ++
+     "f m =\n" ++
+     "  case m of\n" ++
+     "    Just (Just x) -> x\n" ++
+     "    _ -> 0\n")
+    ("proof NestedRefut\n")
+    "nested sub-patterns are not supported"
 
 def main : IO UInt32 := do
   testUnitCore

@@ -915,11 +915,52 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
       let canHold <- tyCanCarryBorrowChecked 64 ctx.file sp ctx.tenv [] ctx.subst ty
       if srcIsBorrow then
         let (env1, origs) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
-        return (env1, if canHold then origs else [])
+        -- Copying out of a container borrow (`copy (Array.get &parts i)`, `copy (Box.get &b)`,
+        -- `copy &v`, etc.) clones/copies the inner `T` value: the outer borrow of the container
+        -- `vname` ends immediately after the copy, while all inner borrows stored INSIDE `vname`
+        -- (`slot.origins`, e.g. `'a` in `Array (StrSlice 'a)` or `.localOwner "s"` in `Array (&s)`)
+        -- are strictly preserved!
+        let strippedOuterOwner? : Option BorrowOrigin :=
+          let extractOwnedBorrowVar (e : TExpr) : Option BorrowOrigin :=
+            match e with
+            | .borrow (.localVar vname vty _) _ _ =>
+              match applySubst ctx.subst vty with
+              | .borrow _ _ => none
+              | _ =>
+                match lookupSlot vname env with
+                | some slot =>
+                  let selfOrig := BorrowOrigin.localOwner vname slot.scopeId slot.span
+                  if slot.origins.contains selfOrig then none else some selfOrig
+                | none => none
+            | _ => none
+          match target with
+          | .borrow _ _ _ => extractOwnedBorrowVar target
+          | .call (.builtinRef op _ _ _) (cArg :: _) _ _ =>
+            match op with
+            | .arrayGet | .arenaGet | .gcArenaGet | .boxGet => extractOwnedBorrowVar cArg
+            | _ => none
+          | _ => none
+        let keptOrigs :=
+          match strippedOuterOwner? with
+          | some outerO => origs.filter (fun o => o != outerO)
+          | none => origs
+        return (env1, if canHold then keptOrigs else [])
       else if isPlaceExpr target then
-        -- Copying an owned local place borrows it without moving it, preserving any inner borrows/closures!
+        -- Copying an owned local place borrows it only during the copy (never moving it);
+        -- the newly copied value inherits only the inner borrows stored inside the place, NOT
+        -- a borrow of the place variable itself!
         let origs <- checkExprBorrowed fuel' ctx env target
-        return (env, if canHold then origs else [])
+        let keptOrigs :=
+          match target with
+          | .localVar vname vty _ =>
+            match applySubst ctx.subst vty with
+            | .borrow _ _ => origs
+            | _ =>
+              match lookupSlot vname env with
+              | some slot => slot.origins
+              | none => origs
+          | _ => origs
+        return (env, if canHold then keptOrigs else [])
       else
         let (env1, origs) <- checkExpr fuel' ctx env liveAfter inExprBorrows target
         return (env1, if canHold then origs else [])

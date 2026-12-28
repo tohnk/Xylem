@@ -472,13 +472,94 @@ private def findFnDisplay (tm : TModule) (canonName : String) : String :=
     | _ => canonName
 
 private def findAdtByDisplay (tm : TModule) (disp : String) : Option AdtInfo :=
-  tm.adts.find? (fun a => a.displayName == disp)
+  tm.adts.find? (fun a => !a.isOpaqueExternal && a.displayName == disp)
 
 private def findRecordByCanonOrDisplay (tm : TModule) (name : String) : Option RecordInfo :=
   let disp := stripCanonPrefix name
-  match tm.records.find? (fun r => r.name == name) with
+  match tm.records.find? (fun r => !r.isOpaqueExternal && r.name == name) with
   | some r => some r
-  | none => tm.records.find? (fun r => r.displayName == disp)
+  | none => tm.records.find? (fun r => !r.isOpaqueExternal && r.displayName == disp)
+
+private def collectConNamesInTy (fuel : Nat) (s : Subst) (t : InferTy) (acc : List String) : List String :=
+  match fuel with
+  | 0 => acc
+  | fuel' + 1 =>
+    match applySubst s t with
+    | .con n _ args =>
+      let acc1 := if acc.contains n then acc else acc ++ [n]
+      args.foldl (fun a arg => collectConNamesInTy fuel' s arg a) acc1
+    | .borrow _ inner | .slice _ inner | .array inner | .box inner | .arena inner | .arenaId inner
+    | .slotMap inner | .slotId inner | .compactSlotMap inner | .compactSlotId inner
+    | .gcArena inner | .gcId inner | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
+      collectConNamesInTy fuel' s inner acc
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
+      collectConNamesInTy fuel' s r (collectConNamesInTy fuel' s q acc)
+    | .tuple es => es.foldl (fun a e => collectConNamesInTy fuel' s e a) acc
+    | .fn ps r _ =>
+      let acc1 := ps.foldl (fun a p => collectConNamesInTy fuel' s p a) acc
+      collectConNamesInTy fuel' s r acc1
+    | _ => acc
+
+private def collectConNamesInTExpr (fuel : Nat) (s : Subst) (e : TExpr) (acc : List String) : List String :=
+  match fuel with
+  | 0 => acc
+  | fuel' + 1 =>
+    match e with
+    | .localVar _ ty _ | .topRef _ _ ty _ | .foreignRef _ _ ty _ | .builtinRef _ _ ty _
+    | .derivedCompareRef _ _ ty _ | .derivedDebugRef _ _ ty _ =>
+      collectConNamesInTy 64 s ty acc
+    | .ctorVal _ _ _ args ty _ | .tupleLit args ty _ =>
+      let acc1 := collectConNamesInTy 64 s ty acc
+      args.foldl (fun a x => collectConNamesInTExpr fuel' s x a) acc1
+    | .arrayLit args elemTy ty _ =>
+      let acc1 := collectConNamesInTy 64 s ty (collectConNamesInTy 64 s elemTy acc)
+      args.foldl (fun a x => collectConNamesInTExpr fuel' s x a) acc1
+    | .recordLit _ _ fs ty _ =>
+      let acc1 := collectConNamesInTy 64 s ty acc
+      fs.foldl (fun a (_, x) => collectConNamesInTExpr fuel' s x a) acc1
+    | .fieldAccess t _ _ _ _ _ ty _ | .borrow t ty _ | .copyExpr t _ ty _ | .unary _ t ty _ =>
+      collectConNamesInTExpr fuel' s t (collectConNamesInTy 64 s ty acc)
+    | .recordUpdate b _ _ us ty _ =>
+      let acc1 := collectConNamesInTExpr fuel' s b (collectConNamesInTy 64 s ty acc)
+      us.foldl (fun a (_, x) => collectConNamesInTExpr fuel' s x a) acc1
+    | .lambda ps body ty _ =>
+      let acc1 := ps.foldl (fun a (_, pty) => collectConNamesInTy 64 s pty a) (collectConNamesInTy 64 s ty acc)
+      collectConNamesInTExpr fuel' s body acc1
+    | .call callee args retTy _ =>
+      let acc1 := collectConNamesInTExpr fuel' s callee (collectConNamesInTy 64 s retTy acc)
+      args.foldl (fun a x => collectConNamesInTExpr fuel' s x a) acc1
+    | .binary _ l r opTy resTy _ =>
+      let acc1 := collectConNamesInTy 64 s resTy (collectConNamesInTy 64 s opTy acc)
+      collectConNamesInTExpr fuel' s r (collectConNamesInTExpr fuel' s l acc1)
+    | .letIn bs body ty _ =>
+      let acc1 := bs.foldl (fun a b => collectConNamesInTExpr fuel' s b.rhs (collectConNamesInTy 64 s b.patTy a)) (collectConNamesInTy 64 s ty acc)
+      collectConNamesInTExpr fuel' s body acc1
+    | .caseOf scrut sTy _ arms ty _ =>
+      let acc1 := collectConNamesInTExpr fuel' s scrut (collectConNamesInTy 64 s ty (collectConNamesInTy 64 s sTy acc))
+      arms.foldl (fun a arm =>
+        match arm.body with
+        | some b => collectConNamesInTExpr fuel' s b a
+        | none =>
+          arm.guards.foldl (fun ag g =>
+            let ag1 := match g.cond with | some c => collectConNamesInTExpr fuel' s c ag | none => ag
+            collectConNamesInTExpr fuel' s g.body ag1) a) acc1
+    | .caseGuards gs ty _ =>
+      let acc1 := collectConNamesInTy 64 s ty acc
+      gs.foldl (fun a g =>
+        let a1 := match g.cond with | some c => collectConNamesInTExpr fuel' s c a | none => a
+        collectConNamesInTExpr fuel' s g.body a1) acc1
+    | _ => acc
+
+private def collectReferencedConNames (tm : TModule) (visibleAdts : List AdtInfo) (visibleRecs : List RecordInfo) : List String :=
+  let acc0 := visibleAdts.foldl (fun acc a =>
+    a.ctors.foldl (fun accC c => c.fieldTys.foldl (fun accF ft => collectConNamesInTy 64 [] ft accF) accC) acc) []
+  let acc1 := visibleRecs.foldl (fun acc r =>
+    r.fields.foldl (fun accF (_, ft) => collectConNamesInTy 64 [] ft accF) acc) acc0
+  tm.functions.foldl (fun acc f =>
+    let a1 := f.params.foldl (fun a (_, pty) => collectConNamesInTy 64 tm.subst pty a) acc
+    let a2 := collectConNamesInTy 64 tm.subst f.retTy a1
+    let a3 := match f.decreases with | some d => collectConNamesInTExpr 256 tm.subst d a2 | none => a2
+    collectConNamesInTExpr 256 tm.subst f.body a3) acc1
 
 private def hasDupStrings (xs : List String) : Bool :=
   let rec go (seen : List String) : List String -> Bool
@@ -486,33 +567,42 @@ private def hasDupStrings (xs : List String) : Bool :=
     | x :: rest => if seen.contains x then true else go (x :: seen) rest
   go [] xs
 
-/-- Collect all variable names bound anywhere in a flat pattern (for initial `used` sets). -/
+private def tpatTy : TPat -> InferTy
+  | .wild ty _ | .var _ ty _ | .tuple _ ty _ | .ctor _ _ _ _ ty _ | .record _ _ _ _ ty _ => ty
+  | .boolLit _ _ => .bool
+  | .intLit _ _ => .int
+  | .fixedIntLit .i64 _ _ => .int
+  | .fixedIntLit .i32 _ _ => .int32
+  | .fixedIntLit .u32 _ _ => .uint32
+  | .fixedIntLit .u64 _ _ => .uint64
+  | .fixedIntLit .u8 _ _ => .byte
+  | .charLit _ _ => .char
+  | .unitLit _ => .unit
+
+/-- Collect all variable names bound anywhere in an irrefutable pattern (for initial `used` sets). -/
 private def collectFlatPatVarNames (p : TPat) : List String :=
-  match p with
-  | .var vn _ _ => [vn]
-  | .tuple subPats _ _ =>
-    subPats.foldl (fun acc sp => match sp with | .var vn _ _ => acc ++ [vn] | _ => acc) []
-  | .record _ _ fieldPats _ _ _ =>
-    fieldPats.foldl (fun acc (_, _, sp) => match sp with | .var vn _ _ => acc ++ [vn] | _ => acc) []
-  | _ => []
+  let rec go (fuel : Nat) (pat : TPat) : List String :=
+    match fuel with
+    | 0 => []
+    | fuel' + 1 =>
+      match pat with
+      | .var vn _ _ => [vn]
+      | .tuple subPats _ _ =>
+        subPats.foldl (fun acc sp => acc ++ go fuel' sp) []
+      | .record _ _ fieldPats _ _ _ =>
+        fieldPats.foldl (fun acc (_, _, sp) => acc ++ go fuel' sp) []
+      | _ => []
+  go 32 p
 
-/-- Extract flat `.var`/`.wild` sub-patterns; reject any nested pattern explicitly. -/
-private def extractFlatSubPats (s : Subst) (subPats : List TPat) :
-    Except String (List (Option String × HolTy)) :=
-  subPats.mapM fun sp =>
-    match sp with
-    | .var vn pty _ => do
-      let hty <- inferTyToHol 64 s pty
-      .ok (some vn, hty)
-    | .wild pty _ => do
-      let hty <- inferTyToHol 64 s pty
-      .ok (none, hty)
-    | _ => .error "HOL export: nested sub-patterns are not supported in verified HOL export"
+private def extractTupleSubPats (s : Subst) (subPats : List TPat) :
+    Except String (List (TPat × HolTy)) :=
+  subPats.mapM fun sp => do
+    let hty <- inferTyToHol 64 s (tpatTy sp)
+    .ok (sp, hty)
 
-/-- Extract flat `.var`/`.wild` record field patterns in canonical `RecordInfo.fields` order. -/
-private def extractFlatRecordPats (tm : TModule) (tname : String) (recArgs : List InferTy)
+private def extractRecordSubPats (tm : TModule) (tname : String) (recArgs : List InferTy)
     (fieldPats : List (String × Nat × TPat)) :
-    Except String (RecordInfo × List (Option String × HolTy)) := do
+    Except String (RecordInfo × List (TPat × HolTy)) := do
   let rinfo <-
     match findRecordByCanonOrDisplay tm tname with
     | some r => .ok r
@@ -526,12 +616,98 @@ private def extractFlatRecordPats (tm : TModule) (tname : String) (recArgs : Lis
       let rawTy <- inferTyToHol 64 [] fty
       let instTy <- substHolTyExport 64 tyMap rawTy
       match fieldPats.find? (fun (fn, _, _) => fn == fname) with
-      | none => .ok (none, instTy)
-      | some (_, _, .var vn _ _) => .ok (some vn, instTy)
-      | some (_, _, .wild _ _) => .ok (none, instTy)
-      | some (_, _, _) =>
-        .error s!"HOL export: nested pattern on record field `{rinfo.displayName}.{fname}` is not supported"
+      | none => .ok (.wild fty (Span.point { offset := 0, line := 1, col := 1 }), instTy)
+      | some (_, _, sp) => .ok (sp, instTy)
     .ok (rinfo, entries)
+
+/-- Recursively bind irrefutable sub-patterns (`.var`, `.wild`, `.unitLit`, `.tuple`, `.record`)
+    for HOL term export, emitting nested `.matchCtor` wrappers for nested tuple/record destructuring
+    and failing closed on nested refutable ADT/literal patterns. -/
+private def bindIrrefSubPatsHol (fuel : Nat) (tm : TModule) (entries : List (TPat × HolTy))
+    (resTy : HolTy) (env : List (String × HolTerm)) (used : List String) :
+    Except String (List (String × HolTy) × (HolTerm -> HolTerm) × List (String × HolTerm) × List String) :=
+  match fuel with
+  | 0 => .error "HOL export: nested irrefutable pattern depth exceeded"
+  | fuel' + 1 =>
+    entries.foldlM
+      (fun (acc : List (String × HolTy) × (HolTerm -> HolTerm) × List (String × HolTerm) × List String) (sp, hty) => do
+        let (ps, wrapAcc, curEnv, curUsed) := acc
+        match sp with
+        | .var vn _ _ =>
+          let hn := freshBinder vn curUsed
+          let nextEnv := (vn, .var hn hty) :: dropShadowed [vn] curEnv
+          .ok (ps ++ [(hn, hty)], wrapAcc, nextEnv, hn :: curUsed)
+        | .wild _ _ | .unitLit _ =>
+          let hn := freshBinder "_w" curUsed
+          .ok (ps ++ [(hn, hty)], wrapAcc, curEnv, hn :: curUsed)
+        | .tuple subPats _ _ => do
+          let subEntries <-
+            match hty with
+            | .tuple ets =>
+              if ets.length == subPats.length then .ok (subPats.zip ets)
+              else extractTupleSubPats tm.subst subPats
+            | _ => extractTupleSubPats tm.subst subPats
+          let pn := freshBinder "_t" curUsed
+          let (innerPs, innerWrap, nextEnv, nextUsed) <-
+            bindIrrefSubPatsHol fuel' tm subEntries resTy curEnv (pn :: curUsed)
+          let nextWrap : HolTerm -> HolTerm := fun inner =>
+            let bodyTy := match holTermTy? 1024 inner with | some t => t | none => resTy
+            wrapAcc (.matchCtor (.var pn hty) "_Tuple" [("_Tuple", innerPs, innerWrap inner)] bodyTy)
+          .ok (ps ++ [(pn, hty)], nextWrap, nextEnv, nextUsed)
+        | .record tname rargs fieldPats _ _ _ => do
+          let (rinfo, subEntries) <- extractRecordSubPats tm tname rargs fieldPats
+          let pn := freshBinder "_r" curUsed
+          let (innerPs, innerWrap, nextEnv, nextUsed) <-
+            bindIrrefSubPatsHol fuel' tm subEntries resTy curEnv (pn :: curUsed)
+          let nextWrap : HolTerm -> HolTerm := fun inner =>
+            let bodyTy := match holTermTy? 1024 inner with | some t => t | none => resTy
+            wrapAcc (.matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, innerPs, innerWrap inner)] bodyTy)
+          .ok (ps ++ [(pn, hty)], nextWrap, nextEnv, nextUsed)
+        | _ => .error "HOL export: nested sub-patterns are not supported in verified HOL export")
+      ([], id, env, used)
+
+/-- Recursively bind irrefutable sub-patterns for VC generation, recording nested binders and
+    equality/type hypotheses while failing closed on nested refutable ADT/literal patterns. -/
+private def bindIrrefSubPatsVC (fuel : Nat) (tm : TModule) (entries : List (TPat × HolTy))
+    (env : List (String × HolTerm)) (used : List String) :
+    Except String (List (String × HolTy) × List (String × HolTy) × List HolTerm × List (String × HolTerm) × List String) :=
+  match fuel with
+  | 0 => .error "HOL VC generation: nested irrefutable pattern depth exceeded"
+  | fuel' + 1 =>
+    entries.foldlM
+      (fun (acc : List (String × HolTy) × List (String × HolTy) × List HolTerm × List (String × HolTerm) × List String) (sp, hty) => do
+        let (ps, extraAcc, hypsAcc, curEnv, curUsed) := acc
+        match sp with
+        | .var vn _ _ =>
+          let hn := freshBinder vn curUsed
+          let nextEnv := (vn, .var hn hty) :: dropShadowed [vn] curEnv
+          .ok (ps ++ [(hn, hty)], extraAcc, hypsAcc, nextEnv, hn :: curUsed)
+        | .wild _ _ | .unitLit _ =>
+          let hn := freshBinder "_w" curUsed
+          .ok (ps ++ [(hn, hty)], extraAcc, hypsAcc, curEnv, hn :: curUsed)
+        | .tuple subPats _ _ => do
+          let subEntries <-
+            match hty with
+            | .tuple ets =>
+              if ets.length == subPats.length then .ok (subPats.zip ets)
+              else extractTupleSubPats tm.subst subPats
+            | _ => extractTupleSubPats tm.subst subPats
+          let pn := freshBinder "_t" curUsed
+          let (innerPs, innerExtra, innerHyps, nextEnv, nextUsed) <-
+            bindIrrefSubPatsVC fuel' tm subEntries curEnv (pn :: curUsed)
+          let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp "_Tuple" "_Tuple" (innerPs.map (fun (n, t) => .var n t)) hty)
+          .ok (ps ++ [(pn, hty)], extraAcc ++ innerPs ++ innerExtra,
+            hypsAcc ++ paramTypeHypsFor innerPs ++ [eqHyp] ++ innerHyps, nextEnv, nextUsed)
+        | .record tname rargs fieldPats _ _ _ => do
+          let (rinfo, subEntries) <- extractRecordSubPats tm tname rargs fieldPats
+          let pn := freshBinder "_r" curUsed
+          let (innerPs, innerExtra, innerHyps, nextEnv, nextUsed) <-
+            bindIrrefSubPatsVC fuel' tm subEntries curEnv (pn :: curUsed)
+          let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp rinfo.displayName rinfo.displayName (innerPs.map (fun (n, t) => .var n t)) hty)
+          .ok (ps ++ [(pn, hty)], extraAcc ++ innerPs ++ innerExtra,
+            hypsAcc ++ paramTypeHypsFor innerPs ++ [eqHyp] ++ innerHyps, nextEnv, nextUsed)
+        | _ => .error "HOL export: nested sub-patterns are not supported in verified HOL export")
+      ([], [], [], env, used)
 
 /-- Allocate non-colliding HOL binder pairs `(holName, holTy)` and updated `env` for a flat
     pattern list `(Option surfaceName × HolTy)`, shadowing all bound surface names out of `env`
@@ -758,20 +934,20 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
               let w : HolTerm -> HolTerm := fun inner => .lam pn hty inner
               .ok (w :: ws, curEnv, pn :: curUsed)
             | .tuple subPats _ _ => do
-              let entries <- extractFlatSubPats tm.subst subPats
+              let entries <- extractTupleSubPats tm.subst subPats
               let pn := freshBinder s!"_p{idx}" curUsed
-              let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+              let (hps, innerWrap, nextEnv, nextUsed) <- bindIrrefSubPatsHol 32 tm entries bodyTy curEnv (pn :: curUsed)
               let w : HolTerm -> HolTerm := fun inner =>
                 let innerTy := match holTermTy? 1024 inner with | some t => t | none => bodyTy
-                .lam pn hty (.matchCtor (.var pn hty) "_Tuple" [("_Tuple", hps, inner)] innerTy)
+                .lam pn hty (.matchCtor (.var pn hty) "_Tuple" [("_Tuple", hps, innerWrap inner)] innerTy)
               .ok (w :: ws, nextEnv, nextUsed)
             | .record tname rargs fieldPats _ _ _ => do
-              let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+              let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
               let pn := freshBinder s!"_p{idx}" curUsed
-              let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+              let (hps, innerWrap, nextEnv, nextUsed) <- bindIrrefSubPatsHol 32 tm entries bodyTy curEnv (pn :: curUsed)
               let w : HolTerm -> HolTerm := fun inner =>
                 let innerTy := match holTermTy? 1024 inner with | some t => t | none => bodyTy
-                .lam pn hty (.matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, hps, inner)] innerTy)
+                .lam pn hty (.matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, hps, innerWrap inner)] innerTy)
               .ok (w :: ws, nextEnv, nextUsed)
             | _ => .error "HOL export: unsupported nested/literal lambda parameter pattern")
           ([], env, used)
@@ -974,16 +1150,16 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             | .wild _ _ | .unitLit _ =>
               .ok (ws, curEnv, curUsed)
             | .tuple subPats _ _ => do
-              let entries <- extractFlatSubPats tm.subst subPats
-              let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv curUsed
+              let entries <- extractTupleSubPats tm.subst subPats
+              let (hps, innerWrap, nextEnv, nextUsed) <- bindIrrefSubPatsHol 32 tm entries bodyTy curEnv curUsed
               let w : HolTerm -> HolTerm := fun inner =>
-                .matchCtor rH "_Tuple" [("_Tuple", hps, inner)] bodyTy
+                .matchCtor rH "_Tuple" [("_Tuple", hps, innerWrap inner)] bodyTy
               .ok (w :: ws, nextEnv, nextUsed)
             | .record tname rargs fieldPats _ _ _ => do
-              let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
-              let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv curUsed
+              let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
+              let (hps, innerWrap, nextEnv, nextUsed) <- bindIrrefSubPatsHol 32 tm entries bodyTy curEnv curUsed
               let w : HolTerm -> HolTerm := fun inner =>
-                .matchCtor rH rinfo.displayName [(rinfo.displayName, hps, inner)] bodyTy
+                .matchCtor rH rinfo.displayName [(rinfo.displayName, hps, innerWrap inner)] bodyTy
               .ok (w :: ws, nextEnv, nextUsed)
             | _ => .error "HOL export: unsupported destructuring pattern in `let` binding")
           ([], env, used)
@@ -1002,15 +1178,15 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
         | [singleArm] =>
           match singleArm.pat with
           | .tuple subPats _ _ => do
-            let entries <- extractFlatSubPats tm.subst subPats
-            let (hps, armEnv, armUsed) := allocFlatBinders entries env used
+            let entries <- extractTupleSubPats tm.subst subPats
+            let (hps, innerWrap, armEnv, armUsed) <- bindIrrefSubPatsHol 32 tm entries hResTy env used
             let bH <- translateArmBody armEnv armUsed singleArm
-            return .matchCtor sH "_Tuple" [("_Tuple", hps, bH)] hResTy
+            return .matchCtor sH "_Tuple" [("_Tuple", hps, innerWrap bH)] hResTy
           | .record tname rargs fieldPats _ _ _ => do
-            let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
-            let (hps, armEnv, armUsed) := allocFlatBinders entries env used
+            let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
+            let (hps, innerWrap, armEnv, armUsed) <- bindIrrefSubPatsHol 32 tm entries hResTy env used
             let bH <- translateArmBody armEnv armUsed singleArm
-            return .matchCtor sH rinfo.displayName [(rinfo.displayName, hps, bH)] hResTy
+            return .matchCtor sH rinfo.displayName [(rinfo.displayName, hps, innerWrap bH)] hResTy
           | _ => pure ()
         | _ => pure ()
         -- Case 2: ADT constructor match (with optional trailing wildcard/variable catch-all expanded over remaining ctors!)
@@ -1053,11 +1229,9 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
                   if subPats.length != instFieldTys.length then
                     .error s!"HOL export: arity mismatch on constructor `{cdef.name}`"
                   else do
-                    let entries <- extractFlatSubPats tm.subst subPats
-                    let typedEntries := (entries.zip instFieldTys).map fun ((on, _), it) => (on, it)
-                    let (hps, armEnv, armUsed) := allocFlatBinders typedEntries env used
+                    let (hps, innerWrap, armEnv, armUsed) <- bindIrrefSubPatsHol 32 tm (subPats.zip instFieldTys) hResTy env used
                     let bH <- translateArmBody armEnv armUsed arm
-                    .ok (cdef.name, hps, bH)
+                    .ok (cdef.name, hps, innerWrap bH)
                 | none =>
                   match catchAll? with
                   | none =>
@@ -1215,13 +1389,15 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
             | .wild _ _ | .unitLit _ =>
               .ok (curEnv, curAll, curExtra, curHyps)
             | .tuple subPats _ _ => do
-              let entries <- extractFlatSubPats tm.subst subPats
-              let (hps, nextEnv, _) := allocFlatBinders entries curEnv used
-              .ok (nextEnv, curAll ++ hps, curExtra ++ hps, curHyps ++ paramTypeHypsFor hps)
+              let entries <- extractTupleSubPats tm.subst subPats
+              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
+              let allNew := hps ++ nestedExtra
+              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ paramTypeHypsFor hps ++ nestedHyps)
             | .record tname rargs fieldPats _ _ _ => do
-              let (_, entries) <- extractFlatRecordPats tm tname rargs fieldPats
-              let (hps, nextEnv, _) := allocFlatBinders entries curEnv used
-              .ok (nextEnv, curAll ++ hps, curExtra ++ hps, curHyps ++ paramTypeHypsFor hps)
+              let (_, entries) <- extractRecordSubPats tm tname rargs fieldPats
+              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
+              let allNew := hps ++ nestedExtra
+              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ paramTypeHypsFor hps ++ nestedHyps)
             | _ => .error "HOL VC generation: unsupported lambda parameter pattern")
           (env, allBinders, extraBinders, pathHyps)
       collectExprVCsAux opts fuel' tm caller callerDecH preconds lEnv lAll lExtra lHyps body
@@ -1534,21 +1710,23 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
             | .wild _ _ | .unitLit _ =>
               .ok (vcsAcc ++ rVCs, curEnv, curAll, curExtra, curHyps)
             | .tuple subPats _ _ => do
-              let entries <- extractFlatSubPats tm.subst subPats
+              let entries <- extractTupleSubPats tm.subst subPats
               let used := curAll.map Prod.fst
-              let (hps, nextEnv, _) := allocFlatBinders entries curEnv used
+              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
               let pTy <- inferTyToHol 64 tm.subst b.patTy
               let eqHyp := HolTerm.eq rH (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) pTy)
-              .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ hps, curExtra ++ hps,
-                curHyps ++ paramTypeHypsFor hps ++ [eqHyp])
+              let allNew := hps ++ nestedExtra
+              .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ allNew, curExtra ++ allNew,
+                curHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps)
             | .record tname rargs fieldPats _ _ _ => do
-              let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+              let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
               let used := curAll.map Prod.fst
-              let (hps, nextEnv, _) := allocFlatBinders entries curEnv used
+              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
               let pTy <- inferTyToHol 64 tm.subst b.patTy
               let eqHyp := HolTerm.eq rH (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) pTy)
-              .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ hps, curExtra ++ hps,
-                curHyps ++ paramTypeHypsFor hps ++ [eqHyp])
+              let allNew := hps ++ nestedExtra
+              .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ allNew, curExtra ++ allNew,
+                curHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps)
             | _ => .error "HOL VC generation: unsupported destructuring pattern in `let` binding")
           ([], env, allBinders, extraBinders, pathHyps)
       let bodyVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds finalEnv finalAll finalExtra finalHyps body
@@ -1566,18 +1744,20 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
         | [singleArm] =>
           match singleArm.pat with
           | .tuple subPats _ _ => do
-            let entries <- extractFlatSubPats tm.subst subPats
-            let (hps, armEnv, _) := allocFlatBinders entries env usedNames
+            let entries <- extractTupleSubPats tm.subst subPats
+            let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC 32 tm entries env usedNames
             let eqHyp := HolTerm.eq sH (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) hScrutTy)
-            let aVCs <- walkArm armEnv (allBinders ++ hps) (extraBinders ++ hps)
-              (pathHyps ++ paramTypeHypsFor hps ++ [eqHyp]) singleArm
+            let allNew := hps ++ nestedExtra
+            let aVCs <- walkArm armEnv (allBinders ++ allNew) (extraBinders ++ allNew)
+              (pathHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps) singleArm
             return scrutVCs ++ aVCs
           | .record tname rargs fieldPats _ _ _ => do
-            let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
-            let (hps, armEnv, _) := allocFlatBinders entries env usedNames
+            let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
+            let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC 32 tm entries env usedNames
             let eqHyp := HolTerm.eq sH (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) hScrutTy)
-            let aVCs <- walkArm armEnv (allBinders ++ hps) (extraBinders ++ hps)
-              (pathHyps ++ paramTypeHypsFor hps ++ [eqHyp]) singleArm
+            let allNew := hps ++ nestedExtra
+            let aVCs <- walkArm armEnv (allBinders ++ allNew) (extraBinders ++ allNew)
+              (pathHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps) singleArm
             return scrutVCs ++ aVCs
           | _ => pure ()
         | _ => pure ()
@@ -1630,12 +1810,11 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
                   if subPats.length != instFieldTys.length then
                     .error s!"HOL VC generation: arity mismatch on constructor `{cdef.name}`"
                   else do
-                    let entries <- extractFlatSubPats tm.subst subPats
-                    let typedEntries := (entries.zip instFieldTys).map fun ((on, _), it) => (on, it)
-                    let (hps, armEnv, _) := allocFlatBinders typedEntries env usedNames
+                    let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC 32 tm (subPats.zip instFieldTys) env usedNames
                     let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
-                    let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm]
-                    let vs <- walkArm armEnv (allBinders ++ hps) (extraBinders ++ hps) curHyps arm
+                    let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm] ++ nestedHyps
+                    let allNew := hps ++ nestedExtra
+                    let vs <- walkArm armEnv (allBinders ++ allNew) (extraBinders ++ allNew) curHyps arm
                     .ok (acc ++ vs)
                 | none =>
                   match catchAll? with
@@ -1725,18 +1904,18 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
           let pn := freshBinder s!"_p{idx}" curUsed
           .ok (paramsAcc ++ [(pn, hty)], ws, dropShadowed [pn] curEnv, pn :: curUsed)
         | .tuple subPats _ _ => do
-          let entries <- extractFlatSubPats tm.subst subPats
+          let entries <- extractTupleSubPats tm.subst subPats
           let pn := freshBinder s!"_p{idx}" curUsed
-          let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+          let (hps, innerWrap, nextEnv, nextUsed) <- bindIrrefSubPatsHol 32 tm entries hRet curEnv (pn :: curUsed)
           let w : HolTerm -> HolTerm := fun inner =>
-            .matchCtor (.var pn hty) "_Tuple" [("_Tuple", hps, inner)] hRet
+            .matchCtor (.var pn hty) "_Tuple" [("_Tuple", hps, innerWrap inner)] hRet
           .ok (paramsAcc ++ [(pn, hty)], w :: ws, nextEnv, nextUsed)
         | .record tname rargs fieldPats _ _ _ => do
-          let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+          let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
           let pn := freshBinder s!"_p{idx}" curUsed
-          let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+          let (hps, innerWrap, nextEnv, nextUsed) <- bindIrrefSubPatsHol 32 tm entries hRet curEnv (pn :: curUsed)
           let w : HolTerm -> HolTerm := fun inner =>
-            .matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, hps, inner)] hRet
+            .matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, hps, innerWrap inner)] hRet
           .ok (paramsAcc ++ [(pn, hty)], w :: ws, nextEnv, nextUsed)
         | _ => .error s!"HOL export: unsupported parameter pattern in function `{f.displayName}`")
       ([], [], [], initUsed)
@@ -1769,10 +1948,19 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
     verification & opt-in `[verify] no_traps_in_core`). -/
 def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
     (opts : HolExportOpts := {}) : Except String HolModuleExport := do
-  -- Reject colliding ADT/record display names, constructor names, or local function names (fail-closed!).
-  let allTypeDisplayNames := tm.adts.map AdtInfo.displayName ++ tm.records.map RecordInfo.displayName
+  -- Reject colliding visible ADT/record display names (plus any actually referenced opaque external
+  -- types), visible constructor names, or local function names (fail-closed!).
+  -- Opaque external types (`isOpaqueExternal = true`) never leak their private constructors/fields
+  -- into `HolTheory` and never trigger false collisions on unexported internal types (`Slot`/`Node`).
+  let visibleAdts := tm.adts.filter (fun a => !a.isOpaqueExternal)
+  let visibleRecs := tm.records.filter (fun r => !r.isOpaqueExternal)
+  let visCanonNames := visibleAdts.map AdtInfo.name ++ visibleRecs.map RecordInfo.name
+  let refConNames := collectReferencedConNames tm visibleAdts visibleRecs
+  let extraOpaqueNames := refConNames.filter (fun cn => !visCanonNames.contains cn)
+  let allTypeDisplayNames :=
+    visibleAdts.map AdtInfo.displayName ++ visibleRecs.map RecordInfo.displayName ++ extraOpaqueNames.map stripCanonPrefix
   let allCtorNames :=
-    (tm.adts.flatMap (fun a => a.ctors.map (·.name))) ++ tm.records.map RecordInfo.displayName
+    (visibleAdts.flatMap (fun a => a.ctors.map (·.name))) ++ visibleRecs.map RecordInfo.displayName
   let allFnDisplayNames := tm.functions.map (·.displayName)
   if hasDupStrings allTypeDisplayNames then
     .error "HOL export: ambiguous colliding ADT/record display name across local and imported types"
@@ -1782,8 +1970,8 @@ def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
     .error "HOL export: duplicate local function display name"
   else do
     let holAdts <- do
-      let a <- tm.adts.mapM adtInfoToHol
-      let r <- tm.records.mapM recordInfoToHol
+      let a <- visibleAdts.mapM adtInfoToHol
+      let r <- visibleRecs.mapM recordInfoToHol
       .ok (a ++ r)
     let holDefs <- tm.functions.mapM (exportFnDef tm preconds)
     let obligations <-
@@ -1806,19 +1994,19 @@ def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
                   .ok (paramsAcc ++ [(pn, hty)], extraAcc, dropShadowed [pn] curEnv,
                     hypsAcc ++ paramTypeHypsFor [(pn, hty)], pn :: curUsed)
                 | .tuple subPats _ _ => do
-                  let entries <- extractFlatSubPats tm.subst subPats
+                  let entries <- extractTupleSubPats tm.subst subPats
                   let pn := freshBinder s!"_p{idx}" curUsed
-                  let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+                  let (hps, nestedExtra, nestedHyps, nextEnv, nextUsed) <- bindIrrefSubPatsVC 32 tm entries curEnv (pn :: curUsed)
                   let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) hty)
-                  .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps, nextEnv,
-                    hypsAcc ++ paramTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp], nextUsed)
+                  .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps ++ nestedExtra, nextEnv,
+                    hypsAcc ++ paramTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp] ++ nestedHyps, nextUsed)
                 | .record tname rargs fieldPats _ _ _ => do
-                  let (rinfo, entries) <- extractFlatRecordPats tm tname rargs fieldPats
+                  let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
                   let pn := freshBinder s!"_p{idx}" curUsed
-                  let (hps, nextEnv, nextUsed) := allocFlatBinders entries curEnv (pn :: curUsed)
+                  let (hps, nestedExtra, nestedHyps, nextEnv, nextUsed) <- bindIrrefSubPatsVC 32 tm entries curEnv (pn :: curUsed)
                   let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) hty)
-                  .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps, nextEnv,
-                    hypsAcc ++ paramTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp], nextUsed)
+                  .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps ++ nestedExtra, nextEnv,
+                    hypsAcc ++ paramTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp] ++ nestedHyps, nextUsed)
                 | _ => .error s!"HOL VC generation: unsupported parameter pattern in `{f.displayName}`")
               ([], [], [], [], initUsed)
           if hasDupStrings (hParams.map Prod.fst) then

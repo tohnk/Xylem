@@ -206,11 +206,11 @@ encodePcm16Loop samples i rem out decreases rem =
 
 encodeWav : &Wave -> Result AudioErr (Array Byte)
 encodeWav w =
-  case w.sampleRate <= 0 || w.sampleRate > 384000 || (w.channels != 1 && w.channels != 2) of
+  let nSamples = Array.length &w.samples
+  in case w.sampleRate <= 0 || w.sampleRate > 384000 || (w.channels != 1 && w.channels != 2) || nSamples % w.channels != 0 || nSamples > 1073741800 of
     True -> Err InvalidWaveParams
     False ->
-      let nSamples = Array.length &w.samples
-          dataSize = nSamples * 2
+      let dataSize = nSamples * 2
           byteRate = w.sampleRate * w.channels * 2
           blockAlign = w.channels * 2
           riffSize = 36 + dataSize
@@ -251,7 +251,7 @@ scanWavChunks bs pos rem gotFmt audioFmt ch sr bits dataOff dataSize decreases r
     True ->
       case gotFmt && dataOff >= 0 of
         True ->
-          case audioFmt == 1 && bits == 16 && (ch == 1 || ch == 2) && sr > 0 of
+          case audioFmt == 1 && bits == 16 && (ch == 1 || ch == 2) && sr > 0 && sr <= 384000 of
             True -> Ok (sr, ch, dataOff, dataSize)
             False -> Err UnsupportedWavFormat
         False -> Err TruncatedWav
@@ -288,7 +288,7 @@ decodeWav bs =
         False -> Err InvalidWavHeader
         True ->
           let (sr, ch, dataOff, dataSize) = try scanWavChunks bs 12 64 False 0 0 0 0 (-1) 0
-          in case dataSize % 2 != 0 of
+          in case dataSize % (ch * 2) != 0 of
             True -> Err TruncatedWav
             False ->
               let samples = decodePcm16Loop bs dataOff (dataSize / 2) []
@@ -314,4 +314,26 @@ test_audio_wav_and_mixer () =
               s0 = copy (Array.get &mixed.samples 10)
               d0 = copy (Array.get &decoded.samples 10)
               okErr = Float32.lt (Float32.abs (Float32.sub s0 d0)) 0.001f32
-          in okMeta && okErr
+              -- Discriminating fuzz regressions:
+              -- 1. Out-of-range sampleRate (7,121,988 Hz, caught by libFuzzer) must be rejected by decodeWav
+              badSrWav = Array.set wavBytes 26 108u8
+              okBadSr = case decodeWav &badSrWav of
+                Err UnsupportedWavFormat -> True
+                _ -> False
+              -- 2. Stereo WAV with odd sample count (dataSize = 2 bytes = half a frame) must be rejected
+              badStereoWav =
+                [ 82u8, 73u8, 70u8, 70u8, 38u8, 0u8, 0u8, 0u8
+                , 87u8, 65u8, 86u8, 69u8, 102u8, 109u8, 116u8, 32u8
+                , 16u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8
+                , 68u8, 172u8, 0u8, 0u8, 16u8, 177u8, 2u8, 0u8
+                , 4u8, 0u8, 16u8, 0u8, 100u8, 97u8, 116u8, 97u8
+                , 2u8, 0u8, 0u8, 0u8, 0u8, 0u8 ]
+              okBadStereo = case decodeWav &badStereoWav of
+                Err TruncatedWav -> True
+                _ -> False
+              -- 3. encodeWav rejects odd-length stereo Wave consistently
+              oddStereo = Wave { sampleRate = 44100, channels = 2, samples = [0.0f32] }
+              okOddStereo = case encodeWav &oddStereo of
+                Err InvalidWaveParams -> True
+                _ -> False
+          in okMeta && okErr && okBadSr && okBadStereo && okOddStereo

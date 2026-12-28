@@ -123,7 +123,7 @@ def exportModulesToHol (sources : List (String × String)) : Except CompileError
     | .error msg =>
       throw { file := tm.file, span := Span.point { offset := 0, line := 1, col := 1 }, message := msg }
 
-private def stripProofComments (src : String) : String :=
+def stripProofComments (src : String) : String :=
   let rec go (fuel : Nat) (depth : Nat) (inStr : Bool) (cs : List Char) (acc : List Char) : List Char :=
     match fuel with
     | 0 => acc.reverse
@@ -176,7 +176,7 @@ private def splitAsciiWhitespace (s : String) : List String :=
         go rest (c :: cur) acc
   go s.toList [] []
 
-private def extractProofHeaderName (proofSrc : String) : Option String :=
+def extractProofHeaderName (proofSrc : String) : Option String :=
   let cleaned := stripProofComments proofSrc
   match splitAsciiWhitespace cleaned with
   | "proof" :: modName :: _ => some modName

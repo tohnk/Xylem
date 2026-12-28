@@ -223,7 +223,7 @@ def HolTerm.render : HolTerm -> String :=
 
 /-! ### Injective Length-Prefixed Canonical Keys (`holTyKeyChecked`, `holTermKeyChecked`) -/
 
-private def encStr (s : String) : String :=
+def encStr (s : String) : String :=
   s!"{s.length}:{s}"
 
 /-- Fail-closed injective canonical string key for `HolTy`. -/
@@ -2004,7 +2004,7 @@ def termToHolLinChecked (fuel : Nat) (t : HolTerm) : Except String HolLin :=
 
 /-- Collect non-negative length atoms (`Array.length`, `Arena.len`, `String.length`) with exact
     head-type verification and injective `holTermKeyChecked` keying. -/
-private def collectNonNegAtomsChecked (fuel : Nat) (t : HolTerm) : Except String (List HolLin) :=
+def collectNonNegAtomsChecked (fuel : Nat) (t : HolTerm) : Except String (List HolLin) :=
   match fuel with
   | 0 => .error "HOL kernel: non-neg atom scan depth exceeded"
   | fuel' + 1 =>
@@ -2037,7 +2037,7 @@ private def collectNonNegAtomsChecked (fuel : Nat) (t : HolTerm) : Except String
 
 /-- Collect non-linear multiplication terms `a * b` so bounded intervals on `a` and `b`
     soundly bound `a * b`. -/
-private def collectMulTerms (fuel : Nat) (t : HolTerm) : List (HolTerm × HolTerm × HolTerm) :=
+def collectMulTerms (fuel : Nat) (t : HolTerm) : List (HolTerm × HolTerm × HolTerm) :=
   match fuel with
   | 0 => []
   | fuel' + 1 =>
@@ -2052,7 +2052,7 @@ private def collectMulTerms (fuel : Nat) (t : HolTerm) : List (HolTerm × HolTer
       collectMulTerms fuel' c ++ collectMulTerms fuel' t1 ++ collectMulTerms fuel' t2
     | _ => []
 
-private structure ArithFacts where
+structure ArithFacts where
   leZeros : List HolLin
   neqZeros : List HolLin
   posAtoms : List HolTerm
@@ -2061,16 +2061,16 @@ private structure ArithFacts where
   neqPairs : List (HolTerm × HolTerm)
   contradiction : Bool := false
 
-private def ArithFacts.empty : ArithFacts :=
+def ArithFacts.empty : ArithFacts :=
   { leZeros := [], neqZeros := [], posAtoms := [], negAtoms := [], eqPairs := [], neqPairs := [] }
 
-private def addLeZero (e : HolLin) (f : ArithFacts) : ArithFacts :=
+def addLeZero (e : HolLin) (f : ArithFacts) : ArithFacts :=
   match holLinIsConst e with
   | some c => if c > 0 then { f with contradiction := true } else f
   | none =>
     if f.leZeros.contains e then f else { f with leZeros := e :: f.leZeros }
 
-private def addNeqZero (e : HolLin) (f : ArithFacts) : ArithFacts :=
+def addNeqZero (e : HolLin) (f : ArithFacts) : ArithFacts :=
   match holLinIsConst e with
   | some c => if c == 0 then { f with contradiction := true } else f
   | none =>
@@ -2169,7 +2169,7 @@ def fmLoop (neqs : List HolLin) : List String -> List HolLin -> Bool
       else fmLoop neqs vrest (fmElimVar v tightenedCur)
 
 /-- Check whether `arg` is provably within `i64` range (hence `Float.fromInt arg` is finite). -/
-private def argProvablyInI64 (les : List HolLin) (arg : HolTerm) : Bool :=
+def argProvablyInI64 (les : List HolLin) (arg : HolTerm) : Bool :=
   match termToHolLinChecked 64 arg with
   | .error _ => false
   | .ok la =>
@@ -2188,7 +2188,7 @@ private def argProvablyInI64 (les : List HolLin) (arg : HolTerm) : Bool :=
 /-- Extract conjunctive literals from a list of assumed formulas into `ArithFacts`,
     splitting disjunctions via a bounded branch search (`branchFuel`).
     Strictly fail-closed: any key/term/fuel error returns `false` (cannot refute). -/
-private def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFacts) : Bool :=
+def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFacts) : Bool :=
   if facts.contradiction then true
   else
     match todo with

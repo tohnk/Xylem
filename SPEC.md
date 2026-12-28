@@ -192,6 +192,8 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
     - `SlotMap.new : Unit -> SlotMap (linear a)`
     - `SlotMap.insert : SlotMap (linear a) -> linear a -> (SlotMap (linear a), SlotId (linear a))`
     - `SlotMap.get : &'a SlotMap (linear a) -> SlotId (linear a) -> Maybe (&'a (linear a))` *(returns `Nothing` on wrong-map, freed, or stale-generation ID)*
+    - `SlotMap.set : SlotMap a -> SlotId a -> a -> (SlotMap a, Bool)` *(affine `a`; overwrites a live slot in place preserving its `SlotId`/generation and dropping the old value, or drops the passed value and returns `False` on a wrong-map/stale ID without trapping; mirrored by `CompactSlotMap.set`)*
+    - `SlotMap.update : SlotMap (linear a) -> SlotId (linear a) -> (linear a -> linear a) -> (SlotMap (linear a), Bool)` *(supports both affine and linear `a`; moves the live element out into the callback and stores the returned value back at the same slot & generation with zero cloning, or returns `False` without calling the callback on a stale/wrong-map ID; mirrored by `CompactSlotMap.update`)*
     - `SlotMap.remove : SlotMap (linear a) -> SlotId (linear a) -> (SlotMap (linear a), Maybe (linear a))` *(returns owned element once — linear when `a` is linear — incrementing slot generation and freeing its slot)*
     - `SlotMap.len : &SlotMap (linear a) -> Int`
     - `SlotMap.drain : SlotMap (linear a) -> linear b -> (linear b -> linear a -> linear b) -> linear b` *(consumes the `SlotMap`, moves every live element in ascending slot-index order into the callback while threading a linear or affine accumulator, and frees the backing buffers)*
@@ -220,7 +222,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - **Layers 1 & 2 (`core` & `format`) — Deterministic Scoped Fork-Join:**
   - `Par.join : (Unit -> a) -> (Unit -> b) -> (a, b)`
   - `Par.map : &'a Array a -> (&'a a -> b) -> Array b`
-  - Read-only `&'a T` borrows are shared across worker threads with zero `Arc` and zero data races (runtime allocation/FD/sync counters in `runtime/xylem_rt.c` are C11 `_Atomic`). Both operations have purely sequential functional semantics in `Eval` and `HolExport` (`core` modules verify `Par.join` trap-freedom directly in HOL/Isar).
+  - Read-only `&'a T` borrows are shared across a lazily initialized persistent worker thread pool (up to 8 lanes, deadlock-free inline fallback on nested/contended `Par` calls, clean `atexit` shutdown) with zero `Arc` and zero data races (runtime allocation/FD/sync counters in `runtime/xylem_rt.c` are C11 `_Atomic`). Both operations have purely sequential functional semantics in `Eval` and `HolExport` (`core` modules verify `Par.join` trap-freedom directly in HOL/Isar).
 - **Layer 3 (`shell` only) — Structured Concurrency & Linear Channels (Zero `async`/`await` Coloring):**
   - **Scoped tasks (`Scope`, linear):**
     - `Task.scope : (Scope -> (Scope, linear a)) -> linear a` *(joins all spawned workers before returning and before dropping outer borrows)*

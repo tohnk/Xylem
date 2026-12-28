@@ -13,8 +13,9 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   - Types, constructors, and module segments: `UpperCamelCase`.
   - Wildcard & unused bindings: unused bindings, parameters, and imports are **hard compile-time errors**. Intentionally ignored affine/`Copy` bindings use `_` or `_name` (leading underscore); `linear` values can never be ignored with `_` or `_name`.
 - **Literals.**
-  - `Int`: decimal (`42`, `1_000_000`) and hex (`0xFF`) literals.
-  - `Float`: decimal with fractional part (`3.14`, `1.0e-5`).
+  - `Int`: bare decimal (`42`, `1_000_000`) and hex (`0xFF`) literals are always 64-bit signed `Int`.
+  - `Float`: bare decimal literals with fractional part (`3.14`, `1.0e-5`) are always 64-bit `Float`.
+  - **Strict typed numeric literal suffixes *(locked, Stage 4)*:** fixed-width numeric constants use explicit suffixes (`42i32`, `10u32`, `0xFFu64`, `255u8`, `1.5f32`), checked for exact range/finiteness **at compile time** (e.g., `300u8` or `1.0e50f32` is a compile-time error). Every literal token has a single unambiguous type, preserving pure HM inference with zero numeric defaulting.
   - `Char`: single-quoted Unicode scalar (`'a'`, `'\n'`).
   - `String`: double-quoted valid UTF-8 (`"hello"`).
   - `Unit`: `()`.
@@ -45,20 +46,24 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
     , parse
     )
   ```
-  Valid layer prefixes are `core module`, `pure module`, `shell module`, and `ffi module`.
+  Valid layer prefixes are `core module`, `format module` *(renamed from `pure module` in Stage 8)*, `shell module`, and `ffi module`.
 - **Imports:** qualified by default (using the last module segment unless aliased with `as`), with optional explicit `exposing (...)` list (no wildcard `exposing (..)` on imports so every identifier has an explicit traceable origin):
   ```text
   import Core.Array                       -- qualified as Array.map
   import Core.Array as Arr                -- aliased as Arr.map
   import Core.Parser exposing (Token(..)) -- brings Token, Ident, Eof into scope
   ```
-- **Automatic prelude:** built-in primitives (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Vec2`, `Vec3`, `Vec4`, `Bool`, `Char`, `String`, `Array`, `Unit`), built-in assertion (`assert : Bool -> Unit`), pay-as-you-go heap containers & typed handles (`Arena`, `ArenaId`, `SlotMap`, `SlotId`, `SecondaryMap`, `GcArena`, `GcId`), core sum types `Bool` (`True`, `False`), `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), and `Result` (`Ok`, `Err`), and (in `shell` modules) linear IO & concurrency capability types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`) are automatically in scope without explicit imports.
+- **Automatic prelude:** built-in primitives (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Vec2`, `Vec3`, `Vec4`, `Bool`, `Char`, `String`, `Array`, `Unit`), zero-copy borrowed slices (`Slice`, `StrSlice` — Stage 6), explicit heap indirection (`Box` — Stage 5), built-in assertion (`assert : Bool -> Unit`), built-in structural operations (`Ord.compare`, `Hash.hash` — Stage 7), pay-as-you-go heap containers & typed handles (`Arena`, `ArenaId`, `SlotMap`, `SlotId`, `CompactSlotMap`, `CompactSlotId`, `SecondaryMap`, `GcArena`, `GcId`), core sum types `Bool` (`True`, `False`), `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), `Result` (`Ok`, `Err`), and `IoError` (Stage 8), and (in `shell` modules) linear IO & concurrency capability types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`) are automatically in scope without explicit imports.
 
 ### 2.2 Type & Value Declarations
-- **Algebraic data types (ADTs) & zero-cost wrappers:** declared with `data` (affine by default) or `linear data` (linear resource/capability). Any non-linear single-constructor, single-field `data` declaration (e.g., `data NodeId = NodeId Int`) automatically compiles with zero wrapper overhead (unboxed to the inner type's LLVM representation) and inherits `Copy` when its inner type is `Copy`; no separate `newtype` keyword exists.
+- **Unboxed-by-default ADTs, records, & explicit `Box a` *(Stage 5)*:**
+  - All `tuple`s, `record`s, and non-recursive `data` types (including `Maybe`, `Result`, `IoError`, `Vertex`, `Transform`) compile **unboxed inline by value** (registers / stack / tightly packed inside `Array`) with zero hidden heap allocation. Flat all-primitive `record`s have C-compatible inline layout and cross Layer 4 `ffi` inside zero-copy array/slice views directly (no separate `cstruct` keyword needed).
+  - Non-linear single-constructor, single-field `data` declarations (e.g., `data NodeId = NodeId Int`) compile with zero wrapper overhead and inherit `Copy` when their inner type is `Copy`; no separate `newtype` keyword exists.
+  - **Explicit `Box a` for recursive heap data:** recursive `data` types (`data Tree = Leaf Int | Node (Box Tree) (Box Tree)`) explicitly wrap recursive self-references in affine `Box a` (or store nodes flat in `Arena`/`SlotMap`/`GcArena`) so heap allocation is never hidden.
   ```text
   data Maybe a = Nothing | Just a
   data NodeId = NodeId Int
+  data Tree = Leaf Int | Node (Box Tree) (Box Tree)
   linear data File = ...
   ```
 - **Nominal records & field punning:** declared with `record` (or `linear record` if any field is `linear`). Construction carries the record type name to avoid field-name collisions across types (`User { name = "Ada", age = 30 }`), with Elm-style field punning in both literals and patterns (`User { name, age }`). Updates (`{ u | age = 31 }`) and field accesses (`u.name`) omit the type name since the base expression's type is known.
@@ -66,11 +71,13 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   record User =
     { name : String
     , age : Int
-    } deriving (Eq)
+    } deriving (Eq, Ord, Hash, Debug)
   ```
 - **Deriving:**
   - `deriving (Eq)` opts a type into built-in `==` / `!=` (only valid if all fields satisfy `Eq`; forbidden on functions, linear types, and opaque abstract types without opt-in).
-  - `deriving (Ord)` generates an explicit `MyType.compare` function returning `Ordering` (`LT | EQ | GT`).
+  - `deriving (Ord)` opts a type into built-in `Ord` and generates `MyType.compare : &MyType -> &MyType -> Ordering` (`LT | EQ | GT`). *(Stage 7 unifies **all** `T.compare` functions—including primitives like `Int.compare` and generic `Ord.compare`—to take `&T -> &T -> Ordering`, with zero indirection overhead on scalars since lifetimes erase.)*
+  - `deriving (Hash)` *(Stage 7)* opts a type into built-in `Hash` (`Hash.hash : Hash a => &a -> UInt64`).
+  - `deriving (Debug)` *(Stage 7)* generates `MyType.debug : &MyType -> String` strictly for diagnostic printing (no `Show` constraint; production formatting uses explicit named functions).
 - **Functions & annotations (global principal inference + strict written contracts):**
   - **Global HM inference where a unique principal type exists:** top-level type signatures are optional across all layers (including `core` functions and public exports) as well as local `let` bindings and lambdas whenever HM can infer a single principal type (ordinary ML types, rank-1 polymorphism, built-in `Eq`, and `Affine`/`Linear` kind usage).
   - **Explicit annotations required where no single answer can be inferred:** `record`/`data` lifetime declarations, functions with 2+ input borrows returning a borrow, higher-ranked lifetime functions, and `foreign` declarations require explicit signatures.
@@ -98,12 +105,18 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   - Read-only borrows are created with tight prefix `&` (`&x`, `&user.name`, `&(expr)`), binding tighter than function application so `String.length &s` parses cleanly without extra parentheses.
   - Reading through `&'a T` requires no `*` deref syntax (`*` remains strictly multiplication): field access (`u.name`) and `case` pattern matching work directly on `&'a T` (binding inner fields as `&'a Field`).
   - Built-in `copy expr` duplicates a non-linear owned value without moving it (`let s2 = copy s` leaves both `s` and `s2` usable) or turns a borrow `&'a T` into an owned `T` (`let x = copy r`). Applying `copy` to a `linear` value is a compile-time error.
-  - **Lifetime elision in function signatures:** (1) `&T` in a parameter when the return type contains no borrow introduces a fresh anonymous lifetime (`String.length : &String -> Int`); (2) when there is exactly one input borrow and the return type contains `&U`, the output ties to that input (`firstWord : &String -> &String`); (3) functions with 2+ input borrows returning a borrow, and all `record`/`data` declarations, name lifetimes explicitly (`&'a T`).
+  - **Lifetime elision & higher-ranked `forall 'a.` in function signatures:**
+    1. `&T`, `Slice a`, or `StrSlice` in a parameter when the return type contains no borrow/slice introduces a fresh anonymous lifetime (`String.length : &String -> Int`, `countWords : StrSlice -> Int`), and in a callback parameter desugars to a higher-ranked lifetime (`(&String -> Int) -> Int`, `(StrSlice -> Int) -> Int`).
+    2. When there is exactly one input borrow/slice and the return type contains a borrow/slice, the output ties to that input (`firstWord : &String -> &String`, `trimLine : StrSlice -> StrSlice`).
+    3. Functions with 2+ input borrows returning a borrow, all `record`/`data` declarations, and complex higher-ranked callbacks (returning a sub-borrow tied to a local callback input or mixing outer & inner lifetimes) name lifetimes explicitly using `'a` and `forall 'a.` *(Stage 6)* — e.g., `&'cfg Config -> (forall 'line. &'cfg Config -> StrSlice 'line -> Int) -> Int`. Higher-ranked quantification is strictly over lifetimes, keeping HM value polymorphism rank-1.
 - **Linear & affine state threading (`!token` sugar):** explicit `let` rebinding (`let (console, line) = Console.readLine console in ...`) permits `let` to shadow a name once the previous binding is moved on the RHS. Purely syntactic **`!var` threading sugar** inside `let` blocks desugars directly at parse time to the same rebindings (with zero `&mut` or semantic change):
   - Bare statement: `let Console.print !c &"hi"` → `let c = Console.print c &"hi"` (and `let !c |> Console.print &"a" |> Console.print &"b"` → `let c = Console.print (Console.print c &"a") &"b"`).
   - Value binding: `let res = File.write !f &"hi"` → `let (f, res) = File.write f &"hi"`, and `let id = !sm |> SlotMap.insert v` → `let (sm, id) = SlotMap.insert sm v`.
   - Multiple tokens: `let swap !a !b` → `let (a, b) = swap a b`, and `let ok = transfer !src !dst 10` → `let (src, dst, ok) = transfer src dst 10`.
   - `!var` is rejected outside direct `let`-bound calls/pipes, on ignored names (`!_x`), on duplicate variables in the same call (`!a !a`), or when combined with binary operators (`f !x + 1`).
+- **Error propagation (`try`) & lexical cleanup (`defer` / `errdefer`) *(Stage 8)*:**
+  - **Low-precedence prefix `try`:** inside `let` blocks, `let x = try expr` binds looser than function application and `|>` (`let raw = try Fs.readText path |> Result.mapError Io`) and desugars into `case` early return on both `Result` (when the enclosing function returns `Result`) and `Maybe` (when returning `Maybe`). Never silently converts error types or mixes `Result`/`Maybe` (use explicit `|> Result.mapError Ctor`).
+  - **Lexical `defer` / `errdefer` (Layer 3 `shell`):** for live linear resources inside `let` blocks, `errdefer <cleanup>` runs only on `Err`/`Nothing` exits triggered by `try` while the resource is still live (disarming automatically once the normal path consumes/returns the resource); `defer <cleanup>` runs on every exit while the resource is still live. Integrates cleanly with `!token` threading and lowers directly into nested `case` branches verified by Xylem's linearity checker (zero leaks, zero double-close).
 - **Compile-time typed holes (`_?` / `_?name`):** placeholder expressions that assign a fresh HM type variable, unify normally, and always emit a compile-time error reporting the solved expected type and bindings in scope (never producing a binary). No runtime-trapping `todo` in v1.
 
 ---
@@ -113,15 +126,26 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - **Hindley–Milner core:** simple types + rank-1 polymorphism (global principal generalization for top-level functions; local `let` bindings are monomorphic). No type classes, no instance resolution, no superclasses, no coherence rules, no numeric defaulting, no GADTs, no HKTs, no dependent types in the executable language.
 - **Monomorphization:** whole-program monomorphization specializes all polymorphic functions before LLVM lowering. Polymorphic recursion is rejected at compile time.
 - **Primitive types:**
-  - **Fixed-width integers:** `Int` (`i64`, default integer literal type), `Int32` (`i32`), `UInt32` (`u32`), `UInt64` (`u64`), and `Byte` (`u8`). Every integer type provides named bounds constants (`*.min`, `*.max`), trapping checked operators (`+`, `-`, `*`, `/`, `%`, plus unary `-` on signed `Int`/`Int32`), ordering operators (`<`, `<=`, `>`, `>=`, `*.compare`), explicit conversions (`fromInt`, `toInt`, plus `UInt64.wrappingFromInt` / `UInt64.wrappingToInt`), explicit wrapping arithmetic (`wrappingAdd`, `wrappingSub`, `wrappingMul`), and bitwise logic (`bitAnd`, `bitOr`, `bitXor`, `bitNot`). Signed `/` and `%` use **Euclidean** semantics (`0 <= a % b < |b|` for all `b != 0`, satisfying `a == (a / b) * b + (a % b)`), trapping on `b == 0` and `(min, -1)`; truncated-toward-zero operations are `Int.quot`/`Int.rem` and `Int32.quot`/`Int32.rem`.
-  - **Finite-only floating-point:** `Float` (IEEE 754 `f64`, default float literal type) and `Float32` (IEEE 754 `f32`, GPU/game precision) — both strictly constrained to **finite values only** (no `NaN`, no `±Inf`). Producing `NaN` or `±Inf` traps in Layers 2 & 3 and emits a finiteness verification condition (VC) in Layer 1 (`core`). Both support built-in `+`, `-`, `*`, `/`, unary `-`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `compare`, explicit conversions (`Float.fromInt`, `Float.toInt`, `Float.toFloat32`, `Float32.fromInt`, `Float32.fromFloat`, `Float32.toFloat`, `Float32.toInt`), `abs`, `sqrt`, and trig/math builtins (`sin`, `cos`, `tan`, `asin`, `acos`, `atan2`, `floor`, `ceil`, `round`, `min`, `max`, `pow`, `exp`, `log`). Because values are strictly finite, `==` and `compare` are total and well-behaved.
+  - **Fixed-width integers:** `Int` (`i64`, default integer literal type), `Int32` (`i32`), `UInt32` (`u32`), `UInt64` (`u64`), and `Byte` (`u8`). Every integer type provides named bounds constants (`*.min`, `*.max`), trapping checked operators (`+`, `-`, `*`, `/`, `%`, plus unary `-` on signed `Int`/`Int32`), ordering operators (`<`, `<=`, `>`, `>=`, `*.compare`), explicit conversions (`fromInt`, `toInt`, plus `UInt64.wrappingFromInt` / `UInt64.wrappingToInt`), explicit wrapping arithmetic (`wrappingAdd`, `wrappingSub`, `wrappingMul`), bitwise logic (`bitAnd`, `bitOr`, `bitXor`, `bitNot`), and **(Stage 4)** explicit bit shifts & bit-manipulation ops (no `<<`/`>>` infix operators; shift count always `Int`):
+    - `shl : T -> Int -> T` *(pure bitwise left shift; traps `.invalidShift` / emits `0 <= n && n < bitWidth` VC only on invalid count)*
+    - `lshr : T -> Int -> T` *(logical zero-fill right shift across all 5 integer types)* and `ashr : T -> Int -> T` *(arithmetic sign-extending right shift on signed `Int`/`Int32` only; no ambiguous `shr`)*
+    - `rotl`, `rotr : T -> Int -> T` *(bit rotates via `llvm.fshl`/`llvm.fshr` with the same `0 <= n < bitWidth` check/VC)*
+    - Total bit counts (never trap, zero VCs): `countOnes`, `leadingZeros`, `trailingZeros : T -> Int` (`ctpop`/`ctlz`/`cttz`).
+    Signed `/` and `%` use **Euclidean** semantics (`0 <= a % b < |b|` for all `b != 0`, satisfying `a == (a / b) * b + (a % b)`), trapping on `b == 0` and `(min, -1)`; truncated-toward-zero operations are `Int.quot`/`Int.rem` and `Int32.quot`/`Int32.rem`.
+  - **Finite-only floating-point:** `Float` (IEEE 754 `f64`, default float literal type) and `Float32` (IEEE 754 `f32`, GPU/game precision) — both strictly constrained to **finite values only** (no `NaN`, no `±Inf`). Producing `NaN` or `±Inf` traps in runtime layers and emits a finiteness VC under opt-in `core` trap checks. Both support built-in `+`, `-`, `*`, `/`, unary `-`, `<`, `<=`, `>`, `>=`, `==`, `!=`, `compare`, explicit conversions (`Float.fromInt`, `Float.toInt`, `Float.toFloat32`, `Float32.fromInt`, `Float32.fromFloat`, `Float32.toFloat`, `Float32.toInt`), `abs`, `sqrt`, and trig/math builtins (`sin`, `cos`, `tan`, `asin`, `acos`, `atan2`, `floor`, `ceil`, `round`, `min`, `max`, `pow`, `exp`, `log`). Because values are strictly finite, `==` and `compare` are total and well-behaved.
   - **SIMD game vectors:** `Vec2` (`<2 x float>`), `Vec3` (`<3 x float>`), and `Vec4` (`<4 x float>`), all finite-only and `Copy`. They support built-in element-wise `+`, `-`, `*`, `/`, unary `-`, `==`, `!=`, component field projection (`.x`, `.y`, `.z`, `.w` on both owned and `&Vec*` borrows), and named vector operations (`Vec{2,3,4}.new`, `scale`, `dot`, `length`, plus `Vec3.cross`).
   - `Bool` (`True | False`), `Char` (valid Unicode scalar value), `Unit` (`()`) — together with the integer, float, and SIMD vector types above, these are the primitive `Copy` value types.
   - `String` (valid UTF-8) and `Array a` (owned contiguous array) are heap-owning built-in types.
-  - **Built-in primitive/SIMD operators only (Odin/Zig approach):** `+`, `-`, `*`, `/`, `%`, unary `-`, and `<`, `<=`, `>`, `>=` are compiler-defined exclusively on the fixed set of built-in numeric/vector primitives above. **User-defined operator overloading on `record`/`data` types is forbidden** (zero type classes, zero hidden allocations). Operators require a concretely resolved operand type — ambiguous polymorphic/unresolved numeric variables are a compile-time error (zero silent numeric defaulting). User types with `deriving (Ord)` use explicit `MyType.compare`.
-- **Built-in `Eq` constraint:** a single fixed compiler-tracked `Eq` constraint governs built-in `==` and `!=` (still with zero user-defined type classes). It holds for primitives (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Vec2`, `Vec3`, `Vec4`, `Bool`, `Char`, `String`, `Unit`), typed heap handles (`ArenaId a`, `SlotId a`, `GcId a`), and algebraic/record types with `deriving (Eq)`. Comparing functions, linear types (`Console`, `File`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`), heap containers (`Arena`, `SlotMap`, `SecondaryMap`, `GcArena`), or opaque types without `Eq` with `==` is a compile-time error.
-  - On **unannotated** functions, HM infers `Eq a` automatically whenever the body uses `==`/`!=` on `a`.
-  - On **written** signatures whose body uses `==`/`!=` on a polymorphic type variable `a`, the constraint must be stated explicitly (`Eq a => a -> a -> Bool`, or `(Eq a, Eq b) => ...`). Omitting `Eq a` from a written signature whose body compares `a` is a compile-time error (no hidden constraints). Combining `Eq a` with `linear a` is a compile-time error.
+  - **Zero-copy borrowed slices *(Stage 6)*:** `Slice 'a a` (borrowed read-only window into `Array a`) and `StrSlice 'a` (borrowed valid-UTF-8 read-only window into `String`), both represented as 16-byte `{ ptr, len }` views, implicitly `Copy`, with zero heap allocation and no implicit coercion from `&Array`/`&String`. Range bounds use **inclusive `start` and exclusive `end`** (`[start, end)` — e.g., `Array.slice &xs 0 mid` and `Array.slice &xs mid len`), providing both `try*` (`Maybe`, Tier 2 for untrusted offsets) and trapping/`core`-VC variants:
+    - `Array.asSlice`, `Array.slice`, `Array.trySlice`, `Slice.len`, `Slice.get`, `Slice.tryGet`, `Slice.sub`, `Slice.trySub`, `Slice.toArray` (explicit owned copy), plus `Eq` when `Eq a`.
+    - `String.asSlice`, `String.slice`, `String.trySlice` (UTF-8 char-boundary checked byte offsets), `StrSlice.len`, `StrSlice.byteAt`, `StrSlice.sub`, `StrSlice.trySub`, `StrSlice.toString` (explicit owned copy), `StrSlice.trim`, `StrSlice.split`, plus `Eq` and `Ord` (`StrSlice.compare`).
+  - **Built-in primitive/SIMD operators only (Odin/Zig approach):** `+`, `-`, `*`, `/`, `%`, unary `-`, and `<`, `<=`, `>`, `>=` are compiler-defined exclusively on the fixed set of built-in numeric/vector primitives above. **User-defined operator overloading on `record`/`data` types is forbidden** (zero type classes, zero hidden allocations). Operators require a concretely resolved operand type — ambiguous polymorphic/unresolved numeric variables are a compile-time error (zero silent numeric defaulting).
+- **Closed built-in structural constraints (`Eq`, `Ord`, `Hash`):** a tiny fixed set of unmodifiable compiler-tracked constraints (still with **zero** user-defined type classes, instance blocks, or coherence rules). `Eq` is implemented now; `Ord` and `Hash` land in Stage 7:
+  - **`Eq`:** governs `==` and `!=` for primitives (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Vec2`, `Vec3`, `Vec4`, `Bool`, `Char`, `String`, `StrSlice`, `Unit`), slices (`Slice 'a a` when `Eq a`), typed heap handles (`ArenaId`, `SlotId`, `CompactSlotId`, `GcId`), and `deriving (Eq)` types.
+  - **`Ord` *(Stage 7)*:** governs `Ord.compare : Ord a => &a -> &a -> Ordering` (unified `&T -> &T -> Ordering` across all primitive and `deriving (Ord)` types, including `Int.compare`, `String.compare`, `SlotId.compare`, etc.).
+  - **`Hash` *(Stage 7)*:** governs `Hash.hash : Hash a => &a -> UInt64` on hashable primitives, handles, `StrSlice`, and `deriving (Hash)` types.
+  - **Inference & written signatures:** on **unannotated** functions, HM infers `Eq`/`Ord`/`Hash` automatically; on **written** signatures, every required constraint must be stated explicitly (`Eq a =>`, `Ord k =>`, `(Hash k, Eq k) =>`). Combining any of `Eq`/`Ord`/`Hash` with `linear a` is a compile-time error.
+  - **Standard library collections & `By` escape hatches *(Stage 7, `.xy` stdlib on top of `Array`)*:** `HashMap k v`, `HashSet k` (`(Hash k, Eq k) =>`), `BTreeMap k v`, `BTreeSet k` (`Ord k =>`), and `Array.sort` (`Ord a =>`), paired with plain higher-order `By` functions (`Array.sortBy : Array a -> (&a -> &a -> Ordering) -> Array a`, custom-hasher maps) whenever non-default ordering or hashing is needed.
 - **Linearity kinding:**
   - On **unannotated** functions, HM infers the principal kind under `Affine <: Linear` (`Linear` when a polymorphic parameter is passed through/discharged linearly without dropping, copying, or comparing; `Affine` otherwise).
   - On **written** signatures, unannotated type variables (`a`) default to ordinary **affine** kind (`Affine`), which permits implicit drop; functions accepting linear resources annotate the parameter explicitly (`linear a`), checked strictly against the body (`Affine <: Linear` so affine values can also be passed where `linear a` is accepted, while linear values cannot be passed where affine `a` is required).
@@ -147,11 +171,16 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - Lifetimes exist solely for static memory safety and are **completely erased** before monomorphization and before exporting Layer 1 (`core`) code to the HOL verifier.
 
 ### 4.3 Copying Rules
-- **Implicitly `Copy`:** primitive scalars & SIMD vectors (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Vec2`, `Vec3`, `Vec4`, `Bool`, `Char`, `Unit`), typed runtime-tagged heap handles (`ArenaId a`, `SlotId a`, `GcId a`), fieldless enums, non-linear single-constructor single-field `data` wrapping a `Copy` type (e.g., `NodeId`), and read-only borrows (`&'a T`).
-- **Explicit `copy` required:** all `record` types (including all-scalar records like `Point` — no `deriving (Copy)` in v1), multi-field/multi-constructor ADTs, and heap-owning built-ins (`String`, `Array`). Allocations and bulk struct copies are never hidden behind implicit copies.
+- **Implicitly `Copy`:** primitive scalars & SIMD vectors (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Vec2`, `Vec3`, `Vec4`, `Bool`, `Char`, `Unit`), typed runtime-tagged heap handles (`ArenaId a`, `SlotId a`, `CompactSlotId a`, `GcId a`), fieldless enums, non-linear single-constructor single-field `data` wrapping a `Copy` type (e.g., `NodeId`), read-only borrows (`&'a T`), and zero-copy slices (`Slice 'a a`, `StrSlice 'a`).
+- **Explicit `copy` required:** all `record` types (including all-scalar records like `Point` — no `deriving (Copy)` in v1), multi-field/multi-constructor ADTs, `Box a`, and heap-owning built-ins (`String`, `Array`). Allocations and bulk struct copies are never hidden behind implicit copies.
 
 ### 4.4 Arenas & Pay-as-You-Go Heaps (No Global GC / RC)
-- No compiler-wide Perceus runtime, no global tracing GC, and no `Rc` in v1. The compiler core remains strictly affine + `&'a T` + `linear`, while specialized graphs, dynamic pools, and cyclic structures use three isolated pay-as-you-go container heaps whose handles are implicitly `Copy`, support `Eq`, and carry runtime arena-identity tags (and generation counters for `SlotId`) so wrong-arena or stale handles can never silently read the wrong slot:
+- No compiler-wide Perceus runtime, no global tracing GC, and no `Rc` in v1. The compiler core remains strictly affine + `&'a T` + `linear`, while specialized graphs, dynamic pools, and cyclic structures use three isolated pay-as-you-go container heaps whose handles are implicitly `Copy`, support `Eq`/`Ord`/`Hash`, and carry runtime container-identity (`uid`) and generation (`gen`) tags so wrong-container or stale handles can never silently read the wrong slot:
+- **Compiler-managed bit-packed handle layout & overflow safety *(Stage 5)*:** all bit packing stays internal to the compiler/runtime (handles remain abstract/opaque), with a **FIFO freelist** to spread slot churn evenly and zero silent wraparound anywhere:
+  - **`ArenaId a` & `GcId a` → 8 bytes (`u64`):** `[32-bit uid | 32-bit idx]` (4.29B arenas/compactions, 4.29B items; traps immediately if `uid` or `idx` cap is exceeded).
+  - **`SlotMap a` / `SlotId a` (default) → 16 bytes (`{ u64 uid, u32 gen, u32 idx }`):** unlimited map creations, 4.29B slots, 4.29B generations/slot, zero bit-shifting, 4B `gens` metadata per slot.
+  - **`CompactSlotMap a` / `CompactSlotId a` (opt-in for hot 8-byte ECS tables) → 8 bytes (`u64`):** `[16-bit uid (65,535 maps) | 24-bit gen (16.7M reuses/slot) | 24-bit idx (16.7M slots)]`.
+  - **Generation overflow policy:** when a slot reaches `gen == GEN_MAX` on `remove`, the value is moved out/dropped normally and that single slot index is **retired** (never pushed back to the freelist; backing storage frees when the `SlotMap` is dropped/drained), avoiding both silent ABA wraparound and unexpected crashes. `uid`/`idx` exhaustion traps immediately.
   - **`Arena a` / `ArenaId a`** *(bump-allocated immutable arena with runtime UID verification)*:
     - `Arena.new : Unit -> Arena a`
     - `Arena.alloc : Arena a -> a -> (Arena a, ArenaId a)`
@@ -188,7 +217,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - Every control-flow path (including all `case` arms and guard branches) must consume each live linear value **exactly once** via a discharging operation (`File.close`, `Channel.closeSender` / `Channel.closeReceiver`, `Oneshot.send` / `Oneshot.recv`, `ReqChannel.closeSender` / `ReqChannel.closeReceiver`, `Tx.commit` / `Tx.rollback`, or returning it to the caller).
 
 ### 4.6 Layered Parallelism & Structured Concurrency
-- **Layers 1 & 2 (`core` & `pure`) — Deterministic Scoped Fork-Join:**
+- **Layers 1 & 2 (`core` & `format`) — Deterministic Scoped Fork-Join:**
   - `Par.join : (Unit -> a) -> (Unit -> b) -> (a, b)`
   - `Par.map : &'a Array a -> (&'a a -> b) -> Array b`
   - Read-only `&'a T` borrows are shared across worker threads with zero `Arc` and zero data races (runtime allocation/FD/sync counters in `runtime/xylem_rt.c` are C11 `_Atomic`). Both operations have purely sequential functional semantics in `Eval` and `HolExport` (`core` modules verify `Par.join` trap-freedom directly in HOL/Isar).
@@ -223,36 +252,39 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 
 ### 5.1 Compiler-Enforced Module Layers
 
+Layers 1 (`core`) and 2 (`format`, renamed from `pure` in Stage 8) share the **exact same pure, total executable language**; the distinction is the **audit surface**:
+
 | Layer | Header | Allowed Imports | Purity / Totality | Runtime Traps | Linear IO / `partial` | `foreign` FFI | Verification / Audit |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. `core`** | `core module` | `core` | Pure, total | **Forbidden** (upgraded to HOL VCs) | No | No | Separate Isar-HOL proofs (behavioral + trap-freedom) |
-| **2. `pure`** | `pure module` | `core`, `pure` | Pure, total | Allowed (immediate trap) | No | No | Optional lightweight Isar-HOL safety proofs + code review + differential/snapshot tests |
-| **3. `shell`** | `shell module` | `core`, `pure`, `shell`, `ffi` | Effectful via linear tokens; `partial` allowed | Allowed (immediate trap) | Yes | No | Line-by-line IO/TOCTOU/domain-leak audit |
+| **1. `core`** | `core module` | `core` | Pure, total | Loud trap at runtime; opt-in HOL trap VCs (`check_no_traps`) | No | No | Separate Isar-HOL behavioral theorems + opt-in trap-freedom proofs |
+| **2. `format`** | `format module` *(currently `pure` until Stage 8)* | `core`, `format` | Pure, total | Loud trap at runtime | No | No | Tautological/presentation logic: code review + snapshot/diff tests + optional lightweight proofs |
+| **3. `shell`** | `shell module` | `core`, `format`, `shell`, `ffi` | Effectful via linear tokens; `partial` allowed | Loud trap at runtime | Yes | No | Line-by-line IO/TOCTOU/domain-leak audit |
 | **4. `ffi`** | `ffi module` | *(none — strict leaf)* | Unsafe C/OS boundary | Trapping / validated at boundary | No | **Yes** | Adversarial line-by-line audit + sanitizers + diff tests |
 
 - Cycles in the module import graph are rejected at compile time.
 - **FFI boundary contract (`ffi` layer):**
-  - Only primitive C-safe types (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Bool`, `Char`, `Float`, `Float32`, and `&String`) cross `foreign` declarations; returned `Float`/`Float32` values are checked finite and returned `Char` values are checked as valid Unicode scalars at the boundary.
-  - External bytes decoded into `String` (including `File.readAll` and `Console.readLine : Console -> (Console, Result Int String)`, where `Err 0` signals clean EOF, `Err errno > 0` signals OS I/O error, and `Err -(bad + 1) < 0` reports the invalid UTF-8 byte offset) are validated as strict RFC 3629 UTF-8 and return `Result` on malformed input — never silently substituting `U+FFFD`.
+  - Only primitive C-safe types (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Bool`, `Char`, `Float`, `Float32`, flat C-layout all-primitive `record`s, `&String`), plus **(Stage 6)** symmetric zero-copy decoupled buffer views, cross `foreign` declarations. Returned `Float`/`Float32` values are checked finite and returned `Char` values are checked as valid Unicode scalars at the boundary.
+  - **Symmetric decoupled FFI buffer views *(Stage 6)*:** `&Array T`, `Slice 'a T`, `StrSlice 'a` (read-only Xylem → C) and uniquely owned affine `Array T` (zero-copy in-place C → Xylem fill, returning ownership to Xylem) lower to a **2-field C struct** `typedef struct { [const] T *ptr; int64_t len; } XyView;` (`{ ptr, i64 }` — never exposing internal `XyArray *`, preserving 1-to-1 parameter counts, passing in 2 registers on x86-64/ARM64). Empty arrays substitute a non-null aligned static dummy pointer when `len == 0` so C11 `memcpy`/`memcmp` never hits `NULL` UB; owned `Array Float`/`Array Float32` buffers returned from C are validated finite across all elements.
+  - External bytes decoded into `String` (including `File.readAll` and `Console.readLine`) are validated as strict RFC 3629 UTF-8 and return `Result` on malformed input — never silently substituting `U+FFFD`. *(Currently `Result Int String` with `Err 0` = EOF, `Err errno > 0` = OS error, `Err -(bad+1) < 0` = invalid UTF-8 offset; Stage 8 upgrades this to structured `Result IoError String` with `data IoError = Eof | InvalidUtf8 Int | NotFound | PermissionDenied | OsError Int`.)*
 
 ### 5.2 Totality (Layers 1 & 2)
-- Every recursive function in `core` and `pure` must terminate:
+- Every recursive function in `core` and `format` must terminate:
   - Direct structural recursion on a strictly smaller ADT subterm is accepted automatically.
   - Non-structural recursion (and mutual recursion) requires an explicit well-founded `decreases` measure.
 - Functions marked `partial` bypass totality checking and are legal only in `shell`.
 
-### 5.3 Trap Catalog & Layer 1 Verification Conditions
+### 5.3 Trap Catalog & Opt-In Verification Conditions
 The following operations **never** produce undefined behavior or silent sentinel values:
 1. Signed/unsigned integer overflow or underflow (`+`, `-`, `*`, signed unary `-`, `Int.min / -1`, `Int.min % -1`, `Int32.min / -1`, `Int32.min % -1`)
 2. Integer division or modulo by zero
-3. Invalid bit shifts (negative or `>= bitWidth`)
-4. Out-of-bounds `Array` / slice indexing or invalid/stale/wrong-arena handle access (`Arena.get`, `SecondaryMap.set`, `GcArena.get`, `GcArena.set`)
+3. Invalid bit shifts or rotates (`n < 0 || n >= bitWidth` — `.invalidShift`)
+4. Out-of-bounds `Array` / `Slice` / `StrSlice` indexing, non-UTF-8 string slice boundaries, or invalid/stale/wrong-container handle access (`Arena.get`, `SecondaryMap.set`, `GcArena.get`, `GcArena.set`)
 5. `Float`, `Float32`, or `Vec2`/`Vec3`/`Vec4` operations producing `NaN` or `±Inf`
-6. Failed explicit assertions (`assert : Bool -> Unit` — traps `.assertionFailed` in Layers 2 & 3; emits a mandatory `[assertion]` HOL VC in Layer 1 `core`)
+6. Failed explicit assertions (`assert : Bool -> Unit` — traps `.assertionFailed`)
 7. Stack or heap exhaustion *(runtime-only resource limit)*
 
-- **In `pure` and `shell` (Layers 2 & 3):** conditions 1–6 trap immediately at runtime (abort cleanly).
-- **In `core` (Layer 1):** conditions 1–6 automatically emit formal proof obligations (VCs) that must be discharged against function preconditions in the module's HOL spec file. There is no escape hatch in `core` — unproved pure functions that may trap belong in `pure`.
+- **Runtime safety everywhere:** conditions 1–6 always trap immediately and cleanly at runtime (defensive trap checks stay enabled in compiled binaries).
+- **Opt-in formal trap-freedom proofs *(Stage 8)*:** in `.hol` proof files, authors choose which behavioral `theorem`s to prove across `core` (and optionally `format`), and opt critical functions or modules into automatic trap-freedom VC generation via explicit proof directives (`check_no_traps <fn>` / `check_no_traps_module`). *(Until Stage 8 lands, Layer 1 `core` currently emits trap VCs automatically on every `core` function.)*
 
 ---
 
@@ -312,15 +344,22 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
 
 ---
 
-## 7. Formal Verification (Layer 1 HOL & Isar)
+## 7. Formal Verification (HOL & Isar), Project Workflow, & CLI
 
-- **Separate proof files:** Layer 1 (`core`) specifications and proofs live in sibling Isar-style HOL files alongside `core` modules (mandatory trap-freedom VCs + behavioral proofs). Layer 2 (`pure`) modules may optionally have sibling proof files for lightweight structural/safety theorems (no mandatory trap-freedom VCs). Executable Xylem stays strictly Hindley–Milner.
+- **Separate proof files:** Specifications and proofs live in sibling Isar-style `.hol` files beside `core` (and optionally `format`) modules. Executable Xylem stays strictly Hindley–Milner.
 - **Built-in LCF-style HOL kernel:** implemented directly in Lean 4 (no external Isabelle bridge) so HOL semantics match Xylem natively:
   - Exact bounded `Int` with explicit trap preconditions (no silent `1 div 0 = 0`).
   - Finite-only `Float` axioms matching runtime finiteness checks.
   - Native valid-UTF-8 `String` model (no `char list` mismatch).
-- **Proof obligations:** every `core` function exports its pure functional translation (with lifetimes erased) plus automatic VCs for every potentially trapping operation and `decreases` termination measure.
-- **Automation roadmap:** manual/structured Isar proofs in Milestone 4; Sledgehammer-style SMT/ATP proof search and reconstruction as a post-v1 milestone.
+- **Modular multi-module composition & workflow *(Stage 8)*:**
+  - **Decoupled fast builds + verification gate:** `xylem build` / `xylem run` stay fast for iteration (keeping all defensive runtime traps enabled), while `xylem verify` and `xylem build --verify` enforce all `.hol` proofs for CI and releases.
+  - **Bottom-up Verified Interfaces:** `xylem verify` checks modules in topological DAG order, exporting proved `theorem`s, `requires` preconditions, and exposed definitions across module boundaries while respecting opaque exports.
+  - **Strict `requires` enforcement:** any call to a `requires`-guarded function must prove its precondition in HOL; unverified `format`/`shell` callers may only call precondition-free `core` entry points (enforced by `xylem verify`).
+  - **Opt-in trap VCs:** `check_no_traps <fn>` / `check_no_traps_module` enables automatic trap-freedom VCs on selected functions/modules; otherwise authors choose which behavioral theorems to prove.
+- **Project workflow & tooling:**
+  - **Core workflow *(Stage 7)*:** minimal `xylem.toml` project manifest, automatic `import Foo.Bar` → `src/Foo/Bar.xy` and built-in `std/` resolution, and `xylem test` (discovering and running `test_*` functions).
+  - **Post-stabilization tooling *(Stage 9)*:** canonical Elm-style `xylem fmt` formatter and a basic LSP (`diagnostics`, hover types, go-to-definition).
+- **Automation roadmap:** manual/structured Isar proofs in v1; Sledgehammer-style SMT/ATP proof search and reconstruction as a post-v1 milestone.
 
 ---
 
@@ -357,6 +396,25 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
 - **Staged Roadmap (Post-Milestone 5):**
   - **Stage 1 (Implemented — v1 Type Inference & Strict Contracts):** Global HM principal inference across all layers (including `core` and public exports, automatic `Eq` and `Affine`/`Linear` inference on unannotated functions, plus bidirectional lambda parameter type propagation), explicit `Eq a =>` / `(Eq a, Eq b) =>` built-in constraint syntax on written signatures, and strict written-signature checking with zero hidden inferred constraints.
   - **Stage 2 (Implemented — Pay-as-You-Go Container Heaps & Handle Safety):** Runtime-UID-tagged `Arena a` / `ArenaId a` (`.invalidHandle` trap on `Arena.get`, `Maybe` on `Arena.tryGet`), linear-capable generational `SlotMap (linear a)` / opaque `SlotId (linear a)` (with `SlotId.compare`, `deriving (Ord)`, `SlotMap.drain` for linear resource pools, ABA-safe generational `SecondaryMap (linear a) b` side tables, and verified `Eval` freelist `Nodup` + unoccupied-slot invariants and `DropReuse` preservation), and localized `GcArena a` / `GcId a` (explicit-root Cheney BFS copying compaction with zero LLVM stack maps or compiler taint, proven under `Eval` and `DropReuse` semantic preservation & heap-balance theorems). Optional stdlib immutable `Rc a` remains deferred unless real workloads demand it.
-  - **Stage 3 (Implemented — Layered Parallelism & Structured Concurrency):**
+  - **Stage 3 (Implemented — Layered Parallelism, Structured Concurrency, `!token`, & Odin/Zig Numerics/SIMD):**
     - Layers 1 & 2 (`core`/`pure`): deterministic scoped fork-join (`Par.join`, `Par.map`) sharing read-only `&'a T` across worker threads with zero `Arc`, atomic runtime alloc/FD/sync counters in `runtime/xylem_rt.c`, and unchanged sequential `Eval`/`HolExport` semantics (verified end-to-end in HOL/Isar and Lean `DropReuse` proofs).
-    - Layer 3 (`shell`): structured concurrency (`Task.scope`, `Task.spawn` with compile-time scoped borrow barrier) + split linear channels (`Channel`, `Oneshot`, `ReqChannel`) with **zero `async`/`await` function coloring**, single-owner actors as a library pattern on top of pthreads (with optional future stackful green threads (`kqueue`/`epoll`) under the same API), and zero alloc/sync leaks verified under `-O3`, `ASan+UBSan`, and `XYLEM_CHECK_LEAKS=1`.
+    - Layer 3 (`shell`): structured concurrency (`Task.scope`, `Task.spawn` with compile-time scoped borrow barrier) + split linear channels (`Channel`, `Oneshot`, `ReqChannel`) with **zero `async`/`await` function coloring**, `Console.readLine`, and `!token` linear/state threading sugar.
+    - Numerics & SIMD: `assert`, named integer bounds (`*.min`/`*.max`), fixed-width `Int32`/`UInt32`/`UInt64` + wrapping/bitwise ops, `Float`/`Float32` trig & math, SIMD `Vec2`/`Vec3`/`Vec4`, and Odin/Zig built-in primitive/vector operators with zero user-defined overloading and zero numeric defaulting.
+  - **Stage 4 (Locked — Pending Implementation: Bit Shifts & Typed Numeric Literal Suffixes):**
+    - `shl`, `lshr`, `ashr` (`Int`/`Int32`), `rotl`, `rotr` (`T -> Int -> T`, trapping `.invalidShift` + HOL VC), plus total `countOnes`, `leadingZeros`, `trailingZeros`.
+    - Compile-time range-checked typed literal suffixes (`42i32`, `10u32`, `0xFFu64`, `255u8`, `1.5f32`).
+  - **Stage 5 (Locked — Pending Implementation: Unboxed-by-Default Layout, `Box a`, & Bit-Packed Handles):**
+    - Unboxed inline layout for all `tuple`s, `record`s, and non-recursive `data` types (flat primitive records directly C-layout compatible); explicit `Box a` for recursive heap types.
+    - Bit-packed 8B `ArenaId`/`GcId` (`32/32`), 16B `SlotId` (`u64/u32/u32`), opt-in 8B `CompactSlotMap`/`CompactSlotId` (`16/24/24`), FIFO freelist, and deterministic slot retirement on generation overflow.
+  - **Stage 6 (Locked — Pending Implementation: Zero-Copy Slices, Higher-Ranked `forall 'a.`, & Decoupled FFI Views):**
+    - Built-in `Copy` `Slice 'a a` and `StrSlice 'a` (`{ ptr, len }`, inclusive `start` / exclusive `end`, explicit conversions, `try*` + trapping/`core`-VC variants).
+    - Higher-ranked `forall 'a.` on function types + uniform lifetime elision on `Slice`/`StrSlice`.
+    - Symmetric decoupled 2-field C struct (`{ ptr, len }`) FFI views for read-only `&Array T`/`Slice`/`StrSlice` and zero-copy owned affine `Array T` fill (with non-null empty dummy ptr and float finiteness validation).
+  - **Stage 7 (Locked — Pending Implementation: `Ord`/`Hash`, Unified `compare`, `Debug`, & Project/Stdlib Workflow):**
+    - Built-in `Ord` and `Hash` constraints (`Ord.compare : Ord a => &a -> &a -> Ordering`, unified `&T -> &T -> Ordering` across all `T.compare`, `Hash.hash : Hash a => &a -> UInt64`), `deriving (Debug)`, minimal `xylem.toml` + `src/`/`std/` resolution + `xylem test`, and `.xy` stdlib `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `Array.sort`, and `By` escape hatches.
+  - **Stage 8 (Locked — Pending Implementation: Layer 2 `format` Rename, Modular Verification, & Error Ergonomics):**
+    - Rename Layer 2 `pure` → `format`, make trap VCs opt-in (`check_no_traps`), add `xylem build --verify` + bottom-up Verified Interfaces + strict `requires` boundary checking.
+    - Prefix `try` (for `Result` and `Maybe`), lexical `defer`/`errdefer` in `shell`, and structured `IoError` ADT.
+  - **Stage 9 (Locked — Pending Implementation: CompCert-Level Proof Pass & Post-Stabilization Tooling):**
+    - Close remaining end-to-end Lean 4 proofs once the language surface stabilizes (`Ownership` region-flow lifetime soundness, `HolExport` VC + Verified Interface soundness, `TypeCheck` HM soundness, `Lower` semantic preservation).
+    - Canonical `xylem fmt` formatter and LSP (`diagnostics`, hover types, go-to-definition). *(Observationally-pure local `var` + bounded `for` loops remain deferred unless real programs demonstrate a need.)*

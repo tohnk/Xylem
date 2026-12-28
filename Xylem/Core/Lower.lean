@@ -426,7 +426,7 @@ def ensureBorrowed (a : Atom) (st : MonoState) :
 /-- Synthesize a Core IR equality expression between `lhs` and `rhs` of concrete type `ty`.
     Non-scalar helpers take `(Ty.borrow ty, Ty.borrow ty)` and are marked `isCompilerGenerated := true`
     so comparing values never moves or double-drops them. -/
-private def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
+def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     (ty : Ty) (lhs rhs : Atom) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   match fuel with
   | 0 => throw { span := sp, message := "structural Eq synthesis depth exceeded" }
@@ -717,7 +717,7 @@ private def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       return (wL (wR (.callDirect eqFnName [bL, bR] .bool)), st2)
 
 /-- Synthesize a Core IR `compare` expression returning `Ordering` (`LT=0, EQ=1, GT=2`). -/
-private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
+def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     (ty : Ty) (lhs rhs : Atom) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   match fuel with
   | 0 => throw { span := sp, message := "Ord compare synthesis depth exceeded" }
@@ -1023,7 +1023,7 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
 private def fnvOffsetU64 : Nat := 14695981039346656037
 
 /-- Synthesize a deterministic Core IR `Hash.hash` expression returning `UInt64`. -/
-private def synthesizeHashExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
+def synthesizeHashExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     (ty : Ty) (arg : Atom) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   match fuel with
   | 0 => throw { span := sp, message := "Hash synthesis depth exceeded" }
@@ -1299,7 +1299,7 @@ private def concatDebugExprs (exprs : List CoreExpr) (st : MonoState) : CoreExpr
     (wrap (.atom (.var finalVar .string)), stEnd)
 
 /-- Synthesize a Core IR `Debug` string expression (`&T -> String`) for `deriving (Debug)`. -/
-private def synthesizeDebugExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
+def synthesizeDebugExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     (ty : Ty) (arg : Atom) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
   match fuel with
   | 0 => throw { span := sp, message := "Debug synthesis depth exceeded" }

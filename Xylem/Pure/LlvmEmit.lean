@@ -302,8 +302,12 @@ private def lookupStrGlobal (s : String) : StrTable -> Except String (String × 
 
 private def renderAtom (vmap : VarMap) : Atom -> Except String String
   | .intLit n => .ok (toString n)
+  | .int32Lit n => .ok (toString n)
+  | .uint32Lit n => .ok (toString n)
+  | .uint64Lit n => .ok (toString n)
   | .byteLit n => .ok (toString n)
   | .floatLit f => .ok (formatLlvmDouble f)
+  | .float32Lit f => .ok (formatLlvmDouble f.toFloat)
   | .boolLit true => .ok "true"
   | .boolLit false => .ok "false"
   | .charLit c => .ok (toString c.toNat)
@@ -823,6 +827,30 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (re
     let tyStr := intWidthLlvm w
     let (r, st) := freshReg "bnot" st
     .ok (r, emitLine s!"  {r} = xor {tyStr} {aStr}, -1" st)
+  | .intCountOnes w =>
+    let tyStr := intWidthLlvm w
+    let (raw, st) := freshReg "popcnt" st
+    let st := emitLine s!"  {raw} = call {tyStr} @llvm.ctpop.{tyStr}({tyStr} {aStr})" st
+    if tyStr == "i64" then .ok (raw, st)
+    else
+      let (ext, st) := freshReg "popext" st
+      .ok (ext, emitLine s!"  {ext} = zext {tyStr} {raw} to i64" st)
+  | .intLeadingZeros w =>
+    let tyStr := intWidthLlvm w
+    let (raw, st) := freshReg "ctlz" st
+    let st := emitLine s!"  {raw} = call {tyStr} @llvm.ctlz.{tyStr}({tyStr} {aStr}, i1 false)" st
+    if tyStr == "i64" then .ok (raw, st)
+    else
+      let (ext, st) := freshReg "lzext" st
+      .ok (ext, emitLine s!"  {ext} = zext {tyStr} {raw} to i64" st)
+  | .intTrailingZeros w =>
+    let tyStr := intWidthLlvm w
+    let (raw, st) := freshReg "cttz" st
+    let st := emitLine s!"  {raw} = call {tyStr} @llvm.cttz.{tyStr}({tyStr} {aStr}, i1 false)" st
+    if tyStr == "i64" then .ok (raw, st)
+    else
+      let (ext, st) := freshReg "tzext" st
+      .ok (ext, emitLine s!"  {ext} = zext {tyStr} {raw} to i64" st)
   | .int32Neg =>
     .ok (emitOverflowBin "llvm.ssub.with.overflow.i32" "i32" "@.str.trap.ovf" "0" aStr st)
   | .int32FromInt => do
@@ -1579,6 +1607,35 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
   | .intBitXor w =>
     let (r, st) := freshReg "bxor" st
     .ok (r, emitLine s!"  {r} = xor {intWidthLlvm w} {lhs}, {rhs}" st)
+  | .intShl w | .intLshr w | .intAshr w | .intRotl w | .intRotr w =>
+    let tyStr := intWidthLlvm w
+    let bw := w.bitWidth
+    let (negR, st) := freshReg "shneg" st
+    let (hiR, st) := freshReg "shhi" st
+    let (badR, st) := freshReg "shbad" st
+    let (trapLbl, st) := freshLbl "trap_shift" st
+    let (okLbl, st) := freshLbl "sh_ok" st
+    let st := emitLine s!"  {negR} = icmp slt i64 {rhs}, 0" st
+    let st := emitLine s!"  {hiR} = icmp sge i64 {rhs}, {bw}" st
+    let st := emitLine s!"  {badR} = or i1 {negR}, {hiR}" st
+    let st := emitLine s!"  br i1 {badR}, label %{trapLbl}, label %{okLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.shift" st
+    let st := emitLabel okLbl st
+    let (cntStr, st) :=
+      if tyStr == "i64" then (rhs, st)
+      else
+        let (tr, s1) := freshReg "shcnt" st
+        (tr, emitLine s!"  {tr} = trunc i64 {rhs} to {tyStr}" s1)
+    let (resR, st) := freshReg "shres" st
+    let st :=
+      match op with
+      | .intShl _ => emitLine s!"  {resR} = shl {tyStr} {lhs}, {cntStr}" st
+      | .intLshr _ => emitLine s!"  {resR} = lshr {tyStr} {lhs}, {cntStr}" st
+      | .intAshr _ => emitLine s!"  {resR} = ashr {tyStr} {lhs}, {cntStr}" st
+      | .intRotl _ => emitLine s!"  {resR} = call {tyStr} @llvm.fshl.{tyStr}({tyStr} {lhs}, {tyStr} {lhs}, {tyStr} {cntStr})" st
+      | _ => emitLine s!"  {resR} = call {tyStr} @llvm.fshr.{tyStr}({tyStr} {lhs}, {tyStr} {lhs}, {tyStr} {cntStr})" st
+    .ok (resR, st)
   | .vecAdd dim =>
     let vty := vecLlvmTy dim
     let (r, st) := freshReg "vadd" st
@@ -1919,6 +1976,7 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
 private def trapGlobalFor : TrapReason -> String
   | .intOverflow => "@.str.trap.ovf"
   | .divByZero => "@.str.trap.div0"
+  | .invalidShift => "@.str.trap.shift"
   | .nonFiniteFloat => "@.str.trap.nan"
   | .byteOverflow => "@.str.trap.bovf"
   | .indexOutOfBounds => "@.str.trap.oob"
@@ -3720,6 +3778,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
     [ s!"; Xylem compiled module: {prog.moduleName} (layer: {prog.layer.name})"
     , "@.str.trap.ovf = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\""
     , "@.str.trap.div0 = private unnamed_addr constant [17 x i8] c\"division by zero\\00\""
+    , "@.str.trap.shift = private unnamed_addr constant [21 x i8] c\"invalid shift amount\\00\""
     , "@.str.trap.nan = private unnamed_addr constant [17 x i8] c\"non-finite float\\00\""
     , "@.str.trap.bovf = private unnamed_addr constant [14 x i8] c\"byte overflow\\00\""
     , "@.str.trap.oob = private unnamed_addr constant [20 x i8] c\"index out of bounds\\00\""
@@ -3877,6 +3936,21 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare double @llvm.sqrt.f64(double)"
        , "declare float @llvm.fabs.f32(float)"
        , "declare float @llvm.sqrt.f32(float)"
+       , "declare i64 @llvm.fshl.i64(i64, i64, i64)"
+       , "declare i32 @llvm.fshl.i32(i32, i32, i32)"
+       , "declare i8 @llvm.fshl.i8(i8, i8, i8)"
+       , "declare i64 @llvm.fshr.i64(i64, i64, i64)"
+       , "declare i32 @llvm.fshr.i32(i32, i32, i32)"
+       , "declare i8 @llvm.fshr.i8(i8, i8, i8)"
+       , "declare i64 @llvm.ctpop.i64(i64)"
+       , "declare i32 @llvm.ctpop.i32(i32)"
+       , "declare i8 @llvm.ctpop.i8(i8)"
+       , "declare i64 @llvm.ctlz.i64(i64, i1)"
+       , "declare i32 @llvm.ctlz.i32(i32, i1)"
+       , "declare i8 @llvm.ctlz.i8(i8, i1)"
+       , "declare i64 @llvm.cttz.i64(i64, i1)"
+       , "declare i32 @llvm.cttz.i32(i32, i1)"
+       , "declare i8 @llvm.cttz.i8(i8, i1)"
        ]
     ++ foreignDeclLines
     ++ [""]

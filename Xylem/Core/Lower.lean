@@ -814,7 +814,8 @@ private def freeVarsAtom (bound : List String) (acc : List (String × Ty)) : Ato
   | .var name ty =>
     if bound.contains name || acc.any (fun (n, _) => n == name) then acc
     else acc ++ [(name, ty)]
-  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => acc
+  | .intLit _ | .int32Lit _ | .uint32Lit _ | .uint64Lit _ | .byteLit _
+  | .floatLit _ | .float32Lit _ | .boolLit _ | .charLit _ | .unitLit => acc
 
 private def freeVarsCore (fuel : Nat) (sp : Span) (bound : List String)
     (acc : List (String × Ty)) (e : CoreExpr) : Except LowerError (List (String × Ty)) :=
@@ -888,6 +889,30 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .intBitNot w =>
     match args with | [a] => return (.unary (.intBitNot w) a retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for bitNot" }
+  | .intShl w =>
+    match args with | [a, b] => return (.binary (.intShl w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for shl" }
+  | .intLshr w =>
+    match args with | [a, b] => return (.binary (.intLshr w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for lshr" }
+  | .intAshr w =>
+    match args with | [a, b] => return (.binary (.intAshr w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for ashr" }
+  | .intRotl w =>
+    match args with | [a, b] => return (.binary (.intRotl w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for rotl" }
+  | .intRotr w =>
+    match args with | [a, b] => return (.binary (.intRotr w) a b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for rotr" }
+  | .intCountOnes w =>
+    match args with | [a] => return (.unary (.intCountOnes w) a .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for countOnes" }
+  | .intLeadingZeros w =>
+    match args with | [a] => return (.unary (.intLeadingZeros w) a .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for leadingZeros" }
+  | .intTrailingZeros w =>
+    match args with | [a] => return (.unary (.intTrailingZeros w) a .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for trailingZeros" }
   | .int32FromInt =>
     match args with | [a] => return (.unary .int32FromInt a retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Int32.fromInt" }
@@ -1376,7 +1401,7 @@ def peelLets (pf : Nat) (ce : CoreExpr) : (CoreExpr -> CoreExpr) × CoreExpr :=
 
 /-- True iff `p` destructures a container (tuple, record, or constructor) rather than binding/ignoring a leaf. -/
 private def patIsContainer : TPat -> Bool
-  | .wild _ _ | .var _ _ _ | .unitLit _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ => false
+  | .wild _ _ | .var _ _ _ | .unitLit _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ => false
   | .tuple _ _ _ | .ctor _ _ _ _ _ _ | .record _ _ _ _ _ _ => true
 
 /-- True iff `p` contains at least one refutable literal or constructor test (used to skip
@@ -1388,7 +1413,7 @@ private def patNeedsTest (fuel : Nat) (pctx : ProgramCtx) : TPat -> Bool
     | fuel' + 1 =>
       match p with
       | .wild _ _ | .var _ _ _ | .unitLit _ => false
-      | .boolLit _ _ | .intLit _ _ | .charLit _ _ => true
+      | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ => true
       | .tuple elems _ _ => elems.any (patNeedsTest fuel' pctx)
       | .record _ _ fields _ _ _ => fields.any (fun (_, _, fp) => patNeedsTest fuel' pctx fp)
       | .ctor _ tname _ args _ _ =>
@@ -1427,7 +1452,7 @@ private def bindIrrefutablePat (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
               { commit with drops := commit.drops ++ [(sc, scUnwrapped)] }
             else commit
           walk f' rest nextCommit curEnv curSt
-        | .unitLit _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ =>
+        | .unitLit _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ =>
           walk f' rest commit curEnv curSt
         | .var orig pty sp =>
           let (cty, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap sp pty curSt
@@ -1609,6 +1634,18 @@ private def testPatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
       | .intLit n _ =>
         let (matched, st1) <- testPatList fuel' pctx fnSubst tyMap rest resTy onMatch onFail st
         return (.caseInt scrut [(n, matched)] onFail resTy, st1)
+      | .fixedIntLit w n _ =>
+        let (matched, st1) <- testPatList fuel' pctx fnSubst tyMap rest resTy onMatch onFail st
+        let (cmpV, st2) := freshName "_fi" st1
+        let litAtom : Atom :=
+          match w with
+          | .i64 => .intLit n
+          | .i32 => .int32Lit n
+          | .u32 => .uint32Lit n.toNat
+          | .u64 => .uint64Lit n.toNat
+          | .u8 => .byteLit n.toNat
+        return (.letVal cmpV .bool (.binary (.fixedEq w) scrut litAtom .bool)
+          (.caseBool (.var cmpV .bool) matched onFail resTy), st2)
       | .charLit c _ =>
         let (matched, st1) <- testPatList fuel' pctx fnSubst tyMap rest resTy onMatch onFail st
         let (cmpV, st2) := freshName "_ch" st1
@@ -1909,7 +1946,12 @@ mutual
 
       match e with
       | .intLit n _ => return (.atom (.intLit n), st)
+      | .int32Lit n _ => return (.atom (.int32Lit n), st)
+      | .uint32Lit n _ => return (.atom (.uint32Lit n), st)
+      | .uint64Lit n _ => return (.atom (.uint64Lit n), st)
+      | .byteLit n _ => return (.atom (.byteLit n), st)
       | .floatLit f _ => return (.atom (.floatLit f), st)
+      | .float32Lit f _ => return (.atom (.float32Lit f), st)
       | .boolLit b _ => return (.atom (.boolLit b), st)
       | .charLit c _ => return (.atom (.charLit c), st)
       | .stringLit s _ => return (.stringLit s, st)

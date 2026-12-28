@@ -1,4 +1,5 @@
 import Xylem.Core.Span
+import Xylem.Core.Int64
 
 namespace Xylem.Core
 
@@ -40,7 +41,9 @@ inductive TokKind where
   | upperIdent (name : String)
   | lifetime (name : String) -- `'a`, `'b`
   | intLit (val : Nat)
+  | fixedIntLit (val : Nat) (width : IntWidth)
   | floatLit (raw : String) (val : Float)
+  | float32Lit (raw : String) (val : Float32)
   | charLit (val : Char)
   | stringLit (val : String)
   | wildcard
@@ -114,7 +117,9 @@ def TokKind.describe : TokKind -> String
   | .upperIdent s => s!"type/constructor `{s}`"
   | .lifetime s => s!"lifetime `'{s}`"
   | .intLit n => s!"integer `{n}`"
+  | .fixedIntLit n w => s!"integer `{n}{w.suffix}`"
   | .floatLit raw _ => s!"float `{raw}`"
+  | .float32Lit raw _ => s!"float32 `{raw}`"
   | .charLit c => s!"char `'{c}'`"
   | .stringLit _ => "string literal"
   | .wildcard => "`_`"
@@ -314,18 +319,60 @@ private def takeFracDigits (p0 : Pos) (cs : List Char) (p : Pos) (acc : List Nat
       .ok (acc.reverse, chars, cs, p)
   | [] => .ok (acc.reverse, chars, [], p)
 
-private def checkNumWordBoundary (p0 pEnd : Pos) (rest : List Char) (hasDot : Bool) :
-    Except LexError Unit :=
+private def parseFloatSuffix (p0 pEnd : Pos) (raw : String) (f : Float) (rest : List Char) :
+    Except LexError (TokKind × List Char × Pos) :=
   match rest with
-  | c :: _ =>
+  | c :: r =>
     if isIdentCont c then
-      if !hasDot && (c == 'e' || c == 'E') then
+      let (suf, rFinal, pFinal) := takeIdent r (advancePos pEnd c) [c]
+      if suf == "f32" then
+        let f32 := f.toFloat32
+        if f.isNaN || f.isInf || f32.isNaN || f32.isInf then
+          .error { span := { startPos := p0, endPos := pFinal }, message := s!"float32 literal `{raw}f32` is not finite" }
+        else
+          .ok (.float32Lit (raw ++ "f32") f32, rFinal, pFinal)
+      else
+        .error { span := { startPos := p0, endPos := pFinal }, message := s!"unknown numeric literal suffix `{suf}` on float literal `{raw}{suf}` (valid float suffix: `f32`)" }
+    else
+      if f.isNaN || f.isInf then
+        .error { span := { startPos := p0, endPos := pEnd }, message := s!"float literal `{raw}` is not finite" }
+      else
+        .ok (.floatLit raw f, rest, pEnd)
+  | [] =>
+    if f.isNaN || f.isInf then
+      .error { span := { startPos := p0, endPos := pEnd }, message := s!"float literal `{raw}` is not finite" }
+    else
+      .ok (.floatLit raw f, [], pEnd)
+
+private def parseIntSuffix (p0 pEnd : Pos) (val : Nat) (allowFloat32 : Bool) (rest : List Char) :
+    Except LexError (TokKind × List Char × Pos) :=
+  match rest with
+  | c :: r =>
+    if isIdentCont c then
+      if allowFloat32 && (c == 'e' || c == 'E') then
         .error { span := { startPos := p0, endPos := advancePos pEnd c }, message := "float literals with an exponent require a decimal fractional part (e.g. `1.0e2`)" }
       else
-        .error { span := { startPos := p0, endPos := advancePos pEnd c }, message := s!"invalid trailing character `{c}` in numeric literal" }
+        let (suf, rFinal, pFinal) := takeIdent r (advancePos pEnd c) [c]
+        match suf with
+        | "i32" => .ok (.fixedIntLit val .i32, rFinal, pFinal)
+        | "u32" => .ok (.fixedIntLit val .u32, rFinal, pFinal)
+        | "u64" => .ok (.fixedIntLit val .u64, rFinal, pFinal)
+        | "u8" => .ok (.fixedIntLit val .u8, rFinal, pFinal)
+        | "f32" =>
+          if !allowFloat32 then
+            .error { span := { startPos := p0, endPos := pFinal }, message := "`f32` suffix is only valid on decimal literals, not hex literals" }
+          else
+            let f := Float.ofNat val
+            let f32 := f.toFloat32
+            if f.isNaN || f.isInf || f32.isNaN || f32.isInf then
+              .error { span := { startPos := p0, endPos := pFinal }, message := s!"float32 literal `{val}f32` is not finite" }
+            else
+              .ok (.float32Lit s!"{val}f32" f32, rFinal, pFinal)
+        | _ =>
+          .error { span := { startPos := p0, endPos := pFinal }, message := s!"unknown numeric literal suffix `{suf}` (valid suffixes: `i32`, `u32`, `u64`, `u8`, `f32`)" }
     else
-      .ok ()
-  | [] => .ok ()
+      .ok (.intLit val, rest, pEnd)
+  | [] => .ok (.intLit val, [], pEnd)
 
 private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
     Except LexError (TokKind × List Char × Pos) := do
@@ -361,35 +408,23 @@ private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
             let expCap := max 1000000 (intDigitCount + fracDigits.length + 1000)
             let (expVal, expChars, rFinal, pFinal) <-
               takeDecDigitsChars p0 (some expCap) r' pd (d.toNat - '0'.toNat) (d :: chars3)
-            checkNumWordBoundary p0 pFinal rFinal true
             let raw := String.ofList expChars.reverse
             let f := buildFloat intVal intDigitCount fracDigits expSign expVal
-            if f.isNaN || f.isInf then
-              .error { span := { startPos := p0, endPos := pFinal }, message := s!"float literal `{raw}` is not finite" }
-            else
-              .ok (.floatLit raw f, rFinal, pFinal)
+            parseFloatSuffix p0 pFinal raw f rFinal
           else
             .error { span := { startPos := p0, endPos := pSign }, message := "expected exponent digits in float literal" }
         | [] =>
           .error { span := { startPos := p0, endPos := pSign }, message := "expected exponent digits in float literal" }
       else
-        checkNumWordBoundary p0 p3 rest2 true
         let raw := String.ofList chars2.reverse
         let f := buildFloat intVal intDigitCount fracDigits 1 0
-        if f.isNaN || f.isInf then
-          .error { span := { startPos := p0, endPos := p3 }, message := s!"float literal `{raw}` is not finite" }
-        else
-          .ok (.floatLit raw f, rest2, p3)
+        parseFloatSuffix p0 p3 raw f rest2
     | [] =>
       let raw := String.ofList chars2.reverse
       let f := buildFloat intVal intDigitCount fracDigits 1 0
-      if f.isNaN || f.isInf then
-        .error { span := { startPos := p0, endPos := p3 }, message := s!"float literal `{raw}` is not finite" }
-      else
-        .ok (.floatLit raw f, rest2, p3)
+      parseFloatSuffix p0 p3 raw f []
   else
-    checkNumWordBoundary p0 p3 rest2 false
-    .ok (.intLit intVal, rest2, p3)
+    parseIntSuffix p0 p3 intVal true rest2
 
 private def parseCharOrLifetime (cs : List Char) (p0 p1 : Pos) :
     Except LexError (TokKind × List Char × Pos) :=
@@ -552,14 +587,10 @@ private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
         if count == 0 then
           .error { span := { startPos := p, endPos := p2 }, message := "expected hex digits after `0x`" }
         else
-          match rest' with
-          | bad :: _ =>
-            if isIdentCont bad then
-              .error { span := { startPos := p, endPos := advancePos p2 bad }, message := s!"invalid trailing character `{bad}` in hex literal" }
-            else
-              lexLoop fuel' rest' p2 (Token.mk (.intLit val) { startPos := p, endPos := p2 } :: acc)
-          | [] =>
-            lexLoop fuel' rest' p2 (Token.mk (.intLit val) { startPos := p, endPos := p2 } :: acc)
+          match parseIntSuffix p p2 val false rest' with
+          | .error e => .error e
+          | .ok (tokK, rFinal, pFinal) =>
+            lexLoop fuel' rFinal pFinal (Token.mk tokK { startPos := p, endPos := pFinal } :: acc)
     | '\'' :: rest =>
       let p1 := advancePos p '\''
       match parseCharOrLifetime rest p p1 with

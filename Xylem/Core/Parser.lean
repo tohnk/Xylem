@@ -201,8 +201,44 @@ end
 private def canStartPatAtom (k : TokKind) : Bool :=
   match k with
   | .wildcard | .lowerIdent _ | .upperIdent _ | .kwTrue | .kwFalse
-  | .intLit _ | .charLit _ | .lParen => true
+  | .intLit _ | .fixedIntLit _ _ | .charLit _ | .lParen => true
   | _ => false
+
+private def checkFixedIntExpr (n : Nat) (w : IntWidth) (sp : Span) : Except ParseError Expr :=
+  match w with
+  | .i64 =>
+    if Int.ofNat n <= i64Max then .ok (.intLit (Int.ofNat n) sp)
+    else .error { span := sp, message := s!"integer literal `{n}` exceeds signed 64-bit range (max {i64Max})" }
+  | .i32 =>
+    if Int.ofNat n <= i32Max then .ok (.int32Lit (Int.ofNat n) sp)
+    else .error { span := sp, message := s!"Int32 literal `{n}i32` exceeds signed 32-bit range ({i32Min}..{i32Max})" }
+  | .u32 =>
+    if n <= u32Max then .ok (.uint32Lit n sp)
+    else .error { span := sp, message := s!"UInt32 literal `{n}u32` exceeds unsigned 32-bit range (0..{u32Max})" }
+  | .u64 =>
+    if n <= u64Max then .ok (.uint64Lit n sp)
+    else .error { span := sp, message := s!"UInt64 literal `{n}u64` exceeds unsigned 64-bit range (0..{u64Max})" }
+  | .u8 =>
+    if n <= 255 then .ok (.byteLit n sp)
+    else .error { span := sp, message := s!"Byte literal `{n}u8` exceeds unsigned 8-bit range (0..255)" }
+
+private def checkFixedIntPat (n : Nat) (w : IntWidth) (sp : Span) : Except ParseError Pat :=
+  match w with
+  | .i64 =>
+    if Int.ofNat n <= i64Max then .ok (.intLit (Int.ofNat n) sp)
+    else .error { span := sp, message := s!"integer pattern `{n}` exceeds signed 64-bit range" }
+  | .i32 =>
+    if Int.ofNat n <= i32Max then .ok (.fixedIntLit .i32 (Int.ofNat n) sp)
+    else .error { span := sp, message := s!"Int32 pattern `{n}i32` exceeds signed 32-bit range ({i32Min}..{i32Max})" }
+  | .u32 =>
+    if n <= u32Max then .ok (.fixedIntLit .u32 (Int.ofNat n) sp)
+    else .error { span := sp, message := s!"UInt32 pattern `{n}u32` exceeds unsigned 32-bit range (0..{u32Max})" }
+  | .u64 =>
+    if n <= u64Max then .ok (.fixedIntLit .u64 (Int.ofNat n) sp)
+    else .error { span := sp, message := s!"UInt64 pattern `{n}u64` exceeds unsigned 64-bit range (0..{u64Max})" }
+  | .u8 =>
+    if n <= 255 then .ok (.fixedIntLit .u8 (Int.ofNat n) sp)
+    else .error { span := sp, message := s!"Byte pattern `{n}u8` exceeds unsigned 8-bit range (0..255)" }
 
 mutual
   private def parsePatAtom (fuel : Nat) (st : PState) : PResult Pat :=
@@ -221,6 +257,10 @@ mutual
           .ok (.intLit (Int.ofNat n) tok.span, { st with pos := st.pos + 1 })
         else
           .error { span := tok.span, message := s!"integer pattern `{n}` exceeds signed 64-bit range" }
+      | .fixedIntLit n w =>
+        match checkFixedIntPat n w tok.span with
+        | .ok p => .ok (p, { st with pos := st.pos + 1 })
+        | .error e => .error e
       | .minus =>
         let st1 := { st with pos := st.pos + 1 }
         match st1.peek.kind with
@@ -230,6 +270,15 @@ mutual
             .ok (.intLit negVal (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
           else
             .error { span := Span.merge tok.span st1.peek.span, message := s!"integer pattern `-{n}` exceeds signed 64-bit range" }
+        | .fixedIntLit n .i32 =>
+          let negVal : Int := -(Int.ofNat n)
+          let sp := Span.merge tok.span st1.peek.span
+          if inI32Range negVal then
+            .ok (.fixedIntLit .i32 negVal sp, { st1 with pos := st1.pos + 1 })
+          else
+            .error { span := sp, message := s!"Int32 pattern `-{n}i32` exceeds signed 32-bit range ({i32Min}..{i32Max})" }
+        | .fixedIntLit n w =>
+          .error { span := Span.merge tok.span st1.peek.span, message := s!"cannot negate unsigned pattern literal `-{n}{w.suffix}`" }
         | _ =>
           .error { span := st1.peek.span, message := s!"expected integer literal after `-` in pattern, got {st1.peek.kind.describe}" }
       | .upperIdent name =>
@@ -365,7 +414,7 @@ end
 
 private def canStartAtom (k : TokKind) : Bool :=
   match k with
-  | .intLit _ | .floatLit _ _ | .charLit _ | .stringLit _ | .kwTrue | .kwFalse
+  | .intLit _ | .fixedIntLit _ _ | .floatLit _ _ | .float32Lit _ _ | .charLit _ | .stringLit _ | .kwTrue | .kwFalse
   | .lowerIdent _ | .upperIdent _ | .hole _ | .lParen | .lBrace | .lBracket | .amp | .kwCopy => true
   | _ => false
 
@@ -825,8 +874,19 @@ mutual
             .ok (.intLit negVal (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
           else
             .error { span := Span.merge tok.span st1.peek.span, message := s!"integer literal `-{n}` exceeds signed 64-bit range" }
+        | .fixedIntLit n .i32 =>
+          let negVal : Int := -(Int.ofNat n)
+          let sp := Span.merge tok.span st1.peek.span
+          if inI32Range negVal then
+            .ok (.int32Lit negVal sp, { st1 with pos := st1.pos + 1 })
+          else
+            .error { span := sp, message := s!"Int32 literal `-{n}i32` exceeds signed 32-bit range ({i32Min}..{i32Max})" }
+        | .fixedIntLit n w =>
+          .error { span := Span.merge tok.span st1.peek.span, message := s!"cannot negate unsigned literal `-{n}{w.suffix}`" }
         | .floatLit _ f =>
           .ok (.floatLit (-f) (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
+        | .float32Lit _ f =>
+          .ok (.float32Lit (-f) (Span.merge tok.span st1.peek.span), { st1 with pos := st1.pos + 1 })
         | _ =>
           match parseUnary fuel' st1 with
           | .error e => .error e
@@ -1010,7 +1070,12 @@ mutual
           .ok (.intLit (Int.ofNat n) tok.span, { st with pos := st.pos + 1 })
         else
           .error { span := tok.span, message := s!"integer literal `{n}` exceeds signed 64-bit range (max {i64Max})" }
+      | .fixedIntLit n w =>
+        match checkFixedIntExpr n w tok.span with
+        | .ok e => .ok (e, { st with pos := st.pos + 1 })
+        | .error err => .error err
       | .floatLit _ f => .ok (.floatLit f tok.span, { st with pos := st.pos + 1 })
+      | .float32Lit _ f => .ok (.float32Lit f tok.span, { st with pos := st.pos + 1 })
       | .charLit c => .ok (.charLit c tok.span, { st with pos := st.pos + 1 })
       | .stringLit s => .ok (.stringLit s tok.span, { st with pos := st.pos + 1 })
       | .kwTrue => .ok (.boolLit true tok.span, { st with pos := st.pos + 1 })

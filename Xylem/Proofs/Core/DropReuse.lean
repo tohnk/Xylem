@@ -1803,7 +1803,7 @@ def HeapConsumeAtom (prog : CoreProgram) (H : List String) (st : SlotState) (a :
   | .var n t =>
     if prog.needsDrop t then n ∈ H ∧ noConsumedFields st n ∧ H' = H.filter (· != n)
     else H' = H
-  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => H' = H
+  | .intLit _ | .int32Lit _ | .uint32Lit _ | .uint64Lit _ | .byteLit _ | .floatLit _ | .float32Lit _ | .boolLit _ | .charLit _ | .unitLit => H' = H
 
 /-- Non-consuming read-liveness check for tag reads and projection targets:
     requires `a` to be neither a dead borrow slot nor a moved owned handle. -/
@@ -1811,7 +1811,7 @@ def HeapReadAtom (prog : CoreProgram) (H : List String) (st : SlotState) (a : At
   atomNotDeadSlot H st a ∧
   match a with
   | .var n t => prog.needsDrop t = true → n ∈ H
-  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => True
+  | .intLit _ | .int32Lit _ | .uint32Lit _ | .uint64Lit _ | .byteLit _ | .floatLit _ | .float32Lit _ | .boolLit _ | .charLit _ | .unitLit => True
 
 /-- Field-level projection read-liveness check (`.tupleProj`, `.recordProj`, `.ctorProj`):
     checks `HeapReadAtom` AND forbids reading any field `(owner, basePath ++ [step])` across ALL
@@ -1831,7 +1831,7 @@ def HeapReadWholeAtom (prog : CoreProgram) (H : List String) (st : SlotState) (a
   provIsValid H st (borrowProv H st a) ∧
   match a with
   | .var n t => prog.needsDrop t = true → n ∈ H ∧ noConsumedFields st n
-  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => True
+  | .intLit _ | .int32Lit _ | .uint32Lit _ | .uint64Lit _ | .byteLit _ | .floatLit _ | .float32Lit _ | .boolLit _ | .charLit _ | .unitLit => True
 
 /-- Single-atom transition for `.takeOwned` and `.dropVal` with tree capability tracking:
     - **Owned handle (`t.isBorrow = false ∧ n ∈ H`):** requires zero partially-consumed child fields
@@ -1852,7 +1852,7 @@ def HeapConsumeSlotOrOwned (H : List String) (st : SlotState) (a : Atom)
         (∀ c' ∈ st.slots, c'.slotName = n -> c' = c) ∧
         H' = H ∧
         st' = { st with consumed := (c.rootOwner, c.path) :: st.consumed }))
-  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit =>
+  | .intLit _ | .int32Lit _ | .uint32Lit _ | .uint64Lit _ | .byteLit _ | .floatLit _ | .float32Lit _ | .boolLit _ | .charLit _ | .unitLit =>
     H' = H ∧ st' = st
 
 /-- Unconditional single-atom heap removal (used by `.freeShallow`):
@@ -1862,7 +1862,7 @@ def HeapConsumeSlotOrOwned (H : List String) (st : SlotState) (a : Atom)
 def HeapConsumeAtomUncond (H : List String) (a : Atom) (H' : List String) : Prop :=
   match a with
   | .var n t => t.isBorrow = false ∧ n ∈ H ∧ H' = H.filter (· != n)
-  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => H' = H
+  | .intLit _ | .int32Lit _ | .uint32Lit _ | .uint64Lit _ | .byteLit _ | .floatLit _ | .float32Lit _ | .boolLit _ | .charLit _ | .unitLit => H' = H
 
 inductive HeapConsumeAtomsSeq (prog : CoreProgram) :
     List String -> SlotState -> List Atom -> List String -> Prop where
@@ -2184,7 +2184,7 @@ private theorem exitLetSlotState_bind_eq (prog : CoreProgram) (S : SlotState) (n
 private theorem slotOrOwned_slots_eq {H H' : List String} {S S' : SlotState} {a : Atom}
     (hStep : HeapConsumeSlotOrOwned H S a H' S') : S'.slots = S.slots := by
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit =>
     rcases hStep with ⟨_, rfl⟩; rfl
   | var _ _ =>
     rcases hStep with ⟨_, _, _, _, rfl⟩ | ⟨_, _, ⟨_, _, _, _, _, _, _, rfl⟩⟩ <;> rfl
@@ -2352,7 +2352,7 @@ private theorem resolveSlotTargets_noRet (H : List String) (S : SlotState) (t : 
     ∀ o p cc, (o, p, cc) ∈ (resolveSlotTargets H S t).origins -> notRetName o := by
   intro o p cc hm
   cases t with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit =>
     simp [resolveSlotTargets] at hm
   | var vn vt =>
     unfold resolveSlotTargets at hm
@@ -2373,7 +2373,7 @@ private theorem resolveSlotTargets_noRet (H : List String) (S : SlotState) (t : 
 private theorem resolveSlotTargets_nonEmptyOrUnk (H : List String) (S : SlotState) (t : Atom) :
     (resolveSlotTargets H S t).origins ≠ [] ∨ (resolveSlotTargets H S t).hasUnknown = true := by
   cases t with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit =>
     exact Or.inr rfl
   | var vn vt =>
     unfold resolveSlotTargets
@@ -2396,7 +2396,7 @@ private theorem atomProv_noRet (prog : CoreProgram) (H : List String) (S : SlotS
     ∀ o p cc, (o, p, cc) ∈ (atomProv prog H S a).origins -> notRetName o := by
   intro o p cc hm
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit =>
     simp [atomProv, SlotProv.opaque] at hm
   | var vn vt =>
     unfold atomProv at hm
@@ -2424,7 +2424,7 @@ private theorem atomProv_noRet (prog : CoreProgram) (H : List String) (S : SlotS
 private theorem atomProv_nonEmptyOrUnk (prog : CoreProgram) (H : List String) (S : SlotState) (a : Atom) :
     (atomProv prog H S a).origins ≠ [] ∨ (atomProv prog H S a).hasUnknown = true := by
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit =>
     exact Or.inr rfl
   | var vn vt =>
     unfold atomProv
@@ -2479,7 +2479,7 @@ private theorem noRetInState_slotOrOwned {H H' : List String} {S S' : SlotState}
     (hStep : HeapConsumeSlotOrOwned H S a H' S') :
     noRetInState S' := by
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit =>
     rcases hStep with ⟨_, rfl⟩; exact hNoRetS
   | var vn vt =>
     rcases hStep with ⟨_, _, _, _, rfl⟩ | ⟨_, _, ⟨c, hcIn, _, _, _, _, _, rfl⟩⟩
@@ -2621,7 +2621,7 @@ private theorem provIsValid_borrowProv_of_filter {H_in H_filt : List String} {S 
     provIsValid H_filt S (borrowProv H_filt S a) := by
   intro o p cc hm
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit =>
     simp [borrowProv, resolveSlotTargets] at hm
   | var vn vt =>
     unfold borrowProv at hm
@@ -3036,7 +3036,7 @@ theorem heapBalanced_wrapDropsAtExit (prog : CoreProgram) (drops : LiveSet) (exp
           rw [List.map_reverse, List.mem_reverse] at hn
           have hnMid := hDropsSub n hn
           cases a with
-          | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+          | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit =>
             rw [← hCons.2.2]; exact hnMid
           | var vn vt =>
             have hC2 := hCons.2.2
@@ -3062,7 +3062,7 @@ theorem heapBalanced_wrapDropsAtExit (prog : CoreProgram) (drops : LiveSet) (exp
             simp only [↓reduceIte]
             congr 1
             cases a with
-            | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => rfl
+            | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => rfl
             | var vn vt =>
               have hND : prog.needsDrop vt = false := by
                 cases h : prog.needsDrop vt with
@@ -3110,7 +3110,7 @@ theorem heapBalanced_wrapDropsAtExit (prog : CoreProgram) (drops : LiveSet) (exp
         refine ⟨hNotDeadFilt, ?_, ?_⟩
         · exact provIsValid_borrowProv_of_filter (fun n hn => (List.mem_filter.mp hn).1) hCons.2.1 hNotDeadFilt
         · cases a with
-          | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit =>
+          | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit =>
             have hC2 := hCons.2.2; subst hC2; simp only [hAnyRev]
           | var vn vt =>
             have hC2 := hCons.2.2
@@ -3488,7 +3488,7 @@ theorem sublist_eq_of_nodup {α : Type} {base l1 l2 : List α}
 theorem consumeAtom_sublist (prog : CoreProgram) (live : LiveSet) (a : Atom) :
     ((consumeAtom prog live a).map Prod.fst).Sublist (live.map Prod.fst) := by
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => exact List.Sublist.refl _
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => exact List.Sublist.refl _
   | var vn vt =>
     simp only [consumeAtom]
     split
@@ -3498,7 +3498,7 @@ theorem consumeAtom_sublist (prog : CoreProgram) (live : LiveSet) (a : Atom) :
 theorem consumeAtomUncond_sublist (live : LiveSet) (a : Atom) :
     ((consumeAtomUncond live a).map Prod.fst).Sublist (live.map Prod.fst) := by
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => exact List.Sublist.refl _
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => exact List.Sublist.refl _
   | var vn _ =>
     simp only [consumeAtomUncond, map_fst_removeLive]; exact list_filter_sublist _ _
 
@@ -3611,7 +3611,7 @@ theorem insertDropsExpr_atom_not_in_liveOut (fuel : Nat) (prog : CoreProgram)
       dsimp only at ha ⊢
       injection ha with haEq; subst haEq
       cases a0 with
-      | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+      | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => trivial
       | var vn vt =>
         intro hND hMem
         simp only [consumeAtom, hND, ↓reduceIte, map_fst_removeLive] at hMem
@@ -3699,7 +3699,7 @@ theorem filter_extra_eq_common (liveIn liveBr commonLive : LiveSet)
 private theorem consumeAtom_mem {prog : CoreProgram} {live : LiveSet} {a : Atom} {p : String × Ty}
     (hp : p ∈ consumeAtom prog live a) : p ∈ live := by
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => exact hp
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => exact hp
   | var vn vt =>
     simp only [consumeAtom] at hp
     split at hp
@@ -3709,7 +3709,7 @@ private theorem consumeAtom_mem {prog : CoreProgram} {live : LiveSet} {a : Atom}
 private theorem consumeAtomUncond_mem {live : LiveSet} {a : Atom} {p : String × Ty}
     (hp : p ∈ consumeAtomUncond live a) : p ∈ live := by
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => exact hp
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => exact hp
   | var vn _ => exact (List.mem_filter.mp hp).1
 
 private theorem consumeAtoms_mem {prog : CoreProgram} {live : LiveSet} {args : List Atom} {p : String × Ty}
@@ -4184,7 +4184,7 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                       (by rw [hBRes]) a (by rw [hBRes]; exact ha)
                     rw [hBRes] at hNDAtom; dsimp only at hNDAtom
                     cases a with
-                    | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+                    | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => trivial
                     | var vn vt =>
                       intro hND hInSingle
                       simp only [List.map_cons, List.map_nil, List.mem_singleton] at hInSingle
@@ -4331,7 +4331,7 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                     (by rw [hTRes]) a (by rw [hTRes]; exact ha)
                   rw [hTRes] at hNA; dsimp only at hNA
                   cases a with
-                  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+                  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => trivial
                   | var vn vt => intro hND hm; exact hNA hND ((sublist_map_filter_fst lT _).subset hm))
               rw [filter_extra_eq_common liveIn lT commonLive hNd hSubT hSubC hCInT] at hWrapT
               have hWrapF := heapBalanced_wrapDropsAtExit prog extraF f'' u3
@@ -4348,7 +4348,7 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                     (by rw [hFRes]) a (by rw [hFRes]; exact ha)
                   rw [hFRes] at hNA; dsimp only at hNA
                   cases a with
-                  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+                  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => trivial
                   | var vn vt => intro hND hm; exact hNA hND ((sublist_map_filter_fst lF _).subset hm))
               rw [filter_extra_eq_common liveIn lF commonLive hNd hSubF hSubC hCInF] at hWrapF
               exact ⟨.caseBool hScrut hPVScrut hWrapT hWrapF hJoinT hJoinF hNCOut hNBOut hNormOut hProvT hProvF hUpper,
@@ -4612,7 +4612,7 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                         refine ⟨hAtomBr a ha extra (fun n hn => (sublist_map_filter_fst lb _).subset hn), ?_⟩
                         have hNAa := hNA a ha
                         cases a with
-                        | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+                        | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => trivial
                         | var vn vt => intro hND hm; exact hNAa hND ((sublist_map_filter_fst lb _).subset hm))
                     rw [filter_extra_eq_common liveIn lb commonLive hNd hHead.1 hSubC (hCInAny lb hLbInAll)] at hW
                     rcases ihw restInfos (wrapDropsAtExit extra eb uw).2
@@ -4688,7 +4688,7 @@ theorem insertDropsExpr_heap_balanced (fuel : Nat) (prog : CoreProgram)
                     (by rw [hDefRes]) a (by rw [hDefRes]; exact ha)
                   rw [hDefRes] at hNA; dsimp only at hNA
                   cases a with
-                  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+                  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => trivial
                   | var vn vt => intro hND hm; exact hNA hND ((sublist_map_filter_fst lDef _).subset hm))
               rw [filter_extra_eq_common liveIn lDef commonLive hNd hSubDef hSubC (hCInAny lDef hLDefInAll)] at hW
               have hUpper : ∀ o p cc, (o, p, cc) ∈ P_out.origins ->
@@ -4769,7 +4769,7 @@ theorem insertFnDrops_zero_leak_zero_double_free (prog : CoreProgram) (fn : Core
           refine ⟨?_, ?_⟩
           · cases a with
             | var _ _ => intro c hc; cases hc
-            | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+            | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => trivial
           · have hNA := insertDropsExpr_atom_not_in_liveOut 8192 prog initLive 0 fn.body hDepth
               (by rw [hRes]) a (by rw [hRes]; exact ha)
             rw [hRes] at hNA; exact hNA)
@@ -4843,7 +4843,7 @@ theorem insertCloDrops_zero_leak_zero_double_free (prog : CoreProgram) (clo : Co
           refine ⟨?_, ?_⟩
           · cases a with
             | var _ _ => intro c hc; cases hc
-            | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => trivial
+            | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => trivial
           · have hNA := insertDropsExpr_atom_not_in_liveOut 8192 prog initLive 0 clo.body hDepth
               (by rw [hRes]) a (by rw [hRes]; exact ha)
             rw [hRes] at hNA; exact hNA)

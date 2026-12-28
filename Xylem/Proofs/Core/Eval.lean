@@ -18,7 +18,7 @@ Extrinsic Lean 4 operational semantics & safety proofs for the Core IR reference
 /-- Predicate asserting that every variable reference in an `Atom` satisfies `P`. -/
 def AtomVars (P : String -> Prop) : Atom -> Prop
   | .var name _ => P name
-  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => True
+  | .intLit _ | .int32Lit _ | .uint32Lit _ | .uint64Lit _ | .byteLit _ | .floatLit _ | .float32Lit _ | .boolLit _ | .charLit _ | .unitLit => True
 
 def AtomsVars (P : String -> Prop) (atoms : List Atom) : Prop :=
   ∀ a ∈ atoms, AtomVars P a
@@ -103,7 +103,7 @@ theorem evalAtom_envEquiv {P : String -> Prop} {env1 env2 : ValEnv} {a : Atom}
     (hEnv : EnvEquiv P env1 env2) (hA : AtomVars P a) :
     evalAtom env1 a = evalAtom env2 a := by
   cases a with
-  | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => rfl
+  | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => rfl
   | var name _ =>
     simp only [evalAtom, hEnv name hA]
 
@@ -1215,8 +1215,12 @@ theorem envHasTy_append {prog : CoreProgram} {env1 env2 : ValEnv} {Γ1 Γ2 : TyE
 /-- Static typing for Core IR `Atom`s (including primitive range & finiteness invariants, `C2-S1-8`). -/
 def AtomHasTy (Γ : TyEnv) : Atom -> Ty -> Prop
   | .intLit n, t => stripBorrows t = .int ∧ inI64Range n = true
+  | .int32Lit n, t => stripBorrows t = .int32 ∧ inI32Range n = true
+  | .uint32Lit n, t => stripBorrows t = .uint32 ∧ n ≤ u32Max
+  | .uint64Lit n, t => stripBorrows t = .uint64 ∧ n ≤ u64Max
   | .byteLit n, t => stripBorrows t = .byte ∧ n ≤ 255
   | .floatLit f, t => stripBorrows t = .float ∧ (!f.isNaN && !f.isInf) = true
+  | .float32Lit f, t => stripBorrows t = .float32 ∧ (!f.isNaN && !f.isInf) = true
   | .boolLit _, t => stripBorrows t = .bool
   | .charLit _, t => stripBorrows t = .char
   | .unitLit, t => stripBorrows t = .unit
@@ -1229,12 +1233,24 @@ theorem evalAtom_type_sound {prog : CoreProgram} {env : ValEnv} {Γ : TyEnv} {a 
   | intLit n =>
     rcases hA with ⟨hT, hR⟩
     exact ⟨.int n, rfl, by unfold ValHasTy; rw [hT]; exact .int n hR⟩
+  | int32Lit n =>
+    rcases hA with ⟨hT, hR⟩
+    exact ⟨.int32 n, rfl, by unfold ValHasTy; rw [hT]; exact .int32 n hR⟩
+  | uint32Lit n =>
+    rcases hA with ⟨hT, hR⟩
+    exact ⟨.uint32 n, rfl, by unfold ValHasTy; rw [hT]; exact .uint32 n hR⟩
+  | uint64Lit n =>
+    rcases hA with ⟨hT, hR⟩
+    exact ⟨.uint64 n, rfl, by unfold ValHasTy; rw [hT]; exact .uint64 n hR⟩
   | byteLit n =>
     rcases hA with ⟨hT, hR⟩
     exact ⟨.byte n, rfl, by unfold ValHasTy; rw [hT]; exact .byte n hR⟩
   | floatLit f =>
     rcases hA with ⟨hT, hF⟩
     exact ⟨.float f, rfl, by unfold ValHasTy; rw [hT]; exact .float f hF⟩
+  | float32Lit f =>
+    rcases hA with ⟨hT, hF⟩
+    exact ⟨.float32 f, rfl, by unfold ValHasTy; rw [hT]; exact .float32 f hF⟩
   | boolLit b => exact ⟨.bool b, rfl, by unfold ValHasTy; rw [hA]; exact .bool b⟩
   | charLit c => exact ⟨.char c, rfl, by unfold ValHasTy; rw [hA]; exact .char c⟩
   | unitLit => exact ⟨.unit, rfl, by unfold ValHasTy; rw [hA]; exact .unit⟩
@@ -1333,6 +1349,8 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .assertCond => stripBorrows argTy = .bool ∧ stripBorrows resTy = .unit
   | .intConst w _ => stripBorrows resTy = intWidthTy w
   | .intBitNot w => stripBorrows argTy = intWidthTy w ∧ stripBorrows resTy = intWidthTy w
+  | .intCountOnes w | .intLeadingZeros w | .intTrailingZeros w =>
+    stripBorrows argTy = intWidthTy w ∧ stripBorrows resTy = .int
   | .int32Neg => stripBorrows argTy = .int32 ∧ stripBorrows resTy = .int32
   | .int32FromInt =>
     stripBorrows argTy = .int ∧
@@ -1434,6 +1452,51 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
       | exact .uint32 _ (uint32_toNat_le_u32Max _)
       | exact .uint64 _ (uint64_toNat_le_u64Max _)
       | exact .byte _ (uint8_toNat_le_255 _))
+  | intCountOnes w =>
+    have hLe : ∀ k u acc, bitCountOnes.go k u acc ≤ acc + k := by
+      intro k; induction k with
+      | zero => intro u acc; simp [bitCountOnes.go]
+      | succ k' ih => intro u acc; simp only [bitCountOnes.go]; have := ih (u / 2) (acc + u % 2); omega
+    have hIn : ∀ k u, k ≤ 64 -> inI64Range (Int.ofNat (bitCountOnes k u)) = true := by
+      intro k u hk
+      have hb := hLe k u 0
+      have hMin : i64Min = -9223372036854775808 := rfl
+      have hMax : i64Max = 9223372036854775807 := rfl
+      unfold bitCountOnes inI64Range; rw [hMin, hMax, Int.ofNat_eq_natCast, decide_eq_true_eq]; omega
+    cases w <;> (
+      rcases hOp with ⟨hA, hR⟩; simp only [intWidthTy] at hA; rw [hA] at hv; cases hv
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .int _ (hIn _ _ (by decide)))
+  | intLeadingZeros w =>
+    have hLe : ∀ k u acc, bitLeadingZeros.go u k acc ≤ acc + k := by
+      intro k; induction k with
+      | zero => intro u acc; simp [bitLeadingZeros.go]
+      | succ k' ih => intro u acc; simp only [bitLeadingZeros.go]; split; omega; have := ih u (acc + 1); omega
+    have hIn : ∀ k u, k ≤ 64 -> inI64Range (Int.ofNat (bitLeadingZeros k u)) = true := by
+      intro k u hk
+      have hb := hLe k u 0
+      have hMin : i64Min = -9223372036854775808 := rfl
+      have hMax : i64Max = 9223372036854775807 := rfl
+      unfold bitLeadingZeros inI64Range; rw [hMin, hMax, Int.ofNat_eq_natCast, decide_eq_true_eq]; omega
+    cases w <;> (
+      rcases hOp with ⟨hA, hR⟩; simp only [intWidthTy] at hA; rw [hA] at hv; cases hv
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .int _ (hIn _ _ (by decide)))
+  | intTrailingZeros w =>
+    have hLe : ∀ k u acc, bitTrailingZeros.go k u acc ≤ acc + k := by
+      intro k; induction k with
+      | zero => intro u acc; simp [bitTrailingZeros.go]
+      | succ k' ih => intro u acc; simp only [bitTrailingZeros.go]; split; omega; have := ih (u / 2) (acc + 1); omega
+    have hIn : ∀ k u, k ≤ 64 -> inI64Range (Int.ofNat (bitTrailingZeros k u)) = true := by
+      intro k u hk
+      have hb := hLe k u 0
+      have hMin : i64Min = -9223372036854775808 := rfl
+      have hMax : i64Max = 9223372036854775807 := rfl
+      unfold bitTrailingZeros inI64Range; rw [hMin, hMax, Int.ofNat_eq_natCast, decide_eq_true_eq]; omega
+    cases w <;> (
+      rcases hOp with ⟨hA, hR⟩; simp only [intWidthTy] at hA; rw [hA] at hv; cases hv
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .int _ (hIn _ _ (by decide)))
   | int32Neg =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | int32 n _ => exact resultHasTy_liftInt32Result hR (i32Op_ok_inRange.1 n)
@@ -1755,6 +1818,10 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
   | .intWrapAdd w | .intWrapSub w | .intWrapMul w
   | .intBitAnd w | .intBitOr w | .intBitXor w =>
     stripBorrows lhsTy = intWidthTy w ∧ stripBorrows rhsTy = intWidthTy w ∧ stripBorrows resTy = intWidthTy w
+  | .intShl w | .intLshr w | .intRotl w | .intRotr w =>
+    stripBorrows lhsTy = intWidthTy w ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = intWidthTy w
+  | .intAshr w =>
+    (w = .i64 ∨ w = .i32) ∧ stripBorrows lhsTy = intWidthTy w ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = intWidthTy w
   | .int32Quot | .int32Rem =>
     stripBorrows lhsTy = .int32 ∧ stripBorrows rhsTy = .int32 ∧ stripBorrows resTy = .int32
   | .fixedEq w | .fixedNeq w | .fixedLt w | .fixedLe w | .fixedGt w | .fixedGe w =>
@@ -2016,6 +2083,63 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
       | exact .uint32 _ (uint32_toNat_le_u32Max _)
       | exact .uint64 _ (uint64_toNat_le_u64Max _)
       | exact .byte _ (uint8_toNat_le_255 _))
+  | intShl w | intLshr w =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (
+      simp only [intWidthTy] at hLt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary]; split
+      · trivial
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        first
+        | exact .int _ (int64_toInt_inI64Range _)
+        | exact .int32 _ (int32_toInt_inI32Range _)
+        | exact .uint32 _ (uint32_toNat_le_u32Max _)
+        | exact .uint64 _ (uint64_toNat_le_u64Max _)
+        | exact .byte _ (uint8_toNat_le_255 _))
+  | intAshr w =>
+    rcases hOp with ⟨hw, hLt, hRt, hRes⟩
+    rcases hw with rfl | rfl <;> (
+      simp only [intWidthTy] at hLt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary]; split
+      · trivial
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        first
+        | exact .int _ (int64_toInt_inI64Range _)
+        | exact .int32 _ (int32_toInt_inI32Range _))
+  | intRotl w =>
+    have hRotlLt : ∀ k u n, bitRotl k u n < 2 ^ k := by
+      intro k u n; unfold bitRotl; split
+      · exact Nat.mod_lt _ (Nat.two_pow_pos k)
+      · exact Nat.mod_lt _ (Nat.two_pow_pos k)
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (
+      simp only [intWidthTy] at hLt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary]; split
+      · trivial
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        first
+        | exact .int _ (int64_toInt_inI64Range _)
+        | exact .int32 _ (int32_toInt_inI32Range _)
+        | exact .uint32 _ (Nat.le_sub_one_of_lt (hRotlLt 32 _ _))
+        | exact .uint64 _ (Nat.le_sub_one_of_lt (hRotlLt 64 _ _))
+        | exact .byte _ (Nat.le_sub_one_of_lt (hRotlLt 8 _ _)))
+  | intRotr w =>
+    have hRotrLt : ∀ k u n, bitRotr k u n < 2 ^ k := by
+      intro k u n; unfold bitRotr; split
+      · exact Nat.mod_lt _ (Nat.two_pow_pos k)
+      · exact Nat.mod_lt _ (Nat.two_pow_pos k)
+    rcases hOp with ⟨hLt, hRt, hRes⟩
+    cases w <;> (
+      simp only [intWidthTy] at hLt hRes; rw [hLt] at hL; rw [hRt] at hR; cases hL; cases hR
+      simp only [evalBinary]; split
+      · trivial
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        first
+        | exact .int _ (int64_toInt_inI64Range _)
+        | exact .int32 _ (int32_toInt_inI32Range _)
+        | exact .uint32 _ (Nat.le_sub_one_of_lt (hRotrLt 32 _ _))
+        | exact .uint64 _ (Nat.le_sub_one_of_lt (hRotrLt 64 _ _))
+        | exact .byte _ (Nat.le_sub_one_of_lt (hRotrLt 8 _ _)))
   | vecAdd dim | vecSub dim | vecMul dim | vecDiv dim =>
     rcases hOp with ⟨vt, hDim, hLt, hRt, hRes⟩
     match dim, hDim with
@@ -2974,7 +3098,7 @@ theorem evalExpr_type_sound
           have hRefTags : EnvMatchesTagCtx prog env (tctx.refineBranch prog scrut n) := by
             unfold TagCtx.refineBranch
             cases scrut with
-            | intLit _ | byteLit _ | floatLit _ | boolLit _ | charLit _ | unitLit => exact hTags
+            | intLit _ | int32Lit _ | uint32Lit _ | uint64Lit _ | byteLit _ | floatLit _ | float32Lit _ | boolLit _ | charLit _ | unitLit => exact hTags
             | var tv tvTy =>
               dsimp only
               split

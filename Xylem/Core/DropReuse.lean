@@ -20,11 +20,13 @@ def removeLive (name : String) (live : LiveSet) : LiveSet :=
 def consumeAtom (prog : CoreProgram) (live : LiveSet) : Atom -> LiveSet
   | .var name ty =>
     if prog.needsDrop ty then removeLive name live else live
-  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => live
+  | .intLit _ | .int32Lit _ | .uint32Lit _ | .uint64Lit _ | .byteLit _
+  | .floatLit _ | .float32Lit _ | .boolLit _ | .charLit _ | .unitLit => live
 
 def consumeAtomUncond (live : LiveSet) : Atom -> LiveSet
   | .var name _ => removeLive name live
-  | .intLit _ | .byteLit _ | .floatLit _ | .boolLit _ | .charLit _ | .unitLit => live
+  | .intLit _ | .int32Lit _ | .uint32Lit _ | .uint64Lit _ | .byteLit _
+  | .floatLit _ | .float32Lit _ | .boolLit _ | .charLit _ | .unitLit => live
 
 def consumeAtoms (prog : CoreProgram) (live : LiveSet) (args : List Atom) : LiveSet :=
   args.foldl (consumeAtom prog) live

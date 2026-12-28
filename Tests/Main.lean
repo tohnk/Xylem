@@ -1127,7 +1127,7 @@ private def testRejections : IO Unit := do
 
   assertReject "m5_b4_lex_trailing_ident_on_int"
     "core module M exposing (main)\n\nmain : Int\nmain = 123abc\n"
-    "invalid trailing character"
+    "unknown numeric literal suffix"
 
   assertReject "m5_b4_lex_hex_leading_underscore"
     "core module M exposing (main)\n\nmain : Int\nmain = 0x_FF\n"
@@ -2063,6 +2063,65 @@ private def testRejections : IO Unit := do
     ("pure module M exposing (vlt)\n\n" ++
      "vlt : Vec3 -> Vec3 -> Bool\nvlt a b = a < b\n")
     "`<`"
+  -- Stage 4: Compile-time range-checked typed numeric literal suffixes & bit-shift rejections
+  assertReject "stage4_i32_overflow_lit"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 2147483648i32\n  in 0\n"
+    "exceeds signed 32-bit range"
+  assertReject "stage4_i32_underflow_lit"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = -2147483649i32\n  in 0\n"
+    "exceeds signed 32-bit range"
+  assertReject "stage4_u32_overflow_lit"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 4294967296u32\n  in 0\n"
+    "exceeds unsigned 32-bit range"
+  assertReject "stage4_u64_overflow_lit"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 0x10000000000000000u64\n  in 0\n"
+    "exceeds unsigned 64-bit range"
+  assertReject "stage4_u8_overflow_lit"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 300u8\n  in 0\n"
+    "exceeds unsigned 8-bit range"
+  assertReject "stage4_u8_hex_overflow_lit"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 0x100u8\n  in 0\n"
+    "exceeds unsigned 8-bit range"
+  assertReject "stage4_neg_unsigned_u32_lit"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = -1u32\n  in 0\n"
+    "cannot negate unsigned literal"
+  assertReject "stage4_neg_unsigned_u8_lit"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = -1u8\n  in 0\n"
+    "cannot negate unsigned literal"
+  assertReject "stage4_f32_nonfinite_lit"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 1.0e50f32\n  in 0\n"
+    "is not finite"
+  assertReject "stage4_unknown_int_suffix"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 42i16\n  in 0\n"
+    "unknown numeric literal suffix"
+  assertReject "stage4_unknown_float_suffix"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 1.5f64\n  in 0\n"
+    "unknown numeric literal suffix"
+  assertReject "stage4_mixed_i32_int_no_defaulting"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 42i32 + 1\n  in 0\n"
+    "type mismatch"
+  assertReject "stage4_mixed_f32_f64_no_defaulting"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 1.5f32 + 1.5\n  in 0\n"
+    "type mismatch"
+  assertReject "stage4_uint32_ashr_forbidden"
+    "pure module M exposing (f)\n\nf : UInt32 -> Int -> UInt32\nf x n = UInt32.ashr x n\n"
+    "unknown qualified identifier `UInt32.ashr`"
+  assertReject "stage4_uint64_ashr_forbidden"
+    "pure module M exposing (f)\n\nf : UInt64 -> Int -> UInt64\nf x n = UInt64.ashr x n\n"
+    "unknown qualified identifier `UInt64.ashr`"
+  assertReject "stage4_byte_ashr_forbidden"
+    "pure module M exposing (f)\n\nf : Byte -> Int -> Byte\nf x n = Byte.ashr x n\n"
+    "unknown qualified identifier `Byte.ashr`"
+  assertReject "stage4_fixed_int_pat_non_exhaustive"
+    ("pure module M exposing (f)\n\n" ++
+     "f : Byte -> Int\n" ++
+     "f b = case b of\n  0u8 -> 1\n")
+    "non-exhaustive `case`"
+  assertReject "stage4_fixed_int_pat_duplicate"
+    ("pure module M exposing (f)\n\n" ++
+     "f : Byte -> Int\n" ++
+     "f b = case b of\n  0u8 -> 1\n  0u8 -> 2\n  _ -> 3\n")
+    "redundant `case` arm"
   assertReject "odin_zig_vec2_bad_field_z_rejected"
     ("pure module M exposing (badZ)\n\n" ++
      "badZ : Vec2 -> Float32\nbadZ v = v.z\n")
@@ -3480,6 +3539,101 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "  in 0\n")
     (.trap .nonFiniteFloat)
 
+  -- === Stage 4: Typed numeric literal suffixes, fixed-width patterns, bit shifts/rotates/bit counts ===
+  runDifferentialCase tc "stage4_typed_numeric_literals_and_patterns"
+    ("pure module Stage4Lits exposing (classifyByte, classifyI32, main)\n\n" ++
+     "classifyByte : Byte -> Int\n" ++
+     "classifyByte b =\n" ++
+     "  case b of\n" ++
+     "    0u8 -> 10\n" ++
+     "    0xFFu8 -> 20\n" ++
+     "    _ -> 30\n\n" ++
+     "classifyI32 : Int32 -> Int\n" ++
+     "classifyI32 x =\n" ++
+     "  case x of\n" ++
+     "    -2147483648i32 -> 100\n" ++
+     "    42i32 -> 200\n" ++
+     "    _ -> 300\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let a = -2147483648i32\n" ++
+     "      b = 2147483647i32\n" ++
+     "      c = 0xFFFF_FFFFu32\n" ++
+     "      d = 0xFFFFFFFFFFFFFFFFu64\n" ++
+     "      e = 0xFFu8\n" ++
+     "      f = 1.5f32\n" ++
+     "      g = -2.5f32\n" ++
+     "      h = 42f32\n" ++
+     "      () = assert (a == Int32.min && b == Int32.max)\n" ++
+     "      () = assert (c == UInt32.max && d == UInt64.max && e == Byte.max)\n" ++
+     "      () = assert (f + g == -1.0f32 && h - 0.5f32 == 41.5f32)\n" ++
+     "      v = Vec3.new 1.5f32 2.0f32 (-3.5f32)\n" ++
+     "      () = assert (Vec3.dot v (Vec3.new 2.0f32 3.0f32 2.0f32) == 2.0f32)\n" ++
+     "  in classifyByte 0u8 + classifyByte 255u8 + classifyByte 7u8 +\n" ++
+     "     classifyI32 (-2147483648i32) + classifyI32 42i32 + classifyI32 0i32\n")
+    (.ok (.int 660))
+
+  runDifferentialCase tc "stage4_bit_shifts_rotates_and_counts_all_widths"
+    ("pure module Stage4Bits exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  -- Int (64-bit signed)\n" ++
+     "  let () = assert (Int.shl 1 63 == Int.min)\n" ++
+     "      () = assert (Int.shl 42 0 == 42)\n" ++
+     "      () = assert (Int.lshr (-1) 1 == Int.max)\n" ++
+     "      () = assert (Int.ashr (-8) 2 == -2)\n" ++
+     "      () = assert (Int.ashr Int.min 63 == -1)\n" ++
+     "      () = assert (Int.ashr 128 3 == 16)\n" ++
+     "      () = assert (Int.rotl Int.min 1 == 1)\n" ++
+     "      () = assert (Int.rotr 1 1 == Int.min)\n" ++
+     "      () = assert (Int.rotl 12345 0 == 12345 && Int.rotr 12345 0 == 12345)\n" ++
+     "      () = assert (Int.countOnes (-1) == 64 && Int.countOnes 0 == 0 && Int.countOnes 0xA5 == 4)\n" ++
+     "      () = assert (Int.leadingZeros 0 == 64 && Int.leadingZeros Int.min == 0 && Int.leadingZeros 1 == 63)\n" ++
+     "      () = assert (Int.trailingZeros 0 == 64 && Int.trailingZeros 8 == 3 && Int.trailingZeros Int.min == 63)\n" ++
+     "      -- Int32 (32-bit signed)\n" ++
+     "      () = assert (Int32.shl 1i32 31 == Int32.min)\n" ++
+     "      () = assert (Int32.lshr (-1i32) 1 == Int32.max)\n" ++
+     "      () = assert (Int32.ashr (-128i32) 3 == -16i32)\n" ++
+     "      () = assert (Int32.ashr Int32.min 31 == -1i32)\n" ++
+     "      () = assert (Int32.rotl Int32.min 1 == 1i32 && Int32.rotr 1i32 1 == Int32.min)\n" ++
+     "      () = assert (Int32.countOnes (-1i32) == 32 && Int32.leadingZeros 0i32 == 32 && Int32.trailingZeros 0i32 == 32)\n" ++
+     "      -- UInt32 (32-bit unsigned)\n" ++
+     "      () = assert (UInt32.shl 1u32 31 == 0x80000000u32)\n" ++
+     "      () = assert (UInt32.lshr 0x80000000u32 31 == 1u32)\n" ++
+     "      () = assert (UInt32.rotl 0x80000001u32 1 == 3u32 && UInt32.rotr 3u32 1 == 0x80000001u32)\n" ++
+     "      () = assert (UInt32.countOnes 0xFFFF_FFFFu32 == 32 && UInt32.leadingZeros 0u32 == 32 && UInt32.trailingZeros 16u32 == 4)\n" ++
+     "      -- UInt64 (64-bit unsigned)\n" ++
+     "      () = assert (UInt64.shl 1u64 63 == 0x8000000000000000u64)\n" ++
+     "      () = assert (UInt64.lshr 0x8000000000000000u64 63 == 1u64)\n" ++
+     "      () = assert (UInt64.rotl 0x8000000000000001u64 1 == 3u64 && UInt64.rotr 3u64 1 == 0x8000000000000001u64)\n" ++
+     "      () = assert (UInt64.countOnes UInt64.max == 64 && UInt64.leadingZeros 0u64 == 64 && UInt64.trailingZeros 0u64 == 64)\n" ++
+     "      -- Byte (8-bit unsigned)\n" ++
+     "      () = assert (Byte.shl 1u8 7 == 0x80u8 && Byte.lshr 0x80u8 7 == 1u8)\n" ++
+     "      () = assert (Byte.rotl 0x81u8 1 == 3u8 && Byte.rotr 1u8 1 == 0x80u8 && Byte.rotl 0x81u8 0 == 0x81u8)\n" ++
+     "      () = assert (Byte.countOnes 0xA5u8 == 4 && Byte.leadingZeros 0u8 == 8 && Byte.leadingZeros 1u8 == 7)\n" ++
+     "      () = assert (Byte.trailingZeros 0u8 == 8 && Byte.trailingZeros 0x80u8 == 7)\n" ++
+     "  in 777\n")
+    (.ok (.int 777))
+
+  runDifferentialCase tc "stage4_trap_int_shl_64"
+    "pure module T1 exposing (main)\n\nmain : Int\nmain = Int.shl 1 64\n"
+    (.trap .invalidShift)
+  runDifferentialCase tc "stage4_trap_int_shl_neg"
+    "pure module T2 exposing (main)\n\nmain : Int\nmain = Int.shl 1 (-1)\n"
+    (.trap .invalidShift)
+  runDifferentialCase tc "stage4_trap_i32_ashr_32"
+    "pure module T3 exposing (main)\n\nmain : Int\nmain = Int32.toInt (Int32.ashr 1i32 32)\n"
+    (.trap .invalidShift)
+  runDifferentialCase tc "stage4_trap_u32_rotl_32"
+    "pure module T4 exposing (main)\n\nmain : Int\nmain = UInt32.toInt (UInt32.rotl 1u32 32)\n"
+    (.trap .invalidShift)
+  runDifferentialCase tc "stage4_trap_u64_rotr_neg"
+    "pure module T5 exposing (main)\n\nmain : Int\nmain = UInt64.wrappingToInt (UInt64.rotr 1u64 (-1))\n"
+    (.trap .invalidShift)
+  runDifferentialCase tc "stage4_trap_byte_lshr_8"
+    "pure module T6 exposing (main)\n\nmain : Int\nmain = Byte.toInt (Byte.lshr 1u8 8)\n"
+    (.trap .invalidShift)
+
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
   IO.FS.createDirAll "out"
@@ -4762,6 +4916,35 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "discharge_all by arith\n")
     "badCheck_assertion_1"
 
+  -- Stage 4: Layer 1 `core` bit-shift VCs, zero-VC bit counts, and typed literal / fixed-width `case` export!
+  assertVerifyOk "stage4_hol_shifts_bitcounts_and_typed_lits_verified"
+    ("core module ShiftHol exposing (safeShift, bitStats, tagByte)\n\n" ++
+     "safeShift : Int -> Int -> Int\n" ++
+     "safeShift x n = Int.shl (Int.rotl x 3) n\n\n" ++
+     "bitStats : Byte -> (Int, Int, Int)\n" ++
+     "bitStats b = (Byte.countOnes b, Byte.leadingZeros b, Byte.trailingZeros b)\n\n" ++
+     "tagByte : Byte -> Int32\n" ++
+     "tagByte b =\n" ++
+     "  case b of\n" ++
+     "    0u8 -> 0i32\n" ++
+     "    0xFFu8 -> -1i32\n" ++
+     "    _ -> 42i32\n")
+    ("proof ShiftHol\n" ++
+     "requires safeShift (x : Int) (n : Int) : 0 <= n /\\ n < 64\n" ++
+     "requires bitStats (b : Byte) : True\n" ++
+     "obligation safeShift_invalid_shift_1 : by arith\n" ++
+     "obligation safeShift_invalid_shift_2 : by arith\n")
+    2 2
+
+  assertVerifyReject "stage4_hol_unguarded_byte_shift_rejected"
+    ("core module BadShiftHol exposing (badShift)\n\n" ++
+     "badShift : Byte -> Int -> Byte\n" ++
+     "badShift b n = Byte.shl b n\n")
+    ("proof BadShiftHol\n" ++
+     "requires badShift (b : Byte) (n : Int) : 0 <= n /\\ n <= 8\n" ++
+     "discharge_all by arith\n")
+    "badShift_invalid_shift_1"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -4772,5 +4955,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-3 + Odin/Zig numerics/SIMD tests passed (unit + zero-cost/in-place IR checks + 197 rejection + 72+ HOL/Isar verification & soundness regression + 82 differential + 10 native shell/FFI/concurrency + 3 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-4 tests passed (unit + zero-cost/in-place IR checks + 215 rejection + 74+ HOL/Isar verification & soundness regression + 90 differential + 10 native shell/FFI/concurrency + 3 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

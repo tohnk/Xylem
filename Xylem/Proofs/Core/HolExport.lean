@@ -338,6 +338,9 @@ theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : Lis
 def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .assertCond => some .assertCond
   | .intBitNot w => some (.intBitNot w)
+  | .intCountOnes w => some (.intCountOnes w)
+  | .intLeadingZeros w => some (.intLeadingZeros w)
+  | .intTrailingZeros w => some (.intTrailingZeros w)
   | .int32FromInt => some .int32FromInt
   | .int32ToInt => some .int32ToInt
   | .uint32FromInt => some .uint32FromInt
@@ -381,6 +384,11 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .intBitAnd w => some (.intBitAnd w)
   | .intBitOr w => some (.intBitOr w)
   | .intBitXor w => some (.intBitXor w)
+  | .intShl w => some (.intShl w)
+  | .intLshr w => some (.intLshr w)
+  | .intAshr w => some (.intAshr w)
+  | .intRotl w => some (.intRotl w)
+  | .intRotr w => some (.intRotr w)
   | .int32Quot => some .int32Quot
   | .int32Rem => some .int32Rem
   | .int32Compare => some (.fixedCompare .i32)

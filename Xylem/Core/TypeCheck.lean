@@ -339,6 +339,9 @@ inductive BuiltinOp where
   | intConst (w : IntWidth) (isMax : Bool)
   | intWrapAdd (w : IntWidth) | intWrapSub (w : IntWidth) | intWrapMul (w : IntWidth)
   | intBitAnd (w : IntWidth) | intBitOr (w : IntWidth) | intBitXor (w : IntWidth) | intBitNot (w : IntWidth)
+  | intShl (w : IntWidth) | intLshr (w : IntWidth) | intAshr (w : IntWidth)
+  | intRotl (w : IntWidth) | intRotr (w : IntWidth)
+  | intCountOnes (w : IntWidth) | intLeadingZeros (w : IntWidth) | intTrailingZeros (w : IntWidth)
   | int32FromInt | int32ToInt | int32Quot | int32Rem | int32Compare
   | uint32FromInt | uint32ToInt | uint32Compare
   | uint64FromInt | uint64ToInt | uint64WrapFromInt | uint64WrapToInt | uint64Compare
@@ -390,7 +393,12 @@ structure ResolvedFieldStep where
 mutual
   inductive TExpr where
     | intLit (val : Int) (span : Span)
+    | int32Lit (val : Int) (span : Span)
+    | uint32Lit (val : Nat) (span : Span)
+    | uint64Lit (val : Nat) (span : Span)
+    | byteLit (val : Nat) (span : Span)
     | floatLit (val : Float) (span : Span)
+    | float32Lit (val : Float32) (span : Span)
     | boolLit (val : Bool) (span : Span)
     | charLit (val : Char) (span : Span)
     | stringLit (val : String) (span : Span)
@@ -422,6 +430,7 @@ mutual
     | var (name : String) (ty : InferTy) (span : Span)
     | boolLit (val : Bool) (span : Span)
     | intLit (val : Int) (span : Span)
+    | fixedIntLit (width : IntWidth) (val : Int) (span : Span)
     | charLit (val : Char) (span : Span)
     | unitLit (span : Span)
     | tuple (elems : List TPat) (ty : InferTy) (span : Span)
@@ -737,6 +746,13 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Byte", "bitOr" => some (.intBitOr .u8, mono (.fn [.byte, .byte] .byte))
   | "Byte", "bitXor" => some (.intBitXor .u8, mono (.fn [.byte, .byte] .byte))
   | "Byte", "bitNot" => some (.intBitNot .u8, mono (.fn [.byte] .byte))
+  | "Byte", "shl" => some (.intShl .u8, mono (.fn [.byte, .int] .byte))
+  | "Byte", "lshr" => some (.intLshr .u8, mono (.fn [.byte, .int] .byte))
+  | "Byte", "rotl" => some (.intRotl .u8, mono (.fn [.byte, .int] .byte))
+  | "Byte", "rotr" => some (.intRotr .u8, mono (.fn [.byte, .int] .byte))
+  | "Byte", "countOnes" => some (.intCountOnes .u8, mono (.fn [.byte] .int))
+  | "Byte", "leadingZeros" => some (.intLeadingZeros .u8, mono (.fn [.byte] .int))
+  | "Byte", "trailingZeros" => some (.intTrailingZeros .u8, mono (.fn [.byte] .int))
   | "Byte", "compare" => some (.byteCompare, mono (.fn [.byte, .byte] ordTy))
   | "Char", "fromInt" => some (.charFromInt, mono (.fn [.int] maybeChar))
   | "Char", "toInt" => some (.charToInt, mono (.fn [.char] .int))
@@ -752,6 +768,14 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Int", "bitOr" => some (.intBitOr .i64, mono (.fn [.int, .int] .int))
   | "Int", "bitXor" => some (.intBitXor .i64, mono (.fn [.int, .int] .int))
   | "Int", "bitNot" => some (.intBitNot .i64, mono (.fn [.int] .int))
+  | "Int", "shl" => some (.intShl .i64, mono (.fn [.int, .int] .int))
+  | "Int", "lshr" => some (.intLshr .i64, mono (.fn [.int, .int] .int))
+  | "Int", "ashr" => some (.intAshr .i64, mono (.fn [.int, .int] .int))
+  | "Int", "rotl" => some (.intRotl .i64, mono (.fn [.int, .int] .int))
+  | "Int", "rotr" => some (.intRotr .i64, mono (.fn [.int, .int] .int))
+  | "Int", "countOnes" => some (.intCountOnes .i64, mono (.fn [.int] .int))
+  | "Int", "leadingZeros" => some (.intLeadingZeros .i64, mono (.fn [.int] .int))
+  | "Int", "trailingZeros" => some (.intTrailingZeros .i64, mono (.fn [.int] .int))
   | "Int", "compare" => some (.intCompare, mono (.fn [.int, .int] ordTy))
   | "Int32", "min" => some (.intConst .i32 false, mono .int32)
   | "Int32", "max" => some (.intConst .i32 true, mono .int32)
@@ -766,6 +790,14 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Int32", "bitOr" => some (.intBitOr .i32, mono (.fn [.int32, .int32] .int32))
   | "Int32", "bitXor" => some (.intBitXor .i32, mono (.fn [.int32, .int32] .int32))
   | "Int32", "bitNot" => some (.intBitNot .i32, mono (.fn [.int32] .int32))
+  | "Int32", "shl" => some (.intShl .i32, mono (.fn [.int32, .int] .int32))
+  | "Int32", "lshr" => some (.intLshr .i32, mono (.fn [.int32, .int] .int32))
+  | "Int32", "ashr" => some (.intAshr .i32, mono (.fn [.int32, .int] .int32))
+  | "Int32", "rotl" => some (.intRotl .i32, mono (.fn [.int32, .int] .int32))
+  | "Int32", "rotr" => some (.intRotr .i32, mono (.fn [.int32, .int] .int32))
+  | "Int32", "countOnes" => some (.intCountOnes .i32, mono (.fn [.int32] .int))
+  | "Int32", "leadingZeros" => some (.intLeadingZeros .i32, mono (.fn [.int32] .int))
+  | "Int32", "trailingZeros" => some (.intTrailingZeros .i32, mono (.fn [.int32] .int))
   | "Int32", "compare" => some (.int32Compare, mono (.fn [.int32, .int32] ordTy))
   | "UInt32", "min" => some (.intConst .u32 false, mono .uint32)
   | "UInt32", "max" => some (.intConst .u32 true, mono .uint32)
@@ -778,6 +810,13 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "UInt32", "bitOr" => some (.intBitOr .u32, mono (.fn [.uint32, .uint32] .uint32))
   | "UInt32", "bitXor" => some (.intBitXor .u32, mono (.fn [.uint32, .uint32] .uint32))
   | "UInt32", "bitNot" => some (.intBitNot .u32, mono (.fn [.uint32] .uint32))
+  | "UInt32", "shl" => some (.intShl .u32, mono (.fn [.uint32, .int] .uint32))
+  | "UInt32", "lshr" => some (.intLshr .u32, mono (.fn [.uint32, .int] .uint32))
+  | "UInt32", "rotl" => some (.intRotl .u32, mono (.fn [.uint32, .int] .uint32))
+  | "UInt32", "rotr" => some (.intRotr .u32, mono (.fn [.uint32, .int] .uint32))
+  | "UInt32", "countOnes" => some (.intCountOnes .u32, mono (.fn [.uint32] .int))
+  | "UInt32", "leadingZeros" => some (.intLeadingZeros .u32, mono (.fn [.uint32] .int))
+  | "UInt32", "trailingZeros" => some (.intTrailingZeros .u32, mono (.fn [.uint32] .int))
   | "UInt32", "compare" => some (.uint32Compare, mono (.fn [.uint32, .uint32] ordTy))
   | "UInt64", "min" => some (.intConst .u64 false, mono .uint64)
   | "UInt64", "max" => some (.intConst .u64 true, mono .uint64)
@@ -792,6 +831,13 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "UInt64", "bitOr" => some (.intBitOr .u64, mono (.fn [.uint64, .uint64] .uint64))
   | "UInt64", "bitXor" => some (.intBitXor .u64, mono (.fn [.uint64, .uint64] .uint64))
   | "UInt64", "bitNot" => some (.intBitNot .u64, mono (.fn [.uint64] .uint64))
+  | "UInt64", "shl" => some (.intShl .u64, mono (.fn [.uint64, .int] .uint64))
+  | "UInt64", "lshr" => some (.intLshr .u64, mono (.fn [.uint64, .int] .uint64))
+  | "UInt64", "rotl" => some (.intRotl .u64, mono (.fn [.uint64, .int] .uint64))
+  | "UInt64", "rotr" => some (.intRotr .u64, mono (.fn [.uint64, .int] .uint64))
+  | "UInt64", "countOnes" => some (.intCountOnes .u64, mono (.fn [.uint64] .int))
+  | "UInt64", "leadingZeros" => some (.intLeadingZeros .u64, mono (.fn [.uint64] .int))
+  | "UInt64", "trailingZeros" => some (.intTrailingZeros .u64, mono (.fn [.uint64] .int))
   | "UInt64", "compare" => some (.uint64Compare, mono (.fn [.uint64, .uint64] ordTy))
   | "Bool", "compare" => some (.boolCompare, mono (.fn [.bool, .bool] ordTy))
   | "Unit", "compare" => some (.unitCompare, mono (.fn [.unit, .unit] ordTy))
@@ -1469,6 +1515,13 @@ private def checkPat (fuel : Nat) (tenv : TypeEnv)
         throw { span := sp, message := "refutable integer pattern is not allowed in `let`, function, or lambda parameter; use exhaustive `case`" }
       let s' <- unify st.rigidVars sp matchTy .int st.subst
       return ((.intLit n sp, []), { st with subst := s' })
+    | .fixedIntLit w n sp =>
+      if irrefutableOnly then
+        throw { span := sp, message := "refutable integer pattern is not allowed in `let`, function, or lambda parameter; use exhaustive `case`" }
+      let wTy : InferTy := match w with
+        | .i64 => .int | .i32 => .int32 | .u32 => .uint32 | .u64 => .uint64 | .u8 => .byte
+      let s' <- unify st.rigidVars sp matchTy wTy st.subst
+      return ((.fixedIntLit w n sp, []), { st with subst := s' })
     | .charLit c sp =>
       if irrefutableOnly then
         throw { span := sp, message := "refutable char pattern is not allowed in `let`, function, or lambda parameter; use exhaustive `case`" }
@@ -1598,6 +1651,7 @@ private def tpatToMPat (fuel : Nat) (tenv : TypeEnv) (sp : Span) (p : TPat) :
     | .wild _ _ | .var _ _ _ => .ok .wild
     | .boolLit b _ => .ok (.con (.boolLit b) [])
     | .intLit n _ => .ok (.con (.intLit n) [])
+    | .fixedIntLit _ n _ => .ok (.con (.intLit n) [])
     | .charLit c _ => .ok (.con (.charLit c) [])
     | .unitLit _ => .ok (.con .unitLit [])
     | .tuple es _ _ => do
@@ -1758,7 +1812,12 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
   | fuel' + 1 =>
     match e with
     | .intLit n sp => return ((.intLit n sp, .int), st)
+    | .int32Lit n sp => return ((.int32Lit n sp, .int32), st)
+    | .uint32Lit n sp => return ((.uint32Lit n sp, .uint32), st)
+    | .uint64Lit n sp => return ((.uint64Lit n sp, .uint64), st)
+    | .byteLit n sp => return ((.byteLit n sp, .byte), st)
     | .floatLit f sp => return ((.floatLit f sp, .float), st)
+    | .float32Lit f sp => return ((.float32Lit f sp, .float32), st)
     | .boolLit b sp => return ((.boolLit b sp, .bool), st)
     | .charLit c sp => return ((.charLit c sp, .char), st)
     | .stringLit s sp => return ((.stringLit s sp, .string), st)
@@ -2338,7 +2397,7 @@ private def collectAstPatNames (fuel : Nat) (p : Pat) : List String :=
   | 0 => []
   | fuel' + 1 =>
     match p with
-    | .wild _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => []
+    | .wild _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => []
     | .var name _ => [name]
     | .tuple elems _ => elems.foldl (fun acc e => acc ++ collectAstPatNames fuel' e) []
     | .ctor _ args _ => args.foldl (fun acc a => acc ++ collectAstPatNames fuel' a) []
@@ -2349,7 +2408,8 @@ private def collectAstFreeVars (fuel : Nat) (bound : List String) (e : Expr) : L
   | 0 => []
   | fuel' + 1 =>
     match e with
-    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
     | .qualVar _ _ _ | .ctor _ _ | .qualCtor _ _ _ | .hole _ _ => []
     | .var name _ => if bound.contains name then [] else [name]
     | .tuple elems _ | .arrayLit elems _ =>
@@ -2589,6 +2649,7 @@ private def syncTPatWithTy (fuel : Nat) (s : Subst) (p : TPat) (targetTy : Infer
     | .var n _ sp => .var n targetTy sp
     | .boolLit v sp => .boolLit v sp
     | .intLit v sp => .intLit v sp
+    | .fixedIntLit w v sp => .fixedIntLit w v sp
     | .charLit v sp => .charLit v sp
     | .unitLit sp => .unitLit sp
     | .tuple elems _ sp =>
@@ -2643,7 +2704,12 @@ private def rewriteSccTopRefs (fuel : Nat) (sccMap : List (String × List InferT
   | fuel' + 1 =>
     match e with
     | .intLit v sp => .intLit v sp
+    | .int32Lit v sp => .int32Lit v sp
+    | .uint32Lit v sp => .uint32Lit v sp
+    | .uint64Lit v sp => .uint64Lit v sp
+    | .byteLit v sp => .byteLit v sp
     | .floatLit v sp => .floatLit v sp
+    | .float32Lit v sp => .float32Lit v sp
     | .boolLit v sp => .boolLit v sp
     | .charLit v sp => .charLit v sp
     | .stringLit v sp => .stringLit v sp
@@ -2708,7 +2774,12 @@ private abbrev LinEnv := List LinSlot
 
 private def texprTyLocal : TExpr -> InferTy
   | .intLit _ _ => .int
+  | .int32Lit _ _ => .int32
+  | .uint32Lit _ _ => .uint32
+  | .uint64Lit _ _ => .uint64
+  | .byteLit _ _ => .byte
   | .floatLit _ _ => .float
+  | .float32Lit _ _ => .float32
   | .boolLit _ _ => .bool
   | .charLit _ _ => .char
   | .stringLit _ _ => .string
@@ -2729,7 +2800,7 @@ private def collectTPatNamesLocal (fuel : Nat) (p : TPat) : List String :=
   | 0 => []
   | fuel' + 1 =>
     match p with
-    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => []
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => []
     | .var name _ _ => [name]
     | .tuple elems _ _ => elems.foldl (fun acc e => acc ++ collectTPatNamesLocal fuel' e) []
     | .ctor _ _ _ args _ _ => args.foldl (fun acc a => acc ++ collectTPatNamesLocal fuel' a) []
@@ -2740,7 +2811,8 @@ private def collectTExprFreeVarsLocal (fuel : Nat) (bound : List String) (e : TE
   | 0 => []
   | fuel' + 1 =>
     match e with
-    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
     | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => []
     | .localVar n _ _ => if bound.contains n then [] else [n]
     | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
@@ -2819,7 +2891,7 @@ private def bindLinPat (fuel : Nat) (tenv : TypeEnv) (linVars : List Nat) (s : S
       let isLin := !inBorrow && classifyOwnership tenv linVars s ty == .linear
       if isLin && name.startsWith "_" then none
       else some [(name, scopeId, isLin, false)]
-    | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => some []
+    | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => some []
     | .tuple elems _ _ =>
       elems.foldlM (fun acc e => do
         let ps <- bindLinPat fuel' tenv linVars s scopeId inBorrow e
@@ -2847,7 +2919,8 @@ private def checkLinExpr (fuel : Nat) (tenv : TypeEnv) (linVars : List Nat) (s :
   | 0 => none
   | fuel' + 1 =>
     match e with
-    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
     | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ =>
       some env
     | .localVar name _ _ =>

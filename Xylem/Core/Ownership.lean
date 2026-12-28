@@ -371,7 +371,7 @@ private def collectPatNamesChecked (fuel : Nat) (file : String) (sp : Span) (p :
   | 0 => .error { file := file, span := sp, message := "pattern variable collection recursion depth exceeded" }
   | fuel' + 1 =>
     match p with
-    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => .ok []
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => .ok []
     | .var n _ _ => .ok [n]
     | .tuple es _ _ =>
       es.foldlM (fun a sub => do .ok (a ++ (<- collectPatNamesChecked fuel' file sp sub))) []
@@ -383,7 +383,12 @@ private def collectPatNamesChecked (fuel : Nat) (file : String) (sp : Span) (p :
 /-- Extract the inferred `InferTy` of a `TExpr` (used to map callee parameter lifetimes to return lifetimes). -/
 private def texprTy : TExpr -> InferTy
   | .intLit _ _ => .int
+  | .int32Lit _ _ => .int32
+  | .uint32Lit _ _ => .uint32
+  | .uint64Lit _ _ => .uint64
+  | .byteLit _ _ => .byte
   | .floatLit _ _ => .float
+  | .float32Lit _ _ => .float32
   | .boolLit _ _ => .bool
   | .charLit _ _ => .char
   | .stringLit _ _ => .string
@@ -410,7 +415,8 @@ private def texprTy : TExpr -> InferTy
   | .caseGuards _ ty _ => ty
 
 private def texprSpan : TExpr -> Span
-  | .intLit _ sp | .floatLit _ sp | .boolLit _ sp | .charLit _ sp | .stringLit _ sp
+  | .intLit _ sp | .int32Lit _ sp | .uint32Lit _ sp | .uint64Lit _ sp | .byteLit _ sp
+  | .floatLit _ sp | .float32Lit _ sp | .boolLit _ sp | .charLit _ sp | .stringLit _ sp
   | .unitLit sp | .localVar _ _ sp | .topRef _ _ _ sp | .foreignRef _ _ _ sp
   | .builtinRef _ _ _ sp | .derivedCompareRef _ _ _ sp | .ctorVal _ _ _ _ _ sp
   | .tupleLit _ _ sp | .arrayLit _ _ _ sp | .recordLit _ _ _ _ sp
@@ -430,7 +436,8 @@ private def collectUsedVarsChecked (fuel : Nat) (file : String) (sp : Span)
     let walkList (xs : List TExpr) : Except OwnershipError (List String) :=
       xs.foldlM (fun a x => do .ok (a ++ (<- collectUsedVarsChecked fuel' file sp bound x))) []
     match e with
-    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
     | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => .ok []
     | .localVar n _ _ => .ok (addIfFree n)
     | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => walkList args
@@ -533,7 +540,7 @@ private def bindTPatSlots (file : String) (tenv : TypeEnv) (linVars : List Nat) 
           else if !inheritedOrigins.isEmpty then inheritedOrigins
           else paramOrigs
         return [{ name := name, kind := k, status := .live, scopeId := scopeId, origins := origs, span := sp }]
-      | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => return []
+      | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => return []
       | .tuple es pty _ =>
         let subBorrow := inBorrow || match applySubst s pty with | .borrow _ _ => true | _ => false
         let mut out : List VarSlot := []
@@ -680,7 +687,8 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
   | 0 => throw { file := ctx.file, span := Span.point { offset := 0, line := 1, col := 1 }, message := "ownership checker recursion depth exceeded" }
   | fuel' + 1 =>
     match e with
-    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
     | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ =>
       return (env, [])
     | .localVar name _ sp =>
@@ -1814,7 +1822,7 @@ private def bindTPatRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
     let (peeledR?, matchVal) := peelRTyBorrows 64 val
     let effR? := match peeledR? with | some r => some r | none => inBorrowR?
     match pat with
-    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => pure []
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => pure []
     | .var name _ _ => pure [(name, val)]
     | .tuple ps _ _ =>
       match matchVal with
@@ -1933,7 +1941,8 @@ private def evalRTy (fuel : Nat) (ctx : OwnCtx) (env : List (String × RTy))
   | fuel' + 1 =>
     let sp := texprSpan e
     match e with
-    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _ =>
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _ =>
       pure .scalar
     | .localVar name ty _ =>
       match env.find? (fun (k, _) => k == name) with

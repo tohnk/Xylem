@@ -150,6 +150,9 @@ inductive CoreUnOp where
   | assertCond
   | intConst (w : IntWidth) (isMax : Bool)
   | intBitNot (w : IntWidth)
+  | intCountOnes (w : IntWidth)
+  | intLeadingZeros (w : IntWidth)
+  | intTrailingZeros (w : IntWidth)
   | int32Neg
   | int32FromInt
   | int32ToInt
@@ -264,6 +267,11 @@ inductive CoreBinOp where
   | intBitAnd (w : IntWidth)
   | intBitOr (w : IntWidth)
   | intBitXor (w : IntWidth)
+  | intShl (w : IntWidth)
+  | intLshr (w : IntWidth)
+  | intAshr (w : IntWidth)
+  | intRotl (w : IntWidth)
+  | intRotr (w : IntWidth)
   | vecAdd (dim : Nat)
   | vecSub (dim : Nat)
   | vecMul (dim : Nat)
@@ -344,8 +352,12 @@ inductive CorePrimOp where
 /-- Pure atomic scalar/variable values (no heap allocation, no traps). -/
 inductive Atom where
   | intLit (val : Int)
+  | int32Lit (val : Int)
+  | uint32Lit (val : Nat)
+  | uint64Lit (val : Nat)
   | byteLit (val : Nat)
   | floatLit (val : Float)
+  | float32Lit (val : Float32)
   | boolLit (val : Bool)
   | charLit (val : Char)
   | unitLit
@@ -354,8 +366,12 @@ inductive Atom where
 
 def Atom.ty : Atom -> Ty
   | .intLit _ => .int
+  | .int32Lit _ => .int32
+  | .uint32Lit _ => .uint32
+  | .uint64Lit _ => .uint64
   | .byteLit _ => .byte
   | .floatLit _ => .float
+  | .float32Lit _ => .float32
   | .boolLit _ => .bool
   | .charLit _ => .char
   | .unitLit => .unit

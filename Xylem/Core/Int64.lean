@@ -24,6 +24,7 @@ def u64Max : Nat := (2 ^ 64 : Nat) - 1
 inductive TrapReason where
   | intOverflow
   | divByZero
+  | invalidShift
   | nonFiniteFloat
   | byteOverflow
   | indexOutOfBounds
@@ -35,6 +36,7 @@ inductive TrapReason where
 def TrapReason.message : TrapReason -> String
   | .intOverflow => "integer overflow"
   | .divByZero => "division by zero"
+  | .invalidShift => "invalid shift amount"
   | .nonFiniteFloat => "non-finite float"
   | .byteOverflow => "byte overflow"
   | .indexOutOfBounds => "index out of bounds"
@@ -110,6 +112,72 @@ inductive IntWidth where
   | u64
   | u8
   deriving Repr, BEq, DecidableEq
+
+def IntWidth.bitWidth : IntWidth -> Nat
+  | .i64 => 64
+  | .i32 => 32
+  | .u32 => 32
+  | .u64 => 64
+  | .u8 => 8
+
+def IntWidth.suffix : IntWidth -> String
+  | .i64 => ""
+  | .i32 => "i32"
+  | .u32 => "u32"
+  | .u64 => "u64"
+  | .u8 => "u8"
+
+/-- Total bit-population count over the low `width` bits of `u`. -/
+def bitCountOnes (width : Nat) (u : Nat) : Nat :=
+  let rec go : Nat -> Nat -> Nat -> Nat
+    | 0, _, acc => acc
+    | k + 1, v, acc => go k (v / 2) (acc + (v % 2))
+  go width u 0
+
+/-- Total leading-zero count over the low `width` bits of `u` (returns `width` when `u % 2^width == 0`). -/
+def bitLeadingZeros (width : Nat) (u : Nat) : Nat :=
+  let rec go : Nat -> Nat -> Nat
+    | 0, acc => acc
+    | k + 1, acc =>
+      if (u / (2 ^ k)) % 2 == 1 then acc
+      else go k (acc + 1)
+  go width 0
+
+/-- Total trailing-zero count over the low `width` bits of `u` (returns `width` when `u % 2^width == 0`). -/
+def bitTrailingZeros (width : Nat) (u : Nat) : Nat :=
+  let rec go : Nat -> Nat -> Nat -> Nat
+    | 0, _, acc => acc
+    | k + 1, v, acc =>
+      if v % 2 == 1 then acc
+      else go k (v / 2) (acc + 1)
+  go width u 0
+
+/-- Exact `width`-bit bitwise left rotate of unsigned bit pattern `u` by `0 <= n < width`. -/
+def bitRotl (width : Nat) (u : Nat) (n : Nat) : Nat :=
+  let mask := 2 ^ width
+  let um := u % mask
+  if n == 0 then um
+  else (((um * (2 ^ n)) % mask) ||| (um / (2 ^ (width - n)))) % mask
+
+/-- Exact `width`-bit bitwise right rotate of unsigned bit pattern `u` by `0 <= n < width`. -/
+def bitRotr (width : Nat) (u : Nat) (n : Nat) : Nat :=
+  let mask := 2 ^ width
+  let um := u % mask
+  if n == 0 then um
+  else ((um / (2 ^ n)) ||| ((um * (2 ^ (width - n))) % mask)) % mask
+
+/-- Exact `width`-bit arithmetic right shift of two's-complement bit pattern `u` by `0 <= n < width`. -/
+def bitAshrBits (width : Nat) (isNeg : Bool) (u : Nat) (n : Nat) : Nat :=
+  let mask := 2 ^ width
+  let um := u % mask
+  if n == 0 then um
+  else
+    let shifted := um / (2 ^ n)
+    if isNeg then
+      let signFill := (mask - 1) - (2 ^ (width - n) - 1)
+      (shifted ||| signFill) % mask
+    else
+      shifted
 
 inductive FloatMathUnOp where
   | sin

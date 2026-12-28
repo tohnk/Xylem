@@ -1,5 +1,6 @@
 import Xylem.Core.Span
 import Xylem.Core.Layer
+import Xylem.Core.Int64
 
 namespace Xylem.Core
 
@@ -56,6 +57,7 @@ inductive Pat where
   | var (name : String) (span : Span)
   | boolLit (val : Bool) (span : Span)
   | intLit (val : Int) (span : Span)
+  | fixedIntLit (width : IntWidth) (val : Int) (span : Span)
   | charLit (val : Char) (span : Span)
   | unitLit (span : Span)
   | tuple (elems : List Pat) (span : Span)
@@ -66,7 +68,12 @@ inductive Pat where
 mutual
   inductive Expr where
     | intLit (val : Int) (span : Span)
+    | int32Lit (val : Int) (span : Span)
+    | uint32Lit (val : Nat) (span : Span)
+    | uint64Lit (val : Nat) (span : Span)
+    | byteLit (val : Nat) (span : Span)
     | floatLit (val : Float) (span : Span)
+    | float32Lit (val : Float32) (span : Span)
     | boolLit (val : Bool) (span : Span)
     | charLit (val : Char) (span : Span)
     | stringLit (val : String) (span : Span)
@@ -207,7 +214,12 @@ structure Module where
 
 def Expr.span : Expr -> Span
   | .intLit _ s => s
+  | .int32Lit _ s => s
+  | .uint32Lit _ s => s
+  | .uint64Lit _ s => s
+  | .byteLit _ s => s
   | .floatLit _ s => s
+  | .float32Lit _ s => s
   | .boolLit _ s => s
   | .charLit _ s => s
   | .stringLit _ s => s
@@ -237,6 +249,7 @@ def Pat.span : Pat -> Span
   | .var _ s => s
   | .boolLit _ s => s
   | .intLit _ s => s
+  | .fixedIntLit _ _ s => s
   | .charLit _ s => s
   | .unitLit s => s
   | .tuple _ s => s

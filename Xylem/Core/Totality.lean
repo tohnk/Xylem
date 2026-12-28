@@ -204,7 +204,7 @@ private def collectTotPatNames (fuel : Nat) (p : TPat) : Except String (List Str
   | 0 => .error "totality checker: pattern nesting depth exceeded"
   | fuel' + 1 =>
     match p with
-    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => .ok []
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => .ok []
     | .var v _ _ => .ok [v]
     | .tuple es _ _ =>
       es.foldlM (fun acc sub => do .ok (acc ++ (<- collectTotPatNames fuel' sub))) []
@@ -228,7 +228,7 @@ private def bindPatSubterms (fuel : Nat) (root : String) (strictNow : Bool) (p :
   | 0 => []
   | fuel' + 1 =>
     match p with
-    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .charLit _ _ | .unitLit _ => []
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => []
     | .var v _ _ => [(v, root, strictNow)]
     | .tuple es _ _ =>
       es.foldl (fun acc sub => acc ++ bindPatSubterms fuel' root true sub) []
@@ -263,7 +263,8 @@ private def collectCallSites (fuel : Nat) (file : String) (localNames : List Str
       xs.foldlM (fun acc x => do
         .ok (acc ++ (<- collectCallSites fuel' file localNames subterms conds aliases shadowed x))) []
     match e with
-    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
     | .localVar _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => .ok []
     | .topRef fnName _ _ sp =>
       if localNames.contains fnName then

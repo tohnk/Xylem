@@ -45,6 +45,7 @@ structure HolModuleExport where
 def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .assertCond
   | .int32Quot | .int32Rem
+  | .intShl _ | .intLshr _ | .intAshr _ | .intRotl _ | .intRotr _
   | .floatAdd | .floatSub | .floatMul | .floatDiv
   | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt | .floatToFloat32
   | .float32Add | .float32Sub | .float32Mul | .float32Div
@@ -59,6 +60,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .intConst _ _
   | .intWrapAdd _ | .intWrapSub _ | .intWrapMul _
   | .intBitAnd _ | .intBitOr _ | .intBitXor _ | .intBitNot _
+  | .intCountOnes _ | .intLeadingZeros _ | .intTrailingZeros _
   | .int32FromInt | .int32ToInt | .int32Compare
   | .uint32FromInt | .uint32ToInt | .uint32Compare
   | .uint64FromInt | .uint64ToInt | .uint64WrapFromInt | .uint64WrapToInt | .uint64Compare
@@ -87,6 +89,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .intConst _ _ => 0
   | .assertCond
   | .intBitNot _
+  | .intCountOnes _ | .intLeadingZeros _ | .intTrailingZeros _
   | .int32FromInt | .int32ToInt
   | .uint32FromInt | .uint32ToInt
   | .uint64FromInt | .uint64ToInt | .uint64WrapFromInt | .uint64WrapToInt
@@ -108,6 +111,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => 1
   | .intWrapAdd _ | .intWrapSub _ | .intWrapMul _
   | .intBitAnd _ | .intBitOr _ | .intBitXor _
+  | .intShl _ | .intLshr _ | .intAshr _ | .intRotl _ | .intRotr _
   | .int32Quot | .int32Rem | .int32Compare
   | .uint32Compare | .uint64Compare
   | .floatAdd | .floatSub | .floatMul | .floatDiv
@@ -161,6 +165,14 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .intBitOr w => s!"{intWidthPrefix w}.bitOr"
   | .intBitXor w => s!"{intWidthPrefix w}.bitXor"
   | .intBitNot w => s!"{intWidthPrefix w}.bitNot"
+  | .intShl w => s!"{intWidthPrefix w}.shl"
+  | .intLshr w => s!"{intWidthPrefix w}.lshr"
+  | .intAshr w => s!"{intWidthPrefix w}.ashr"
+  | .intRotl w => s!"{intWidthPrefix w}.rotl"
+  | .intRotr w => s!"{intWidthPrefix w}.rotr"
+  | .intCountOnes w => s!"{intWidthPrefix w}.countOnes"
+  | .intLeadingZeros w => s!"{intWidthPrefix w}.leadingZeros"
+  | .intTrailingZeros w => s!"{intWidthPrefix w}.trailingZeros"
   | .int32FromInt => "Int32.fromInt"
   | .int32ToInt => "Int32.toInt"
   | .int32Quot => "Int32.quot"
@@ -516,6 +528,17 @@ private def splitAdtCaseArms (adtName : String) (arms : List TCaseArm) :
 
 /-- Verify that a scalar `case` (`Bool`, `Int`, `Char`, `Unit`) is exhaustive on its own,
     so `texprToHol` and `collectExprVCs` are fail-closed even standalone. -/
+private def fixedIntHolLit (w : IntWidth) (n : Int) : HolTerm :=
+  match w with
+  | .i64 => .intLit n
+  | .i32 => .app (.const "Int32.lit" (.arrow .int (.adt "Int32" []))) (.intLit n)
+  | .u32 => .app (.const "UInt32.lit" (.arrow .int (.adt "UInt32" []))) (.intLit n)
+  | .u64 => .app (.const "UInt64.lit" (.arrow .int (.adt "UInt64" []))) (.intLit n)
+  | .u8 => .app (.const "Byte.lit" (.arrow .int .byte)) (.intLit n)
+
+private def isFixedWidthScalarAdt (adtName : String) : Bool :=
+  adtName == "Int32" || adtName == "UInt32" || adtName == "UInt64"
+
 private def checkScalarCaseExhaustive (hScrutTy : HolTy) (arms : List TCaseArm) :
     Except String Unit :=
   match arms.reverse with
@@ -565,7 +588,13 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
       | none => translateGuards armEnv armUsed arm.guards
     match e with
     | .intLit n _ => .ok (.intLit n)
+    | .int32Lit n _ => .ok (fixedIntHolLit .i32 n)
+    | .uint32Lit n _ => .ok (fixedIntHolLit .u32 (Int.ofNat n))
+    | .uint64Lit n _ => .ok (fixedIntHolLit .u64 (Int.ofNat n))
+    | .byteLit n _ => .ok (fixedIntHolLit .u8 (Int.ofNat n))
     | .floatLit f _ => .ok (.floatLit (toString f) f)
+    | .float32Lit f _ =>
+      .ok (.app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit (toString f.toFloat) f.toFloat))
     | .boolLit b _ => .ok (.boolLit b)
     | .charLit c _ => .ok (.charLit c)
     | .stringLit str _ => .ok (.strLit str)
@@ -916,6 +945,23 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
         -- Case 2: ADT constructor match (with optional trailing wildcard/variable catch-all expanded over remaining ctors!)
         match hScrutTy with
         | .adt adtName adtArgs =>
+          if isFixedWidthScalarAdt adtName then
+            checkScalarCaseExhaustive hScrutTy arms
+            match arms.reverse with
+            | [] => .error "HOL export: empty scalar `case`"
+            | last :: earlier => do
+              let lastEnv <-
+                match last.pat with
+                | .var vn _ _ => .ok ((vn, sH) :: dropShadowed [vn] env)
+                | .wild _ _ | .unitLit _ | .boolLit _ _ => .ok env
+                | _ => .error "HOL export: unsupported pattern in final arm of scalar `case`"
+              let lastH <- translateArmBody lastEnv used last
+              earlier.foldlM (fun acc arm => do
+                let bH <- translateArmBody env used arm
+                match arm.pat with
+                | .fixedIntLit w n _ => .ok (.ite (.eq sH (fixedIntHolLit w n)) bH acc)
+                | _ => .error "HOL export: unsupported pattern before final arm in scalar `case`") lastH
+          else
           let isCtorOrCatchAll :=
             arms.any (fun a => match a.pat with | .ctor _ _ _ _ _ _ => true | _ => false)
           if isCtorOrCatchAll then
@@ -982,6 +1028,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
               | .boolLit true _ => .ok (.ite sH bH acc)
               | .boolLit false _ => .ok (.ite (.not sH) bH acc)
               | .intLit n _ => .ok (.ite (.eq sH (.intLit n)) bH acc)
+              | .fixedIntLit w n _ => .ok (.ite (.eq sH (fixedIntHolLit w n)) bH acc)
               | .charLit c _ => .ok (.ite (.eq sH (.charLit c)) bH acc)
               | _ => .error "HOL export: unsupported pattern before final arm in scalar `case`") lastH
 
@@ -1044,7 +1091,8 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
       | some b => collectExprVCs fuel' tm caller callerDecH preconds aEnv aAll aExtra aHyps b
       | none => walkGuards aEnv aAll aExtra aHyps arm.guards
     match e with
-    | .intLit _ _ | .floatLit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
     | .localVar _ _ _ | .derivedCompareRef _ _ _ _ => .ok []
     | .foreignRef fnName _ _ _ =>
       .error s!"HOL VC generation: foreign function `{stripCanonPrefix fnName}` is forbidden in Layer 1 `core`"
@@ -1258,6 +1306,9 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
               .ok [mk "div_by_zero" sp
                 (.and (.neq b (.intLit 0))
                   (.not (.and (.eq a (.intLit i64Min)) (.eq b (.intLit (-1))))))]
+            | .intShl w, [_, n] | .intLshr w, [_, n] | .intAshr w, [_, n]
+            | .intRotl w, [_, n] | .intRotr w, [_, n] =>
+              .ok [mk "invalid_shift" sp (.and (.le (.intLit 0) n) (.lt n (.intLit (Int.ofNat w.bitWidth))))]
             | .byteAdd, [a, b] =>
               .ok [mk "byte_overflow" sp (.le (.add (.byteToInt a) (.byteToInt b)) (.intLit 255))]
             | .byteSub, [a, b] =>
@@ -1408,6 +1459,32 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
         -- Case 2: ADT constructor match (with optional trailing wildcard/variable catch-all)
         match hScrutTy with
         | .adt adtName adtArgs =>
+          if isFixedWidthScalarAdt adtName then
+            checkScalarCaseExhaustive hScrutTy arms
+            let totalArms := arms.length
+            let (armVCs, _) <-
+              ((List.range totalArms).zip arms).foldlM
+                (fun (acc : List RawVC × List HolTerm) (idx, arm) => do
+                  let (vcsAcc, priorNegs) := acc
+                  let isLast := idx + 1 == totalArms
+                  let (matchHyps, nextNegs, armEnv) <-
+                    match arm.pat with
+                    | .fixedIntLit w n _ =>
+                      let lH := fixedIntHolLit w n
+                      .ok ([HolTerm.eq sH lH], priorNegs ++ [HolTerm.neq sH lH], env)
+                    | .var vn _ _ =>
+                      if isLast then .ok ([], priorNegs, (vn, sH) :: dropShadowed [vn] env)
+                      else .error "HOL VC generation: variable pattern before final arm in scalar `case`"
+                    | .wild _ _ =>
+                      if isLast then .ok ([], priorNegs, env)
+                      else .error "HOL VC generation: wildcard pattern before final arm in scalar `case`"
+                    | _ => .error "HOL VC generation: unsupported pattern in fixed-width scalar `case`"
+                  let curHyps := pathHyps ++ priorNegs ++ matchHyps
+                  let thisVCs <- walkArm armEnv allBinders extraBinders curHyps arm
+                  .ok (vcsAcc ++ thisVCs, nextNegs))
+                ([], [])
+            .ok (scrutVCs ++ armVCs)
+          else
           let isCtorOrCatchAll :=
             arms.any (fun a => match a.pat with | .ctor _ _ _ _ _ _ => true | _ => false)
           if isCtorOrCatchAll then
@@ -1477,6 +1554,9 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
                   | .boolLit true _ => .ok ([sH], priorNegs ++ [HolTerm.not sH], env)
                   | .boolLit false _ => .ok ([HolTerm.not sH], priorNegs ++ [sH], env)
                   | .intLit n _ => .ok ([HolTerm.eq sH (.intLit n)], priorNegs ++ [HolTerm.neq sH (.intLit n)], env)
+                  | .fixedIntLit w n _ =>
+                    let lH := fixedIntHolLit w n
+                    .ok ([HolTerm.eq sH lH], priorNegs ++ [HolTerm.neq sH lH], env)
                   | .charLit c _ =>
                     .ok ([HolTerm.eq sH (.charLit c)], priorNegs ++ [HolTerm.neq sH (.charLit c)], env)
                   | .var vn _ _ =>

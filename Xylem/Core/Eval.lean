@@ -99,8 +99,12 @@ def lookupClo (name : String) : List CoreClosureFn -> Option CoreClosureFn
 
 def evalAtom (env : ValEnv) : Atom -> EvalResult
   | .intLit n => .ok (.int n)
+  | .int32Lit n => .ok (.int32 n)
+  | .uint32Lit n => .ok (.uint32 n)
+  | .uint64Lit n => .ok (.uint64 n)
   | .byteLit n => .ok (.byte n)
   | .floatLit f => .ok (.float f)
+  | .float32Lit f => .ok (.float32 f)
   | .boolLit b => .ok (.bool b)
   | .charLit c => .ok (.char c)
   | .unitLit => .ok .unit
@@ -279,6 +283,30 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .u64, .uint64 n => .ok (.uint64 (~~~(UInt64.ofNat n)).toNat)
     | .u8, .byte n => .ok (.byte (~~~(UInt8.ofNat n)).toNat)
     | _, _ => .internalError "type error in Core IR intBitNot"
+  | .intCountOnes w =>
+    match w, v with
+    | .i64, .int n => .ok (.int (Int.ofNat (bitCountOnes 64 (Int64.ofInt n).toUInt64.toNat)))
+    | .i32, .int32 n => .ok (.int (Int.ofNat (bitCountOnes 32 (Int32.ofInt n).toUInt32.toNat)))
+    | .u32, .uint32 n => .ok (.int (Int.ofNat (bitCountOnes 32 n)))
+    | .u64, .uint64 n => .ok (.int (Int.ofNat (bitCountOnes 64 n)))
+    | .u8, .byte n => .ok (.int (Int.ofNat (bitCountOnes 8 n)))
+    | _, _ => .internalError "type error in Core IR intCountOnes"
+  | .intLeadingZeros w =>
+    match w, v with
+    | .i64, .int n => .ok (.int (Int.ofNat (bitLeadingZeros 64 (Int64.ofInt n).toUInt64.toNat)))
+    | .i32, .int32 n => .ok (.int (Int.ofNat (bitLeadingZeros 32 (Int32.ofInt n).toUInt32.toNat)))
+    | .u32, .uint32 n => .ok (.int (Int.ofNat (bitLeadingZeros 32 n)))
+    | .u64, .uint64 n => .ok (.int (Int.ofNat (bitLeadingZeros 64 n)))
+    | .u8, .byte n => .ok (.int (Int.ofNat (bitLeadingZeros 8 n)))
+    | _, _ => .internalError "type error in Core IR intLeadingZeros"
+  | .intTrailingZeros w =>
+    match w, v with
+    | .i64, .int n => .ok (.int (Int.ofNat (bitTrailingZeros 64 (Int64.ofInt n).toUInt64.toNat)))
+    | .i32, .int32 n => .ok (.int (Int.ofNat (bitTrailingZeros 32 (Int32.ofInt n).toUInt32.toNat)))
+    | .u32, .uint32 n => .ok (.int (Int.ofNat (bitTrailingZeros 32 n)))
+    | .u64, .uint64 n => .ok (.int (Int.ofNat (bitTrailingZeros 64 n)))
+    | .u8, .byte n => .ok (.int (Int.ofNat (bitTrailingZeros 8 n)))
+    | _, _ => .internalError "type error in Core IR intTrailingZeros"
   | .int32Neg =>
     match v with
     | .int32 n => liftInt32Result (i32Neg n)
@@ -748,6 +776,99 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     | .u64, .uint64 a, .uint64 b => .ok (.uint64 (UInt64.ofNat a ^^^ UInt64.ofNat b).toNat)
     | .u8, .byte a, .byte b => .ok (.byte (UInt8.ofNat a ^^^ UInt8.ofNat b).toNat)
     | _, _, _ => .internalError "type error in intBitXor"
+  | .intShl w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int n =>
+      if n < 0 || n >= 64 then .trap .invalidShift
+      else .ok (.int ((Int64.ofInt a).toUInt64 <<< UInt64.ofNat n.toNat).toInt64.toInt)
+    | .i32, .int32 a, .int n =>
+      if n < 0 || n >= 32 then .trap .invalidShift
+      else .ok (.int32 ((Int32.ofInt a).toUInt32 <<< UInt32.ofNat n.toNat).toInt32.toInt)
+    | .u32, .uint32 a, .int n =>
+      if n < 0 || n >= 32 then .trap .invalidShift
+      else .ok (.uint32 (UInt32.ofNat a <<< UInt32.ofNat n.toNat).toNat)
+    | .u64, .uint64 a, .int n =>
+      if n < 0 || n >= 64 then .trap .invalidShift
+      else .ok (.uint64 (UInt64.ofNat a <<< UInt64.ofNat n.toNat).toNat)
+    | .u8, .byte a, .int n =>
+      if n < 0 || n >= 8 then .trap .invalidShift
+      else .ok (.byte (UInt8.ofNat a <<< UInt8.ofNat n.toNat).toNat)
+    | _, _, _ => .internalError "type error in intShl"
+  | .intLshr w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int n =>
+      if n < 0 || n >= 64 then .trap .invalidShift
+      else .ok (.int ((Int64.ofInt a).toUInt64 >>> UInt64.ofNat n.toNat).toInt64.toInt)
+    | .i32, .int32 a, .int n =>
+      if n < 0 || n >= 32 then .trap .invalidShift
+      else .ok (.int32 ((Int32.ofInt a).toUInt32 >>> UInt32.ofNat n.toNat).toInt32.toInt)
+    | .u32, .uint32 a, .int n =>
+      if n < 0 || n >= 32 then .trap .invalidShift
+      else .ok (.uint32 (UInt32.ofNat a >>> UInt32.ofNat n.toNat).toNat)
+    | .u64, .uint64 a, .int n =>
+      if n < 0 || n >= 64 then .trap .invalidShift
+      else .ok (.uint64 (UInt64.ofNat a >>> UInt64.ofNat n.toNat).toNat)
+    | .u8, .byte a, .int n =>
+      if n < 0 || n >= 8 then .trap .invalidShift
+      else .ok (.byte (UInt8.ofNat a >>> UInt8.ofNat n.toNat).toNat)
+    | _, _, _ => .internalError "type error in intLshr"
+  | .intAshr w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int n =>
+      if n < 0 || n >= 64 then .trap .invalidShift
+      else
+        let bits := bitAshrBits 64 (a < 0) (Int64.ofInt a).toUInt64.toNat n.toNat
+        .ok (.int (UInt64.ofNat bits).toInt64.toInt)
+    | .i32, .int32 a, .int n =>
+      if n < 0 || n >= 32 then .trap .invalidShift
+      else
+        let bits := bitAshrBits 32 (a < 0) (Int32.ofInt a).toUInt32.toNat n.toNat
+        .ok (.int32 (UInt32.ofNat bits).toInt32.toInt)
+    | _, _, _ => .internalError "type error in intAshr"
+  | .intRotl w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int n =>
+      if n < 0 || n >= 64 then .trap .invalidShift
+      else
+        let bits := bitRotl 64 (Int64.ofInt a).toUInt64.toNat n.toNat
+        .ok (.int (UInt64.ofNat bits).toInt64.toInt)
+    | .i32, .int32 a, .int n =>
+      if n < 0 || n >= 32 then .trap .invalidShift
+      else
+        let bits := bitRotl 32 (Int32.ofInt a).toUInt32.toNat n.toNat
+        .ok (.int32 (UInt32.ofNat bits).toInt32.toInt)
+    | .u32, .uint32 a, .int n =>
+      if n < 0 || n >= 32 then .trap .invalidShift
+      else .ok (.uint32 (bitRotl 32 a n.toNat))
+    | .u64, .uint64 a, .int n =>
+      if n < 0 || n >= 64 then .trap .invalidShift
+      else .ok (.uint64 (bitRotl 64 a n.toNat))
+    | .u8, .byte a, .int n =>
+      if n < 0 || n >= 8 then .trap .invalidShift
+      else .ok (.byte (bitRotl 8 a n.toNat))
+    | _, _, _ => .internalError "type error in intRotl"
+  | .intRotr w =>
+    match w, lhs, rhs with
+    | .i64, .int a, .int n =>
+      if n < 0 || n >= 64 then .trap .invalidShift
+      else
+        let bits := bitRotr 64 (Int64.ofInt a).toUInt64.toNat n.toNat
+        .ok (.int (UInt64.ofNat bits).toInt64.toInt)
+    | .i32, .int32 a, .int n =>
+      if n < 0 || n >= 32 then .trap .invalidShift
+      else
+        let bits := bitRotr 32 (Int32.ofInt a).toUInt32.toNat n.toNat
+        .ok (.int32 (UInt32.ofNat bits).toInt32.toInt)
+    | .u32, .uint32 a, .int n =>
+      if n < 0 || n >= 32 then .trap .invalidShift
+      else .ok (.uint32 (bitRotr 32 a n.toNat))
+    | .u64, .uint64 a, .int n =>
+      if n < 0 || n >= 64 then .trap .invalidShift
+      else .ok (.uint64 (bitRotr 64 a n.toNat))
+    | .u8, .byte a, .int n =>
+      if n < 0 || n >= 8 then .trap .invalidShift
+      else .ok (.byte (bitRotr 8 a n.toNat))
+    | _, _, _ => .internalError "type error in intRotr"
   | .vecAdd dim =>
     match dim, lhs, rhs with
     | 2, .vec2 x1 y1, .vec2 x2 y2 => checkFiniteVec2 (x1 + x2) (y1 + y2)

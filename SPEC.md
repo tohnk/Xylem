@@ -403,7 +403,7 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
   - **Stage 4 (Implemented — Bit Shifts & Typed Numeric Literal Suffixes):**
     - `shl`, `lshr`, `ashr` (`Int`/`Int32`), `rotl`, `rotr` (`T -> Int -> T`, trapping `.invalidShift` + HOL VC), plus total `countOnes`, `leadingZeros`, `trailingZeros`.
     - Compile-time range-checked typed literal suffixes (`42i32`, `10u32`, `0xFFu64`, `255u8`, `1.5f32`).
-  - **Stage 5 (Locked — Pending Implementation: Unboxed-by-Default Layout, `Box a`, & Bit-Packed Handles):**
+  - **Stage 5 (Implemented — Unboxed-by-Default Layout, `Box a`, & Bit-Packed Handles):**
     - Unboxed inline layout for all `tuple`s, `record`s, and non-recursive `data` types (flat primitive records directly C-layout compatible); explicit `Box a` for recursive heap types.
     - Bit-packed 8B `ArenaId`/`GcId` (`32/32`), 16B `SlotId` (`u64/u32/u32`), opt-in 8B `CompactSlotMap`/`CompactSlotId` (`16/24/24`), FIFO freelist, and deterministic slot retirement on generation overflow.
   - **Stage 6 (Locked — Pending Implementation: Zero-Copy Slices, Higher-Ranked `forall 'a.`, & Decoupled FFI Views):**

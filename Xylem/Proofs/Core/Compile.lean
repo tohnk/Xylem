@@ -1,0 +1,147 @@
+import Xylem.Core.Compile
+import Xylem.Proofs.Core.Isar
+
+namespace Xylem.Proofs.Core.Compile
+
+open Xylem.Core
+
+/-!
+Extrinsic Lean 4 verification theorems for Layer 1 (`Xylem.Core.Compile`):
+1. `exportModulesToHol_forbids_omitted_upstream_core`: multi-module HOL export fails closed
+   if any non-target upstream module is Layer 1 (`core`) (enforces `SEAM-S1-2`).
+2. `stripProofComments` / `extractProofHeaderName`: block comments (`proof{-c-}Math`),
+   nested block comments, and leading line comments never glue tokens or misparse headers (`C2-S1-7`).
+3. `verifyProjectModules` fail-closed DAG verification: every typecheck error propagates,
+   every module in the topological DAG is verified in exact order (`reps.length = tms.length`,
+   `reps.map (·.moduleName) = tms.map (·.name)`), and zero modules are silently skipped.
+Zero `sorry`, zero `admit`, zero custom axioms.
+-/
+
+/-! ### 1. Multi-Module HOL Export Fail-Closed Upstream `core` Guard (`SEAM-S1-2`) -/
+
+theorem exportModulesToHol_empty_fails (sources : List (String × String))
+    (hEmpty : typeCheckModules sources = .ok []) :
+    ∃ err, exportModulesToHol sources = .error err := by
+  unfold exportModulesToHol
+  simp only [bind, Except.bind, hEmpty, List.getLast?_nil, throw, throwThe, MonadExceptOf.throw]
+  exact ⟨_, rfl⟩
+
+/-- Multi-module HOL export ALWAYS fails closed whenever any upstream (non-last) module in
+    the topological DAG is a Layer 1 `core` module, preventing silent omission of mandatory VCs. -/
+theorem exportModulesToHol_forbids_omitted_upstream_core (sources : List (String × String))
+    (tms : List TModule) (tm : TModule) (upCore : TModule)
+    (hTC : typeCheckModules sources = .ok tms)
+    (hLast : tms.getLast? = some tm)
+    (hUpIn : upCore ∈ tms.dropLast)
+    (hUpCore : upCore.layer = .core) :
+    ∃ err, exportModulesToHol sources = .error err := by
+  unfold exportModulesToHol
+  simp only [bind, Except.bind, hTC, hLast]
+  have hMemFilt : upCore ∈ tms.dropLast.filter (fun m => m.layer == .core) := by
+    refine List.mem_filter.mpr ⟨hUpIn, ?_⟩
+    rw [hUpCore]; rfl
+  have hNotEmpty : (!(tms.dropLast.filter (fun m => m.layer == .core)).isEmpty) = true := by
+    cases hF : tms.dropLast.filter (fun m => m.layer == .core) with
+    | nil => rw [hF] at hMemFilt; cases hMemFilt
+    | cons _ _ => rfl
+  simp only [hNotEmpty, ↓reduceIte, throw, throwThe, MonadExceptOf.throw]
+  exact ⟨_, rfl⟩
+
+/-! ### 2. Proof Comment Stripping & Header Extraction (`C2-S1-7`) -/
+
+theorem extractProofHeaderName_block_comment_no_glue :
+    extractProofHeaderName "proof{-c-}Math\ntheorem t : True by arith\n" = some "Math" := by
+  decide
+
+theorem extractProofHeaderName_nested_block_comment :
+    extractProofHeaderName "{- outer {- inner -} -}proof Foo.Bar\n" = some "Foo.Bar" := by
+  decide
+
+theorem extractProofHeaderName_line_comment :
+    extractProofHeaderName "-- leading comment\nproof Math\n" = some "Math" := by
+  decide
+
+theorem extractProofHeaderName_missing_header :
+    extractProofHeaderName "-- only comments\n{- block -}\n" = none := by
+  decide
+
+/-! ### 3. Multi-Module Project Verification DAG Completeness & Fail-Closedness -/
+
+theorem verifyProjectModules_fail_closed_typecheck (sources : List (String × String))
+    (proofs : List (String × String × String)) (noTrapsInCore : Bool)
+    (explicitFiles : List String) (err : CompileError)
+    (hErr : typeCheckModules sources = .error err) :
+    ∃ msg, verifyProjectModules sources proofs noTrapsInCore explicitFiles = .error msg := by
+  unfold verifyProjectModules
+  simp only [bind, Except.bind, hErr]
+  exact ⟨_, rfl⟩
+
+private theorem foldlM_verify_names
+    (step : (List VerifiedModuleReport × List VerifiedInterface) -> TModule ->
+      Except String (List VerifiedModuleReport × List VerifiedInterface))
+    (hStep : ∀ acc tm reps' ifaces',
+      step acc tm = .ok (reps', ifaces') ->
+      reps'.map (·.moduleName) = acc.1.map (·.moduleName) ++ [tm.name]) :
+    ∀ (tms : List TModule) (init fin : List VerifiedModuleReport × List VerifiedInterface),
+      tms.foldlM step init = .ok fin ->
+      fin.1.map (·.moduleName) = init.1.map (·.moduleName) ++ tms.map (·.name)
+  | [], init, fin, hOk => by
+    simp [List.foldlM, pure, Except.pure] at hOk
+    subst hOk; simp
+  | tm :: rest, init, fin, hOk => by
+    simp only [List.foldlM, bind, Except.bind] at hOk
+    cases h1 : step init tm with
+    | error _ => simp [h1] at hOk
+    | ok mid =>
+      simp only [h1] at hOk
+      rcases mid with ⟨mReps, mIfaces⟩
+      have hSub := foldlM_verify_names step hStep rest (mReps, mIfaces) fin hOk
+      have hOne := hStep init tm mReps mIfaces h1
+      rw [hSub, hOne]
+      simp [List.append_assoc]
+
+/-- **DAG Verification Completeness:** Whenever `verifyProjectModules` succeeds on a
+    typechecked project `tms`, EVERY module in `tms` was verified in exact topological order
+    (`reps.map (·.moduleName) = tms.map (·.name)` and `reps.length = tms.length`) — no module
+    is ever silently dropped. -/
+theorem verifyProjectModules_verifies_every_module (sources : List (String × String))
+    (proofs : List (String × String × String)) (noTrapsInCore : Bool)
+    (explicitFiles : List String) (tms : List TModule) (reps : List VerifiedModuleReport)
+    (hTC : typeCheckModules sources = .ok tms)
+    (hOk : verifyProjectModules sources proofs noTrapsInCore explicitFiles = .ok reps) :
+    reps.map (·.moduleName) = tms.map (·.name) ∧ reps.length = tms.length := by
+  unfold verifyProjectModules at hOk
+  simp only [bind, Except.bind, pure, Except.pure, hTC] at hOk
+  split at hOk
+  · cases hOk
+  · rename_i fin hFold
+    rcases fin with ⟨finReps, finIfaces⟩
+    simp only [Except.ok.injEq] at hOk
+    subst hOk
+    have hModName : ∀ (tm : TModule) (pf? psrc? : Option String) (nt : Bool)
+        (ifaces : List VerifiedInterface) (chk auto : Bool)
+        (rep : VerifiedModuleReport) (iface : VerifiedInterface),
+        verifyModuleWithInterface tm pf? psrc? nt ifaces chk auto = .ok (rep, iface) ->
+        rep.moduleName = tm.name := by
+      intro tm pf? psrc? nt ifaces chk auto rep iface hV
+      unfold verifyModuleWithInterface at hV
+      simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hV
+      repeat (any_goals first | rfl | cases hV | split at hV)
+    have hNames := foldlM_verify_names _
+      (by
+        intro ⟨accReps, accIfaces⟩ tm reps' ifaces' hSt
+        dsimp only at hSt
+        split at hSt
+        · cases hSt
+        · rename_i rep iface hV
+          simp only [Except.ok.injEq] at hSt
+          rcases Prod.mk.inj hSt with ⟨h1, _⟩
+          subst h1
+          simp [hModName tm _ _ _ _ _ _ rep iface hV])
+      tms ([], []) (finReps, finIfaces) hFold
+    simp at hNames
+    refine ⟨hNames, ?_⟩
+    have hLen := congrArg List.length hNames
+    simpa using hLen
+
+end Xylem.Proofs.Core.Compile

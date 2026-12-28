@@ -592,7 +592,7 @@ theorem hasConstClash_sound (val : String -> Int) (les : List HolLin)
     hasConstClash les = false := by
   unfold hasConstClash
   cases h : les.any (fun e => match holLinIsConst e with | some c => decide (c > 0) | none => false) with
-  | false => exact h
+  | false => rfl
   | true =>
     exfalso
     rcases List.any_eq_true.mp h with ⟨e, heIn, hMatch⟩
@@ -1367,5 +1367,2105 @@ theorem arrSwap_matches_eval {es : List Val} {i j k : Int}
       have hNeJ : jN ≠ k.toNat := by omega
       have hNeI : iN ≠ k.toNat := by omega
       simp only [swapped, List.getElem_set_ne hNeJ, List.getElem_set_ne hNeI]
+
+/-! ### 7. General Injectivity of `holTyKeyChecked` & `holTermKeyChecked` (Prefix-Free Left-Inverse Parser) -/
+
+private theorem toString_string_eq (s : String) : toString s = s := rfl
+
+private theorem toList_intercalate_singleton (s : String) :
+    (String.intercalate "," [s]).toList = s.toList := by
+  simp
+
+private theorem toList_intercalate_cons_cons (a b : String) (rest : List String) :
+    (String.intercalate "," (a :: b :: rest)).toList =
+      a.toList ++ ',' :: (String.intercalate "," (b :: rest)).toList := by
+  simp [List.intercalate]
+
+private def isAsciiDigit (c : Char) : Bool :=
+  '0' <= c && c <= '9'
+
+private def parseNatPrefixGo (acc : Nat) : List Char -> Nat × List Char
+  | c :: rest =>
+    if isAsciiDigit c then
+      parseNatPrefixGo (acc * 10 + (c.toNat - '0'.toNat)) rest
+    else (acc, c :: rest)
+  | [] => (acc, [])
+
+private theorem digitChar_parse (d : Nat) (hd : d < 10) :
+    isAsciiDigit (Nat.digitChar d) = true ∧ (Nat.digitChar d).toNat - '0'.toNat = d := by
+  match d with
+  | 0 => decide
+  | 1 => decide
+  | 2 => decide
+  | 3 => decide
+  | 4 => decide
+  | 5 => decide
+  | 6 => decide
+  | 7 => decide
+  | 8 => decide
+  | 9 => decide
+  | _ + 10 => omega
+
+private theorem parseNatPrefixGo_toDigitsCore (fuel n : Nat) (ds : List Char) (hLt : n < fuel) :
+    parseNatPrefixGo 0 (Nat.toDigitsCore 10 fuel n ds) = parseNatPrefixGo n ds := by
+  induction fuel generalizing n ds with
+  | zero => omega
+  | succ fuel' ih =>
+    unfold Nat.toDigitsCore
+    dsimp only
+    have hMod : n % 10 < 10 := Nat.mod_lt n (by decide)
+    have ⟨hDig, hVal⟩ := digitChar_parse (n % 10) hMod
+    split
+    · rename_i hDiv0
+      simp only [parseNatPrefixGo, hDig, ↓reduceIte, hVal, Nat.zero_mul, Nat.zero_add]
+      have hEq : n % 10 = n := by omega
+      rw [hEq]
+    · rename_i hDivNe
+      have hSub : n / 10 < fuel' := by omega
+      rw [ih (n / 10) (Nat.digitChar (n % 10) :: ds) hSub]
+      simp only [parseNatPrefixGo, hDig, ↓reduceIte, hVal]
+      have hEq : n / 10 * 10 + n % 10 = n := by omega
+      rw [hEq]
+
+private theorem parseNatPrefix_toString (n : Nat) (sep : Char) (rest : List Char)
+    (hSep : isAsciiDigit sep = false) :
+    parseNatPrefixGo 0 ((toString n).toList ++ sep :: rest) = (n, sep :: rest) := by
+  have hStr : (toString n).toList = Nat.toDigitsCore 10 (n + 1) n [] := by
+    change (Nat.repr n).toList = _
+    unfold Nat.repr Nat.toDigits
+    simp [String.toList_ofList]
+  have hApp : Nat.toDigitsCore 10 (n + 1) n [] ++ sep :: rest =
+              Nat.toDigitsCore 10 (n + 1) n (sep :: rest) := by
+    have hGen : ∀ (f m : Nat) (acc tail : List Char),
+        Nat.toDigitsCore 10 f m acc ++ tail = Nat.toDigitsCore 10 f m (acc ++ tail) := by
+      intro f
+      induction f with
+      | zero => intro m acc tail; rfl
+      | succ f' ih =>
+        intro m acc tail
+        unfold Nat.toDigitsCore
+        dsimp only
+        split
+        · rfl
+        · exact ih (m / 10) (Nat.digitChar (m % 10) :: acc) tail
+    simpa using hGen (n + 1) n [] (sep :: rest)
+  rw [hStr, hApp, parseNatPrefixGo_toDigitsCore (n + 1) n (sep :: rest) (Nat.lt_succ_self n)]
+  simp [parseNatPrefixGo, hSep]
+
+private def parseEncStr (cs : List Char) : Option (String × List Char) :=
+  let (len, rem) := parseNatPrefixGo 0 cs
+  match rem with
+  | ':' :: tail =>
+    if tail.length >= len then
+      some (String.ofList (tail.take len), tail.drop len)
+    else none
+  | _ => none
+
+private theorem parseEncStr_roundtrip (s : String) (rest : List Char) :
+    parseEncStr ((encStr s).toList ++ rest) = some (s, rest) := by
+  have hEnc : (encStr s).toList ++ rest = (toString s.length).toList ++ ':' :: (s.toList ++ rest) := by
+    unfold encStr
+    simp [toString_string_eq, String.toList_append, List.append_assoc]
+  unfold parseEncStr
+  rw [hEnc, parseNatPrefix_toString s.length ':' (s.toList ++ rest) (by decide)]
+  dsimp only
+  have hLen : s.length = s.toList.length := by rw [String.length_toList]
+  have hTake : (s.toList ++ rest).take s.length = s.toList := by
+    rw [hLen]; exact List.take_left
+  have hDrop : (s.toList ++ rest).drop s.length = rest := by
+    rw [hLen]; exact List.drop_left
+  simp only
+  rw [hTake, hDrop]
+  simp [hLen]
+
+private def parseIntPrefix (cs : List Char) : Option (Int × List Char) :=
+  match cs with
+  | '-' :: tail =>
+    let (k, rem) := parseNatPrefixGo 0 tail
+    some (-(Int.ofNat k), rem)
+  | _ =>
+    let (k, rem) := parseNatPrefixGo 0 cs
+    some (Int.ofNat k, rem)
+
+private theorem parseIntPrefix_toString (n : Int) (rest : List Char) :
+    parseIntPrefix ((toString n).toList ++ ')' :: rest) = some (n, ')' :: rest) := by
+  cases n with
+  | ofNat k =>
+    have hStr : (toString (Int.ofNat k)).toList = (toString k).toList := by
+      change (Int.repr (Int.ofNat k)).toList = (Nat.repr k).toList
+      rfl
+    have hNotDash : ∀ (c : Char) (cs : List Char), (toString k).toList = c :: cs -> c ≠ '-' := by
+      intro c cs hEq
+      have hDig : isAsciiDigit c = true := by
+        have hGen : ∀ (f m : Nat) (acc : List Char),
+            (∀ x ∈ acc, isAsciiDigit x = true) ->
+            ∀ x ∈ Nat.toDigitsCore 10 f m acc, isAsciiDigit x = true := by
+          intro f; induction f with
+          | zero => intro _ _ hAcc; exact hAcc
+          | succ f' ih =>
+            intro m acc hAcc
+            unfold Nat.toDigitsCore; dsimp only
+            have hD := (digitChar_parse (m % 10) (Nat.mod_lt m (by decide))).1
+            split
+            · intro x hx; cases hx with | head => exact hD | tail _ ht => exact hAcc x ht
+            · exact ih (m / 10) (Nat.digitChar (m % 10) :: acc)
+                (fun x hx => by cases hx with | head => exact hD | tail _ ht => exact hAcc x ht)
+        have hAll := hGen (k + 1) k [] (fun _ h => by cases h)
+        have hMem : c ∈ Nat.toDigitsCore 10 (k + 1) k [] := by
+          have : (toString k).toList = Nat.toDigitsCore 10 (k + 1) k [] := by
+            change (Nat.repr k).toList = _; unfold Nat.repr Nat.toDigits; simp [String.toList_ofList]
+          rw [← this, hEq]; exact List.mem_cons_self
+        exact hAll c hMem
+      intro hC; subst hC; simp [isAsciiDigit] at hDig
+    rw [hStr]
+    cases hList : (toString k).toList with
+    | nil =>
+      have hNe : (toString k).toList ≠ [] := by
+        have h1 : (toString k).toList = Nat.toDigitsCore 10 (k + 1) k [] := by
+          change (Nat.repr k).toList = _; unfold Nat.repr Nat.toDigits; simp [String.toList_ofList]
+        rw [h1]
+        have hGen : ∀ (f m : Nat) (acc : List Char), f > 0 -> Nat.toDigitsCore 10 f m acc ≠ [] := by
+          intro f; induction f with
+          | zero => intro _ _ h; omega
+          | succ f' ih =>
+            intro m acc _
+            unfold Nat.toDigitsCore; dsimp only
+            split
+            · simp
+            · cases f' with
+              | zero => simp [Nat.toDigitsCore]
+              | succ f'' => exact ih (m / 10) _ (Nat.succ_pos _)
+        exact hGen (k + 1) k [] (Nat.succ_pos k)
+      exact absurd hList hNe
+    | cons c cs =>
+      have hNd := hNotDash c cs hList
+      have hRes : parseNatPrefixGo 0 (c :: (cs ++ ')' :: rest)) = (k, ')' :: rest) := by
+        have h0 := parseNatPrefix_toString k ')' rest (by decide)
+        rw [hList] at h0
+        simpa [List.cons_append] using h0
+      unfold parseIntPrefix
+      simp only [List.cons_append]
+      split
+      · rename_i tail hEq; injection hEq with h1 _; exact absurd h1 hNd
+      · rw [hRes]
+  | negSucc k =>
+    have hStr : (toString (Int.negSucc k)).toList = '-' :: (toString (k + 1)).toList := by
+      change ("-" ++ Nat.repr (k + 1)).toList = '-' :: (Nat.repr (k + 1)).toList
+      simp [String.toList_append]
+    rw [hStr]
+    simp only [List.cons_append, parseIntPrefix, parseNatPrefix_toString (k + 1) ')' rest (by decide)]
+    rfl
+
+private def parseCommaSep {α : Type} (parseOne : List Char -> Option (α × List Char)) :
+    Nat -> List Char -> Option (List α × List Char)
+  | 0, rem => some ([], rem)
+  | 1, rem =>
+    match parseOne rem with
+    | some (x, r1) => some ([x], r1)
+    | none => none
+  | cnt' + 2, rem =>
+    match parseOne rem with
+    | some (x, ',' :: r1) =>
+      match parseCommaSep parseOne (cnt' + 1) r1 with
+      | some (xs, r2) => some (x :: xs, r2)
+      | none => none
+    | _ => none
+
+private theorem parseCommaSep_roundtrip {α β : Type}
+    (enc : α -> Except String String) (f : α -> β)
+    (parseOne : List Char -> Option (β × List Char))
+    (hOne : ∀ a k tail, enc a = .ok k -> parseOne (k.toList ++ tail) = some (f a, tail))
+    (xs : List α) (ks : List String) (tail : List Char)
+    (hMap : xs.mapM enc = .ok ks) :
+    parseCommaSep parseOne xs.length ((String.intercalate "," ks).toList ++ tail) =
+      some (xs.map f, tail) := by
+  induction xs generalizing ks tail with
+  | nil =>
+    simp only [List.mapM_nil, pure, Except.pure, Except.ok.injEq] at hMap
+    subst hMap; rfl
+  | cons x0 xrest ih =>
+    simp only [List.mapM_cons, bind, Except.bind] at hMap
+    cases h0 : enc x0 with
+    | error _ => simp [h0] at hMap
+    | ok k0 =>
+      simp only [h0] at hMap
+      cases hR : xrest.mapM enc with
+      | error _ => simp [hR] at hMap
+      | ok krest =>
+        simp only [hR, pure, Except.pure, Except.ok.injEq] at hMap
+        subst hMap
+        cases xrest with
+        | nil =>
+          simp only [List.mapM_nil, pure, Except.pure, Except.ok.injEq] at hR
+          subst hR
+          rw [toList_intercalate_singleton]
+          simp only [List.length_cons, List.length_nil, parseCommaSep, List.map_cons, List.map_nil]
+          rw [hOne x0 k0 tail h0]
+        | cons x1 xtail =>
+          cases krest with
+          | nil =>
+            simp only [List.mapM_cons, bind, Except.bind] at hR
+            split at hR
+            · cases hR
+            · split at hR <;> simp [pure, Except.pure] at hR
+          | cons k1 ktail =>
+            rw [toList_intercalate_cons_cons, List.append_assoc, List.cons_append]
+            simp only [List.length_cons, parseCommaSep, List.map_cons]
+            rw [hOne x0 k0 (',' :: ((String.intercalate "," (k1 :: ktail)).toList ++ tail)) h0]
+            simp only
+            have hSub := ih (k1 :: ktail) tail hR
+            simp only [List.length_cons] at hSub
+            rw [hSub]; rfl
+
+private def parseHolTyKey (fuel : Nat) (cs : List Char) : Option (HolTy × List Char) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match cs with
+    | 'B' :: r => some (.bool, r)
+    | 'I' :: r => some (.int, r)
+    | 'Y' :: r => some (.byte, r)
+    | 'F' :: r => some (.float, r)
+    | 'C' :: r => some (.char, r)
+    | 'S' :: r => some (.string, r)
+    | 'U' :: r => some (.unit, r)
+    | 'A' :: '(' :: r =>
+      match parseHolTyKey fuel' r with
+      | some (e, ')' :: r2) => some (.array e, r2)
+      | _ => none
+    | 'R' :: '(' :: r =>
+      match parseHolTyKey fuel' r with
+      | some (e, ')' :: r2) => some (.arena e, r2)
+      | _ => none
+    | 'W' :: '(' :: r =>
+      match parseHolTyKey fuel' r with
+      | some (d, ',' :: r1) =>
+        match parseHolTyKey fuel' r1 with
+        | some (c, ')' :: r2) => some (.arrow d c, r2)
+        | _ => none
+      | _ => none
+    | 'V' :: '(' :: r =>
+      match parseEncStr r with
+      | some (n, ')' :: r2) => some (.tvar n, r2)
+      | _ => none
+    | 'T' :: r =>
+      let (cnt, r1) := parseNatPrefixGo 0 r
+      match r1 with
+      | '(' :: r2 =>
+        match parseCommaSep (parseHolTyKey fuel') cnt r2 with
+        | some (es, ')' :: r3) => some (.tuple es, r3)
+        | _ => none
+      | _ => none
+    | 'D' :: '(' :: r =>
+      match parseEncStr r with
+      | some (n, ',' :: r1) =>
+        let (cnt, r2) := parseNatPrefixGo 0 r1
+        match r2 with
+        | ',' :: r3 =>
+          match parseCommaSep (parseHolTyKey fuel') cnt r3 with
+          | some (args, ')' :: r4) => some (.adt n args, r4)
+          | _ => none
+        | _ => none
+      | _ => none
+    | _ => none
+
+private theorem parseHolTyKey_roundtrip (fuel : Nat) (t : HolTy) (k : String) (rest : List Char)
+    (hOk : holTyKeyChecked fuel t = .ok k) :
+    ∀ F, fuel ≤ F -> parseHolTyKey F (k.toList ++ rest) = some (t, rest) := by
+  induction fuel generalizing t k rest with
+  | zero => simp [holTyKeyChecked] at hOk
+  | succ fuel' ih =>
+    intro F hLe
+    obtain ⟨F', rfl⟩ := Nat.exists_eq_add_of_le hLe
+    have hF' : fuel' ≤ fuel' + F' := Nat.le_add_right fuel' F'
+    have hFSucc : fuel' + 1 + F' = (fuel' + F') + 1 := by omega
+    rw [hFSucc]
+    cases t with
+    | bool | int | byte | float | char | string | unit =>
+      simp only [holTyKeyChecked, Except.ok.injEq] at hOk
+      subst hOk; rfl
+    | array e =>
+      simp only [holTyKeyChecked, bind, Except.bind] at hOk
+      cases he : holTyKeyChecked fuel' e with
+      | error _ => simp [he] at hOk
+      | ok ke =>
+        simp only [he, Except.ok.injEq] at hOk; subst hOk
+        have hStr : (s!"A({ke})").toList ++ rest = 'A' :: '(' :: (ke.toList ++ ')' :: rest) := by
+          simp [toString_string_eq, String.toList_append, List.append_assoc]
+        rw [hStr]; simp only [parseHolTyKey]
+        rw [ih e ke (')' :: rest) he (fuel' + F') hF']
+        rfl
+    | arena e =>
+      simp only [holTyKeyChecked, bind, Except.bind] at hOk
+      cases he : holTyKeyChecked fuel' e with
+      | error _ => simp [he] at hOk
+      | ok ke =>
+        simp only [he, Except.ok.injEq] at hOk; subst hOk
+        have hStr : (s!"R({ke})").toList ++ rest = 'R' :: '(' :: (ke.toList ++ ')' :: rest) := by
+          simp [toString_string_eq, String.toList_append, List.append_assoc]
+        rw [hStr]; simp only [parseHolTyKey]
+        rw [ih e ke (')' :: rest) he (fuel' + F') hF']
+        rfl
+    | arrow d c =>
+      simp only [holTyKeyChecked, bind, Except.bind] at hOk
+      cases hd : holTyKeyChecked fuel' d with
+      | error _ => simp [hd] at hOk
+      | ok kd =>
+        simp only [hd] at hOk
+        cases hc : holTyKeyChecked fuel' c with
+        | error _ => simp [hc] at hOk
+        | ok kc =>
+          simp only [hc, Except.ok.injEq] at hOk; subst hOk
+          have hStr : (s!"W({kd},{kc})").toList ++ rest =
+              'W' :: '(' :: (kd.toList ++ ',' :: (kc.toList ++ ')' :: rest)) := by
+            simp [toString_string_eq, String.toList_append, List.append_assoc]
+          rw [hStr]; simp only [parseHolTyKey]
+          rw [ih d kd (',' :: (kc.toList ++ ')' :: rest)) hd (fuel' + F') hF']; simp only
+          rw [ih c kc (')' :: rest) hc (fuel' + F') hF']; rfl
+    | tvar n =>
+      simp only [holTyKeyChecked, Except.ok.injEq] at hOk; subst hOk
+      have hStr : (s!"V({encStr n})").toList ++ rest =
+          'V' :: '(' :: ((encStr n).toList ++ ')' :: rest) := by
+        simp [toString_string_eq, String.toList_append, List.append_assoc]
+      rw [hStr]; simp only [parseHolTyKey]
+      rw [parseEncStr_roundtrip n (')' :: rest)]
+      rfl
+    | tuple es =>
+      simp only [holTyKeyChecked, bind, Except.bind] at hOk
+      cases hks : es.mapM (holTyKeyChecked fuel') with
+      | error _ => simp [hks] at hOk
+      | ok ks =>
+        simp only [hks, Except.ok.injEq] at hOk; subst hOk
+        have hStr : (s!"T{es.length}({String.intercalate "," ks})").toList ++ rest =
+            'T' :: ((toString es.length).toList ++ '(' :: ((String.intercalate "," ks).toList ++ ')' :: rest)) := by
+          simp [toString_string_eq, String.toList_append, List.append_assoc]
+        rw [hStr]; simp only [parseHolTyKey]
+        rw [parseNatPrefix_toString es.length '(' ((String.intercalate "," ks).toList ++ ')' :: rest) (by decide)]
+        simp only
+        have hList := parseCommaSep_roundtrip (holTyKeyChecked fuel') id (parseHolTyKey (fuel' + F'))
+          (fun a ak tl ha => ih a ak tl ha (fuel' + F') hF') es ks (')' :: rest) hks
+        simp only [List.map_id] at hList
+        rw [hList]; rfl
+    | adt n args =>
+      simp only [holTyKeyChecked, bind, Except.bind] at hOk
+      cases hks : args.mapM (holTyKeyChecked fuel') with
+      | error _ => simp [hks] at hOk
+      | ok ks =>
+        simp only [hks, Except.ok.injEq] at hOk; subst hOk
+        have hStr : (s!"D({encStr n},{args.length},{String.intercalate "," ks})").toList ++ rest =
+            'D' :: '(' :: ((encStr n).toList ++ ',' :: ((toString args.length).toList ++ ',' :: ((String.intercalate "," ks).toList ++ ')' :: rest))) := by
+          simp [toString_string_eq, String.toList_append, List.append_assoc]
+        rw [hStr]; simp only [parseHolTyKey]
+        rw [parseEncStr_roundtrip n]; simp only
+        rw [parseNatPrefix_toString args.length ',' _ (by decide)]; simp only
+        have hList := parseCommaSep_roundtrip (holTyKeyChecked fuel') id (parseHolTyKey (fuel' + F'))
+          (fun a ak tl ha => ih a ak tl ha (fuel' + F') hF') args ks (')' :: rest) hks
+        simp only [List.map_id] at hList
+        rw [hList]; rfl
+
+/-- **General Injectivity of `holTyKeyChecked`:** Two `HolTy` values producing the same canonical
+    key (at any fuels `f1`, `f2`) are strictly identical (`t1 = t2`). -/
+theorem holTyKeyChecked_injective {f1 f2 : Nat} {t1 t2 : HolTy} {k : String}
+    (h1 : holTyKeyChecked f1 t1 = .ok k) (h2 : holTyKeyChecked f2 t2 = .ok k) :
+    t1 = t2 := by
+  have p1 := parseHolTyKey_roundtrip f1 t1 k [] h1 (max f1 f2) (Nat.le_max_left f1 f2)
+  have p2 := parseHolTyKey_roundtrip f2 t2 k [] h2 (max f1 f2) (Nat.le_max_right f1 f2)
+  rw [p1] at p2
+  injection p2 with hPair
+  exact (Prod.mk.inj hPair).1
+
+/-- Exact IEEE-754 normalized bit representation used by `holTermKeyChecked` on `.floatLit`. -/
+def normFloatBits (fv : Float) : UInt64 :=
+  if fv == 0.0 then (0.0 : Float).toBits else fv.toBits
+
+/- Canonical float-bit-normalized AST returned by our left-inverse parser for `holTermKeyChecked`. -/
+mutual
+  /-- Canonical float-bit-normalized AST returned by our left-inverse parser for `holTermKeyChecked`. -/
+  def canonicalizeHolTerm : HolTerm -> HolTerm
+    | .floatLit _ fv => .floatLit "" (Float.ofBits (normFloatBits fv))
+    | .app f a => .app (canonicalizeHolTerm f) (canonicalizeHolTerm a)
+    | .lam v vt b => .lam v vt (canonicalizeHolTerm b)
+    | .eq l r => .eq (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .not p => .not (canonicalizeHolTerm p)
+    | .and l r => .and (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .or l r => .or (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .imp l r => .imp (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .ite c x y => .ite (canonicalizeHolTerm c) (canonicalizeHolTerm x) (canonicalizeHolTerm y)
+    | .forall v vt b => .forall v vt (canonicalizeHolTerm b)
+    | .exists v vt b => .exists v vt (canonicalizeHolTerm b)
+    | .add l r => .add (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .sub l r => .sub (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .mul l r => .mul (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .ediv l r => .ediv (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .emod l r => .emod (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .neg a => .neg (canonicalizeHolTerm a)
+    | .lt l r => .lt (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .le l r => .le (canonicalizeHolTerm l) (canonicalizeHolTerm r)
+    | .ctorApp adt cn args ty => .ctorApp adt cn (canonicalizeHolTermList args) ty
+    | .matchCtor s adt arms rty => .matchCtor (canonicalizeHolTerm s) adt (canonicalizeHolArmList arms) rty
+    | .var n ty => .var n ty
+    | .const n ty => .const n ty
+    | .boolLit b => .boolLit b
+    | .charLit c => .charLit c
+    | .intLit n => .intLit n
+    | .strLit s => .strLit s
+
+  def canonicalizeHolTermList : List HolTerm -> List HolTerm
+    | [] => []
+    | t :: ts => canonicalizeHolTerm t :: canonicalizeHolTermList ts
+
+  def canonicalizeHolArmList : List (String × List (String × HolTy) × HolTerm) ->
+      List (String × List (String × HolTy) × HolTerm)
+    | [] => []
+    | (cn, ps, b) :: rest => (cn, ps, canonicalizeHolTerm b) :: canonicalizeHolArmList rest
+end
+
+private theorem canonicalizeHolTermList_eq_map (ts : List HolTerm) :
+    canonicalizeHolTermList ts = ts.map canonicalizeHolTerm := by
+  induction ts with
+  | nil => rfl
+  | cons t ts ih => simp [canonicalizeHolTermList, ih]
+
+private theorem canonicalizeHolArmList_eq_map (arms : List (String × List (String × HolTy) × HolTerm)) :
+    canonicalizeHolArmList arms = arms.map (fun (cn, ps, b) => (cn, ps, canonicalizeHolTerm b)) := by
+  induction arms with
+  | nil => rfl
+  | cons a rest ih =>
+    rcases a with ⟨cn, ps, b⟩
+    simp [canonicalizeHolArmList, ih]
+
+private def parseOneParam (rem : List Char) : Option ((String × HolTy) × List Char) :=
+  match rem with
+  | '(' :: r1 =>
+    match parseEncStr r1 with
+    | some (pn, ':' :: r2) =>
+      match parseHolTyKey 128 r2 with
+      | some (pt, ')' :: r3) => some ((pn, pt), r3)
+      | _ => none
+    | _ => none
+  | _ => none
+
+private theorem parseOneParam_roundtrip (p : String × HolTy) (k : String) (tail : List Char)
+    (hOk : (do .ok s!"({encStr p.1}:{<- holTyKeyChecked 128 p.2})") = .ok k) :
+    parseOneParam (k.toList ++ tail) = some (p, tail) := by
+  rcases p with ⟨pn, pt⟩
+  simp only [bind, Except.bind] at hOk
+  cases hty : holTyKeyChecked 128 pt with
+  | error _ => simp [hty] at hOk
+  | ok tk =>
+    simp only [hty, Except.ok.injEq] at hOk; subst hOk
+    have hStr : (s!"({encStr pn}:{tk})").toList ++ tail =
+        '(' :: ((encStr pn).toList ++ ':' :: (tk.toList ++ ')' :: tail)) := by
+      simp [toString_string_eq, String.toList_append, List.append_assoc]
+    rw [hStr]; simp only [parseOneParam]
+    rw [parseEncStr_roundtrip pn]; simp only
+    rw [parseHolTyKey_roundtrip 128 pt tk (')' :: tail) hty 128 (Nat.le_refl _)]; rfl
+
+private def parseOneArm (parseBody : List Char -> Option (HolTerm × List Char))
+    (rem : List Char) : Option ((String × List (String × HolTy) × HolTerm) × List Char) :=
+  match rem with
+  | '(' :: r1 =>
+    match parseEncStr r1 with
+    | some (cn, ',' :: r2) =>
+      let (pcnt, r3) := parseNatPrefixGo 0 r2
+      match r3 with
+      | ',' :: r4 =>
+        match parseCommaSep parseOneParam pcnt r4 with
+        | some (ps, ',' :: r5) =>
+          match parseBody r5 with
+          | some (b, ')' :: r6) => some ((cn, ps, b), r6)
+          | _ => none
+        | _ => none
+      | _ => none
+    | _ => none
+  | _ => none
+
+private def parseHolTermKey (fuel : Nat) (cs : List Char) : Option (HolTerm × List Char) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    let parseBin (mk : HolTerm -> HolTerm -> HolTerm) (r : List Char) : Option (HolTerm × List Char) :=
+      match parseHolTermKey fuel' r with
+      | some (l, ',' :: r1) =>
+        match parseHolTermKey fuel' r1 with
+        | some (rhs, ')' :: r2) => some (mk l rhs, r2)
+        | _ => none
+      | _ => none
+    let parseUn (mk : HolTerm -> HolTerm) (r : List Char) : Option (HolTerm × List Char) :=
+      match parseHolTermKey fuel' r with
+      | some (a, ')' :: r1) => some (mk a, r1)
+      | _ => none
+    let parseBinder (mk : String -> HolTy -> HolTerm -> HolTerm) (r : List Char) : Option (HolTerm × List Char) :=
+      match parseEncStr r with
+      | some (v, ',' :: r1) =>
+        match parseHolTyKey 128 r1 with
+        | some (vt, ',' :: r2) =>
+          match parseHolTermKey fuel' r2 with
+          | some (b, ')' :: r3) => some (mk v vt b, r3)
+          | _ => none
+        | _ => none
+      | _ => none
+    match cs with
+    | 'v' :: '(' :: r =>
+      match parseEncStr r with
+      | some (n, ',' :: r1) =>
+        match parseHolTyKey 128 r1 with
+        | some (ty, ')' :: r2) => some (.var n ty, r2)
+        | _ => none
+      | _ => none
+    | 'c' :: '(' :: r =>
+      match parseEncStr r with
+      | some (n, ',' :: r1) =>
+        match parseHolTyKey 128 r1 with
+        | some (ty, ')' :: r2) => some (.const n ty, r2)
+        | _ => none
+      | _ => none
+    | 'b' :: '(' :: '1' :: ')' :: r => some (.boolLit true, r)
+    | 'b' :: '(' :: '0' :: ')' :: r => some (.boolLit false, r)
+    | 'h' :: '(' :: r =>
+      let (k, r1) := parseNatPrefixGo 0 r
+      match r1 with
+      | ')' :: r2 => some (.charLit (Char.ofNat k), r2)
+      | _ => none
+    | 'i' :: '(' :: r =>
+      match parseIntPrefix r with
+      | some (n, ')' :: r2) => some (.intLit n, r2)
+      | _ => none
+    | 's' :: '(' :: r =>
+      match parseEncStr r with
+      | some (s, ')' :: r2) => some (.strLit s, r2)
+      | _ => none
+    | 'f' :: '(' :: r =>
+      let (bits, r1) := parseNatPrefixGo 0 r
+      match r1 with
+      | ')' :: r2 => some (.floatLit "" (Float.ofBits (UInt64.ofNat bits)), r2)
+      | _ => none
+    | 'a' :: '(' :: r => parseBin .app r
+    | 'l' :: '(' :: r => parseBinder .lam r
+    | '=' :: '(' :: r => parseBin .eq r
+    | '~' :: '(' :: r => parseUn .not r
+    | '&' :: '(' :: r => parseBin .and r
+    | '|' :: '(' :: r => parseBin .or r
+    | '>' :: '(' :: r => parseBin .imp r
+    | '?' :: '(' :: r =>
+      match parseHolTermKey fuel' r with
+      | some (c, ',' :: r1) =>
+        match parseHolTermKey fuel' r1 with
+        | some (x, ',' :: r2) =>
+          match parseHolTermKey fuel' r2 with
+          | some (y, ')' :: r3) => some (.ite c x y, r3)
+          | _ => none
+        | _ => none
+      | _ => none
+    | 'Q' :: '(' :: r => parseBinder .forall r
+    | 'E' :: '(' :: r => parseBinder .exists r
+    | '+' :: '(' :: r => parseBin .add r
+    | '-' :: '(' :: r => parseBin .sub r
+    | '*' :: '(' :: r => parseBin .mul r
+    | '/' :: '(' :: r => parseBin .ediv r
+    | '%' :: '(' :: r => parseBin .emod r
+    | 'n' :: '(' :: r => parseUn .neg r
+    | '<' :: '(' :: r => parseBin .lt r
+    | 'L' :: '(' :: r => parseBin .le r
+    | 'K' :: '(' :: r =>
+      match parseEncStr r with
+      | some (adt, ',' :: r1) =>
+        match parseEncStr r1 with
+        | some (cn, ',' :: r2) =>
+          match parseHolTyKey 128 r2 with
+          | some (ty, ',' :: r3) =>
+            let (cnt, r4) := parseNatPrefixGo 0 r3
+            match r4 with
+            | ',' :: r5 =>
+              match parseCommaSep (parseHolTermKey fuel') cnt r5 with
+              | some (args, ')' :: r6) => some (.ctorApp adt cn args ty, r6)
+              | _ => none
+            | _ => none
+          | _ => none
+        | _ => none
+      | _ => none
+    | 'M' :: '(' :: r =>
+      match parseHolTermKey fuel' r with
+      | some (s, ',' :: r1) =>
+        match parseEncStr r1 with
+        | some (adt, ',' :: r2) =>
+          match parseHolTyKey 128 r2 with
+          | some (rty, ',' :: r3) =>
+            let (cnt, r4) := parseNatPrefixGo 0 r3
+            match r4 with
+            | ',' :: r5 =>
+              match parseCommaSep (parseOneArm (parseHolTermKey fuel')) cnt r5 with
+              | some (arms, ')' :: r6) => some (.matchCtor s adt arms rty, r6)
+              | _ => none
+            | _ => none
+          | _ => none
+        | _ => none
+      | _ => none
+    | _ => none
+
+private theorem toList_bin_key (tag : String) (c : Char) (ht : tag.toList = [c, '('])
+    (a b : String) (rest : List Char) :
+    (toString tag ++ toString a ++ toString "," ++ toString b ++ toString ")").toList ++ rest =
+      c :: '(' :: (a.toList ++ ',' :: (b.toList ++ ')' :: rest)) := by
+  simp [toString_string_eq, String.toList_append, ht, List.append_assoc]
+
+private theorem toList_un_key (tag : String) (c : Char) (ht : tag.toList = [c, '('])
+    (a : String) (rest : List Char) :
+    (toString tag ++ toString a ++ toString ")").toList ++ rest =
+      c :: '(' :: (a.toList ++ ')' :: rest) := by
+  simp [toString_string_eq, String.toList_append, ht, List.append_assoc]
+
+private theorem toList_binder_key (tag : String) (c : Char) (ht : tag.toList = [c, '('])
+    (v vt b : String) (rest : List Char) :
+    (toString tag ++ toString v ++ toString "," ++ toString vt ++ toString "," ++ toString b ++ toString ")").toList ++ rest =
+      c :: '(' :: (v.toList ++ ',' :: (vt.toList ++ ',' :: (b.toList ++ ')' :: rest))) := by
+  simp [toString_string_eq, String.toList_append, ht, List.append_assoc]
+
+private theorem parseHolTermKey_roundtrip (fuel : Nat) (t : HolTerm) (k : String) (rest : List Char)
+    (hOk : holTermKeyChecked fuel t = .ok k) :
+    ∀ F, fuel ≤ F -> parseHolTermKey F (k.toList ++ rest) = some (canonicalizeHolTerm t, rest) := by
+  induction fuel generalizing t k rest with
+  | zero => simp [holTermKeyChecked] at hOk
+  | succ fuel' ih =>
+    intro F hLe
+    obtain ⟨F', rfl⟩ := Nat.exists_eq_add_of_le hLe
+    have hF' : fuel' ≤ fuel' + F' := Nat.le_add_right fuel' F'
+    have hFSucc : fuel' + 1 + F' = (fuel' + F') + 1 := by omega
+    rw [hFSucc]
+    have hBinStep : ∀ (tag : String) (c : Char) (mk : HolTerm -> HolTerm -> HolTerm)
+        (f a : HolTerm) (kf ka : String),
+        tag.toList = [c, '('] ->
+        (∀ r, parseHolTermKey ((fuel' + F') + 1) (c :: '(' :: r) =
+          match parseHolTermKey (fuel' + F') r with
+          | some (l, ',' :: r1) =>
+            match parseHolTermKey (fuel' + F') r1 with
+            | some (rhs, ')' :: r2) => some (mk l rhs, r2)
+            | _ => none
+          | _ => none) ->
+        holTermKeyChecked fuel' f = .ok kf ->
+        holTermKeyChecked fuel' a = .ok ka ->
+        parseHolTermKey ((fuel' + F') + 1)
+          ((toString tag ++ toString kf ++ toString "," ++ toString ka ++ toString ")").toList ++ rest) =
+          some (mk (canonicalizeHolTerm f) (canonicalizeHolTerm a), rest) := by
+      intro tag c mk f a kf ka hTag hDef hf ha
+      rw [toList_bin_key tag c hTag kf ka rest, hDef]
+      rw [ih f kf (',' :: (ka.toList ++ ')' :: rest)) hf (fuel' + F') hF']; simp only
+      rw [ih a ka (')' :: rest) ha (fuel' + F') hF']; rfl
+    have hUnStep : ∀ (tag : String) (c : Char) (mk : HolTerm -> HolTerm)
+        (p : HolTerm) (kp : String),
+        tag.toList = [c, '('] ->
+        (∀ r, parseHolTermKey ((fuel' + F') + 1) (c :: '(' :: r) =
+          match parseHolTermKey (fuel' + F') r with
+          | some (a, ')' :: r1) => some (mk a, r1)
+          | _ => none) ->
+        holTermKeyChecked fuel' p = .ok kp ->
+        parseHolTermKey ((fuel' + F') + 1)
+          ((toString tag ++ toString kp ++ toString ")").toList ++ rest) =
+          some (mk (canonicalizeHolTerm p), rest) := by
+      intro tag c mk p kp hTag hDef hp
+      rw [toList_un_key tag c hTag kp rest, hDef]
+      rw [ih p kp (')' :: rest) hp (fuel' + F') hF']; rfl
+    have hBinderStep : ∀ (tag : String) (c : Char) (mk : String -> HolTy -> HolTerm -> HolTerm)
+        (v : String) (vt : HolTy) (b : HolTerm) (kvt kb : String),
+        tag.toList = [c, '('] ->
+        (∀ r, parseHolTermKey ((fuel' + F') + 1) (c :: '(' :: r) =
+          match parseEncStr r with
+          | some (v0, ',' :: r1) =>
+            match parseHolTyKey 128 r1 with
+            | some (vt0, ',' :: r2) =>
+              match parseHolTermKey (fuel' + F') r2 with
+              | some (b0, ')' :: r3) => some (mk v0 vt0 b0, r3)
+              | _ => none
+            | _ => none
+          | _ => none) ->
+        holTyKeyChecked 128 vt = .ok kvt ->
+        holTermKeyChecked fuel' b = .ok kb ->
+        parseHolTermKey ((fuel' + F') + 1)
+          ((toString tag ++ toString (encStr v) ++ toString "," ++ toString kvt ++ toString "," ++ toString kb ++ toString ")").toList ++ rest) =
+          some (mk v vt (canonicalizeHolTerm b), rest) := by
+      intro tag c mk v vt b kvt kb hTag hDef hvt hb
+      rw [toList_binder_key tag c hTag (encStr v) kvt kb rest, hDef]
+      rw [parseEncStr_roundtrip v]; simp only
+      rw [parseHolTyKey_roundtrip 128 vt kvt _ hvt 128 (Nat.le_refl _)]; simp only
+      rw [ih b kb (')' :: rest) hb (fuel' + F') hF']; rfl
+    cases t with
+    | var n ty =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hty : holTyKeyChecked 128 ty with
+      | error _ => simp [hty] at hOk
+      | ok tyk =>
+        simp only [hty, Except.ok.injEq] at hOk; subst hOk
+        have hStr : (s!"v({encStr n},{tyk})").toList ++ rest =
+            'v' :: '(' :: ((encStr n).toList ++ ',' :: (tyk.toList ++ ')' :: rest)) := by
+          simp [toString_string_eq, String.toList_append, List.append_assoc]
+        rw [hStr]; simp only [parseHolTermKey, canonicalizeHolTerm]
+        rw [parseEncStr_roundtrip n]; simp only
+        rw [parseHolTyKey_roundtrip 128 ty tyk (')' :: rest) hty 128 (Nat.le_refl _)]; rfl
+    | const n ty =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hty : holTyKeyChecked 128 ty with
+      | error _ => simp [hty] at hOk
+      | ok tyk =>
+        simp only [hty, Except.ok.injEq] at hOk; subst hOk
+        have hStr : (s!"c({encStr n},{tyk})").toList ++ rest =
+            'c' :: '(' :: ((encStr n).toList ++ ',' :: (tyk.toList ++ ')' :: rest)) := by
+          simp [toString_string_eq, String.toList_append, List.append_assoc]
+        rw [hStr]; simp only [parseHolTermKey, canonicalizeHolTerm]
+        rw [parseEncStr_roundtrip n]; simp only
+        rw [parseHolTyKey_roundtrip 128 ty tyk (')' :: rest) hty 128 (Nat.le_refl _)]; rfl
+    | boolLit b =>
+      cases b <;> (simp only [holTermKeyChecked, Except.ok.injEq] at hOk; subst hOk; rfl)
+    | charLit c =>
+      simp only [holTermKeyChecked, Except.ok.injEq] at hOk; subst hOk
+      have hStr : (s!"h({c.toNat})").toList ++ rest =
+          'h' :: '(' :: ((toString c.toNat).toList ++ ')' :: rest) := by
+        simp [toString_string_eq, String.toList_append, List.append_assoc]
+      rw [hStr]; simp only [parseHolTermKey, canonicalizeHolTerm]
+      rw [parseNatPrefix_toString c.toNat ')' rest (by decide)]
+      simp [Char.ofNat_toNat]
+    | intLit n =>
+      simp only [holTermKeyChecked, Except.ok.injEq] at hOk; subst hOk
+      have hStr : (s!"i({n})").toList ++ rest =
+          'i' :: '(' :: ((toString n).toList ++ ')' :: rest) := by
+        simp [toString_string_eq, String.toList_append, List.append_assoc]
+      rw [hStr]; simp only [parseHolTermKey, canonicalizeHolTerm]
+      rw [parseIntPrefix_toString n rest]
+      rfl
+    | strLit s =>
+      simp only [holTermKeyChecked, Except.ok.injEq] at hOk; subst hOk
+      have hStr : (s!"s({encStr s})").toList ++ rest =
+          's' :: '(' :: ((encStr s).toList ++ ')' :: rest) := by
+        simp [toString_string_eq, String.toList_append, List.append_assoc]
+      rw [hStr]; simp only [parseHolTermKey, canonicalizeHolTerm]
+      rw [parseEncStr_roundtrip s (')' :: rest)]
+      rfl
+    | floatLit raw fv =>
+      simp only [holTermKeyChecked] at hOk
+      split at hOk
+      · cases hOk
+      · simp only [Except.ok.injEq] at hOk; subst hOk
+        let nb := normFloatBits fv
+        have hStr : (s!"f({nb})").toList ++ rest =
+            'f' :: '(' :: ((toString nb.toNat).toList ++ ')' :: rest) := by
+          have hU : toString nb = toString nb.toNat := rfl
+          simp [nb, hU, toString_string_eq, String.toList_append, List.append_assoc]
+        change parseHolTermKey _ ((s!"f({nb})").toList ++ rest) = _
+        rw [hStr]; simp only [parseHolTermKey, canonicalizeHolTerm]
+        rw [parseNatPrefix_toString nb.toNat ')' rest (by decide)]
+        simp [nb, UInt64.ofNat_toNat]
+    | app f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "a(" 'a' .app f a kf ka rfl (fun _ => rfl) hf ha
+    | eq f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "=(" '=' .eq f a kf ka rfl (fun _ => rfl) hf ha
+    | and f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "&(" '&' .and f a kf ka rfl (fun _ => rfl) hf ha
+    | or f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "|(" '|' .or f a kf ka rfl (fun _ => rfl) hf ha
+    | imp f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep ">(" '>' .imp f a kf ka rfl (fun _ => rfl) hf ha
+    | add f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "+(" '+' .add f a kf ka rfl (fun _ => rfl) hf ha
+    | sub f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "-(" '-' .sub f a kf ka rfl (fun _ => rfl) hf ha
+    | mul f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "*(" '*' .mul f a kf ka rfl (fun _ => rfl) hf ha
+    | ediv f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "/(" '/' .ediv f a kf ka rfl (fun _ => rfl) hf ha
+    | emod f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "%(" '%' .emod f a kf ka rfl (fun _ => rfl) hf ha
+    | lt f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "<(" '<' .lt f a kf ka rfl (fun _ => rfl) hf ha
+    | le f a =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hf : holTermKeyChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok kf =>
+        simp only [hf] at hOk
+        cases ha : holTermKeyChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ka =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          exact hBinStep "L(" 'L' .le f a kf ka rfl (fun _ => rfl) hf ha
+    | not p =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hp : holTermKeyChecked fuel' p with
+      | error _ => simp [hp] at hOk
+      | ok kp =>
+        simp only [hp, Except.ok.injEq] at hOk; subst hOk
+        exact hUnStep "~(" '~' .not p kp rfl (fun _ => rfl) hp
+    | neg p =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hp : holTermKeyChecked fuel' p with
+      | error _ => simp [hp] at hOk
+      | ok kp =>
+        simp only [hp, Except.ok.injEq] at hOk; subst hOk
+        exact hUnStep "n(" 'n' .neg p kp rfl (fun _ => rfl) hp
+    | lam v vt b =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hvt : holTyKeyChecked 128 vt with
+      | error _ => simp [hvt] at hOk
+      | ok kvt =>
+        simp only [hvt] at hOk
+        cases hb : holTermKeyChecked fuel' b with
+        | error _ => simp [hb] at hOk
+        | ok kb =>
+          simp only [hb, Except.ok.injEq] at hOk; subst hOk
+          exact hBinderStep "l(" 'l' .lam v vt b kvt kb rfl (fun _ => rfl) hvt hb
+    | «forall» v vt b =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hvt : holTyKeyChecked 128 vt with
+      | error _ => simp [hvt] at hOk
+      | ok kvt =>
+        simp only [hvt] at hOk
+        cases hb : holTermKeyChecked fuel' b with
+        | error _ => simp [hb] at hOk
+        | ok kb =>
+          simp only [hb, Except.ok.injEq] at hOk; subst hOk
+          exact hBinderStep "Q(" 'Q' .forall v vt b kvt kb rfl (fun _ => rfl) hvt hb
+    | «exists» v vt b =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hvt : holTyKeyChecked 128 vt with
+      | error _ => simp [hvt] at hOk
+      | ok kvt =>
+        simp only [hvt] at hOk
+        cases hb : holTermKeyChecked fuel' b with
+        | error _ => simp [hb] at hOk
+        | ok kb =>
+          simp only [hb, Except.ok.injEq] at hOk; subst hOk
+          exact hBinderStep "E(" 'E' .exists v vt b kvt kb rfl (fun _ => rfl) hvt hb
+    | ite c x y =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hc : holTermKeyChecked fuel' c with
+      | error _ => simp [hc] at hOk
+      | ok kc =>
+        simp only [hc] at hOk
+        cases hx : holTermKeyChecked fuel' x with
+        | error _ => simp [hx] at hOk
+        | ok kx =>
+          simp only [hx] at hOk
+          cases hy : holTermKeyChecked fuel' y with
+          | error _ => simp [hy] at hOk
+          | ok ky =>
+            simp only [hy, Except.ok.injEq] at hOk; subst hOk
+            have hStr : (s!"?({kc},{kx},{ky})").toList ++ rest =
+                '?' :: '(' :: (kc.toList ++ ',' :: (kx.toList ++ ',' :: (ky.toList ++ ')' :: rest))) := by
+              simp [toString_string_eq, String.toList_append, List.append_assoc]
+            rw [hStr]; simp only [parseHolTermKey, canonicalizeHolTerm]
+            rw [ih c kc _ hc (fuel' + F') hF']; simp only
+            rw [ih x kx _ hx (fuel' + F') hF']; simp only
+            rw [ih y ky _ hy (fuel' + F') hF']; rfl
+    | ctorApp adt cn args ty =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases haks : args.mapM (holTermKeyChecked fuel') with
+      | error _ => simp [haks] at hOk
+      | ok aks =>
+        simp only [haks] at hOk
+        cases htyk : holTyKeyChecked 128 ty with
+        | error _ => simp [htyk] at hOk
+        | ok tyk =>
+          simp only [htyk, Except.ok.injEq] at hOk; subst hOk
+          have hStr : (s!"K({encStr adt},{encStr cn},{tyk},{args.length},{String.intercalate "," aks})").toList ++ rest =
+              'K' :: '(' :: ((encStr adt).toList ++ ',' :: ((encStr cn).toList ++ ',' :: (tyk.toList ++ ',' :: ((toString args.length).toList ++ ',' :: ((String.intercalate "," aks).toList ++ ')' :: rest))))) := by
+            simp [toString_string_eq, String.toList_append, List.append_assoc]
+          rw [hStr]; simp only [parseHolTermKey, canonicalizeHolTerm, canonicalizeHolTermList_eq_map]
+          rw [parseEncStr_roundtrip adt]; simp only
+          rw [parseEncStr_roundtrip cn]; simp only
+          rw [parseHolTyKey_roundtrip 128 ty tyk _ htyk 128 (Nat.le_refl _)]; simp only
+          rw [parseNatPrefix_toString args.length ',' _ (by decide)]; simp only
+          have hList := parseCommaSep_roundtrip (holTermKeyChecked fuel') canonicalizeHolTerm
+            (parseHolTermKey (fuel' + F')) (fun a ak tl ha => ih a ak tl ha (fuel' + F') hF')
+            args aks (')' :: rest) haks
+          rw [hList]; rfl
+    | matchCtor s adt arms rty =>
+      simp only [holTermKeyChecked, bind, Except.bind] at hOk
+      cases hsk : holTermKeyChecked fuel' s with
+      | error _ => simp [hsk] at hOk
+      | ok sk =>
+        simp only [hsk] at hOk
+        cases hrtk : holTyKeyChecked 128 rty with
+        | error _ => simp [hrtk] at hOk
+        | ok rtk =>
+          simp only [hrtk] at hOk
+          split at hOk
+          · cases hOk
+          · rename_i armKs harms
+            simp only [Except.ok.injEq] at hOk; subst hOk
+            have hStr : (s!"M({sk},{encStr adt},{rtk},{arms.length},{String.intercalate "," armKs})").toList ++ rest =
+                'M' :: '(' :: (sk.toList ++ ',' :: ((encStr adt).toList ++ ',' :: (rtk.toList ++ ',' :: ((toString arms.length).toList ++ ',' :: ((String.intercalate "," armKs).toList ++ ')' :: rest))))) := by
+              simp [toString_string_eq, String.toList_append, List.append_assoc]
+            rw [hStr]; simp only [parseHolTermKey, canonicalizeHolTerm, canonicalizeHolArmList_eq_map]
+            rw [ih s sk _ hsk (fuel' + F') hF']; simp only
+            rw [parseEncStr_roundtrip adt]; simp only
+            rw [parseHolTyKey_roundtrip 128 rty rtk _ hrtk 128 (Nat.le_refl _)]; simp only
+            rw [parseNatPrefix_toString arms.length ',' _ (by decide)]; simp only
+            have hList := parseCommaSep_roundtrip _
+              (fun (cn, ps, b) => (cn, ps, canonicalizeHolTerm b))
+              (parseOneArm (parseHolTermKey (fuel' + F')))
+              (fun arm ak0 tl0 hA => by
+                rcases arm with ⟨cn0, ps0, b0⟩
+                dsimp only at hA
+                split at hA
+                · cases hA
+                · rename_i pks0 hPks
+                  cases hBk : holTermKeyChecked fuel' b0 with
+                  | error _ => simp [hBk] at hA
+                  | ok bk0 =>
+                    simp only [hBk, Except.ok.injEq] at hA; subst hA
+                    have hAStr : (s!"({encStr cn0},{ps0.length},{String.intercalate "," pks0},{bk0})").toList ++ tl0 =
+                        '(' :: ((encStr cn0).toList ++ ',' :: ((toString ps0.length).toList ++ ',' :: ((String.intercalate "," pks0).toList ++ ',' :: (bk0.toList ++ ')' :: tl0)))) := by
+                      simp [toString_string_eq, String.toList_append, List.append_assoc]
+                    rw [hAStr]; simp only [parseOneArm]
+                    rw [parseEncStr_roundtrip cn0]; simp only
+                    rw [parseNatPrefix_toString ps0.length ',' _ (by decide)]; simp only
+                    have hPL := parseCommaSep_roundtrip _ id parseOneParam
+                      (fun p pk tl hp => by
+                        rcases p with ⟨pn, pt⟩
+                        apply parseOneParam_roundtrip (pn, pt) pk tl
+                        simp only [bind, Except.bind]
+                        cases hty : holTyKeyChecked 128 pt with
+                        | error _ => simp [hty] at hp
+                        | ok tk => simp [hty] at hp ⊢; exact hp)
+                      ps0 pks0 (',' :: (bk0.toList ++ ')' :: tl0)) hPks
+                    simp only [List.map_id] at hPL
+                    rw [hPL]; simp only
+                    rw [ih b0 bk0 (')' :: tl0) hBk (fuel' + F') hF']; rfl)
+              arms armKs (')' :: rest) harms
+            rw [hList]; rfl
+
+/-- **General Injectivity of `holTermKeyChecked`:** Two `HolTerm`s producing the same canonical
+    string key (at any fuels `f1`, `f2`) have identical float-bit-normalized ASTs
+    (`canonicalizeHolTerm t1 = canonicalizeHolTerm t2`). In particular, EVERY non-float term
+    (`.var`, `.const`, `.app`, `.add`, `.ctorApp`, etc.) is mapped strictly injectively! -/
+theorem holTermKeyChecked_injective {f1 f2 : Nat} {t1 t2 : HolTerm} {k : String}
+    (h1 : holTermKeyChecked f1 t1 = .ok k) (h2 : holTermKeyChecked f2 t2 = .ok k) :
+    canonicalizeHolTerm t1 = canonicalizeHolTerm t2 := by
+  have p1 := parseHolTermKey_roundtrip f1 t1 k [] h1 (max f1 f2) (Nat.le_max_left f1 f2)
+  have p2 := parseHolTermKey_roundtrip f2 t2 k [] h2 (max f1 f2) (Nat.le_max_right f1 f2)
+  rw [p1] at p2
+  injection p2 with hPair
+  exact (Prod.mk.inj hPair).1
+
+/-! ### 8. End-to-End Semantic Soundness of `refuteFormulaList` & `Thm.arithDecide` -/
+
+/-- Semantic model for `Thm.arithDecide`'s quantifier-free logic: an integer valuation `valInt`
+    (keyed by `holTermKeyChecked`) paired with a truth predicate `holds : HolTerm -> Prop`
+    satisfying classical propositional, equality, linear/bilinear integer, non-negative length,
+    `ite`-hoisting, and finite-`Float` laws. -/
+structure HolArithModel where
+  valInt : String -> Int
+  holds : HolTerm -> Prop
+  alpha_iff : ∀ {p q}, alphaEq 1024 p q = true -> (holds p ↔ holds q)
+  holds_true : holds (.boolLit true)
+  not_holds_false : ¬holds (.boolLit false)
+  holds_not : ∀ {p}, holds (.not p) ↔ ¬holds p
+  holds_and : ∀ {p q}, holds (.and p q) ↔ (holds p ∧ holds q)
+  holds_or : ∀ {p q}, holds (.or p q) ↔ (holds p ∨ holds q)
+  holds_imp : ∀ {p q}, holds (.imp p q) ↔ (holds p -> holds q)
+  holds_ite : ∀ {c t1 t2}, holds (.ite c t1 t2) ↔ ((holds c -> holds t1) ∧ (¬holds c -> holds t2))
+  eq_alpha : ∀ {a b}, alphaEq 1024 a b = true -> holds (.eq a b)
+  eq_symm : ∀ {a b}, holds (.eq a b) -> holds (.eq b a)
+  eq_congr_alpha : ∀ {a b x y},
+    alphaEq 1024 a x = true -> alphaEq 1024 b y = true -> holds (.eq x y) -> holds (.eq a b)
+  char_eq_iff : ∀ {c1 c2}, holds (.eq (.charLit c1) (.charLit c2)) ↔ c1 = c2
+  str_eq_iff : ∀ {s1 s2}, holds (.eq (.strLit s1) (.strLit s2)) ↔ s1 = s2
+  bool_eq_true : ∀ {a}, holTermTy? 1024 a = some .bool -> (holds (.eq a (.boolLit true)) ↔ holds a)
+  bool_eq_false : ∀ {a}, holTermTy? 1024 a = some .bool -> (holds (.eq a (.boolLit false)) ↔ ¬holds a)
+  splitIte_sound : ∀ {fuel cur c onT onF},
+    splitIteInTerm? fuel cur = some (c, onT, onF) ->
+    holds cur -> (holds c ∧ holds onT) ∨ (¬holds c ∧ holds onF)
+  lt_sound : ∀ {a b la lb},
+    termToHolLinChecked 64 a = .ok la -> termToHolLinChecked 64 b = .ok lb ->
+    (holds (.lt a b) ↔ evalHolLin valInt la < evalHolLin valInt lb)
+  le_sound : ∀ {a b la lb},
+    termToHolLinChecked 64 a = .ok la -> termToHolLinChecked 64 b = .ok lb ->
+    (holds (.le a b) ↔ evalHolLin valInt la ≤ evalHolLin valInt lb)
+  int_eq_sound : ∀ {a b la lb},
+    holTermTy? 1024 a = some .int ->
+    termToHolLinChecked 64 a = .ok la -> termToHolLinChecked 64 b = .ok lb ->
+    (holds (.eq a b) ↔ evalHolLin valInt la = evalHolLin valInt lb)
+  len_nonneg : ∀ {fn headTy arg k},
+    ((fn = "Array.length" ∧ ∃ e, headTy = .arrow (.array e) .int) ∨
+     (fn = "Arena.len" ∧ ∃ e, headTy = .arrow (.arena e) .int) ∨
+     (fn = "String.length" ∧ headTy = .arrow .string .int)) ->
+    holTermKeyChecked 1024 (.app (.const fn headTy) arg) = .ok k ->
+    0 ≤ valInt k
+  mul_coherent : ∀ {a b la lb ka kb k},
+    termToHolLinChecked 64 a = .ok la -> la = { const := 0, terms := [(ka, 1)] } ->
+    termToHolLinChecked 64 b = .ok lb -> lb = { const := 0, terms := [(kb, 1)] } ->
+    holTermKeyChecked 1024 (.mul a b) = .ok k ->
+    valInt k = valInt ka * valInt kb
+  floatLit_finite : ∀ {raw fv}, !(fv.isNaN || fv.isInf) = true -> holds (.isFinite (.floatLit raw fv))
+  floatFromInt_finite : ∀ {iArg la},
+    termToHolLinChecked 64 iArg = .ok la ->
+    inI64Range (evalHolLin valInt la) = true ->
+    holds (.isFinite (.floatFromInt iArg))
+  floatNeg_finite : ∀ {x}, holds (.isFinite x) -> holds (.isFinite (.floatNeg x))
+  floatAbs_finite : ∀ {x}, holds (.isFinite x) -> holds (.isFinite (.floatAbs x))
+  floatSqrt_finite : ∀ {x},
+    holds (.isFinite x) ->
+    (holds (.floatLe (.floatLit "0.0" 0.0) x) ∨ holds (.floatLt (.floatLit "0.0" 0.0) x)) ->
+    holds (.isFinite (.floatSqrt x))
+
+/-- Satisfaction of an accumulated `ArithFacts` state under model `M`. -/
+def FactsSat (M : HolArithModel) (f : ArithFacts) : Prop :=
+  f.contradiction = false ∧
+  (∀ e ∈ f.leZeros, evalHolLin M.valInt e ≤ 0) ∧
+  (∀ d ∈ f.neqZeros, evalHolLin M.valInt d ≠ 0) ∧
+  (∀ p ∈ f.posAtoms, M.holds p) ∧
+  (∀ n ∈ f.negAtoms, ¬M.holds n) ∧
+  (∀ p ∈ f.eqPairs, M.holds (.eq p.1 p.2)) ∧
+  (∀ p ∈ f.neqPairs, ¬M.holds (.eq p.1 p.2))
+
+theorem factsSat_empty (M : HolArithModel) : FactsSat M ArithFacts.empty := by
+  refine ⟨rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> (intro _ h; cases h)
+
+private theorem addLeZero_preserves_sat (M : HolArithModel) (e : HolLin) (f : ArithFacts)
+    (hSat : FactsSat M f) (hLe : evalHolLin M.valInt e ≤ 0) :
+    FactsSat M (addLeZero e f) := by
+  unfold addLeZero
+  cases hc : holLinIsConst e with
+  | some c =>
+    have hec := evalHolLin_isConst M.valInt hc
+    have hNotPos : ¬(c > 0) := by omega
+    simp only [hNotPos, ↓reduceIte]
+    exact hSat
+  | none =>
+    simp only
+    split
+    · exact hSat
+    · refine ⟨hSat.1, ?_, hSat.2.2.1, hSat.2.2.2.1, hSat.2.2.2.2.1, hSat.2.2.2.2.2.1, hSat.2.2.2.2.2.2⟩
+      intro x hx
+      cases hx with
+      | head => exact hLe
+      | tail _ ht => exact hSat.2.1 x ht
+
+private theorem addNeqZero_preserves_sat (M : HolArithModel) (e : HolLin) (f : ArithFacts)
+    (hSat : FactsSat M f) (hNe : evalHolLin M.valInt e ≠ 0) :
+    FactsSat M (addNeqZero e f) := by
+  unfold addNeqZero
+  cases hc : holLinIsConst e with
+  | some c =>
+    have hec := evalHolLin_isConst M.valInt hc
+    have hNot0 : (c == 0) = false := beq_false_of_ne (by omega)
+    simp only [hNot0, Bool.false_eq_true, ↓reduceIte]
+    exact hSat
+  | none =>
+    simp only
+    split
+    · exact hSat
+    · refine ⟨hSat.1, hSat.2.1, ?_, hSat.2.2.2.1, hSat.2.2.2.2.1, hSat.2.2.2.2.2.1, hSat.2.2.2.2.2.2⟩
+      intro x hx
+      cases hx with
+      | head => exact hNe
+      | tail _ ht => exact hSat.2.2.1 x ht
+
+private theorem collectNonNegAtomsChecked_sound (M : HolArithModel) (fuel : Nat) (t : HolTerm)
+    (res : List HolLin) (hOk : collectNonNegAtomsChecked fuel t = .ok res) :
+    ∀ e ∈ res, evalHolLin M.valInt e ≤ 0 := by
+  induction fuel generalizing t res with
+  | zero => simp [collectNonNegAtomsChecked] at hOk
+  | succ fuel' ih =>
+    cases t with
+    | app f arg =>
+      cases f with
+      | const fn headTy =>
+        simp only [collectNonNegAtomsChecked, bind, Except.bind] at hOk
+        have hEmit : ∀ {fn0 : String} {ht0 : HolTy} {k : String} {sub : List HolLin},
+            ((fn0 = "Array.length" ∧ ∃ e, ht0 = .arrow (.array e) .int) ∨
+             (fn0 = "Arena.len" ∧ ∃ e, ht0 = .arrow (.arena e) .int) ∨
+             (fn0 = "String.length" ∧ ht0 = .arrow .string .int)) ->
+            holTermKeyChecked 1024 (.app (.const fn0 ht0) arg) = .ok k ->
+            collectNonNegAtomsChecked fuel' arg = .ok sub ->
+            ∀ e ∈ ([{ const := 0, terms := [(k, -1)] }] ++ sub), evalHolLin M.valInt e ≤ 0 := by
+          intro fn0 ht0 k sub hSpec hk hSub e he
+          rcases List.mem_append.mp he with hHere | hInSub
+          · have heq := List.mem_singleton.mp hHere
+            subst heq
+            have hNN := M.len_nonneg hSpec hk
+            simp [evalHolLin, evalLinTerms]; omega
+          · exact ih arg sub hSub e hInSub
+        split at hOk
+        · simp only [↓reduceIte] at hOk
+          split at hOk
+          · cases hOk
+          · rename_i k hk
+            cases hSub : collectNonNegAtomsChecked fuel' arg with
+            | error _ => simp [hSub] at hOk
+            | ok sub =>
+              simp only [hSub, Except.ok.injEq] at hOk; subst hOk
+              exact hEmit (Or.inl ⟨rfl, _, rfl⟩) hk hSub
+        · simp only [↓reduceIte] at hOk
+          split at hOk
+          · cases hOk
+          · rename_i k hk
+            cases hSub : collectNonNegAtomsChecked fuel' arg with
+            | error _ => simp [hSub] at hOk
+            | ok sub =>
+              simp only [hSub, Except.ok.injEq] at hOk; subst hOk
+              exact hEmit (Or.inr (Or.inl ⟨rfl, _, rfl⟩)) hk hSub
+        · simp only [↓reduceIte] at hOk
+          split at hOk
+          · cases hOk
+          · rename_i k hk
+            cases hSub : collectNonNegAtomsChecked fuel' arg with
+            | error _ => simp [hSub] at hOk
+            | ok sub =>
+              simp only [hSub, Except.ok.injEq] at hOk; subst hOk
+              exact hEmit (Or.inr (Or.inr ⟨rfl, rfl⟩)) hk hSub
+        · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append] at hOk
+          cases hSub : collectNonNegAtomsChecked fuel' arg with
+          | error _ => simp [hSub] at hOk
+          | ok sub =>
+            simp only [hSub, Except.ok.injEq] at hOk
+            subst hOk
+            exact ih arg sub hSub
+      | _ =>
+        simp only [collectNonNegAtomsChecked, bind, Except.bind] at hOk
+        split at hOk
+        · cases hOk
+        · rename_i rf hf
+          split at hOk
+          · cases hOk
+          · rename_i ra ha
+            simp only [Except.ok.injEq] at hOk; subst hOk
+            intro e he
+            rcases List.mem_append.mp he with h1 | h2
+            · exact ih _ rf hf e h1
+            · exact ih arg ra ha e h2
+    | eq f a | and f a | or f a | imp f a
+    | add f a | sub f a | mul f a | ediv f a | emod f a | lt f a | le f a =>
+      simp only [collectNonNegAtomsChecked, bind, Except.bind] at hOk
+      cases hf : collectNonNegAtomsChecked fuel' f with
+      | error _ => simp [hf] at hOk
+      | ok rf =>
+        simp only [hf] at hOk
+        cases ha : collectNonNegAtomsChecked fuel' a with
+        | error _ => simp [ha] at hOk
+        | ok ra =>
+          simp only [ha, Except.ok.injEq] at hOk; subst hOk
+          intro e he
+          rcases List.mem_append.mp he with h1 | h2
+          · exact ih f rf hf e h1
+          · exact ih a ra ha e h2
+    | not a | neg a =>
+      simp only [collectNonNegAtomsChecked] at hOk
+      exact ih a res hOk
+    | ite c t1 t2 =>
+      simp only [collectNonNegAtomsChecked, bind, Except.bind] at hOk
+      cases hc : collectNonNegAtomsChecked fuel' c with
+      | error _ => simp [hc] at hOk
+      | ok rc =>
+        simp only [hc] at hOk
+        cases h1 : collectNonNegAtomsChecked fuel' t1 with
+        | error _ => simp [h1] at hOk
+        | ok r1 =>
+          simp only [h1] at hOk
+          cases h2 : collectNonNegAtomsChecked fuel' t2 with
+          | error _ => simp [h2] at hOk
+          | ok r2 =>
+            simp only [h2, Except.ok.injEq] at hOk; subst hOk
+            intro e he
+            rcases List.mem_append.mp he with h12 | h3
+            · rcases List.mem_append.mp h12 with hA | hB
+              · exact ih c rc hc e hA
+              · exact ih t1 r1 h1 e hB
+            · exact ih t2 r2 h2 e h3
+    | ctorApp _ _ args _ =>
+      simp only [collectNonNegAtomsChecked] at hOk
+      have hFold : ∀ (xs : List HolTerm) (acc out : List HolLin),
+          (∀ e ∈ acc, evalHolLin M.valInt e ≤ 0) ->
+          xs.foldlM (fun acc a => do .ok (acc ++ (<- collectNonNegAtomsChecked fuel' a))) acc = .ok out ->
+          ∀ e ∈ out, evalHolLin M.valInt e ≤ 0 := by
+        intro xs
+        induction xs with
+        | nil =>
+          intro acc out hAcc hF
+          simp only [List.foldlM_nil, pure, Except.pure, Except.ok.injEq] at hF
+          subst hF; exact hAcc
+        | cons x0 xrest ihX =>
+          intro acc out hAcc hF
+          simp only [List.foldlM_cons, bind, Except.bind] at hF
+          cases hx : collectNonNegAtomsChecked fuel' x0 with
+          | error _ => simp [hx] at hF
+          | ok rx =>
+            simp only [hx] at hF
+            apply ihX (acc ++ rx) out _ hF
+            intro e he
+            rcases List.mem_append.mp he with hA | hB
+            · exact hAcc e hA
+            · exact ih x0 rx hx e hB
+      exact hFold args [] res (fun _ h => by cases h) hOk
+    | _ =>
+      simp only [collectNonNegAtomsChecked, Except.ok.injEq] at hOk
+      subst hOk; intro _ h; cases h
+
+private theorem collectMulTerms_is_mul (fuel : Nat) (t : HolTerm) :
+    ∀ item ∈ collectMulTerms fuel t, item.1 = .mul item.2.1 item.2.2 := by
+  induction fuel generalizing t with
+  | zero => intro _ h; cases h
+  | succ fuel' ih =>
+    cases t with
+    | mul a b =>
+      simp only [collectMulTerms]
+      intro item h
+      cases h with
+      | head => rfl
+      | tail _ ht =>
+        rcases List.mem_append.mp ht with h1 | h2
+        · exact ih a item h1
+        · exact ih b item h2
+    | ite c t1 t2 =>
+      simp only [collectMulTerms]
+      intro item h
+      rcases List.mem_append.mp h with h12 | h3
+      · rcases List.mem_append.mp h12 with h1 | h2
+        · exact ih c item h1
+        · exact ih t1 item h2
+      · exact ih t2 item h3
+    | app f a | eq f a | and f a | or f a | imp f a
+    | add f a | sub f a | ediv f a | emod f a | lt f a | le f a =>
+      simp only [collectMulTerms]
+      intro item h
+      rcases List.mem_append.mp h with h1 | h2
+      · exact ih f item h1
+      · exact ih a item h2
+    | not a | neg a =>
+      simp only [collectMulTerms]
+      exact ih a
+    | _ =>
+      simp only [collectMulTerms]
+      intro _ h; cases h
+
+private theorem argProvablyInI64_sound (M : HolArithModel) (les : List HolLin) (arg : HolTerm)
+    (hLes : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0)
+    (hOk : argProvablyInI64 les arg = true) :
+    ∃ la, termToHolLinChecked 64 arg = .ok la ∧ inI64Range (evalHolLin M.valInt la) = true := by
+  unfold argProvablyInI64 at hOk
+  cases hla : termToHolLinChecked 64 arg with
+  | error _ => simp [hla] at hOk
+  | ok la =>
+    simp only [hla] at hOk
+    cases hc : holLinIsConst la with
+    | some c =>
+      simp only [hc] at hOk
+      exact ⟨la, rfl, by rw [evalHolLin_isConst M.valInt hc]; exact hOk⟩
+    | none =>
+      simp only [hc] at hOk
+      cases hts : la.terms with
+      | nil => simp [hts] at hOk
+      | cons p rest =>
+        cases rest with
+        | cons _ _ => simp [hts] at hOk
+        | nil =>
+          rcases p with ⟨k, coeff⟩
+          cases hCoeff : coeff == 1 with
+          | false =>
+            have hNe : coeff ≠ 1 := fun h => by subst h; simp at hCoeff
+            simp only [hts] at hOk
+            split at hOk
+            · rename_i heq; injection heq with h1 _; exact absurd (Prod.mk.inj h1).2 hNe
+            · cases hOk
+          | true =>
+            have hC1 : coeff = 1 := eq_of_beq hCoeff
+            subst hC1
+            simp only [hts] at hOk
+            split at hOk
+            · rename_i hConst0
+              have hC0 : la.const = 0 := eq_of_beq hConst0
+              cases hB : getHolLinBounds les k with
+              | mk lo? hi? =>
+                simp only [hB] at hOk
+                cases lo? with
+                | none => simp at hOk
+                | some lo =>
+                  cases hi? with
+                  | none => simp at hOk
+                  | some hi =>
+                    simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+                    have ⟨hLo, hHi⟩ := getHolLinBounds_sound M.valInt les k hLes
+                    rw [hB] at hLo hHi
+                    have hVal : evalHolLin M.valInt la = M.valInt k := by
+                      simp [evalHolLin, hC0, hts, evalLinTerms]
+                    refine ⟨la, rfl, ?_⟩
+                    unfold inI64Range
+                    rw [decide_eq_true_eq, hVal]
+                    have h1 := hLo lo rfl
+                    have h2 := hHi hi rfl
+                    omega
+            · cases hOk
+
+private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
+    (hFacts : FactsSat M facts) :
+    refuteFormulaList 0 [] facts = false := by
+  unfold refuteFormulaList
+  simp only [hFacts.1, Bool.false_eq_true, ↓reduceIte]
+  have hPropFalse :
+      (facts.posAtoms.any (fun p => facts.negAtoms.any (fun n => alphaEq 1024 p n))
+      || facts.neqPairs.any (fun (a, b) => alphaEq 1024 a b)
+      || facts.neqPairs.any (fun (a, b) =>
+          facts.eqPairs.any (fun (x, y) =>
+            (alphaEq 1024 a x && alphaEq 1024 b y) || (alphaEq 1024 a y && alphaEq 1024 b x)))) = false := by
+    cases h : (facts.posAtoms.any (fun p => facts.negAtoms.any (fun n => alphaEq 1024 p n))
+      || facts.neqPairs.any (fun (a, b) => alphaEq 1024 a b)
+      || facts.neqPairs.any (fun (a, b) =>
+          facts.eqPairs.any (fun (x, y) =>
+            (alphaEq 1024 a x && alphaEq 1024 b y) || (alphaEq 1024 a y && alphaEq 1024 b x)))) with
+    | false => rfl
+    | true =>
+      exfalso
+      rcases Bool.or_eq_true_iff.mp h with h12 | h3
+      · rcases Bool.or_eq_true_iff.mp h12 with h1 | h2
+        · rcases List.any_eq_true.mp h1 with ⟨p, hp, hpn⟩
+          rcases List.any_eq_true.mp hpn with ⟨n, hn, hae⟩
+          exact hFacts.2.2.2.2.1 n hn ((M.alpha_iff hae).mp (hFacts.2.2.2.1 p hp))
+        · rcases List.any_eq_true.mp h2 with ⟨⟨a, b⟩, hab, hae⟩
+          exact hFacts.2.2.2.2.2.2 (a, b) hab (M.eq_alpha hae)
+      · rcases List.any_eq_true.mp h3 with ⟨⟨a, b⟩, hab, hEqs⟩
+        rcases List.any_eq_true.mp hEqs with ⟨⟨x, y⟩, hxy, hOr⟩
+        have hEqXY : M.holds (.eq x y) := hFacts.2.2.2.2.2.1 (x, y) hxy
+        rcases Bool.or_eq_true_iff.mp hOr with hDir | hSwap
+        · rcases Bool.and_eq_true_iff.mp hDir with ⟨hax, hby⟩
+          exact hFacts.2.2.2.2.2.2 (a, b) hab (M.eq_congr_alpha hax hby hEqXY)
+        · rcases Bool.and_eq_true_iff.mp hSwap with ⟨hay, hbx⟩
+          exact hFacts.2.2.2.2.2.2 (a, b) hab (M.eq_congr_alpha hay hbx (M.eq_symm hEqXY))
+  simp only [hPropFalse, Bool.false_eq_true, ↓reduceIte]
+  let les1 := tightenHolLin (tightenHolLin facts.leZeros facts.neqZeros) facts.neqZeros
+  have hLes1 : ∀ e ∈ les1, evalHolLin M.valInt e ≤ 0 :=
+    tightenHolLin_sound M.valInt _ facts.neqZeros
+      (tightenHolLin_sound M.valInt facts.leZeros facts.neqZeros hFacts.2.1 hFacts.2.2.1)
+      hFacts.2.2.1
+  have hClash1 : hasConstClash les1 = false := hasConstClash_sound M.valInt les1 hLes1
+  change (if hasConstClash les1 then true else _) = false
+  simp only [hClash1, Bool.false_eq_true, ↓reduceIte]
+  have hFloatFalse :
+      (facts.negAtoms.any fun na =>
+        match na with
+        | .app (.const "Float.isFinite" (.arrow .float .bool)) arg =>
+          match arg with
+          | .floatLit _ fv => !(fv.isNaN || fv.isInf)
+          | .app (.const "Float.fromInt" (.arrow .int .float)) iArg => argProvablyInI64 les1 iArg
+          | .app (.const "Float.neg" (.arrow .float .float)) inner
+          | .app (.const "Float.abs" (.arrow .float .float)) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner))
+          | .app (.const "Float.sqrt" (.arrow .float .float)) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
+            facts.posAtoms.any (fun p =>
+              alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
+              || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
+          | _ => false
+        | _ => false) = false := by
+    cases h : (facts.negAtoms.any fun na =>
+        match na with
+        | .app (.const "Float.isFinite" (.arrow .float .bool)) arg =>
+          match arg with
+          | .floatLit _ fv => !(fv.isNaN || fv.isInf)
+          | .app (.const "Float.fromInt" (.arrow .int .float)) iArg => argProvablyInI64 les1 iArg
+          | .app (.const "Float.neg" (.arrow .float .float)) inner
+          | .app (.const "Float.abs" (.arrow .float .float)) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner))
+          | .app (.const "Float.sqrt" (.arrow .float .float)) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
+            facts.posAtoms.any (fun p =>
+              alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
+              || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
+          | _ => false
+        | _ => false) with
+    | false => rfl
+    | true =>
+      exfalso
+      rcases List.any_eq_true.mp h with ⟨na, hnaIn, hnaHit⟩
+      have hNotNa : ¬M.holds na := hFacts.2.2.2.2.1 na hnaIn
+      split at hnaHit
+      · rename_i arg
+        split at hnaHit
+        · rename_i raw fv
+          exact hNotNa (M.floatLit_finite hnaHit)
+        · rename_i iArg
+          obtain ⟨la, hla, hInI64⟩ := argProvablyInI64_sound M les1 iArg hLes1 hnaHit
+          exact hNotNa (M.floatFromInt_finite hla hInI64)
+        · rename_i inner
+          rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+          have hFin : M.holds (.isFinite inner) := (M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)
+          exact hNotNa (M.floatNeg_finite hFin)
+        · rename_i inner
+          rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+          have hFin : M.holds (.isFinite inner) := (M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)
+          exact hNotNa (M.floatAbs_finite hFin)
+        · rename_i inner
+          rcases Bool.and_eq_true_iff.mp hnaHit with ⟨hFinAny, hGeAny⟩
+          rcases List.any_eq_true.mp hFinAny with ⟨p1, hp1In, hp1Eq⟩
+          rcases List.any_eq_true.mp hGeAny with ⟨p2, hp2In, hp2Or⟩
+          have hFin : M.holds (.isFinite inner) := (M.alpha_iff hp1Eq).mp (hFacts.2.2.2.1 p1 hp1In)
+          have hGe : M.holds (.floatLe (.floatLit "0.0" 0.0) inner) ∨
+                     M.holds (.floatLt (.floatLit "0.0" 0.0) inner) := by
+            rcases Bool.or_eq_true_iff.mp hp2Or with hLe | hLt
+            · exact Or.inl ((M.alpha_iff hLe).mp (hFacts.2.2.2.1 p2 hp2In))
+            · exact Or.inr ((M.alpha_iff hLt).mp (hFacts.2.2.2.1 p2 hp2In))
+          exact hNotNa (M.floatSqrt_finite hFin hGe)
+        · cases hnaHit
+      · cases hnaHit
+  change (if (facts.negAtoms.any fun na =>
+        match na with
+        | .app (.const "Float.isFinite" (.arrow .float .bool)) arg =>
+          match arg with
+          | .floatLit _ fv => !(fv.isNaN || fv.isInf)
+          | .app (.const "Float.fromInt" (.arrow .int .float)) iArg => argProvablyInI64 les1 iArg
+          | .app (.const "Float.neg" (.arrow .float .float)) inner
+          | .app (.const "Float.abs" (.arrow .float .float)) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner))
+          | .app (.const "Float.sqrt" (.arrow .float .float)) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
+            facts.posAtoms.any (fun p =>
+              alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
+              || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
+          | _ => false
+        | _ => false) then true else _) = false
+  simp only [hFloatFalse, Bool.false_eq_true, ↓reduceIte]
+  let mulTerms := (facts.posAtoms ++ facts.negAtoms).foldl (fun acc t => acc ++ collectMulTerms 64 t) []
+  have hMulAll : ∀ item ∈ mulTerms, item.1 = .mul item.2.1 item.2.2 := by
+    have hGen : ∀ (ts : List HolTerm) (acc : List (HolTerm × HolTerm × HolTerm)),
+        (∀ item ∈ acc, item.1 = .mul item.2.1 item.2.2) ->
+        ∀ item ∈ ts.foldl (fun acc t => acc ++ collectMulTerms 64 t) acc,
+          item.1 = .mul item.2.1 item.2.2 := by
+      intro ts
+      induction ts with
+      | nil => intro acc hAcc; exact hAcc
+      | cons t0 trest ihT =>
+        intro acc hAcc
+        simp only [List.foldl_cons]
+        apply ihT
+        intro item hMem
+        rcases List.mem_append.mp hMem with h1 | h2
+        · exact hAcc item h1
+        · exact collectMulTerms_is_mul 64 t0 item h2
+    exact hGen (facts.posAtoms ++ facts.negAtoms) [] (fun _ h => by cases h)
+  have hMulStep : ∀ (items : List (HolTerm × HolTerm × HolTerm)) (acc : List HolLin),
+      (∀ item ∈ items, item.1 = .mul item.2.1 item.2.2) ->
+      (∀ e ∈ acc, evalHolLin M.valInt e ≤ 0) ->
+      ∀ e ∈ items.foldl (fun acc (mt, a, b) =>
+        match termToHolLinChecked 64 a, termToHolLinChecked 64 b, holTermKeyChecked 1024 mt with
+        | .ok la, .ok lb, .ok k =>
+          match la.terms, lb.terms with
+          | [(ka, 1)], [(kb, 1)] =>
+            if la.const == 0 && lb.const == 0 then
+              let (loA?, hiA?) := getHolLinBounds acc ka
+              let (loB?, hiB?) := getHolLinBounds acc kb
+              match loA?, hiA?, loB?, hiB? with
+              | some loA, some hiA, some loB, some hiB =>
+                let p1 := loA * loB
+                let p2 := loA * hiB
+                let p3 := hiA * loB
+                let p4 := hiA * hiB
+                let mn := min (min p1 p2) (min p3 p4)
+                let mx := max (max p1 p2) (max p3 p4)
+                { const := mn, terms := [(k, -1)] } :: { const := -mx, terms := [(k, 1)] } :: acc
+              | _, _, _, _ => acc
+            else acc
+          | _, _ => acc
+        | _, _, _ => acc) acc, evalHolLin M.valInt e ≤ 0 := by
+    intro items
+    induction items with
+    | nil => intro acc _ hAcc; exact hAcc
+    | cons it0 itRest ihI =>
+      intro acc hItems hAcc
+      rcases it0 with ⟨mt, a, b⟩
+      have hMt : mt = .mul a b := hItems (mt, a, b) (List.Mem.head _)
+      simp only [List.foldl_cons]
+      apply ihI _ (fun x hx => hItems x (List.Mem.tail _ hx))
+      cases hla : termToHolLinChecked 64 a with
+      | error _ => exact hAcc
+      | ok la =>
+        cases hlb : termToHolLinChecked 64 b with
+        | error _ => exact hAcc
+        | ok lb =>
+          cases hk : holTermKeyChecked 1024 mt with
+          | error _ => exact hAcc
+          | ok k =>
+            dsimp only
+            split
+            · rename_i ka kb hTa hTb
+              split
+              · rename_i hZeros
+                rcases Bool.and_eq_true_iff.mp hZeros with ⟨hZa, hZb⟩
+                have hCa : la.const = 0 := eq_of_beq hZa
+                have hCb : lb.const = 0 := eq_of_beq hZb
+                have hLaEq : la = { const := 0, terms := [(ka, 1)] } := by
+                  rcases la with ⟨c0, t0⟩
+                  simp only at hCa hTa
+                  rw [hCa, hTa]
+                have hLbEq : lb = { const := 0, terms := [(kb, 1)] } := by
+                  rcases lb with ⟨c0, t0⟩
+                  simp only at hCb hTb
+                  rw [hCb, hTb]
+                cases hBA : getHolLinBounds acc ka with
+                | mk loA? hiA? =>
+                  cases hBB : getHolLinBounds acc kb with
+                  | mk loB? hiB? =>
+                    dsimp only
+                    cases loA? with
+                    | none => exact hAcc
+                    | some loA =>
+                      cases hiA? with
+                      | none => exact hAcc
+                      | some hiA =>
+                        cases loB? with
+                        | none => exact hAcc
+                        | some loB =>
+                          cases hiB? with
+                          | none => exact hAcc
+                          | some hiB =>
+                            have ⟨hLoA, hHiA⟩ := getHolLinBounds_sound M.valInt acc ka hAcc
+                            have ⟨hLoB, hHiB⟩ := getHolLinBounds_sound M.valInt acc kb hAcc
+                            rw [hBA] at hLoA hHiA
+                            rw [hBB] at hLoB hHiB
+                            have hProd := interval_mul_bounds_sound
+                              (hLoA loA rfl) (hHiA hiA rfl) (hLoB loB rfl) (hHiB hiB rfl)
+                            rw [hMt] at hk
+                            have hCoh := M.mul_coherent hla hLaEq hlb hLbEq hk
+                            intro e he
+                            cases he with
+                            | head =>
+                              simp only [evalHolLin, evalLinTerms, hCoh]
+                              have := hProd.1; omega
+                            | tail _ he2 =>
+                              cases he2 with
+                              | head =>
+                                simp only [evalHolLin, evalLinTerms, hCoh]
+                                have := hProd.2; omega
+                              | tail _ he3 => exact hAcc e he3
+              · exact hAcc
+            · exact hAcc
+  have hLesWithMul := hMulStep mulTerms les1 hMulAll hLes1
+  exact fmLoop_sound M.valInt facts.neqZeros _ _ hLesWithMul hFacts.2.2.1
+
+private theorem holTy_beq_int {o : Option HolTy} (h : (o == some .int) = true) :
+    o = some .int := by
+  cases o with
+  | none => cases h
+  | some t => cases t <;> first | rfl | cases h
+
+private theorem holTy_beq_bool {o : Option HolTy} (h : (o == some .bool) = true) :
+    o = some .bool := by
+  cases o with
+  | none => cases h
+  | some t => cases t <;> first | rfl | cases h
+
+private def refuteEqBranch (bf' : Nat) (a b : HolTerm) (rest : List HolTerm) (st : ArithFacts) : Bool :=
+  if holTermTy? 1024 a == some .int then
+    match termToHolLinChecked 64 a, termToHolLinChecked 64 b with
+    | .ok la, .ok lb =>
+      let diff := holLinSub la lb
+      let f1 := addLeZero diff (addLeZero (holLinNeg diff) st)
+      refuteFormulaList bf' rest { f1 with posAtoms := .eq a b :: f1.posAtoms, eqPairs := (a, b) :: f1.eqPairs }
+    | _, _ =>
+      refuteFormulaList bf' rest { st with posAtoms := .eq a b :: st.posAtoms, eqPairs := (a, b) :: st.eqPairs }
+  else if holTermTy? 1024 a == some .bool then
+    match b with
+    | .boolLit true => refuteFormulaList bf' (a :: rest) { st with eqPairs := (a, b) :: st.eqPairs }
+    | .boolLit false => refuteFormulaList bf' (.not a :: rest) { st with eqPairs := (a, b) :: st.eqPairs }
+    | _ => refuteFormulaList bf' rest { st with posAtoms := .eq a b :: st.posAtoms, eqPairs := (a, b) :: st.eqPairs }
+  else
+    refuteFormulaList bf' rest { st with posAtoms := .eq a b :: st.posAtoms, eqPairs := (a, b) :: st.eqPairs }
+
+private theorem refuteFormulaList_eq_branch (M : HolArithModel) (bf' : Nat)
+    (a b : HolTerm) (rest : List HolTerm) (st : ArithFacts)
+    (ih : ∀ (todo : List HolTerm) (facts : ArithFacts),
+      (∀ f ∈ todo, M.holds f) -> FactsSat M facts -> refuteFormulaList bf' todo facts = false)
+    (hCur : M.holds (.eq a b))
+    (hRest : ∀ f ∈ rest, M.holds f)
+    (hSt : FactsSat M st) :
+    refuteEqBranch bf' a b rest st = false := by
+  unfold refuteEqBranch
+  have hAddPosEq : ∀ (f : ArithFacts), FactsSat M f ->
+      FactsSat M { f with posAtoms := .eq a b :: f.posAtoms, eqPairs := (a, b) :: f.eqPairs } := by
+    intro f hF
+    refine ⟨hF.1, hF.2.1, hF.2.2.1, ?_, hF.2.2.2.2.1, ?_, hF.2.2.2.2.2.2⟩
+    · intro x hx; cases hx with | head => exact hCur | tail _ ht => exact hF.2.2.2.1 x ht
+    · intro x hx; cases hx with | head => exact hCur | tail _ ht => exact hF.2.2.2.2.2.1 x ht
+  have hAddEq : ∀ (f : ArithFacts), FactsSat M f ->
+      FactsSat M { f with eqPairs := (a, b) :: f.eqPairs } := by
+    intro f hF
+    refine ⟨hF.1, hF.2.1, hF.2.2.1, hF.2.2.2.1, hF.2.2.2.2.1, ?_, hF.2.2.2.2.2.2⟩
+    intro x hx; cases hx with | head => exact hCur | tail _ ht => exact hF.2.2.2.2.2.1 x ht
+  split
+  · rename_i hInt
+    have hIntEq : holTermTy? 1024 a = some .int := holTy_beq_int hInt
+    cases hla : termToHolLinChecked 64 a with
+    | error _ => exact ih rest _ hRest (hAddPosEq st hSt)
+    | ok la =>
+      cases hlb : termToHolLinChecked 64 b with
+      | error _ => exact ih rest _ hRest (hAddPosEq st hSt)
+      | ok lb =>
+        have hEqV := (M.int_eq_sound hIntEq hla hlb).mp hCur
+        have hD1 : evalHolLin M.valInt (holLinNeg (holLinSub la lb)) ≤ 0 := by
+          rw [evalHolLin_neg, evalHolLin_sub]; omega
+        have hD2 : evalHolLin M.valInt (holLinSub la lb) ≤ 0 := by
+          rw [evalHolLin_sub]; omega
+        have hf1 := addLeZero_preserves_sat M _ _ (addLeZero_preserves_sat M _ st hSt hD1) hD2
+        exact ih rest _ hRest (hAddPosEq _ hf1)
+  · split
+    · rename_i hBool
+      have hBoolEq : holTermTy? 1024 a = some .bool := holTy_beq_bool hBool
+      cases b with
+      | boolLit bv =>
+        cases bv with
+        | true =>
+          have hA := (M.bool_eq_true hBoolEq).mp hCur
+          exact ih (a :: rest) _ (fun f hf => by cases hf with | head => exact hA | tail _ h2 => exact hRest f h2) (hAddEq st hSt)
+        | false =>
+          have hNA := (M.bool_eq_false hBoolEq).mp hCur
+          exact ih (.not a :: rest) _ (fun f hf => by cases hf with | head => exact M.holds_not.mpr hNA | tail _ h2 => exact hRest f h2) (hAddEq st hSt)
+      | _ => exact ih rest _ hRest (hAddPosEq st hSt)
+    · exact ih rest _ hRest (hAddPosEq st hSt)
+
+private def refuteNeqBranch (bf' : Nat) (a b : HolTerm) (rest : List HolTerm) (st : ArithFacts) : Bool :=
+  if holTermTy? 1024 a == some .int then
+    match termToHolLinChecked 64 a, termToHolLinChecked 64 b with
+    | .ok la, .ok lb =>
+      let diff := holLinSub la lb
+      let f1 := addNeqZero diff st
+      refuteFormulaList bf' rest { f1 with negAtoms := .eq a b :: f1.negAtoms, neqPairs := (a, b) :: f1.neqPairs }
+    | _, _ =>
+      refuteFormulaList bf' rest { st with negAtoms := .eq a b :: st.negAtoms, neqPairs := (a, b) :: st.neqPairs }
+  else if holTermTy? 1024 a == some .bool then
+    match b with
+    | .boolLit true => refuteFormulaList bf' (.not a :: rest) { st with neqPairs := (a, b) :: st.neqPairs }
+    | .boolLit false => refuteFormulaList bf' (a :: rest) { st with neqPairs := (a, b) :: st.neqPairs }
+    | _ => refuteFormulaList bf' rest { st with negAtoms := .eq a b :: st.negAtoms, neqPairs := (a, b) :: st.neqPairs }
+  else
+    refuteFormulaList bf' rest { st with negAtoms := .eq a b :: st.negAtoms, neqPairs := (a, b) :: st.neqPairs }
+
+private theorem refuteFormulaList_neq_branch (M : HolArithModel) (bf' : Nat)
+    (a b : HolTerm) (rest : List HolTerm) (st : ArithFacts)
+    (ih : ∀ (todo : List HolTerm) (facts : ArithFacts),
+      (∀ f ∈ todo, M.holds f) -> FactsSat M facts -> refuteFormulaList bf' todo facts = false)
+    (hNotP : ¬M.holds (.eq a b))
+    (hRest : ∀ f ∈ rest, M.holds f)
+    (hSt : FactsSat M st) :
+    refuteNeqBranch bf' a b rest st = false := by
+  unfold refuteNeqBranch
+  have hAddNegNeq : ∀ (f : ArithFacts), FactsSat M f ->
+      FactsSat M { f with negAtoms := .eq a b :: f.negAtoms, neqPairs := (a, b) :: f.neqPairs } := by
+    intro f hF
+    refine ⟨hF.1, hF.2.1, hF.2.2.1, hF.2.2.2.1, ?_, hF.2.2.2.2.2.1, ?_⟩
+    · intro x hx; cases hx with | head => exact hNotP | tail _ ht => exact hF.2.2.2.2.1 x ht
+    · intro x hx; cases hx with | head => exact hNotP | tail _ ht => exact hF.2.2.2.2.2.2 x ht
+  have hAddNeq : ∀ (f : ArithFacts), FactsSat M f ->
+      FactsSat M { f with neqPairs := (a, b) :: f.neqPairs } := by
+    intro f hF
+    refine ⟨hF.1, hF.2.1, hF.2.2.1, hF.2.2.2.1, hF.2.2.2.2.1, hF.2.2.2.2.2.1, ?_⟩
+    intro x hx; cases hx with | head => exact hNotP | tail _ ht => exact hF.2.2.2.2.2.2 x ht
+  split
+  · rename_i hInt
+    have hIntEq : holTermTy? 1024 a = some .int := holTy_beq_int hInt
+    cases hla : termToHolLinChecked 64 a with
+    | error _ => exact ih rest _ hRest (hAddNegNeq st hSt)
+    | ok la =>
+      cases hlb : termToHolLinChecked 64 b with
+      | error _ => exact ih rest _ hRest (hAddNegNeq st hSt)
+      | ok lb =>
+        have hNeV : evalHolLin M.valInt la ≠ evalHolLin M.valInt lb :=
+          fun h => hNotP ((M.int_eq_sound hIntEq hla hlb).mpr h)
+        have hD : evalHolLin M.valInt (holLinSub la lb) ≠ 0 := by
+          rw [evalHolLin_sub]; omega
+        have hf1 := addNeqZero_preserves_sat M _ st hSt hD
+        exact ih rest _ hRest (hAddNegNeq _ hf1)
+  · split
+    · rename_i hBool
+      have hBoolEq : holTermTy? 1024 a = some .bool := holTy_beq_bool hBool
+      cases b with
+      | boolLit bv =>
+        cases bv with
+        | true =>
+          have hNA : ¬M.holds a := fun hA => hNotP ((M.bool_eq_true hBoolEq).mpr hA)
+          exact ih (.not a :: rest) _ (fun f hf => by cases hf with | head => exact M.holds_not.mpr hNA | tail _ h2 => exact hRest f h2) (hAddNeq st hSt)
+        | false =>
+          have hA : M.holds a := Classical.byContradiction fun hNA => hNotP ((M.bool_eq_false hBoolEq).mpr hNA)
+          exact ih (a :: rest) _ (fun f hf => by cases hf with | head => exact hA | tail _ h2 => exact hRest f h2) (hAddNeq st hSt)
+      | _ => exact ih rest _ hRest (hAddNegNeq st hSt)
+    · exact ih rest _ hRest (hAddNegNeq st hSt)
+
+/-- **End-to-End Soundness of `refuteFormulaList` (the core decision engine of `Thm.arithDecide`):**
+    Whenever ANY `HolArithModel` `M` satisfies every formula in `todo` and every accumulated fact
+    in `facts`, `refuteFormulaList branchFuel todo facts` MUST return `false` (it can NEVER falsely
+    claim refutation!). -/
+theorem refuteFormulaList_sound (M : HolArithModel) (branchFuel : Nat)
+    (todo : List HolTerm) (facts : ArithFacts)
+    (hTodo : ∀ f ∈ todo, M.holds f)
+    (hFacts : FactsSat M facts) :
+    refuteFormulaList branchFuel todo facts = false := by
+  induction branchFuel generalizing todo facts with
+  | zero =>
+    cases todo with
+    | nil => exact refuteLeaf_sound M facts hFacts
+    | cons _ _ =>
+      unfold refuteFormulaList
+      simp only [hFacts.1, Bool.false_eq_true, ↓reduceIte]
+  | succ bf' ih =>
+    cases todo with
+    | nil =>
+      have hEq : refuteFormulaList (bf' + 1) [] facts = refuteFormulaList 0 [] facts := by
+        unfold refuteFormulaList; rfl
+      rw [hEq]
+      exact refuteLeaf_sound M facts hFacts
+    | cons cur rest =>
+      have hCur : M.holds cur := hTodo cur (List.Mem.head _)
+      have hRest : ∀ f ∈ rest, M.holds f := fun f hf => hTodo f (List.Mem.tail _ hf)
+      unfold refuteFormulaList
+      simp only [hFacts.1, Bool.false_eq_true, ↓reduceIte]
+      let facts0 :=
+        match collectNonNegAtomsChecked 128 cur with
+        | .ok nonNegs => nonNegs.foldl (fun f e => addLeZero e f) facts
+        | .error _ => facts
+      have hFacts0 : FactsSat M facts0 := by
+        dsimp only [facts0]
+        cases hNN : collectNonNegAtomsChecked 128 cur with
+        | error _ => exact hFacts
+        | ok nonNegs =>
+          have hAllNN := collectNonNegAtomsChecked_sound M 128 cur nonNegs hNN
+          have hFold : ∀ (xs : List HolLin) (st : ArithFacts),
+              (∀ e ∈ xs, evalHolLin M.valInt e ≤ 0) -> FactsSat M st ->
+              FactsSat M (xs.foldl (fun f e => addLeZero e f) st) := by
+            intro xs
+            induction xs with
+            | nil => intro st _ hS; exact hS
+            | cons x0 xrest ihX =>
+              intro st hXs hS
+              simp only [List.foldl_cons]
+              exact ihX _ (fun e he => hXs e (List.Mem.tail _ he))
+                (addLeZero_preserves_sat M x0 st hS (hXs x0 (List.Mem.head _)))
+          exact hFold nonNegs facts hAllNN hFacts
+      change (match splitIteInTerm? 64 cur with
+        | some (c, onT, onF) =>
+          refuteFormulaList bf' (c :: onT :: rest) facts0 &&
+          refuteFormulaList bf' (.not c :: onF :: rest) facts0
+        | none => _) = false
+      cases hSplit : splitIteInTerm? 64 cur with
+      | some triple =>
+        rcases triple with ⟨c, onT, onF⟩
+        rcases M.splitIte_sound hSplit hCur with ⟨hC, hT⟩ | ⟨hNC, hF⟩
+        · have h1 := ih (c :: onT :: rest) facts0
+            (fun f hf => by cases hf with | head => exact hC | tail _ h2 => cases h2 with | head => exact hT | tail _ h3 => exact hRest f h3)
+            hFacts0
+          simp [h1]
+        · have h2 := ih (.not c :: onF :: rest) facts0
+            (fun f hf => by cases hf with | head => exact M.holds_not.mpr hNC | tail _ h2 => cases h2 with | head => exact hF | tail _ h3 => exact hRest f h3)
+            hFacts0
+          simp [h2]
+      | none =>
+        simp only
+        have hAddPos : ∀ (p : HolTerm) (st : ArithFacts), M.holds p -> FactsSat M st ->
+            FactsSat M { st with posAtoms := p :: st.posAtoms } := by
+          intro p st hp hS
+          refine ⟨hS.1, hS.2.1, hS.2.2.1, ?_, hS.2.2.2.2.1, hS.2.2.2.2.2.1, hS.2.2.2.2.2.2⟩
+          intro x hx; cases hx with | head => exact hp | tail _ ht => exact hS.2.2.2.1 x ht
+        have hAddNeg : ∀ (n : HolTerm) (st : ArithFacts), ¬M.holds n -> FactsSat M st ->
+            FactsSat M { st with negAtoms := n :: st.negAtoms } := by
+          intro n st hn hS
+          refine ⟨hS.1, hS.2.1, hS.2.2.1, hS.2.2.2.1, ?_, hS.2.2.2.2.2.1, hS.2.2.2.2.2.2⟩
+          intro x hx; cases hx with | head => exact hn | tail _ ht => exact hS.2.2.2.2.1 x ht
+        have hOne : evalHolLin M.valInt { const := 1, terms := [] } = 1 := rfl
+        cases cur with
+        | boolLit b =>
+          cases b with
+          | true => exact ih rest facts0 hRest hFacts0
+          | false => exact absurd hCur M.not_holds_false
+        | and p q =>
+          rcases M.holds_and.mp hCur with ⟨hP, hQ⟩
+          exact ih (p :: q :: rest) facts0
+            (fun f hf => by cases hf with | head => exact hP | tail _ h2 => cases h2 with | head => exact hQ | tail _ h3 => exact hRest f h3)
+            hFacts0
+        | or p q =>
+          change (refuteFormulaList bf' (p :: rest) facts0 && refuteFormulaList bf' (q :: rest) facts0) = false
+          rcases M.holds_or.mp hCur with hP | hQ
+          · have h1 := ih (p :: rest) facts0 (fun f hf => by cases hf with | head => exact hP | tail _ h2 => exact hRest f h2) hFacts0
+            rw [h1]; rfl
+          · have h2 := ih (q :: rest) facts0 (fun f hf => by cases hf with | head => exact hQ | tail _ h2 => exact hRest f h2) hFacts0
+            rw [h2]; simp
+        | imp p q =>
+          change (refuteFormulaList bf' (.not p :: rest) facts0 && refuteFormulaList bf' (q :: rest) facts0) = false
+          by_cases hP : M.holds p
+          · have hQ := M.holds_imp.mp hCur hP
+            have h2 := ih (q :: rest) facts0 (fun f hf => by cases hf with | head => exact hQ | tail _ h2 => exact hRest f h2) hFacts0
+            rw [h2]; simp
+          · have h1 := ih (.not p :: rest) facts0 (fun f hf => by cases hf with | head => exact M.holds_not.mpr hP | tail _ h2 => exact hRest f h2) hFacts0
+            rw [h1]; rfl
+        | lt a b =>
+          dsimp only
+          cases hla : termToHolLinChecked 64 a with
+          | error _ => exact ih rest _ hRest (hAddPos _ facts0 hCur hFacts0)
+          | ok la =>
+            cases hlb : termToHolLinChecked 64 b with
+            | error _ => exact ih rest _ hRest (hAddPos _ facts0 hCur hFacts0)
+            | ok lb =>
+              have hLt := (M.lt_sound hla hlb).mp hCur
+              have hDiff : evalHolLin M.valInt (holLinAdd (holLinSub la lb) { const := 1, terms := [] }) ≤ 0 := by
+                rw [evalHolLin_add, evalHolLin_sub, hOne]; omega
+              exact ih rest _ hRest (addLeZero_preserves_sat M _ _ (hAddPos _ facts0 hCur hFacts0) hDiff)
+        | le a b =>
+          dsimp only
+          cases hla : termToHolLinChecked 64 a with
+          | error _ => exact ih rest _ hRest (hAddPos _ facts0 hCur hFacts0)
+          | ok la =>
+            cases hlb : termToHolLinChecked 64 b with
+            | error _ => exact ih rest _ hRest (hAddPos _ facts0 hCur hFacts0)
+            | ok lb =>
+              have hLe := (M.le_sound hla hlb).mp hCur
+              have hDiff : evalHolLin M.valInt (holLinSub la lb) ≤ 0 := by
+                rw [evalHolLin_sub]; omega
+              exact ih rest _ hRest (addLeZero_preserves_sat M _ _ (hAddPos _ facts0 hCur hFacts0) hDiff)
+        | eq a b =>
+          cases a with
+          | charLit c1 =>
+            cases b with
+            | charLit c2 =>
+              have hc := M.char_eq_iff.mp hCur
+              subst hc; simp only [beq_self_eq_true, ↓reduceIte]; exact ih rest facts0 hRest hFacts0
+            | _ => exact refuteFormulaList_eq_branch M bf' _ _ rest facts0 ih hCur hRest hFacts0
+          | strLit s1 =>
+            cases b with
+            | strLit s2 =>
+              have hs := M.str_eq_iff.mp hCur
+              subst hs; simp only [beq_self_eq_true, ↓reduceIte]; exact ih rest facts0 hRest hFacts0
+            | _ => exact refuteFormulaList_eq_branch M bf' _ _ rest facts0 ih hCur hRest hFacts0
+          | _ => exact refuteFormulaList_eq_branch M bf' _ _ rest facts0 ih hCur hRest hFacts0
+        | ite c t1 t2 =>
+          change (refuteFormulaList bf' (c :: t1 :: rest) facts0 && refuteFormulaList bf' (.not c :: t2 :: rest) facts0) = false
+          rcases M.holds_ite.mp hCur with ⟨hT, hF⟩
+          by_cases hC : M.holds c
+          · have h1 := ih (c :: t1 :: rest) facts0
+              (fun f hf => by cases hf with | head => exact hC | tail _ h2 => cases h2 with | head => exact hT hC | tail _ h3 => exact hRest f h3)
+              hFacts0
+            rw [h1]; rfl
+          · have h2 := ih (.not c :: t2 :: rest) facts0
+              (fun f hf => by cases hf with | head => exact M.holds_not.mpr hC | tail _ h2 => cases h2 with | head => exact hF hC | tail _ h3 => exact hRest f h3)
+              hFacts0
+            rw [h2]; simp
+        | not p =>
+          have hNotP : ¬M.holds p := M.holds_not.mp hCur
+          cases p with
+          | boolLit b =>
+            cases b with
+            | true => exact absurd M.holds_true hNotP
+            | false => exact ih rest facts0 hRest hFacts0
+          | not q =>
+            have hQ : M.holds q := Classical.byContradiction fun hNQ => hNotP (M.holds_not.mpr hNQ)
+            exact ih (q :: rest) facts0 (fun f hf => by cases hf with | head => exact hQ | tail _ h2 => exact hRest f h2) hFacts0
+          | or a b =>
+            have hNA : ¬M.holds a := fun hA => hNotP (M.holds_or.mpr (Or.inl hA))
+            have hNB : ¬M.holds b := fun hB => hNotP (M.holds_or.mpr (Or.inr hB))
+            exact ih (.not a :: .not b :: rest) facts0
+              (fun f hf => by cases hf with | head => exact M.holds_not.mpr hNA | tail _ h2 => cases h2 with | head => exact M.holds_not.mpr hNB | tail _ h3 => exact hRest f h3)
+              hFacts0
+          | imp a b =>
+            have hA : M.holds a := Classical.byContradiction fun hNA => hNotP (M.holds_imp.mpr fun h => absurd h hNA)
+            have hNB : ¬M.holds b := fun hB => hNotP (M.holds_imp.mpr fun _ => hB)
+            exact ih (a :: .not b :: rest) facts0
+              (fun f hf => by cases hf with | head => exact hA | tail _ h2 => cases h2 with | head => exact M.holds_not.mpr hNB | tail _ h3 => exact hRest f h3)
+              hFacts0
+          | and a b =>
+            change (refuteFormulaList bf' (.not a :: rest) facts0 && refuteFormulaList bf' (.not b :: rest) facts0) = false
+            by_cases hA : M.holds a
+            · have hNB : ¬M.holds b := fun hB => hNotP (M.holds_and.mpr ⟨hA, hB⟩)
+              have h2 := ih (.not b :: rest) facts0 (fun f hf => by cases hf with | head => exact M.holds_not.mpr hNB | tail _ h2 => exact hRest f h2) hFacts0
+              rw [h2]; simp
+            · have h1 := ih (.not a :: rest) facts0 (fun f hf => by cases hf with | head => exact M.holds_not.mpr hA | tail _ h2 => exact hRest f h2) hFacts0
+              rw [h1]; rfl
+          | lt a b =>
+            dsimp only
+            cases hla : termToHolLinChecked 64 a with
+            | error _ => exact ih rest _ hRest (hAddNeg _ facts0 hNotP hFacts0)
+            | ok la =>
+              cases hlb : termToHolLinChecked 64 b with
+              | error _ => exact ih rest _ hRest (hAddNeg _ facts0 hNotP hFacts0)
+              | ok lb =>
+                have hNLt : ¬(evalHolLin M.valInt la < evalHolLin M.valInt lb) :=
+                  fun h => hNotP ((M.lt_sound hla hlb).mpr h)
+                have hDiff : evalHolLin M.valInt (holLinSub lb la) ≤ 0 := by
+                  rw [evalHolLin_sub]; omega
+                exact ih rest _ hRest (addLeZero_preserves_sat M _ _ (hAddNeg _ facts0 hNotP hFacts0) hDiff)
+          | le a b =>
+            dsimp only
+            cases hla : termToHolLinChecked 64 a with
+            | error _ => exact ih rest _ hRest (hAddNeg _ facts0 hNotP hFacts0)
+            | ok la =>
+              cases hlb : termToHolLinChecked 64 b with
+              | error _ => exact ih rest _ hRest (hAddNeg _ facts0 hNotP hFacts0)
+              | ok lb =>
+                have hNLe : ¬(evalHolLin M.valInt la ≤ evalHolLin M.valInt lb) :=
+                  fun h => hNotP ((M.le_sound hla hlb).mpr h)
+                have hDiff : evalHolLin M.valInt (holLinAdd (holLinSub lb la) { const := 1, terms := [] }) ≤ 0 := by
+                  rw [evalHolLin_add, evalHolLin_sub, hOne]; omega
+                exact ih rest _ hRest (addLeZero_preserves_sat M _ _ (hAddNeg _ facts0 hNotP hFacts0) hDiff)
+          | eq a b =>
+            cases a with
+            | charLit c1 =>
+              cases b with
+              | charLit c2 =>
+                have hNe : c1 ≠ c2 := fun h => hNotP (M.char_eq_iff.mpr h)
+                have hBeq : (c1 == c2) = false := beq_false_of_ne hNe
+                simp only [hBeq, Bool.false_eq_true, ↓reduceIte]
+                exact ih rest facts0 hRest hFacts0
+              | _ => exact refuteFormulaList_neq_branch M bf' _ _ rest facts0 ih hNotP hRest hFacts0
+            | strLit s1 =>
+              cases b with
+              | strLit s2 =>
+                have hNe : s1 ≠ s2 := fun h => hNotP (M.str_eq_iff.mpr h)
+                have hBeq : (s1 == s2) = false := beq_false_of_ne hNe
+                simp only [hBeq, Bool.false_eq_true, ↓reduceIte]
+                exact ih rest facts0 hRest hFacts0
+              | _ => exact refuteFormulaList_neq_branch M bf' _ _ rest facts0 ih hNotP hRest hFacts0
+            | _ => exact refuteFormulaList_neq_branch M bf' _ _ rest facts0 ih hNotP hRest hFacts0
+          | _ => exact ih rest _ hRest (hAddNeg _ facts0 hNotP hFacts0)
+        | _ => exact ih rest _ hRest (hAddPos _ facts0 hCur hFacts0)
+
+/-- **Top-Level Soundness Theorem for `Thm.arithDecide`:**
+    Whenever `Thm.arithDecide hyps goal = .ok th`, EVERY semantic model `M : HolArithModel`
+    that satisfies all hypotheses `h ∈ hyps` MUST satisfy `goal`! -/
+theorem Thm.arithDecide_sound (M : HolArithModel) {hyps : List HolTerm} {goal : HolTerm} {th : Thm}
+    (hOk : Thm.arithDecide hyps goal = .ok th)
+    (hHyps : ∀ h ∈ hyps, M.holds h) :
+    M.holds goal := by
+  unfold Thm.arithDecide at hOk
+  simp only [bind, Except.bind] at hOk
+  split at hOk
+  · cases hOk
+  · split at hOk
+    · cases hOk
+    · split at hOk
+      · cases hOk
+      · split at hOk
+        · cases hOk
+        · split at hOk
+          · rename_i hRef
+            exact Classical.byContradiction fun hNotG => by
+              have hAll : ∀ f ∈ hyps ++ [.not goal], M.holds f := by
+                intro f hf
+                rcases List.mem_append.mp hf with h1 | h2
+                · exact hHyps f h1
+                · rw [List.mem_singleton.mp h2]; exact M.holds_not.mpr hNotG
+              have hFalse := refuteFormulaList_sound M (max 128 (hyps.length * 4 + 96)) (hyps ++ [.not goal]) ArithFacts.empty hAll (factsSat_empty M)
+              rw [hRef] at hFalse
+              cases hFalse
+          · cases hOk
+
+/-- **Discriminating Type-Confusion Regression Witness (caught while proving `refuteLeaf_sound`!):**
+    Before tightening head types in `refuteFormulaList`, the well-typed formula
+    `("Float.isFinite" : Int -> Bool) (("Float.fromInt" : Int -> Int) 1)` was falsely PROVED
+    by `Thm.arithDecide []` due to wildcard `_` head types! Now rejected fail-closed! -/
+theorem Thm.arithDecide_rejects_mistyped_float_const :
+    let bogusIsFin :=
+      HolTerm.app (.const "Float.isFinite" (.arrow .int .bool))
+        (.app (.const "Float.fromInt" (.arrow .int .int)) (.intLit 1))
+    holTermWellTyped none bogusIsFin = .ok .bool ∧
+    ∃ msg, Thm.arithDecide [] bogusIsFin = .error msg :=
+  ⟨rfl, _, rfl⟩
+
+theorem Thm.arithDecide_rejects_false :
+    ∃ msg, Thm.arithDecide [] (.boolLit false) = .error msg :=
+  ⟨_, rfl⟩
+
+theorem Thm.arithDecide_rejects_zero_eq_one :
+    ∃ msg, Thm.arithDecide [] (.eq (.intLit 0) (.intLit 1)) = .error msg :=
+  ⟨_, rfl⟩
 
 end Xylem.Core

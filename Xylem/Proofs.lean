@@ -10,6 +10,8 @@ import Xylem.Proofs.Core.Lower
 import Xylem.Proofs.Core.DropReuse
 import Xylem.Proofs.Core.HolKernel
 import Xylem.Proofs.Core.HolExport
+import Xylem.Proofs.Core.Isar
+import Xylem.Proofs.Core.Compile
 import Xylem.Proofs.Core.Totality
 import Xylem.Proofs.Pure.Diag
 import Xylem.Proofs.Pure.LlvmEmit

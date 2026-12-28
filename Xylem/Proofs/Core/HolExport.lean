@@ -332,6 +332,13 @@ theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : Lis
               subst hOk
               rfl
 
+/-- Fail-closed `requires` boundary walk: at fuel 0, `findRequiresBoundaryViolationExpr`
+    returns a boundary violation rather than failing open (`none`). -/
+theorem findRequiresBoundaryViolationExpr_fuel_zero_blocks (fnSpan : Span)
+    (upstreamPreconds : List (String × FnPrecond)) (e : TExpr) :
+    ∃ msg, findRequiresBoundaryViolationExpr fnSpan upstreamPreconds 0 e = some (msg, fnSpan) :=
+  ⟨_, rfl⟩
+
 /-! ### 5. Semantic Soundness of `BuiltinOp.canTrap` Against `Eval.lean` -/
 
 /-- Map every pure unary `BuiltinOp` to its `CoreUnOp` (mirroring `Lower.lean`). -/
@@ -373,16 +380,30 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .stringFromFloat => some .stringFromFloat
   | .floatParse => some .floatParse
   | .stringFromUtf8 => some .stringFromUtf8
+  | .stringAsSlice => some .stringAsSlice
+  | .strSliceLen => some .strSliceLen
+  | .strSliceToString => some .strSliceToString
+  | .strSliceTrim => some .strSliceTrim
   | .arrayLength => some .arrayLength
+  | .arrayAsSlice => some .arrayAsSlice
+  | .sliceLen => some .sliceLen
+  | .sliceToArray => some .sliceToArray
   | .boxNew => some .boxNew
   | .boxUnbox => some .boxUnbox
   | .boxGet => some .boxGet
   | .arenaNew => some .arenaNew
   | .arenaLen => some .arenaLen
+  | .arenaIdIndex => some .arenaIdIndex
   | .slotMapNew => some .slotMapNew
   | .slotMapLen => some .slotMapLen
   | .compactSlotMapNew => some .compactSlotMapNew
   | .compactSlotMapLen => some .compactSlotMapLen
+  | .secMapNew => some .secMapNew
+  | .secMapClear => some .secMapClear
+  | .secMapLen => some .secMapLen
+  | .gcArenaNew => some .gcArenaNew
+  | .gcArenaLen => some .gcArenaLen
+  | .gcIdIndex => some .gcIdIndex
   | _ => none
 
 /-- Map every pure binary `BuiltinOp` to its `CoreBinOp` (mirroring `Lower.lean`). -/
@@ -437,41 +458,155 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .stringAppend => some .stringAppend
   | .stringCompare => some .stringCompare
   | .stringByteAt => some .stringByteAt
+  | .strSliceByteAt => some .strSliceByteAt
+  | .strSliceSplit => some .strSliceSplit
+  | .strSliceCompare => some .strSliceCompare
   | .arrayGet => some .arrayGet
   | .arrayPush => some .arrayPush
   | .arrayAppend => some .arrayAppend
+  | .arrayReplicate => some .arrayReplicate
+  | .sliceGet => some .sliceGet
   | .arenaAlloc => some .arenaAlloc
   | .arenaGet => some .arenaGet
   | .arenaIdCompare => some .arenaIdCompare
+  | .slotMapInsert => some .slotMapInsert
   | .slotIdCompare => some .slotIdCompare
+  | .compactSlotMapInsert => some .compactSlotMapInsert
   | .compactSlotIdCompare => some .compactSlotIdCompare
+  | .gcArenaAlloc => some .gcArenaAlloc
+  | .gcArenaGet => some .gcArenaGet
   | .gcIdCompare => some .gcIdCompare
   | _ => none
 
-/-- Machine 64-bit container-length bound matching `runtime/xylem_rt.c:151,453`:
+/-- Map every `CorePrimOp`-lowered `BuiltinOp` to its `CorePrimOp` (mirroring `Lower.lean`). -/
+def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
+  | .vecNew dim => some (.vecNew dim)
+  | .arenaTryGet => some .arenaTryGet
+  | .slotMapGet => some .slotMapGet
+  | .slotMapSet => some .slotMapSet
+  | .slotMapUpdate => some .slotMapUpdate
+  | .slotMapRemove => some .slotMapRemove
+  | .slotMapDrain => some .slotMapDrain
+  | .compactSlotMapGet => some .compactSlotMapGet
+  | .compactSlotMapSet => some .compactSlotMapSet
+  | .compactSlotMapUpdate => some .compactSlotMapUpdate
+  | .compactSlotMapRemove => some .compactSlotMapRemove
+  | .compactSlotMapDrain => some .compactSlotMapDrain
+  | .secMapSet => some .secMapSet
+  | .secMapGet => some .secMapGet
+  | .secMapRemove => some .secMapRemove
+  | .gcArenaTryGet => some .gcArenaTryGet
+  | .gcArenaSet => some .gcArenaSet
+  | .gcArenaCompact => some .gcArenaCompact
+  | .parJoin => some .parJoin
+  | .parMap => some .parMap
+  | .taskScope => some .taskScope
+  | .taskSpawn => some .taskSpawn
+  | .arrayPop => some .arrayPop
+  | .arrayReplace => some .arrayReplace
+  | .arraySlice => some .arraySlice
+  | .arrayTrySlice => some .arrayTrySlice
+  | .sliceTryGet => some .sliceTryGet
+  | .sliceSub => some .sliceSub
+  | .sliceTrySub => some .sliceTrySub
+  | .stringSlice => some .stringSlice
+  | .stringTrySlice => some .stringTrySlice
+  | .strSliceSub => some .strSliceSub
+  | .strSliceTrySub => some .strSliceTrySub
+  | _ => none
+
+/-- **100% `CorePrimOp` Coverage:** Every single constructor of `CorePrimOp` is covered by
+    `builtinToCorePrimOp?` (ensures no `CorePrimOp` can ever be silently omitted from our
+    `BuiltinOp.canTrap` soundness theorem!). -/
+theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
+    ∃ op : BuiltinOp, builtinToCorePrimOp? op = some pop := by
+  cases pop with
+  | vecNew dim => exact ⟨.vecNew dim, rfl⟩
+  | arenaTryGet => exact ⟨.arenaTryGet, rfl⟩
+  | slotMapGet => exact ⟨.slotMapGet, rfl⟩
+  | slotMapSet => exact ⟨.slotMapSet, rfl⟩
+  | slotMapUpdate => exact ⟨.slotMapUpdate, rfl⟩
+  | slotMapRemove => exact ⟨.slotMapRemove, rfl⟩
+  | slotMapDrain => exact ⟨.slotMapDrain, rfl⟩
+  | compactSlotMapGet => exact ⟨.compactSlotMapGet, rfl⟩
+  | compactSlotMapSet => exact ⟨.compactSlotMapSet, rfl⟩
+  | compactSlotMapUpdate => exact ⟨.compactSlotMapUpdate, rfl⟩
+  | compactSlotMapRemove => exact ⟨.compactSlotMapRemove, rfl⟩
+  | compactSlotMapDrain => exact ⟨.compactSlotMapDrain, rfl⟩
+  | secMapSet => exact ⟨.secMapSet, rfl⟩
+  | secMapGet => exact ⟨.secMapGet, rfl⟩
+  | secMapRemove => exact ⟨.secMapRemove, rfl⟩
+  | gcArenaTryGet => exact ⟨.gcArenaTryGet, rfl⟩
+  | gcArenaSet => exact ⟨.gcArenaSet, rfl⟩
+  | gcArenaCompact => exact ⟨.gcArenaCompact, rfl⟩
+  | parJoin => exact ⟨.parJoin, rfl⟩
+  | parMap => exact ⟨.parMap, rfl⟩
+  | taskScope => exact ⟨.taskScope, rfl⟩
+  | taskSpawn => exact ⟨.taskSpawn, rfl⟩
+  | arrayPop => exact ⟨.arrayPop, rfl⟩
+  | arrayReplace => exact ⟨.arrayReplace, rfl⟩
+  | arraySlice => exact ⟨.arraySlice, rfl⟩
+  | arrayTrySlice => exact ⟨.arrayTrySlice, rfl⟩
+  | sliceTryGet => exact ⟨.sliceTryGet, rfl⟩
+  | sliceSub => exact ⟨.sliceSub, rfl⟩
+  | sliceTrySub => exact ⟨.sliceTrySub, rfl⟩
+  | stringSlice => exact ⟨.stringSlice, rfl⟩
+  | stringTrySlice => exact ⟨.stringTrySlice, rfl⟩
+  | strSliceSub => exact ⟨.strSliceSub, rfl⟩
+  | strSliceTrySub => exact ⟨.strSliceTrySub, rfl⟩
+
+/-- Machine 64-bit container-length and handle-index bound matching `runtime/xylem_rt.c:151,453`:
     - `String`: `utf8ByteSize < i64Max.toNat` (`≤ INT64_MAX - 1`, leaving room for the C NUL terminator),
-    - `Array` / `Arena`: `length ≤ i64Max.toNat`,
+    - `StrSlice`: `toUTF8.size ≤ i64Max.toNat`,
+    - `Array` / `Slice` / `Arena` / `GcArena`: `length ≤ i64Max.toNat`,
+    - `ArenaId` / `GcId`: `inI64Range idx = true`,
+    - `SlotMap` / `CompactSlotMap`: `slots.length ≤ i64Max.toNat`, `liveLen ≤ i64Max.toNat`,
+      and every freelist index fits in `i64` (`≤ i64Max.toNat`),
+    - `SecondaryMap`: `slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat`,
     - All scalar and structured values satisfy this unconditionally (`True`). -/
 def ValFitsI64Len : Val -> Prop
   | .string s => s.utf8ByteSize < i64Max.toNat
+  | .strSlice s => s.utf8ByteSize ≤ i64Max.toNat
   | .array es => es.length ≤ i64Max.toNat
+  | .slice es => es.length ≤ i64Max.toNat
   | .arena _ es => es.length ≤ i64Max.toNat
+  | .arenaId _ idx => inI64Range idx = true
   | .gcArena _ es => es.length ≤ i64Max.toNat
-  | .slotMap _ slots _ liveLen => slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat
-  | .compactSlotMap _ slots _ liveLen => slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat
+  | .gcId _ idx => inI64Range idx = true
+  | .slotMap _ slots freeList liveLen =>
+      slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat ∧ ∀ i ∈ freeList, i ≤ i64Max.toNat
+  | .compactSlotMap _ slots freeList liveLen =>
+      slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat ∧ ∀ i ∈ freeList, i ≤ i64Max.toNat
   | .secondaryMap _ slots liveLen => slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat
   | _ => True
 
 /-- **Non-Vacuity Witness (`REG-S1A-4`):** Proves `ValFitsI64Len` is inhabited by realistic
-    strings, arrays, arenas, and scalars. -/
+    strings, string slices, arrays, slices, arenas, slot maps, secondary maps, GC arenas,
+    handles, and scalars. -/
 theorem valFitsI64Len_non_vacuity_witness :
     ValFitsI64Len (.string "hello") ∧
+    ValFitsI64Len (.strSlice "hello") ∧
     ValFitsI64Len (.array [.int 1, .int 2]) ∧
+    ValFitsI64Len (.slice [.int 1]) ∧
     ValFitsI64Len (.arena 1 [.string "node"]) ∧
+    ValFitsI64Len (.arenaId 1 0) ∧
+    ValFitsI64Len (.gcArena 1 [.int 7]) ∧
+    ValFitsI64Len (.gcId 1 0) ∧
+    ValFitsI64Len (.slotMap 1 [(0, some (.int 1))] [] 1) ∧
+    ValFitsI64Len (.compactSlotMap 1 [(0, some (.int 1))] [] 1) ∧
+    ValFitsI64Len (.secondaryMap 1 [(0, some (.int 1))] 1) ∧
     ValFitsI64Len (.int 42) := by
   refine ⟨by unfold ValFitsI64Len; decide,
           by unfold ValFitsI64Len; decide,
           by unfold ValFitsI64Len; decide,
+          by unfold ValFitsI64Len; decide,
+          by unfold ValFitsI64Len; decide,
+          by unfold ValFitsI64Len; decide,
+          by unfold ValFitsI64Len; decide,
+          by unfold ValFitsI64Len; decide,
+          ⟨by decide, by decide, fun _ h => by cases h⟩,
+          ⟨by decide, by decide, fun _ h => by cases h⟩,
+          ⟨by decide, by decide⟩,
           trivial⟩
 
 private theorem checkedI64_ofNat_ok_of_le (n : Nat) (h : n ≤ i64Max.toNat) :
@@ -573,7 +708,8 @@ private theorem toBytes_length_eq (elems : List Val) (bs : List Nat)
       subst h
       simp [ih rest hRec]
 
-/-- Exhaustive semantic soundness of `BuiltinOp.canTrap` for unary builtins:
+/-- Exhaustive semantic soundness of `BuiltinOp.canTrap` for unary builtins (including all
+    Stage 2–7 slice, secondary-map, GC-arena, and handle-index operations):
     if `op.canTrap = false`, its lowered `CoreUnOp` NEVER returns `.trap` in `evalUnary`
     for ANY 64-bit-bounded runtime value (`ValFitsI64Len v`)! -/
 theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
@@ -583,47 +719,73 @@ theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
   cases op <;> simp [builtinToCoreUnOp?, BuiltinOp.canTrap] at hMap hNoTrap
   all_goals subst hMap
   all_goals try (rename_i w; cases w)
-  all_goals cases v <;> simp [evalUnary]
-  all_goals try (intro hEq; split at hEq <;> cases hEq)
-  all_goals try (intro hEq; split at hEq <;> (try split at hEq) <;> cases hEq)
-  · rename_i s
+  all_goals
+    unfold evalUnary
+    dsimp only
+    repeat (any_goals first | simp | split)
+  · -- `stringLength`
+    rename_i s
     have hOk := checkedI64_ofNat_ok_of_le s.utf8ByteSize (Nat.le_of_lt hFit)
     simp [liftIntResult, hOk]
-  · rename_i elems
-    cases hTB : evalUnary.toBytes elems with
-    | none => simp
-    | some bs =>
-      simp only
-      cases hDec : decodeUtf8Strict bs with
-      | ok _ => simp
-      | error badIdx =>
-        have hLe : badIdx ≤ i64Max.toNat := by
-          have h1 := decodeUtf8Strict_error_le bs badIdx hDec
-          have h2 := toBytes_length_eq elems bs hTB
-          exact Nat.le_trans h1 (h2 ▸ hFit)
-        have hOk := checkedI64_ofNat_ok_of_le badIdx hLe
-        simp [hOk]
-  · rename_i elems
+  · -- `stringFromUtf8`
+    rename_i _ elems _ bs hTB _ badIdx hDec _ _ hTrap
+    have hLe : badIdx ≤ i64Max.toNat := by
+      have h1 := decodeUtf8Strict_error_le bs badIdx hDec
+      have h2 := toBytes_length_eq elems bs hTB
+      exact Nat.le_trans h1 (h2 ▸ hFit)
+    have hOk := checkedI64_ofNat_ok_of_le badIdx hLe
+    rw [hOk] at hTrap; cases hTrap
+  · -- `strSliceLen`
+    rename_i s
+    have hOk := checkedI64_ofNat_ok_of_le s.utf8ByteSize hFit
+    simp [liftIntResult, hOk]
+  · -- `arrayLength`
+    rename_i elems
     have hOk := checkedI64_ofNat_ok_of_le elems.length hFit
     simp [liftIntResult, hOk]
-  · rename_i elems
+  · -- `sliceLen`
+    rename_i elems
     have hOk := checkedI64_ofNat_ok_of_le elems.length hFit
     simp [liftIntResult, hOk]
-  · rename_i liveLen
+  · -- `arenaLen`
+    rename_i elems
+    have hOk := checkedI64_ofNat_ok_of_le elems.length hFit
+    simp [liftIntResult, hOk]
+  · -- `arenaIdIndex`
+    unfold ValFitsI64Len at hFit
+    simp [liftIntResult, checkedI64, hFit]
+  · -- `slotMapLen`
+    rename_i liveLen
+    have hOk := checkedI64_ofNat_ok_of_le liveLen hFit.2.1
+    simp [liftIntResult, hOk]
+  · -- `compactSlotMapLen`
+    rename_i liveLen
+    have hOk := checkedI64_ofNat_ok_of_le liveLen hFit.2.1
+    simp [liftIntResult, hOk]
+  · -- `secMapLen`
+    rename_i liveLen
     have hOk := checkedI64_ofNat_ok_of_le liveLen hFit.2
     simp [liftIntResult, hOk]
-  · rename_i liveLen
-    have hOk := checkedI64_ofNat_ok_of_le liveLen hFit.2
+  · -- `gcArenaLen`
+    rename_i elems
+    have hOk := checkedI64_ofNat_ok_of_le elems.length hFit
     simp [liftIntResult, hOk]
+  · -- `gcIdIndex`
+    unfold ValFitsI64Len at hFit
+    simp [liftIntResult, checkedI64, hFit]
 
-/-- Exhaustive semantic soundness of `BuiltinOp.canTrap` for binary builtins:
+/-- Exhaustive semantic soundness of `BuiltinOp.canTrap` for binary builtins (including all
+    Stage 2–7 slice, SlotMap, CompactSlotMap, and GcArena operations):
     if `op.canTrap = false`, its lowered `CoreBinOp` NEVER returns `.trap` in `evalBinary`
-    for ANY 64-bit-bounded runtime values (`ValFitsI64Len v1`) with spare 32-bit arena capacity
-    (`es.length ≤ u32Max` on `.arenaAlloc`, matching Stage 5 packed 32/32 `ArenaId` in `runtime/xylem_rt.c`)! -/
+    for ANY 64-bit-bounded runtime values (`ValFitsI64Len v1`) with spare packed-handle capacity
+    (`arenaAlloc`/`slotMapInsert`/`gcArenaAlloc` ≤ `u32Max`, `compactSlotMapInsert` ≤ `16777215`)! -/
 theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
     (hMap : builtinToCoreBinOp? op = some bop) (hNoTrap : op.canTrap = false)
     (v1 v2 : Val) (hFit1 : ValFitsI64Len v1)
-    (hCap : op = .arenaAlloc -> ∀ uid es, v1 = .arena uid es -> es.length ≤ u32Max)
+    (hArenaCap : op = .arenaAlloc -> ∀ uid es, v1 = .arena uid es -> es.length ≤ u32Max)
+    (hSlotCap : op = .slotMapInsert -> ∀ uid slots fl ll, v1 = .slotMap uid slots fl ll -> slots.length ≤ u32Max)
+    (hCompactCap : op = .compactSlotMapInsert -> ∀ uid slots fl ll, v1 = .compactSlotMap uid slots fl ll -> slots.length ≤ 16777215)
+    (hGcCap : op = .gcArenaAlloc -> ∀ uid es, v1 = .gcArena uid es -> es.length ≤ u32Max)
     (tr : TrapReason) :
     evalBinary bop v1 v2 ≠ .trap tr := by
   cases op <;> simp [builtinToCoreBinOp?, BuiltinOp.canTrap] at hMap hNoTrap
@@ -633,11 +795,169 @@ theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
     unfold evalBinary
     dsimp only
     split <;> try simp
-  · rename_i uid elems
-    have hLe := hCap rfl uid elems rfl
+  · -- `arenaAlloc`
+    rename_i uid elems
+    have hLe := hArenaCap rfl uid elems rfl
     have hNotGt : ¬ (elems.length > u32Max) := Nat.not_lt.mpr hLe
     have hU32LtI64 : u32Max < i64Max.toNat := by decide
     have hOk := checkedI64_ofNat_ok_of_le elems.length (Nat.le_trans hLe (Nat.le_of_lt hU32LtI64))
     simp [hNotGt, hOk]
+  · -- `slotMapInsert`
+    rename_i uid slots freeList liveLen
+    cases freeList with
+    | cons reuseIdx restFree =>
+      dsimp only
+      split
+      · have hIdxFit : reuseIdx ≤ i64Max.toNat := hFit1.2.2 reuseIdx (List.Mem.head _)
+        have hOk := checkedI64_ofNat_ok_of_le reuseIdx hIdxFit
+        simp [hOk]
+      · simp
+    | nil =>
+      dsimp only
+      have hLe := hSlotCap rfl uid slots [] liveLen rfl
+      have hNotGt : ¬ (slots.length > u32Max) := Nat.not_lt.mpr hLe
+      have hU32LtI64 : u32Max < i64Max.toNat := by decide
+      have hOk := checkedI64_ofNat_ok_of_le slots.length (Nat.le_trans hLe (Nat.le_of_lt hU32LtI64))
+      simp [hNotGt, hOk]
+  · -- `compactSlotMapInsert`
+    rename_i uid slots freeList liveLen
+    cases freeList with
+    | cons reuseIdx restFree =>
+      dsimp only
+      split
+      · have hIdxFit : reuseIdx ≤ i64Max.toNat := hFit1.2.2 reuseIdx (List.Mem.head _)
+        have hOk := checkedI64_ofNat_ok_of_le reuseIdx hIdxFit
+        simp [hOk]
+      · simp
+    | nil =>
+      dsimp only
+      have hLe := hCompactCap rfl uid slots [] liveLen rfl
+      have hNotGt : ¬ (slots.length > 16777215) := Nat.not_lt.mpr hLe
+      have h24LtI64 : 16777215 < i64Max.toNat := by decide
+      have hOk := checkedI64_ofNat_ok_of_le slots.length (Nat.le_trans hLe (Nat.le_of_lt h24LtI64))
+      simp [hNotGt, hOk]
+  · -- `gcArenaAlloc`
+    rename_i uid elems
+    have hLe := hGcCap rfl uid elems rfl
+    have hNotGt : ¬ (elems.length > u32Max) := Nat.not_lt.mpr hLe
+    have hU32LtI64 : u32Max < i64Max.toNat := by decide
+    have hOk := checkedI64_ofNat_ok_of_le elems.length (Nat.le_trans hLe (Nat.le_of_lt hU32LtI64))
+    simp [hNotGt, hOk]
+
+/-- Runtime admissibility predicate for arguments to non-trapping `CorePrimOp`s:
+    - `Float32` arguments satisfy Xylem's finite-float invariant (`!(isNaN || isInf)`),
+    - Closure arguments are ordinary user closures (never an internal `.gcRemapFn` handle,
+      which is constructed exclusively inside trapping `GcArena.compact`). -/
+def ValSafePrimArg : Val -> Prop
+  | .float32 x => (x.isNaN || x.isInf) = false
+  | .gcRemapFn _ _ _ => False
+  | _ => True
+
+/-- Non-vacuity witness for `ValSafePrimArg`. -/
+theorem valSafePrimArg_non_vacuity_witness :
+    ValSafePrimArg (.float32 (0.0 : Float32)) ∧
+    ValSafePrimArg (.int 1) ∧
+    ValSafePrimArg (.closure "f" []) ∧
+    ValSafePrimArg (.array [.int 1, .int 2]) := by
+  refine ⟨by unfold ValSafePrimArg; decide, trivial, trivial, trivial⟩
+
+private theorem evalCloStep_ne_trap (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+    (cloVal : Val) (cArgs : List Val) (tr : TrapReason)
+    (hSafe : ValSafePrimArg cloVal)
+    (hStep : ∀ env e, step env e ≠ .trap tr) :
+    evalCloStep prog step cloVal cArgs ≠ .trap tr := by
+  cases cloVal with
+  | closure fn caps =>
+    unfold evalCloStep
+    dsimp only
+    split
+    · simp
+    · split
+      · simp
+      · exact hStep _ _
+  | gcRemapFn _ _ _ => cases hSafe
+  | _ => simp [evalCloStep]
+
+private theorem evalSlotMapDrainLoop_ne_trap (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+    (fnVal : Val) (tr : TrapReason)
+    (hSafe : ValSafePrimArg fnVal)
+    (hStep : ∀ env e, step env e ≠ .trap tr) :
+    ∀ (slots : List (Int × Option Val)) (acc : Val),
+      evalSlotMapDrainLoop prog step fnVal slots acc ≠ .trap tr
+  | [], _ => by simp [evalSlotMapDrainLoop]
+  | (_, none) :: rest, acc => evalSlotMapDrainLoop_ne_trap prog step fnVal tr hSafe hStep rest acc
+  | (_, some v) :: rest, acc => by
+    unfold evalSlotMapDrainLoop
+    cases hClo : evalCloStep prog step fnVal [acc, v] with
+    | ok acc' => exact evalSlotMapDrainLoop_ne_trap prog step fnVal tr hSafe hStep rest acc'
+    | trap t =>
+      intro hEq
+      have hEqTr : t = tr := by injection hEq
+      subst hEqTr
+      exact evalCloStep_ne_trap prog step fnVal [acc, v] t hSafe hStep hClo
+    | internalError _ => simp
+    | outOfSteps => simp
+
+private theorem evalParMapLoop_ne_trap (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+    (fVal : Val) (tr : TrapReason)
+    (hSafe : ValSafePrimArg fVal)
+    (hStep : ∀ env e, step env e ≠ .trap tr) :
+    ∀ (elems acc : List Val),
+      evalParMapLoop prog step fVal elems acc ≠ .trap tr
+  | [], _ => by simp [evalParMapLoop]
+  | x :: xs, acc => by
+    unfold evalParMapLoop
+    cases hClo : evalCloStep prog step fVal [x] with
+    | ok y => exact evalParMapLoop_ne_trap prog step fVal tr hSafe hStep xs (y :: acc)
+    | trap t =>
+      intro hEq
+      have hEqTr : t = tr := by injection hEq
+      subst hEqTr
+      exact evalCloStep_ne_trap prog step fVal [x] t hSafe hStep hClo
+    | internalError _ => simp
+    | outOfSteps => simp
+
+/-- **Exhaustive Semantic Soundness of `BuiltinOp.canTrap` for ALL `CorePrimOp`s (`evalPrimCall`):**
+    If `op.canTrap = false`, its lowered `CorePrimOp` NEVER returns `.trap` in `evalPrimCall`
+    for ANY admissible arguments (`∀ v ∈ argVals, ValSafePrimArg v`) and any non-trapping
+    callback evaluation (`∀ env e, step env e ≠ .trap tr`)!
+    Together with `corePrimOp_covered_by_builtinToCorePrimOp`, this closes the entire
+    `.primCall` trap-freedom verification gap across Stage 2–7! -/
+theorem builtinOp_canTrap_sound_primCall (prog : CoreProgram)
+    (step : ValEnv -> CoreExpr -> EvalResult)
+    (op : BuiltinOp) (pop : CorePrimOp) (argVals : List Val) (retTy : Ty) (tr : TrapReason)
+    (hMap : builtinToCorePrimOp? op = some pop) (hNoTrap : op.canTrap = false)
+    (hSafe : ∀ v ∈ argVals, ValSafePrimArg v)
+    (hStep : ∀ env e, step env e ≠ .trap tr) :
+    evalPrimCall prog step pop argVals retTy ≠ .trap tr := by
+  cases op <;> simp [builtinToCorePrimOp?, BuiltinOp.canTrap] at hMap hNoTrap
+  all_goals subst hMap
+  all_goals
+    unfold evalPrimCall
+    dsimp only
+    repeat (any_goals first
+      | simp
+      | (exact evalCloStep_ne_trap prog step _ _ tr (hSafe _ (by simp)) hStep)
+      | (exact evalSlotMapDrainLoop_ne_trap prog step _ tr (hSafe _ (by simp)) hStep _ _)
+      | (exact evalParMapLoop_ne_trap prog step _ tr (hSafe _ (by simp)) hStep _ _)
+      | split)
+  · -- `vecNew 2`
+    rename_i x y
+    have hx : (x.isNaN || x.isInf) = false := hSafe (.float32 x) (by simp)
+    have hy : (y.isNaN || y.isInf) = false := hSafe (.float32 y) (by simp)
+    simp [checkFiniteVec2, hx, hy]
+  · -- `vecNew 3`
+    rename_i x y z
+    have hx : (x.isNaN || x.isInf) = false := hSafe (.float32 x) (by simp)
+    have hy : (y.isNaN || y.isInf) = false := hSafe (.float32 y) (by simp)
+    have hz : (z.isNaN || z.isInf) = false := hSafe (.float32 z) (by simp)
+    simp [checkFiniteVec3, hx, hy, hz]
+  · -- `vecNew 4`
+    rename_i x y z w
+    have hx : (x.isNaN || x.isInf) = false := hSafe (.float32 x) (by simp)
+    have hy : (y.isNaN || y.isInf) = false := hSafe (.float32 y) (by simp)
+    have hz : (z.isNaN || z.isInf) = false := hSafe (.float32 z) (by simp)
+    have hw : (w.isNaN || w.isInf) = false := hSafe (.float32 w) (by simp)
+    simp [checkFiniteVec4, hx, hy, hz, hw]
 
 end Xylem.Proofs.Core.HolExport

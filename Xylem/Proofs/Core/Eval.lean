@@ -2900,6 +2900,168 @@ def TagCtx.refineBranch (prog : CoreProgram) (tctx : TagCtx) (scrut : Atom) (k :
     else tctx
   | _ => tctx
 
+/-- Static typing for all 31 pure Core IR `CorePrimOp`s (excludes Layer 3 `taskScope`/`taskSpawn`). -/
+def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (retTy : Ty) : Prop :=
+  match op with
+  | .vecNew dim =>
+    match dim with
+    | 2 => ∃ t1 t2, argTys = [t1, t2] ∧
+        stripBorrows t1 = .float32 ∧ stripBorrows t2 = .float32 ∧ stripBorrows retTy = .vec2
+    | 3 => ∃ t1 t2 t3, argTys = [t1, t2, t3] ∧
+        stripBorrows t1 = .float32 ∧ stripBorrows t2 = .float32 ∧ stripBorrows t3 = .float32 ∧
+        stripBorrows retTy = .vec3
+    | 4 => ∃ t1 t2 t3 t4, argTys = [t1, t2, t3, t4] ∧
+        stripBorrows t1 = .float32 ∧ stripBorrows t2 = .float32 ∧
+        stripBorrows t3 = .float32 ∧ stripBorrows t4 = .float32 ∧ stripBorrows retTy = .vec4
+    | _ => False
+  | .arenaTryGet =>
+    ∃ e1 e2 t1 t2 mn tOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .arena e1 ∧ stripBorrows t2 = .arenaId e2 ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = stripBorrows e1
+  | .slotMapGet =>
+    ∃ e1 e2 t1 t2 mn tOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .slotMap e1 ∧ stripBorrows t2 = .slotId e2 ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = stripBorrows e1
+  | .slotMapSet =>
+    ∃ e1 e2 t1 t2 t3, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .slotMap e1 ∧ stripBorrows t2 = .slotId e2 ∧
+      stripBorrows t3 = stripBorrows e1 ∧ stripBorrows retTy = .tuple [.slotMap e1, .bool]
+  | .slotMapUpdate =>
+    ∃ e1 e2 t1 t2 t3 p r, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .slotMap e1 ∧ stripBorrows t2 = .slotId e2 ∧
+      stripBorrows t3 = .fn [p] r ∧ stripBorrows p = stripBorrows e1 ∧ stripBorrows r = stripBorrows e1 ∧
+      stripBorrows retTy = .tuple [.slotMap e1, .bool]
+  | .slotMapRemove =>
+    ∃ e1 e2 t1 t2 tSm mn tOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .slotMap e1 ∧ stripBorrows t2 = .slotId e2 ∧
+      retTy = .tuple [tSm, .adt mn] ∧ stripBorrows tSm = .slotMap e1 ∧
+      AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧ stripBorrows tOut = stripBorrows e1
+  | .slotMapDrain =>
+    ∃ e t1 t2 t3 p1 p2 r, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .slotMap e ∧ stripBorrows t3 = .fn [p1, p2] r ∧
+      stripBorrows p1 = stripBorrows t2 ∧ stripBorrows p2 = stripBorrows e ∧
+      stripBorrows r = stripBorrows t2 ∧ stripBorrows retTy = stripBorrows t2
+  | .compactSlotMapGet =>
+    ∃ e1 e2 t1 t2 mn tOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .compactSlotMap e1 ∧ stripBorrows t2 = .compactSlotId e2 ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = stripBorrows e1
+  | .compactSlotMapSet =>
+    ∃ e1 e2 t1 t2 t3, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .compactSlotMap e1 ∧ stripBorrows t2 = .compactSlotId e2 ∧
+      stripBorrows t3 = stripBorrows e1 ∧ stripBorrows retTy = .tuple [.compactSlotMap e1, .bool]
+  | .compactSlotMapUpdate =>
+    ∃ e1 e2 t1 t2 t3 p r, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .compactSlotMap e1 ∧ stripBorrows t2 = .compactSlotId e2 ∧
+      stripBorrows t3 = .fn [p] r ∧ stripBorrows p = stripBorrows e1 ∧ stripBorrows r = stripBorrows e1 ∧
+      stripBorrows retTy = .tuple [.compactSlotMap e1, .bool]
+  | .compactSlotMapRemove =>
+    ∃ e1 e2 t1 t2 tSm mn tOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .compactSlotMap e1 ∧ stripBorrows t2 = .compactSlotId e2 ∧
+      retTy = .tuple [tSm, .adt mn] ∧ stripBorrows tSm = .compactSlotMap e1 ∧
+      AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧ stripBorrows tOut = stripBorrows e1
+  | .compactSlotMapDrain =>
+    ∃ e t1 t2 t3 p1 p2 r, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .compactSlotMap e ∧ stripBorrows t3 = .fn [p1, p2] r ∧
+      stripBorrows p1 = stripBorrows t2 ∧ stripBorrows p2 = stripBorrows e ∧
+      stripBorrows r = stripBorrows t2 ∧ stripBorrows retTy = stripBorrows t2
+  | .secMapSet =>
+    ∃ k v e2 t1 t2 t3, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .secondaryMap k v ∧ stripBorrows t2 = .slotId e2 ∧
+      stripBorrows t3 = stripBorrows v ∧ stripBorrows retTy = .secondaryMap k v
+  | .secMapGet =>
+    ∃ k v e2 t1 t2 mn tOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .secondaryMap k v ∧ stripBorrows t2 = .slotId e2 ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = stripBorrows v
+  | .secMapRemove =>
+    ∃ k v e2 t1 t2 tSec mn tOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .secondaryMap k v ∧ stripBorrows t2 = .slotId e2 ∧
+      retTy = .tuple [tSec, .adt mn] ∧ stripBorrows tSec = .secondaryMap k v ∧
+      AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧ stripBorrows tOut = stripBorrows v
+  | .gcArenaTryGet =>
+    ∃ e1 e2 t1 t2 mn tOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .gcArena e1 ∧ stripBorrows t2 = .gcId e2 ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = stripBorrows e1
+  | .gcArenaSet =>
+    ∃ e1 e2 t1 t2 t3, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .gcArena e1 ∧ stripBorrows t2 = .gcId e2 ∧
+      stripBorrows t3 = stripBorrows e1 ∧ stripBorrows retTy = .gcArena e1
+  | .gcArenaCompact =>
+    ∃ e rElem ce t1 t2 t3 t4 cp cr rp1 rp2 rr, argTys = [t1, t2, t3, t4] ∧
+      stripBorrows t1 = .gcArena e ∧
+      stripBorrows t2 = .array rElem ∧ stripBorrows rElem = .gcId e ∧
+      stripBorrows t3 = .fn [cp] cr ∧ stripBorrows cp = stripBorrows e ∧
+      stripBorrows cr = .array ce ∧ stripBorrows ce = .gcId e ∧
+      stripBorrows t4 = .fn [rp1, rp2] rr ∧ stripBorrows rp1 = stripBorrows e ∧
+      stripBorrows rp2 = .fn [.gcId e] (.gcId e) ∧ stripBorrows rr = stripBorrows e ∧
+      stripBorrows retTy = .tuple [.gcArena e, .array (.gcId e)]
+  | .parJoin =>
+    ∃ t1 t2 p1 r1 p2 r2, argTys = [t1, t2] ∧
+      stripBorrows t1 = .fn [p1] r1 ∧ stripBorrows p1 = .unit ∧
+      stripBorrows t2 = .fn [p2] r2 ∧ stripBorrows p2 = .unit ∧
+      stripBorrows retTy = .tuple [r1, r2]
+  | .parMap =>
+    ∃ e t1 t2 p r eOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .array e ∧
+      stripBorrows t2 = .fn [p] r ∧ stripBorrows p = stripBorrows e ∧
+      stripBorrows retTy = .array eOut ∧ stripBorrows eOut = stripBorrows r
+  | .taskScope | .taskSpawn => False
+  | .arrayPop =>
+    ∃ e t1 tArr mn tOut, argTys = [t1] ∧
+      stripBorrows t1 = .array e ∧
+      retTy = .tuple [tArr, .adt mn] ∧ stripBorrows tArr = .array e ∧
+      AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧ stripBorrows tOut = stripBorrows e
+  | .arrayReplace =>
+    ∃ e t1 t2 t3 tArr tOut, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .array e ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = stripBorrows e ∧
+      stripBorrows retTy = .tuple [tArr, tOut] ∧
+      stripBorrows tArr = .array e ∧ stripBorrows tOut = stripBorrows e
+  | .arraySlice =>
+    ∃ e t1 t2 t3, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .array e ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = .int ∧
+      stripBorrows retTy = .slice e
+  | .arrayTrySlice =>
+    ∃ e t1 t2 t3 mn tOut, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .array e ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = .int ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = .slice e
+  | .sliceTryGet =>
+    ∃ e t1 t2 mn tOut, argTys = [t1, t2] ∧
+      stripBorrows t1 = .slice e ∧ stripBorrows t2 = .int ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = stripBorrows e
+  | .sliceSub =>
+    ∃ e t1 t2 t3, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .slice e ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = .int ∧
+      stripBorrows retTy = .slice e
+  | .sliceTrySub =>
+    ∃ e t1 t2 t3 mn tOut, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .slice e ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = .int ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = .slice e
+  | .stringSlice =>
+    ∃ t1 t2 t3, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .string ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = .int ∧
+      stripBorrows retTy = .strSlice
+  | .stringTrySlice =>
+    ∃ t1 t2 t3 mn tOut, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .string ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = .int ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = .strSlice
+  | .strSliceSub =>
+    ∃ t1 t2 t3, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .strSlice ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = .int ∧
+      stripBorrows retTy = .strSlice
+  | .strSliceTrySub =>
+    ∃ t1 t2 t3 mn tOut, argTys = [t1, t2, t3] ∧
+      stripBorrows t1 = .strSlice ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = .int ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
+      stripBorrows tOut = .strSlice
+
 /-! Exhaustive static typing judgment for pure Core IR expressions (excludes Layer 3 IO & Layer 4 FFI). -/
 inductive PureExprHasTy (prog : CoreProgram) : TyEnv -> TagCtx -> CoreExpr -> Ty -> Prop where
   | atom {Γ tctx a ty} :
@@ -2916,6 +3078,10 @@ inductive PureExprHasTy (prog : CoreProgram) : TyEnv -> TagCtx -> CoreExpr -> Ty
       AtomHasTy Γ rhs rhsTy ->
       PureBinOpHasTy prog op lhsTy rhsTy resTy ->
       PureExprHasTy prog Γ tctx (.binary op lhs rhs resTy) resTy
+  | primCall {Γ tctx op args argTys retTy} :
+      ListAtomHasTy Γ args argTys ->
+      PurePrimOpHasTy prog op argTys retTy ->
+      PureExprHasTy prog Γ tctx (.primCall op args retTy) retTy
   | callDirect {Γ tctx fnName fn args retTy} :
       lookupFn fnName prog.functions = some fn ->
       ListAtomHasTy Γ args (fn.params.map Prod.snd) ->
@@ -3106,6 +3272,1040 @@ theorem evalAtoms_array_sound {prog : CoreProgram} {env : ValEnv} {Γ : TyEnv}
       exact ⟨vs, by unfold evalAtoms; rw [hvEval]; exact hEv, hVs⟩
   exact hGen [] (fun _ h => by cases h)
 
+private theorem map_fst_zip_eq (ks : List String) (vs : List Val)
+    (hLen : ks.length = vs.length) :
+    (ks.zip vs).map Prod.fst = ks := by
+  induction ks generalizing vs with
+  | nil => simp
+  | cons k rk ih =>
+    cases vs with
+    | nil => simp at hLen
+    | cons v rv =>
+      simp only [List.zip_cons_cons, List.map_cons, List.cons.injEq, true_and]
+      exact ih rv (by simpa using hLen)
+
+theorem evalCloStep_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    (hProg : PureProgWellTyped prog)
+    (hStep : ∀ Γ env e ty, EnvHasTy prog env Γ -> PureExprHasTy prog Γ TagCtx.empty e ty ->
+      ResultHasTy prog (step env e) ty)
+    {fnVal : Val} {cArgs : List Val} {paramTys : List Ty} {retTy : Ty}
+    (hFn : ValHasTyCore prog fnVal (.fn paramTys retTy))
+    (hArgs : ListValHasTy prog cArgs paramTys) :
+    ResultHasTy prog (evalCloStep prog step fnVal cArgs) retTy := by
+  cases hFn with
+  | closure cloName clo capVals hCloLook hCapTys =>
+    have hCapLen : capVals.length = clo.captures.length := by
+      have := listValHasTy_length hCapTys; simpa using this
+    have hArgLen : cArgs.length = clo.params.length := by
+      have := listValHasTy_length hArgs; simpa using this
+    simp only [evalCloStep, hCloLook, hCapLen, hArgLen, bne_self_eq_false, Bool.false_eq_true,
+      Bool.or_self, ↓reduceIte]
+    have hCallEnv : EnvHasTy prog
+        (((clo.params.map Prod.fst).zip cArgs) ++ ((clo.captures.map Prod.fst).zip capVals))
+        (clo.params ++ clo.captures) :=
+      envHasTy_append (envHasTy_zip_params hArgs) (envHasTy_zip_params hCapTys)
+        (map_fst_zip_eq _ _ (by simp [hArgLen]))
+    exact hStep (clo.params ++ clo.captures) _ clo.body clo.retTy hCallEnv (hProg.2 clo (lookupClo_mem hCloLook))
+  | gcRemapFn oldUid newUid fwd elem =>
+    cases hArgs with
+    | cons hArg0 hNil =>
+      cases hNil
+      simp only [stripBorrows] at hArg0
+      cases hArg0 with
+      | gcId idUid idx _ =>
+        simp only [evalCloStep]
+        split
+        · trivial
+        · cases fwd.find? (fun x => x.1 == idx.toNat) with
+          | none => trivial
+          | some pair =>
+            simp only [resultHasTy_ok]
+            unfold ValHasTy; simp only [stripBorrows]
+            exact .gcId newUid (Int.ofNat pair.2) elem
+
+theorem evalSlotMapDrainLoop_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    (hProg : PureProgWellTyped prog)
+    (hStep : ∀ Γ env e ty, EnvHasTy prog env Γ -> PureExprHasTy prog Γ TagCtx.empty e ty ->
+      ResultHasTy prog (step env e) ty)
+    {fnVal : Val} {p1 p2 r accTy elemTy : Ty}
+    (hFn : ValHasTyCore prog fnVal (.fn [p1, p2] r))
+    (hp1 : stripBorrows p1 = stripBorrows accTy)
+    (hp2 : stripBorrows p2 = stripBorrows elemTy)
+    (hr : stripBorrows r = stripBorrows accTy)
+    (slots : List (Int × Option Val))
+    (hSlots : ∀ p ∈ slots, ∀ v, p.2 = some v -> ValHasTyCore prog v (stripBorrows elemTy))
+    (acc : Val) (hAcc : ValHasTyCore prog acc (stripBorrows accTy)) :
+    ResultHasTy prog (evalSlotMapDrainLoop prog step fnVal slots acc) accTy := by
+  induction slots generalizing acc with
+  | nil => exact hAcc
+  | cons hd rest ih =>
+    rcases hd with ⟨g, ov⟩
+    cases ov with
+    | none =>
+      exact ih (fun p hp => hSlots p (List.Mem.tail _ hp)) acc hAcc
+    | some v =>
+      have hvTy : ValHasTyCore prog v (stripBorrows elemTy) :=
+        hSlots (g, some v) (List.Mem.head _) v rfl
+      have hCall := evalCloStep_type_sound hProg hStep hFn
+        (.cons (hp1.symm ▸ hAcc) (.cons (hp2.symm ▸ hvTy) .nil))
+      simp only [evalSlotMapDrainLoop]
+      cases hEv : evalCloStep prog step fnVal [acc, v] with
+      | ok acc' =>
+        simp only [hEv, resultHasTy_ok] at hCall
+        unfold ValHasTy at hCall; rw [hr] at hCall
+        exact ih (fun p hp => hSlots p (List.Mem.tail _ hp)) acc' hCall
+      | trap _ | outOfSteps => trivial
+      | internalError _ => simp [hEv] at hCall
+
+theorem evalParMapLoop_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    (hProg : PureProgWellTyped prog)
+    (hStep : ∀ Γ env e ty, EnvHasTy prog env Γ -> PureExprHasTy prog Γ TagCtx.empty e ty ->
+      ResultHasTy prog (step env e) ty)
+    {fnVal : Val} {p r elemTy outElem : Ty}
+    (hFn : ValHasTyCore prog fnVal (.fn [p] r))
+    (hp : stripBorrows p = stripBorrows elemTy)
+    (hr : stripBorrows outElem = stripBorrows r)
+    (xs : List Val) (hXs : ∀ v ∈ xs, ValHasTyCore prog v (stripBorrows elemTy))
+    (acc : List Val) (hAcc : ∀ v ∈ acc, ValHasTyCore prog v (stripBorrows outElem)) :
+    ResultHasTy prog (evalParMapLoop prog step fnVal xs acc) (.array outElem) := by
+  induction xs generalizing acc with
+  | nil =>
+    simp only [evalParMapLoop, resultHasTy_ok]
+    unfold ValHasTy; simp only [stripBorrows]
+    exact .array acc.reverse outElem (fun v hv => hAcc v (List.mem_reverse.mp hv))
+  | cons x rest ih =>
+    have hxTy : ValHasTyCore prog x (stripBorrows elemTy) := hXs x (List.Mem.head _)
+    have hCall := evalCloStep_type_sound hProg hStep hFn (.cons (hp.symm ▸ hxTy) .nil)
+    simp only [evalParMapLoop]
+    cases hEv : evalCloStep prog step fnVal [x] with
+    | ok y =>
+      simp only [hEv, resultHasTy_ok] at hCall
+      unfold ValHasTy at hCall; rw [← hr] at hCall
+      exact ih (fun v hv => hXs v (List.Mem.tail _ hv)) (y :: acc) (by
+        intro v hv; cases hv with
+        | head => exact hCall
+        | tail _ ht => exact hAcc v ht)
+    | trap _ | outOfSteps => trivial
+    | internalError _ => simp [hEv] at hCall
+
+private theorem listValHasTy_inv1 {prog : CoreProgram} {vs : List Val} {t1 : Ty}
+    (h : ListValHasTy prog vs [t1]) :
+    ∃ v1, vs = [v1] ∧ ValHasTyCore prog v1 (stripBorrows t1) := by
+  cases h with
+  | cons hv1 hNil => cases hNil; exact ⟨_, rfl, hv1⟩
+
+private theorem listValHasTy_inv2 {prog : CoreProgram} {vs : List Val} {t1 t2 : Ty}
+    (h : ListValHasTy prog vs [t1, t2]) :
+    ∃ v1 v2, vs = [v1, v2] ∧
+      ValHasTyCore prog v1 (stripBorrows t1) ∧ ValHasTyCore prog v2 (stripBorrows t2) := by
+  cases h with
+  | cons hv1 hR1 =>
+    cases hR1 with
+    | cons hv2 hNil => cases hNil; exact ⟨_, _, rfl, hv1, hv2⟩
+
+private theorem listValHasTy_inv3 {prog : CoreProgram} {vs : List Val} {t1 t2 t3 : Ty}
+    (h : ListValHasTy prog vs [t1, t2, t3]) :
+    ∃ v1 v2 v3, vs = [v1, v2, v3] ∧
+      ValHasTyCore prog v1 (stripBorrows t1) ∧ ValHasTyCore prog v2 (stripBorrows t2) ∧
+      ValHasTyCore prog v3 (stripBorrows t3) := by
+  cases h with
+  | cons hv1 hR1 =>
+    cases hR1 with
+    | cons hv2 hR2 =>
+      cases hR2 with
+      | cons hv3 hNil => cases hNil; exact ⟨_, _, _, rfl, hv1, hv2, hv3⟩
+
+private theorem listValHasTy_inv4 {prog : CoreProgram} {vs : List Val} {t1 t2 t3 t4 : Ty}
+    (h : ListValHasTy prog vs [t1, t2, t3, t4]) :
+    ∃ v1 v2 v3 v4, vs = [v1, v2, v3, v4] ∧
+      ValHasTyCore prog v1 (stripBorrows t1) ∧ ValHasTyCore prog v2 (stripBorrows t2) ∧
+      ValHasTyCore prog v3 (stripBorrows t3) ∧ ValHasTyCore prog v4 (stripBorrows t4) := by
+  cases h with
+  | cons hv1 hR1 =>
+    cases hR1 with
+    | cons hv2 hR2 =>
+      cases hR2 with
+      | cons hv3 hR3 =>
+        cases hR3 with
+        | cons hv4 hNil => cases hNil; exact ⟨_, _, _, _, rfl, hv1, hv2, hv3, hv4⟩
+
+private theorem evalGcAddNode_list_sound {prog : CoreProgram} {oldUid : Int} {oldLen : Nat} {e : Ty}
+    (vs : List Val) (hVs : ∀ v ∈ vs, ValHasTyCore prog v (.gcId e))
+    (st : List (Nat × Nat) × List Nat × List Nat) :
+    match vs.foldlM (fun (f, o, q) r => evalGcAddNode oldUid oldLen f o q r) st with
+    | .ok _ => True
+    | .error res => ResultHasTy prog res (.tuple [.gcArena e, .array (.gcId e)]) := by
+  induction vs generalizing st with
+  | nil => simp [pure, Except.pure]
+  | cons v rest ih =>
+    rcases st with ⟨f, o, q⟩
+    have hv := hVs v (List.Mem.head _)
+    cases hv with
+    | gcId rUid rIdx _ =>
+      simp only [List.foldlM_cons, evalGcAddNode]
+      by_cases hBad : (rUid != oldUid || decide (rIdx < 0) || decide (rIdx ≥ Int.ofNat oldLen)) = true
+      · simp only [hBad, ↓reduceIte, bind, Except.bind, resultHasTy_trap]
+      · simp only [hBad, Bool.false_eq_true, ↓reduceIte]
+        by_cases hSeen : f.any (fun x => x.1 == rIdx.toNat) = true
+        · simp only [hSeen, ↓reduceIte, bind, Except.bind]
+          exact ih (fun x hx => hVs x (List.Mem.tail _ hx)) (f, o, q)
+        · simp only [hSeen, Bool.false_eq_true, ↓reduceIte, bind, Except.bind]
+          exact ih (fun x hx => hVs x (List.Mem.tail _ hx))
+            (f ++ [(rIdx.toNat, o.length)], o ++ [rIdx.toNat], q ++ [rIdx.toNat])
+
+private theorem evalGcBfs_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    (hProg : PureProgWellTyped prog)
+    (hStep : ∀ Γ env e ty, EnvHasTy prog env Γ -> PureExprHasTy prog Γ TagCtx.empty e ty ->
+      ResultHasTy prog (step env e) ty)
+    {oldUid : Int} {elems : List Val} {chFn : Val} {e cp cr ce : Ty}
+    (hElems : ∀ v ∈ elems, ValHasTyCore prog v (stripBorrows e))
+    (hCh : ValHasTyCore prog chFn (.fn [cp] cr))
+    (hcp : stripBorrows cp = stripBorrows e)
+    (hcr : stripBorrows cr = .array ce)
+    (hce : stripBorrows ce = .gcId e)
+    (fuel : Nat) (fwd : List (Nat × Nat)) (ord queue : List Nat) :
+    match evalGcBfs prog step oldUid elems chFn fuel fwd ord queue with
+    | .ok _ => True
+    | .error res => ResultHasTy prog res (.tuple [.gcArena e, .array (.gcId e)]) := by
+  induction fuel generalizing fwd ord queue with
+  | zero => simp [evalGcBfs]
+  | succ f' ih =>
+    cases queue with
+    | nil => simp [evalGcBfs]
+    | cons cur rest =>
+      simp only [evalGcBfs]
+      cases hGet : elems[cur]? with
+      | none => simp
+      | some curVal =>
+        dsimp only
+        have hCurMem : curVal ∈ elems := List.mem_of_getElem? hGet
+        have hCurTy : ValHasTyCore prog curVal (stripBorrows e) := hElems curVal hCurMem
+        have hCall := evalCloStep_type_sound hProg hStep hCh (.cons (hcp.symm ▸ hCurTy) .nil)
+        cases hEv : evalCloStep prog step chFn [curVal] with
+        | ok resVal =>
+          simp only [hEv, resultHasTy_ok] at hCall
+          unfold ValHasTy at hCall; rw [hcr] at hCall
+          cases hCall with
+          | array childVals _ hChilds =>
+            dsimp only
+            have hChilds' : ∀ v ∈ childVals, ValHasTyCore prog v (.gcId e) := by
+              intro v hv; have := hChilds v hv; rwa [hce] at this
+            have hAdd := evalGcAddNode_list_sound (oldUid := oldUid) (oldLen := elems.length)
+              childVals hChilds' (fwd, ord, rest)
+            cases hFold : childVals.foldlM (fun (f, o, qAcc) c => evalGcAddNode oldUid elems.length f o qAcc c) (fwd, ord, rest) with
+            | error errRes => simp only [hFold] at hAdd ⊢; exact hAdd
+            | ok triple =>
+              rcases triple with ⟨fwd1, ord1, q1⟩
+              exact ih fwd1 ord1 q1
+        | trap _ | outOfSteps => simp
+        | internalError _ => simp [hEv] at hCall
+
+private theorem evalGcBuildNew_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    (hProg : PureProgWellTyped prog)
+    (hStep : ∀ Γ env e ty, EnvHasTy prog env Γ -> PureExprHasTy prog Γ TagCtx.empty e ty ->
+      ResultHasTy prog (step env e) ty)
+    {elems : List Val} {rmFn remapIdClo : Val} {e rp1 rp2 rr : Ty}
+    (hElems : ∀ v ∈ elems, ValHasTyCore prog v (stripBorrows e))
+    (hRm : ValHasTyCore prog rmFn (.fn [rp1, rp2] rr))
+    (hrp1 : stripBorrows rp1 = stripBorrows e)
+    (hrp2 : stripBorrows rp2 = .fn [.gcId e] (.gcId e))
+    (hrr : stripBorrows rr = stripBorrows e)
+    (hRemap : ValHasTyCore prog remapIdClo (.fn [.gcId e] (.gcId e)))
+    (ord : List Nat) (acc : List Val) (hAcc : ∀ v ∈ acc, ValHasTyCore prog v (stripBorrows e)) :
+    match evalGcBuildNew prog step elems rmFn remapIdClo ord acc with
+    | .ok newElems => ∀ v ∈ newElems, ValHasTyCore prog v (stripBorrows e)
+    | .error res => ResultHasTy prog res (.tuple [.gcArena e, .array (.gcId e)]) := by
+  induction ord generalizing acc with
+  | nil =>
+    simp only [evalGcBuildNew]
+    intro v hv; exact hAcc v (List.mem_reverse.mp hv)
+  | cons oldIdx rest ih =>
+    simp only [evalGcBuildNew]
+    cases hGet : elems[oldIdx]? with
+    | none => simp
+    | some oldVal =>
+      dsimp only
+      have hOldTy : ValHasTyCore prog oldVal (stripBorrows e) := hElems oldVal (List.mem_of_getElem? hGet)
+      have hCall := evalCloStep_type_sound hProg hStep hRm
+        (.cons (hrp1.symm ▸ hOldTy) (.cons (hrp2.symm ▸ hRemap) .nil))
+      cases hEv : evalCloStep prog step rmFn [oldVal, remapIdClo] with
+      | ok nv =>
+        simp only [hEv, resultHasTy_ok] at hCall
+        unfold ValHasTy at hCall; rw [hrr] at hCall
+        exact ih (nv :: acc) (by
+          intro v hv; cases hv with
+          | head => exact hCall
+          | tail _ ht => exact hAcc v ht)
+      | trap _ | outOfSteps => simp
+      | internalError _ => simp [hEv] at hCall
+
+private theorem evalGcMapRoots_sound {prog : CoreProgram} {newUid : Int} {fwd : List (Nat × Nat)} {e : Ty}
+    (roots : List Val) (hRoots : ∀ v ∈ roots, ValHasTyCore prog v (.gcId e)) :
+    match evalGcMapRoots newUid fwd roots with
+    | .ok mapped => ∀ v ∈ mapped, ValHasTyCore prog v (.gcId e)
+    | .error res => ResultHasTy prog res (.tuple [.gcArena e, .array (.gcId e)]) := by
+  induction roots with
+  | nil => simp [evalGcMapRoots]
+  | cons rv rest ih =>
+    have hrv := hRoots rv (List.Mem.head _)
+    cases hrv with
+    | gcId _ rIdx _ =>
+      simp only [evalGcMapRoots]
+      cases fwd.find? (fun x => x.1 == rIdx.toNat) with
+      | none => simp
+      | some pair =>
+        dsimp only
+        have hRest := ih (fun v hv => hRoots v (List.Mem.tail _ hv))
+        cases hM : evalGcMapRoots newUid fwd rest with
+        | error errRes => simp only [hM] at hRest ⊢; exact hRest
+        | ok restMapped =>
+          simp only [hM] at hRest ⊢
+          intro v hv; cases hv with
+          | head => exact .gcId newUid (Int.ofNat pair.2) e
+          | tail _ ht => exact hRest v ht
+
+private theorem nodup_append_singleton {α : Type} {xs : List α} {x : α}
+    (hNd : xs.Nodup) (hNotMem : x ∉ xs) : (xs ++ [x]).Nodup := by
+  induction xs with
+  | nil => simp
+  | cons a rest ih =>
+    simp only [List.nodup_cons] at hNd
+    simp only [List.mem_cons, not_or] at hNotMem
+    simp only [List.cons_append, List.nodup_cons, List.mem_append, List.mem_singleton, not_or]
+    exact ⟨⟨hNd.1, fun heq => hNotMem.1 heq.symm⟩, ih hNd.2 hNotMem.2⟩
+
+private theorem resultHasTy_ite {prog : CoreProgram} {c : Bool} {r1 r2 : EvalResult} {ty : Ty}
+    (h1 : ResultHasTy prog r1 ty) (h2 : ResultHasTy prog r2 ty) :
+    ResultHasTy prog (if c = true then r1 else r2) ty := by
+  cases c <;> assumption
+
+/-- **Core IR Primitive-Call Type Soundness (`evalPrimCall_type_sound`):**
+    Covers ALL 31 pure `CorePrimOp`s (`Vec2/3/4`, `Arena`, `SlotMap`, `CompactSlotMap`,
+    `SecondaryMap`, `GcArena` including `compact`, `Par.join`/`Par.map`, `Array`, `Slice`,
+    `String`/`StrSlice`). Well-typed arguments NEVER produce `.internalError` and preserve
+    `ValHasTy` (including `SlotMap`/`CompactSlotMap` freelist & `Nodup` invariants). -/
+theorem evalPrimCall_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    (hProg : PureProgWellTyped prog)
+    (hStep : ∀ Γ env e ty, EnvHasTy prog env Γ -> PureExprHasTy prog Γ TagCtx.empty e ty ->
+      ResultHasTy prog (step env e) ty)
+    {op : CorePrimOp} {argVals : List Val} {argTys : List Ty} {retTy : Ty}
+    (hArgs : ListValHasTy prog argVals argTys)
+    (hOp : PurePrimOpHasTy prog op argTys retTy) :
+    ResultHasTy prog (evalPrimCall prog step op argVals retTy) retTy := by
+  cases op with
+  | vecNew dim =>
+    cases dim with
+    | zero => exact False.elim hOp
+    | succ d1 =>
+      cases d1 with
+      | zero => exact False.elim hOp
+      | succ d2 =>
+        cases d2 with
+        | zero =>
+          rcases hOp with ⟨t1, t2, rfl, h1, h2, hR⟩
+          rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+          rw [h1] at hv1; rw [h2] at hv2
+          cases hv1 with | float32 x _ => cases hv2 with | float32 y _ =>
+            exact resultHasTy_checkFiniteVec2 hR
+        | succ d3 =>
+          cases d3 with
+          | zero =>
+            rcases hOp with ⟨t1, t2, t3, rfl, h1, h2, h3, hR⟩
+            rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+            rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+            cases hv1 with | float32 x _ => cases hv2 with | float32 y _ => cases hv3 with | float32 z _ =>
+              exact resultHasTy_checkFiniteVec3 hR
+          | succ d4 =>
+            cases d4 with
+            | zero =>
+              rcases hOp with ⟨t1, t2, t3, t4, rfl, h1, h2, h3, h4, hR⟩
+              rcases listValHasTy_inv4 hArgs with ⟨v1, v2, v3, v4, rfl, hv1, hv2, hv3, hv4⟩
+              rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3; rw [h4] at hv4
+              cases hv1 with | float32 x _ => cases hv2 with | float32 y _ => cases hv3 with | float32 z _ => cases hv4 with | float32 w _ =>
+                exact resultHasTy_checkFiniteVec4 hR
+            | succ _ => exact False.elim hOp
+  | arenaTryGet =>
+    rcases hOp with ⟨e1, e2, t1, t2, mn, tOut, rfl, h1, h2, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | arena uid es _ hEs => cases hv2 with | arenaId idUid idx _ =>
+      simp only [evalPrimCall]
+      split
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · cases hGet : es[idx.toNat]? with
+        | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+        | some v =>
+          exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hEs v (List.mem_of_getElem? hGet)) .nil)
+  | slotMapGet =>
+    rcases hOp with ⟨e1, e2, t1, t2, mn, tOut, rfl, h1, h2, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | slotMap uid slots freeList liveLen _ hSlots _ _ => cases hv2 with | slotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · cases hGet : slots[idx.toNat]? with
+        | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+        | some p =>
+          rcases p with ⟨slotGen, ov⟩
+          cases ov with
+          | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+          | some v =>
+            dsimp only
+            split
+            · exact valHasTy_ctor_of_adtHasCtor hC1
+                (.cons (hOut.symm ▸ hSlots (slotGen, some v) (List.mem_of_getElem? hGet) v rfl) .nil)
+            · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+  | slotMapSet =>
+    rcases hOp with ⟨e1, e2, t1, t2, t3, rfl, h1, h2, h3, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | slotMap uid slots freeList liveLen _ hSlots hFree hNd => cases hv2 with | slotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+        exact .tuple _ _ (.cons (.slotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+      · cases hGet : slots[idx.toNat]? with
+        | none =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+          exact .tuple _ _ (.cons (.slotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+        | some p =>
+          rcases p with ⟨slotGen, ov⟩
+          cases ov with
+          | none =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+            exact .tuple _ _ (.cons (.slotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+          | some oldV =>
+            dsimp only
+            split
+            · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+              refine .tuple _ _ (.cons (.slotMap uid (slots.set idx.toNat (slotGen, some v3)) freeList liveLen e1 ?_ ?_ hNd) (.cons (.bool true) .nil))
+              · intro q hq w hw
+                rcases mem_set_or hq with rfl | hOld
+                · injection hw with heq; subst heq; exact hv3
+                · exact hSlots q hOld w hw
+              · intro r hr
+                rcases hFree r hr with ⟨g, hgr⟩
+                have hNe : r ≠ idx.toNat := by
+                  intro heq; subst heq; rw [hGet] at hgr; cases hgr
+                exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+            · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+              exact .tuple _ _ (.cons (.slotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+  | slotMapUpdate =>
+    rcases hOp with ⟨e1, e2, t1, t2, t3, p, r, rfl, h1, h2, h3, hp, hr, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | slotMap uid slots freeList liveLen _ hSlots hFree hNd => cases hv2 with | slotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+        exact .tuple _ _ (.cons (.slotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+      · cases hGet : slots[idx.toNat]? with
+        | none =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+          exact .tuple _ _ (.cons (.slotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+        | some pair =>
+          rcases pair with ⟨slotGen, ov⟩
+          cases ov with
+          | none =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+            exact .tuple _ _ (.cons (.slotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+          | some oldV =>
+            dsimp only
+            split
+            · have hOldTy := hSlots (slotGen, some oldV) (List.mem_of_getElem? hGet) oldV rfl
+              have hCall := evalCloStep_type_sound hProg hStep hv3 (.cons (hp.symm ▸ hOldTy) .nil)
+              cases hEv : evalCloStep prog step v3 [oldV] with
+              | ok newVal =>
+                simp only [hEv, resultHasTy_ok] at hCall ⊢
+                unfold ValHasTy at hCall ⊢; rw [hr] at hCall; rw [hR]
+                refine .tuple _ _ (.cons (.slotMap uid (slots.set idx.toNat (slotGen, some newVal)) freeList liveLen e1 ?_ ?_ hNd) (.cons (.bool true) .nil))
+                · intro q hq w hw
+                  rcases mem_set_or hq with rfl | hOld
+                  · injection hw with heq; subst heq; exact hCall
+                  · exact hSlots q hOld w hw
+                · intro rf hrf
+                  rcases hFree rf hrf with ⟨g, hgr⟩
+                  have hNe : rf ≠ idx.toNat := by
+                    intro heq; subst heq; rw [hGet] at hgr; cases hgr
+                  exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+              | trap _ | outOfSteps => trivial
+              | internalError _ => simp [hEv] at hCall
+            · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+              exact .tuple _ _ (.cons (.slotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+  | slotMapRemove =>
+    rcases hOp with ⟨e1, e2, t1, t2, tSm, mn, tOut, rfl, h1, h2, rfl, hSm, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | slotMap uid slots freeList liveLen _ hSlots hFree hNd => cases hv2 with | slotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+        exact .tuple _ _ (.cons (hSm.symm ▸ .slotMap uid slots freeList liveLen e1 hSlots hFree hNd)
+          (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+      · cases hGet : slots[idx.toNat]? with
+        | none =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+          exact .tuple _ _ (.cons (hSm.symm ▸ .slotMap uid slots freeList liveLen e1 hSlots hFree hNd)
+            (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+        | some pair =>
+          rcases pair with ⟨slotGen, ov⟩
+          cases ov with
+          | none =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+            exact .tuple _ _ (.cons (hSm.symm ▸ .slotMap uid slots freeList liveLen e1 hSlots hFree hNd)
+              (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+          | some v =>
+            dsimp only
+            have hvTy := hSlots (slotGen, some v) (List.mem_of_getElem? hGet) v rfl
+            have hIdxLt : idx.toNat < slots.length :=
+              Decidable.byContradiction fun hGe => by
+                have hNone : slots[idx.toNat]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hGe)
+                rw [hNone] at hGet; cases hGet
+            have hNotInFree : idx.toNat ∉ freeList := by
+              intro hMem
+              rcases hFree _ hMem with ⟨g, hgr⟩
+              rw [hGet] at hgr; cases hgr
+            split
+            · split
+              · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+                refine .tuple _ _ (.cons (hSm.symm ▸ .slotMap uid (slots.set idx.toNat (slotGen, none)) freeList (liveLen - 1) e1 ?_ ?_ hNd)
+                  (.cons (valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hvTy) .nil)) .nil))
+                · intro q hq w hw
+                  rcases mem_set_or hq with rfl | hOld
+                  · cases hw
+                  · exact hSlots q hOld w hw
+                · intro rf hrf
+                  rcases hFree rf hrf with ⟨g, hgr⟩
+                  have hNe : rf ≠ idx.toNat := fun heq => hNotInFree (heq ▸ hrf)
+                  exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+              · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+                refine .tuple _ _ (.cons (hSm.symm ▸ .slotMap uid (slots.set idx.toNat (slotGen + 1, none)) (freeList ++ [idx.toNat]) (liveLen - 1) e1 ?_ ?_ (nodup_append_singleton hNd hNotInFree))
+                  (.cons (valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hvTy) .nil)) .nil))
+                · intro q hq w hw
+                  rcases mem_set_or hq with rfl | hOld
+                  · cases hw
+                  · exact hSlots q hOld w hw
+                · intro rf hrf
+                  rcases List.mem_append.mp hrf with hOld | hNew
+                  · rcases hFree rf hOld with ⟨g, hgr⟩
+                    have hNe : rf ≠ idx.toNat := fun heq => hNotInFree (heq ▸ hOld)
+                    exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+                  · rw [List.mem_singleton] at hNew; subst hNew
+                    exact ⟨slotGen + 1, List.getElem?_set_self hIdxLt⟩
+            · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+              exact .tuple _ _ (.cons (hSm.symm ▸ .slotMap uid slots freeList liveLen e1 hSlots hFree hNd)
+                (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+  | slotMapDrain =>
+    rcases hOp with ⟨e, t1, t2, t3, p1, p2, r, rfl, h1, h3, hp1, hp2, hr, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h3] at hv3
+    cases hv1 with | slotMap uid slots freeList liveLen _ hSlots _ _ =>
+      have hRes := evalSlotMapDrainLoop_type_sound hProg hStep hv3 hp1 hp2 hr slots hSlots v2 hv2
+      cases hEv : evalSlotMapDrainLoop prog step v3 slots v2 with
+      | ok v =>
+        simp only [evalPrimCall, hEv, resultHasTy_ok] at hRes ⊢
+        unfold ValHasTy at hRes ⊢; rw [hR]; exact hRes
+      | trap _ | outOfSteps => simp [evalPrimCall, hEv]
+      | internalError _ => simp [hEv] at hRes
+  | compactSlotMapGet =>
+    rcases hOp with ⟨e1, e2, t1, t2, mn, tOut, rfl, h1, h2, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | compactSlotMap uid slots freeList liveLen _ hSlots _ _ => cases hv2 with | compactSlotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · cases hGet : slots[idx.toNat]? with
+        | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+        | some p =>
+          rcases p with ⟨slotGen, ov⟩
+          cases ov with
+          | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+          | some v =>
+            dsimp only
+            split
+            · exact valHasTy_ctor_of_adtHasCtor hC1
+                (.cons (hOut.symm ▸ hSlots (slotGen, some v) (List.mem_of_getElem? hGet) v rfl) .nil)
+            · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+  | compactSlotMapSet =>
+    rcases hOp with ⟨e1, e2, t1, t2, t3, rfl, h1, h2, h3, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | compactSlotMap uid slots freeList liveLen _ hSlots hFree hNd => cases hv2 with | compactSlotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+        exact .tuple _ _ (.cons (.compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+      · cases hGet : slots[idx.toNat]? with
+        | none =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+          exact .tuple _ _ (.cons (.compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+        | some p =>
+          rcases p with ⟨slotGen, ov⟩
+          cases ov with
+          | none =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+            exact .tuple _ _ (.cons (.compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+          | some oldV =>
+            dsimp only
+            split
+            · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+              refine .tuple _ _ (.cons (.compactSlotMap uid (slots.set idx.toNat (slotGen, some v3)) freeList liveLen e1 ?_ ?_ hNd) (.cons (.bool true) .nil))
+              · intro q hq w hw
+                rcases mem_set_or hq with rfl | hOld
+                · injection hw with heq; subst heq; exact hv3
+                · exact hSlots q hOld w hw
+              · intro r hr
+                rcases hFree r hr with ⟨g, hgr⟩
+                have hNe : r ≠ idx.toNat := by
+                  intro heq; subst heq; rw [hGet] at hgr; cases hgr
+                exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+            · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+              exact .tuple _ _ (.cons (.compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+  | compactSlotMapUpdate =>
+    rcases hOp with ⟨e1, e2, t1, t2, t3, p, r, rfl, h1, h2, h3, hp, hr, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | compactSlotMap uid slots freeList liveLen _ hSlots hFree hNd => cases hv2 with | compactSlotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+        exact .tuple _ _ (.cons (.compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+      · cases hGet : slots[idx.toNat]? with
+        | none =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+          exact .tuple _ _ (.cons (.compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+        | some pair =>
+          rcases pair with ⟨slotGen, ov⟩
+          cases ov with
+          | none =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+            exact .tuple _ _ (.cons (.compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+          | some oldV =>
+            dsimp only
+            split
+            · have hOldTy := hSlots (slotGen, some oldV) (List.mem_of_getElem? hGet) oldV rfl
+              have hCall := evalCloStep_type_sound hProg hStep hv3 (.cons (hp.symm ▸ hOldTy) .nil)
+              cases hEv : evalCloStep prog step v3 [oldV] with
+              | ok newVal =>
+                simp only [hEv, resultHasTy_ok] at hCall ⊢
+                unfold ValHasTy at hCall ⊢; rw [hr] at hCall; rw [hR]
+                refine .tuple _ _ (.cons (.compactSlotMap uid (slots.set idx.toNat (slotGen, some newVal)) freeList liveLen e1 ?_ ?_ hNd) (.cons (.bool true) .nil))
+                · intro q hq w hw
+                  rcases mem_set_or hq with rfl | hOld
+                  · injection hw with heq; subst heq; exact hCall
+                  · exact hSlots q hOld w hw
+                · intro rf hrf
+                  rcases hFree rf hrf with ⟨g, hgr⟩
+                  have hNe : rf ≠ idx.toNat := by
+                    intro heq; subst heq; rw [hGet] at hgr; cases hgr
+                  exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+              | trap _ | outOfSteps => trivial
+              | internalError _ => simp [hEv] at hCall
+            · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+              exact .tuple _ _ (.cons (.compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd) (.cons (.bool false) .nil))
+  | compactSlotMapRemove =>
+    rcases hOp with ⟨e1, e2, t1, t2, tSm, mn, tOut, rfl, h1, h2, rfl, hSm, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | compactSlotMap uid slots freeList liveLen _ hSlots hFree hNd => cases hv2 with | compactSlotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+        exact .tuple _ _ (.cons (hSm.symm ▸ .compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd)
+          (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+      · cases hGet : slots[idx.toNat]? with
+        | none =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+          exact .tuple _ _ (.cons (hSm.symm ▸ .compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd)
+            (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+        | some pair =>
+          rcases pair with ⟨slotGen, ov⟩
+          cases ov with
+          | none =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+            exact .tuple _ _ (.cons (hSm.symm ▸ .compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd)
+              (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+          | some v =>
+            dsimp only
+            have hvTy := hSlots (slotGen, some v) (List.mem_of_getElem? hGet) v rfl
+            have hIdxLt : idx.toNat < slots.length :=
+              Decidable.byContradiction fun hGe => by
+                have hNone : slots[idx.toNat]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hGe)
+                rw [hNone] at hGet; cases hGet
+            have hNotInFree : idx.toNat ∉ freeList := by
+              intro hMem
+              rcases hFree _ hMem with ⟨g, hgr⟩
+              rw [hGet] at hgr; cases hgr
+            split
+            · split
+              · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+                refine .tuple _ _ (.cons (hSm.symm ▸ .compactSlotMap uid (slots.set idx.toNat (slotGen, none)) freeList (liveLen - 1) e1 ?_ ?_ hNd)
+                  (.cons (valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hvTy) .nil)) .nil))
+                · intro q hq w hw
+                  rcases mem_set_or hq with rfl | hOld
+                  · cases hw
+                  · exact hSlots q hOld w hw
+                · intro rf hrf
+                  rcases hFree rf hrf with ⟨g, hgr⟩
+                  have hNe : rf ≠ idx.toNat := fun heq => hNotInFree (heq ▸ hrf)
+                  exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+              · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+                refine .tuple _ _ (.cons (hSm.symm ▸ .compactSlotMap uid (slots.set idx.toNat (slotGen + 1, none)) (freeList ++ [idx.toNat]) (liveLen - 1) e1 ?_ ?_ (nodup_append_singleton hNd hNotInFree))
+                  (.cons (valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hvTy) .nil)) .nil))
+                · intro q hq w hw
+                  rcases mem_set_or hq with rfl | hOld
+                  · cases hw
+                  · exact hSlots q hOld w hw
+                · intro rf hrf
+                  rcases List.mem_append.mp hrf with hOld | hNew
+                  · rcases hFree rf hOld with ⟨g, hgr⟩
+                    have hNe : rf ≠ idx.toNat := fun heq => hNotInFree (heq ▸ hOld)
+                    exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+                  · rw [List.mem_singleton] at hNew; subst hNew
+                    exact ⟨slotGen + 1, List.getElem?_set_self hIdxLt⟩
+            · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+              exact .tuple _ _ (.cons (hSm.symm ▸ .compactSlotMap uid slots freeList liveLen e1 hSlots hFree hNd)
+                (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+  | compactSlotMapDrain =>
+    rcases hOp with ⟨e, t1, t2, t3, p1, p2, r, rfl, h1, h3, hp1, hp2, hr, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h3] at hv3
+    cases hv1 with | compactSlotMap uid slots freeList liveLen _ hSlots _ _ =>
+      have hRes := evalSlotMapDrainLoop_type_sound hProg hStep hv3 hp1 hp2 hr slots hSlots v2 hv2
+      cases hEv : evalSlotMapDrainLoop prog step v3 slots v2 with
+      | ok v =>
+        simp only [evalPrimCall, hEv, resultHasTy_ok] at hRes ⊢
+        unfold ValHasTy at hRes ⊢; rw [hR]; exact hRes
+      | trap _ | outOfSteps => simp [evalPrimCall, hEv]
+      | internalError _ => simp [hEv] at hRes
+  | secMapSet =>
+    rcases hOp with ⟨k, vTy, e2, t1, t2, t3, rfl, h1, h2, h3, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | secondaryMap uid slots liveLen _ _ hSlots => cases hv2 with | slotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · trivial
+      · generalize hPad : (if slots.length ≥ idx.toNat + 1 then slots else slots ++ List.replicate (idx.toNat + 1 - slots.length) (-1, none)) = padded
+        have hPadTy : ∀ p ∈ padded, ∀ w, p.2 = some w -> ValHasTyCore prog w (stripBorrows vTy) := by
+          intro p hp w hw
+          rw [← hPad] at hp
+          split at hp
+          · exact hSlots p hp w hw
+          · rcases List.mem_append.mp hp with hOld | hRep
+            · exact hSlots p hOld w hw
+            · rw [List.mem_replicate] at hRep
+              rw [hRep.2] at hw; cases hw
+        cases padded[idx.toNat]? with
+        | none => trivial
+        | some pair =>
+          rcases pair with ⟨slotGen, oldOpt⟩
+          dsimp only
+          split
+          · trivial
+          · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+            refine .secondaryMap uid (padded.set idx.toNat (gen, some v3)) _ k vTy ?_
+            intro q hq w hw
+            rcases mem_set_or hq with rfl | hOld
+            · injection hw with heq; subst heq; exact hv3
+            · exact hPadTy q hOld w hw
+  | secMapGet =>
+    rcases hOp with ⟨k, vTy, e2, t1, t2, mn, tOut, rfl, h1, h2, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | secondaryMap uid slots liveLen _ _ hSlots => cases hv2 with | slotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · cases hGet : slots[idx.toNat]? with
+        | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+        | some p =>
+          rcases p with ⟨slotGen, ov⟩
+          cases ov with
+          | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+          | some v =>
+            dsimp only
+            split
+            · exact valHasTy_ctor_of_adtHasCtor hC1
+                (.cons (hOut.symm ▸ hSlots (slotGen, some v) (List.mem_of_getElem? hGet) v rfl) .nil)
+            · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+  | secMapRemove =>
+    rcases hOp with ⟨k, vTy, e2, t1, t2, tSec, mn, tOut, rfl, h1, h2, rfl, hSec, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | secondaryMap uid slots liveLen _ _ hSlots => cases hv2 with | slotId idUid idx gen _ =>
+      simp only [evalPrimCall]
+      split
+      · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+        exact .tuple _ _ (.cons (hSec.symm ▸ .secondaryMap uid slots liveLen k vTy hSlots)
+          (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+      · cases hGet : slots[idx.toNat]? with
+        | none =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+          exact .tuple _ _ (.cons (hSec.symm ▸ .secondaryMap uid slots liveLen k vTy hSlots)
+            (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+        | some p =>
+          rcases p with ⟨slotGen, ov⟩
+          cases ov with
+          | none =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+            exact .tuple _ _ (.cons (hSec.symm ▸ .secondaryMap uid slots liveLen k vTy hSlots)
+              (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+          | some v =>
+            dsimp only
+            have hvTy := hSlots (slotGen, some v) (List.mem_of_getElem? hGet) v rfl
+            split
+            · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+              refine .tuple _ _ (.cons (hSec.symm ▸ .secondaryMap uid (slots.set idx.toNat (slotGen, none)) (liveLen - 1) k vTy ?_)
+                (.cons (valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hvTy) .nil)) .nil))
+              intro q hq w hw
+              rcases mem_set_or hq with rfl | hOld
+              · cases hw
+              · exact hSlots q hOld w hw
+            · simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+              exact .tuple _ _ (.cons (hSec.symm ▸ .secondaryMap uid slots liveLen k vTy hSlots)
+                (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+  | gcArenaTryGet =>
+    rcases hOp with ⟨e1, e2, t1, t2, mn, tOut, rfl, h1, h2, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | gcArena uid es _ hEs => cases hv2 with | gcId idUid idx _ =>
+      simp only [evalPrimCall]
+      split
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · cases hGet : es[idx.toNat]? with
+        | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+        | some v =>
+          exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hEs v (List.mem_of_getElem? hGet)) .nil)
+  | gcArenaSet =>
+    rcases hOp with ⟨e1, e2, t1, t2, t3, rfl, h1, h2, h3, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | gcArena uid es _ hEs => cases hv2 with | gcId idUid idx _ =>
+      simp only [evalPrimCall]
+      split
+      · trivial
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+        refine .gcArena uid (es.set idx.toNat v3) e1 ?_
+        intro v hv
+        rcases mem_set_or hv with rfl | hOld
+        · exact hv3
+        · exact hEs v hOld
+  | gcArenaCompact =>
+    rcases hOp with ⟨e, rElem, ce, t1, t2, t3, t4, cp, cr, rp1, rp2, rr, rfl, h1, h2, hrElem, h3, hcp, hcr, hce, h4, hrp1, hrp2, hrr, hR⟩
+    rcases listValHasTy_inv4 hArgs with ⟨v1, v2, v3, v4, rfl, hv1, hv2, hv3, hv4⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3; rw [h4] at hv4
+    cases hv1 with | gcArena oldUid elems _ hElems =>
+      cases hv2 with | array rootVals _ hRoots =>
+        have hRoots' : ∀ v ∈ rootVals, ValHasTyCore prog v (.gcId e) := by
+          intro v hv; have := hRoots v hv; rwa [hrElem] at this
+        have hAdd0 := evalGcAddNode_list_sound (oldUid := oldUid) (oldLen := elems.length)
+          rootVals hRoots' ([], [], [])
+        simp only [evalPrimCall]
+        cases hFold0 : rootVals.foldlM (fun (f, o, q) r => evalGcAddNode oldUid elems.length f o q r) ([], [], []) with
+        | error res =>
+          simp only [hFold0] at hAdd0
+          cases res <;> simp only [resultHasTy_ok, resultHasTy_trap, resultHasTy_oos, resultHasTy_err] at hAdd0 ⊢
+          unfold ValHasTy at hAdd0 ⊢; rw [hR]; exact hAdd0
+        | ok triple0 =>
+          rcases triple0 with ⟨fwd0, ord0, q0⟩
+          dsimp only
+          have hBfs := evalGcBfs_sound (oldUid := oldUid) hProg hStep hElems hv3 hcp hcr hce (elems.length + rootVals.length + 16) fwd0 ord0 q0
+          cases hBfsRes : evalGcBfs prog step oldUid elems v3 (elems.length + rootVals.length + 16) fwd0 ord0 q0 with
+          | error res =>
+            simp only [hBfsRes] at hBfs
+            cases res <;> simp only [resultHasTy_ok, resultHasTy_trap, resultHasTy_oos, resultHasTy_err] at hBfs ⊢
+            unfold ValHasTy at hBfs ⊢; rw [hR]; exact hBfs
+          | ok pairFin =>
+            rcases pairFin with ⟨fwdFin, ordFin⟩
+            dsimp only
+            have hRemapTy : ValHasTyCore prog (.gcRemapFn oldUid (oldUid + 1000003) fwdFin) (.fn [.gcId e] (.gcId e)) :=
+              .gcRemapFn oldUid (oldUid + 1000003) fwdFin e
+            have hBuild := evalGcBuildNew_sound hProg hStep hElems hv4 hrp1 hrp2 hrr hRemapTy ordFin [] (fun _ h => by cases h)
+            cases hBuildRes : evalGcBuildNew prog step elems v4 (.gcRemapFn oldUid (oldUid + 1000003) fwdFin) ordFin [] with
+            | error res =>
+              simp only [hBuildRes] at hBuild
+              cases res <;> simp only [resultHasTy_ok, resultHasTy_trap, resultHasTy_oos, resultHasTy_err] at hBuild ⊢
+              unfold ValHasTy at hBuild ⊢; rw [hR]; exact hBuild
+            | ok newElems =>
+              dsimp only
+              simp only [hBuildRes] at hBuild
+              have hMap := evalGcMapRoots_sound (newUid := oldUid + 1000003) (fwd := fwdFin) rootVals hRoots'
+              cases hMapRes : evalGcMapRoots (oldUid + 1000003) fwdFin rootVals with
+              | error res =>
+                simp only [hMapRes] at hMap
+                cases res <;> simp only [resultHasTy_ok, resultHasTy_trap, resultHasTy_oos, resultHasTy_err] at hMap ⊢
+                unfold ValHasTy at hMap ⊢; rw [hR]; exact hMap
+              | ok newRoots =>
+                simp only [hMapRes] at hMap
+                simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+                exact .tuple _ _ (.cons (.gcArena (oldUid + 1000003) newElems e hBuild)
+                  (.cons (.array newRoots (.gcId e) (fun v hv => by simpa [stripBorrows] using hMap v hv)) .nil))
+  | parJoin =>
+    rcases hOp with ⟨t1, t2, p1, r1, p2, r2, rfl, h1, hp1, h2, hp2, hR⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    have hC1 := evalCloStep_type_sound hProg hStep hv1 (.cons (hp1.symm ▸ ValHasTyCore.unit) .nil)
+    simp only [evalPrimCall]
+    cases hE1 : evalCloStep prog step v1 [.unit] with
+    | ok rVal1 =>
+      simp only [hE1, resultHasTy_ok] at hC1
+      have hC2 := evalCloStep_type_sound hProg hStep hv2 (.cons (hp2.symm ▸ ValHasTyCore.unit) .nil)
+      cases hE2 : evalCloStep prog step v2 [.unit] with
+      | ok rVal2 =>
+        simp only [hE2, resultHasTy_ok] at hC2 ⊢
+        unfold ValHasTy at hC1 hC2 ⊢; rw [hR]
+        exact .tuple [rVal1, rVal2] [r1, r2] (.cons hC1 (.cons hC2 .nil))
+      | trap _ | outOfSteps => trivial
+      | internalError _ => simp [hE2] at hC2
+    | trap _ | outOfSteps => trivial
+    | internalError _ => simp [hE1] at hC1
+  | parMap =>
+    rcases hOp with ⟨e, t1, t2, p, r, eOut, rfl, h1, h2, hp, hR, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | array elems _ hElems =>
+      have hRes := evalParMapLoop_type_sound hProg hStep hv2 hp hOut elems hElems [] (fun _ h => by cases h)
+      cases hEv : evalParMapLoop prog step v2 elems [] with
+      | ok v =>
+        simp only [evalPrimCall, hEv, resultHasTy_ok] at hRes ⊢
+        unfold ValHasTy at hRes ⊢; simp only [stripBorrows] at hRes; rw [hR]; exact hRes
+      | trap _ | outOfSteps => simp [evalPrimCall, hEv]
+      | internalError _ => simp [hEv] at hRes
+  | taskScope | taskSpawn => exact False.elim hOp
+  | arrayPop =>
+    rcases hOp with ⟨e, t1, tArr, mn, tOut, rfl, h1, rfl, hArr, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv1 hArgs with ⟨v1, rfl, hv1⟩
+    rw [h1] at hv1
+    cases hv1 with | array es _ hEs =>
+      simp only [evalPrimCall]
+      cases hRev : es.reverse with
+      | nil =>
+        simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+        exact .tuple _ _ (.cons (hArr.symm ▸ .array [] e (fun _ h => by cases h))
+          (.cons (valHasTy_ctor_of_adtHasCtor hC0 .nil) .nil))
+      | cons last revInit =>
+        have hLastMem : last ∈ es := List.mem_reverse.mp (by rw [hRev]; exact List.Mem.head _)
+        have hInitMem : ∀ v ∈ revInit.reverse, v ∈ es := fun v hv =>
+          List.mem_reverse.mp (by rw [hRev]; exact List.Mem.tail _ (List.mem_reverse.mp hv))
+        simp only [resultHasTy_ok]; unfold ValHasTy; simp only [stripBorrows]
+        exact .tuple _ _ (.cons (hArr.symm ▸ .array revInit.reverse e (fun v hv => hEs v (hInitMem v hv)))
+          (.cons (valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hEs last hLastMem) .nil)) .nil))
+  | arrayReplace =>
+    rcases hOp with ⟨e, t1, t2, t3, tArr, tOut, rfl, h1, h2, h3, hR, hArr, hOut⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | array es _ hEs => cases hv2 with | int idx _ =>
+      simp only [evalPrimCall]
+      split
+      · trivial
+      · cases hGet : es[idx.toNat]? with
+        | none => trivial
+        | some oldVal =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+          refine .tuple _ _ (.cons (hArr.symm ▸ .array (es.set idx.toNat v3) e ?_) (.cons (hOut.symm ▸ hEs oldVal (List.mem_of_getElem? hGet)) .nil))
+          intro v hv
+          rcases mem_set_or hv with rfl | hOld
+          · exact hv3
+          · exact hEs v hOld
+  | arraySlice =>
+    rcases hOp with ⟨e, t1, t2, t3, rfl, h1, h2, h3, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | array es _ hEs => cases hv2 with | int s _ => cases hv3 with | int eIdx _ =>
+      simp only [evalPrimCall]
+      split
+      · trivial
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+        exact .slice _ e (fun v hv => hEs v (List.mem_of_mem_drop (List.mem_of_mem_take hv)))
+  | arrayTrySlice =>
+    rcases hOp with ⟨e, t1, t2, t3, mn, tOut, rfl, h1, h2, h3, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | array es _ hEs => cases hv2 with | int s _ => cases hv3 with | int eIdx _ =>
+      simp only [evalPrimCall]
+      split
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · exact valHasTy_ctor_of_adtHasCtor hC1
+          (.cons (hOut.symm ▸ .slice _ e (fun v hv => hEs v (List.mem_of_mem_drop (List.mem_of_mem_take hv)))) .nil)
+  | sliceTryGet =>
+    rcases hOp with ⟨e, t1, t2, mn, tOut, rfl, h1, h2, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | slice es _ hEs => cases hv2 with | int idx _ =>
+      simp only [evalPrimCall]
+      split
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · cases hGet : es[idx.toNat]? with
+        | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+        | some v => exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hEs v (List.mem_of_getElem? hGet)) .nil)
+  | sliceSub =>
+    rcases hOp with ⟨e, t1, t2, t3, rfl, h1, h2, h3, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | slice es _ hEs => cases hv2 with | int s _ => cases hv3 with | int eIdx _ =>
+      simp only [evalPrimCall]
+      split
+      · trivial
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]
+        exact .slice _ e (fun v hv => hEs v (List.mem_of_mem_drop (List.mem_of_mem_take hv)))
+  | sliceTrySub =>
+    rcases hOp with ⟨e, t1, t2, t3, mn, tOut, rfl, h1, h2, h3, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | slice es _ hEs => cases hv2 with | int s _ => cases hv3 with | int eIdx _ =>
+      simp only [evalPrimCall]
+      split
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · exact valHasTy_ctor_of_adtHasCtor hC1
+          (.cons (hOut.symm ▸ .slice _ e (fun v hv => hEs v (List.mem_of_mem_drop (List.mem_of_mem_take hv)))) .nil)
+  | stringSlice =>
+    rcases hOp with ⟨t1, t2, t3, rfl, h1, h2, h3, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | string s => cases hv2 with | int st _ => cases hv3 with | int en _ =>
+      simp only [evalPrimCall]
+      apply resultHasTy_ite
+      · trivial
+      · cases String.fromUTF8? (s.toUTF8.extract st.toNat en.toNat) with
+        | none => trivial
+        | some sub => simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .strSlice sub
+  | stringTrySlice =>
+    rcases hOp with ⟨t1, t2, t3, mn, tOut, rfl, h1, h2, h3, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | string s => cases hv2 with | int st _ => cases hv3 with | int en _ =>
+      simp only [evalPrimCall]
+      apply resultHasTy_ite
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · cases String.fromUTF8? (s.toUTF8.extract st.toNat en.toNat) with
+        | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+        | some sub => exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ ValHasTyCore.strSlice sub) .nil)
+  | strSliceSub =>
+    rcases hOp with ⟨t1, t2, t3, rfl, h1, h2, h3, hR⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | strSlice s => cases hv2 with | int st _ => cases hv3 with | int en _ =>
+      simp only [evalPrimCall]
+      apply resultHasTy_ite
+      · trivial
+      · cases String.fromUTF8? (s.toUTF8.extract st.toNat en.toNat) with
+        | none => trivial
+        | some sub => simp only [resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .strSlice sub
+  | strSliceTrySub =>
+    rcases hOp with ⟨t1, t2, t3, mn, tOut, rfl, h1, h2, h3, rfl, hC0, hC1, hOut⟩
+    rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
+    rw [h1] at hv1; rw [h2] at hv2; rw [h3] at hv3
+    cases hv1 with | strSlice s => cases hv2 with | int st _ => cases hv3 with | int en _ =>
+      simp only [evalPrimCall]
+      apply resultHasTy_ite
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · cases String.fromUTF8? (s.toUTF8.extract st.toNat en.toNat) with
+        | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+        | some sub => exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ ValHasTyCore.strSlice sub) .nil)
+
 /-- **Core IR Type Soundness (`evalExpr_type_sound`):**
     Under a pure well-typed `CoreProgram`, evaluating any well-typed `CoreExpr` NEVER produces
     `.internalError`, and whenever it yields `.ok v`, `ValHasTy prog v ty` holds! -/
@@ -3134,6 +4334,12 @@ theorem evalExpr_type_sound
       rcases evalAtom_type_sound hEnv hR with ⟨rv, hrvEval, hrvTy⟩
       simp only [evalExpr, hlvEval, hrvEval]
       exact evalBinary_type_sound hlvTy hrvTy hOp
+    | primCall hArgs hOp =>
+      rcases evalAtoms_type_sound hEnv hArgs with ⟨argVals, hArgEv, hArgTys⟩
+      simp only [evalExpr, hArgEv]
+      exact evalPrimCall_type_sound hProg
+        (fun Γ' env' e' ty' hE' hT' => ih Γ' TagCtx.empty env' e' ty' hE' (envMatchesTagCtx_empty prog _) hT')
+        hArgTys hOp
     | callDirect hLook hArgs hRet =>
       rename_i fnName fn args
       rcases evalAtoms_type_sound hEnv hArgs with ⟨argVals, hArgEv, hArgTys⟩
@@ -3620,5 +4826,523 @@ theorem pureProgWellTyped_non_vacuity_witness :
       (.dropVal (targTy := .adt "Pair") ⟨.adt "Pair", rfl, rfl⟩) ?_
     exact .atom ⟨.int, rfl, rfl⟩
   · intro clo hMem; cases hMem
+
+/-! ### Stage 4–7 Data-Structure Invariants: `SlotMap`, `CompactSlotMap`, `SecondaryMap`, & `StrSlice` -/
+
+def countLiveSlots (slots : List (Int × Option Val)) : Nat :=
+  (slots.filter (fun p => p.2.isSome)).length
+
+def SlotMapLiveInv (slots : List (Int × Option Val)) (freeList : List Nat) (liveLen : Nat) : Prop :=
+  liveLen = countLiveSlots slots ∧
+  (∀ r ∈ freeList, ∃ g, slots[r]? = some (g, none)) ∧
+  freeList.Nodup
+
+private theorem countLiveSlots_set_none_to_some {slots : List (Int × Option Val)} {idx : Nat}
+    {g g' : Int} {v : Val} (hGet : slots[idx]? = some (g, none)) :
+    countLiveSlots (slots.set idx (g', some v)) = countLiveSlots slots + 1 := by
+  induction slots generalizing idx with
+  | nil => simp at hGet
+  | cons hd rest ih =>
+    cases idx with
+    | zero =>
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at hGet
+      subst hGet
+      simp [countLiveSlots]
+    | succ i =>
+      simp only [List.getElem?_cons_succ] at hGet
+      have hi := ih hGet
+      simp only [List.set_cons_succ, countLiveSlots, List.filter_cons] at hi ⊢
+      cases hd.2 <;> simp_all [countLiveSlots]
+
+private theorem countLiveSlots_set_some_to_none {slots : List (Int × Option Val)} {idx : Nat}
+    {g g' : Int} {v : Val} (hGet : slots[idx]? = some (g, some v)) :
+    countLiveSlots (slots.set idx (g', none)) = countLiveSlots slots - 1 := by
+  induction slots generalizing idx with
+  | nil => simp at hGet
+  | cons hd rest ih =>
+    cases idx with
+    | zero =>
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at hGet
+      subst hGet
+      simp [countLiveSlots]
+    | succ i =>
+      simp only [List.getElem?_cons_succ] at hGet
+      have hi := ih hGet
+      have hPos : 0 < countLiveSlots rest := by
+        have hMem : (g, some v) ∈ rest := List.mem_of_getElem? hGet
+        have hInF : (g, some v) ∈ rest.filter (fun p => p.2.isSome) :=
+          List.mem_filter.mpr ⟨hMem, rfl⟩
+        exact List.length_pos_of_mem hInF
+      rcases hd with ⟨g0, o0⟩
+      simp only [List.set_cons_succ, countLiveSlots, List.filter_cons] at hi hPos ⊢
+      cases o0 with
+      | none => simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte]; exact hi
+      | some _ => simp only [Option.isSome_some, ↓reduceIte, List.length_cons]; omega
+
+private theorem countLiveSlots_set_some_to_some {slots : List (Int × Option Val)} {idx : Nat}
+    {g g' : Int} {v v' : Val} (hGet : slots[idx]? = some (g, some v)) :
+    countLiveSlots (slots.set idx (g', some v')) = countLiveSlots slots := by
+  induction slots generalizing idx with
+  | nil => simp at hGet
+  | cons hd rest ih =>
+    cases idx with
+    | zero =>
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at hGet
+      subst hGet
+      simp [countLiveSlots]
+    | succ i =>
+      simp only [List.getElem?_cons_succ] at hGet
+      have hi := ih hGet
+      simp only [List.set_cons_succ, countLiveSlots, List.filter_cons] at hi ⊢
+      cases hd.2 <;> simp_all [countLiveSlots]
+
+private theorem countLiveSlots_append_some (slots : List (Int × Option Val)) (g : Int) (v : Val) :
+    countLiveSlots (slots ++ [(g, some v)]) = countLiveSlots slots + 1 := by
+  simp [countLiveSlots, List.filter_append]
+
+private theorem countLiveSlots_append_replicate_none (slots : List (Int × Option Val)) (k : Nat) (g : Int) :
+    countLiveSlots (slots ++ List.replicate k (g, none)) = countLiveSlots slots := by
+  have hNil : (List.replicate k (g, (none : Option Val))).filter (fun p => p.2.isSome) = [] := by
+    induction k with
+    | zero => rfl
+    | succ n ih => simp [List.replicate_succ, ih]
+  simp [countLiveSlots, List.filter_append, hNil]
+
+private theorem countLiveSlots_map_none (slots : List (Int × Option Val)) :
+    countLiveSlots (slots.map (fun (g, _) => (g, none))) = 0 := by
+  induction slots with
+  | nil => rfl
+  | cons hd rest ih => simpa [countLiveSlots] using ih
+
+theorem slotMapNew_liveInv (uid : Int) (e : Ty) :
+    evalUnary .slotMapNew (.int uid) (.slotMap e) = .ok (.slotMap uid [] [] 0) ∧
+    SlotMapLiveInv [] [] 0 :=
+  ⟨rfl, rfl, (fun _ h => by cases h), List.nodup_nil⟩
+
+theorem slotMapInsert_liveInv {uid uid' : Int} {slots slots' : List (Int × Option Val)}
+    {freeList free' : List Nat} {liveLen liveLen' : Nat} {v idVal : Val}
+    (hInv : SlotMapLiveInv slots freeList liveLen)
+    (hEq : evalBinary .slotMapInsert (.slotMap uid slots freeList liveLen) v =
+      .ok (.tuple [.slotMap uid' slots' free' liveLen', idVal])) :
+    SlotMapLiveInv slots' free' liveLen' := by
+  rcases hInv with ⟨hLen, hFree, hNd⟩
+  unfold evalBinary at hEq
+  cases freeList with
+  | nil =>
+    dsimp only at hEq
+    split at hEq
+    · cases hEq
+    · cases hChk : checkedI64 (Int.ofNat slots.length) with
+      | trap _ => rw [hChk] at hEq; cases hEq
+      | ok idx64 =>
+        rw [hChk] at hEq
+        simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+        rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+        refine ⟨?_, (fun _ h => by cases h), List.nodup_nil⟩
+        rw [countLiveSlots_append_some, hLen]
+  | cons reuseIdx restFree =>
+    dsimp only at hEq
+    cases hGet : slots[reuseIdx]? with
+    | none => simp [hGet] at hEq
+    | some p =>
+      rcases p with ⟨gen, ov⟩
+      cases ov with
+      | some _ => simp [hGet] at hEq
+      | none =>
+        simp only [hGet] at hEq
+        cases hChk : checkedI64 (Int.ofNat reuseIdx) with
+        | trap _ => rw [hChk] at hEq; cases hEq
+        | ok idx64 =>
+          rw [hChk] at hEq
+          simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+          rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+          have hNdParts := List.nodup_cons.mp hNd
+          refine ⟨?_, ?_, hNdParts.2⟩
+          · rw [countLiveSlots_set_none_to_some hGet, hLen]
+          · intro r hr
+            have hNe : r ≠ reuseIdx := fun heq => hNdParts.1 (heq ▸ hr)
+            rcases hFree r (List.Mem.tail _ hr) with ⟨g, hgr⟩
+            exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+
+theorem slotMapSet_liveInv {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid uid' idUid idx gen : Int} {slots slots' : List (Int × Option Val)}
+    {freeList free' : List Nat} {liveLen liveLen' : Nat} {v : Val} {okFlag : Bool} {retTy : Ty}
+    (hInv : SlotMapLiveInv slots freeList liveLen)
+    (hEq : evalPrimCall prog step .slotMapSet
+      [.slotMap uid slots freeList liveLen, .slotId idUid idx gen, v] retTy =
+      .ok (.tuple [.slotMap uid' slots' free' liveLen', .bool okFlag])) :
+    SlotMapLiveInv slots' free' liveLen' := by
+  rcases hInv with ⟨hLen, hFree, hNd⟩
+  unfold evalPrimCall at hEq
+  dsimp only at hEq
+  split at hEq
+  · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+    rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+    exact ⟨hLen, hFree, hNd⟩
+  · cases hGet : slots[idx.toNat]? with
+    | none =>
+      simp only [hGet, EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+      rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+      exact ⟨hLen, hFree, hNd⟩
+    | some p =>
+      rcases p with ⟨slotGen, ov⟩
+      cases ov with
+      | none =>
+        simp only [hGet, EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+        rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+        exact ⟨hLen, hFree, hNd⟩
+      | some oldV =>
+        simp only [hGet] at hEq
+        split at hEq
+        · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+          rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+          refine ⟨by rw [countLiveSlots_set_some_to_some hGet, hLen], ?_, hNd⟩
+          intro r hr
+          rcases hFree r hr with ⟨g, hgr⟩
+          have hNe : r ≠ idx.toNat := by intro heq; subst heq; rw [hGet] at hgr; cases hgr
+          exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+        · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+          rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+          exact ⟨hLen, hFree, hNd⟩
+
+theorem slotMapRemove_liveInv {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid uid' idUid idx gen : Int} {slots slots' : List (Int × Option Val)}
+    {freeList free' : List Nat} {liveLen liveLen' : Nat} {resVal : Val} {tSm : Ty} {mn : String}
+    (hInv : SlotMapLiveInv slots freeList liveLen)
+    (hEq : evalPrimCall prog step .slotMapRemove
+      [.slotMap uid slots freeList liveLen, .slotId idUid idx gen] (.tuple [tSm, .adt mn]) =
+      .ok (.tuple [.slotMap uid' slots' free' liveLen', resVal])) :
+    SlotMapLiveInv slots' free' liveLen' := by
+  rcases hInv with ⟨hLen, hFree, hNd⟩
+  unfold evalPrimCall at hEq
+  dsimp only at hEq
+  split at hEq
+  · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+    rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+    exact ⟨hLen, hFree, hNd⟩
+  · cases hGet : slots[idx.toNat]? with
+    | none =>
+      simp only [hGet, EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+      rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+      exact ⟨hLen, hFree, hNd⟩
+    | some p =>
+      rcases p with ⟨slotGen, ov⟩
+      cases ov with
+      | none =>
+        simp only [hGet, EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+        rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+        exact ⟨hLen, hFree, hNd⟩
+      | some v =>
+        have hIdxLt : idx.toNat < slots.length :=
+          Decidable.byContradiction fun hGe => by
+            have hNone : slots[idx.toNat]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hGe)
+            rw [hNone] at hGet; cases hGet
+        have hNotInFree : idx.toNat ∉ freeList := by
+          intro hMem; rcases hFree _ hMem with ⟨g, hgr⟩; rw [hGet] at hgr; cases hgr
+        simp only [hGet] at hEq
+        split at hEq
+        · split at hEq
+          · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+            rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+            refine ⟨by rw [countLiveSlots_set_some_to_none hGet, hLen], ?_, hNd⟩
+            intro r hr
+            rcases hFree r hr with ⟨g, hgr⟩
+            have hNe : r ≠ idx.toNat := fun heq => hNotInFree (heq ▸ hr)
+            exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+          · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+            rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+            refine ⟨by rw [countLiveSlots_set_some_to_none hGet, hLen], ?_, nodup_append_singleton hNd hNotInFree⟩
+            intro r hr
+            rcases List.mem_append.mp hr with hOld | hNew
+            · rcases hFree r hOld with ⟨g, hgr⟩
+              have hNe : r ≠ idx.toNat := fun heq => hNotInFree (heq ▸ hOld)
+              exact ⟨g, by rw [List.getElem?_set_ne hNe.symm]; exact hgr⟩
+            · rw [List.mem_singleton] at hNew; subst hNew
+              exact ⟨slotGen + 1, List.getElem?_set_self hIdxLt⟩
+        · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.slotMap.injEq] at hEq
+          rcases hEq with ⟨⟨_, rfl, rfl, rfl⟩, _⟩
+          exact ⟨hLen, hFree, hNd⟩
+
+/-- **Stale-Handle Rejection After Remove (`SlotMap`):**
+    Immediately after removing a live handle `(uid, idx, gen)`, calling `SlotMap.get` with the
+    removed handle deterministically returns `Nothing` (tag 0). -/
+theorem slotMapRemove_then_get_nothing {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid idx gen : Int} {slots : List (Int × Option Val)} {freeList : List Nat} {liveLen : Nat}
+    {sm' v : Val} {tSm : Ty} {mn : String}
+    (hRem : evalPrimCall prog step .slotMapRemove
+      [.slotMap uid slots freeList liveLen, .slotId uid idx gen] (.tuple [tSm, .adt mn]) =
+      .ok (.tuple [sm', .ctor mn 1 [v]])) :
+    evalPrimCall prog step .slotMapGet [sm', .slotId uid idx gen] (.adt mn) = .ok (.ctor mn 0 []) := by
+  unfold evalPrimCall at hRem
+  dsimp only at hRem
+  split at hRem
+  · cases hRem
+  · cases hGet : slots[idx.toNat]? with
+    | none => simp [hGet] at hRem
+    | some p =>
+      rcases p with ⟨slotGen, ov⟩
+      cases ov with
+      | none => simp [hGet] at hRem
+      | some w =>
+        have hIdxLt : idx.toNat < slots.length :=
+          Decidable.byContradiction fun hGe => by
+            have hNone : slots[idx.toNat]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hGe)
+            rw [hNone] at hGet; cases hGet
+        simp only [hGet] at hRem
+        split at hRem
+        · split at hRem
+          · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq] at hRem
+            rcases hRem with ⟨rfl, _⟩
+            unfold evalPrimCall; dsimp only
+            simp [List.getElem?_set_self hIdxLt]
+          · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq] at hRem
+            rcases hRem with ⟨rfl, _⟩
+            unfold evalPrimCall; dsimp only
+            simp [List.getElem?_set_self hIdxLt]
+        · cases hRem
+
+/-- **Deterministic Slot Retirement at 32-Bit Generation Exhaustion (`SlotMap`):**
+    When `slotGen ≥ u32Max`, removing the slot vacates it WITHOUT pushing `idx` back onto
+    `freeList` — preventing 32-bit generation wraparound and ABA reuse permanently! -/
+theorem slotMapRemove_retires_at_u32Max {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid idx gen : Int} {slots : List (Int × Option Val)} {freeList : List Nat} {liveLen : Nat}
+    {v : Val} {tSm : Ty} {mn : String}
+    (hNonNeg : 0 ≤ idx) (hLt : idx < Int.ofNat slots.length)
+    (hGet : slots[idx.toNat]? = some (gen, some v))
+    (hExhaust : gen ≥ Int.ofNat u32Max) :
+    evalPrimCall prog step .slotMapRemove
+      [.slotMap uid slots freeList liveLen, .slotId uid idx gen] (.tuple [tSm, .adt mn]) =
+      .ok (.tuple [.slotMap uid (slots.set idx.toNat (gen, none)) freeList (liveLen - 1), .ctor mn 1 [v]]) := by
+  unfold evalPrimCall
+  have hNotOob : (uid != uid || decide (idx < 0) || decide (idx ≥ Int.ofNat slots.length)) = false := by
+    simp only [bne_self_eq_false, Bool.false_or, Bool.or_eq_false_iff, decide_eq_false_iff_not]
+    exact ⟨by omega, by omega⟩
+  simp only [hNotOob, Bool.false_eq_true, ↓reduceIte, hGet, beq_self_eq_true, hExhaust]
+
+/-- **Generational ABA-Freedom (`SlotMap`):**
+    Removing a live slot `(uid, idx, gen)` (with `gen < u32Max`) and immediately reusing the
+    EXACT same slot index `idx` via `SlotMap.insert` yields a fresh handle with generation `gen + 1`;
+    the stale handle `(uid, idx, gen)` STILL returns `Nothing`, while the new handle returns `Just v2`! -/
+theorem slotMapRemove_then_insert_aba_free {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid idx gen : Int} {slots : List (Int × Option Val)} {liveLen : Nat}
+    {v v2 : Val} {tSm : Ty} {mn : String}
+    (hNonNeg : 0 ≤ idx) (hLt : idx < Int.ofNat slots.length)
+    (hRange : inI64Range idx = true)
+    (hGet : slots[idx.toNat]? = some (gen, some v))
+    (hGenLt : gen < Int.ofNat u32Max) :
+    let sm1 := Val.slotMap uid (slots.set idx.toNat (gen + 1, none)) [idx.toNat] (liveLen - 1)
+    let sm2 := Val.slotMap uid ((slots.set idx.toNat (gen + 1, none)).set idx.toNat (gen + 1, some v2)) [] (liveLen - 1 + 1)
+    let id2 := Val.slotId uid idx (gen + 1)
+    evalPrimCall prog step .slotMapRemove
+      [.slotMap uid slots [] liveLen, .slotId uid idx gen] (.tuple [tSm, .adt mn]) =
+      .ok (.tuple [sm1, .ctor mn 1 [v]]) ∧
+    evalBinary .slotMapInsert sm1 v2 = .ok (.tuple [sm2, id2]) ∧
+    evalPrimCall prog step .slotMapGet [sm2, .slotId uid idx gen] (.adt mn) = .ok (.ctor mn 0 []) ∧
+    evalPrimCall prog step .slotMapGet [sm2, id2] (.adt mn) = .ok (.ctor mn 1 [v2]) := by
+  have hOfNat : Int.ofNat idx.toNat = idx := Int.toNat_of_nonneg hNonNeg
+  have hIdxLt : idx.toNat < slots.length := by
+    rw [← hOfNat] at hLt
+    exact Int.ofNat_lt.mp hLt
+  have hNotOob : (uid != uid || decide (idx < 0) || decide (idx ≥ Int.ofNat slots.length)) = false := by
+    simp only [bne_self_eq_false, Bool.false_or, Bool.or_eq_false_iff, decide_eq_false_iff_not]
+    exact ⟨by omega, by omega⟩
+  have hNotEx : ¬(gen ≥ Int.ofNat u32Max) := by omega
+  have hLen1 : (slots.set idx.toNat (gen + 1, none)).length = slots.length := List.length_set
+  have hLen2 : ((slots.set idx.toNat (gen + 1, none)).set idx.toNat (gen + 1, some v2)).length = slots.length := by
+    simp
+  have hSet1 : (slots.set idx.toNat (gen + 1, none))[idx.toNat]? = some (gen + 1, none) :=
+    List.getElem?_set_self hIdxLt
+  have hSet2 : ((slots.set idx.toNat (gen + 1, none)).set idx.toNat (gen + 1, some v2))[idx.toNat]? =
+      some (gen + 1, some v2) :=
+    List.getElem?_set_self (by simpa [hLen1] using hIdxLt)
+  have hGenNe : (gen + 1 == gen) = false := beq_false_of_ne (by omega)
+  have hChk : checkedI64 (Int.ofNat idx.toNat) = .ok idx := by
+    rw [hOfNat]; unfold checkedI64; simp only [hRange, ↓reduceIte]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold evalPrimCall
+    simp only [hNotOob, Bool.false_eq_true, ↓reduceIte, hGet, beq_self_eq_true, hNotEx, List.nil_append]
+  · unfold evalBinary
+    simp only [hSet1, hChk]
+  · unfold evalPrimCall
+    simp only [hLen2, hNotOob, Bool.false_eq_true, ↓reduceIte, hSet2, hGenNe]
+  · unfold evalPrimCall
+    simp only [hLen2, hNotOob, Bool.false_eq_true, ↓reduceIte, hSet2, beq_self_eq_true]
+
+/-- **Deterministic Slot Retirement at 24-Bit Generation Exhaustion (`CompactSlotMap`):**
+    When `slotGen ≥ 16777215` (`0xFFFFFF`), `CompactSlotMap.remove` permanently retires the slot. -/
+theorem compactSlotMapRemove_retires_at_24bit {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid idx gen : Int} {slots : List (Int × Option Val)} {freeList : List Nat} {liveLen : Nat}
+    {v : Val} {tSm : Ty} {mn : String}
+    (hNonNeg : 0 ≤ idx) (hLt : idx < Int.ofNat slots.length)
+    (hGet : slots[idx.toNat]? = some (gen, some v))
+    (hExhaust : gen ≥ 16777215) :
+    evalPrimCall prog step .compactSlotMapRemove
+      [.compactSlotMap uid slots freeList liveLen, .compactSlotId uid idx gen] (.tuple [tSm, .adt mn]) =
+      .ok (.tuple [.compactSlotMap uid (slots.set idx.toNat (gen, none)) freeList (liveLen - 1), .ctor mn 1 [v]]) := by
+  unfold evalPrimCall
+  have hNotOob : (uid != uid || decide (idx < 0) || decide (idx ≥ Int.ofNat slots.length)) = false := by
+    simp only [bne_self_eq_false, Bool.false_or, Bool.or_eq_false_iff, decide_eq_false_iff_not]
+    exact ⟨by omega, by omega⟩
+  simp only [hNotOob, Bool.false_eq_true, ↓reduceIte, hGet, beq_self_eq_true, hExhaust]
+
+/-- **Generational ABA-Freedom (`CompactSlotMap`):**
+    Removing a live slot (with `gen < 16777215`) and reusing the same index via
+    `CompactSlotMap.insert` bumps generation to `gen + 1`; stale handle still returns `Nothing`. -/
+theorem compactSlotMapRemove_then_insert_aba_free {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid idx gen : Int} {slots : List (Int × Option Val)} {liveLen : Nat}
+    {v v2 : Val} {tSm : Ty} {mn : String}
+    (hNonNeg : 0 ≤ idx) (hLt : idx < Int.ofNat slots.length)
+    (hRange : inI64Range idx = true)
+    (hGet : slots[idx.toNat]? = some (gen, some v))
+    (hGenLt : gen < 16777215) :
+    let sm1 := Val.compactSlotMap uid (slots.set idx.toNat (gen + 1, none)) [idx.toNat] (liveLen - 1)
+    let sm2 := Val.compactSlotMap uid ((slots.set idx.toNat (gen + 1, none)).set idx.toNat (gen + 1, some v2)) [] (liveLen - 1 + 1)
+    let id2 := Val.compactSlotId uid idx (gen + 1)
+    evalPrimCall prog step .compactSlotMapRemove
+      [.compactSlotMap uid slots [] liveLen, .compactSlotId uid idx gen] (.tuple [tSm, .adt mn]) =
+      .ok (.tuple [sm1, .ctor mn 1 [v]]) ∧
+    evalBinary .compactSlotMapInsert sm1 v2 = .ok (.tuple [sm2, id2]) ∧
+    evalPrimCall prog step .compactSlotMapGet [sm2, .compactSlotId uid idx gen] (.adt mn) = .ok (.ctor mn 0 []) ∧
+    evalPrimCall prog step .compactSlotMapGet [sm2, id2] (.adt mn) = .ok (.ctor mn 1 [v2]) := by
+  have hOfNat : Int.ofNat idx.toNat = idx := Int.toNat_of_nonneg hNonNeg
+  have hIdxLt : idx.toNat < slots.length := by
+    rw [← hOfNat] at hLt
+    exact Int.ofNat_lt.mp hLt
+  have hNotOob : (uid != uid || decide (idx < 0) || decide (idx ≥ Int.ofNat slots.length)) = false := by
+    simp only [bne_self_eq_false, Bool.false_or, Bool.or_eq_false_iff, decide_eq_false_iff_not]
+    exact ⟨by omega, by omega⟩
+  have hNotEx : ¬(gen ≥ 16777215) := by omega
+  have hLen1 : (slots.set idx.toNat (gen + 1, none)).length = slots.length := List.length_set
+  have hLen2 : ((slots.set idx.toNat (gen + 1, none)).set idx.toNat (gen + 1, some v2)).length = slots.length := by
+    simp
+  have hSet1 : (slots.set idx.toNat (gen + 1, none))[idx.toNat]? = some (gen + 1, none) :=
+    List.getElem?_set_self hIdxLt
+  have hSet2 : ((slots.set idx.toNat (gen + 1, none)).set idx.toNat (gen + 1, some v2))[idx.toNat]? =
+      some (gen + 1, some v2) :=
+    List.getElem?_set_self (by simpa [hLen1] using hIdxLt)
+  have hGenNe : (gen + 1 == gen) = false := beq_false_of_ne (by omega)
+  have hChk : checkedI64 (Int.ofNat idx.toNat) = .ok idx := by
+    rw [hOfNat]; unfold checkedI64; simp only [hRange, ↓reduceIte]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold evalPrimCall
+    simp only [hNotOob, Bool.false_eq_true, ↓reduceIte, hGet, beq_self_eq_true, hNotEx, List.nil_append]
+  · unfold evalBinary
+    simp only [hSet1, hChk]
+  · unfold evalPrimCall
+    simp only [hLen2, hNotOob, Bool.false_eq_true, ↓reduceIte, hSet2, hGenNe]
+  · unfold evalPrimCall
+    simp only [hLen2, hNotOob, Bool.false_eq_true, ↓reduceIte, hSet2, beq_self_eq_true]
+
+/-- **`SecondaryMap` Exact `liveLen` Preservation Across `set`, `remove`, and `clear`.** -/
+theorem secMapClear_liveInv (uid : Int) (slots : List (Int × Option Val)) (liveLen : Nat) (k v : Ty) :
+    evalUnary .secMapClear (.secondaryMap uid slots liveLen) (.secondaryMap k v) =
+      .ok (.secondaryMap uid (slots.map (fun (g, _) => (g, none))) 0) ∧
+    0 = countLiveSlots (slots.map (fun (g, _) => (g, none))) :=
+  ⟨rfl, (countLiveSlots_map_none slots).symm⟩
+
+theorem secMapSet_liveInv {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid uid' idUid idx gen : Int} {slots slots' : List (Int × Option Val)}
+    {liveLen liveLen' : Nat} {newVal : Val} {retTy : Ty}
+    (hLen : liveLen = countLiveSlots slots)
+    (hEq : evalPrimCall prog step .secMapSet
+      [.secondaryMap uid slots liveLen, .slotId idUid idx gen, newVal] retTy =
+      .ok (.secondaryMap uid' slots' liveLen')) :
+    liveLen' = countLiveSlots slots' := by
+  unfold evalPrimCall at hEq
+  dsimp only at hEq
+  split at hEq
+  · cases hEq
+  · generalize hPad : (if slots.length ≥ idx.toNat + 1 then slots else slots ++ List.replicate (idx.toNat + 1 - slots.length) (-1, none)) = padded at hEq
+    have hPadLen : countLiveSlots padded = countLiveSlots slots := by
+      rw [← hPad]; split
+      · rfl
+      · exact countLiveSlots_append_replicate_none slots _ _
+    cases hGet : padded[idx.toNat]? with
+    | none => simp [hGet] at hEq
+    | some pair =>
+      rcases pair with ⟨slotGen, oldOpt⟩
+      simp only [hGet] at hEq
+      split at hEq
+      · cases hEq
+      · simp only [EvalResult.ok.injEq, Val.secondaryMap.injEq] at hEq
+        rcases hEq with ⟨_, rfl, rfl⟩
+        cases oldOpt with
+        | none =>
+          simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte]
+          rw [countLiveSlots_set_none_to_some hGet, hPadLen, hLen]
+        | some oldV =>
+          simp only [Option.isSome_some, ↓reduceIte]
+          rw [countLiveSlots_set_some_to_some hGet, hPadLen, hLen]
+
+theorem secMapRemove_liveInv {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid uid' idUid idx gen : Int} {slots slots' : List (Int × Option Val)}
+    {liveLen liveLen' : Nat} {resVal : Val} {tSec : Ty} {mn : String}
+    (hLen : liveLen = countLiveSlots slots)
+    (hEq : evalPrimCall prog step .secMapRemove
+      [.secondaryMap uid slots liveLen, .slotId idUid idx gen] (.tuple [tSec, .adt mn]) =
+      .ok (.tuple [.secondaryMap uid' slots' liveLen', resVal])) :
+    liveLen' = countLiveSlots slots' := by
+  unfold evalPrimCall at hEq
+  dsimp only at hEq
+  split at hEq
+  · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.secondaryMap.injEq] at hEq
+    rcases hEq with ⟨⟨_, rfl, rfl⟩, _⟩; exact hLen
+  · cases hGet : slots[idx.toNat]? with
+    | none =>
+      simp only [hGet, EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.secondaryMap.injEq] at hEq
+      rcases hEq with ⟨⟨_, rfl, rfl⟩, _⟩; exact hLen
+    | some pair =>
+      rcases pair with ⟨slotGen, ov⟩
+      cases ov with
+      | none =>
+        simp only [hGet, EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.secondaryMap.injEq] at hEq
+        rcases hEq with ⟨⟨_, rfl, rfl⟩, _⟩; exact hLen
+      | some v =>
+        simp only [hGet] at hEq
+        split at hEq
+        · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.secondaryMap.injEq] at hEq
+          rcases hEq with ⟨⟨_, rfl, rfl⟩, _⟩
+          rw [countLiveSlots_set_some_to_none hGet, hLen]
+        · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.secondaryMap.injEq] at hEq
+          rcases hEq with ⟨⟨_, rfl, rfl⟩, _⟩; exact hLen
+
+/-- **`evalStrSliceSplitLoop` Fuel Sufficiency:**
+    For any non-empty delimiter (`dbs.size ≥ 1`), any fuel `≥ bs.size - pos + 1` reaches the
+    exact same result without ever truncating at `fuel = 0` (discharging `bs.size + 2` in
+    `evalBinary .strSliceSplit`). -/
+theorem evalStrSliceSplitLoop_fuel_sufficient (bs dbs : ByteArray) (hd : 0 < dbs.size) :
+    ∀ (rem : Nat) (pos segStart fuel1 fuel2 : Nat) (acc : List Val),
+      bs.size - pos ≤ rem ->
+      rem + 1 ≤ fuel1 ->
+      rem + 1 ≤ fuel2 ->
+      evalStrSliceSplitLoop bs dbs fuel1 pos segStart acc =
+      evalStrSliceSplitLoop bs dbs fuel2 pos segStart acc := by
+  intro rem
+  induction rem with
+  | zero =>
+    intro pos segStart fuel1 fuel2 acc hRem hf1 hf2
+    cases fuel1 with
+    | zero => omega
+    | succ f1 =>
+      cases fuel2 with
+      | zero => omega
+      | succ f2 =>
+        have hGe : pos ≥ bs.size := by omega
+        simp [evalStrSliceSplitLoop, hGe]
+  | succ r ih =>
+    intro pos segStart fuel1 fuel2 acc hRem hf1 hf2
+    cases fuel1 with
+    | zero => omega
+    | succ f1 =>
+      cases fuel2 with
+      | zero => omega
+      | succ f2 =>
+        unfold evalStrSliceSplitLoop
+        dsimp only
+        split
+        · rfl
+        · split
+          · exact ih (pos + dbs.size) (pos + dbs.size) f1 f2 _ (by omega) (by omega) (by omega)
+          · exact ih (pos + 1) segStart f1 f2 _ (by omega) (by omega) (by omega)
 
 end Xylem.Core

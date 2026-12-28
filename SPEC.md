@@ -257,7 +257,7 @@ Layers 1 (`core`) and 2 (`format`, renamed from `pure` in Stage 8) share the **e
 | Layer | Header | Allowed Imports | Purity / Totality | Runtime Traps | Linear IO / `partial` | `foreign` FFI | Verification / Audit |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **1. `core`** | `core module` | `core` | Pure, total | Loud trap at runtime; opt-in HOL trap VCs (`no_traps_in_core`) | No | No | Separate Isar-HOL behavioral theorems + opt-in project-wide trap-freedom proofs |
-| **2. `format`** | `format module` *(currently `pure` until Stage 8)* | `core`, `format` | Pure, total | Loud trap at runtime | No | No | Tautological/presentation logic: code review + snapshot/diff tests + optional lightweight proofs |
+| **2. `format`** | `format module` | `core`, `format` | Pure, total | Loud trap at runtime | No | No | Tautological/presentation logic: code review + snapshot/diff tests + optional lightweight proofs |
 | **3. `shell`** | `shell module` | `core`, `format`, `shell`, `ffi` | Effectful via linear tokens; `partial` allowed | Loud trap at runtime | Yes | No | Line-by-line IO/TOCTOU/domain-leak audit |
 | **4. `ffi`** | `ffi module` | *(none — strict leaf)* | Unsafe C/OS boundary | Trapping / validated at boundary | No | **Yes** | Adversarial line-by-line audit + sanitizers + diff tests |
 
@@ -265,7 +265,7 @@ Layers 1 (`core`) and 2 (`format`, renamed from `pure` in Stage 8) share the **e
 - **FFI boundary contract (`ffi` layer):**
   - Only primitive C-safe types (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Bool`, `Char`, `Float`, `Float32`, flat C-layout all-primitive `record`s, `&String`), plus **(Stage 6)** symmetric zero-copy decoupled buffer views, cross `foreign` declarations. Returned `Float`/`Float32` values are checked finite and returned `Char` values are checked as valid Unicode scalars at the boundary.
   - **Symmetric decoupled FFI buffer views *(Stage 6)*:** `&Array T`, `Slice 'a T`, `StrSlice 'a` (read-only Xylem → C) and uniquely owned affine `Array T` (zero-copy in-place C → Xylem fill, returning ownership to Xylem) lower to a **2-field C struct** `typedef struct { [const] T *ptr; int64_t len; } XyView;` (`{ ptr, i64 }` — never exposing internal `XyArray *`, preserving 1-to-1 parameter counts, passing in 2 registers on x86-64/ARM64). Empty arrays substitute a non-null aligned static dummy pointer when `len == 0` so C11 `memcpy`/`memcmp` never hits `NULL` UB; owned `Array Float`/`Array Float32` buffers returned from C are validated finite across all elements.
-  - External bytes decoded into `String` (including `File.readAll` and `Console.readLine`) are validated as strict RFC 3629 UTF-8 and return `Result` on malformed input — never silently substituting `U+FFFD`. *(Currently `Result Int String` with `Err 0` = EOF, `Err errno > 0` = OS error, `Err -(bad+1) < 0` = invalid UTF-8 offset; Stage 8 upgrades this to structured `Result IoError String` with `data IoError = Eof | InvalidUtf8 Int | NotFound | PermissionDenied | OsError Int`.)*
+  - External bytes decoded into `String` (including `File.readAll` and `Console.readLine`) are validated as strict RFC 3629 UTF-8 and return `Result IoError String` (with prelude `data IoError = Eof | InvalidUtf8 Int | NotFound | PermissionDenied | OsError Int`) on malformed input — never silently substituting `U+FFFD`.
 
 ### 5.2 Totality (Layers 1 & 2)
 - Every recursive function in `core` and `format` must terminate:
@@ -284,7 +284,7 @@ The following operations **never** produce undefined behavior or silent sentinel
 7. Stack or heap exhaustion *(runtime-only resource limit)*
 
 - **Runtime safety everywhere:** conditions 1–6 always trap immediately and cleanly at runtime (defensive trap checks stay enabled in compiled binaries).
-- **Project-wide opt-in trap-freedom proofs *(Stage 8)*:** by default (`[verify] no_traps_in_core = false` in `xylem.toml`), **zero** automatic trap VCs are generated — authors choose contextually which behavioral `theorem`s (and optional `requires` preconditions) to prove in `.hol` files. Setting `[verify] no_traps_in_core = true` in `xylem.toml` enables exhaustive compiler-generated trap-freedom VCs across all `core` modules: routine obligations are proved automatically inside the LCF HOL kernel, and any remaining unproven trap sites fail `xylem verify` until manually proved unreachable or guarded in code. *(Until Stage 8 lands, Layer 1 `core` currently emits trap VCs automatically on every `core` function.)*
+- **Project-wide opt-in trap-freedom proofs:** by default (`[verify] no_traps_in_core = false` in `xylem.toml`), **zero** automatic trap VCs are generated — authors choose contextually which behavioral `theorem`s (and optional `requires` preconditions) to prove in `.hol` files. Setting `[verify] no_traps_in_core = true` in `xylem.toml` enables exhaustive compiler-generated trap-freedom VCs across all `core` modules: routine obligations are proved automatically inside the LCF HOL kernel, and any remaining unproven trap sites fail `xylem verify` (and `xylem build`) until manually proved unreachable or guarded in code.
 
 ---
 
@@ -412,9 +412,9 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
     - Symmetric decoupled 2-field C struct (`{ ptr, len }`) FFI views for read-only `&Array T`/`Slice`/`StrSlice` and zero-copy owned affine `Array T` fill (with non-null empty dummy ptr and float finiteness validation).
   - **Stage 7 (Implemented — `Ord`/`Hash`, Unified `compare`, `Debug`, & Project/Stdlib Workflow):**
     - Built-in `Ord` and `Hash` constraints (`Ord.compare : Ord a => &a -> &a -> Ordering`, unified `&T -> &T -> Ordering` across all `T.compare`, `Hash.hash : Hash a => &a -> UInt64`), `deriving (Debug)`, `Array.pop` / `Array.replace`, minimal `xylem.toml` + `src/`/`std/` resolution + `xylem test`, and `.xy` stdlib `Std.Array` (`sort`/`sortBy`/`reverse`/`map`/`fold`/`filter`/`contains`/`any`/`all`), `Std.HashMap`, `Std.HashSet`, `Std.BTreeMap`, `Std.BTreeSet`, and `By` escape hatches.
-  - **Stage 8 (Locked — Pending Implementation: Layer 2 `format` Rename, Modular Verification, & Error Ergonomics):**
-    - Rename Layer 2 `pure` → `format`, gate trap VCs behind `[verify] no_traps_in_core = false` (default) / `true` in `xylem.toml` (with `xylem build` automatically running verification when `true`, and separate `xylem build` / `xylem verify` commands when `false`), and add bottom-up Verified Interfaces + strict `requires` boundary checking.
-    - Prefix `try` (for `Result` and `Maybe`), lexical `defer`/`errdefer` in `shell`, and structured `IoError` ADT.
+  - **Stage 8 (Implemented — Layer 2 `format` Rename, Modular Verification, & Error Ergonomics):**
+    - Renamed Layer 2 `pure` → `format`, gated automatic trap VCs behind `[verify] no_traps_in_core = false` (default) / `true` in `xylem.toml` (with `xylem build` automatically running full verification when `true`, and separate `xylem build` / `xylem verify` commands when `false`), and added bottom-up Verified Interfaces (respecting opaque exports) + strict `requires` boundary checking on `format`/`shell` callers.
+    - Implemented low-precedence prefix `try` (for `Result` and `Maybe` + `!token`), lexical `defer`/`errdefer` in `shell`, and structured `IoError` prelude ADT across `File.*` & `Console.readLine`.
   - **Stage 9 (Locked — Pending Implementation: CompCert-Level Proof Pass & Post-Stabilization Tooling):**
     - Close remaining end-to-end Lean 4 proofs once the language surface stabilizes (`Ownership` region-flow lifetime soundness, `HolExport` VC + Verified Interface soundness, `TypeCheck` HM soundness, `Lower` semantic preservation).
     - Canonical `xylem fmt` formatter and LSP (`diagnostics`, hover types, go-to-definition). *(Observationally-pure local `var` + bounded `for` loops remain deferred unless real programs demonstrate a need.)*

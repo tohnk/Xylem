@@ -198,7 +198,7 @@ def checkDeclForLayer (file : String) (m : Module) (d : Decl) : Except ModuleErr
       checkFfiSignature file (collectFfiFlatRecordNames m) fd
   | .fn f =>
     if m.layer == .ffi then
-      .error { file := file, span := f.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations and flat C-layout `record` types (move `{f.name}` to `shell`/`pure`/`core`)" }
+      .error { file := file, span := f.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations and flat C-layout `record` types (move `{f.name}` to `shell`/`format`/`core`)" }
     else if f.isPartial && !m.layer.allowsLinearIoAndPartial then
       .error { file := file, span := f.span, message := s!"`partial` function `{f.name}` is only allowed in a `shell` module (found in `{m.layer.name}` module `{m.name}`)" }
     else if f.isPartial && f.decreases.isSome then

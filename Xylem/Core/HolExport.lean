@@ -455,12 +455,20 @@ def paramTypeHypsFor (ps : List (String × HolTy)) : List HolTerm :=
     - Local functions in `tm.functions` use their dot-free `f.displayName`.
     - Imported functions preserve their injective module qualification (`$ → .`, e.g. `ModA.foo`),
       so imported functions NEVER collide with same-named local or sibling-module functions (`C3-S1-2`)! -/
+private def unescapeModName (s : String) : String :=
+  let rec go : List Char -> List Char -> List Char
+    | [], acc => acc.reverse
+    | '_' :: '_' :: rest, acc => go rest ('_' :: acc)
+    | '_' :: 'd' :: rest, acc => go rest ('.' :: acc)
+    | c :: rest, acc => go rest (c :: acc)
+  String.ofList (go s.toList [])
+
 private def findFnDisplay (tm : TModule) (canonName : String) : String :=
   match tm.functions.find? (fun f => f.name == canonName) with
   | some f => f.displayName
   | none =>
     match canonName.splitOn "$" with
-    | [modPart, fnPart] => s!"{modPart}.{fnPart}"
+    | [modPart, fnPart] => s!"{unescapeModName modPart}.{fnPart}"
     | _ => canonName
 
 private def findAdtByDisplay (tm : TModule) (disp : String) : Option AdtInfo :=
@@ -1103,17 +1111,20 @@ structure RawVC where
   prop : HolTerm
   deriving Repr
 
-/-- Collect all trap-freedom, `decreases`, and call-site precondition VCs across a `TExpr`
-    in a Layer 1 `core` function.
-    **Fail-closed & sound:**
-    - Rejects fuel exhaustion, first-class trapping builtins, first-class `requires`/`decreases`
-      functions, external imported function calls without verified contracts, `.foreignRef`,
-      and unsupported patterns.
-    - Alpha-renames all inner binders (`case`, `lambda`, destructured `let`) against `allBinders`
-      so outer substitutions and `pathHyps` can NEVER capture inner variables.
-    - Quantifies every emitted VC over `extraBinders` (`boundVars` beyond top-level params). -/
-def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Option HolTerm)
-    (preconds : List FnPrecond) (env : List (String × HolTerm))
+/-- Options controlling Stage 8 modular HOL export & opt-in trap VCs (`no_traps_in_core`). -/
+structure HolExportOpts where
+  emitTrapVcs : Bool := true
+  emitDecreasesVcs : Bool := true
+  upstreamPreconds : List (String × FnPrecond) := [] -- keyed by canonical `Mod$fn`
+  upstreamVerifiedFns : List String := []            -- canonical `Mod$fn` names from verified upstream modules
+  deriving Repr
+
+/-- Collect VCs across a `TExpr` under `HolExportOpts`:
+    - When `opts.emitTrapVcs = true`: emits all trap-freedom, `decreases`, and local/upstream `requires` VCs.
+    - When `opts.emitTrapVcs = false`: skips automatic trap VCs (default `no_traps_in_core = false`) while
+      still enforcing local & upstream `requires` call-site preconditions! -/
+def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller : TFn)
+    (callerDecH : Option HolTerm) (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders : List (String × HolTy)) (extraBinders : List (String × HolTy))
     (pathHyps : List HolTerm) (e : TExpr) : Except String (List RawVC) :=
   match fuel with
@@ -1125,7 +1136,7 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
       { kind := kind, span := sp, extraBinders := extraBinders, hyps := pathHyps, prop := prop }
     let walkList (xs : List TExpr) : Except String (List RawVC) :=
       xs.foldlM (fun acc x => do
-        let vs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps x
+        let vs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps x
         .ok (acc ++ vs)) []
     let walkGuards (gEnv : List (String × HolTerm)) (gAll : List (String × HolTy))
         (gExtra : List (String × HolTy)) (gHyps : List HolTerm) (gs : List TGuardBranch) :
@@ -1138,12 +1149,12 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
             let (vcs, curHyps) := acc
             match g.cond with
             | none => do
-              let bVCs <- collectExprVCs fuel' tm caller callerDecH preconds gEnv gAll gExtra curHyps g.body
+              let bVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds gEnv gAll gExtra curHyps g.body
               .ok (vcs ++ bVCs, curHyps)
             | some c => do
               let cH <- texprToHol 128 tm gEnv gUsed c
-              let cVCs <- collectExprVCs fuel' tm caller callerDecH preconds gEnv gAll gExtra curHyps c
-              let bVCs <- collectExprVCs fuel' tm caller callerDecH preconds gEnv gAll gExtra (curHyps ++ [cH]) g.body
+              let cVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds gEnv gAll gExtra curHyps c
+              let bVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds gEnv gAll gExtra (curHyps ++ [cH]) g.body
               .ok (vcs ++ cVCs ++ bVCs, curHyps ++ [.not cH]))
           ([], gHyps)
       .ok gVCs
@@ -1151,7 +1162,7 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
         (aExtra : List (String × HolTy)) (aHyps : List HolTerm) (arm : TCaseArm) :
         Except String (List RawVC) :=
       match arm.body with
-      | some b => collectExprVCs fuel' tm caller callerDecH preconds aEnv aAll aExtra aHyps b
+      | some b => collectExprVCsAux opts fuel' tm caller callerDecH preconds aEnv aAll aExtra aHyps b
       | none => walkGuards aEnv aAll aExtra aHyps arm.guards
     match e with
     | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
@@ -1162,25 +1173,31 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
     | .builtinRef op _ _ _ =>
       if op.requiresShellLayer then
         .error s!"HOL VC generation: shell IO builtin `{repr op}` is forbidden in Layer 1 `core`"
-      else if op.canTrap then
+      else if opts.emitTrapVcs && op.canTrap then
         .error s!"HOL VC generation: trapping builtin `{repr op}` cannot be used as a first-class value in Layer 1 `core` (call it directly so its trap VC is checked)"
       else .ok []
     | .topRef fnName _ _ _ =>
       match tm.functions.find? (fun f => f.name == fnName) with
       | none =>
-        .error s!"HOL VC generation: first-class reference to imported function `{stripCanonPrefix fnName}` is not supported in Layer 1 `core`"
+        match opts.upstreamPreconds.find? (fun (cn, _) => cn == fnName) with
+        | some (_, pc) =>
+          .error s!"HOL VC generation: imported function `{pc.fnName}` has a `requires` precondition and cannot be used as a first-class value in Layer 1 `core` (call it directly)"
+        | none =>
+          if !opts.emitTrapVcs && opts.upstreamVerifiedFns.contains fnName then .ok []
+          else
+            .error s!"HOL VC generation: first-class reference to imported function `{stripCanonPrefix fnName}` is not supported in Layer 1 `core`"
       | some f =>
         if preconds.any (fun p => p.fnName == f.displayName) then
           .error s!"HOL VC generation: function `{f.displayName}` has a `requires` precondition and cannot be used as a first-class value in Layer 1 `core` (call it directly)"
-        else if f.decreases.isSome then
+        else if opts.emitDecreasesVcs && f.decreases.isSome then
           .error s!"HOL VC generation: function `{f.displayName}` has a `decreases` measure and cannot be used as a first-class value in Layer 1 `core` (call it directly)"
         else .ok []
     | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => walkList args
     | .recordLit _ _ fs _ _ => walkList (fs.map Prod.snd)
     | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ =>
-      collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps t
+      collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps t
     | .recordUpdate b _ _ us _ _ => do
-      let bVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps b
+      let bVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps b
       let uVCs <- walkList (us.map Prod.snd)
       .ok (bVCs ++ uVCs)
     | .lambda params body _ _ => do
@@ -1207,105 +1224,109 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
               .ok (nextEnv, curAll ++ hps, curExtra ++ hps, curHyps ++ paramTypeHypsFor hps)
             | _ => .error "HOL VC generation: unsupported lambda parameter pattern")
           (env, allBinders, extraBinders, pathHyps)
-      collectExprVCs fuel' tm caller callerDecH preconds lEnv lAll lExtra lHyps body
+      collectExprVCsAux opts fuel' tm caller callerDecH preconds lEnv lAll lExtra lHyps body
     | .unary op arg ty sp => do
-      let subVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps arg
-      match op with
-      | .neg => do
-        let aH <- toH arg
-        match applySubst tm.subst ty with
-        | .int => .ok (subVCs ++ [mk "int_overflow" sp (HolTerm.inI64 (.neg aH))])
-        | .float => .ok (subVCs ++ [mk "float_finite" sp (.isFinite (.floatNeg aH))])
-        | .int32 =>
-          let i32Ty := HolTy.adt "Int32" []
-          .ok (subVCs ++ [mk "int_overflow" sp (.app (.const "Int32.negSafe" (.arrow i32Ty .bool)) aH)])
-        | .float32 =>
-          let f32Ty := HolTy.adt "Float32" []
-          .ok (subVCs ++ [mk "float_finite" sp (.app (.const "Float32.isFinite" (.arrow f32Ty .bool)) (.app (.const "Float32.neg" (.arrow f32Ty f32Ty)) aH))])
-        | .vec2 | .vec3 | .vec4 => do
-          let hty <- inferTyToHol 64 tm.subst ty
-          let pfx := match applySubst tm.subst ty with | .vec2 => "Vec2" | .vec3 => "Vec3" | _ => "Vec4"
-          .ok (subVCs ++ [mk "float_finite" sp (.app (.const s!"{pfx}.isFinite" (.arrow hty .bool)) (.app (.const s!"{pfx}.neg" (.arrow hty hty)) aH))])
-        | _ => .error "HOL VC generation: unary `-` on unsupported type"
-      | .not => .ok subVCs
+      let subVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps arg
+      if !opts.emitTrapVcs then .ok subVCs
+      else
+        match op with
+        | .neg => do
+          let aH <- toH arg
+          match applySubst tm.subst ty with
+          | .int => .ok (subVCs ++ [mk "int_overflow" sp (HolTerm.inI64 (.neg aH))])
+          | .float => .ok (subVCs ++ [mk "float_finite" sp (.isFinite (.floatNeg aH))])
+          | .int32 =>
+            let i32Ty := HolTy.adt "Int32" []
+            .ok (subVCs ++ [mk "int_overflow" sp (.app (.const "Int32.negSafe" (.arrow i32Ty .bool)) aH)])
+          | .float32 =>
+            let f32Ty := HolTy.adt "Float32" []
+            .ok (subVCs ++ [mk "float_finite" sp (.app (.const "Float32.isFinite" (.arrow f32Ty .bool)) (.app (.const "Float32.neg" (.arrow f32Ty f32Ty)) aH))])
+          | .vec2 | .vec3 | .vec4 => do
+            let hty <- inferTyToHol 64 tm.subst ty
+            let pfx := match applySubst tm.subst ty with | .vec2 => "Vec2" | .vec3 => "Vec3" | _ => "Vec4"
+            .ok (subVCs ++ [mk "float_finite" sp (.app (.const s!"{pfx}.isFinite" (.arrow hty .bool)) (.app (.const s!"{pfx}.neg" (.arrow hty hty)) aH))])
+          | _ => .error "HOL VC generation: unary `-` on unsupported type"
+        | .not => .ok subVCs
     | .binary .and l r _ _ _ => do
-      let lVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps l
+      let lVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps l
       let lH <- toH l
-      let rVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders (pathHyps ++ [lH]) r
+      let rVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders (pathHyps ++ [lH]) r
       .ok (lVCs ++ rVCs)
     | .binary .or l r _ _ _ => do
-      let lVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps l
+      let lVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps l
       let lH <- toH l
-      let rVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders (pathHyps ++ [.not lH]) r
+      let rVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders (pathHyps ++ [.not lH]) r
       .ok (lVCs ++ rVCs)
     | .binary op l r opTy _ sp => do
-      let lVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps l
-      let rVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps r
-      let lH <- toH l
-      let rH <- toH r
-      let resolvedOpTy := applySubst tm.subst opTy
-      let here <-
-        match op with
-        | .eq | .neq | .lt | .le | .gt | .ge | .and | .or => .ok []
-        | .pipe => .error "HOL VC generation: unexpected undesugared `|>` operator"
-        | .add =>
-          match resolvedOpTy with
-          | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.add lH rH))]
-          | .float => .ok [mk "float_finite" sp (.isFinite (.floatAdd lH rH))]
-          | .byte => .ok [mk "byte_overflow" sp (.le (.add (.byteToInt lH) (.byteToInt rH)) (.intLit 255))]
-          | other => do
-            let hty <- inferTyToHol 64 tm.subst other
-            let (kind, pfx) := match other with
-              | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
-              | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
-              | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
-              | _ => ("int_overflow", "Num")
-            .ok [mk kind sp (.app (.app (.const s!"{pfx}.addSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
-        | .sub =>
-          match resolvedOpTy with
-          | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.sub lH rH))]
-          | .float => .ok [mk "float_finite" sp (.isFinite (.floatSub lH rH))]
-          | .byte => .ok [mk "byte_overflow" sp (.le (.byteToInt rH) (.byteToInt lH))]
-          | other => do
-            let hty <- inferTyToHol 64 tm.subst other
-            let (kind, pfx) := match other with
-              | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
-              | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
-              | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
-              | _ => ("int_overflow", "Num")
-            .ok [mk kind sp (.app (.app (.const s!"{pfx}.subSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
-        | .mul =>
-          match resolvedOpTy with
-          | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.mul lH rH))]
-          | .float => .ok [mk "float_finite" sp (.isFinite (.floatMul lH rH))]
-          | .byte => .ok [mk "byte_overflow" sp (.le (.mul (.byteToInt lH) (.byteToInt rH)) (.intLit 255))]
-          | other => do
-            let hty <- inferTyToHol 64 tm.subst other
-            let (kind, pfx) := match other with
-              | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
-              | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
-              | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
-              | _ => ("int_overflow", "Num")
-            .ok [mk kind sp (.app (.app (.const s!"{pfx}.mulSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
-        | .div | .mod =>
-          match resolvedOpTy with
-          | .int =>
-            .ok [mk "div_by_zero" sp
-              (.and (.neq rH (.intLit 0))
-                (.not (.and (.eq lH (.intLit i64Min)) (.eq rH (.intLit (-1))))))]
-          | .float =>
-            .ok [mk "float_finite" sp (.and (.neq rH (.floatLit "0.0" 0.0)) (.isFinite (.floatDiv lH rH)))]
-          | .byte =>
-            .ok [mk "div_by_zero" sp (.neq (.byteToInt rH) (.intLit 0))]
-          | other => do
-            let hty <- inferTyToHol 64 tm.subst other
-            let (kind, pfx) := match other with
-              | .int32 => ("div_by_zero", "Int32") | .uint32 => ("div_by_zero", "UInt32")
-              | .uint64 => ("div_by_zero", "UInt64") | .float32 => ("float_finite", "Float32")
-              | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
-              | _ => ("div_by_zero", "Num")
-            .ok [mk kind sp (.app (.app (.const s!"{pfx}.divSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
-      .ok (lVCs ++ rVCs ++ here)
+      let lVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps l
+      let rVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps r
+      if !opts.emitTrapVcs then .ok (lVCs ++ rVCs)
+      else do
+        let lH <- toH l
+        let rH <- toH r
+        let resolvedOpTy := applySubst tm.subst opTy
+        let here <-
+          match op with
+          | .eq | .neq | .lt | .le | .gt | .ge | .and | .or => .ok []
+          | .pipe => .error "HOL VC generation: unexpected undesugared `|>` operator"
+          | .add =>
+            match resolvedOpTy with
+            | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.add lH rH))]
+            | .float => .ok [mk "float_finite" sp (.isFinite (.floatAdd lH rH))]
+            | .byte => .ok [mk "byte_overflow" sp (.le (.add (.byteToInt lH) (.byteToInt rH)) (.intLit 255))]
+            | other => do
+              let hty <- inferTyToHol 64 tm.subst other
+              let (kind, pfx) := match other with
+                | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
+                | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
+                | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
+                | _ => ("int_overflow", "Num")
+              .ok [mk kind sp (.app (.app (.const s!"{pfx}.addSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
+          | .sub =>
+            match resolvedOpTy with
+            | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.sub lH rH))]
+            | .float => .ok [mk "float_finite" sp (.isFinite (.floatSub lH rH))]
+            | .byte => .ok [mk "byte_overflow" sp (.le (.byteToInt rH) (.byteToInt lH))]
+            | other => do
+              let hty <- inferTyToHol 64 tm.subst other
+              let (kind, pfx) := match other with
+                | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
+                | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
+                | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
+                | _ => ("int_overflow", "Num")
+              .ok [mk kind sp (.app (.app (.const s!"{pfx}.subSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
+          | .mul =>
+            match resolvedOpTy with
+            | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.mul lH rH))]
+            | .float => .ok [mk "float_finite" sp (.isFinite (.floatMul lH rH))]
+            | .byte => .ok [mk "byte_overflow" sp (.le (.mul (.byteToInt lH) (.byteToInt rH)) (.intLit 255))]
+            | other => do
+              let hty <- inferTyToHol 64 tm.subst other
+              let (kind, pfx) := match other with
+                | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
+                | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
+                | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
+                | _ => ("int_overflow", "Num")
+              .ok [mk kind sp (.app (.app (.const s!"{pfx}.mulSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
+          | .div | .mod =>
+            match resolvedOpTy with
+            | .int =>
+              .ok [mk "div_by_zero" sp
+                (.and (.neq rH (.intLit 0))
+                  (.not (.and (.eq lH (.intLit i64Min)) (.eq rH (.intLit (-1))))))]
+            | .float =>
+              .ok [mk "float_finite" sp (.and (.neq rH (.floatLit "0.0" 0.0)) (.isFinite (.floatDiv lH rH)))]
+            | .byte =>
+              .ok [mk "div_by_zero" sp (.neq (.byteToInt rH) (.intLit 0))]
+            | other => do
+              let hty <- inferTyToHol 64 tm.subst other
+              let (kind, pfx) := match other with
+                | .int32 => ("div_by_zero", "Int32") | .uint32 => ("div_by_zero", "UInt32")
+                | .uint64 => ("div_by_zero", "UInt64") | .float32 => ("float_finite", "Float32")
+                | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
+                | _ => ("div_by_zero", "Num")
+              .ok [mk kind sp (.app (.app (.const s!"{pfx}.divSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
+        .ok (lVCs ++ rVCs ++ here)
     | .call callee args _ sp => do
       let argVCs <- walkList args
       let argHs <- args.mapM toH
@@ -1316,6 +1337,7 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
             .error s!"HOL VC generation: shell IO builtin `{repr op}` is forbidden in Layer 1 `core`"
           else if args.length != op.arity then
             .error s!"HOL VC generation: arity mismatch calling builtin `{repr op}`"
+          else if !opts.emitTrapVcs then .ok []
           else
             match op, argHs with
             | .assertCond, [condH] =>
@@ -1451,7 +1473,18 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
         | .topRef fnName _ _ _ =>
           match tm.functions.find? (fun f => f.name == fnName) with
           | none =>
-            .error s!"HOL VC generation: calling imported function `{stripCanonPrefix fnName}` without verified cross-module contract is not supported in Layer 1 `core`"
+            match opts.upstreamPreconds.find? (fun (cn, _) => cn == fnName) with
+            | some (_, pc) =>
+              if pc.params.length != argHs.length then
+                .error s!"HOL VC generation: `requires {pc.fnName}` arity mismatch at call site"
+              else do
+                let bindings := (pc.params.map Prod.fst).zip argHs
+                let instPre <- substManyChecked 1024 bindings pc.prop
+                .ok [mk s!"precondition_{pc.fnName}" sp instPre]
+            | none =>
+              if opts.upstreamVerifiedFns.contains fnName then .ok []
+              else
+                .error s!"HOL VC generation: calling imported function `{stripCanonPrefix fnName}` without verified cross-module contract is not supported in Layer 1 `core`"
           | some calleeFn =>
             if args.length != calleeFn.params.length then
               .error s!"HOL VC generation: arity mismatch calling `{calleeFn.displayName}`"
@@ -1468,30 +1501,32 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
                     let instPre <- substManyChecked 1024 bindings pc.prop
                     .ok [mk s!"precondition_{disp}" sp instPre]
               let decVCs <-
-                match callerDecH, calleeFn.decreases with
-                | some mCurr, some calleeDec => do
-                  let calleeParamNames <-
-                    ((List.range calleeFn.params.length).zip calleeFn.params).mapM fun (i, (p, _)) =>
-                      match p with
-                      | .var vn _ _ => .ok vn
-                      | .wild _ _ | .unitLit _ => .ok s!"_p{i}"
-                      | _ => .error s!"HOL VC generation: destructured parameter in `decreases` callee `{disp}` is not supported"
-                  let calleeEnv := calleeParamNames.zip argHs
-                  let mCall <- texprToHol 128 tm calleeEnv (calleeParamNames ++ usedNames) calleeDec
-                  .ok [mk "decreases" sp
-                    (.and (.le (.intLit 0) mCurr)
-                      (.and (.le (.intLit 0) mCall) (.lt mCall mCurr)))]
-                | _, _ => .ok []
+                if !opts.emitDecreasesVcs then .ok []
+                else
+                  match callerDecH, calleeFn.decreases with
+                  | some mCurr, some calleeDec => do
+                    let calleeParamNames <-
+                      ((List.range calleeFn.params.length).zip calleeFn.params).mapM fun (i, (p, _)) =>
+                        match p with
+                        | .var vn _ _ => .ok vn
+                        | .wild _ _ | .unitLit _ => .ok s!"_p{i}"
+                        | _ => .error s!"HOL VC generation: destructured parameter in `decreases` callee `{disp}` is not supported"
+                    let calleeEnv := calleeParamNames.zip argHs
+                    let mCall <- texprToHol 128 tm calleeEnv (calleeParamNames ++ usedNames) calleeDec
+                    .ok [mk "decreases" sp
+                      (.and (.le (.intLit 0) mCurr)
+                        (.and (.le (.intLit 0) mCall) (.lt mCall mCurr)))]
+                  | _, _ => .ok []
               .ok (preVCs ++ decVCs)
         | other =>
-          collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps other
+          collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps other
       .ok (argVCs ++ callVCs)
     | .letIn binds body _ _ => do
       let (bindVCs, finalEnv, finalAll, finalExtra, finalHyps) <-
         binds.foldlM
           (fun (acc : List RawVC × List (String × HolTerm) × List (String × HolTy) × List (String × HolTy) × List HolTerm) b => do
             let (vcsAcc, curEnv, curAll, curExtra, curHyps) := acc
-            let rVCs <- collectExprVCs fuel' tm caller callerDecH preconds curEnv curAll curExtra curHyps b.rhs
+            let rVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds curEnv curAll curExtra curHyps b.rhs
             let rH <- texprToHol 128 tm curEnv (curAll.map Prod.fst) b.rhs
             match b.pat with
             | .var vn _ _ =>
@@ -1516,14 +1551,14 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
                 curHyps ++ paramTypeHypsFor hps ++ [eqHyp])
             | _ => .error "HOL VC generation: unsupported destructuring pattern in `let` binding")
           ([], env, allBinders, extraBinders, pathHyps)
-      let bodyVCs <- collectExprVCs fuel' tm caller callerDecH preconds finalEnv finalAll finalExtra finalHyps body
+      let bodyVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds finalEnv finalAll finalExtra finalHyps body
       .ok (bindVCs ++ bodyVCs)
     | .caseGuards guards _ _ => walkGuards env allBinders extraBinders pathHyps guards
     | .caseOf scrut scrutTy _ arms _ _ => do
       if arms.isEmpty then
         .error "HOL VC generation: empty `case` expression"
       else do
-        let scrutVCs <- collectExprVCs fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps scrut
+        let scrutVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps scrut
         let sH <- toH scrut
         let hScrutTy <- inferTyToHol 64 tm.subst scrutTy
         -- Case 1: Single-arm tuple/record destructuring
@@ -1662,6 +1697,13 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
               ([], [])
           .ok (scrutVCs ++ armVCs)
 
+/-- Default single-module strict Layer 1 `core` VC collector (preserves verified theorems). -/
+def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Option HolTerm)
+    (preconds : List FnPrecond) (env : List (String × HolTerm))
+    (allBinders : List (String × HolTy)) (extraBinders : List (String × HolTy))
+    (pathHyps : List HolTerm) (e : TExpr) : Except String (List RawVC) :=
+  collectExprVCsAux {} fuel tm caller callerDecH preconds env allBinders extraBinders pathHyps e
+
 /-- Translate a top-level function's parameters & body into a closed `HolFnDef`
     (supporting flat var/wild/tuple/record destructuring parameters, fail-closed otherwise).
     If `f` is recursive with `decreases` AND has a `requires` precondition in `preconds`,
@@ -1723,12 +1765,10 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
         else .ok none
       .ok { name := f.displayName, params := hParams, retTy := hRet, body := hBody, precond? := guard? }
 
-/-- Export a typechecked `TModule` to `HolModuleExport` (`HolTheory` + automatic `ProofObligation`s).
-    **Fail-closed:** returns `.error` if any construct cannot be soundly translated or verified.
-    For Layer 1 (`core`), emits all trap-freedom, `decreases` (body + measure), and call-site precondition VCs.
-    For Layer 2 (`pure`), exports definitions soundly with zero mandatory VCs. -/
-def exportModuleToHol (tm : TModule) (preconds : List FnPrecond := []) :
-    Except String HolModuleExport := do
+/-- Export a typechecked `TModule` to `HolModuleExport` under `HolExportOpts` (Stage 8 modular
+    verification & opt-in `[verify] no_traps_in_core`). -/
+def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
+    (opts : HolExportOpts := {}) : Except String HolModuleExport := do
   -- Reject colliding ADT/record display names, constructor names, or local function names (fail-closed!).
   let allTypeDisplayNames := tm.adts.map AdtInfo.displayName ++ tm.records.map RecordInfo.displayName
   let allCtorNames :=
@@ -1801,9 +1841,9 @@ def exportModuleToHol (tm : TModule) (preconds : List FnPrecond := []) :
               | none => .ok (none, [])
               | some decExpr => do
                 let mEntry <- texprToHol 128 tm initEnv (initAll.map Prod.fst) decExpr
-                let dVCs <- collectExprVCs 512 tm f none preconds initEnv initAll initExtra baseHyps decExpr
+                let dVCs <- collectExprVCsAux opts 512 tm f none preconds initEnv initAll initExtra baseHyps decExpr
                 .ok (some mEntry, dVCs)
-            let bodyVCs <- collectExprVCs 512 tm f callerDecH preconds initEnv initAll initExtra baseHyps f.body
+            let bodyVCs <- collectExprVCsAux opts 512 tm f callerDecH preconds initEnv initAll initExtra baseHyps f.body
             let rawVCs := decMeasureVCs ++ bodyVCs
             let numbered <-
               ((List.range rawVCs.length).zip rawVCs).mapM fun (idx, rvc) => do
@@ -1820,6 +1860,57 @@ def exportModuleToHol (tm : TModule) (preconds : List FnPrecond := []) :
         , layer := tm.layer
         , theory := { adts := holAdts, defs := holDefs }
         , obligations := obligations }
+
+/-- Export a typechecked `TModule` to `HolModuleExport` (`HolTheory` + automatic `ProofObligation`s).
+    **Fail-closed:** returns `.error` if any construct cannot be soundly translated or verified.
+    For Layer 1 (`core`), emits all trap-freedom, `decreases` (body + measure), and call-site precondition VCs.
+    For Layer 2 (`format`), exports definitions soundly with zero mandatory VCs. -/
+def exportModuleToHol (tm : TModule) (preconds : List FnPrecond := []) :
+    Except String HolModuleExport :=
+  exportModuleToHolWithOpts tm preconds {}
+
+/-- Strict `requires` boundary check for unverified Layer 2 (`format`) and Layer 3 (`shell`) modules:
+    returns the first forbidden call or first-class reference to an upstream `requires`-guarded
+    `core` function (SPEC.md Section 7). -/
+def findRequiresBoundaryViolation (tm : TModule) (upstreamPreconds : List (String × FnPrecond)) :
+    Option (String × Span) :=
+  if upstreamPreconds.isEmpty then none
+  else
+    let rec walk (fuel : Nat) (e : TExpr) : Option (String × Span) :=
+      match fuel with
+      | 0 => none
+      | fuel' + 1 =>
+        match e with
+        | .topRef fnName _ _ sp =>
+          match upstreamPreconds.find? (fun (cn, _) => cn == fnName) with
+          | some (_, pc) => some (pc.fnName, sp)
+          | none => none
+        | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
+          args.findSome? (walk fuel')
+        | .recordLit _ _ fs _ _ => fs.findSome? (fun (_, v) => walk fuel' v)
+        | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ =>
+          walk fuel' t
+        | .recordUpdate b _ _ us _ _ =>
+          (walk fuel' b).orElse fun _ => us.findSome? (fun (_, v) => walk fuel' v)
+        | .lambda _ body _ _ => walk fuel' body
+        | .call callee args _ _ =>
+          (walk fuel' callee).orElse fun _ => args.findSome? (walk fuel')
+        | .binary _ l r _ _ _ =>
+          (walk fuel' l).orElse fun _ => walk fuel' r
+        | .letIn bs body _ _ =>
+          (bs.findSome? (fun b => walk fuel' b.rhs)).orElse fun _ => walk fuel' body
+        | .caseOf s _ _ arms _ _ =>
+          (walk fuel' s).orElse fun _ =>
+            arms.findSome? fun a =>
+              match a.body with
+              | some b => walk fuel' b
+              | none => a.guards.findSome? fun g =>
+                  (g.cond.bind (walk fuel')).orElse fun _ => walk fuel' g.body
+        | .caseGuards gs _ _ =>
+          gs.findSome? fun g =>
+            (g.cond.bind (walk fuel')).orElse fun _ => walk fuel' g.body
+        | _ => none
+    tm.functions.findSome? (fun f => walk 512 f.body)
 
 /-- Pretty-print a `HolModuleExport` for inspection (`xylem export-hol`). -/
 def HolModuleExport.render (exp : HolModuleExport) : String :=

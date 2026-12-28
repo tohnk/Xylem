@@ -693,10 +693,23 @@ def preludeTypeEnv : TypeEnv :=
       ]
     , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
     }
-  { adts := [ordering, maybe, result], records := [] }
+  let ioError : AdtInfo :=
+    { name := "IoError", displayName := "IoError", isLinear := false
+    , lifetimeParams := [], typeParams := []
+    , ctors :=
+      [ { name := "Eof", tag := 0, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [] }
+      , { name := "InvalidUtf8", tag := 1, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [.int] }
+      , { name := "NotFound", tag := 2, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [] }
+      , { name := "PermissionDenied", tag := 3, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [] }
+      , { name := "OsError", tag := 4, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [.int] }
+      ]
+    , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
+    }
+  { adts := [ordering, maybe, result, ioError], records := [] }
 
 private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
   let ordTy := InferTy.con "Ordering" [] []
+  let ioErrTy := InferTy.con "IoError" [] []
   let maybeByte := InferTy.con "Maybe" [] [.byte]
   let maybeChar := InferTy.con "Maybe" [] [.char]
   let maybeInt := InferTy.con "Maybe" [] [.int]
@@ -704,8 +717,9 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   let maybeU32 := InferTy.con "Maybe" [] [.uint32]
   let maybeU64 := InferTy.con "Maybe" [] [.uint64]
   let resIntStr := InferTy.con "Result" [] [.int, .string]
-  let resIntFile := InferTy.con "Result" [] [.int, .file]
-  let resIntUnit := InferTy.con "Result" [] [.int, .unit]
+  let resIoStr := InferTy.con "Result" [] [ioErrTy, .string]
+  let resIoFile := InferTy.con "Result" [] [ioErrTy, .file]
+  let resIoUnit := InferTy.con "Result" [] [ioErrTy, .unit]
   let mono (t : InferTy) : Scheme := { quantVars := [], linearVars := [], eqVars := [], ty := t }
   match modName, member with
   | "Float", "add" => some (.floatAdd, mono (.fn [.float, .float] .float))
@@ -1060,12 +1074,12 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   -- Layer 3 `shell` linear IO & structured concurrency
   | "Console", "print" => some (.consolePrint, mono (.fn [.console, .borrow "_elid0" .string] .console))
   | "Console", "printInt" => some (.consolePrintInt, mono (.fn [.console, .int] .console))
-  | "Console", "readLine" => some (.consoleReadLine, mono (.fn [.console] (.tuple [.console, resIntStr])))
-  | "File", "openWrite" => some (.fileOpenWrite, mono (.fn [.borrow "_elid0" .string] resIntFile))
-  | "File", "openRead" => some (.fileOpenRead, mono (.fn [.borrow "_elid0" .string] resIntFile))
-  | "File", "write" => some (.fileWrite, mono (.fn [.file, .borrow "_elid0" .string] (.tuple [.file, resIntUnit])))
-  | "File", "readAll" => some (.fileReadAll, mono (.fn [.file] (.tuple [.file, resIntStr])))
-  | "File", "close" => some (.fileClose, mono (.fn [.file] resIntUnit))
+  | "Console", "readLine" => some (.consoleReadLine, mono (.fn [.console] (.tuple [.console, resIoStr])))
+  | "File", "openWrite" => some (.fileOpenWrite, mono (.fn [.borrow "_elid0" .string] resIoFile))
+  | "File", "openRead" => some (.fileOpenRead, mono (.fn [.borrow "_elid0" .string] resIoFile))
+  | "File", "write" => some (.fileWrite, mono (.fn [.file, .borrow "_elid0" .string] (.tuple [.file, resIoUnit])))
+  | "File", "readAll" => some (.fileReadAll, mono (.fn [.file] (.tuple [.file, resIoStr])))
+  | "File", "close" => some (.fileClose, mono (.fn [.file] resIoUnit))
   | "Task", "scope" =>
     some (.taskScope, { quantVars := [0], linearVars := [0], eqVars := []
                       , ty := .fn [.fn [.scope] (.tuple [.scope, .tVar 0])] (.tVar 0) })
@@ -2092,6 +2106,179 @@ private structure ResolveCtx where
   typeLookupWithOrigin : String -> Option (String × Option (String × Option String))
   exposedValOrigin : List (String × String × String) -- `(canonName, modName, exName)` for exposed values
 
+private def astPatNames (fuel : Nat) (p : Pat) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match p with
+    | .var n _ => [n]
+    | .tuple ps _ | .ctor _ ps _ => ps.foldl (fun a sub => a ++ astPatNames fuel' sub) []
+    | .record _ fs _ _ => fs.foldl (fun a (_, sub) => a ++ astPatNames fuel' sub) []
+    | _ => []
+
+/-- Collect variable names referenced in move/value position (excluding `&v`, `copy v`, and `==`/`!=`
+    place operands) so `defer`/`errdefer` disarms when a resource is consumed without rebinding. -/
+private def collectExprMovedVars (fuel : Nat) (e : Expr) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match e with
+    | .var n _ => [n]
+    | .borrow _ _ | .copyExpr _ _ => []
+    | .fieldAccess t _ _ => collectExprMovedVars fuel' t
+    | .recordUpdate b ups _ =>
+      collectExprMovedVars fuel' b ++ ups.foldl (fun acc (_, v) => acc ++ collectExprMovedVars fuel' v) []
+    | .recordLit _ fs _ => fs.foldl (fun acc (_, v) => acc ++ collectExprMovedVars fuel' v) []
+    | .tuple es _ | .arrayLit es _ => es.foldl (fun acc x => acc ++ collectExprMovedVars fuel' x) []
+    | .unary _ a _ => collectExprMovedVars fuel' a
+    | .binary .eq _ _ _ | .binary .neq _ _ _ => []
+    | .binary _ l r _ => collectExprMovedVars fuel' l ++ collectExprMovedVars fuel' r
+    | .app f a _ => collectExprMovedVars fuel' f ++ collectExprMovedVars fuel' a
+    | .lambda ps b _ =>
+      let bound := ps.foldl (fun acc p => acc ++ astPatNames 64 p) []
+      (collectExprMovedVars fuel' b).filter (fun v => !bound.contains v)
+    | .letIn bs b _ =>
+      let (vs, bound) := bs.foldl (fun (accV, accB) lb =>
+        let rvs := (collectExprMovedVars fuel' lb.rhs).filter (fun v => !accB.contains v)
+        (accV ++ rvs, accB ++ astPatNames 64 lb.pat)) ([], [])
+      vs ++ (collectExprMovedVars fuel' b).filter (fun v => !bound.contains v)
+    | .caseOf s arms _ =>
+      collectExprMovedVars fuel' s ++ arms.foldl (fun acc arm =>
+        let bound := astPatNames 64 arm.pat
+        let bvs := match arm.body with
+          | some eb => collectExprMovedVars fuel' eb
+          | none => arm.guards.foldl (fun ga (g : GuardBranch) =>
+              ga ++ (match g.cond with | some c => collectExprMovedVars fuel' c | none => []) ++ collectExprMovedVars fuel' g.body) []
+        acc ++ bvs.filter (fun v => !bound.contains v)) []
+    | .caseGuards gs _ =>
+      gs.foldl (fun acc (g : GuardBranch) =>
+        acc ++ (match g.cond with | some c => collectExprMovedVars fuel' c | none => []) ++ collectExprMovedVars fuel' g.body) []
+    | _ => []
+
+mutual
+private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
+    (locals : List LocalBinding) (added : List LocalBinding)
+    (activeDefers : List (Expr × Bool × List String × Span))
+    (remBinds : List LetBind) (body : Expr) (sp : Span) (st : TCState) :
+    Except TypeError ((TExpr × InferTy) × TCState) := do
+  match fuel with
+  | 0 => throw { span := sp, message := "internal typechecker recursion limit exceeded" }
+  | fuel' + 1 =>
+    let disarmDefers (defers : List (Expr × Bool × List String × Span))
+        (consumed : List String) (rebound : List String) : List (Expr × Bool × List String × Span) :=
+      defers.filter fun (_, _, tracked, _) =>
+        !tracked.any (fun v => consumed.contains v && !rebound.contains v)
+    let emitDeferBinds (defers : List (Expr × Bool × List String × Span))
+        (curLocals : List LocalBinding) (curSt : TCState) :
+        Except TypeError (List TLetBind × TCState) := do
+      let mut out : List TLetBind := []
+      let mut stAcc := curSt
+      for (cleanExpr, _, _, cleanSp) in defers do
+        let ((tclean, cleanTy), stN) <- inferExpr fuel' ctx curLocals cleanExpr stAcc
+        stAcc := { stN with affineChecks := { ty := cleanTy, span := cleanSp } :: stN.affineChecks }
+        out := out ++ [{ pat := .wild cleanTy cleanSp, patTy := cleanTy, rhs := tclean }]
+      return (out, stAcc)
+    match remBinds with
+    | [] =>
+      let ((tbody, bodyTy), st1) <- inferExpr fuel' ctx locals body st
+      let normalDefers := activeDefers.filter (fun (_, isErr, _, _) => !isErr)
+      if normalDefers.isEmpty then
+        checkUnused added st1
+        return ((tbody, bodyTy), st1)
+      else
+        let (cleanBinds, st2) <- emitDeferBinds normalDefers locals st1
+        checkUnused added st2
+        let resVar := s!"deferRes${sp.startPos.offset}_{st2.nextVar}"
+        let st3 := { st2 with nextVar := st2.nextVar + 1 }
+        let resBind : TLetBind := { pat := .var resVar bodyTy sp, patTy := bodyTy, rhs := tbody }
+        return ((.letIn (resBind :: cleanBinds) (.localVar resVar bodyTy sp) bodyTy sp, bodyTy), st3)
+    | b :: rest =>
+      match b.kind with
+      | .deferStmt | .errdeferStmt =>
+        if ctx.curLayer != .shell then
+          let kw := if b.kind == .errdeferStmt then "errdefer" else "defer"
+          throw { span := b.span, message := s!"`{kw}` is only permitted in Layer 3 `shell` modules" }
+        -- Validate cleanup expression & non-linear return type up front even if no later `try` fires.
+        let ((_, cleanTy), st1) <- inferExpr fuel' ctx locals b.rhs st
+        let st2 := { st1 with affineChecks := { ty := cleanTy, span := b.span } :: st1.affineChecks }
+        let tracked := (collectExprMovedVars 128 b.rhs).filter (fun n => locals.any (fun lb => lb.name == n))
+        let nextDefers := (b.rhs, b.kind == .errdeferStmt, tracked, b.span) :: activeDefers
+        inferLetSeq fuel' ctx locals added nextDefers rest body sp st2
+      | .normal =>
+        let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx locals b.rhs st
+        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
+        checkDuplicatePatVars patBinds
+        let consumed := collectExprMovedVars 128 b.rhs
+        let rebound := patBinds.map (·.name)
+        let nextDefers := disarmDefers activeDefers consumed rebound
+        let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) nextDefers rest body sp st2
+        return ((.letIn [{ pat := tpat, patTy := rhsTy, rhs := trhs }] trest restTy sp, restTy), st3)
+      | .tryBind =>
+        let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx locals b.rhs st
+        let consumed := collectExprMovedVars 128 b.rhs
+        let nextDefers := disarmDefers activeDefers consumed []
+        match applySubst st1.subst rhsTy with
+        | .con "Result" [] [errTy, okTy] =>
+          let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat okTy st1
+          checkDuplicatePatVars patBinds
+          let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) nextDefers rest body sp st2
+          match applySubst st3.subst restTy with
+          | .con "Maybe" _ _ =>
+            throw { span := b.span, message := "cannot use `try` on `Result` inside an expression returning `Maybe` (convert explicitly instead of mixing `Result` and `Maybe`)" }
+          | _ => pure ()
+          let (finalOkTy, st4) := freshTyVar st3
+          let resFullTy := InferTy.con "Result" [] [errTy, finalOkTy]
+          let sUnif <-
+            match unify st4.rigidVars b.span resFullTy restTy st4.subst with
+            | .ok s => pure s
+            | .error ue =>
+              throw { span := b.span, message := s!"`try` on `Result` requires enclosing `let` to return `Result` with matching error type: {ue.message}" }
+          let st5 := { st4 with subst := sUnif }
+          let (errCleanBinds, st6) <- emitDeferBinds nextDefers locals st5
+          let errVar := s!"tryErr${b.span.startPos.offset}_{st6.nextVar}"
+          let st7 := { st6 with nextVar := st6.nextVar + 1 }
+          let errVal : TExpr := .ctorVal "Err" "Result" [errTy, finalOkTy] [.localVar errVar errTy b.span] resFullTy b.span
+          let errBody : TExpr :=
+            if errCleanBinds.isEmpty then errVal
+            else .letIn errCleanBinds errVal resFullTy b.span
+          let okArm : TCaseArm :=
+            { pat := .ctor "Ok" "Result" [errTy, okTy] [tpat] rhsTy b.span
+            , guards := [], body := some trest }
+          let errArm : TCaseArm :=
+            { pat := .ctor "Err" "Result" [errTy, okTy] [.var errVar errTy b.span] rhsTy b.span
+            , guards := [], body := some errBody }
+          return ((.caseOf trhs rhsTy false [okArm, errArm] resFullTy sp, resFullTy), st7)
+        | .con "Maybe" [] [okTy] =>
+          let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat okTy st1
+          checkDuplicatePatVars patBinds
+          let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) nextDefers rest body sp st2
+          match applySubst st3.subst restTy with
+          | .con "Result" _ _ =>
+            throw { span := b.span, message := "cannot use `try` on `Maybe` inside an expression returning `Result` (convert explicitly instead of mixing `Maybe` and `Result`)" }
+          | _ => pure ()
+          let (finalOkTy, st4) := freshTyVar st3
+          let mbFullTy := InferTy.con "Maybe" [] [finalOkTy]
+          let sUnif <-
+            match unify st4.rigidVars b.span mbFullTy restTy st4.subst with
+            | .ok s => pure s
+            | .error ue =>
+              throw { span := b.span, message := s!"`try` on `Maybe` requires enclosing `let` to return `Maybe`: {ue.message}" }
+          let st5 := { st4 with subst := sUnif }
+          let (errCleanBinds, st6) <- emitDeferBinds nextDefers locals st5
+          let nothVal : TExpr := .ctorVal "Nothing" "Maybe" [finalOkTy] [] mbFullTy b.span
+          let nothBody : TExpr :=
+            if errCleanBinds.isEmpty then nothVal
+            else .letIn errCleanBinds nothVal mbFullTy b.span
+          let justArm : TCaseArm :=
+            { pat := .ctor "Just" "Maybe" [okTy] [tpat] rhsTy b.span
+            , guards := [], body := some trest }
+          let nothArm : TCaseArm :=
+            { pat := .ctor "Nothing" "Maybe" [okTy] [] rhsTy b.span
+            , guards := [], body := some nothBody }
+          return ((.caseOf trhs rhsTy false [justArm, nothArm] mbFullTy sp, mbFullTy), st6)
+        | other =>
+          throw { span := b.span, message := s!"`try` requires a `Result` or `Maybe` expression, got `{other.render}`" }
+
 private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
     (locals : List LocalBinding) (e : Expr) (st : TCState) :
     Except TypeError ((TExpr × InferTy) × TCState) := do
@@ -2185,7 +2372,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
               match ctx.typeLookupWithOrigin modName with
               | some res => some res
               | none =>
-                if ["Ordering", "Maybe", "Result"].contains modName then some (modName, none) else none
+                if ["Ordering", "Maybe", "Result", "IoError"].contains modName then some (modName, none) else none
             match canonAndOrig? with
             | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
             | some (canonT, orig?) =>
@@ -2545,21 +2732,24 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       | .pipe =>
         throw { span := sp, message := "internal error: `|>` was not desugared before typechecking" }
     | .letIn binds body sp =>
-      let mut curLocals := locals
-      let mut added : List LocalBinding := []
-      let mut tbinds : List TLetBind := []
-      let mut curSt := st
-      for b in binds do
-        let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx curLocals b.rhs curSt
-        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
-        checkDuplicatePatVars patBinds
-        curLocals := patBinds ++ curLocals
-        added := patBinds ++ added
-        tbinds := tbinds ++ [{ pat := tpat, patTy := rhsTy, rhs := trhs }]
-        curSt := st2
-      let ((tbody, bodyTy), st2) <- inferExpr fuel' ctx curLocals body curSt
-      checkUnused added st2
-      return ((.letIn tbinds tbody bodyTy sp, bodyTy), st2)
+      if binds.all (fun b => b.kind == .normal) then
+        let mut curLocals := locals
+        let mut added : List LocalBinding := []
+        let mut tbinds : List TLetBind := []
+        let mut curSt := st
+        for b in binds do
+          let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx curLocals b.rhs curSt
+          let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
+          checkDuplicatePatVars patBinds
+          curLocals := patBinds ++ curLocals
+          added := patBinds ++ added
+          tbinds := tbinds ++ [{ pat := tpat, patTy := rhsTy, rhs := trhs }]
+          curSt := st2
+        let ((tbody, bodyTy), st2) <- inferExpr fuel' ctx curLocals body curSt
+        checkUnused added st2
+        return ((.letIn tbinds tbody bodyTy sp, bodyTy), st2)
+      else
+        inferLetSeq fuel' ctx locals [] [] binds body sp st
     | .caseGuards guards sp =>
       checkGuardExhaustiveness guards sp
       let (resTy, st0) := freshTyVar st
@@ -2634,6 +2824,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         | .depthExceeded msg =>
           throw { span := sp, message := msg }
       return ((.caseOf tscrut scrutTy viaBorrow tarms resTy sp, resTy), curSt)
+end
 
 private def formatHoleError (h : HoleRecord) (s : Subst) : TypeError :=
   let lblStr := match h.label with
@@ -3450,7 +3641,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Par", "Task", "Channel", "Oneshot", "ReqChannel",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result"]
+     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result", "IoError"]
   let mut seenExposedOpenCtors : List String := []
   for imp in m.imports do
     let isStdExtension := imp.moduleName == "Std.Array" && imp.aliasName == "Array"
@@ -3534,7 +3725,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result"]
+     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result", "IoError"]
   let mut localTypeMap : List (String × String) := []
   let mut tenv : TypeEnv := { adts := preludeTypeEnv.adts ++ importedAdts, records := importedRecs }
 

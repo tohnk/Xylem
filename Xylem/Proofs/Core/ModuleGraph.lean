@@ -82,7 +82,7 @@ theorem checkLayerConstructs_partial_only_shell {file : String} {m : Module} {f 
   have hdecl := checkLayerConstructs_decls_ok h (.fn f) hf
   unfold checkDeclForLayer at hdecl
   cases hlay : m.layer with
-  | core | pure | ffi =>
+  | core | format | ffi =>
     simp [hlay, hpart, Layer.allowsLinearIoAndPartial] at hdecl
   | shell =>
     simp [hlay, hpart, Layer.allowsLinearIoAndPartial] at hdecl
@@ -97,7 +97,7 @@ theorem checkLayerConstructs_foreign_only_ffi {file : String} {m : Module} {fd :
   unfold checkDeclForLayer at hdecl
   cases hlay : m.layer with
   | ffi => rfl
-  | core | pure | shell =>
+  | core | format | shell =>
     simp [hlay, Layer.allowsForeign] at hdecl
 
 theorem checkNoDupAndConstructs_constructs {seen : List String} {mods : List (String × Module)}

@@ -13,7 +13,7 @@ Adds string literals `"..."`, `[` `]`, `&` borrow, `'a` lifetime, `copy`,
 inductive TokKind where
   -- Keywords
   | kwCore
-  | kwPure
+  | kwFormat
   | kwShell
   | kwFfi
   | kwModule
@@ -31,6 +31,9 @@ inductive TokKind where
   | kwForall
   | kwLet
   | kwIn
+  | kwTry
+  | kwDefer
+  | kwErrdefer
   | kwCase
   | kwOf
   | kwOtherwise
@@ -91,7 +94,7 @@ inductive TokKind where
 
 def TokKind.describe : TokKind -> String
   | .kwCore => "`core`"
-  | .kwPure => "`pure`"
+  | .kwFormat => "`format`"
   | .kwShell => "`shell`"
   | .kwFfi => "`ffi`"
   | .kwModule => "`module`"
@@ -109,6 +112,9 @@ def TokKind.describe : TokKind -> String
   | .kwForall => "`forall`"
   | .kwLet => "`let`"
   | .kwIn => "`in`"
+  | .kwTry => "`try`"
+  | .kwDefer => "`defer`"
+  | .kwErrdefer => "`errdefer`"
   | .kwCase => "`case`"
   | .kwOf => "`of`"
   | .kwOtherwise => "`otherwise`"
@@ -487,7 +493,7 @@ private def parseStringLit (p0 : Pos) : List Char -> Pos -> List Char ->
 private def keywordOrLower (s : String) : TokKind :=
   match s with
   | "core" => .kwCore
-  | "pure" => .kwPure
+  | "format" => .kwFormat
   | "shell" => .kwShell
   | "ffi" => .kwFfi
   | "module" => .kwModule
@@ -505,6 +511,9 @@ private def keywordOrLower (s : String) : TokKind :=
   | "forall" => .kwForall
   | "let" => .kwLet
   | "in" => .kwIn
+  | "try" => .kwTry
+  | "defer" => .kwDefer
+  | "errdefer" => .kwErrdefer
   | "case" => .kwCase
   | "of" => .kwOf
   | "otherwise" => .kwOtherwise

@@ -21,7 +21,7 @@ theorem Layer.only_shell_imports_ffi (src : Layer) :
 theorem Layer.core_is_trap_free : Layer.allowsRuntimeTraps .core = false := rfl
 
 theorem Layer.pure_layers_forbid_foreign (l : Layer)
-    (h : l = .core ∨ l = .pure) : Layer.allowsForeign l = false := by
+    (h : l = .core ∨ l = .format) : Layer.allowsForeign l = false := by
   rcases h with rfl | rfl <;> rfl
 
 instance : LawfulBEq Layer where

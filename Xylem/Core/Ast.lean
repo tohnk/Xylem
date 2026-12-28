@@ -68,6 +68,13 @@ inductive Pat where
   | record (typeName : String) (fields : List (String × Pat)) (hasRest : Bool) (span : Span)
   deriving Repr, BEq
 
+inductive LetBindKind where
+  | normal
+  | tryBind
+  | deferStmt
+  | errdeferStmt
+  deriving Repr, BEq
+
 mutual
   inductive Expr where
     | intLit (val : Int) (span : Span)
@@ -105,6 +112,7 @@ mutual
   structure LetBind where
     pat : Pat
     rhs : Expr
+    kind : LetBindKind := .normal
     span : Span
     deriving Repr, BEq
 

@@ -2117,26 +2117,27 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     match args with | [c, n] => return (.binary .consolePrintInt c n .console, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Console.printInt" }
   | .consoleReadLine =>
-    match args with | [c] => return (.unary .consoleReadLine c retTy, curSt)
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .string]) curSt false
+    match args with | [c] => return (.unary .consoleReadLine c retTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Console.readLine" }
   | .fileOpenWrite =>
-    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .file]) curSt false
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .file]) curSt false
     match args with | [p] => return (.unary .fileOpenWrite p resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.openWrite" }
   | .fileOpenRead =>
-    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .file]) curSt false
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .file]) curSt false
     match args with | [p] => return (.unary .fileOpenRead p resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.openRead" }
   | .fileWrite =>
-    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .unit]) curSt false
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
     match args with | [f, s] => return (.binary .fileWrite f s retTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.write" }
   | .fileReadAll =>
-    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .string]) curSt false
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .string]) curSt false
     match args with | [f] => return (.unary .fileReadAll f retTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.readAll" }
   | .fileClose =>
-    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .unit]) curSt false
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
     match args with | [f] => return (.unary .fileClose f resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.close" }
   | .taskScope =>

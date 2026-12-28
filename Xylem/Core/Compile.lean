@@ -182,9 +182,10 @@ private def extractProofHeaderName (proofSrc : String) : Option String :=
   | "proof" :: modName :: _ => some modName
   | _ => none
 
-/-- Full Layer 1 (`core`) / optional Layer 2 (`pure`) formal verification pipeline:
+/-- Full Layer 1 (`core`) / optional Layer 2 (`format`) single-module formal verification pipeline:
     parse → 4-layer DAG → typecheck → ownership → totality → LCF HOL / Isar proof check. -/
-def verifyModulesWithProof (sources : List (String × String)) (proofFile : String) (proofSrc : String) :
+def verifyModulesWithProof (sources : List (String × String)) (proofFile : String) (proofSrc : String)
+    (noTrapsInCore : Bool := true) :
     Except String VerifiedModuleReport := do
   let orderedTMods <-
     match typeCheckModules sources with
@@ -205,8 +206,51 @@ def verifyModulesWithProof (sources : List (String × String)) (proofFile : Stri
       match orderedTMods.getLast? with
       | some tm => .ok tm
       | none => .error "no modules to verify"
-  match verifyModuleWithProof targetMod proofFile proofSrc with
+  match verifyModuleWithProof targetMod proofFile proofSrc noTrapsInCore with
   | .ok rep => .ok rep
   | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
+
+/-- Bottom-up multi-module project verification across the full topological DAG (Stage 8, SPEC.md Section 7):
+    - `proofs` maps each `.xy` source file path (or module name via header) to `(proofFilePath, proofSrc)`.
+    - Verifies every module in topological order, threading `VerifiedInterface`s bottom-up.
+    - Respects `noTrapsInCore` (`false`: zero auto trap VCs; `true`: exhaustive `core` trap VCs with
+      automatic LCF kernel proving of routine obligations, failing on unproven trap sites).
+    - Enforces strict `requires` boundaries on unverified `format`/`shell` callers.
+    - Auto-resolved `Std.*` stdlib modules without a `.hol` file export their verified interfaces
+      without blocking user projects' `no_traps_in_core = true` builds. -/
+def verifyProjectModules (sources : List (String × String))
+    (proofs : List (String × String × String)) -- `(xyFilePath, proofFilePath, proofSrc)`
+    (noTrapsInCore : Bool := false)
+    (explicitFiles : List String := []) :
+    Except String (List VerifiedModuleReport) := do
+  let orderedTMods <-
+    match typeCheckModules sources with
+    | .ok tms => .ok tms
+    | .error e =>
+      .error s!"{e.file}:{e.span.startPos.line}:{e.span.startPos.col}: error: {e.message}"
+  let (reports, _) <-
+    orderedTMods.foldlM
+      (fun (acc : List VerifiedModuleReport × List VerifiedInterface) tm => do
+        let (reps, ifaces) := acc
+        let matchedProof? :=
+          match proofs.find? (fun (xyFp, _, _) => xyFp == tm.file) with
+          | some (_, pf, psrc) => some (pf, psrc)
+          | none =>
+            proofs.findSome? fun (_, pf, psrc) =>
+              match extractProofHeaderName psrc with
+              | some hdr => if hdr == tm.name then some (pf, psrc) else none
+              | none => none
+        let isAutoStd :=
+          tm.name.startsWith "Std." && matchedProof?.isNone && !explicitFiles.contains tm.file
+        let modNoTraps := if isAutoStd then false else noTrapsInCore
+        let (pf?, psrc?) :=
+          match matchedProof? with
+          | some (pf, ps) => (some pf, some ps)
+          | none => (none, none)
+        match verifyModuleWithInterface tm pf? psrc? modNoTraps ifaces noTrapsInCore modNoTraps with
+        | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
+        | .ok (rep, iface) => .ok (reps ++ [rep], ifaces ++ [iface]))
+      ([], [])
+  return reports
 
 end Xylem.Core

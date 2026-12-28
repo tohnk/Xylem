@@ -70,7 +70,7 @@ theorem collectExprVCs_rejects_shell_builtin (fuel : Nat) (tm : TModule) (caller
     ∃ msg,
       collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.builtinRef op ts ty sp) = .error msg := by
-  simp [collectExprVCs, hShell]
+  simp [collectExprVCs, collectExprVCsAux, hShell]
 
 /-- First-class reference to ANY trapping builtin (`Int.quot`, `Array.get`, `Byte.add`, etc.)
     is ALWAYS rejected by `collectExprVCs` (prevents `HOL-0-2`). -/
@@ -82,7 +82,7 @@ theorem collectExprVCs_rejects_first_class_trapping_builtin (fuel : Nat) (tm : T
     ∃ msg,
       collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.builtinRef op ts ty sp) = .error msg := by
-  cases hShell : op.requiresShellLayer <;> simp [collectExprVCs, hShell, hTrap]
+  cases hShell : op.requiresShellLayer <;> simp [collectExprVCs, collectExprVCsAux, hShell, hTrap]
 
 /-- First-class reference to ANY local function carrying a `requires` precondition
     is ALWAYS rejected by `collectExprVCs` (prevents `HOL-0-4`). -/
@@ -95,7 +95,7 @@ theorem collectExprVCs_rejects_first_class_requires_fn (fuel : Nat) (tm : TModul
     ∃ msg,
       collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.topRef fnName ts ty sp) = .error msg := by
-  simp [collectExprVCs, hFind, hPre]
+  simp [collectExprVCs, collectExprVCsAux, hFind, hPre]
 
 /-- First-class reference to ANY local function carrying a `decreases` measure
     is ALWAYS rejected by `collectExprVCs`. -/
@@ -109,7 +109,7 @@ theorem collectExprVCs_rejects_first_class_decreases_fn (fuel : Nat) (tm : TModu
       collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.topRef fnName ts ty sp) = .error msg := by
   cases hPre : preconds.any (fun p => p.fnName == f.displayName) <;>
-    simp [collectExprVCs, hFind, hPre, hDec]
+    simp [collectExprVCs, collectExprVCsAux, hFind, hPre, hDec]
 
 /-- First-class reference to any external/imported function is ALWAYS rejected in Layer 1. -/
 theorem collectExprVCs_rejects_imported_first_class_fn (fuel : Nat) (tm : TModule)
@@ -120,7 +120,7 @@ theorem collectExprVCs_rejects_imported_first_class_fn (fuel : Nat) (tm : TModul
     ∃ msg,
       collectExprVCs (fuel + 1) tm caller callerDecH preconds env allBinders extraBinders pathHyps
         (.topRef fnName ts ty sp) = .error msg := by
-  simp [collectExprVCs, hNone]
+  simp [collectExprVCs, collectExprVCsAux, hNone]
 
 /-! ### 3. Binder Shadowing & Well-Typedness of `HolTerm.inByte` -/
 
@@ -238,7 +238,7 @@ private theorem foldlM_except_all {α β ε : Type}
 theorem exportModuleToHol_obligations_closed (tm : TModule) (preconds : List FnPrecond)
     (exp : HolModuleExport) (hOk : exportModuleToHol tm preconds = .ok exp) :
     ∀ vc ∈ exp.obligations, freeVarNamesChecked 1024 vc.goal = .ok [] := by
-  unfold exportModuleToHol at hOk
+  unfold exportModuleToHol exportModuleToHolWithOpts at hOk
   simp only [bind, Except.bind] at hOk
   split at hOk
   · cases hOk
@@ -303,12 +303,12 @@ theorem exportModuleToHol_obligations_closed (tm : TModule) (preconds : List FnP
                     · exact hAcc vc hLeft
                     · exact hNumClosed vc hRight
 
-/-- Layer 2 (`pure`) modules export with zero mandatory obligations. -/
+/-- Layer 2 (`format`) modules export with zero mandatory obligations. -/
 theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : List FnPrecond)
     (exp : HolModuleExport) (hLayer : tm.layer ≠ .core)
     (hOk : exportModuleToHol tm preconds = .ok exp) :
     exp.obligations = [] := by
-  unfold exportModuleToHol at hOk
+  unfold exportModuleToHol exportModuleToHolWithOpts at hOk
   have hNe : (tm.layer != .core) = true := by
     cases h : tm.layer
     · exact absurd h hLayer

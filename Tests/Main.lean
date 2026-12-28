@@ -29,9 +29,9 @@ private def testUnitCore : IO Unit := do
   expect "span merge start" (merged.startPos == p1)
   expect "span merge end" (merged.endPos == p2)
   expect "core imports core" (Layer.canImport .core .core)
-  expect "core forbids pure" (!(Layer.canImport .core .pure))
-  expect "pure imports core" (Layer.canImport .pure .core)
-  expect "pure forbids shell" (!(Layer.canImport .pure .shell))
+  expect "core forbids format" (!(Layer.canImport .core .format))
+  expect "format imports core" (Layer.canImport .format .core)
+  expect "format forbids shell" (!(Layer.canImport .format .shell))
   expect "shell imports ffi" (Layer.canImport .shell .ffi)
   expect "ffi forbids core" (!(Layer.canImport .ffi .core))
   expect "ffi forbids ffi" (!(Layer.canImport .ffi .ffi))
@@ -504,7 +504,7 @@ private def testZeroCostRepresentations : IO Unit := do
 
   -- 3b. Stage 5: Bit-packed handle LLVM layouts (8B ArenaId/GcId/CompactSlotId, 16B SlotId)
   let srcHandles :=
-    "pure module HandleLayout exposing (idA, idG, idS, idC)\n\n" ++
+    "format module HandleLayout exposing (idA, idG, idS, idC)\n\n" ++
     "idA : ArenaId Int -> ArenaId Int\nidA h = h\n" ++
     "idG : GcId Int -> GcId Int\nidG h = h\n" ++
     "idS : SlotId Int -> SlotId Int\nidS h = h\n" ++
@@ -528,7 +528,7 @@ private def testZeroCostRepresentations : IO Unit := do
 
   -- 3c. Stage 5: Deterministic slot retirement on generation overflow (Eval unit test)
   let dummyProg : CoreProgram :=
-    { layer := .pure, moduleName := "Retire", exports := [], adts := [], records := []
+    { layer := .format, moduleName := "Retire", exports := [], adts := [], records := []
     , foreigns := [], functions := [], closures := [] }
   let dummyStep : ValEnv -> CoreExpr -> EvalResult := fun _ _ => .internalError "unused"
   let smMax := Val.slotMap 1 [(Int.ofNat u32Max, some (.int 99))] [] 1
@@ -594,7 +594,7 @@ private def testZeroCostRepresentations : IO Unit := do
 
   -- 5. Deep S1 Batch S1-3 IR invariants (`C4-S1-1`, `C2-S1-2`, `C2-S1-5`)
   let srcBorrowMangle :=
-    "pure module BorrowMangle exposing (main)\n\n" ++
+    "format module BorrowMangle exposing (main)\n\n" ++
     "useBoth : &String -> Int\n" ++
     "useBoth r =\n" ++
     "  let p1 = (1, \"owned\")\n" ++
@@ -768,19 +768,19 @@ private def testZeroCostRepresentations : IO Unit := do
 private def testRejections : IO Unit := do
   -- === Milestone 1 rejections ===
   assertReject "tab_rejected"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n\t1\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n\t1\n"
     "tab characters are not allowed"
 
   assertReject "int_lit_overflow"
-    "pure module M exposing (main)\n\nmain : Int\nmain = 9223372036854775808\n"
+    "format module M exposing (main)\n\nmain : Int\nmain = 9223372036854775808\n"
     "exceeds signed 64-bit range"
 
   assertReject "non_assoc_eq"
-    "pure module M exposing (main)\n\nmain : Bool\nmain = 1 == 1 == True\n"
+    "format module M exposing (main)\n\nmain : Bool\nmain = 1 == 1 == True\n"
     "non-associative"
 
   assertReject "non_assoc_lt"
-    "pure module M exposing (main)\n\nmain : Bool\nmain = 1 < 2 < 3\n"
+    "format module M exposing (main)\n\nmain : Bool\nmain = 1 < 2 < 3\n"
     "non-associative"
 
   assertReject "unannot_2_borrow_return_requires_sig"
@@ -792,43 +792,43 @@ private def testRejections : IO Unit := do
     "higher-ranked borrow lifetime"
 
   assertReject "unused_let"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let x = 1\n  in 2\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let x = 1\n  in 2\n"
     "unused binding `x`"
 
   assertReject "unused_param"
-    "pure module M exposing (main)\n\nf : Int -> Int\nf x = 42\n\nmain : Int\nmain = f 1\n"
+    "format module M exposing (main)\n\nf : Int -> Int\nf x = 42\n\nmain : Int\nmain = f 1\n"
     "unused binding `x`"
 
   assertReject "refutable_let_bool"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let True = True\n  in 1\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let True = True\n  in 1\n"
     "refutable boolean pattern"
 
   assertReject "refutable_param_int"
-    "pure module M exposing (main)\n\nf : Int -> Int\nf 0 = 1\n\nmain : Int\nmain = f 0\n"
+    "format module M exposing (main)\n\nf : Int -> Int\nf 0 = 1\n\nmain : Int\nmain = f 0\n"
     "refutable integer pattern"
 
   assertReject "non_exhaustive_bool"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  case True of\n    True -> 1\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  case True of\n    True -> 1\n"
     "missing pattern `False`"
 
   assertReject "non_exhaustive_int"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  case 1 of\n    0 -> 10\n    1 -> 20\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  case 1 of\n    0 -> 10\n    1 -> 20\n"
     "missing pattern `_`"
 
   assertReject "guard_missing_otherwise"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  case\n    | 1 < 2 -> 10\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  case\n    | 1 < 2 -> 10\n"
     "final branch must be `| otherwise -> ...`"
 
   assertReject "guard_early_otherwise"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  case\n    | otherwise -> 10\n    | 1 < 2 -> 20\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  case\n    | otherwise -> 10\n    | 1 < 2 -> 20\n"
     "`otherwise` must be the final guard branch"
 
   assertReject "no_partial_application"
-    "pure module M exposing (main)\n\nadd : Int -> Int -> Int\nadd a b = a + b\n\nmain : Int\nmain = add 1\n"
+    "format module M exposing (main)\n\nadd : Int -> Int -> Int\nadd a b = a + b\n\nmain : Int\nmain = add 1\n"
     "no implicit partial application"
 
   assertReject "typed_hole_reports_type"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let n = 7\n  in n + _?gap\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let n = 7\n  in n + _?gap\n"
     "expected type: Int"
 
   assertReject "ffi_rejects_fn"
@@ -836,7 +836,7 @@ private def testRejections : IO Unit := do
     "may only contain `foreign`"
 
   assertReject "type_mismatch"
-    "pure module M exposing (main)\n\nmain : Int\nmain = True + 1\n"
+    "format module M exposing (main)\n\nmain : Int\nmain = True + 1\n"
     "type mismatch"
 
   -- === Milestone 2 rejections ===
@@ -853,11 +853,11 @@ private def testRejections : IO Unit := do
     "unreachable / redundant"
 
   assertReject "refutable_adt_let"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let Just x = Just 1\n  in x\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let Just x = Just 1\n  in x\n"
     "refutable constructor pattern `Just`"
 
   assertReject "refutable_adt_lambda"
-    "pure module M exposing (main)\n\napply : (Maybe Int -> Int) -> Maybe Int -> Int\napply f x = f x\n\nmain : Int\nmain = apply (\\(Just n) -> n) (Just 5)\n"
+    "format module M exposing (main)\n\napply : (Maybe Int -> Int) -> Maybe Int -> Int\napply f x = f x\n\nmain : Int\nmain = apply (\\(Just n) -> n) (Just 5)\n"
     "refutable constructor pattern `Just`"
 
   assertReject "eq_without_deriving"
@@ -865,7 +865,7 @@ private def testRejections : IO Unit := do
     "does not opt in to `Eq`"
 
   assertReject "eq_on_function_direct"
-    "pure module M exposing (main)\n\nmain : Bool\nmain = (\\x -> x + 1) == (\\y -> y + 1)\n"
+    "format module M exposing (main)\n\nmain : Bool\nmain = (\\x -> x + 1) == (\\y -> y + 1)\n"
     "function types do not satisfy `Eq`"
 
   assertReject "eq_missing_on_written_sig_rejected"
@@ -889,7 +889,7 @@ private def testRejections : IO Unit := do
     "no implicit partial application"
 
   assertReject "non_finite_float_literal"
-    "pure module M exposing (main)\n\nmain : Float\nmain = 1.0e500\n"
+    "format module M exposing (main)\n\nmain : Float\nmain = 1.0e500\n"
     "not finite"
 
   assertReject "record_missing_field_lit"
@@ -1014,7 +1014,7 @@ private def testRejections : IO Unit := do
     "only permitted in `shell` modules"
 
   assertReject "m3_console_in_pure_rejected"
-    "pure module M exposing (main)\n\nf c = Console.print c \"hi\"\n\nmain : Int\nmain = 0\n"
+    "format module M exposing (main)\n\nf c = Console.print c \"hi\"\n\nmain : Int\nmain = 0\n"
     "only permitted in a `shell` module"
 
   assertReject "m3_partial_in_core_rejected"
@@ -1022,7 +1022,7 @@ private def testRejections : IO Unit := do
     "`partial` function `loop` is only allowed in a `shell` module"
 
   assertReject "m3_partial_in_pure_rejected"
-    "pure module M exposing (main)\n\nloop : Int -> Int\npartial loop n = loop n\n\nmain : Int\nmain = 0\n"
+    "format module M exposing (main)\n\nloop : Int -> Int\npartial loop n = loop n\n\nmain : Int\nmain = 0\n"
     "`partial` function `loop` is only allowed in a `shell` module"
 
   assertReject "m3_foreign_in_shell_rejected"
@@ -1044,22 +1044,22 @@ private def testRejections : IO Unit := do
     "must return `Array T` or `(Array T, PrimRet)`"
 
   assertRejectModules "m3_layer_core_imports_pure"
-    [ ("Pure.xy", "pure module Pure.Util exposing (one)\n\none : Int\none = 1\n")
+    [ ("Pure.xy", "format module Pure.Util exposing (one)\n\none : Int\none = 1\n")
     , ("Core.xy", "core module Core.App exposing (main)\nimport Pure.Util\nmain : Int\nmain = Util.one\n")
     ]
-    "layer violation: `core` module `Core.App` cannot import `pure`"
+    "layer violation: `core` module `Core.App` cannot import `format`"
 
   assertRejectModules "m3_layer_pure_imports_shell"
     [ ("Shell.xy", "shell module Shell.Io exposing (one)\n\none : Int\none = 1\n")
-    , ("Pure.xy", "pure module Pure.App exposing (main)\nimport Shell.Io\nmain : Int\nmain = Io.one\n")
+    , ("Pure.xy", "format module Pure.App exposing (main)\nimport Shell.Io\nmain : Int\nmain = Io.one\n")
     ]
-    "layer violation: `pure` module `Pure.App` cannot import `shell`"
+    "layer violation: `format` module `Pure.App` cannot import `shell`"
 
   assertRejectModules "m3_layer_pure_imports_ffi"
     [ ("Ffi.xy", "ffi module Ffi.Native exposing (cAdd)\nforeign cAdd \"xy_add\" : Int -> Int -> Int\n")
-    , ("Pure.xy", "pure module Pure.App exposing (main)\nimport Ffi.Native\nmain : Int\nmain = Native.cAdd 1 2\n")
+    , ("Pure.xy", "format module Pure.App exposing (main)\nimport Ffi.Native\nmain : Int\nmain = Native.cAdd 1 2\n")
     ]
-    "layer violation: `pure` module `Pure.App` cannot import `ffi`"
+    "layer violation: `format` module `Pure.App` cannot import `ffi`"
 
   assertRejectModules "m3_module_cycle_rejected"
     [ ("A.xy", "core module A exposing (fa)\nimport B\nfa : Int -> Int\nfa x = B.fb x\n")
@@ -1091,7 +1091,7 @@ private def testRejections : IO Unit := do
     "requires an explicit `decreases <expr>` clause"
 
   assertReject "m4_totality_non_structural_no_decreases_pure"
-    "pure module M exposing (main)\n\ncount : Int -> Int\ncount n =\n  case n <= 0 of\n    True -> 0\n    False -> count (n - 1)\n\nmain : Int\nmain = count 5\n"
+    "format module M exposing (main)\n\ncount : Int -> Int\ncount n =\n  case n <= 0 of\n    True -> 0\n    False -> count (n - 1)\n\nmain : Int\nmain = count 5\n"
     "requires an explicit `decreases <expr>` clause"
 
   assertReject "m4_totality_non_decreasing_same"
@@ -1099,11 +1099,11 @@ private def testRejections : IO Unit := do
     "does not strictly decrease"
 
   assertReject "m4_totality_non_decreasing_grow"
-    "pure module M exposing (main)\n\ngrow : Int -> Int\ngrow n decreases n =\n  case n <= 0 of\n    True -> 0\n    False -> grow (n + 1)\n\nmain : Int\nmain = grow 5\n"
+    "format module M exposing (main)\n\ngrow : Int -> Int\ngrow n decreases n =\n  case n <= 0 of\n    True -> 0\n    False -> grow (n + 1)\n\nmain : Int\nmain = grow 5\n"
     "does not strictly decrease"
 
   assertReject "m4_totality_unguarded_negative_pure"
-    "pure module M exposing (main)\n\nbadCount : Int -> Int\nbadCount n decreases n =\n  case n == 0 of\n    True -> 0\n    False -> badCount (n - 1)\n\nmain : Int\nmain = badCount 5\n"
+    "format module M exposing (main)\n\nbadCount : Int -> Int\nbadCount n decreases n =\n  case n == 0 of\n    True -> 0\n    False -> badCount (n - 1)\n\nmain : Int\nmain = badCount 5\n"
     "must be guarded non-negative"
 
   assertReject "m4_totality_mutual_no_decreases"
@@ -1128,11 +1128,11 @@ private def testRejections : IO Unit := do
     "requires an explicit `decreases <expr>` clause"
 
   assertReject "m5_totality_div_decrease_shadow_loop"
-    "pure module M exposing (main)\n\nloop : Int -> Int\nloop n decreases n =\n  case n <= 1 of\n    True -> 0\n    False ->\n      let n = n * 2\n      in loop (n / 2)\n\nmain : Int\nmain = loop 4\n"
+    "format module M exposing (main)\n\nloop : Int -> Int\nloop n decreases n =\n  case n <= 1 of\n    True -> 0\n    False ->\n      let n = n * 2\n      in loop (n / 2)\n\nmain : Int\nmain = loop 4\n"
     "cannot statically verify `decreases` measure"
 
   assertReject "m5_totality_linear_alias_shadow_loop"
-    "pure module M exposing (main)\n\nloop : Int -> Int\nloop n decreases n =\n  case n <= 0 of\n    True -> 0\n    False ->\n      let n = n + 1\n      in loop (n - 1)\n\nmain : Int\nmain = loop 4\n"
+    "format module M exposing (main)\n\nloop : Int -> Int\nloop n decreases n =\n  case n <= 0 of\n    True -> 0\n    False ->\n      let n = n + 1\n      in loop (n - 1)\n\nmain : Int\nmain = loop 4\n"
     "cannot statically verify `decreases` measure"
 
   assertReject "m5_totality_self_call_in_decreases"
@@ -1284,7 +1284,7 @@ private def testRejections : IO Unit := do
     "require a decimal fractional part"
 
   assertReject "m5_b4_lex_huge_float_exp_fast"
-    "pure module M exposing (main)\n\nmain : Float\nmain = 1.0e999999999999999999\n"
+    "format module M exposing (main)\n\nmain : Float\nmain = 1.0e999999999999999999\n"
     "is not finite"
 
   assertReject "m5_b4_layout_underindented_inner_case"
@@ -1339,7 +1339,7 @@ private def testRejections : IO Unit := do
   -- === Deep S1 Batch S1-2 (C1-S1-1..12, C4-S1-2..3, SEAM-S1-1, S1-BONUS-1) ===
   -- S1-BONUS-1: `(Int, Int)` is affine (heap-allocated), NOT implicitly Copy (prevents UAF/double-free!)
   assertReject "s1_bonus_1_tuple_no_implicit_copy"
-    ("pure module TupMove exposing (usePair, main)\n\n" ++
+    ("format module TupMove exposing (usePair, main)\n\n" ++
      "usePair : (Int, Int) -> Int\nusePair p = let (a, b) = p in a + b\n\n" ++
      "main : Int\nmain =\n  let p = (1, 2)\n  in usePair p + usePair p\n")
     "use of moved value `p`"
@@ -1347,7 +1347,7 @@ private def testRejections : IO Unit := do
   -- C1-S1-1: closure capturing `&local` passed alongside matching borrow param (directly OR inside
   -- a wrapper with an unrelated lifetime `'b`) must NOT lose `.localOwner`!
   assertReject "s1_c1_1_call_closure_local_borrow_escape"
-    ("pure module C1S1_1 exposing (run, escape, main)\n\n" ++
+    ("format module C1S1_1 exposing (run, escape, main)\n\n" ++
      "run : &'a String -> (Int -> Int) -> (&'a String, Int -> Int)\n" ++
      "run s f = (s, f)\n\n" ++
      "escape : &'a String -> (&'a String, Int -> Int)\n" ++
@@ -1359,7 +1359,7 @@ private def testRejections : IO Unit := do
      "main : Int\nmain =\n  let s = \"ok\"\n      (p, f) = escape &s\n  in String.length p + f 0\n")
     "would dangle after scope exit"
   assertReject "s1_c1_1_wrapped_closure_unrelated_lifetime_escape"
-    ("pure module C1S1_1b exposing (Wrap(..), sneak, escape, main)\n\n" ++
+    ("format module C1S1_1b exposing (Wrap(..), sneak, escape, main)\n\n" ++
      "record Wrap 'b = { s : &'b String, f : Int -> Int }\n\n" ++
      "sneak : &'a String -> Wrap 'b -> (&'a String, Int -> Int)\n" ++
      "sneak a (Wrap { s = _, f }) = (a, f)\n\n" ++
@@ -1383,7 +1383,7 @@ private def testRejections : IO Unit := do
 
   -- C1-S1-3: lifetime elision with preceding nested arrow parameter `(&String -> Int) -> &String -> &String`
   match compileToCore
-      ("pure module ElidNested exposing (pick, main)\n\n" ++
+      ("format module ElidNested exposing (pick, main)\n\n" ++
        "pick : (&String -> Int) -> &String -> &String\n" ++
        "pick _f s = s\n\n" ++
        "main : Int\nmain =\n  let s = \"hello\"\n  in String.length (pick (\\x -> String.length x) &s)\n") with
@@ -1393,13 +1393,13 @@ private def testRejections : IO Unit := do
 
   -- C1-S1-4: positionally swapped explicit return lifetimes must be rejected
   assertReject "s1_c1_4_swapped_tuple_return_lifetimes"
-    ("pure module SwapLt exposing (swap, main)\n\n" ++
+    ("format module SwapLt exposing (swap, main)\n\n" ++
      "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "swap a b = (b, a)\n\n" ++
      "main : Int\nmain =\n  let x = \"a\"\n      y = \"b\"\n      (p, q) = swap &x &y\n  in String.length p + String.length q\n")
     "does not match declared return lifetime position"
   assertReject "s1_c1_4_swapped_record_return_lifetimes"
-    ("pure module SwapRecLt exposing (Pair(..), swap, main)\n\n" ++
+    ("format module SwapRecLt exposing (Pair(..), swap, main)\n\n" ++
      "record Pair 'a 'b = { fst : &'a String, snd : &'b String }\n\n" ++
      "swap : &'a String -> &'b String -> Pair 'a 'b\n" ++
      "swap a b = Pair { fst = b, snd = a }\n\n" ++
@@ -1427,7 +1427,7 @@ private def testRejections : IO Unit := do
 
   -- C1-S1-6: nested borrowed linear record `..` must be accepted (TPat.record preserves `.borrow`)
   match compileToCore
-      ("pure module NestedBorrowLin exposing (Inner(..), Outer(..), readTag, main)\n\n" ++
+      ("format module NestedBorrowLin exposing (Inner(..), Outer(..), readTag, main)\n\n" ++
        "linear data Tok = Tok Int\n" ++
        "linear record Inner = { tok : Tok, tag : Int }\n" ++
        "record Outer 'a = { inner : &'a Inner }\n\n" ++
@@ -1442,8 +1442,8 @@ private def testRejections : IO Unit := do
 
   -- C1-S1-7 & C1-S1-8: shadowed exposed import must NOT suppress unused-import or duplicate localFnSchemes
   match compileModulesToCore
-      [ ("LibShad.xy", "pure module LibShad exposing (foo)\nfoo : Int\nfoo = 1\n")
-      , ("MainShad.xy", "pure module MainShad exposing (foo, main)\nimport LibShad exposing (foo)\nfoo : Int\nfoo = 2\nmain : Int\nmain = foo\n")
+      [ ("LibShad.xy", "format module LibShad exposing (foo)\nfoo : Int\nfoo = 1\n")
+      , ("MainShad.xy", "format module MainShad exposing (foo, main)\nimport LibShad exposing (foo)\nfoo : Int\nfoo = 2\nmain : Int\nmain = foo\n")
       ] with
   | .ok _ => throw <| IO.userError "FAIL [s1_c1_8_shadowed_exposed_unused]: expected unused import rejection, got ok"
   | .error e =>
@@ -1452,8 +1452,8 @@ private def testRejections : IO Unit := do
 
   -- C1-S1-12: per-item unused `exposing (...)` check
   match compileModulesToCore
-      [ ("LibTwo.xy", "pure module LibTwo exposing (usedFn, unusedFn)\nusedFn : Int\nusedFn = 1\nunusedFn : Int\nunusedFn = 2\n")
-      , ("MainTwo.xy", "pure module MainTwo exposing (main)\nimport LibTwo exposing (usedFn, unusedFn)\nmain : Int\nmain = usedFn\n")
+      [ ("LibTwo.xy", "format module LibTwo exposing (usedFn, unusedFn)\nusedFn : Int\nusedFn = 1\nunusedFn : Int\nunusedFn = 2\n")
+      , ("MainTwo.xy", "format module MainTwo exposing (main)\nimport LibTwo exposing (usedFn, unusedFn)\nmain : Int\nmain = usedFn\n")
       ] with
   | .ok _ => throw <| IO.userError "FAIL [s1_c1_12_unused_exposed_item]: expected rejection, got ok"
   | .error e =>
@@ -1462,8 +1462,8 @@ private def testRejections : IO Unit := do
 
   -- C1-S1-10: import alias cannot shadow prelude `Maybe` / `Ordering` / `Result`
   match compileModulesToCore
-      [ ("DummyM.xy", "pure module DummyM exposing (x)\nx : Int\nx = 1\n")
-      , ("MainAlias.xy", "pure module MainAlias exposing (main)\nimport DummyM as Maybe\nmain : Int\nmain = Maybe.x\n")
+      [ ("DummyM.xy", "format module DummyM exposing (x)\nx : Int\nx = 1\n")
+      , ("MainAlias.xy", "format module MainAlias exposing (main)\nimport DummyM as Maybe\nmain : Int\nmain = Maybe.x\n")
       ] with
   | .ok _ => throw <| IO.userError "FAIL [s1_c1_10_shadow_maybe_alias]: expected rejection, got ok"
   | .error e =>
@@ -1472,21 +1472,21 @@ private def testRejections : IO Unit := do
 
   -- C1-S1-11: `linear a` rejected in `data` and `record` declarations
   assertReject "s1_c1_11_linear_var_in_data"
-    "pure module LinData exposing (Wrap(..), main)\ndata Wrap a = Wrap (linear a)\nmain : Int\nmain = 0\n"
+    "format module LinData exposing (Wrap(..), main)\ndata Wrap a = Wrap (linear a)\nmain : Int\nmain = 0\n"
     "only allowed in top-level function type signatures"
   assertReject "s1_c1_11_linear_var_in_record"
-    "pure module LinRec exposing (Wrap(..), main)\nrecord Wrap a = { v : linear a }\nmain : Int\nmain = 0\n"
+    "format module LinRec exposing (Wrap(..), main)\nrecord Wrap a = { v : linear a }\nmain : Int\nmain = 0\n"
     "only allowed in top-level function type signatures"
 
   -- C4-S1-2: qualified `Mod.Type`, `Mod.Ctor`, `Mod.Rec` in signatures, patterns, and literals (and opaque rejected!)
   let modDataSrc :=
-    "pure module Geo exposing (Shape(..), Pt(..), Secret, mkSecret)\n\n" ++
+    "format module Geo exposing (Shape(..), Pt(..), Secret, mkSecret)\n\n" ++
     "data Shape = Circle Int | Square Int\n" ++
     "record Pt = { x : Int, y : Int }\n" ++
     "record Secret = { v : Int }\n\n" ++
     "mkSecret : Int -> Secret\nmkSecret n = Secret { v = n }\n"
   let modUserSrc :=
-    "pure module GeoUser exposing (area, sumPt, keepSec, main)\nimport Geo\n\n" ++
+    "format module GeoUser exposing (area, sumPt, keepSec, main)\nimport Geo\n\n" ++
     "area : Geo.Shape -> Int\n" ++
     "area s =\n  case s of\n    Geo.Circle r -> r * r\n    Geo.Square w -> w * w\n\n" ++
     "sumPt : Geo.Pt -> Int\n" ++
@@ -1503,7 +1503,7 @@ private def testRejections : IO Unit := do
     | other => throw <| IO.userError s!"FAIL [s1_c4_2_qual_types_ctors_records]: expected 19, got {repr other}"
   match compileModulesToCore
       [ ("Geo.xy", modDataSrc)
-      , ("GeoBad.xy", "pure module GeoBad exposing (main)\nimport Geo\nmain : Int\nmain = let Geo.Secret { v } = Geo.mkSecret 1 in v\n")
+      , ("GeoBad.xy", "format module GeoBad exposing (main)\nimport Geo\nmain : Int\nmain = let Geo.Secret { v } = Geo.mkSecret 1 in v\n")
       ] with
   | .ok _ => throw <| IO.userError "FAIL [s1_c4_2_qual_opaque_rec_rejected]: expected rejection, got ok"
   | .error e =>
@@ -1512,7 +1512,7 @@ private def testRejections : IO Unit := do
 
   -- C4-S1-3: `&Array Int` and `&'a Maybe Int` parse without extra parentheses
   match compileToCore
-      ("pure module BorrowAppTy exposing (lenArr, peekMaybe, main)\n\n" ++
+      ("format module BorrowAppTy exposing (lenArr, peekMaybe, main)\n\n" ++
        "lenArr : &Array Int -> Int\nlenArr xs = Array.length xs\n\n" ++
        "peekMaybe : &'a Maybe Int -> Int\n" ++
        "peekMaybe m =\n  case m of\n    Nothing -> 0\n    Just n -> n\n\n" ++
@@ -1525,40 +1525,40 @@ private def testRejections : IO Unit := do
 
   -- SEAM-S1-1: invalid `main` signatures rejected at compile time (wrong arity or linear return!)
   assertReject "s1_seam_1_main_with_int_param"
-    "pure module BadMain1 exposing (main)\nmain : Int -> Int\nmain x = x\n"
+    "format module BadMain1 exposing (main)\nmain : Int -> Int\nmain x = x\n"
     "invalid `main` entry-point signature"
   assertReject "s1_seam_1_main_returns_linear_file"
-    "shell module BadMain2 exposing (main)\nmain : Result Int File\nmain = File.openRead &\"/dev/null\"\n"
+    "shell module BadMain2 exposing (main)\nmain : Result IoError File\nmain = File.openRead &\"/dev/null\"\n"
     "`main` cannot return a linear type"
   assertReject "s1_c4_6_main_nonprintable_tuple"
-    "pure module BadMain3 exposing (main)\nmain : (Int, Int)\nmain = (1, 2)\n"
+    "format module BadMain3 exposing (main)\nmain : (Int, Int)\nmain = (1, 2)\n"
     "not a printable entry-point type"
 
   -- REG-S1A-3: positional explicit return lifetime checks cover `.call`, `.arrayLit`, `.lambda`,
   -- nested `.letIn`, AND accept valid destructuring `let (x, y) = (a, b) in (x, y)`!
   assertReject "reg_s1a_3_swap_via_id_call"
-    ("pure module SwapCall exposing (idStr, swap, main)\n\n" ++
+    ("format module SwapCall exposing (idStr, swap, main)\n\n" ++
      "idStr : &'x String -> &'x String\nidStr s = s\n\n" ++
      "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "swap a b = (idStr b, idStr a)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1a_3_swap_via_lambda_capture"
-    ("pure module SwapLam exposing (swap, main)\n\n" ++
+    ("format module SwapLam exposing (swap, main)\n\n" ++
      "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "swap a b = ((\\_x -> b) 0, a)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1a_3_swap_via_array_lit"
-    ("pure module SwapArr exposing (swap, main)\n\n" ++
+    ("format module SwapArr exposing (swap, main)\n\n" ++
      "swap : &'a String -> &'b String -> (Array (&'a String), Array (&'b String))\n" ++
      "swap a b = ([b], [a])\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1a_3_swap_via_nested_let"
-    ("pure module SwapLet exposing (swap, main)\n\n" ++
+    ("format module SwapLet exposing (swap, main)\n\n" ++
      "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "swap a b =\n  let x =\n        let _ = 0\n        in b\n  in (x, a)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   match compileToCore
-      ("pure module ValidDestrLt exposing (selectFirst, idPair, main)\n\n" ++
+      ("format module ValidDestrLt exposing (selectFirst, idPair, main)\n\n" ++
        "selectFirst : &'x String -> &'y String -> &'x String\nselectFirst x _y = x\n\n" ++
        "idPair : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
        "idPair a b =\n  let (x, y) = (a, b)\n  in (selectFirst x y, y)\n\n" ++
@@ -1572,61 +1572,61 @@ private def testRejections : IO Unit := do
   -- REG-S1R2-2 & REG-S1R2-3: PosOrigins.fn closure-capture soundness, polymorphic tvBinds,
   -- checkExpr outer-borrow-only stripping, recordUpdate/caseOf, and higher-order acceptance!
   assertReject "reg_s1r2_2_scalar_lambda_captures_borrow"
-    ("pure module ScalarCap exposing (makeClos, main)\n\n" ++
+    ("format module ScalarCap exposing (makeClos, main)\n\n" ++
      "makeClos : &'a String -> (&'a String, Int -> Int)\n" ++
      "makeClos a = (a, \\_x -> String.length a)\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r2_2_poly_pair_closure_capture_other_lt"
-    ("pure module PolyPairCap exposing (pairPoly, bad, main)\n\n" ++
+    ("format module PolyPairCap exposing (pairPoly, bad, main)\n\n" ++
      "pairPoly : &'x String -> t -> (&'x String, t)\n" ++
      "pairPoly x y = (x, y)\n\n" ++
      "bad : &'a String -> &'b String -> (&'b String, Int -> Int)\n" ++
      "bad a b = pairPoly b (\\_x -> String.length a)\n\nmain : Int\nmain = 0\n")
     "returned borrow lifetime `'a` does not match declared return lifetime"
   assertReject "reg_s1r2_2_poly_pair_closure_capture_same_lt"
-    ("pure module PolyPairCap2 exposing (pairPoly, bad, main)\n\n" ++
+    ("format module PolyPairCap2 exposing (pairPoly, bad, main)\n\n" ++
      "pairPoly : &'x String -> t -> (&'x String, t)\n" ++
      "pairPoly x y = (x, y)\n\n" ++
      "bad : &'a String -> (&'a String, Int -> Int)\n" ++
      "bad a = pairPoly a (\\_x -> String.length a)\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r2_2_dropFirst_closure_launder_uaf"
-    ("pure module DropFirstUaf exposing (dropFirst, bad, main)\n\n" ++
+    ("format module DropFirstUaf exposing (dropFirst, bad, main)\n\n" ++
      "dropFirst : (&'a String, Int -> Int) -> (Int -> Int)\n" ++
      "dropFirst (_, g) = g\n\n" ++
      "bad : &'a String -> &'b String -> (&'b String, Int -> Int)\n" ++
      "bad a b = (b, dropFirst (a, \\_x -> String.length a))\n\nmain : Int\nmain = 0\n")
     "returned borrow lifetime `'a` does not match declared return lifetime"
   assertReject "reg_s1r2_2_idFn_closure_capture"
-    ("pure module IdFnCap exposing (idFn, bad, main)\n\n" ++
+    ("format module IdFnCap exposing (idFn, bad, main)\n\n" ++
      "idFn : (Int -> Int) -> (Int -> Int)\n" ++
      "idFn g = g\n\n" ++
      "bad : &'a String -> (&'a String, Int -> Int)\n" ++
      "bad a = (a, idFn (\\_x -> String.length a))\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r2_2_swap_via_record_update"
-    ("pure module SwapRecUpd exposing (Pair(..), swap, main)\n\n" ++
+    ("format module SwapRecUpd exposing (Pair(..), swap, main)\n\n" ++
      "record Pair 'a 'b = { x : &'a String, y : &'b String }\n\n" ++
      "swap : &'a String -> &'b String -> Pair 'a 'b\n" ++
      "swap a b =\n  let p = Pair { x = a, y = b }\n  in { p | x = b, y = a }\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r2_2_swap_via_case_of"
-    ("pure module SwapCase exposing (swap, main)\n\n" ++
+    ("format module SwapCase exposing (swap, main)\n\n" ++
      "swap : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "swap a b =\n  case True of\n    True -> (b, a)\n    False -> (a, b)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r2_3_reject_swapped_local_clos"
-    ("pure module SwapLocalClos exposing (bad, main)\n\n" ++
+    ("format module SwapLocalClos exposing (bad, main)\n\n" ++
      "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "bad a b =\n  let f = \\_x -> (b, a)\n  in f 0\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r2_3_reject_swapped_par_join"
-    ("pure module SwapParJoin exposing (bad, main)\n\n" ++
+    ("format module SwapParJoin exposing (bad, main)\n\n" ++
      "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "bad a b = Par.join (\\_u -> b) (\\_u -> a)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   match compileToCore
-      ("pure module ValidHigherOrderLt exposing (useFn, useBorrowFn, useLocalClos, useParJoin, main)\n\n" ++
+      ("format module ValidHigherOrderLt exposing (useFn, useBorrowFn, useLocalClos, useParJoin, main)\n\n" ++
        "useFn : (Int -> (&'a String, &'b String)) -> (&'a String, &'b String)\n" ++
        "useFn f = f 0\n\n" ++
        "useBorrowFn : &'r (Int -> (&'a String, &'b String)) -> (&'a String, &'b String)\n" ++
@@ -1656,29 +1656,29 @@ private def testRejections : IO Unit := do
   -- REG-S1R3-1..6: Directed Region-Flow lifetime & closure-capture regression suite!
   -- REG-S1R3-1: polymorphic identity lambda, multi-ctor ADT (`Maybe`), Arena, Array (zero `.leaf` flattening!)
   assertReject "reg_s1r3_1_id_lambda_swap_pair"
-    ("pure module IdLamSwap exposing (bad, main)\n\n" ++
+    ("format module IdLamSwap exposing (bad, main)\n\n" ++
      "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "bad a b = (\\p -> p) (b, a)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_1_id_lambda_closure_capture"
-    ("pure module IdLamCap exposing (bad, main)\n\n" ++
+    ("format module IdLamCap exposing (bad, main)\n\n" ++
      "bad : &'a String -> (&'a String, Int -> Int)\n" ++
      "bad a = (\\p -> p) (a, \\_x -> String.length a)\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r3_1_maybe_multi_ctor_swap"
-    ("pure module MaybeSwap exposing (idMaybe, bad, main)\n\n" ++
+    ("format module MaybeSwap exposing (idMaybe, bad, main)\n\n" ++
      "idMaybe : Maybe t -> Maybe t\n" ++
      "idMaybe m = m\n\n" ++
      "bad : &'a String -> &'b String -> Maybe (&'a String, &'b String)\n" ++
      "bad a b = idMaybe (Just (b, a))\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_1_arena_get_swap"
-    ("pure module ArenaSwap exposing (bad, main)\n\n" ++
+    ("format module ArenaSwap exposing (bad, main)\n\n" ++
      "bad : &'a (Arena (&'b String, &'a String)) -> ArenaId (&'b String, &'a String) -> (&'a String, &'b String)\n" ++
      "bad ar id = copy (Arena.get ar id)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_1_slotmap_get_swap"
-    ("pure module SlotMapSwap exposing (bad, main)\n\n" ++
+    ("format module SlotMapSwap exposing (bad, main)\n\n" ++
      "bad : &'a (SlotMap (&'b String, &'a String)) -> SlotId (&'b String, &'a String) -> Maybe (&'a String, &'b String)\n" ++
      "bad sm id =\n" ++
      "  case SlotMap.get sm id of\n" ++
@@ -1686,7 +1686,7 @@ private def testRejections : IO Unit := do
      "    Nothing -> Nothing\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_1_gcarena_tryget_swap"
-    ("pure module GcArenaSwap exposing (bad, main)\n\n" ++
+    ("format module GcArenaSwap exposing (bad, main)\n\n" ++
      "bad : &'a (GcArena (&'b String, &'a String)) -> GcId (&'b String, &'a String) -> Maybe (&'a String, &'b String)\n" ++
      "bad gc id =\n" ++
      "  case GcArena.tryGet gc id of\n" ++
@@ -1694,46 +1694,46 @@ private def testRejections : IO Unit := do
      "    Nothing -> Nothing\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_1_array_lit_swap"
-    ("pure module ArrSwap exposing (bad, main)\n\n" ++
+    ("format module ArrSwap exposing (bad, main)\n\n" ++
      "bad : &'a String -> &'b String -> Array (&'a String, &'b String)\n" ++
      "bad a b = [(b, a)]\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   -- REG-S1R3-2: curried closures (`idCurried`, `makePair` curried bypass)
   assertReject "reg_s1r3_2_idCurried_nested_fn_cap"
-    ("pure module IdCurriedCap exposing (idCurried, bad, main)\n\n" ++
+    ("format module IdCurriedCap exposing (idCurried, bad, main)\n\n" ++
      "idCurried : (Int -> (Int -> Int)) -> (Int -> (Int -> Int))\n" ++
      "idCurried f = f\n\n" ++
      "bad : &'a String -> (&'a String, Int -> Int)\n" ++
      "bad a =\n  let cur = idCurried (\\_x -> \\_y -> String.length a)\n  in (a, cur 0)\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r3_2_curried_return_swap"
-    ("pure module CurriedSwap exposing (bad, main)\n\n" ++
+    ("format module CurriedSwap exposing (bad, main)\n\n" ++
      "bad : &'a String -> &'b String -> (Int -> (Int -> (&'a String, &'b String)))\n" ++
      "bad a b = \\_x -> \\_y -> (b, a)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   -- REG-S1R3-3: higher-order callback param swaps & callback closure captures (`Par.map`, `applyWith*`)
   assertReject "reg_s1r3_3_callback_param_swap"
-    ("pure module CbSwap exposing (applyWithPair, bad, main)\n\n" ++
+    ("format module CbSwap exposing (applyWithPair, bad, main)\n\n" ++
      "applyWithPair : t1 -> t2 -> (t1 -> t2 -> r) -> r\n" ++
      "applyWithPair x y f = f x y\n\n" ++
      "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "bad a b = applyWithPair a b (\\x y -> (y, x))\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_3_callback_closure_capture"
-    ("pure module CbCap exposing (applyWith, bad, main)\n\n" ++
+    ("format module CbCap exposing (applyWith, bad, main)\n\n" ++
      "applyWith : t -> (t -> r) -> r\n" ++
      "applyWith x f = f x\n\n" ++
      "bad : &'a String -> (&'a String, Int -> Int)\n" ++
      "bad a = (a, applyWith a (\\x -> \\_n -> String.length x))\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r3_3_par_map_callback_capture"
-    ("pure module ParMapCap exposing (bad, main)\n\n" ++
+    ("format module ParMapCap exposing (bad, main)\n\n" ++
      "bad : &'a (Array String) -> (&'a (Array String), Array (Int -> Int))\n" ++
      "bad xs = (xs, Par.map xs (\\x -> \\_n -> String.length x))\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   -- REG-S1R3-4: multi-segment nested `recordUpdate` swaps & nested closure-field captures
   assertReject "reg_s1r3_4_nested_record_update_swap"
-    ("pure module NestedRecSwap exposing (Inner(..), Outer(..), bad, main)\n\n" ++
+    ("format module NestedRecSwap exposing (Inner(..), Outer(..), bad, main)\n\n" ++
      "record Inner 'a 'b = { x : &'a String, y : &'b String }\n" ++
      "record Outer 'a 'b = { inner : Inner 'a 'b }\n\n" ++
      "bad : &'a String -> &'b String -> Outer 'a 'b\n" ++
@@ -1742,7 +1742,7 @@ private def testRejections : IO Unit := do
      "  in { o | inner.x = b, inner.y = a }\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_4_nested_record_update_closure_cap"
-    ("pure module NestedRecCap exposing (Inner(..), Outer(..), bad, main)\n\n" ++
+    ("format module NestedRecCap exposing (Inner(..), Outer(..), bad, main)\n\n" ++
      "record Inner 'a = { s : &'a String, f : Int -> Int }\n" ++
      "record Outer 'a = { inner : Inner 'a }\n\n" ++
      "bad : &'a String -> Outer 'a\n" ++
@@ -1753,25 +1753,25 @@ private def testRejections : IO Unit := do
   -- Additional adversarial soundness tests: polymorphic capture smuggling, contravariant closure
   -- smuggling, Dual record closure fields, and invariant Channel endpoint swap!
   assertReject "reg_s1r3_capture_poly_into_monomorphic_fn"
-    ("pure module CapPoly exposing (capturePoly, bad, main)\n\n" ++
+    ("format module CapPoly exposing (capturePoly, bad, main)\n\n" ++
      "capturePoly : t -> (Int -> Int)\n" ++
      "capturePoly x = \\_z -> let _ = copy x in 0\n\n" ++
      "bad : &'a String -> (&'a String, Int -> Int)\n" ++
      "bad a = (a, capturePoly a)\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r3_smuggle_contravariant_fn_cap"
-    ("pure module SmuggleFn exposing (smuggleFn, main)\n\n" ++
+    ("format module SmuggleFn exposing (smuggleFn, main)\n\n" ++
      "smuggleFn : &'a String -> (&'a String -> Int) -> (&'a String, Int -> Int)\n" ++
      "smuggleFn a g = (a, \\_z -> let s = \"hi\" in g &s)\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r3_smuggle_contravariant_record_cap"
-    ("pure module SmuggleRec exposing (ContraWrap(..), smuggle, main)\n\n" ++
+    ("format module SmuggleRec exposing (ContraWrap(..), smuggle, main)\n\n" ++
      "record ContraWrap 'a = { f : &'a String -> Int }\n\n" ++
      "smuggle : &'a String -> &'b String -> ContraWrap 'a -> (&'a String, ContraWrap 'b)\n" ++
      "smuggle a _b c =\n  let g = c.f\n  in (a, ContraWrap { f = \\x -> g x })\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r3_dual_record_bad_pure_field"
-    ("pure module DualBad exposing (Dual(..), bad, main)\n\n" ++
+    ("format module DualBad exposing (Dual(..), bad, main)\n\n" ++
      "record Dual 'a = { f : Int -> Int, g : Int -> &'a String }\n\n" ++
      "bad : &'a String -> Dual 'a\n" ++
      "bad a = Dual { f = \\_x -> String.length a, g = \\_x -> a }\n\nmain : Int\nmain = 0\n")
@@ -1878,12 +1878,12 @@ private def testRejections : IO Unit := do
     "core module M exposing (main)\n\nlinear data Tx = Tx Int\n\nisEq x y = x == y\n\nmain = isEq (Tx 1) (Tx 1)\n"
     "does not opt in to `Eq`"
   assertReject "stage1_unannot_local_borrow_escape_rejected"
-    "pure module M exposing (main)\n\nbad _n =\n  let s = \"hi\"\n  in &s\n\nmain = String.length (bad 0)\n"
+    "format module M exposing (main)\n\nbad _n =\n  let s = \"hi\"\n  in &s\n\nmain = String.length (bad 0)\n"
     "cannot return borrow referencing local variable"
 
   -- === Stage 2 rejections: typed heap handles prevent cross-type handle confusion ===
   assertReject "stage2_arena_id_type_mismatch"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let (a1, id1) = Arena.alloc (Arena.new ()) 42\n" ++
      "      (a2, _id2) = Arena.alloc (Arena.new ()) \"hi\"\n" ++
@@ -1891,7 +1891,7 @@ private def testRejections : IO Unit := do
      "  in String.length (Arena.get &a2 id1)\n")
     "type mismatch"
   assertReject "stage2_slot_id_type_mismatch"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let (m1, id1) = SlotMap.insert (SlotMap.new ()) 42\n" ++
      "      (m2, _id2) = SlotMap.insert (SlotMap.new ()) \"hi\"\n" ++
@@ -1901,7 +1901,7 @@ private def testRejections : IO Unit := do
      "    Nothing -> 0\n")
     "type mismatch"
   assertReject "stage2_gc_id_type_mismatch"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let (g1, id1) = GcArena.alloc (GcArena.new ()) 42\n" ++
      "      (g2, _id2) = GcArena.alloc (GcArena.new ()) \"hi\"\n" ++
@@ -1911,7 +1911,7 @@ private def testRejections : IO Unit := do
 
   -- === Stage 3 rejections: layer confinement, linear channel/scope discipline, scoped borrow safety ===
   assertReject "stage3_task_scope_forbidden_in_pure"
-    "pure module M exposing (main)\n\nmain : Int\nmain = Task.scope (\\sc -> (sc, 1))\n"
+    "format module M exposing (main)\n\nmain : Int\nmain = Task.scope (\\sc -> (sc, 1))\n"
     "only permitted in a `shell` module"
   assertReject "stage3_channel_forbidden_in_core"
     ("core module M exposing (main)\n\n" ++
@@ -1922,14 +1922,14 @@ private def testRejections : IO Unit := do
      "  in 0\n")
     "only permitted in a `shell` module"
   assertReject "stage3_oneshot_forbidden_in_pure"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let (rep, aw) = Oneshot.new ()\n" ++
      "      _ = Oneshot.send rep 1\n" ++
      "  in Oneshot.recv aw\n")
     "only permitted in a `shell` module"
   assertReject "stage3_reqchannel_forbidden_in_pure"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let (tx, rx) = ReqChannel.new ()\n" ++
      "      _ = ReqChannel.closeSender tx\n" ++
@@ -2087,20 +2087,20 @@ private def testRejections : IO Unit := do
      "  in c\n")
     "linear"
   assertReject "stage2_linear_slotmap_borrow_during_drain_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let (sm, _id) = SlotMap.insert (SlotMap.new ()) 42\n" ++
      "      r = &sm\n" ++
      "  in SlotMap.drain sm 0 (\\acc x -> acc + x + SlotMap.len r)\n")
     "while borrow"
   assertReject "stage2_slotid_index_removed_opaque"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let (_sm, id) = SlotMap.insert (SlotMap.new ()) 42\n" ++
      "  in SlotId.index id\n")
     "unknown qualified identifier `SlotId.index`"
   assertReject "stage2_secmap_key_type_mismatch_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let (sm1, _id1) = SlotMap.insert (SlotMap.new ()) 42\n" ++
      "      (_sm2, id2) = SlotMap.insert (SlotMap.new ()) \"hi\"\n" ++
@@ -2125,7 +2125,7 @@ private def testRejections : IO Unit := do
      "main : Console -> Console\nmain c = Console.print !c &\"hi\"\n")
     "`!var` linear/state threading is only permitted"
   assertReject "bang_nested_in_subexpr_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "id : a -> a\nid x = x\n\n" ++
      "main : Int\nmain =\n" ++
      "  let xs = [1]\n" ++
@@ -2133,7 +2133,7 @@ private def testRejections : IO Unit := do
      "  in Array.length &xs\n")
     "`!var` linear/state threading is only permitted"
   assertReject "bang_with_binop_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "inc : Int -> (Int, Int)\ninc n = (n + 1, n)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let n = 1\n" ++
@@ -2141,7 +2141,7 @@ private def testRejections : IO Unit := do
      "  in n\n")
     "cannot combine `!var` threading with binary operator"
   assertReject "bang_duplicate_var_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "swap : Int -> Int -> (Int, Int)\nswap a b = (b, a)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let a = 1\n" ++
@@ -2149,7 +2149,7 @@ private def testRejections : IO Unit := do
      "  in a\n")
     "duplicate threaded variable `!a`"
   assertReject "bang_ignored_var_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "bump : Int -> Int\nbump x = x + 1\n\n" ++
      "main : Int\nmain =\n" ++
      "  let _a = 1\n" ++
@@ -2157,7 +2157,7 @@ private def testRejections : IO Unit := do
      "  in 0\n")
     "cannot thread ignored binding `!_a`"
   assertReject "bang_bare_stmt_without_eq_or_bang_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "bump : Int -> Int\nbump x = x + 1\n\n" ++
      "main : Int\nmain =\n" ++
      "  let a = 1\n" ++
@@ -2166,97 +2166,97 @@ private def testRejections : IO Unit := do
     "expected `=` in `let` binding"
   -- Odin/Zig built-in numeric/vector operators + assert + Console.readLine negative rejections
   assertReject "odin_zig_ambiguous_unannotated_num_op_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let _f = \\x y -> x + y\n" ++
      "  in 0\n")
     "ambiguous numeric type"
   assertReject "odin_zig_polymorphic_num_op_rejected"
-    ("pure module M exposing (add)\n\n" ++
+    ("format module M exposing (add)\n\n" ++
      "add : a -> a -> a\nadd x y = x + y\n")
     "ambiguous numeric type"
   assertReject "odin_zig_no_struct_operator_overload_rejected"
-    ("pure module M exposing (addPts)\n\n" ++
+    ("format module M exposing (addPts)\n\n" ++
      "record Point = { x : Int, y : Int }\n\n" ++
      "addPts : Point -> Point -> Point\naddPts a b = a + b\n")
     "user-defined operator overloading is not supported"
   assertReject "odin_zig_no_adt_operator_overload_rejected"
-    ("pure module M exposing (addM)\n\n" ++
+    ("format module M exposing (addM)\n\n" ++
      "data Meter = Meter Int\n\n" ++
      "addM : Meter -> Meter -> Meter\naddM a b = a + b\n")
     "user-defined operator overloading is not supported"
   assertReject "odin_zig_unsigned_uint32_neg_rejected"
-    ("pure module M exposing (negU)\n\n" ++
+    ("format module M exposing (negU)\n\n" ++
      "negU : UInt32 -> UInt32\nnegU x = -x\n")
     "unary `-`"
   assertReject "odin_zig_unsigned_byte_neg_rejected"
-    ("pure module M exposing (negB)\n\n" ++
+    ("format module M exposing (negB)\n\n" ++
      "negB : Byte -> Byte\nnegB x = -x\n")
     "unary `-`"
   assertReject "odin_zig_float_mod_rejected"
-    ("pure module M exposing (fmod)\n\n" ++
+    ("format module M exposing (fmod)\n\n" ++
      "fmod : Float -> Float -> Float\nfmod a b = a % b\n")
     "`%`"
   assertReject "odin_zig_vec3_ordering_rejected"
-    ("pure module M exposing (vlt)\n\n" ++
+    ("format module M exposing (vlt)\n\n" ++
      "vlt : Vec3 -> Vec3 -> Bool\nvlt a b = a < b\n")
     "`<`"
   -- Stage 4: Compile-time range-checked typed numeric literal suffixes & bit-shift rejections
   assertReject "stage4_i32_overflow_lit"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 2147483648i32\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 2147483648i32\n  in 0\n"
     "exceeds signed 32-bit range"
   assertReject "stage4_i32_underflow_lit"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = -2147483649i32\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = -2147483649i32\n  in 0\n"
     "exceeds signed 32-bit range"
   assertReject "stage4_u32_overflow_lit"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 4294967296u32\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 4294967296u32\n  in 0\n"
     "exceeds unsigned 32-bit range"
   assertReject "stage4_u64_overflow_lit"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 0x10000000000000000u64\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 0x10000000000000000u64\n  in 0\n"
     "exceeds unsigned 64-bit range"
   assertReject "stage4_u8_overflow_lit"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 300u8\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 300u8\n  in 0\n"
     "exceeds unsigned 8-bit range"
   assertReject "stage4_u8_hex_overflow_lit"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 0x100u8\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 0x100u8\n  in 0\n"
     "exceeds unsigned 8-bit range"
   assertReject "stage4_neg_unsigned_u32_lit"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = -1u32\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = -1u32\n  in 0\n"
     "cannot negate unsigned literal"
   assertReject "stage4_neg_unsigned_u8_lit"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = -1u8\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = -1u8\n  in 0\n"
     "cannot negate unsigned literal"
   assertReject "stage4_f32_nonfinite_lit"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 1.0e50f32\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 1.0e50f32\n  in 0\n"
     "is not finite"
   assertReject "stage4_unknown_int_suffix"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 42i16\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 42i16\n  in 0\n"
     "unknown numeric literal suffix"
   assertReject "stage4_unknown_float_suffix"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 1.5f64\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 1.5f64\n  in 0\n"
     "unknown numeric literal suffix"
   assertReject "stage4_mixed_i32_int_no_defaulting"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 42i32 + 1\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 42i32 + 1\n  in 0\n"
     "type mismatch"
   assertReject "stage4_mixed_f32_f64_no_defaulting"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 1.5f32 + 1.5\n  in 0\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let _x = 1.5f32 + 1.5\n  in 0\n"
     "type mismatch"
   assertReject "stage4_uint32_ashr_forbidden"
-    "pure module M exposing (f)\n\nf : UInt32 -> Int -> UInt32\nf x n = UInt32.ashr x n\n"
+    "format module M exposing (f)\n\nf : UInt32 -> Int -> UInt32\nf x n = UInt32.ashr x n\n"
     "unknown qualified identifier `UInt32.ashr`"
   assertReject "stage4_uint64_ashr_forbidden"
-    "pure module M exposing (f)\n\nf : UInt64 -> Int -> UInt64\nf x n = UInt64.ashr x n\n"
+    "format module M exposing (f)\n\nf : UInt64 -> Int -> UInt64\nf x n = UInt64.ashr x n\n"
     "unknown qualified identifier `UInt64.ashr`"
   assertReject "stage4_byte_ashr_forbidden"
-    "pure module M exposing (f)\n\nf : Byte -> Int -> Byte\nf x n = Byte.ashr x n\n"
+    "format module M exposing (f)\n\nf : Byte -> Int -> Byte\nf x n = Byte.ashr x n\n"
     "unknown qualified identifier `Byte.ashr`"
   assertReject "stage4_fixed_int_pat_non_exhaustive"
-    ("pure module M exposing (f)\n\n" ++
+    ("format module M exposing (f)\n\n" ++
      "f : Byte -> Int\n" ++
      "f b = case b of\n  0u8 -> 1\n")
     "non-exhaustive `case`"
   assertReject "stage4_fixed_int_pat_duplicate"
-    ("pure module M exposing (f)\n\n" ++
+    ("format module M exposing (f)\n\n" ++
      "f : Byte -> Int\n" ++
      "f b = case b of\n  0u8 -> 1\n  0u8 -> 2\n  _ -> 3\n")
     "redundant `case` arm"
@@ -2271,33 +2271,33 @@ private def testRejections : IO Unit := do
     "core module M exposing (main)\n\nrecord BadNode = { val : Int, next : Maybe BadNode }\n\nmain : Int\nmain = 0\n"
     "has infinite unboxed size"
   assertReject "stage5_reject_box_implicit_copy"
-    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let b = Box.new 10\n      a = Box.unbox b\n      c = Box.unbox b\n  in a + c\n"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let b = Box.new 10\n      a = Box.unbox b\n      c = Box.unbox b\n  in a + c\n"
     "moved"
   assertReject "stage5_reject_linear_box_dropped"
-    "pure module M exposing (main)\n\nlinear data Tx = Tx Int\n\nmain : Int\nmain =\n  let _b = Box.new (Tx 1)\n  in 0\n"
+    "format module M exposing (main)\n\nlinear data Tx = Tx Int\n\nmain : Int\nmain =\n  let _b = Box.new (Tx 1)\n  in 0\n"
     "linear"
   assertReject "stage5_reject_linear_compact_slotmap_dropped"
-    "pure module M exposing (main)\n\nlinear data Tx = Tx Int\n\nmain : Int\nmain =\n  let (sm, _id) = CompactSlotMap.insert (CompactSlotMap.new ()) (Tx 1)\n  in CompactSlotMap.len &sm\n"
+    "format module M exposing (main)\n\nlinear data Tx = Tx Int\n\nmain : Int\nmain =\n  let (sm, _id) = CompactSlotMap.insert (CompactSlotMap.new ()) (Tx 1)\n  in CompactSlotMap.len &sm\n"
     "linear"
   assertReject "stage5_reject_redefine_builtin_box"
-    "pure module M exposing (main)\n\ndata Box = MkBox Int\n\nmain : Int\nmain = 0\n"
+    "format module M exposing (main)\n\ndata Box = MkBox Int\n\nmain : Int\nmain = 0\n"
     "cannot redefine built-in type `Box`"
   assertReject "odin_zig_vec2_bad_field_z_rejected"
-    ("pure module M exposing (badZ)\n\n" ++
+    ("format module M exposing (badZ)\n\n" ++
      "badZ : Vec2 -> Float32\nbadZ v = v.z\n")
     "`Vec2` has no field"
   assertReject "odin_zig_vec3_bad_field_w_rejected"
-    ("pure module M exposing (badW)\n\n" ++
+    ("format module M exposing (badW)\n\n" ++
      "badW : Vec3 -> Float32\nbadW v = v.w\n")
     "`Vec3` has no field"
   assertReject "console_readline_forbidden_in_pure_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Int\nmain =\n" ++
      "  let _f = Console.readLine\n" ++
      "  in 0\n")
     "shell"
   assertReject "assert_non_bool_rejected"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "main : Unit\nmain = assert 1\n")
     "type mismatch"
   -- Stage 6 rejections: dangling Slice/StrSlice, elision rules, HRTB escapes, and FFI view constraints
@@ -2331,7 +2331,7 @@ private def testRejections : IO Unit := do
      "pick a _b = a\n")
     "cannot elide returned borrow lifetime"
   assertReject "stage6_reject_hrtb_wrong_skolem_return"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "runPick : (forall 'a 'b. &'a String -> &'b String -> &'a String) -> Int\n" ++
      "runPick f =\n" ++
      "  let x = \"hi\"\n" ++
@@ -2340,7 +2340,7 @@ private def testRejections : IO Unit := do
      "main : Int\nmain = runPick (\\_x y -> y)\n")
     "higher-ranked lifetime"
   assertReject "stage6_reject_hrtb_skolem_escapes_to_outer_return"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "bad : &'b String -> (forall 'a. &'a String -> &'b String) -> Int\n" ++
      "bad _outer f =\n" ++
      "  let loc = \"temp\"\n" ++
@@ -2350,14 +2350,14 @@ private def testRejections : IO Unit := do
      "  in bad &s (\\x -> x)\n")
     "higher-ranked lifetime"
   assertReject "stage6_reject_hrtb_callee_returns_local_borrow"
-    ("pure module M exposing (bad)\n\n" ++
+    ("format module M exposing (bad)\n\n" ++
      "bad : &'b String -> (forall 'a. &'a String -> &'a String) -> &'b String\n" ++
      "bad _outer f =\n" ++
      "  let loc = \"local\"\n" ++
      "  in f &loc\n")
     "cannot return borrow referencing local variable"
   assertReject "stage6_reject_hrtb_escape_to_tvar"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "escapeGeneric : (forall 'a. &'a String -> r) -> r\n" ++
      "escapeGeneric f =\n" ++
      "  let loc = \"dead\"\n" ++
@@ -2366,7 +2366,7 @@ private def testRejections : IO Unit := do
      "main = String.length (escapeGeneric (\\x -> x))\n")
     "higher-ranked lifetime"
   assertReject "stage6_reject_hrtb_caller_escape_to_tvar"
-    ("pure module M exposing (main)\n\n" ++
+    ("format module M exposing (main)\n\n" ++
      "useGeneric : r -> (forall 'a. &'a String -> r) -> Int\n" ++
      "useGeneric _seed f =\n" ++
      "  let loc = \"dead\"\n" ++
@@ -2451,7 +2451,7 @@ private def testRejections : IO Unit := do
     "core module M exposing (main)\n\nrecord Pt = { x : Int }\n\nmain : String\nmain =\n  let p = Pt { x = 1 }\n  in Pt.debug &p\n"
     "does not derive `Debug`"
   assertReject "stage7_dangling_apply_ref_still_rejected"
-    ("pure module M exposing (bad)\n\n" ++
+    ("format module M exposing (bad)\n\n" ++
      "applyRef : (a -> &'r b) -> a -> &'r b\n" ++
      "applyRef f x = f x\n\n" ++
      "bad : &'r String -> &'r String\n" ++
@@ -2460,7 +2460,7 @@ private def testRejections : IO Unit := do
      "  in applyRef (\\s -> s) &loc\n")
     "cannot return borrow referencing local"
   assertReject "stage7_dangling_callback_capture_through_fold"
-    ("pure module M exposing (bad)\n\n" ++
+    ("format module M exposing (bad)\n\n" ++
      "applyCb : &(Int -> b) -> b\n" ++
      "applyCb f = f 1\n\n" ++
      "bad : &'r String -> &'r String\n" ++
@@ -2486,6 +2486,58 @@ private def testRejections : IO Unit := do
     if !containsSubstr e.message "unknown section" then
       throw <| IO.userError s!"FAIL [stage7_manifest_unknown_section]: unexpected `{e.message}`"
 
+  -- === Stage 8 rejections: `format` layer rename, `try` rules, `defer`/`errdefer` layer & linearity ===
+  assertReject "stage8_reject_old_pure_module_header"
+    "pure module M exposing (main)\n\nmain : Int\nmain = 0\n"
+    "layer keyword (`core`, `format`, `shell`, or `ffi`)"
+  assertReject "stage8_reject_defer_in_core"
+    "core module M exposing (main)\n\nmain : Int\nmain =\n  let x = 1\n      defer ()\n  in x\n"
+    "`defer` is only permitted in Layer 3 `shell`"
+  assertReject "stage8_reject_errdefer_in_format"
+    "format module M exposing (main)\n\nmain : Int\nmain =\n  let x = 1\n      errdefer ()\n  in x\n"
+    "`errdefer` is only permitted in Layer 3 `shell`"
+  assertReject "stage8_reject_try_outside_let"
+    "core module M exposing (f)\n\nf : Maybe Int -> Maybe Int\nf m = try m\n"
+    "`try` is only permitted as the RHS of a `let`"
+  assertReject "stage8_reject_try_mix_result_in_maybe"
+    "core module M exposing (f)\n\nf : Result Int Int -> Maybe Int\nf r =\n  let x = try r\n  in Just x\n"
+    "cannot use `try` on `Result` inside an expression returning `Maybe`"
+  assertReject "stage8_reject_try_mix_maybe_in_result"
+    "core module M exposing (f)\n\nf : Maybe Int -> Result Int Int\nf m =\n  let x = try m\n  in Ok x\n"
+    "cannot use `try` on `Maybe` inside an expression returning `Result`"
+  assertReject "stage8_reject_try_error_mismatch"
+    "core module M exposing (f)\n\nf : Result Int Int -> Result String Int\nf r =\n  let x = try r\n  in Ok x\n"
+    "type mismatch: expected `String`, got `Int`"
+  assertReject "stage8_reject_try_on_non_result_maybe"
+    "core module M exposing (f)\n\nf : Int -> Maybe Int\nf n =\n  let x = try n\n  in Just x\n"
+    "`try` requires a `Result` or `Maybe` expression"
+  assertReject "stage8_reject_try_leaks_linear_file_without_errdefer"
+    ("shell module M exposing (bad)\n\n" ++
+     "bad : &String -> Result IoError String\n" ++
+     "bad path =\n" ++
+     "  let f = try File.openRead path\n" ++
+     "      text = try File.readAll !f\n" ++
+     "      _ = File.close f\n" ++
+     "  in Ok text\n")
+    "linear"
+  assertReject "stage8_reject_defer_double_close_when_returned"
+    ("shell module M exposing (bad)\n\n" ++
+     "bad : &String -> Result IoError File\n" ++
+     "bad path =\n" ++
+     "  let f = try File.openRead path\n" ++
+     "      defer File.close f\n" ++
+     "  in Ok f\n")
+    "moved"
+  assertReject "stage8_reject_defer_drops_linear_result"
+    ("shell module M exposing (bad)\n\n" ++
+     "linear data Res = Res Int\n" ++
+     "mk : Unit -> Res\nmk () = Res 1\n\n" ++
+     "bad : Int -> Int\n" ++
+     "bad x =\n" ++
+     "  let defer mk ()\n" ++
+     "  in x\n")
+    "linear"
+
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
   runDifferentialCase tc "arith_basic"
@@ -2509,11 +2561,11 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 7))
 
   runDifferentialCase tc "short_circuit"
-    "pure module Sc exposing (main)\n\nmain : Bool\nmain =\n  let a = False && (1 / 0 == 0)\n      b = True || (1 / 0 == 0)\n      c = not a && b\n  in c\n"
+    "format module Sc exposing (main)\n\nmain : Bool\nmain =\n  let a = False && (1 / 0 == 0)\n      b = True || (1 / 0 == 0)\n      c = not a && b\n  in c\n"
     (.ok (.bool true))
 
   runDifferentialCase tc "nested_let_and_hm_helper"
-    "pure module Nested exposing (main)\n\nscale x k = x * k + 0\n\nmain : Int\nmain =\n  let _unused = 999\n      _ = 123\n      a =\n        let b = 3\n            b = b + 4\n        in scale b 2\n      c = a + 6\n  in c\n"
+    "format module Nested exposing (main)\n\nscale x k = x * k + 0\n\nmain : Int\nmain =\n  let _unused = 999\n      _ = 123\n      a =\n        let b = 3\n            b = b + 4\n        in scale b 2\n      c = a + 6\n  in c\n"
     (.ok (.int 20))
 
   runDifferentialCase tc "pipe_data_first"
@@ -2521,7 +2573,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.bool true))
 
   runDifferentialCase tc "case_i64min_and_nontaken_trap"
-    "pure module CaseEdge exposing (main)\n\ncheck : Int -> Int\ncheck x =\n  case x of\n    -9223372036854775808 -> 42\n    0 -> 1 / 0\n    _ -> 99\n\nmain : Int\nmain = check (-9223372036854775808)\n"
+    "format module CaseEdge exposing (main)\n\ncheck : Int -> Int\ncheck x =\n  case x of\n    -9223372036854775808 -> 42\n    0 -> 1 / 0\n    _ -> 99\n\nmain : Int\nmain = check (-9223372036854775808)\n"
     (.ok (.int 42))
 
   runDifferentialCase tc "case_and_guards"
@@ -2529,7 +2581,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int (100 + 200 + (5 + (-1)) + (30 + 1))))
 
   runDifferentialCase tc "unit_main"
-    "pure module UnitMod exposing (main)\n\nmain : Unit\nmain =\n  case () == () of\n    True -> ()\n    False -> ()\n"
+    "format module UnitMod exposing (main)\n\nmain : Unit\nmain =\n  case () == () of\n    True -> ()\n    False -> ()\n"
     (.ok .unit)
 
   runDifferentialCase tc "recursion_and_mutual"
@@ -2733,7 +2785,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- M3.1: `String` ops + strict RFC 3629 `String.fromUtf8` (valid + invalid UTF-8 never U+FFFD!)
   runDifferentialCase tc "m3_string_ops_and_utf8"
-    ("pure module StrTest exposing (main)\n\n" ++
+    ("format module StrTest exposing (main)\n\n" ++
      "mkByte : Byte -> Int -> Byte\n" ++
      "mkByte fallback n =\n" ++
      "  case Byte.fromInt n of\n" ++
@@ -2774,7 +2826,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- M3.2: Contiguous owned `Array a` (Int & String elements), in-place `set`/`push`/`swap`/`append`, `copy`, `==`
   runDifferentialCase tc "m3_array_ops_and_strings"
-    ("pure module ArrTest exposing (main)\n\n" ++
+    ("format module ArrTest exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let xs = [10, 20, 30]\n" ++
@@ -2794,7 +2846,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- M3.3: Slab-backed `Arena a` (crossing 64-element slab boundary!) with typed `ArenaId Node`, `&'a` borrows & heap-owning nodes
   runDifferentialCase tc "m3_arena_dag_borrows"
-    ("pure module ArenaTest exposing (main)\n\n" ++
+    ("format module ArenaTest exposing (main)\n\n" ++
      "record Node = { label : String, weight : Int, next : Maybe (ArenaId Node) }\n\n" ++
      "fillArena : Arena Node -> Int -> Maybe (ArenaId Node) -> (Arena Node, Maybe (ArenaId Node))\n" ++
      "fillArena arn n prev decreases n =\n" ++
@@ -2921,7 +2973,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
        "  let Money c = acc.cents\n" ++
        "  in c + String.length acc.owner\n")
     , ("PureLedger.xy",
-       "pure module Pure.Ledger exposing (runLedger)\n" ++
+       "format module Pure.Ledger exposing (runLedger)\n" ++
        "import Core.Account as Acc exposing (Money(..))\n\n" ++
        "runLedger : String -> Int -> Int\n" ++
        "runLedger who bonus =\n" ++
@@ -2929,7 +2981,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
        "      a1 = Acc.deposit a0 (Money bonus)\n" ++
        "  in Acc.balance &a1\n")
     , ("App.xy",
-       "pure module App exposing (main)\n" ++
+       "format module App exposing (main)\n" ++
        "import Pure.Ledger\n\n" ++
        "main : Int\n" ++
        "main = Ledger.runLedger \"Ada\" 250\n")
@@ -3127,7 +3179,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int (10 + 2 + 10)))
 
   runDifferentialCase tc "stage1_unannot_single_borrow_return_and_multi_borrow_non_return"
-    ("pure module BorrowInfer exposing (main, firstElem, sumLens, sumPair)\n\n" ++
+    ("format module BorrowInfer exposing (main, firstElem, sumLens, sumPair)\n\n" ++
      "firstElem arr = Array.get arr 0\n\n" ++
      "sumLens s1 s2 = String.length s1 + String.length s2\n\n" ++
      "sumPair (a, b) = String.length a + String.length b\n\n" ++
@@ -3158,67 +3210,67 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- === Runtime Trap Differential Suite (Int + Float + Byte + Array/Arena/String OOB) ===
   runDifferentialCase tc "trap_add_overflow"
-    "pure module T1 exposing (main)\n\nmain : Int\nmain = 9223372036854775807 + 1\n"
+    "format module T1 exposing (main)\n\nmain : Int\nmain = 9223372036854775807 + 1\n"
     (.trap .intOverflow)
 
   runDifferentialCase tc "trap_sub_overflow"
-    "pure module T2 exposing (main)\n\nmain : Int\nmain = (-9223372036854775808) - 1\n"
+    "format module T2 exposing (main)\n\nmain : Int\nmain = (-9223372036854775808) - 1\n"
     (.trap .intOverflow)
 
   runDifferentialCase tc "trap_mul_overflow"
-    "pure module T3 exposing (main)\n\nmain : Int\nmain = 3037000500 * 3037000500\n"
+    "format module T3 exposing (main)\n\nmain : Int\nmain = 3037000500 * 3037000500\n"
     (.trap .intOverflow)
 
   runDifferentialCase tc "trap_neg_i64min"
-    "pure module T4 exposing (main)\n\nmain : Int\nmain =\n  let m = -9223372036854775808\n  in -m\n"
+    "format module T4 exposing (main)\n\nmain : Int\nmain =\n  let m = -9223372036854775808\n  in -m\n"
     (.trap .intOverflow)
 
   runDifferentialCase tc "trap_div_zero"
-    "pure module T5 exposing (main)\n\nmain : Int\nmain = 10 / 0\n"
+    "format module T5 exposing (main)\n\nmain : Int\nmain = 10 / 0\n"
     (.trap .divByZero)
 
   runDifferentialCase tc "trap_mod_zero"
-    "pure module T6 exposing (main)\n\nmain : Int\nmain = 10 % 0\n"
+    "format module T6 exposing (main)\n\nmain : Int\nmain = 10 % 0\n"
     (.trap .divByZero)
 
   runDifferentialCase tc "trap_div_i64min_neg1"
-    "pure module T7 exposing (main)\n\nmain : Int\nmain = (-9223372036854775808) / (-1)\n"
+    "format module T7 exposing (main)\n\nmain : Int\nmain = (-9223372036854775808) / (-1)\n"
     (.trap .intOverflow)
 
   runDifferentialCase tc "trap_mod_i64min_neg1"
-    "pure module T8 exposing (main)\n\nmain : Int\nmain = (-9223372036854775808) % (-1)\n"
+    "format module T8 exposing (main)\n\nmain : Int\nmain = (-9223372036854775808) % (-1)\n"
     (.trap .intOverflow)
 
   runDifferentialCase tc "trap_float_nan_div"
-    "pure module F1 exposing (main)\n\nmain : Float\nmain = Float.div 0.0 0.0\n"
+    "format module F1 exposing (main)\n\nmain : Float\nmain = Float.div 0.0 0.0\n"
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "trap_float_inf_div"
-    "pure module F2 exposing (main)\n\nmain : Float\nmain = Float.div 1.0 0.0\n"
+    "format module F2 exposing (main)\n\nmain : Float\nmain = Float.div 1.0 0.0\n"
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "trap_float_sqrt_neg"
-    "pure module F3 exposing (main)\n\nmain : Float\nmain = Float.sqrt (-1.0)\n"
+    "format module F3 exposing (main)\n\nmain : Float\nmain = Float.sqrt (-1.0)\n"
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "trap_float_mul_overflow"
-    "pure module F4 exposing (main)\n\nmain : Float\nmain = Float.mul 1.0e308 10.0\n"
+    "format module F4 exposing (main)\n\nmain : Float\nmain = Float.mul 1.0e308 10.0\n"
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "trap_byte_add_overflow"
-    "pure module B1 exposing (main)\n\nmain : Int\nmain =\n  case (Byte.fromInt 200, Byte.fromInt 100) of\n    (Just a, Just b) -> Byte.toInt (Byte.add a b)\n    _ -> 0\n"
+    "format module B1 exposing (main)\n\nmain : Int\nmain =\n  case (Byte.fromInt 200, Byte.fromInt 100) of\n    (Just a, Just b) -> Byte.toInt (Byte.add a b)\n    _ -> 0\n"
     (.trap .byteOverflow)
 
   runDifferentialCase tc "trap_byte_sub_underflow"
-    "pure module B2 exposing (main)\n\nmain : Int\nmain =\n  case (Byte.fromInt 10, Byte.fromInt 20) of\n    (Just a, Just b) -> Byte.toInt (Byte.sub a b)\n    _ -> 0\n"
+    "format module B2 exposing (main)\n\nmain : Int\nmain =\n  case (Byte.fromInt 10, Byte.fromInt 20) of\n    (Just a, Just b) -> Byte.toInt (Byte.sub a b)\n    _ -> 0\n"
     (.trap .byteOverflow)
 
   runDifferentialCase tc "trap_array_oob"
-    "pure module O1 exposing (main)\n\nmain : Int\nmain =\n  let xs = [1, 2, 3]\n  in copy (Array.get &xs 5)\n"
+    "format module O1 exposing (main)\n\nmain : Int\nmain =\n  let xs = [1, 2, 3]\n  in copy (Array.get &xs 5)\n"
     (.trap .indexOutOfBounds)
 
   runDifferentialCase tc "trap_arena_wrong_arena_handle"
-    ("pure module O2 exposing (main)\n\n" ++
+    ("format module O2 exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (a1, id1) = Arena.alloc (Arena.new ()) 7\n" ++
@@ -3228,14 +3280,14 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .invalidHandle)
 
   runDifferentialCase tc "trap_str_byte_oob"
-    "pure module O3 exposing (main)\n\nmain : Int\nmain = Byte.toInt (String.byteAt &\"hi\" 2)\n"
+    "format module O3 exposing (main)\n\nmain : Int\nmain = Byte.toInt (String.byteAt &\"hi\" 2)\n"
     (.trap .indexOutOfBounds)
 
   -- Deep S1 Batch S1-3: C2-S1-1 (discarding declared borrow fields), C2-S1-2 (nested borrowed
   -- containers & unboxed borrow wrappers), C4-S1-1 (distinct owned vs borrow tuple/array drop/clone),
   -- and C2-S1-6 (multi-level nested record update with heap fields) under -O3 & ASan+UBSan+leak check!
   runDifferentialCase tc "s1_c2_1_discard_borrow_fields_no_uaf"
-    ("pure module S1C21 exposing (main)\n\n" ++
+    ("format module S1C21 exposing (main)\n\n" ++
      "record View 'a = { label : String, text : &'a String }\n\n" ++
      "checkTuple : &String -> Int\n" ++
      "checkTuple r =\n" ++
@@ -3259,7 +3311,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 24))
 
   runDifferentialCase tc "s1_c2_2_nested_borrow_and_owned_destructure"
-    ("pure module S1C22 exposing (main)\n\n" ++
+    ("format module S1C22 exposing (main)\n\n" ++
      "record Inner = { tag : Int, label : String }\n" ++
      "record BorrowOuter 'a = { inner : &'a Inner, note : String }\n" ++
      "data BorrowWrap 'a = BW (&'a Inner)\n" ++
@@ -3287,7 +3339,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 31))
 
   runDifferentialCase tc "s1_c4_1_owned_vs_borrow_tuple_array_runtime"
-    ("pure module S1C41 exposing (main)\n\n" ++
+    ("format module S1C41 exposing (main)\n\n" ++
      "useBoth : &String -> Int\n" ++
      "useBoth r =\n" ++
      "  let p1 = (1, \"owned1\")\n" ++
@@ -3308,7 +3360,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 31))
 
   runDifferentialCase tc "s1_c2_6_nested_record_update_heap_fields"
-    ("pure module S1C26 exposing (main)\n\n" ++
+    ("format module S1C26 exposing (main)\n\n" ++
      "record Leaf = { label : String, count : Int }\n" ++
      "record Mid = { leaf : Leaf, tag : String }\n" ++
      "record Top = { mid : Mid, header : String }\n\n" ++
@@ -3322,7 +3374,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- === Stage 2 differential suite: runtime-tagged Arena, generational SlotMap, compacting GcArena ===
   runDifferentialCase tc "stage2_arena_typed_handles_and_tryget"
-    ("pure module Stage2Arena exposing (main)\n\n" ++
+    ("format module Stage2Arena exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (a1, id1) = Arena.alloc (Arena.new ()) \"alpha\"\n" ++
@@ -3347,7 +3399,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 20))
 
   runDifferentialCase tc "stage2_slotmap_generational_aba_and_strings"
-    ("pure module Stage2SlotMap exposing (main)\n\n" ++
+    ("format module Stage2SlotMap exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) \"first\"\n" ++
@@ -3400,7 +3452,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 84))
 
   runDifferentialCase tc "stage2_slotmap_drain_affine_strings_and_order"
-    ("pure module Stage2SlotMapDrain exposing (main)\n\n" ++
+    ("format module Stage2SlotMapDrain exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) \"aa\"\n" ++
@@ -3419,7 +3471,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 537))
 
   runDifferentialCase tc "stage2_secondary_map_aba_clear_copy_strings"
-    ("pure module Stage2SecMap exposing (Entry(..), main)\n\n" ++
+    ("format module Stage2SecMap exposing (Entry(..), main)\n\n" ++
      "record Entry = { id : SlotId String, rank : Int } deriving (Ord)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
@@ -3475,7 +3527,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 81))
 
   runDifferentialCase tc "trap_secmap_wrong_map_set"
-    ("pure module TrapSecWrongMap exposing (main)\n\n" ++
+    ("format module TrapSecWrongMap exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (sm1, _id1) = SlotMap.insert (SlotMap.new ()) 1\n" ++
@@ -3486,7 +3538,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .invalidHandle)
 
   runDifferentialCase tc "trap_secmap_stale_gen_set"
-    ("pure module TrapSecStaleGen exposing (main)\n\n" ++
+    ("format module TrapSecStaleGen exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) 1\n" ++
@@ -3499,7 +3551,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .invalidHandle)
 
   runDifferentialCase tc "bang_token_threading_pure_and_pipes"
-    ("pure module BangSugar exposing (main)\n\n" ++
+    ("format module BangSugar exposing (main)\n\n" ++
      "swap : Int -> Int -> (Int, Int)\n" ++
      "swap a b = (b, a)\n\n" ++
      "addAndSwap : Int -> Int -> (Int, Int, Int)\n" ++
@@ -3530,7 +3582,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 170))
 
   runDifferentialCase tc "stage2_gcarena_cyclic_graph_and_compaction"
-    ("pure module Stage2GcArena exposing (main)\n\n" ++
+    ("format module Stage2GcArena exposing (main)\n\n" ++
      "record Node = { label : String, weight : Int, next : Maybe (GcId Node) }\n\n" ++
      "nodeChildren : &Node -> Array (GcId Node)\n" ++
      "nodeChildren n =\n" ++
@@ -3581,7 +3633,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 4375))
 
   runDifferentialCase tc "stage2_gcarena_stale_id_traps"
-    ("pure module Stage2GcTrap1 exposing (main)\n\n" ++
+    ("format module Stage2GcTrap1 exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (gc, id0) = GcArena.alloc (GcArena.new ()) 42\n" ++
@@ -3590,7 +3642,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .invalidHandle)
 
   runDifferentialCase tc "stage2_gcarena_wrong_arena_set_traps"
-    ("pure module Stage2GcTrap2 exposing (main)\n\n" ++
+    ("format module Stage2GcTrap2 exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (gc1, id1) = GcArena.alloc (GcArena.new ()) 1\n" ++
@@ -3602,7 +3654,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- === Stage 3 (Layers 1 & 2) differential suite: deterministic scoped fork-join `Par.join` & `Par.map` ===
   runDifferentialCase tc "stage3_par_join_and_par_map_borrows"
-    ("pure module Stage3Par exposing (main)\n\n" ++
+    ("format module Stage3Par exposing (main)\n\n" ++
      "buildRange : Array Int -> Int -> Int -> Array Int\n" ++
      "buildRange acc cur n decreases n =\n" ++
      "  case n <= 0 of\n" ++
@@ -3643,7 +3695,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- === Straightforward v1 items + Odin/Zig fixed-width ints, Float/Float32 math, SIMD Vec2/3/4 ===
   runDifferentialCase tc "v1_assert_and_named_int_bounds"
-    ("pure module BoundsAssert exposing (main)\n\n" ++
+    ("format module BoundsAssert exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let () = assert True\n" ++
@@ -3661,7 +3713,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 256))
 
   runDifferentialCase tc "v1_assert_false_traps"
-    ("pure module AssertTrap exposing (main)\n\n" ++
+    ("format module AssertTrap exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let () = assert (2 + 2 == 5)\n" ++
@@ -3669,7 +3721,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .assertionFailed)
 
   runDifferentialCase tc "odin_zig_fixed_width_ints_ops_wrapping_bitwise"
-    ("pure module FixedInts exposing (main)\n\n" ++
+    ("format module FixedInts exposing (main)\n\n" ++
      "record Packet = { a : Int32, b : UInt32, c : UInt64, d : Float32 } deriving (Eq, Ord)\n\n" ++
      "u32 : Int -> UInt32\n" ++
      "u32 n = case UInt32.fromInt n of\n" ++
@@ -3754,7 +3806,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 777))
 
   runDifferentialCase tc "odin_zig_int32_overflow_traps"
-    ("pure module I32Ovf exposing (main)\n\n" ++
+    ("format module I32Ovf exposing (main)\n\n" ++
      "main : Int32\n" ++
      "main =\n" ++
      "  let one = case Int32.fromInt 1 of\n" ++
@@ -3764,7 +3816,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .intOverflow)
 
   runDifferentialCase tc "odin_zig_uint32_underflow_traps"
-    ("pure module U32Und exposing (main)\n\n" ++
+    ("format module U32Und exposing (main)\n\n" ++
      "main : UInt32\n" ++
      "main =\n" ++
      "  let one = case UInt32.fromInt 1 of\n" ++
@@ -3774,7 +3826,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .intOverflow)
 
   runDifferentialCase tc "odin_zig_float_and_float32_operators_and_math"
-    ("pure module FloatMath exposing (main)\n\n" ++
+    ("format module FloatMath exposing (main)\n\n" ++
      "near64 : Float -> Float -> Float -> Bool\n" ++
      "near64 a b eps = Float.abs (a - b) < eps\n\n" ++
      "near32 : Float32 -> Float32 -> Float32 -> Bool\n" ++
@@ -3825,19 +3877,19 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 888))
 
   runDifferentialCase tc "odin_zig_float32_narrow_overflow_traps"
-    ("pure module F32Ovf exposing (main)\n\n" ++
+    ("format module F32Ovf exposing (main)\n\n" ++
      "main : Float32\n" ++
      "main = Float.toFloat32 1.0e300\n")
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "odin_zig_float_log_neg_traps"
-    ("pure module FLogTrap exposing (main)\n\n" ++
+    ("format module FLogTrap exposing (main)\n\n" ++
      "main : Float\n" ++
      "main = Float.log (-1.0)\n")
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "odin_zig_simd_vec2_vec3_vec4_ops"
-    ("pure module SimdVecs exposing (main)\n\n" ++
+    ("format module SimdVecs exposing (main)\n\n" ++
      "f32 : Float -> Float32\n" ++
      "f32 x = Float.toFloat32 x\n\n" ++
      "sumBorrowed3 : &Vec3 -> Float32\n" ++
@@ -3875,7 +3927,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 999))
 
   runDifferentialCase tc "odin_zig_vec3_div_zero_traps"
-    ("pure module VecDivZero exposing (main)\n\n" ++
+    ("format module VecDivZero exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let a = Vec3.new (Float32.fromInt 1) (Float32.fromInt 2) (Float32.fromInt 3)\n" ++
@@ -3886,7 +3938,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- === Stage 4: Typed numeric literal suffixes, fixed-width patterns, bit shifts/rotates/bit counts ===
   runDifferentialCase tc "stage4_typed_numeric_literals_and_patterns"
-    ("pure module Stage4Lits exposing (classifyByte, classifyI32, main)\n\n" ++
+    ("format module Stage4Lits exposing (classifyByte, classifyI32, main)\n\n" ++
      "classifyByte : Byte -> Int\n" ++
      "classifyByte b =\n" ++
      "  case b of\n" ++
@@ -3919,7 +3971,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 660))
 
   runDifferentialCase tc "stage4_bit_shifts_rotates_and_counts_all_widths"
-    ("pure module Stage4Bits exposing (main)\n\n" ++
+    ("format module Stage4Bits exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  -- Int (64-bit signed)\n" ++
@@ -3961,27 +4013,27 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 777))
 
   runDifferentialCase tc "stage4_trap_int_shl_64"
-    "pure module T1 exposing (main)\n\nmain : Int\nmain = Int.shl 1 64\n"
+    "format module T1 exposing (main)\n\nmain : Int\nmain = Int.shl 1 64\n"
     (.trap .invalidShift)
   runDifferentialCase tc "stage4_trap_int_shl_neg"
-    "pure module T2 exposing (main)\n\nmain : Int\nmain = Int.shl 1 (-1)\n"
+    "format module T2 exposing (main)\n\nmain : Int\nmain = Int.shl 1 (-1)\n"
     (.trap .invalidShift)
   runDifferentialCase tc "stage4_trap_i32_ashr_32"
-    "pure module T3 exposing (main)\n\nmain : Int\nmain = Int32.toInt (Int32.ashr 1i32 32)\n"
+    "format module T3 exposing (main)\n\nmain : Int\nmain = Int32.toInt (Int32.ashr 1i32 32)\n"
     (.trap .invalidShift)
   runDifferentialCase tc "stage4_trap_u32_rotl_32"
-    "pure module T4 exposing (main)\n\nmain : Int\nmain = UInt32.toInt (UInt32.rotl 1u32 32)\n"
+    "format module T4 exposing (main)\n\nmain : Int\nmain = UInt32.toInt (UInt32.rotl 1u32 32)\n"
     (.trap .invalidShift)
   runDifferentialCase tc "stage4_trap_u64_rotr_neg"
-    "pure module T5 exposing (main)\n\nmain : Int\nmain = UInt64.wrappingToInt (UInt64.rotr 1u64 (-1))\n"
+    "format module T5 exposing (main)\n\nmain : Int\nmain = UInt64.wrappingToInt (UInt64.rotr 1u64 (-1))\n"
     (.trap .invalidShift)
   runDifferentialCase tc "stage4_trap_byte_lshr_8"
-    "pure module T6 exposing (main)\n\nmain : Int\nmain = Byte.toInt (Byte.lshr 1u8 8)\n"
+    "format module T6 exposing (main)\n\nmain : Int\nmain = Byte.toInt (Byte.lshr 1u8 8)\n"
     (.trap .invalidShift)
 
   -- === Stage 5: Unboxed-by-default layout, explicit `Box a`, & bit-packed handles + FIFO + `CompactSlotMap` ===
   runDifferentialCase tc "stage5_unboxed_aggregates_and_arrays"
-    ("pure module Stage5Unboxed exposing (main)\n\n" ++
+    ("format module Stage5Unboxed exposing (main)\n\n" ++
      "record Vertex = { pos : Vec3, uv : Vec2, color : UInt32 } deriving (Eq)\n" ++
      "record Mesh = { name : String, verts : Array Vertex }\n" ++
      "data Shape = Empty | Circle Float32 | Rect Float32 Float32 | Named String Vec2 deriving (Eq)\n\n" ++
@@ -4049,7 +4101,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int (60 + 60 + 7)))
 
   runDifferentialCase tc "stage5_packed_handles_fifo_and_compact_slotmap"
-    ("pure module Stage5Handles exposing (main)\n\n" ++
+    ("format module Stage5Handles exposing (main)\n\n" ++
      "linear data LinRes = LinRes Int\n\n" ++
      "isNoneStr : Maybe (&String) -> Bool\n" ++
      "isNoneStr m = case m of\n" ++
@@ -4206,7 +4258,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- Stage 6 trap differential tests
   runDifferentialCase tc "stage6_trap_slice_get_oob"
-    ("pure module TrapSliceOob exposing (main)\n\n" ++
+    ("format module TrapSliceOob exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let a = [1, 2, 3]\n" ++
@@ -4215,7 +4267,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .indexOutOfBounds)
 
   runDifferentialCase tc "stage6_trap_array_slice_inverted"
-    ("pure module TrapSliceInv exposing (main)\n\n" ++
+    ("format module TrapSliceInv exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let a = [1, 2, 3]\n" ++
@@ -4224,7 +4276,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .indexOutOfBounds)
 
   runDifferentialCase tc "stage6_trap_string_slice_mid_utf8"
-    ("pure module TrapUtf8Slice exposing (main)\n\n" ++
+    ("format module TrapUtf8Slice exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let s = \"αβ\"\n" ++
@@ -4304,7 +4356,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int (10 + 1 + 22 + 103)))
 
   runDifferentialCase tc "stage7_trap_array_replace_oob"
-    ("pure module TrapArrReplace exposing (main)\n\n" ++
+    ("format module TrapArrReplace exposing (main)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (_a, x) = Array.replace [1, 2] 5 99\n" ++
@@ -4430,18 +4482,74 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     , ("Stage7Stdlib.xy", stdlibMainSrc) ]
     (.ok (.int (90 + 225 + 555)))
 
+  -- === Stage 8 differential test: prefix `try` (Result & Maybe + `|>` precedence) and `IoError` ADT ===
+  runDifferentialCase tc "stage8_try_result_maybe_and_ioerror"
+    ("core module Stage8Try exposing (main)\n\n" ++
+     "data AppErr = BadNum Int | Wrapped String deriving (Eq, Ord, Hash, Debug)\n\n" ++
+     "mapErr : Result e1 a -> (e1 -> e2) -> Result e2 a\n" ++
+     "mapErr r f =\n" ++
+     "  case r of\n" ++
+     "    Ok v -> Ok v\n" ++
+     "    Err e -> Err (f e)\n\n" ++
+     "parsePos : Int -> Result Int Int\n" ++
+     "parsePos n =\n" ++
+     "  case n > 0 of\n" ++
+     "    True -> Ok (n * 10)\n" ++
+     "    False -> Err (-n)\n\n" ++
+     "-- `try` binds looser than function application AND `|>`!\n" ++
+     "computeRes : Int -> Int -> Result AppErr Int\n" ++
+     "computeRes a b =\n" ++
+     "  let x = try parsePos a |> mapErr (\\e -> BadNum e)\n" ++
+     "      y = try parsePos b |> mapErr (\\e -> BadNum e)\n" ++
+     "  in Ok (x + y)\n\n" ++
+     "safeDivMb : Int -> Int -> Maybe Int\n" ++
+     "safeDivMb a b =\n" ++
+     "  case b == 0 of\n" ++
+     "    True -> Nothing\n" ++
+     "    False -> Just (a / b)\n\n" ++
+     "computeMb : Int -> Int -> Int -> Maybe Int\n" ++
+     "computeMb a b c =\n" ++
+     "  let q1 = try safeDivMb a b\n" ++
+     "      q2 = try safeDivMb q1 c\n" ++
+     "  in Just (q2 + 1)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let rOk = computeRes 3 4\n" ++
+     "      rErr = computeRes 3 (-7)\n" ++
+     "      mOk = computeMb 100 5 4\n" ++
+     "      mNone = computeMb 100 0 4\n" ++
+     "      e1 = InvalidUtf8 12\n" ++
+     "      e2 = NotFound\n" ++
+     "      okIo = (e1 != e2) && (IoError.compare &Eof &e1 == LT)\n" ++
+     "          && (IoError.debug &e1 == \"InvalidUtf8(12)\")\n" ++
+     "          && (IoError.debug &NotFound == \"NotFound\")\n" ++
+     "          && (Hash.hash &e1 == Hash.hash &(InvalidUtf8 12))\n" ++
+     "      okTry = (rOk == Ok 70) && (rErr == Err (BadNum 7))\n" ++
+     "           && (mOk == Just 6) && (mNone == Nothing)\n" ++
+     "  in case okIo && okTry of\n" ++
+     "    True -> 808\n" ++
+     "    False -> -1\n")
+    (.ok (.int 808))
+
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
   IO.FS.createDirAll "out"
   let ioSrc :=
     "shell module ShellIo exposing (main)\n\n" ++
+    "ioCode : IoError -> Int\n" ++
+    "ioCode e = case e of\n" ++
+    "  Eof -> 0\n" ++
+    "  InvalidUtf8 off -> -(off + 1)\n" ++
+    "  NotFound -> 2\n" ++
+    "  PermissionDenied -> 13\n" ++
+    "  OsError n -> n\n\n" ++
     "main : Console -> Console\n" ++
     "main c =\n" ++
     "  let path = \"out/m3_io_test.txt\"\n" ++
     "      c = Console.print c &\"writing file\"\n" ++
     "      c =\n" ++
     "        case File.openWrite &path of\n" ++
-    "          Err code -> Console.printInt c code\n" ++
+    "          Err err -> Console.printInt c (ioCode err)\n" ++
     "          Ok f ->\n" ++
     "            let (f, wRes) = File.write f &\"hello from xylem\"\n" ++
     "                _ = wRes\n" ++
@@ -4449,12 +4557,12 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "            in Console.print c &\"write ok\"\n" ++
     "      c =\n" ++
     "        case File.openRead &path of\n" ++
-    "          Err code -> Console.printInt c code\n" ++
+    "          Err err -> Console.printInt c (ioCode err)\n" ++
     "          Ok f ->\n" ++
     "            let (f, rRes) = File.readAll f\n" ++
     "                _ = File.close f\n" ++
     "            in case rRes of\n" ++
-    "              Err code -> Console.printInt c code\n" ++
+    "              Err err -> Console.printInt c (ioCode err)\n" ++
     "              Ok text -> Console.print c &text\n" ++
     "  in c\n"
   runNativeCase tc "m3_shell_console_and_file_io" [("ShellIo.xy", ioSrc)] []
@@ -4533,10 +4641,11 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "main c =\n" ++
     "  let nulPath = \"out/m5_b4_should_not_exist\\0ignored\"\n" ++
     "      c = case File.openWrite &nulPath of\n" ++
-    "        Err code ->\n" ++
+    "        Err (OsError code) ->\n" ++
     "          case code > 0 of\n" ++
     "            True -> Console.printInt c 1\n" ++
     "            False -> Console.printInt c 0\n" ++
+    "        Err _ -> Console.printInt c 0\n" ++
     "        Ok f ->\n" ++
     "          let _ = File.close f\n" ++
     "          in Console.printInt c 0\n" ++
@@ -4546,7 +4655,8 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "          let (f, res) = File.readAll f\n" ++
     "              _ = File.close f\n" ++
     "          in case res of\n" ++
-    "            Err code -> Console.printInt c code\n" ++
+    "            Err (InvalidUtf8 off) -> Console.printInt c (-(off + 1))\n" ++
+    "            Err _ -> Console.printInt c 888\n" ++
     "            Ok _ -> Console.printInt c 999\n" ++
     "      bOut = case Byte.fromInt 41 of\n" ++
     "        Just b -> Byte.toInt (Boundary.byteInc b)\n" ++
@@ -4859,13 +4969,15 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     [("BangShell.xy", bangShellSrc)] []
     "start\npipe1\npipe2\nfrom-worker\nbang-ok\n"
 
-  -- 8. Layer 3 `Console.readLine`: valid UTF-8, CRLF stripping, clean EOF (Err 0), and invalid UTF-8 (Err -(bad+1))!
+  -- 8. Layer 3 `Console.readLine`: valid UTF-8, CRLF stripping, clean Eof, and InvalidUtf8 offset!
   let readLineSrc :=
     "shell module ReadLineShell exposing (main)\n\n" ++
-    "printLineRes : Console -> Result Int String -> Console\n" ++
+    "printLineRes : Console -> Result IoError String -> Console\n" ++
     "printLineRes c res = case res of\n" ++
     "  Ok s -> Console.print c &s\n" ++
-    "  Err code -> Console.printInt c code\n\n" ++
+    "  Err Eof -> Console.printInt c 0\n" ++
+    "  Err (InvalidUtf8 off) -> Console.printInt c (-(off + 1))\n" ++
+    "  Err _ -> Console.printInt c 999\n\n" ++
     "main : Console -> Console\n" ++
     "main c =\n" ++
     "  let r1 = Console.readLine !c\n" ++
@@ -5129,6 +5241,123 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if testFilterOut.exitCode != 0 || !containsSubstr testFilterOut.stdout "1 passed, 0 failed" then
     throw <| IO.userError s!"FAIL [stage7_cli_xylem_test_filter]: exit={testFilterOut.exitCode}\nstdout: {testFilterOut.stdout}\nstderr: {testFilterOut.stderr}"
 
+  -- === Stage 8 native shell test: `try` + `!token` + lexical `defer` / `errdefer` + structured `IoError` (0 FD & 0 heap leaks!) ===
+  let s8ShellSrc :=
+    "shell module Stage8Shell exposing (main)\n\n" ++
+    "copyFile : &String -> &String -> Result IoError Int\n" ++
+    "copyFile src dst =\n" ++
+    "  let fIn = try File.openRead src\n" ++
+    "      defer File.close fIn\n" ++
+    "      text = try File.readAll !fIn\n" ++
+    "      fOut = try File.openWrite dst\n" ++
+    "      defer File.close fOut\n" ++
+    "      try File.write !fOut &text\n" ++
+    "  in Ok (String.length &text)\n\n" ++
+    "openAndCheck : &String -> Result IoError (File, String)\n" ++
+    "openAndCheck path =\n" ++
+    "  let f = try File.openRead path\n" ++
+    "      errdefer File.close f\n" ++
+    "      text = try File.readAll !f\n" ++
+    "  in Ok (f, text)\n\n" ++
+    "manualCloseDisarmsDefer : &String -> Result IoError String\n" ++
+    "manualCloseDisarmsDefer path =\n" ++
+    "  let f = try File.openRead path\n" ++
+    "      defer File.close f\n" ++
+    "      text = try File.readAll !f\n" ++
+    "      _ = File.close f\n" ++
+    "  in Ok text\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let srcPath = \"out/stage8_src.txt\"\n" ++
+    "      dstPath = \"out/stage8_dst.txt\"\n" ++
+    "      missPath = \"out/stage8_does_not_exist_xyz.txt\"\n" ++
+    "      badUtf8Path = \"out/m5_b4_bad_utf8.bin\"\n" ++
+    "      _ = case File.openWrite &srcPath of\n" ++
+    "        Ok fw ->\n" ++
+    "          let _ = File.write !fw &\"stage8-defer-ok\"\n" ++
+    "              _ = File.close fw\n" ++
+    "          in ()\n" ++
+    "        Err _ -> ()\n" ++
+    "      c = case copyFile &srcPath &dstPath of\n" ++
+    "        Ok n -> Console.printInt c n\n" ++
+    "        Err _ -> Console.printInt c (-1)\n" ++
+    "      -- Missing source -> NotFound (0 leaks)\n" ++
+    "      c = case copyFile &missPath &dstPath of\n" ++
+    "        Err NotFound -> Console.print c &\"not-found\"\n" ++
+    "        _ -> Console.print c &\"bad\"\n" ++
+    "      -- Bad UTF-8 triggers `errdefer File.close f` on `try File.readAll !f` (0 FD leaks!)\n" ++
+    "      c = case openAndCheck &badUtf8Path of\n" ++
+    "        Err (InvalidUtf8 off) -> Console.printInt c off\n" ++
+    "        Ok (f, _) ->\n" ++
+    "          let _ = File.close f\n" ++
+    "          in Console.printInt c (-2)\n" ++
+    "        Err _ -> Console.printInt c (-3)\n" ++
+    "      -- Normal `Ok (f, text)` disarms `errdefer` so caller receives live `f` cleanly\n" ++
+    "      c = case openAndCheck &dstPath of\n" ++
+    "        Ok (f, text) ->\n" ++
+    "          let _ = File.close f\n" ++
+    "          in Console.print c &text\n" ++
+    "        Err _ -> Console.print c &\"err\"\n" ++
+    "      -- Manual early `File.close f` disarms `defer File.close f` (0 double-close)\n" ++
+    "      c = case manualCloseDisarmsDefer &dstPath of\n" ++
+    "        Ok text -> Console.print c &text\n" ++
+    "        Err _ -> Console.print c &\"err\"\n" ++
+    "  in c\n"
+  runNativeCase tc "stage8_shell_ioerror_try_defer_errdefer"
+    [("Stage8Shell.xy", s8ShellSrc)] []
+    "15\nnot-found\n1\nstage8-defer-ok\nstage8-defer-ok\n"
+
+  -- === Stage 8 CLI workflow test: `no_traps_in_core = false` vs `true`, `xylem verify`, and auto-gate on `xylem build` ===
+  let s8Proj : System.FilePath := "out/stage8_proj"
+  IO.FS.createDirAll (s8Proj / "src" / "Core")
+  IO.FS.writeFile (s8Proj / "src" / "Core" / "Calc.xy")
+    ("core module Core.Calc exposing (guardedDiv, unguardedDiv)\n\n" ++
+     "guardedDiv : Int -> Int -> Int\n" ++
+     "guardedDiv a b =\n" ++
+     "  case b > 0 && a >= 0 of\n" ++
+     "    True -> a / b\n" ++
+     "    False -> 0\n\n" ++
+     "unguardedDiv : Int -> Int -> Int\n" ++
+     "unguardedDiv a b = a / b\n")
+  IO.FS.writeFile (s8Proj / "src" / "Core" / "Calc.hol")
+    ("proof Core.Calc\n" ++
+     "theorem guarded_zero : guardedDiv 10 0 = 0 by simp [guardedDiv]\n")
+  IO.FS.writeFile (s8Proj / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import Core.Calc\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c = Console.printInt c (Calc.guardedDiv 42 6)\n")
+  -- 1. With `no_traps_in_core = false` (default): `xylem verify` passes (0 auto trap VCs) AND `xylem build` succeeds!
+  IO.FS.writeFile (s8Proj / "xylem.toml")
+    ("[package]\nname = \"s8_demo\"\nentry = \"src/Main.xy\"\n\n[verify]\nno_traps_in_core = false\n")
+  let s8VerifyFalse <- IO.Process.output { cmd := xylemBin.toString, args := #["verify", (s8Proj / "src" / "Main.xy").toString] }
+  if s8VerifyFalse.exitCode != 0 || !containsSubstr s8VerifyFalse.stdout "verified: Core.Calc (core, 0/0 obligations, 1 theorem(s))" then
+    throw <| IO.userError s!"FAIL [stage8_cli_verify_no_traps_false]: exit={s8VerifyFalse.exitCode}\nstdout: {s8VerifyFalse.stdout}\nstderr: {s8VerifyFalse.stderr}"
+  let s8Bin : System.FilePath := s8Proj / "s8_bin"
+  let s8BuildFalse <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (s8Proj / "src" / "Main.xy").toString, "-o", s8Bin.toString] }
+  if s8BuildFalse.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage8_cli_build_no_traps_false]: exit={s8BuildFalse.exitCode}\nstderr: {s8BuildFalse.stderr}"
+  -- 2. Flip `no_traps_in_core = true`: `xylem build` AUTOMATICALLY runs verification and FAILS on `unguardedDiv`!
+  IO.FS.writeFile (s8Proj / "xylem.toml")
+    ("[package]\nname = \"s8_demo\"\nentry = \"src/Main.xy\"\n\n[verify]\nno_traps_in_core = true\n")
+  let s8BuildStrictFail <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (s8Proj / "src" / "Main.xy").toString, "-o", s8Bin.toString] }
+  if s8BuildStrictFail.exitCode == 0 || !containsSubstr s8BuildStrictFail.stderr "unguardedDiv_div_by_zero" then
+    throw <| IO.userError s!"FAIL [stage8_cli_build_no_traps_true_rejects]: expected trap VC failure, got exit={s8BuildStrictFail.exitCode}\nstderr: {s8BuildStrictFail.stderr}"
+  -- 3. Remove `unguardedDiv` (leaving only `guardedDiv`, whose trap VC is proved automatically inside LCF kernel!): `xylem build` succeeds!
+  IO.FS.writeFile (s8Proj / "src" / "Core" / "Calc.xy")
+    ("core module Core.Calc exposing (guardedDiv)\n\n" ++
+     "guardedDiv : Int -> Int -> Int\n" ++
+     "guardedDiv a b =\n" ++
+     "  case b > 0 && a >= 0 of\n" ++
+     "    True -> a / b\n" ++
+     "    False -> 0\n")
+  let s8BuildStrictOk <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (s8Proj / "src" / "Main.xy").toString, "-o", s8Bin.toString] }
+  if s8BuildStrictOk.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage8_cli_build_no_traps_true_ok]: exit={s8BuildStrictOk.exitCode}\nstderr: {s8BuildStrictOk.stderr}"
+  let s8RunOk <- IO.Process.output { cmd := s8Bin.toString, args := #[], env := leakEnv }
+  if s8RunOk.exitCode != 0 || s8RunOk.stdout != "7\n" then
+    throw <| IO.userError s!"FAIL [stage8_cli_run_strict_ok]: exit={s8RunOk.exitCode} stdout=`{s8RunOk.stdout}` stderr=`{s8RunOk.stderr}`"
+
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
   match verifyModulesWithProof [(s!"{name}.xy", xySrc)] s!"{name}.hol" holSrc with
@@ -5297,7 +5526,7 @@ private def testMilestone4VerificationSuite : IO Unit := do
 
   -- 7. Layer 2 `pure` optional proof file (zero mandatory trap VCs + lightweight theorem!)
   let pureXy :=
-    "pure module PureHelper exposing (inc, double)\n\n" ++
+    "format module PureHelper exposing (inc, double)\n\n" ++
     "inc : Int -> Int\n" ++
     "inc x = x + 1\n\n" ++
     "double : Int -> Int\n" ++
@@ -5312,8 +5541,8 @@ private def testMilestone4VerificationSuite : IO Unit := do
   match verifyModulesWithProof [("PureHelper.xy", pureXy)] "PureHelper.hol" pureHol with
   | .error e => throw <| IO.userError s!"FAIL [m4_verify_layer2_pure_optional_proof]: {e}"
   | .ok rep =>
-    expect "pure module has zero mandatory obligations" (rep.obligationsTotal == 0 && rep.obligationsProved == 0)
-    expect "pure module proved 1 lightweight theorem" (rep.theoremsProved.length == 1)
+    expect "format module has zero mandatory obligations" (rep.obligationsTotal == 0 && rep.obligationsProved == 0)
+    expect "format module proved 1 lightweight theorem" (rep.theoremsProved.length == 1)
 
   -- === Adversarial Soundness Rejection Tests (LCF kernel & VC completeness cannot be cheated!) ===
 
@@ -5492,7 +5721,7 @@ private def testMilestone4VerificationSuite : IO Unit := do
 
   -- R20: Capture-avoiding alpha-renaming when inner binder shadows outer param referenced by `let`
   let capturePureXy :=
-    "pure module CapAvoidPure exposing (Wrap(..), combine)\n\n" ++
+    "format module CapAvoidPure exposing (Wrap(..), combine)\n\n" ++
     "data Wrap = Wrap Int\n\n" ++
     "combine : Int -> Wrap -> Int\n" ++
     "combine x b =\n" ++
@@ -5743,8 +5972,8 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "qed\n")
     "not provably inhabited"
   -- C3-S1-2 Counterexample A: local `foo` must NEVER collide with imported `ModA.foo`
-  let modAFoo := "pure module ModA exposing (foo)\n\nfoo : Int -> Int\nfoo x = x + 1\n"
-  let modBFoo := "pure module ModB exposing (foo, bar)\nimport ModA\n\nfoo : Int -> Int\nfoo _x = 0\n\nbar : Int -> Int\nbar x = ModA.foo x\n"
+  let modAFoo := "format module ModA exposing (foo)\n\nfoo : Int -> Int\nfoo x = x + 1\n"
+  let modBFoo := "format module ModB exposing (foo, bar)\nimport ModA\n\nfoo : Int -> Int\nfoo _x = 0\n\nbar : Int -> Int\nbar x = ModA.foo x\n"
   match verifyModulesWithProof [("ModA.xy", modAFoo), ("ModB.xy", modBFoo)] "ModB.hol"
       "proof ModB\ntheorem bogus : bar 5 = 0 by simp [bar, foo]\n" with
   | .ok _ => throw <| IO.userError "FAIL [s1_c3_2_local_vs_imported_fn]: expected rejection, got ok"
@@ -5752,9 +5981,9 @@ private def testMilestone4VerificationSuite : IO Unit := do
     if !containsSubstr e "arith failed to discharge goal" then
       throw <| IO.userError s!"FAIL [s1_c3_2_local_vs_imported_fn]: unexpected error: {e}"
   -- C3-S1-2 Counterexample B: `ModA.helper` vs `ModC.helper` must stay distinct
-  let modAHelp := "pure module ModA exposing (helper)\n\nhelper : Int -> Int\nhelper _x = 1\n"
-  let modCHelp := "pure module ModC exposing (helper)\n\nhelper : Int -> Int\nhelper _x = 0\n"
-  let modBDiff := "pure module ModB exposing (diff)\nimport ModA\nimport ModC\n\ndiff : Int -> Int\ndiff x = ModA.helper x - ModC.helper x\n"
+  let modAHelp := "format module ModA exposing (helper)\n\nhelper : Int -> Int\nhelper _x = 1\n"
+  let modCHelp := "format module ModC exposing (helper)\n\nhelper : Int -> Int\nhelper _x = 0\n"
+  let modBDiff := "format module ModB exposing (diff)\nimport ModA\nimport ModC\n\ndiff : Int -> Int\ndiff x = ModA.helper x - ModC.helper x\n"
   match verifyModulesWithProof [("ModA.xy", modAHelp), ("ModC.xy", modCHelp), ("ModB.xy", modBDiff)] "ModB.hol"
       "proof ModB\ntheorem bogus : forall (x : Int). diff x = 0 by simp [diff]\n" with
   | .ok _ => throw <| IO.userError "FAIL [s1_c3_2_two_imported_fns]: expected rejection, got ok"
@@ -5808,12 +6037,12 @@ private def testMilestone4VerificationSuite : IO Unit := do
       throw <| IO.userError s!"FAIL [reg_s1a_6_dup_local_fn_display_name]: unexpected error: {e}"
   -- C3-S1-9: `requires` on Layer 2 `pure` module rejected fail-closed
   assertVerifyReject "s1_c3_9_reject_requires_on_pure"
-    "pure module PureReq exposing (f)\n\nf : Int -> Int\nf x = x\n"
+    "format module PureReq exposing (f)\n\nf : Int -> Int\nf x = x\n"
     "proof PureReq\nrequires f (x : Int) : False\n"
     "only supported on Layer 1 `core` modules"
   -- C2-S1-7: `proof\tMod`, `proof{-c-}Mod`, `proof\nMod` route cleanly in multi-module verify
   let rModA := "core module RModA exposing (a)\na : Int\na = 1\n"
-  let rModB := "pure module RModB exposing (b)\nimport RModA\nb : Int\nb = RModA.a\n"
+  let rModB := "format module RModB exposing (b)\nimport RModA\nb : Int\nb = RModA.a\n"
   for (lbl, hdr) in [("tab", "proof\tRModA\n"), ("blk", "proof{-c-}RModA\n"), ("nl", "proof\nRModA\n")] do
     match verifyModulesWithProof [("RModA.xy", rModA), ("RModB.xy", rModB)] "RModA.hol"
         (hdr ++ "theorem ok : a = 1 by simp [a]\n") with
@@ -5826,7 +6055,7 @@ private def testMilestone4VerificationSuite : IO Unit := do
     if !containsSubstr e.message "cannot silently omit upstream Layer 1 `core`" then
       throw <| IO.userError s!"FAIL [s1_seam_2_export_omits_core]: unexpected error: {e.message}"
   -- SEAM-S1-3: `HolExport` emits canonical builtin names (never Lean `Xylem.Core.BuiltinOp.*`)
-  match exportModulesToHol [("CmpHol.xy", "pure module CmpHol exposing (f)\nf : Float -> Float -> Ordering\nf a b = Float.compare &a &b\n")] with
+  match exportModulesToHol [("CmpHol.xy", "format module CmpHol exposing (f)\nf : Float -> Float -> Ordering\nf a b = Float.compare &a &b\n")] with
   | .error e => throw <| IO.userError s!"FAIL [s1_seam_3_hol_builtin_name]: {e.message}"
   | .ok exp =>
     let rendered := exp.render
@@ -6014,6 +6243,148 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "discharge_all by arith\n")
     "badReplace_index_bounds_1"
 
+  -- === Stage 8 Modular Verification Suite: `no_traps_in_core`, Bottom-Up Verified Interfaces, Opaque Exports, & Strict `requires` Boundary ===
+  -- 1. Default `noTrapsInCore = false`: zero auto trap VCs while behavioral theorems still prove in LCF kernel!
+  match verifyModulesWithProof
+      [("DefaultMod.xy", "core module DefaultMod exposing (divAdd)\n\ndivAdd : Int -> Int -> Int\ndivAdd a b = (a / b) + 1\n")]
+      "DefaultMod.hol"
+      "proof DefaultMod\ntheorem t_divAdd : divAdd 10 2 = 6 by simp [divAdd]\n"
+      false with
+  | .error e => throw <| IO.userError s!"FAIL [stage8_default_no_traps_false]: {e}"
+  | .ok rep =>
+    if rep.obligationsTotal != 0 || rep.theoremsProved.length != 1 then
+      throw <| IO.userError s!"FAIL [stage8_default_no_traps_false]: expected 0 obs & 1 thm, got {rep.obligationsTotal} / {rep.theoremsProved.length}"
+
+  -- 2. Bottom-up Verified Interfaces across `Core.Base -> Core.Mid -> App.Fmt` (with opaque export + `requires` + cross-module `exact` & `unfold`)!
+  let s8BaseXy :=
+    "core module Core.Base exposing (Secret, makeSecret, getSecret, inc, safeDiv)\n\n" ++
+    "data Secret = Secret Int\n\n" ++
+    "makeSecret : Int -> Secret\nmakeSecret n = Secret n\n\n" ++
+    "getSecret : Secret -> Int\ngetSecret s = case s of\n  Secret n -> n\n\n" ++
+    "inc : Int -> Int\ninc x = x + 1\n\n" ++
+    "safeDiv : Int -> Int -> Int\nsafeDiv a b = a / b\n"
+  let s8BaseHol :=
+    "proof Core.Base\n" ++
+    "requires safeDiv (a : Int) (b : Int) : b != 0 /\\ ~(a = i64Min /\\ b = -1)\n" ++
+    "theorem secret_roundtrip : forall (n : Int). getSecret (makeSecret n) = n\n" ++
+    "proof\n" ++
+    "  fix n : Int\n" ++
+    "  unfold makeSecret\n" ++
+    "  unfold getSecret\n" ++
+    "  show n = n by refl\n" ++
+    "qed\n"
+  let s8MidXy :=
+    "core module Core.Mid exposing (checkedDiv, incTwice, readBack)\n" ++
+    "import Core.Base\n\n" ++
+    "checkedDiv : Int -> Int -> Maybe Int\n" ++
+    "checkedDiv a b =\n" ++
+    "  case b > 0 && a >= 0 of\n" ++
+    "    True -> Just (Base.safeDiv a b)\n" ++
+    "    False -> Nothing\n\n" ++
+    "incTwice : Int -> Int\nincTwice x = Base.inc (Base.inc x)\n\n" ++
+    "readBack : Int -> Int\nreadBack n = Base.getSecret (Base.makeSecret n)\n"
+  let s8MidHol :=
+    "proof Core.Mid\n" ++
+    "discharge_all by arith\n" ++
+    "theorem incTwice_5 : incTwice 5 = 7 by simp [incTwice, Core.Base.inc]\n" ++
+    "theorem readBack_eq : forall (n : Int). readBack n = n\n" ++
+    "proof\n" ++
+    "  fix n : Int\n" ++
+    "  unfold readBack\n" ++
+    "  by exact Core.Base.secret_roundtrip\n" ++
+    "qed\n"
+  let s8FmtXy :=
+    "format module App.Fmt exposing (run)\n" ++
+    "import Core.Mid\n\n" ++
+    "run : Int -> Int\n" ++
+    "run n = case Mid.checkedDiv n 2 of\n" ++
+    "  Just q -> q\n" ++
+    "  Nothing -> 0\n"
+  match verifyProjectModules
+      [("Core/Base.xy", s8BaseXy), ("Core/Mid.xy", s8MidXy), ("App/Fmt.xy", s8FmtXy)]
+      [("Core/Base.xy", "Core/Base.hol", s8BaseHol), ("Core/Mid.xy", "Core/Mid.hol", s8MidHol)]
+      false with
+  | .error e => throw <| IO.userError s!"FAIL [stage8_bottom_up_verified_interfaces]: {e}"
+  | .ok reps =>
+    if reps.length != 3 then
+      throw <| IO.userError s!"FAIL [stage8_bottom_up_verified_interfaces]: expected 3 module reports, got {reps.length}"
+
+  -- 3. Opaque export protection: downstream `.hol` CANNOT unfold `Core.Base.makeSecret`/`Core.Base.getSecret` (use hidden `Secret` ctor)!
+  let s8OpaqueLeakHol :=
+    "proof Core.Mid\n" ++
+    "discharge_all by arith\n" ++
+    "theorem leak : Core.Base.getSecret (Core.Base.makeSecret 1) = 1 by simp [Core.Base.makeSecret, Core.Base.getSecret]\n"
+  match verifyProjectModules
+      [("Core/Base.xy", s8BaseXy), ("Core/Mid.xy", s8MidXy)]
+      [("Core/Base.xy", "Core/Base.hol", s8BaseHol), ("Core/Mid.xy", "Core/Mid.hol", s8OpaqueLeakHol)]
+      false with
+  | .ok _ => throw <| IO.userError "FAIL [stage8_opaque_export_blocks_unfold]: expected unfold failure on opaque def"
+  | .error _ => pure ()
+
+  -- 4. Unproved call to upstream `requires`-guarded function from `core` MUST be rejected!
+  let s8BadMidXy :=
+    "core module Core.BadMid exposing (boom)\n" ++
+    "import Core.Base\n\n" ++
+    "boom : Int -> Int -> Int\nboom a b = Base.safeDiv a b\n"
+  match verifyProjectModules
+      [("Core/Base.xy", s8BaseXy), ("Core/BadMid.xy", s8BadMidXy)]
+      [("Core/Base.xy", "Core/Base.hol", s8BaseHol)]
+      false with
+  | .ok _ => throw <| IO.userError "FAIL [stage8_reject_unproved_upstream_requires]: expected failure"
+  | .error e =>
+    if !containsSubstr e "precondition_Core.Base.safeDiv" then
+      throw <| IO.userError s!"FAIL [stage8_reject_unproved_upstream_requires]: unexpected `{e}`"
+
+  -- 5. Strict `requires` boundary: unverified `format` and `shell` callers CANNOT call `requires`-guarded `core` functions!
+  let s8BadFmtXy :=
+    "format module App.BadFmt exposing (bad)\n" ++
+    "import Core.Base\n\n" ++
+    "bad : Int -> Int -> Int\nbad a b = Base.safeDiv a b\n"
+  match verifyProjectModules
+      [("Core/Base.xy", s8BaseXy), ("App/BadFmt.xy", s8BadFmtXy)]
+      [("Core/Base.xy", "Core/Base.hol", s8BaseHol)]
+      false with
+  | .ok _ => throw <| IO.userError "FAIL [stage8_reject_format_requires_boundary]: expected failure"
+  | .error e =>
+    if !containsSubstr e "unverified `format` module `App.BadFmt` cannot call `requires`-guarded" then
+      throw <| IO.userError s!"FAIL [stage8_reject_format_requires_boundary]: unexpected `{e}`"
+
+  let s8BadShellXy :=
+    "shell module Main exposing (main)\n" ++
+    "import Core.Base\n\n" ++
+    "main : Console -> Console\nmain c = Console.printInt c (Base.safeDiv 10 0)\n"
+  match verifyProjectModules
+      [("Core/Base.xy", s8BaseXy), ("Main.xy", s8BadShellXy)]
+      [("Core/Base.xy", "Core/Base.hol", s8BaseHol)]
+      false with
+  | .ok _ => throw <| IO.userError "FAIL [stage8_reject_shell_requires_boundary]: expected failure"
+  | .error e =>
+    if !containsSubstr e "unverified `shell` module `Main` cannot call `requires`-guarded" then
+      throw <| IO.userError s!"FAIL [stage8_reject_shell_requires_boundary]: unexpected `{e}`"
+
+  -- 6. Opt-in `noTrapsInCore = true` auto-proves routine guarded trap VCs inside the LCF kernel (even with no `.hol` file!)
+  match verifyProjectModules
+      [("AutoOk.xy", "core module AutoOk exposing (f)\n\nf : Int -> Int\nf x = case x > 0 && x < 100 of\n  True -> (x + 1) / x\n  False -> 0\n")]
+      []
+      true with
+  | .error e => throw <| IO.userError s!"FAIL [stage8_no_traps_true_auto_proves]: {e}"
+  | .ok reps =>
+    match reps with
+    | [r] =>
+      if r.obligationsTotal < 2 || r.obligationsProved != r.obligationsTotal then
+        throw <| IO.userError s!"FAIL [stage8_no_traps_true_auto_proves]: expected >=2 auto-proved VCs, got {r.obligationsProved}/{r.obligationsTotal}"
+    | _ => throw <| IO.userError "FAIL [stage8_no_traps_true_auto_proves]: expected 1 report"
+
+  -- 7. Opt-in `noTrapsInCore = true` rejects unguarded trap sites!
+  match verifyProjectModules
+      [("AutoBad.xy", "core module AutoBad exposing (f)\n\nf : Int -> Int -> Int\nf a b = a / b\n")]
+      []
+      true with
+  | .ok _ => throw <| IO.userError "FAIL [stage8_no_traps_true_rejects_unguarded]: expected failure"
+  | .error e =>
+    if !containsSubstr e "f_div_by_zero" then
+      throw <| IO.userError s!"FAIL [stage8_no_traps_true_rejects_unguarded]: unexpected `{e}`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -6024,5 +6395,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-7 tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 250+ rejection + 79+ HOL/Isar verification & soundness regression + 101 differential + stdlib + CLI/project/test + 12 native shell/FFI/concurrency + 4 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-8 tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 260+ rejection + 86+ HOL/Isar/modular verification & soundness regression + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

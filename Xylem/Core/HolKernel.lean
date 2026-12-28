@@ -1077,6 +1077,59 @@ def Thm.refl (t : HolTerm) : Except String Thm := do
   let _ <- holTermWellTyped none t
   .ok (Thm.mk [] (.eq t t))
 
+/-- Bijectively qualify module-local constant names (`c` in `localConsts` -> `modName.c`) inside
+    a `HolTerm`. Preserves types, variables, builtins, and alpha-equivalence. -/
+def renameHolConstsChecked (fuel : Nat) (modName : String) (localConsts : List String)
+    (t : HolTerm) : Except String HolTerm :=
+  match fuel with
+  | 0 => .error "HOL kernel: constant qualification depth exceeded"
+  | fuel' + 1 =>
+    let go := renameHolConstsChecked fuel' modName localConsts
+    match t with
+    | .var _ _ | .intLit _ | .boolLit _ | .charLit _ | .strLit _ | .floatLit _ _ => .ok t
+    | .const n ty =>
+      if localConsts.contains n then .ok (.const s!"{modName}.{n}" ty)
+      else .ok t
+    | .app f a => do .ok (.app (<- go f) (<- go a))
+    | .lam v vt b => do .ok (.lam v vt (<- go b))
+    | .eq l r => do .ok (.eq (<- go l) (<- go r))
+    | .not p => do .ok (.not (<- go p))
+    | .and l r => do .ok (.and (<- go l) (<- go r))
+    | .or l r => do .ok (.or (<- go l) (<- go r))
+    | .imp l r => do .ok (.imp (<- go l) (<- go r))
+    | .ite c x y => do .ok (.ite (<- go c) (<- go x) (<- go y))
+    | .forall v vt b => do .ok (.forall v vt (<- go b))
+    | .exists v vt b => do .ok (.exists v vt (<- go b))
+    | .add l r => do .ok (.add (<- go l) (<- go r))
+    | .sub l r => do .ok (.sub (<- go l) (<- go r))
+    | .mul l r => do .ok (.mul (<- go l) (<- go r))
+    | .ediv l r => do .ok (.ediv (<- go l) (<- go r))
+    | .emod l r => do .ok (.emod (<- go l) (<- go r))
+    | .neg a => do .ok (.neg (<- go a))
+    | .lt l r => do .ok (.lt (<- go l) (<- go r))
+    | .le l r => do .ok (.le (<- go l) (<- go r))
+    | .ctorApp adt cn args ty => do
+      let args' <- args.mapM go
+      .ok (.ctorApp adt cn args' ty)
+    | .matchCtor s adt arms rty => do
+      let s' <- go s
+      let arms' <- arms.mapM fun (cn, ps, b) => do
+        .ok (cn, ps, <- go b)
+      .ok (.matchCtor s' adt arms' rty)
+
+/-- LCF-sound module-boundary constant qualification for exporting a closed (zero-hypothesis)
+    proved theorem across module boundaries (`c` -> `modName.c` for module-local dot-free
+    constants `c`, a pure injective renaming of uninterpreted/defined signature constants). -/
+def Thm.qualifyModuleConsts (modName : String) (localConsts : List String) (th : Thm) :
+    Except String Thm := do
+  if !th.hyps.isEmpty then
+    .error "Thm.qualifyModuleConsts: cannot export theorem with undischarged hypotheses"
+  else if modName.isEmpty || localConsts.any (fun c => c.contains '.') then
+    .error "Thm.qualifyModuleConsts: local constants must be dot-free module-local names"
+  else
+    let concl' <- renameHolConstsChecked 1024 modName localConsts th.concl
+    .ok (Thm.mk [] concl')
+
 def Thm.sym (th : Thm) : Except String Thm :=
   match th.concl with
   | .eq l r => .ok (Thm.mk th.hyps (.eq r l))
@@ -2302,9 +2355,18 @@ def tacticSimp (thy : HolTheory) (fnNames : List String) (hyps : List HolTerm) (
         let thQ <- solve fuel' (curHyps ++ [p]) q
         Thm.impIntro p thQ
       | _ => do
-        let (g1, thUnf) <- unfoldTermWithProof 32 thy fnNames curGoal
-        let (g2, thRed) <- reduceTermWithProof 32 thy g1
-        let thEq12 <- Thm.trans thUnf thRed
+        let rec unfoldRounds (rounds : Nat) (cur : HolTerm) (thAcc : Thm) : Except String (HolTerm × Thm) :=
+          match rounds with
+          | 0 => .ok (cur, thAcc)
+          | r' + 1 => do
+            let (u1, thU) <- unfoldTermWithProof 32 thy fnNames cur
+            let (u2, thR) <- reduceTermWithProof 32 thy u1
+            let thStep <- Thm.trans thU thR
+            let thNext <- Thm.trans thAcc thStep
+            if alphaEq 1024 u2 cur then .ok (u2, thNext)
+            else unfoldRounds r' u2 thNext
+        let thInit <- Thm.refl curGoal
+        let (g2, thEq12) <- unfoldRounds (if fnNames.isEmpty then 1 else 6) curGoal thInit
         let (g3, thEqAll) <-
           curHyps.foldlM (fun (acc : HolTerm × Thm) h =>
             match h with

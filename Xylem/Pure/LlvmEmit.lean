@@ -865,9 +865,30 @@ private def emitMaybeFromNullableSlot (prog : CoreProgram) (mbName slotPtr elemL
   let st := emitLine s!"  {isOk} = icmp ne ptr {slotPtr}, null" st
   emitMaybeFromBoolSlot prog mbName isOk slotPtr elemLlvm st
 
-/-- Emit `Result Int <okTy>` construction from a C call returning `ptr` + out-param `errCode`. -/
+/-- Construct an unboxed `%adt.IoError` value from an internal runtime error code `i64`. -/
+private def emitIoErrorFromCode (prog : CoreProgram) (errCodeReg : String) (st : EmitState) :
+    Except String (String × String × EmitState) := do
+  let ioAdtTy <- llvmTyChecked prog (.adt "IoError")
+  let (paySlot, st) := emitEntryAlloca "ioepay" "i64" st
+  let (tag64, st) := freshReg "ioetag64" st
+  let st := emitLine s!"  {tag64} = call i64 @xylem_io_error_classify(i64 {errCodeReg}, ptr {paySlot})" st
+  let (tag32, st) := freshReg "ioetag" st
+  let st := emitLine s!"  {tag32} = trunc i64 {tag64} to i32" st
+  let (payVal, st) := freshReg "ioepval" st
+  let st := emitLine s!"  {payVal} = load i64, ptr {paySlot}" st
+  let (slot, st) := emitEntryAlloca "ioetmp" ioAdtTy st
+  let st := emitLine s!"  store {ioAdtTy} zeroinitializer, ptr {slot}" st
+  let st := emitLine s!"  store i32 {tag32}, ptr {slot}" st
+  let (payPtr, st) := freshReg "ioepptr" st
+  let st := emitLine s!"  {payPtr} = getelementptr inbounds {ioAdtTy}, ptr {slot}, i32 0, i32 1" st
+  let st := emitLine s!"  store i64 {payVal}, ptr {payPtr}" st
+  let (resVal, st) := freshReg "ioeval" st
+  let st := emitLine s!"  {resVal} = load {ioAdtTy}, ptr {slot}" st
+  .ok (ioAdtTy, resVal, st)
+
+/-- Emit `Result (Int | IoError) <okTy>` construction from a C call returning `ptr` + out-param `errCode`. -/
 private def emitResultPtrFromOutErr (prog : CoreProgram) (resMonoName : String)
-    (okPtrReg errCodeReg : String) (errIsNegOneForOk : Bool) (st : EmitState) :
+    (okPtrReg errCodeReg : String) (errIsNegOneForOk : Bool) (useIoError : Bool := false) (st : EmitState) :
     Except String (String × EmitState) := do
   let resLlvm <- llvmTyChecked prog (.adt resMonoName)
   let (isOk, st) := freshReg "rok" st
@@ -884,7 +905,12 @@ private def emitResultPtrFromOutErr (prog : CoreProgram) (resMonoName : String)
   let okEnd := st.currentBlock
   let st := emitLine s!"  br label %{mergeLbl}" st
   let st := emitLabel errLbl st
-  let (errVal, st) <- emitMakeCtor prog resMonoName 0 [("i64", errCodeReg)] st
+  let (errVal, st) <-
+    if useIoError then do
+      let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCodeReg st
+      emitMakeCtor prog resMonoName 0 [(ioTy, ioVal)] st
+    else
+      emitMakeCtor prog resMonoName 0 [("i64", errCodeReg)] st
   let errEnd := st.currentBlock
   let st := emitLine s!"  br label %{mergeLbl}" st
   let st := emitLabel mergeLbl st
@@ -892,10 +918,9 @@ private def emitResultPtrFromOutErr (prog : CoreProgram) (resMonoName : String)
   let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errVal}, %{errEnd} ]" st
   .ok (phiR, st)
 
-/-- Emit `Result Int <okTy>` where `okPtrReg != null` signals `Ok` and `okPtrReg == null` signals `Err errCodeReg`
-    (allowing both positive POSIX `errno` and negative UTF-8 error codes without collision). -/
+/-- Emit `Result (Int | IoError) <okTy>` where `okPtrReg != null` signals `Ok` and `okPtrReg == null` signals `Err`. -/
 private def emitResultPtrNonNull (prog : CoreProgram) (resMonoName : String)
-    (okPtrReg errCodeReg : String) (st : EmitState) :
+    (okPtrReg errCodeReg : String) (useIoError : Bool := false) (st : EmitState) :
     Except String (String × EmitState) := do
   let resLlvm <- llvmTyChecked prog (.adt resMonoName)
   let (isOk, st) := freshReg "rok" st
@@ -909,7 +934,12 @@ private def emitResultPtrNonNull (prog : CoreProgram) (resMonoName : String)
   let okEnd := st.currentBlock
   let st := emitLine s!"  br label %{mergeLbl}" st
   let st := emitLabel errLbl st
-  let (errVal, st) <- emitMakeCtor prog resMonoName 0 [("i64", errCodeReg)] st
+  let (errVal, st) <-
+    if useIoError then do
+      let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCodeReg st
+      emitMakeCtor prog resMonoName 0 [(ioTy, ioVal)] st
+    else
+      emitMakeCtor prog resMonoName 0 [("i64", errCodeReg)] st
   let errEnd := st.currentBlock
   let st := emitLine s!"  br label %{mergeLbl}" st
   let st := emitLabel mergeLbl st
@@ -917,9 +947,9 @@ private def emitResultPtrNonNull (prog : CoreProgram) (resMonoName : String)
   let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errVal}, %{errEnd} ]" st
   .ok (phiR, st)
 
-/-- Emit `Result Int Unit` from an `i64` error code (`0` = `Ok ()`, non-zero = `Err code`). -/
+/-- Emit `Result (Int | IoError) Unit` from an `i64` error code (`0` = `Ok ()`, non-zero = `Err ...`). -/
 private def emitResultUnitFromErr (prog : CoreProgram) (resMonoName errCodeReg : String)
-    (st : EmitState) : Except String (String × EmitState) := do
+    (useIoError : Bool := false) (st : EmitState) : Except String (String × EmitState) := do
   let resLlvm <- llvmTyChecked prog (.adt resMonoName)
   let (isOk, st) := freshReg "ruok" st
   let (okLbl, st) := freshLbl "ru_ok" st
@@ -932,7 +962,12 @@ private def emitResultUnitFromErr (prog : CoreProgram) (resMonoName errCodeReg :
   let okEnd := st.currentBlock
   let st := emitLine s!"  br label %{mergeLbl}" st
   let st := emitLabel errLbl st
-  let (errVal, st) <- emitMakeCtor prog resMonoName 0 [("i64", errCodeReg)] st
+  let (errVal, st) <-
+    if useIoError then do
+      let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCodeReg st
+      emitMakeCtor prog resMonoName 0 [(ioTy, ioVal)] st
+    else
+      emitMakeCtor prog resMonoName 0 [("i64", errCodeReg)] st
   let errEnd := st.currentBlock
   let st := emitLine s!"  br label %{mergeLbl}" st
   let st := emitLabel mergeLbl st
@@ -1352,7 +1387,7 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (errVal, st) := freshReg "uerr" st
     let st := emitLine s!"  {sPtr} = call ptr @xylem_str_from_utf8_arr(ptr {aStr}, ptr {errSlot})" st
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
-    emitResultPtrFromOutErr prog resName sPtr errVal true st
+    emitResultPtrFromOutErr prog resName sPtr errVal true false st
   | .arrayLength =>
     let (r, st) := freshReg "alen" st
     .ok (r, emitLine s!"  {r} = call i64 @xylem_arr_len(ptr {aStr})" st)
@@ -1868,7 +1903,7 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (errVal, st) := freshReg "rlerr" st
     let st := emitLine s!"  {sPtr} = call ptr @xylem_console_read_line(ptr {errSlot})" st
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
-    let (resVal, st) <- emitResultPtrNonNull prog resName sPtr errVal st
+    let (resVal, st) <- emitResultPtrNonNull prog resName sPtr errVal true st
     .ok (emitMakePair "i8" aStr resLlvm resVal st)
   | .fileOpenWrite => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.openWrite"
@@ -1877,7 +1912,7 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (errVal, st) := freshReg "ferr" st
     let st := emitLine s!"  {fp} = call ptr @xylem_file_open_write(ptr {aStr}, ptr {errSlot})" st
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
-    emitResultPtrFromOutErr prog resName fp errVal false st
+    emitResultPtrFromOutErr prog resName fp errVal false true st
   | .fileOpenRead => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.openRead"
     let (errSlot, st) := emitEntryAlloca "ferrp" "i64" st
@@ -1885,7 +1920,7 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (errVal, st) := freshReg "ferr" st
     let st := emitLine s!"  {fp} = call ptr @xylem_file_open_read(ptr {aStr}, ptr {errSlot})" st
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
-    emitResultPtrFromOutErr prog resName fp errVal false st
+    emitResultPtrFromOutErr prog resName fp errVal false true st
   | .fileReadAll => do
     let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.readAll"
     let resLlvm <- llvmTyChecked prog (.adt resName)
@@ -1894,13 +1929,13 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (errVal, st) := freshReg "rerr" st
     let st := emitLine s!"  {sPtr} = call ptr @xylem_file_read_all(ptr {aStr}, ptr {errSlot})" st
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
-    let (resVal, st) <- emitResultPtrNonNull prog resName sPtr errVal st
+    let (resVal, st) <- emitResultPtrNonNull prog resName sPtr errVal true st
     .ok (emitMakePair "ptr" aStr resLlvm resVal st)
   | .fileClose => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.close"
     let (errVal, st) := freshReg "cerr" st
     let st := emitLine s!"  {errVal} = call i64 @xylem_file_close(ptr {aStr})" st
-    emitResultUnitFromErr prog resName errVal st
+    emitResultUnitFromErr prog resName errVal true st
 
 private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     (lhsTy rhsTy resTy : Ty) (st : EmitState) : Except String (String × EmitState) :=
@@ -2639,7 +2674,7 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let st := emitLine s!"  {errVal} = call i64 @xylem_file_write(ptr {lhs}, ptr {rhs})" st
     let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.write"
     let resLlvm <- llvmTyChecked prog (.adt resName)
-    let (resVal, st) <- emitResultUnitFromErr prog resName errVal st
+    let (resVal, st) <- emitResultUnitFromErr prog resName errVal true st
     .ok (emitMakePair "ptr" lhs resLlvm resVal st)
 
 private def trapGlobalFor : TrapReason -> String
@@ -5296,6 +5331,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare i64 @xylem_file_write(ptr, ptr)"
        , "declare ptr @xylem_file_read_all(ptr, ptr)"
        , "declare i64 @xylem_file_close(ptr)"
+       , "declare i64 @xylem_io_error_classify(i64, ptr)"
        , "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)"
        , "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)"
        , "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)"

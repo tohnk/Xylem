@@ -3,14 +3,14 @@ namespace Xylem.Core
 /-- Xylem's compiler-enforced 4-layer module architecture (SPEC.md Section 5.1). -/
 inductive Layer where
   | core
-  | pure
+  | format
   | shell
   | ffi
   deriving Repr, BEq, DecidableEq
 
 def Layer.name : Layer -> String
   | .core => "core"
-  | .pure => "pure"
+  | .format => "format"
   | .shell => "shell"
   | .ffi => "ffi"
 
@@ -18,27 +18,27 @@ def Layer.name : Layer -> String
 def Layer.canImport : Layer -> Layer -> Bool
   | .core, .core => true
   | .core, _ => false
-  | .pure, .core => true
-  | .pure, .pure => true
-  | .pure, _ => false
+  | .format, .core => true
+  | .format, .format => true
+  | .format, _ => false
   | .shell, _ => true
   | .ffi, _ => false
 
 /-- Whether runtime traps are permitted in unproved code of this layer. -/
 def Layer.allowsRuntimeTraps : Layer -> Bool
   | .core => false
-  | .pure => true
+  | .format => true
   | .shell => true
   | .ffi => true
 
 /-- Whether `partial` recursion and linear IO capabilities are allowed. -/
 def Layer.allowsLinearIoAndPartial : Layer -> Bool
   | .shell => true
-  | .core | .pure | .ffi => false
+  | .core | .format | .ffi => false
 
 /-- Whether `foreign` FFI declarations are allowed. -/
 def Layer.allowsForeign : Layer -> Bool
   | .ffi => true
-  | .core | .pure | .shell => false
+  | .core | .format | .shell => false
 
 end Xylem.Core

@@ -963,6 +963,83 @@ def parseIsarFile (file : String) (thy : HolTheory) (src : String) :
 
 /-! ### 4. LCF-Verified Isar Proof Executor -/
 
+/-- Syntactically match a `HolTerm` template containing free variable `v` against `target`
+    to find a candidate instantiation `v ↦ arg` for LCF-verified `Thm.forallElim`. -/
+private def findVarInst (fuel : Nat) (v : String) (pat target : HolTerm) : Option HolTerm :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match pat with
+    | .var n _ => if n == v then some target else none
+    | .app f1 a1 =>
+      match target with
+      | .app f2 a2 => (findVarInst fuel' v f1 f2).orElse fun _ => findVarInst fuel' v a1 a2
+      | _ => none
+    | .eq l1 r1 =>
+      match target with
+      | .eq l2 r2 => (findVarInst fuel' v l1 l2).orElse fun _ => findVarInst fuel' v r1 r2
+      | _ => none
+    | .and l1 r1 =>
+      match target with
+      | .and l2 r2 => (findVarInst fuel' v l1 l2).orElse fun _ => findVarInst fuel' v r1 r2
+      | _ => none
+    | .or l1 r1 =>
+      match target with
+      | .or l2 r2 => (findVarInst fuel' v l1 l2).orElse fun _ => findVarInst fuel' v r1 r2
+      | _ => none
+    | .imp l1 r1 =>
+      match target with
+      | .imp l2 r2 => (findVarInst fuel' v l1 l2).orElse fun _ => findVarInst fuel' v r1 r2
+      | _ => none
+    | .add l1 r1 =>
+      match target with
+      | .add l2 r2 => (findVarInst fuel' v l1 l2).orElse fun _ => findVarInst fuel' v r1 r2
+      | _ => none
+    | .sub l1 r1 =>
+      match target with
+      | .sub l2 r2 => (findVarInst fuel' v l1 l2).orElse fun _ => findVarInst fuel' v r1 r2
+      | _ => none
+    | .mul l1 r1 =>
+      match target with
+      | .mul l2 r2 => (findVarInst fuel' v l1 l2).orElse fun _ => findVarInst fuel' v r1 r2
+      | _ => none
+    | .lt l1 r1 =>
+      match target with
+      | .lt l2 r2 => (findVarInst fuel' v l1 l2).orElse fun _ => findVarInst fuel' v r1 r2
+      | _ => none
+    | .le l1 r1 =>
+      match target with
+      | .le l2 r2 => (findVarInst fuel' v l1 l2).orElse fun _ => findVarInst fuel' v r1 r2
+      | _ => none
+    | .not b1 => match target with | .not b2 => findVarInst fuel' v b1 b2 | _ => none
+    | .neg b1 => match target with | .neg b2 => findVarInst fuel' v b1 b2 | _ => none
+    | .ite c1 t1 e1 =>
+      match target with
+      | .ite c2 t2 e2 =>
+        ((findVarInst fuel' v c1 c2).orElse fun _ => findVarInst fuel' v t1 t2).orElse fun _ => findVarInst fuel' v e1 e2
+      | _ => none
+    | .ctorApp _ _ as1 _ =>
+      match target with
+      | .ctorApp _ _ as2 _ => (as1.zip as2).findSome? (fun (x, y) => findVarInst fuel' v x y)
+      | _ => none
+    | _ => none
+
+private def tryInstantiateThm (fuel : Nat) (th : Thm) (goal : HolTerm) : Option Thm :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    if alphaEq 1024 th.concl goal then some th
+    else
+      match th.concl with
+      | .forall v _ body =>
+        match findVarInst 256 v body goal with
+        | some arg =>
+          match Thm.forallElim arg th with
+          | .ok th' => tryInstantiateThm fuel' th' goal
+          | .error _ => none
+        | none => none
+      | _ => none
+
 private def runTactic (file : String) (line : Nat) (thy : HolTheory)
     (namedHyps : List (String × HolTerm)) (provedThms : List (String × Thm))
     (tac : IsarTactic) (goal : HolTerm) : Except VerifyError Thm :=
@@ -988,8 +1065,9 @@ private def runTactic (file : String) (line : Nat) (thy : HolTheory)
     | none =>
       match provedThms.find? (fun (k, _) => k == name) with
       | some (_, th) =>
-        if alphaEq 1024 th.concl goal then .ok th
-        else .error { file := file, line := line, message := s!"`exact {name}` failed: theorem `{th.concl.render}` does not match `{goal.render}`" }
+        match tryInstantiateThm 8 th goal with
+        | some thInst => .ok thInst
+        | none => .error { file := file, line := line, message := s!"`exact {name}` failed: theorem `{th.concl.render}` does not match `{goal.render}`" }
       | none => .error { file := file, line := line, message := s!"unknown hypothesis or theorem `{name}`" }
   | .arith => liftK (tacticArith hyps goal)
   | .simp unfolds => liftK (tacticSimp thy unfolds hyps goal)
@@ -1117,21 +1195,201 @@ structure VerifiedModuleReport where
   theoremsProved : List (String × Thm)
   deriving Repr
 
-/-- End-to-end Layer 1 (`core`) / optional Layer 2 (`pure`) formal verification:
-    parses the sibling `.hol` Isar proof file, extracts `requires` preconditions, exports the
-    module to HOL + generates all automatic trap-freedom / termination / precondition VCs,
-    and checks every obligation & user theorem through the opaque LCF HOL kernel! -/
-def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String) :
-    Except VerifyError VerifiedModuleReport := do
-  -- First pass: export theory (without preconditions yet) so parser knows all types/functions/ctors.
+/-- Bottom-up verified interface exported across module boundaries (Stage 8, SPEC.md Section 7).
+    Carries verified exported function names, transparent `exposedDefs` (respecting opaque exports
+    and private helpers), `requires` preconditions (keyed by canonical `Mod$fn`), and LCF-proved
+    `theorems` qualified under `Mod.thmName`. -/
+structure VerifiedInterface where
+  moduleName : String
+  layer : Layer
+  exportedFns : List String                   -- canonical `Mod$fn`
+  exposedDefs : List HolFnDef                 -- qualified `Mod.fn` (only when transparent!)
+  opaqueSigStubs : List HolFnDef := []        -- type-only stubs for opaque exported fns (parser only, never unfoldable!)
+  preconds : List (String × FnPrecond)        -- `(canonFnName, qualifiedPrecond)`
+  theorems : List (String × Thm)              -- `(Mod.thmName, qualifiedThm)`
+  deriving Repr
+
+private def collectTermSymbols (fuel : Nat) (t : HolTerm) : List String × List String :=
+  -- Returns `(constNames, ctorNames)`
+  match fuel with
+  | 0 => ([], [])
+  | fuel' + 1 =>
+    match t with
+    | .const n _ => ([n], [])
+    | .app f a =>
+      let (cf, kf) := collectTermSymbols fuel' f
+      let (ca, ka) := collectTermSymbols fuel' a
+      (cf ++ ca, kf ++ ka)
+    | .lam _ _ b | .forall _ _ b | .exists _ _ b | .not b | .neg b => collectTermSymbols fuel' b
+    | .eq l r | .and l r | .or l r | .imp l r
+    | .add l r | .sub l r | .mul l r | .ediv l r | .emod l r
+    | .lt l r | .le l r =>
+      let (cl, kl) := collectTermSymbols fuel' l
+      let (cr, kr) := collectTermSymbols fuel' r
+      (cl ++ cr, kl ++ kr)
+    | .ite c t1 t2 =>
+      let (cc, kc) := collectTermSymbols fuel' c
+      let (c1, k1) := collectTermSymbols fuel' t1
+      let (c2, k2) := collectTermSymbols fuel' t2
+      (cc ++ c1 ++ c2, kc ++ k1 ++ k2)
+    | .ctorApp _ cn es _ =>
+      es.foldl (fun (cs, ks) e =>
+        let (ce, ke) := collectTermSymbols fuel' e
+        (cs ++ ce, ks ++ ke)) ([], [cn])
+    | .matchCtor s _ brs _ =>
+      let (cs0, ks0) := collectTermSymbols fuel' s
+      brs.foldl (fun (cs, ks) (cn, _, b) =>
+        let (cb, kb) := collectTermSymbols fuel' b
+        (cs ++ cb, ks ++ [cn] ++ kb)) (cs0, ks0)
+    | .var _ _ | .intLit _ | .boolLit _ | .charLit _ | .strLit _ | .floatLit _ _ => ([], [])
+
+/-- Build a `VerifiedInterface` for a verified module `tm`, respecting opaque exports and private
+    functions so downstream proofs can unfold transparent exported defs, invoke exported theorems,
+    and prove `requires` preconditions without ever inspecting opaque internals. -/
+private def buildVerifiedInterface (tm : TModule) (thy : HolTheory)
+    (localPreconds : List FnPrecond) (userTheorems : List (String × Thm)) :
+    Except VerifyError VerifiedInterface := do
+  let exportedValNames : List String :=
+    tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none
+  let openTypeNames : List String :=
+    tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none
+  let localDefNames : List String := tm.functions.map (·.displayName)
+  let privateFnNames : List String :=
+    localDefNames.filter (fun n => !exportedValNames.contains n)
+  let hiddenCtors : List String :=
+    let adtHidden := tm.adts.flatMap fun a =>
+      if !a.isBuiltin && !a.isOpaqueExternal && !openTypeNames.contains a.displayName then
+        a.ctors.map (·.name)
+      else []
+    let recHidden := tm.records.filterMap fun r =>
+      if !r.isOpaqueExternal && !openTypeNames.contains r.displayName then
+        some r.displayName
+      else none
+    adtHidden ++ recHidden
+  let exportedFns : List String :=
+    tm.functions.filterMap fun f =>
+      if exportedValNames.contains f.displayName then some f.name else none
+  let leaksPrivate (t : HolTerm) : Bool :=
+    let (cs, ks) := collectTermSymbols 1024 t
+    cs.any (privateFnNames.contains ·) || ks.any (hiddenCtors.contains ·)
+  let mut exposedDefs : List HolFnDef := []
+  let mut opaqueSigStubs : List HolFnDef := []
+  for f in tm.functions do
+    if exportedValNames.contains f.displayName then
+      if let some d := thy.defs.find? (fun df => df.name == f.displayName) then
+        let qName := s!"{tm.name}.{f.displayName}"
+        if !leaksPrivate d.body then
+          match renameHolConstsChecked 1024 tm.name localDefNames d.body with
+          | .error msg => throw { file := tm.file, line := 1, message := msg }
+          | .ok qBody =>
+            let qPre? <-
+              match d.precond? with
+              | none => pure none
+              | some p =>
+                match renameHolConstsChecked 1024 tm.name localDefNames p with
+                | .ok qp => pure (some qp)
+                | .error msg => throw { file := tm.file, line := 1, message := msg }
+            exposedDefs := exposedDefs ++
+              [{ d with name := qName, body := qBody, precond? := qPre? }]
+        else
+          -- Respect opaque export: expose only signature for downstream term parsing, NEVER body!
+          opaqueSigStubs := opaqueSigStubs ++
+            [{ name := qName, params := d.params, retTy := d.retTy
+             , body := .const s!"__opaque_{qName}" d.retTy, precond? := none }]
+  let mut expPreconds : List (String × FnPrecond) := []
+  for pc in localPreconds do
+    if let some f := tm.functions.find? (fun fn => fn.displayName == pc.fnName) then
+      if exportedValNames.contains f.displayName then
+        match renameHolConstsChecked 1024 tm.name localDefNames pc.prop with
+        | .error msg => throw { file := tm.file, line := 1, message := msg }
+        | .ok qProp =>
+          expPreconds := expPreconds ++
+            [(f.name, { pc with fnName := s!"{tm.name}.{f.displayName}", prop := qProp })]
+  let mut expTheorems : List (String × Thm) := []
+  for (tname, th) in userTheorems do
+    if th.hyps.isEmpty && !leaksPrivate th.concl then
+      match Thm.qualifyModuleConsts tm.name localDefNames th with
+      | .ok qTh => expTheorems := expTheorems ++ [(s!"{tm.name}.{tname}", qTh)]
+      | .error _ => pure ()
+  return {
+    moduleName := tm.name
+    layer := tm.layer
+    exportedFns := exportedFns
+    exposedDefs := exposedDefs
+    opaqueSigStubs := opaqueSigStubs
+    preconds := expPreconds
+    theorems := expTheorems
+  }
+
+/-- End-to-end modular Stage 8 verification for one module in topological DAG order:
+    - Enforces strict `requires` boundary on Layer 2 (`format`) and Layer 3 (`shell`) modules.
+    - Supports `noTrapsInCore = false` (default: zero auto trap VCs; checks `requires` + explicit `.hol` theorems)
+      and `noTrapsInCore = true` (exhaustive `core` trap VCs, automatically discharging routine obligations
+      inside the LCF HOL kernel and failing on any remaining unproven trap site).
+    - Exports a bottom-up `VerifiedInterface` respecting opaque exports for downstream modules. -/
+def verifyModuleWithInterface (tm : TModule) (proofFile? : Option String) (proofSrc? : Option String)
+    (noTrapsInCore : Bool := false) (upstreamIfaces : List VerifiedInterface := [])
+    (checkExplicitDecreases : Bool := true) (autoDischarge : Bool := false) :
+    Except VerifyError (VerifiedModuleReport × VerifiedInterface) := do
+  let upstreamPreconds : List (String × FnPrecond) :=
+    upstreamIfaces.flatMap (·.preconds)
+  let upstreamVerifiedFns : List String :=
+    upstreamIfaces.flatMap (·.exportedFns)
+  let upstreamDefs : List HolFnDef :=
+    upstreamIfaces.flatMap (·.exposedDefs)
+  let upstreamOpaqueStubs : List HolFnDef :=
+    upstreamIfaces.flatMap (·.opaqueSigStubs)
+  let upstreamThms : List (String × Thm) :=
+    upstreamIfaces.flatMap (·.theorems)
+
+  -- Strict `requires` boundary on unverified Layer 2 (`format`) and Layer 3 (`shell`) modules!
+  if tm.layer == .format || tm.layer == .shell then
+    if let some (reqFn, sp) := findRequiresBoundaryViolation tm upstreamPreconds then
+      throw { file := tm.file, line := sp.startPos.line
+            , message := s!"unverified `{tm.layer.name}` module `{tm.name}` cannot call `requires`-guarded `core` function `{reqFn}` (wrap it in a precondition-free `core` entry point)" }
+
+  -- Layer 3 (`shell`) and Layer 4 (`ffi`) do not run HOL export; once `requires` boundary passes, done!
+  if tm.layer == .shell || tm.layer == .ffi then
+    if let some pf := proofFile? then
+      throw { file := pf, line := 1, message := s!"proof files are only supported for `core` and `format` modules (got `{tm.layer.name}` module `{tm.name}`)" }
+    let rep : VerifiedModuleReport :=
+      { moduleName := tm.name, layer := tm.layer, obligationsTotal := 0, obligationsProved := 0, theoremsProved := [] }
+    let iface : VerifiedInterface :=
+      { moduleName := tm.name, layer := tm.layer, exportedFns := [], exposedDefs := [], preconds := [], theorems := [] }
+    return (rep, iface)
+
+  -- Layer 2 (`format`) without a proof file: boundary already checked, return empty interface.
+  if tm.layer == .format && proofSrc?.isNone then
+    let rep : VerifiedModuleReport :=
+      { moduleName := tm.name, layer := tm.layer, obligationsTotal := 0, obligationsProved := 0, theoremsProved := [] }
+    let iface : VerifiedInterface :=
+      { moduleName := tm.name, layer := tm.layer, exportedFns := [], exposedDefs := [], preconds := [], theorems := [] }
+    return (rep, iface)
+
+  let hasProofFile := proofSrc?.isSome
+  let proofFile := proofFile?.getD tm.file
+  let optsBase : HolExportOpts :=
+    { emitTrapVcs := noTrapsInCore
+    , emitDecreasesVcs := noTrapsInCore || (hasProofFile && checkExplicitDecreases)
+    , upstreamPreconds := upstreamPreconds
+    , upstreamVerifiedFns := upstreamVerifiedFns }
+
+  -- First pass: export theory (without local preconditions yet) + merge upstream `exposedDefs` for parser.
   let baseExport <-
-    match exportModuleToHol tm [] with
+    match exportModuleToHolWithOpts tm [] optsBase with
     | .ok exp => .ok exp
     | .error msg => .error { file := tm.file, line := 1, message := msg }
-  let isar <- parseIsarFile proofFile baseExport.theory proofSrc
-  if isar.moduleName != tm.name then
-    throw { file := proofFile, line := 1
-          , message := s!"proof module header `{isar.moduleName}` does not match Xylem module `{tm.name}`" }
+  let parseThy : HolTheory :=
+    { baseExport.theory with defs := baseExport.theory.defs ++ upstreamDefs ++ upstreamOpaqueStubs }
+  let isar <-
+    match proofSrc? with
+    | some pSrc => do
+      let parsed <- parseIsarFile proofFile parseThy pSrc
+      if parsed.moduleName != tm.name then
+        throw { file := proofFile, line := 1
+              , message := s!"proof module header `{parsed.moduleName}` does not match Xylem module `{tm.name}`" }
+      pure parsed
+    | none => pure { moduleName := tm.name, decls := [] : IsarFile }
 
   -- Collect and validate all `requires` preconditions against `baseExport.theory.defs`.
   let preconds <-
@@ -1178,14 +1436,13 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
                   .ok (acc ++ [{ fnName := fnName, params := params, prop := prop }])
       | _ => .ok acc) []
 
-  -- Second pass: export with validated preconditions to produce ALL VCs (trap + decreases + call-site preconds).
+  -- Second pass: export with validated preconditions to produce ALL VCs.
   let fullExport <-
-    match exportModuleToHol tm preconds with
+    match exportModuleToHolWithOpts tm preconds optsBase with
     | .ok exp => .ok exp
     | .error msg => .error { file := tm.file, line := 1, message := msg }
-  let thy := fullExport.theory
-  -- Soundness guard (`REG1-1`): collect all constant references inside a `HolTerm`
-  -- (fail-closed on fuel exhaustion: returns all `thy.defs` names so nothing unverified can unfold!).
+  let thy : HolTheory :=
+    { fullExport.theory with defs := fullExport.theory.defs ++ upstreamDefs }
   let allDefNames : List String := thy.defs.map (·.name)
   let rec termConstRefs (fuel : Nat) (t : HolTerm) : List String :=
     match fuel with
@@ -1209,10 +1466,6 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
     thy.defs.map fun d => (d.name, termConstRefs 1024 d.body)
   let partialDefNames : List String :=
     tm.functions.filterMap fun f => if f.isPartial then some f.displayName else none
-  -- Strip EVERY `partial` function, EVERY function with an undischarged `"decreases"` VC,
-  -- and EVERY function whose body transitively calls one of them, from `thy` for ALL
-  -- `obligation`, `discharge_all`, and `theorem` steps until its entire SCC's termination
-  -- obligations have been discharged!
   let thyAt (doneVCs : List (String × Thm)) : HolTheory :=
     let pendingDecFns : List String :=
       fullExport.obligations.filterMap fun vc =>
@@ -1232,10 +1485,11 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
     { thy with defs := thy.defs.filter (fun d => !tainted.contains d.name) }
 
   -- Execute all explicit `obligation`, `discharge_all`, and `theorem` proofs through the LCF kernel!
-  let (dischargedVCs, provedThms) <-
+  let (dischargedVCs0, allProvedThms, userTheorems) <-
     isar.decls.foldlM
-      (fun (state : List (String × Thm) × List (String × Thm)) d =>
-        let (doneVCs, doneThms) := state
+      (fun (state : List (String × Thm) × List (String × Thm) × List (String × Thm)) d =>
+        let (doneVCs, doneThms, uThms) := state
+        let availThms := doneThms ++ upstreamThms
         match d with
         | .requiresDecl _ _ _ _ => .ok state
         | .obligationDecl vcName pr ln =>
@@ -1246,23 +1500,22 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
             | none =>
               .error { file := proofFile, line := ln, message := s!"unknown obligation `{vcName}` in module `{tm.name}`" }
             | some vc => do
-              let th <- checkIsarProof 128 proofFile (thyAt doneVCs) [] doneThms pr vc.goal
+              let th <- checkIsarProof 128 proofFile (thyAt doneVCs) [] availThms pr vc.goal
               if !th.hyps.isEmpty || !alphaEq 1024 th.concl vc.goal then
                 .error { file := proofFile, line := ln, message := s!"obligation `{vcName}` proof did not discharge exact goal" }
               else
-                .ok (doneVCs ++ [(vcName, th)], doneThms ++ [(vcName, th)])
+                .ok (doneVCs ++ [(vcName, th)], doneThms ++ [(vcName, th)], uThms)
         | .dischargeAllDecl tac ln =>
-          -- Discharge `decreases` obligations FIRST so terminating functions unlock cleanly for subsequent VCs!
           let orderedVCs :=
             fullExport.obligations.filter (fun vc => vc.kind == "decreases")
             ++ fullExport.obligations.filter (fun vc => vc.kind != "decreases")
           orderedVCs.foldlM
-            (fun (stInner : List (String × Thm) × List (String × Thm)) vc =>
-              let (dVCs, dThms) := stInner
+            (fun (stInner : List (String × Thm) × List (String × Thm) × List (String × Thm)) vc =>
+              let (dVCs, dThms, uTs) := stInner
               if dVCs.any (fun (n, _) => n == vc.name) then .ok stInner
               else do
                 let th <-
-                  match runTactic proofFile ln (thyAt dVCs) [] dThms tac vc.goal with
+                  match runTactic proofFile ln (thyAt dVCs) [] (dThms ++ upstreamThms) tac vc.goal with
                   | .ok t => .ok t
                   | .error e =>
                     .error { file := proofFile, line := ln
@@ -1270,18 +1523,44 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
                 if !th.hyps.isEmpty || !alphaEq 1024 th.concl vc.goal then
                   .error { file := proofFile, line := ln, message := s!"internal LCF check failed for `{vc.name}`" }
                 else
-                  .ok (dVCs ++ [(vc.name, th)], dThms ++ [(vc.name, th)]))
+                  .ok (dVCs ++ [(vc.name, th)], dThms ++ [(vc.name, th)], uTs))
             state
         | .theoremDecl tname goal pr ln =>
           if doneThms.any (fun (n, _) => n == tname) then
             .error { file := proofFile, line := ln, message := s!"duplicate `theorem` name `{tname}`" }
           else do
-            let th <- checkIsarProof 128 proofFile (thyAt doneVCs) [] doneThms pr goal
+            let th <- checkIsarProof 128 proofFile (thyAt doneVCs) [] availThms pr goal
             if !th.hyps.isEmpty || !alphaEq 1024 th.concl goal then
               .error { file := proofFile, line := ln, message := s!"theorem `{tname}` proof did not discharge exact goal" }
             else
-              .ok (doneVCs, doneThms ++ [(tname, th)]))
-      ([], [])
+              .ok (doneVCs, doneThms ++ [(tname, th)], uThms ++ [(tname, th)]))
+      ([], [], [])
+
+  -- Under opt-in `[verify] no_traps_in_core = true` (when `autoDischarge = true`),
+  -- automatically prove routine trap/decreases/precondition obligations inside the LCF HOL kernel (`arith` / `simp`).
+  let (dischargedVCs, finalProvedThms) <-
+    if tm.layer == .core && autoDischarge then
+      let orderedVCs :=
+        fullExport.obligations.filter (fun vc => vc.kind == "decreases")
+        ++ fullExport.obligations.filter (fun vc => vc.kind != "decreases")
+      orderedVCs.foldlM
+        (fun (stInner : List (String × Thm) × List (String × Thm)) vc =>
+          let (dVCs, dThms) := stInner
+          if dVCs.any (fun (n, _) => n == vc.name) then .ok stInner
+          else
+            let tryAuto : Except String Thm :=
+              match tacticArith [] vc.goal with
+              | .ok t => .ok t
+              | .error _ => tacticSimp (thyAt dVCs) [] [] vc.goal
+            match tryAuto with
+            | .ok th =>
+              if th.hyps.isEmpty && alphaEq 1024 th.concl vc.goal then
+                .ok (dVCs ++ [(vc.name, th)], dThms ++ [(vc.name, th)])
+              else .ok stInner
+            | .error _ => .ok stInner)
+        (dischargedVCs0, allProvedThms)
+    else
+      .ok (dischargedVCs0, allProvedThms)
 
   -- Enforce completeness for Layer 1 (`core`): EVERY generated VC MUST be discharged!
   if tm.layer == .core then
@@ -1291,12 +1570,20 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
             , message := s!"undischarged Layer 1 `core` proof obligation `{missing.name}` [{missing.kind}] at {tm.file}:{missing.span.startPos.line}:{missing.span.startPos.col}:\n  {missing.goal.render}" }
     | none => pure ()
 
-  return {
-    moduleName := tm.name
-    layer := tm.layer
-    obligationsTotal := fullExport.obligations.length
-    obligationsProved := dischargedVCs.length
-    theoremsProved := provedThms
-  }
+  let iface <- buildVerifiedInterface tm fullExport.theory preconds userTheorems
+  let rep : VerifiedModuleReport :=
+    { moduleName := tm.name
+    , layer := tm.layer
+    , obligationsTotal := fullExport.obligations.length
+    , obligationsProved := dischargedVCs.length
+    , theoremsProved := finalProvedThms }
+  return (rep, iface)
+
+/-- Single-module Layer 1 (`core`) / optional Layer 2 (`format`) formal verification entry point. -/
+def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String)
+    (noTrapsInCore : Bool := true) :
+    Except VerifyError VerifiedModuleReport := do
+  let (rep, _) <- verifyModuleWithInterface tm (some proofFile) (some proofSrc) noTrapsInCore [] true
+  return rep
 
 end Xylem.Core

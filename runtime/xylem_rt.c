@@ -2068,6 +2068,33 @@ XyString *xylem_file_read_all(void *fp_raw, int64_t *out_err) {
     return s;
 }
 
+/* Classify an internal Xylem I/O error code into the `IoError` ADT representation:
+ *   code == 0 -> tag 0 (Eof), payload 0
+ *   code < 0  -> tag 1 (InvalidUtf8 Int), payload = -(code + 1)
+ *   code == ENOENT -> tag 2 (NotFound), payload 0
+ *   code == EACCES || code == EPERM -> tag 3 (PermissionDenied), payload 0
+ *   other code > 0 -> tag 4 (OsError Int), payload = code */
+int64_t xylem_io_error_classify(int64_t code, int64_t *out_payload) {
+    if (code == 0) {
+        *out_payload = 0;
+        return 0;
+    }
+    if (code < 0) {
+        *out_payload = (code == INT64_MIN) ? INT64_MAX : -(code + 1);
+        return 1;
+    }
+    if (code == (int64_t)ENOENT) {
+        *out_payload = 0;
+        return 2;
+    }
+    if (code == (int64_t)EACCES || code == (int64_t)EPERM) {
+        *out_payload = 0;
+        return 3;
+    }
+    *out_payload = code;
+    return 4;
+}
+
 int64_t xylem_file_close(void *fp_raw) {
     FILE *fp = (FILE *)fp_raw;
     int64_t prev = atomic_fetch_sub_explicit(&g_live_files, 1, memory_order_acq_rel);

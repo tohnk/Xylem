@@ -151,11 +151,24 @@ def resolveImportedSources (initialSources : List (String × String))
       -- If not found, leave missing import error to `ModuleGraph` for uniform diagnostics.
   return .ok loaded
 
+private def discoverSiblingProofs (sources : List (String × String)) :
+    IO (List (String × String × String)) := do
+  let mut proofs : List (String × String × String) := []
+  for (xyPath, _) in sources do
+    if xyPath.endsWith ".xy" then
+      let holPath := (xyPath.dropEnd 3).toString ++ ".hol"
+      if <- System.FilePath.pathExists holPath then
+        let holSrc <- IO.FS.readFile holPath
+        proofs := proofs ++ [(xyPath, holPath, holSrc)]
+  return proofs
+
 private def loadSourceFiles (filePaths : List String)
-    (projectRoot? : Option System.FilePath := none) : IO (Except String (List (String × String) × List System.FilePath)) := do
+    (projectRoot? : Option System.FilePath := none) :
+    IO (Except String (List (String × String) × List System.FilePath × Bool)) := do
   let cwd <- IO.currentDir
   let mut actualPaths := filePaths
   let mut extraShims : List System.FilePath := []
+  let mut noTrapsInCore : Bool := false
   let mut root? := projectRoot?
   if actualPaths.isEmpty then
     match <- findProjectManifest cwd with
@@ -169,12 +182,18 @@ private def loadSourceFiles (filePaths : List String)
         let entryP := projRoot / mf.entry
         actualPaths := [entryP.toString]
         extraShims := mf.cShims.map (fun (s : String) => projRoot / (s : System.FilePath))
+        noTrapsInCore := mf.noTrapsInCore
   else if root?.isNone then
     if let some firstFp := actualPaths.head? then
       let p : System.FilePath := firstFp
       let startD := (p.parent).getD cwd
-      if let some (projRoot, _) <- findProjectManifest startD then
+      if let some (projRoot, manifestPath) <- findProjectManifest startD then
         root? := some projRoot
+        match <- loadManifestAt manifestPath with
+        | .error err => return .error err
+        | .ok mf =>
+          extraShims := mf.cShims.map (fun (s : String) => projRoot / (s : System.FilePath))
+          noTrapsInCore := mf.noTrapsInCore
   let mut sources : List (String × String) := []
   for fp in actualPaths do
     if !(<- System.FilePath.pathExists fp) then
@@ -183,14 +202,15 @@ private def loadSourceFiles (filePaths : List String)
     sources := sources ++ [(fp, src)]
   match <- resolveImportedSources sources root? with
   | .error err => return .error err
-  | .ok resolved => return .ok (resolved, extraShims)
+  | .ok resolved => return .ok (resolved, extraShims, noTrapsInCore)
 
-private def loadAndCompileFiles (filePaths : List String) : IO (Except String (CoreProgram × List System.FilePath)) := do
+private def loadAndCompileFiles (filePaths : List String) :
+    IO (Except String (CoreProgram × List (String × String) × List System.FilePath × Bool)) := do
   match <- loadSourceFiles filePaths with
   | .error msg => return .error msg
-  | .ok (sources, manifestShims) =>
+  | .ok (sources, manifestShims, noTrapsInCore) =>
     match compileModulesToCore sources with
-    | .ok prog => return .ok (prog, manifestShims)
+    | .ok prog => return .ok (prog, sources, manifestShims, noTrapsInCore)
     | .error err =>
       let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
       return .error d.format
@@ -236,7 +256,7 @@ private def runExportHol (filePaths : List String) : IO UInt32 := do
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (sources, _) =>
+  | .ok (sources, _, _) =>
     match exportModulesToHol sources with
     | .error err =>
       let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
@@ -247,35 +267,41 @@ private def runExportHol (filePaths : List String) : IO UInt32 := do
       return 0
 
 private def runVerify (parsed : ParsedArgs) : IO UInt32 := do
-  let proofPath <-
-    match parsed.proofPath? with
-    | some p => pure p
-    | none =>
-      IO.eprintln "error: `verify` requires `--proof <file.hol>`"
-      return 1
-  if !(<- System.FilePath.pathExists proofPath) then
-    IO.eprintln s!"error: proof file not found: {proofPath}"
-    return 1
   match <- loadSourceFiles parsed.xyFiles with
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (sources, _) =>
-    let proofSrc <- IO.FS.readFile proofPath
-    match verifyModulesWithProof sources proofPath proofSrc with
-    | .error msg =>
-      IO.eprintln msg
-      return 1
-    | .ok rep =>
-      IO.println s!"verified: {rep.moduleName} ({rep.layer.name}, {rep.obligationsProved}/{rep.obligationsTotal} obligations, {rep.theoremsProved.length} theorem(s))"
-      return 0
+  | .ok (sources, _, noTrapsInCore) =>
+    match parsed.proofPath? with
+    | some proofPath =>
+      if !(<- System.FilePath.pathExists proofPath) then
+        IO.eprintln s!"error: proof file not found: {proofPath}"
+        return 1
+      let proofSrc <- IO.FS.readFile proofPath
+      match verifyModulesWithProof sources proofPath proofSrc noTrapsInCore with
+      | .error msg =>
+        IO.eprintln msg
+        return 1
+      | .ok rep =>
+        IO.println s!"verified: {rep.moduleName} ({rep.layer.name}, {rep.obligationsProved}/{rep.obligationsTotal} obligations, {rep.theoremsProved.length} theorem(s))"
+        return 0
+    | none =>
+      let proofs <- discoverSiblingProofs sources
+      match verifyProjectModules sources proofs noTrapsInCore parsed.xyFiles with
+      | .error msg =>
+        IO.eprintln msg
+        return 1
+      | .ok reps =>
+        for rep in reps do
+          IO.println s!"verified: {rep.moduleName} ({rep.layer.name}, {rep.obligationsProved}/{rep.obligationsTotal} obligations, {rep.theoremsProved.length} theorem(s))"
+        return 0
 
 private def runCheck (filePaths : List String) : IO UInt32 := do
   match <- loadAndCompileFiles filePaths with
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (prog, _) =>
+  | .ok (prog, _, _, _) =>
     IO.println s!"ok: {prog.moduleName} ({prog.layer.name}, {prog.functions.length} fn(s))"
     return 0
 
@@ -284,7 +310,7 @@ private def runEval (filePaths : List String) : IO UInt32 := do
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (prog, _) =>
+  | .ok (prog, _, _, _) =>
     match evalMain prog with
     | .ok v =>
       IO.println v.render
@@ -304,7 +330,7 @@ private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO 
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (prog, _) =>
+  | .ok (prog, _, _, _) =>
     let ll <-
       match emitLlvmModule prog true with
       | .ok s => pure s
@@ -340,10 +366,17 @@ private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO 
 def buildFiles (filePaths : List String) (outBin : System.FilePath)
     (cShims : List System.FilePath := [])
     (extraFlags : Array String := #["-O2"]) : IO (Except String Unit) := do
-  let (prog, manifestShims) <-
+  let (prog, sources, manifestShims, noTrapsInCore) <-
     match <- loadAndCompileFiles filePaths with
     | .ok p => pure p
     | .error msg => return .error msg
+  -- When `[verify] no_traps_in_core = true` in `xylem.toml`, `xylem build` automatically runs
+  -- full bottom-up verification before codegen so strict projects cannot emit unverified binaries.
+  if noTrapsInCore then
+    let proofs <- discoverSiblingProofs sources
+    match verifyProjectModules sources proofs true filePaths with
+    | .error msg => return .error msg
+    | .ok _ => pure ()
   let tc <-
     match <- discoverToolchain with
     | .ok t => pure t

@@ -3,7 +3,7 @@ import Xylem.Core.TypeCheck
 namespace Xylem.Core
 
 /-!
-Totality Checker for Layers 1 (`core`), 2 (`pure`), and non-`partial` Layer 3 (`shell`) functions
+Totality Checker for Layers 1 (`core`), 2 (`format`), and non-`partial` Layer 3 (`shell`) functions
 (SPEC.md Section 5.2).
 Written in proof-friendly pure recursive style (zero `Id.run`, zero `let mut`, zero `partial`).
 
@@ -562,7 +562,7 @@ private def checkDecreasesCall (file : String) (caller : TFn) (callee : TFn)
   | _, _ =>
     if strictLowerBound then
       throw { file := file, span := cs.span
-            , message := s!"`decreases` expression in `{caller.displayName}` must be a linear integer measure in `pure` modules (or move to `core` with an explicit HOL proof)" }
+            , message := s!"`decreases` expression in `{caller.displayName}` must be a linear integer measure in `format` modules (or move to `core` with an explicit HOL proof)" }
     else return ()
 
 /-- Verify totality for every non-`partial` function in a `TModule`. -/

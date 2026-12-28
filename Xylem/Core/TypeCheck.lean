@@ -128,6 +128,16 @@ def applySubstLoop (fuel : Nat) (s : Subst) (t : InferTy) : InferTy :=
 def applySubst (s : Subst) (t : InferTy) : InferTy :=
   applySubstLoop (s.length + 32) s t
 
+private def renderCanonTypeName (n : String) : String :=
+  let rec unescMod : List Char -> List Char -> List Char
+    | [], acc => acc.reverse
+    | '_' :: '_' :: rest, acc => unescMod rest ('_' :: acc)
+    | '_' :: 'd' :: rest, acc => unescMod rest ('.' :: acc)
+    | c :: rest, acc => unescMod rest (c :: acc)
+  match n.splitOn "$" with
+  | [mp, tn] => s!"{String.ofList (unescMod mp.toList [])}.{tn}"
+  | _ => n
+
 def InferTy.render : InferTy -> String :=
   let rec go (fuel : Nat) (t : InferTy) : String :=
     match fuel with
@@ -178,8 +188,9 @@ def InferTy.render : InferTy -> String :=
         let ltStr := if lt.startsWith "_elid" then "" else s!"'{lt} "
         s!"&{ltStr}{go fuel' inner}"
       | .tuple es => "(" ++ String.intercalate ", " (es.map (go fuel')) ++ ")"
-      | .con n [] [] => n
+      | .con n [] [] => renderCanonTypeName n
       | .con n lts args =>
+        let dispN := renderCanonTypeName n
         let ltParts := lts.map (fun l => s!"'{l}")
         let argParts := args.map fun a =>
           let s := go fuel' a
@@ -188,7 +199,7 @@ def InferTy.render : InferTy -> String :=
           | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
           | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => s!"({s})"
           | _ => s
-        n ++ " " ++ String.intercalate " " (ltParts ++ argParts)
+        dispN ++ " " ++ String.intercalate " " (ltParts ++ argParts)
       | .fn ps ret hrLts =>
         let pStrs := ps.map fun p =>
           let s := go fuel' p
@@ -388,7 +399,7 @@ inductive BuiltinOp where
   | intQuot | intRem | intCompare
   | boolCompare | unitCompare
   -- Milestone 3 String / Array / Arena / Linear IO
-  | stringLength | stringAppend | stringFromInt | stringCompare | stringByteAt | stringFromUtf8
+  | stringLength | stringAppend | stringFromInt | stringFromFloat | floatParse | stringCompare | stringByteAt | stringFromUtf8
   | stringAsSlice | stringSlice | stringTrySlice
   | strSliceLen | strSliceByteAt | strSliceSub | strSliceTrySub | strSliceToString | strSliceTrim | strSliceSplit | strSliceCompare
   | arrayLength | arrayGet | arraySet | arrayPush | arrayPop | arrayReplace | arraySwap | arrayAppend | arrayReplicate
@@ -402,8 +413,10 @@ inductive BuiltinOp where
   | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcIdCompare | gcArenaCompact
   | ordCompare | hashHash
   | parJoin | parMap
-  | consolePrint | consolePrintInt | consoleReadLine
-  | fileOpenWrite | fileOpenRead | fileWrite | fileReadAll | fileClose
+  | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine
+  | fileOpenWrite | fileOpenAppend | fileOpenRead | fileWrite | fileWriteBytes | fileReadAll | fileReadBytes | fileClose
+  | fileExists | fileRemove | dirList | dirCreateAll
+  | processArgs | processRun | envGet | timeNowMs | timeMonotonicMs
   | taskScope | taskSpawn
   | chanNew | chanCloneSender | chanSend | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
   | oneshotNew | oneshotSend | oneshotRecv
@@ -411,8 +424,10 @@ inductive BuiltinOp where
   deriving Repr, BEq, DecidableEq
 
 def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
-  | .consolePrint | .consolePrintInt | .consoleReadLine
-  | .fileOpenWrite | .fileOpenRead | .fileWrite | .fileReadAll | .fileClose
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine
+  | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
+  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs
   | .taskScope | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
@@ -715,11 +730,17 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   let maybeByte := InferTy.con "Maybe" [] [.byte]
   let maybeChar := InferTy.con "Maybe" [] [.char]
   let maybeInt := InferTy.con "Maybe" [] [.int]
+  let maybeFloat := InferTy.con "Maybe" [] [.float]
+  let maybeStr := InferTy.con "Maybe" [] [.string]
   let maybeI32 := InferTy.con "Maybe" [] [.int32]
   let maybeU32 := InferTy.con "Maybe" [] [.uint32]
   let maybeU64 := InferTy.con "Maybe" [] [.uint64]
   let resIntStr := InferTy.con "Result" [] [.int, .string]
   let resIoStr := InferTy.con "Result" [] [ioErrTy, .string]
+  let resIoMaybeStr := InferTy.con "Result" [] [ioErrTy, maybeStr]
+  let resIoBytes := InferTy.con "Result" [] [ioErrTy, .array .byte]
+  let resIoStrs := InferTy.con "Result" [] [ioErrTy, .array .string]
+  let resIoProc := InferTy.con "Result" [] [ioErrTy, .tuple [.int, .string, .string]]
   let resIoFile := InferTy.con "Result" [] [ioErrTy, .file]
   let resIoUnit := InferTy.con "Result" [] [ioErrTy, .unit]
   let mono (t : InferTy) : Scheme := { quantVars := [], linearVars := [], eqVars := [], ty := t }
@@ -739,6 +760,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Float", "fromInt" => some (.floatFromInt, mono (.fn [.int] .float))
   | "Float", "toFloat32" => some (.floatToFloat32, mono (.fn [.float] .float32))
   | "Float", "toInt" => some (.floatToInt, mono (.fn [.float] maybeInt))
+  | "Float", "parse" => some (.floatParse, mono (.fn [.strSlice "_elid0"] maybeFloat))
   | "Float", "sin" => some (.floatMathUn false .sin, mono (.fn [.float] .float))
   | "Float", "cos" => some (.floatMathUn false .cos, mono (.fn [.float] .float))
   | "Float", "tan" => some (.floatMathUn false .tan, mono (.fn [.float] .float))
@@ -915,6 +937,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "String", "length" => some (.stringLength, mono (.fn [.borrow "_elid0" .string] .int))
   | "String", "append" => some (.stringAppend, mono (.fn [.string, .string] .string))
   | "String", "fromInt" => some (.stringFromInt, mono (.fn [.int] .string))
+  | "String", "fromFloat" => some (.stringFromFloat, mono (.fn [.float] .string))
   | "String", "compare" => some (.stringCompare, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" .string] ordTy))
   | "String", "byteAt" => some (.stringByteAt, mono (.fn [.borrow "_elid0" .string, .int] .byte))
   | "String", "fromUtf8" => some (.stringFromUtf8, mono (.fn [.array .byte] resIntStr))
@@ -1073,15 +1096,30 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Par", "map" =>
     some (.parMap, { quantVars := [0, 1], linearVars := [], eqVars := []
                    , ty := .fn [.borrow "a" (.array (.tVar 0)), .fn [.borrow "a" (.tVar 0)] (.tVar 1)] (.array (.tVar 1)) })
-  -- Layer 3 `shell` linear IO & structured concurrency
+  -- Layer 3 `shell` linear IO, OS/CLI, & structured concurrency
   | "Console", "print" => some (.consolePrint, mono (.fn [.console, .borrow "_elid0" .string] .console))
+  | "Console", "printRaw" => some (.consolePrintRaw, mono (.fn [.console, .borrow "_elid0" .string] .console))
+  | "Console", "eprint" => some (.consoleEprint, mono (.fn [.console, .borrow "_elid0" .string] .console))
+  | "Console", "eprintRaw" => some (.consoleEprintRaw, mono (.fn [.console, .borrow "_elid0" .string] .console))
   | "Console", "printInt" => some (.consolePrintInt, mono (.fn [.console, .int] .console))
   | "Console", "readLine" => some (.consoleReadLine, mono (.fn [.console] (.tuple [.console, resIoStr])))
   | "File", "openWrite" => some (.fileOpenWrite, mono (.fn [.borrow "_elid0" .string] resIoFile))
+  | "File", "openAppend" => some (.fileOpenAppend, mono (.fn [.borrow "_elid0" .string] resIoFile))
   | "File", "openRead" => some (.fileOpenRead, mono (.fn [.borrow "_elid0" .string] resIoFile))
   | "File", "write" => some (.fileWrite, mono (.fn [.file, .borrow "_elid0" .string] (.tuple [.file, resIoUnit])))
+  | "File", "writeBytes" => some (.fileWriteBytes, mono (.fn [.file, .borrow "_elid0" (.array .byte)] (.tuple [.file, resIoUnit])))
   | "File", "readAll" => some (.fileReadAll, mono (.fn [.file] (.tuple [.file, resIoStr])))
+  | "File", "readBytes" => some (.fileReadBytes, mono (.fn [.file] (.tuple [.file, resIoBytes])))
   | "File", "close" => some (.fileClose, mono (.fn [.file] resIoUnit))
+  | "File", "exists" => some (.fileExists, mono (.fn [.borrow "_elid0" .string] .bool))
+  | "File", "remove" => some (.fileRemove, mono (.fn [.borrow "_elid0" .string] resIoUnit))
+  | "Dir", "list" => some (.dirList, mono (.fn [.borrow "_elid0" .string] resIoStrs))
+  | "Dir", "createAll" => some (.dirCreateAll, mono (.fn [.borrow "_elid0" .string] resIoUnit))
+  | "Process", "args" => some (.processArgs, mono (.fn [.unit] resIoStrs))
+  | "Process", "run" => some (.processRun, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" (.array .string)] resIoProc))
+  | "Env", "get" => some (.envGet, mono (.fn [.borrow "_elid0" .string] resIoMaybeStr))
+  | "Time", "nowMs" => some (.timeNowMs, mono (.fn [.unit] .int))
+  | "Time", "monotonicMs" => some (.timeMonotonicMs, mono (.fn [.unit] .int))
   | "Task", "scope" =>
     some (.taskScope, { quantVars := [0], linearVars := [0], eqVars := []
                       , ty := .fn [.fn [.scope] (.tuple [.scope, .tVar 0])] (.tVar 0) })
@@ -3642,11 +3680,13 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box", "Ord", "Hash",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Par", "Task", "Channel", "Oneshot", "ReqChannel",
-     "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
+     "Unit", "Console", "File", "Dir", "Process", "Env", "Time", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
      "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result", "IoError"]
   let mut seenExposedOpenCtors : List String := []
   for imp in m.imports do
-    let isStdExtension := imp.moduleName == "Std.Array" && imp.aliasName == "Array"
+    let isStdExtension :=
+      (imp.moduleName == "Std.Array" && imp.aliasName == "Array") ||
+      (imp.moduleName == "Std.String" && imp.aliasName == "String")
     if builtinModNames.contains imp.aliasName && !isStdExtension then
       throw { file := file, span := imp.span, message := s!"import alias `{imp.aliasName}` cannot shadow built-in module `{imp.aliasName}`" }
     let iface <-
@@ -4558,7 +4598,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       let resolvedParams := mf.params.map (fun (_, pty) => applySubst st.subst pty)
       let resolvedRet := applySubst st.subst mf.retTy
       match resolvedParams, resolvedRet with
-      | [.console], .console => pure ()
+      | [.console], .console | [.console], .tuple [.console, .int] => pure ()
       | [], .int | [], .int32 | [], .uint32 | [], .uint64 | [], .byte
       | [], .float | [], .float32 | [], .bool | [], .char | [], .string | [], .unit =>
         pure ()

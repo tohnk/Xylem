@@ -1380,6 +1380,19 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
   | .stringFromInt =>
     let (r, st) := freshReg "sfi" st
     .ok (r, emitLine s!"  {r} = call ptr @xylem_str_from_int(i64 {aStr})" st)
+  | .stringFromFloat =>
+    let (r, st) := freshReg "sff" st
+    .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_float(double {aStr})" st)
+  | .floatParse => do
+    let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Float.parse"
+    let (pR, st) := freshReg "fpp" st
+    let (lR, st) := freshReg "fpl" st
+    let (valSlot, st) := emitEntryAlloca "fpval" "double" st
+    let (okReg, st) := freshReg "fpok" st
+    let st := emitLine s!"  {pR} = extractvalue \{ ptr, i64 } {aStr}, 0" st
+    let st := emitLine s!"  {lR} = extractvalue \{ ptr, i64 } {aStr}, 1" st
+    let st := emitLine s!"  {okReg} = call zeroext i1 @xylem_float_parse(ptr {pR}, i64 {lR}, ptr {valSlot})" st
+    emitMaybeFromBoolSlot prog mbName okReg valSlot "double" st
   | .stringFromUtf8 => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for String.fromUtf8"
     let (errSlot, st) := emitEntryAlloca "uerrp" "i64" st
@@ -1913,6 +1926,14 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {fp} = call ptr @xylem_file_open_write(ptr {aStr}, ptr {errSlot})" st
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
     emitResultPtrFromOutErr prog resName fp errVal false true st
+  | .fileOpenAppend => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.openAppend"
+    let (errSlot, st) := emitEntryAlloca "faerrp" "i64" st
+    let (fp, st) := freshReg "fap" st
+    let (errVal, st) := freshReg "faerr" st
+    let st := emitLine s!"  {fp} = call ptr @xylem_file_open_append(ptr {aStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrFromOutErr prog resName fp errVal false true st
   | .fileOpenRead => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.openRead"
     let (errSlot, st) := emitEntryAlloca "ferrp" "i64" st
@@ -1931,11 +1952,102 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
     let (resVal, st) <- emitResultPtrNonNull prog resName sPtr errVal true st
     .ok (emitMakePair "ptr" aStr resLlvm resVal st)
+  | .fileReadBytes => do
+    let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.readBytes"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let (errSlot, st) := emitEntryAlloca "rberrp" "i64" st
+    let (arrPtr, st) := freshReg "rbarr" st
+    let (errVal, st) := freshReg "rberr" st
+    let st := emitLine s!"  {arrPtr} = call ptr @xylem_file_read_bytes(ptr {aStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    let (resVal, st) <- emitResultPtrNonNull prog resName arrPtr errVal true st
+    .ok (emitMakePair "ptr" aStr resLlvm resVal st)
   | .fileClose => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.close"
     let (errVal, st) := freshReg "cerr" st
     let st := emitLine s!"  {errVal} = call i64 @xylem_file_close(ptr {aStr})" st
     emitResultUnitFromErr prog resName errVal true st
+  | .fileExists =>
+    let (r, st) := freshReg "fex" st
+    .ok (r, emitLine s!"  {r} = call zeroext i1 @xylem_file_exists(ptr {aStr})" st)
+  | .fileRemove => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.remove"
+    let (errVal, st) := freshReg "rmerr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_remove(ptr {aStr})" st
+    emitResultUnitFromErr prog resName errVal true st
+  | .dirList => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Dir.list"
+    let (errSlot, st) := emitEntryAlloca "dlerrp" "i64" st
+    let (arrPtr, st) := freshReg "dlarr" st
+    let (errVal, st) := freshReg "dlerr" st
+    let st := emitLine s!"  {arrPtr} = call ptr @xylem_dir_list(ptr {aStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrNonNull prog resName arrPtr errVal true st
+  | .dirCreateAll => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Dir.createAll"
+    let (errVal, st) := freshReg "dcerr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_dir_create_all(ptr {aStr})" st
+    emitResultUnitFromErr prog resName errVal true st
+  | .processArgs => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.args"
+    let (errSlot, st) := emitEntryAlloca "paerrp" "i64" st
+    let (arrPtr, st) := freshReg "paarr" st
+    let (errVal, st) := freshReg "paerr" st
+    let st := emitLine s!"  {arrPtr} = call ptr @xylem_process_args(ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrNonNull prog resName arrPtr errVal true st
+  | .envGet => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Env.get"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let mbName <-
+      match prog.adts.find? (fun a => a.monoName == resName) with
+      | some madt =>
+        match madt.ctors.find? (fun c => c.tag == 1) with
+        | some okCtor =>
+          match okCtor.fields with
+          | [.adt mn] => .ok mn
+          | _ => .error "unexpected Ok payload type for Env.get"
+        | none => .error "missing Ok ctor for Env.get"
+      | none => .error s!"unknown Result ADT `{resName}` for Env.get"
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let (foundSlot, st) := emitEntryAlloca "efndp" "i8" st
+    let (errSlot, st) := emitEntryAlloca "eerrp" "i64" st
+    let (sPtr, st) := freshReg "estr" st
+    let (foundB, st) := freshReg "efnd" st
+    let (errVal, st) := freshReg "eerr" st
+    let (isOk, st) := freshReg "eok" st
+    let (okLbl, st) := freshLbl "env_ok" st
+    let (errLbl, st) := freshLbl "env_err" st
+    let (mergeLbl, st) := freshLbl "env_merge" st
+    let st := emitLine s!"  {sPtr} = call ptr @xylem_env_get(ptr {aStr}, ptr {foundSlot}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errVal}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let st := emitLine s!"  {foundB} = load i8, ptr {foundSlot}" st
+    let (hasVal, st) := freshReg "ehas" st
+    let (sSlot, st) := emitEntryAlloca "esslot" "ptr" st
+    let st := emitLine s!"  store ptr {sPtr}, ptr {sSlot}" st
+    let st := emitLine s!"  {hasVal} = icmp ne i8 {foundB}, 0" st
+    let (mbVal, st) <- emitMaybeFromBoolSlot prog mbName hasVal sSlot "ptr" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [(mbLlvm, mbVal)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errVal st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "envphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
+  | .timeNowMs =>
+    let (r, st) := freshReg "tms" st
+    .ok (r, emitLine s!"  {r} = call i64 @xylem_time_now_ms()" st)
+  | .timeMonotonicMs =>
+    let (r, st) := freshReg "tmms" st
+    .ok (r, emitLine s!"  {r} = call i64 @xylem_time_monotonic_ms()" st)
 
 private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     (lhsTy rhsTy resTy : Ty) (st : EmitState) : Except String (String × EmitState) :=
@@ -2666,6 +2778,15 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
   | .consolePrint =>
     let st := emitLine s!"  call void @xylem_console_print(ptr {rhs})" st
     .ok (lhs, st)
+  | .consolePrintRaw =>
+    let st := emitLine s!"  call void @xylem_console_print_raw(ptr {rhs})" st
+    .ok (lhs, st)
+  | .consoleEprint =>
+    let st := emitLine s!"  call void @xylem_console_eprint(ptr {rhs})" st
+    .ok (lhs, st)
+  | .consoleEprintRaw =>
+    let st := emitLine s!"  call void @xylem_console_eprint_raw(ptr {rhs})" st
+    .ok (lhs, st)
   | .consolePrintInt =>
     let st := emitLine s!"  call void @xylem_console_print_int(i64 {rhs})" st
     .ok (lhs, st)
@@ -2676,6 +2797,53 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let resLlvm <- llvmTyChecked prog (.adt resName)
     let (resVal, st) <- emitResultUnitFromErr prog resName errVal true st
     .ok (emitMakePair "ptr" lhs resLlvm resVal st)
+  | .fileWriteBytes => do
+    let (errVal, st) := freshReg "wberr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_write_bytes(ptr {lhs}, ptr {rhs})" st
+    let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.writeBytes"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let (resVal, st) <- emitResultUnitFromErr prog resName errVal true st
+    .ok (emitMakePair "ptr" lhs resLlvm resVal st)
+  | .processRun => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.run"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let tupLlvm := llvmStructTy ["i64", "ptr", "ptr"]
+    let (codeSlot, st) := emitEntryAlloca "prcode" "i64" st
+    let (outSlot, st) := emitEntryAlloca "prout" "ptr" st
+    let (errStrSlot, st) := emitEntryAlloca "prerr" "ptr" st
+    let (errCode, st) := freshReg "prrc" st
+    let (isOk, st) := freshReg "prok" st
+    let (okLbl, st) := freshLbl "pr_ok" st
+    let (errLbl, st) := freshLbl "pr_err" st
+    let (mergeLbl, st) := freshLbl "pr_merge" st
+    let st := emitLine s!"  {errCode} = call i64 @xylem_process_run(ptr {lhs}, ptr {rhs}, ptr {codeSlot}, ptr {outSlot}, ptr {errStrSlot})" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errCode}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (cVal, st) := freshReg "prc" st
+    let (oVal, st) := freshReg "pro" st
+    let (eVal, st) := freshReg "pre" st
+    let (t1, st) := freshReg "prt1" st
+    let (t2, st) := freshReg "prt2" st
+    let (t3, st) := freshReg "prt3" st
+    let st := emitLine s!"  {cVal} = load i64, ptr {codeSlot}" st
+    let st := emitLine s!"  {oVal} = load ptr, ptr {outSlot}" st
+    let st := emitLine s!"  {eVal} = load ptr, ptr {errStrSlot}" st
+    let st := emitLine s!"  {t1} = insertvalue {tupLlvm} undef, i64 {cVal}, 0" st
+    let st := emitLine s!"  {t2} = insertvalue {tupLlvm} {t1}, ptr {oVal}, 1" st
+    let st := emitLine s!"  {t3} = insertvalue {tupLlvm} {t2}, ptr {eVal}, 2" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [(tupLlvm, t3)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCode st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "prphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
 
 private def trapGlobalFor : TrapReason -> String
   | .intOverflow => "@.str.trap.ovf"
@@ -5010,6 +5178,14 @@ private def emitMainWrapper (mainFn : CoreFn) : Except String String := do
         , "  call void @xylem_check_leaks_if_enabled()"
         , "  ret i32 0"
         ]
+    | [(_, .console)], .tuple [.console, .int] =>
+      .ok
+        [ "  %res = call { i8, i64 } @xy_fn_main(i8 0)"
+        , "  %code64 = extractvalue { i8, i64 } %res, 1"
+        , "  %code32 = trunc i64 %code64 to i32"
+        , "  call void @xylem_check_leaks_if_enabled()"
+        , "  ret i32 %code32"
+        ]
     | [], .int =>
       .ok
         [ "  %res = call i64 @xy_fn_main()"
@@ -5096,8 +5272,9 @@ private def emitMainWrapper (mainFn : CoreFn) : Except String String := do
         , "  unreachable"
         ]
   .ok <| String.intercalate "\n"
-    ([ "define i32 @main() {"
+    ([ "define i32 @main(i32 %argc, ptr %argv) {"
      , "entry:"
+     , "  call void @xylem_init_args(i32 %argc, ptr %argv)"
      ] ++ bodyLines ++ [ "}" ])
 
 /-- Emit a complete standalone LLVM IR module (`.ll`) from a Milestone 3 `CoreProgram`.
@@ -5323,14 +5500,31 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare void @xylem_reqchan_close_sender(ptr)"
        , "declare zeroext i1 @xylem_reqchan_accept(ptr, ptr, ptr)"
        , "declare void @xylem_reqchan_close_receiver(ptr)"
+       , "declare void @xylem_init_args(i32, ptr)"
+       , "declare zeroext i1 @xylem_float_parse(ptr, i64, ptr)"
        , "declare void @xylem_console_print(ptr)"
+       , "declare void @xylem_console_print_raw(ptr)"
+       , "declare void @xylem_console_eprint(ptr)"
+       , "declare void @xylem_console_eprint_raw(ptr)"
        , "declare void @xylem_console_print_int(i64)"
        , "declare ptr @xylem_console_read_line(ptr)"
        , "declare ptr @xylem_file_open_write(ptr, ptr)"
+       , "declare ptr @xylem_file_open_append(ptr, ptr)"
        , "declare ptr @xylem_file_open_read(ptr, ptr)"
        , "declare i64 @xylem_file_write(ptr, ptr)"
+       , "declare i64 @xylem_file_write_bytes(ptr, ptr)"
        , "declare ptr @xylem_file_read_all(ptr, ptr)"
+       , "declare ptr @xylem_file_read_bytes(ptr, ptr)"
        , "declare i64 @xylem_file_close(ptr)"
+       , "declare zeroext i1 @xylem_file_exists(ptr)"
+       , "declare i64 @xylem_file_remove(ptr)"
+       , "declare ptr @xylem_dir_list(ptr, ptr)"
+       , "declare i64 @xylem_dir_create_all(ptr)"
+       , "declare ptr @xylem_process_args(ptr)"
+       , "declare i64 @xylem_process_run(ptr, ptr, ptr, ptr, ptr)"
+       , "declare ptr @xylem_env_get(ptr, ptr, ptr)"
+       , "declare i64 @xylem_time_now_ms()"
+       , "declare i64 @xylem_time_monotonic_ms()"
        , "declare i64 @xylem_io_error_classify(i64, ptr)"
        , "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)"
        , "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)"

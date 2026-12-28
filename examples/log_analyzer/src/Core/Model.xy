@@ -15,6 +15,7 @@ core module Core.Model exposing
   )
 
 import Std.Array
+import Std.String
 import Std.HashMap
 import Std.BTreeSet
 
@@ -59,25 +60,15 @@ safeAvgLatency totalMs count =
     True -> avgLatency totalMs count
     False -> 0
 
-parseDigitsLoop : StrSlice -> Int -> Int -> Int -> Result ParseErr Int
-parseDigitsLoop sv i rem acc decreases rem =
-  case rem <= 0 of
-    True -> Ok acc
-    False ->
-      let b = Byte.toInt (StrSlice.byteAt sv i)
-      in case b >= 48 && b <= 57 of
-        False -> Err BadLatency
-        True ->
-          let d = b - 48
-          in parseDigitsLoop sv (i + 1) (rem - 1) (acc * 10 + d)
-
 parseUintSlice : StrSlice -> Result ParseErr Int
 parseUintSlice sv =
   let s = StrSlice.trim sv
-      n = StrSlice.len s
-  in case n == 0 || n > 12 of
-    True -> Err BadLatency
-    False -> parseDigitsLoop s 0 n 0
+  in case String.parseIntSlice s of
+    Just v ->
+      case v >= 0 && v <= 999999999999 of
+        True -> Ok v
+        False -> Err BadLatency
+    Nothing -> Err BadLatency
 
 parseSeverity : StrSlice -> Result ParseErr Severity
 parseSeverity sv =
@@ -163,12 +154,10 @@ analyzeLoop lines i rem valid invalid statsMap svcSet decreases rem =
     False ->
       let line = copy (Array.get lines i)
       in case parseLine line of
-        Err err ->
-          case err of
-            EmptyLine ->
-              analyzeLoop lines (i + 1) (rem - 1) valid invalid statsMap svcSet
-            _ ->
-              analyzeLoop lines (i + 1) (rem - 1) valid (invalid + 1) statsMap svcSet
+        Err EmptyLine ->
+          analyzeLoop lines (i + 1) (rem - 1) valid invalid statsMap svcSet
+        Err _ ->
+          analyzeLoop lines (i + 1) (rem - 1) valid (invalid + 1) statsMap svcSet
         Ok entry ->
           let (statsMap, svcSet) = recordEntry statsMap svcSet entry
           in analyzeLoop lines (i + 1) (rem - 1) (valid + 1) invalid statsMap svcSet

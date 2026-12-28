@@ -1,6 +1,9 @@
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -8,6 +11,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int32_t g_xylem_argc = 0;
+static char **g_xylem_argv = NULL;
+
+void xylem_init_args(int32_t argc, char **argv) {
+    g_xylem_argc = (argc > 0) ? argc : 0;
+    g_xylem_argv = argv;
+}
 
 /* ============================================================================
  * Xylem Minimal C/OS Runtime Shim (Milestones 3-5 + Stages 2 & 3)
@@ -2250,4 +2265,532 @@ XyString *xylem_debug_handle3(int64_t kind, int64_t idx, int64_t gen) {
     int n = snprintf(buf, sizeof(buf), "%s(%" PRId64 "@%" PRId64 ")", pfx, idx, gen);
     if (n < 0) xylem_trap("format error");
     return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+}
+
+/* ============================================================================
+ * Pure Strict Finite Decimal Float Parsing (`Float.parse`)
+ * ============================================================================ */
+
+bool xylem_float_parse(const uint8_t *ptr, int64_t len, double *out_val) {
+    if (ptr == NULL || len <= 0) {
+        return false;
+    }
+    int64_t i = 0;
+    if (ptr[i] == '+' || ptr[i] == '-') {
+        i++;
+    }
+    bool has_digit = false;
+    while (i < len && ptr[i] >= '0' && ptr[i] <= '9') {
+        has_digit = true;
+        i++;
+    }
+    if (i < len && ptr[i] == '.') {
+        i++;
+        while (i < len && ptr[i] >= '0' && ptr[i] <= '9') {
+            has_digit = true;
+            i++;
+        }
+    }
+    if (!has_digit) {
+        return false;
+    }
+    if (i < len && (ptr[i] == 'e' || ptr[i] == 'E')) {
+        i++;
+        if (i < len && (ptr[i] == '+' || ptr[i] == '-')) {
+            i++;
+        }
+        bool has_exp = false;
+        while (i < len && ptr[i] >= '0' && ptr[i] <= '9') {
+            has_exp = true;
+            i++;
+        }
+        if (!has_exp) {
+            return false;
+        }
+    }
+    if (i != len) {
+        return false;
+    }
+    char stack_buf[128];
+    char *tmp = stack_buf;
+    bool heap_tmp = false;
+    if (len >= (int64_t)sizeof(stack_buf)) {
+        tmp = (char *)xylem_alloc(xylem_checked_add_i64(len, 1, "float parse buffer overflow"));
+        heap_tmp = true;
+    }
+    memcpy(tmp, ptr, (size_t)len);
+    tmp[len] = '\0';
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(tmp, &end);
+    bool ok = (end == tmp + len) && isfinite(v);
+    if (heap_tmp) {
+        xylem_free(tmp);
+    }
+    if (!ok) {
+        return false;
+    }
+    *out_val = v;
+    return true;
+}
+
+/* ============================================================================
+ * Layer 3 OS / CLI Shell Runtime (`Console`, `File`, `Dir`, `Process`, `Env`, `Time`)
+ * ============================================================================ */
+
+void xylem_console_print_raw(const XyString *s) {
+    if (s->len > 0) {
+        (void)fwrite(s->data, 1, (size_t)s->len, stdout);
+    }
+    fflush(stdout);
+}
+
+void xylem_console_eprint(const XyString *s) {
+    if (s->len > 0) {
+        (void)fwrite(s->data, 1, (size_t)s->len, stderr);
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+void xylem_console_eprint_raw(const XyString *s) {
+    if (s->len > 0) {
+        (void)fwrite(s->data, 1, (size_t)s->len, stderr);
+    }
+    fflush(stderr);
+}
+
+void *xylem_file_open_append(const XyString *path, int64_t *out_err) {
+    if (path->len > 0 && memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        *out_err = (int64_t)EINVAL;
+        return NULL;
+    }
+    errno = 0;
+    FILE *fp = fopen((const char *)path->data, "ab");
+    if (fp == NULL) {
+        *out_err = (errno > 0) ? (int64_t)errno : 1;
+        return NULL;
+    }
+    atomic_fetch_add_explicit(&g_live_files, 1, memory_order_relaxed);
+    *out_err = 0;
+    return (void *)fp;
+}
+
+XyArray *xylem_file_read_bytes(void *fp_raw, int64_t *out_err) {
+    FILE *fp = (FILE *)fp_raw;
+    int64_t cap = 256;
+    int64_t len = 0;
+    uint8_t *buf = (uint8_t *)xylem_alloc(cap);
+    for (;;) {
+        if (len == cap) {
+            if (cap > INT64_MAX / 2) {
+                xylem_free(buf);
+                xylem_trap("file readBytes buffer overflow");
+            }
+            int64_t new_cap = cap * 2;
+            uint8_t *nb = (uint8_t *)xylem_alloc(new_cap);
+            memcpy(nb, buf, (size_t)len);
+            xylem_free(buf);
+            buf = nb;
+            cap = new_cap;
+        }
+        errno = 0;
+        size_t n = fread(buf + len, 1, (size_t)(cap - len), fp);
+        len += (int64_t)n;
+        if (n == 0) {
+            if (ferror(fp)) {
+                int saved_errno = errno;
+                xylem_free(buf);
+                *out_err = (saved_errno > 0) ? (int64_t)saved_errno : 1;
+                return NULL;
+            }
+            break;
+        }
+    }
+    XyArray *arr = xylem_arr_new(1, len);
+    if (len > 0) {
+        memcpy(arr->data, buf, (size_t)len);
+        arr->len = len;
+    }
+    xylem_free(buf);
+    *out_err = 0;
+    return arr;
+}
+
+int64_t xylem_file_write_bytes(void *fp_raw, const XyArray *bytes) {
+    FILE *fp = (FILE *)fp_raw;
+    if (bytes->len > 0) {
+        errno = 0;
+        size_t written = fwrite(bytes->data, 1, (size_t)bytes->len, fp);
+        if (written != (size_t)bytes->len) {
+            return (errno > 0) ? (int64_t)errno : 1;
+        }
+    }
+    errno = 0;
+    if (fflush(fp) != 0) {
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    return 0;
+}
+
+bool xylem_file_exists(const XyString *path) {
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        return false;
+    }
+    struct stat st;
+    return stat((const char *)path->data, &st) == 0;
+}
+
+int64_t xylem_file_remove(const XyString *path) {
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        return (int64_t)EINVAL;
+    }
+    errno = 0;
+    if (unlink((const char *)path->data) == 0) {
+        return 0;
+    }
+    int saved = errno;
+    if (saved == EISDIR || saved == EPERM) {
+        errno = 0;
+        if (rmdir((const char *)path->data) == 0) {
+            return 0;
+        }
+        saved = errno;
+    }
+    return (saved > 0) ? (int64_t)saved : 1;
+}
+
+static void xylem_free_str_array_partial(XyArray *arr) {
+    XyString **elems = (XyString **)arr->data;
+    for (int64_t i = 0; i < arr->len; i++) {
+        xylem_str_free(elems[i]);
+    }
+    xylem_arr_free(arr);
+}
+
+static int xylem_qsort_str_cmp(const void *a, const void *b) {
+    const XyString *sa = *(const XyString *const *)a;
+    const XyString *sb = *(const XyString *const *)b;
+    return xylem_str_cmp(sa, sb);
+}
+
+XyArray *xylem_dir_list(const XyString *path, int64_t *out_err) {
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        *out_err = (int64_t)EINVAL;
+        return NULL;
+    }
+    errno = 0;
+    DIR *dir = opendir((const char *)path->data);
+    if (dir == NULL) {
+        *out_err = (errno > 0) ? (int64_t)errno : 1;
+        return NULL;
+    }
+    XyArray *arr = xylem_arr_new((int64_t)sizeof(XyString *), 8);
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (ent == NULL) {
+            int saved = errno;
+            closedir(dir);
+            if (saved != 0) {
+                xylem_free_str_array_partial(arr);
+                *out_err = (int64_t)saved;
+                return NULL;
+            }
+            break;
+        }
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        int64_t nlen = (int64_t)strlen(ent->d_name);
+        int64_t bad = xylem_utf8_validate((const uint8_t *)ent->d_name, nlen);
+        if (bad >= 0) {
+            closedir(dir);
+            xylem_free_str_array_partial(arr);
+            *out_err = (bad == INT64_MAX) ? INT64_MIN : -(bad + 1);
+            return NULL;
+        }
+        XyString *s = xylem_str_from_lit((const uint8_t *)ent->d_name, nlen);
+        XyString **slot = (XyString **)xylem_arr_push_slot(arr);
+        *slot = s;
+    }
+    if (arr->len > 1) {
+        qsort(arr->data, (size_t)arr->len, sizeof(XyString *), xylem_qsort_str_cmp);
+    }
+    *out_err = 0;
+    return arr;
+}
+
+int64_t xylem_dir_create_all(const XyString *path) {
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        return (int64_t)EINVAL;
+    }
+    char *buf = (char *)xylem_alloc(xylem_checked_add_i64(path->len, 1, "dir path overflow"));
+    memcpy(buf, path->data, (size_t)path->len);
+    buf[path->len] = '\0';
+    int64_t len = path->len;
+    while (len > 1 && buf[len - 1] == '/') {
+        buf[--len] = '\0';
+    }
+    for (int64_t i = 1; i <= len; i++) {
+        if (buf[i] == '/' || buf[i] == '\0') {
+            char saved_c = buf[i];
+            buf[i] = '\0';
+            if (buf[0] != '\0') {
+                errno = 0;
+                if (mkdir(buf, 0755) != 0) {
+                    int e = errno;
+                    if (e == EEXIST) {
+                        struct stat st;
+                        if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                            xylem_free(buf);
+                            return (int64_t)ENOTDIR;
+                        }
+                    } else {
+                        xylem_free(buf);
+                        return (e > 0) ? (int64_t)e : 1;
+                    }
+                }
+            }
+            buf[i] = saved_c;
+        }
+    }
+    xylem_free(buf);
+    return 0;
+}
+
+XyArray *xylem_process_args(int64_t *out_err) {
+    int64_t count = (g_xylem_argc > 0 && g_xylem_argv != NULL) ? (int64_t)g_xylem_argc : 0;
+    XyArray *arr = xylem_arr_new((int64_t)sizeof(XyString *), count);
+    for (int64_t i = 0; i < count; i++) {
+        const char *a = g_xylem_argv[i] ? g_xylem_argv[i] : "";
+        int64_t alen = (int64_t)strlen(a);
+        int64_t bad = xylem_utf8_validate((const uint8_t *)a, alen);
+        if (bad >= 0) {
+            xylem_free_str_array_partial(arr);
+            *out_err = (bad == INT64_MAX) ? INT64_MIN : -(bad + 1);
+            return NULL;
+        }
+        XyString *s = xylem_str_from_lit((const uint8_t *)a, alen);
+        XyString **slot = (XyString **)xylem_arr_push_slot(arr);
+        *slot = s;
+    }
+    *out_err = 0;
+    return arr;
+}
+
+XyString *xylem_env_get(const XyString *key, uint8_t *out_found, int64_t *out_err) {
+    if (key->len == 0 || memchr(key->data, '\0', (size_t)key->len) != NULL) {
+        *out_found = 0;
+        *out_err = (int64_t)EINVAL;
+        return NULL;
+    }
+    const char *val = getenv((const char *)key->data);
+    if (val == NULL) {
+        *out_found = 0;
+        *out_err = 0;
+        return NULL;
+    }
+    int64_t vlen = (int64_t)strlen(val);
+    int64_t bad = xylem_utf8_validate((const uint8_t *)val, vlen);
+    if (bad >= 0) {
+        *out_found = 0;
+        *out_err = (bad == INT64_MAX) ? INT64_MIN : -(bad + 1);
+        return NULL;
+    }
+    *out_found = 1;
+    *out_err = 0;
+    return xylem_str_from_lit((const uint8_t *)val, vlen);
+}
+
+static bool xylem_buf_append(uint8_t **buf, int64_t *len, int64_t *cap, const uint8_t *src, size_t n) {
+    if (n == 0) return true;
+    int64_t need = xylem_checked_add_i64(*len, (int64_t)n, "process output overflow");
+    if (need > *cap) {
+        int64_t ncap = (*cap == 0) ? 256 : *cap;
+        while (ncap < need) {
+            if (ncap > INT64_MAX / 2) {
+                ncap = need;
+                break;
+            }
+            ncap *= 2;
+        }
+        uint8_t *nb = (uint8_t *)xylem_alloc(ncap);
+        if (*len > 0 && *buf != NULL) {
+            memcpy(nb, *buf, (size_t)*len);
+        }
+        xylem_free(*buf);
+        *buf = nb;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len = need;
+    return true;
+}
+
+int64_t xylem_process_run(
+    const XyString *prog,
+    const XyArray *args,
+    int64_t *out_code,
+    XyString **out_stdout,
+    XyString **out_stderr) {
+    *out_code = 0;
+    *out_stdout = NULL;
+    *out_stderr = NULL;
+    if (prog->len == 0 || memchr(prog->data, '\0', (size_t)prog->len) != NULL) {
+        return (int64_t)EINVAL;
+    }
+    XyString **arg_elems = (XyString **)args->data;
+    for (int64_t i = 0; i < args->len; i++) {
+        if (arg_elems[i]->len > 0 && memchr(arg_elems[i]->data, '\0', (size_t)arg_elems[i]->len) != NULL) {
+            return (int64_t)EINVAL;
+        }
+    }
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) return (errno > 0) ? (int64_t)errno : 1;
+    if (pipe(err_pipe) != 0) {
+        int e = errno;
+        close(out_pipe[0]); close(out_pipe[1]);
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    if (pipe(exec_pipe) != 0) {
+        int e = errno;
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    (void)fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
+
+    int64_t argv_slots = xylem_checked_add_i64(args->len, 2, "process argv overflow");
+    char **c_argv = (char **)xylem_alloc(xylem_checked_mul_i64(argv_slots, (int64_t)sizeof(char *), "process argv overflow"));
+    c_argv[0] = (char *)prog->data;
+    for (int64_t i = 0; i < args->len; i++) {
+        c_argv[i + 1] = (char *)arg_elems[i]->data;
+    }
+    c_argv[args->len + 1] = NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        xylem_free(c_argv);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    if (pid == 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        close(exec_pipe[0]);
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        execvp(c_argv[0], c_argv);
+        int e = (errno > 0) ? errno : ENOENT;
+        (void)write(exec_pipe[1], &e, sizeof(e));
+        close(exec_pipe[1]);
+        _exit(127);
+    }
+
+    xylem_free(c_argv);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    close(exec_pipe[1]);
+
+    uint8_t *obuf = NULL;
+    int64_t olen = 0, ocap = 0;
+    uint8_t *ebuf = NULL;
+    int64_t elen = 0, ecap = 0;
+
+    struct pollfd pfds[2];
+    pfds[0].fd = out_pipe[0]; pfds[0].events = POLLIN;
+    pfds[1].fd = err_pipe[0]; pfds[1].events = POLLIN;
+    int open_cnt = 2;
+    uint8_t chunk[4096];
+
+    while (open_cnt > 0) {
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int idx = 0; idx < 2; idx++) {
+            if (pfds[idx].fd < 0) continue;
+            if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t nr = read(pfds[idx].fd, chunk, sizeof(chunk));
+                if (nr > 0) {
+                    if (idx == 0) {
+                        xylem_buf_append(&obuf, &olen, &ocap, chunk, (size_t)nr);
+                    } else {
+                        xylem_buf_append(&ebuf, &elen, &ecap, chunk, (size_t)nr);
+                    }
+                } else if (nr == 0 || (nr < 0 && errno != EINTR)) {
+                    close(pfds[idx].fd);
+                    pfds[idx].fd = -1;
+                    open_cnt--;
+                }
+            }
+        }
+    }
+    if (pfds[0].fd >= 0) close(pfds[0].fd);
+    if (pfds[1].fd >= 0) close(pfds[1].fd);
+
+    int exec_errno = 0;
+    ssize_t enr = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
+    close(exec_pipe[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+
+    if (enr == (ssize_t)sizeof(exec_errno) && exec_errno != 0) {
+        xylem_free(obuf);
+        xylem_free(ebuf);
+        return (int64_t)exec_errno;
+    }
+
+    int64_t bad_o = (olen > 0) ? xylem_utf8_validate(obuf, olen) : -1;
+    if (bad_o >= 0) {
+        xylem_free(obuf);
+        xylem_free(ebuf);
+        return (bad_o == INT64_MAX) ? INT64_MIN : -(bad_o + 1);
+    }
+    int64_t bad_e = (elen > 0) ? xylem_utf8_validate(ebuf, elen) : -1;
+    if (bad_e >= 0) {
+        xylem_free(obuf);
+        xylem_free(ebuf);
+        return (bad_e == INT64_MAX) ? INT64_MIN : -(bad_e + 1);
+    }
+
+    *out_stdout = xylem_str_from_lit(obuf ? obuf : (const uint8_t *)"", olen);
+    *out_stderr = xylem_str_from_lit(ebuf ? ebuf : (const uint8_t *)"", elen);
+    xylem_free(obuf);
+    xylem_free(ebuf);
+
+    if (WIFEXITED(status)) {
+        *out_code = (int64_t)WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        *out_code = (int64_t)(128 + WTERMSIG(status));
+    } else {
+        *out_code = 1;
+    }
+    return 0;
+}
+
+int64_t xylem_time_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+int64_t xylem_time_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }

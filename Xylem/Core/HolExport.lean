@@ -71,7 +71,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .byteFromInt | .byteToInt | .byteCompare
   | .charFromInt | .charToInt | .charCompare
   | .intCompare | .boolCompare | .unitCompare
-  | .stringLength | .stringAppend | .stringFromInt | .stringCompare | .stringFromUtf8
+  | .stringLength | .stringAppend | .stringFromInt | .stringFromFloat | .floatParse | .stringCompare | .stringFromUtf8
   | .stringAsSlice | .stringTrySlice
   | .strSliceLen | .strSliceTrySub | .strSliceToString | .strSliceTrim | .strSliceSplit | .strSliceCompare
   | .arrayLength | .arrayPush | .arrayPop | .arrayAppend | .arrayAsSlice | .arrayTrySlice
@@ -84,8 +84,10 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex | .gcIdCompare
   | .ordCompare | .hashHash
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintInt | .consoleReadLine
-  | .fileOpenWrite | .fileOpenRead | .fileWrite | .fileReadAll | .fileClose
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine
+  | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
+  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs
   | .taskScope | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
@@ -105,7 +107,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .floatMathUn _ _
   | .vecLength _
   | .byteFromInt | .byteToInt | .charFromInt | .charToInt
-  | .stringLength | .stringFromInt | .stringFromUtf8 | .stringAsSlice
+  | .stringLength | .stringFromInt | .stringFromFloat | .floatParse | .stringFromUtf8 | .stringAsSlice
   | .strSliceLen | .strSliceToString | .strSliceTrim
   | .arrayLength | .arrayPop | .arrayAsSlice | .sliceLen | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
@@ -113,7 +115,9 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .slotMapNew | .slotMapLen | .compactSlotMapNew | .compactSlotMapLen | .secMapNew | .secMapClear | .secMapLen
   | .gcArenaNew | .gcArenaLen | .gcIdIndex | .hashHash
   | .consoleReadLine
-  | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
+  | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
+  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs
   | .taskScope
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
@@ -142,7 +146,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet | .gcIdCompare
   | .ordCompare
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintInt | .fileWrite
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .processRun
   | .chanSend | .oneshotSend | .reqChanCall => 2
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
@@ -257,6 +261,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .stringByteAt => "String.byteAt"
   | .stringAppend => "String.append"
   | .stringFromInt => "String.fromInt"
+  | .stringFromFloat => "String.fromFloat"
+  | .floatParse => "Float.parse"
   | .stringCompare => "String.compare"
   | .stringFromUtf8 => "String.fromUtf8"
   | .stringAsSlice => "String.asSlice"
@@ -332,13 +338,28 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .parJoin => "Par.join"
   | .parMap => "Par.map"
   | .consolePrint => "Console.print"
+  | .consolePrintRaw => "Console.printRaw"
+  | .consoleEprint => "Console.eprint"
+  | .consoleEprintRaw => "Console.eprintRaw"
   | .consolePrintInt => "Console.printInt"
   | .consoleReadLine => "Console.readLine"
   | .fileOpenWrite => "File.openWrite"
+  | .fileOpenAppend => "File.openAppend"
   | .fileOpenRead => "File.openRead"
   | .fileWrite => "File.write"
+  | .fileWriteBytes => "File.writeBytes"
   | .fileReadAll => "File.readAll"
+  | .fileReadBytes => "File.readBytes"
   | .fileClose => "File.close"
+  | .fileExists => "File.exists"
+  | .fileRemove => "File.remove"
+  | .dirList => "Dir.list"
+  | .dirCreateAll => "Dir.createAll"
+  | .processArgs => "Process.args"
+  | .processRun => "Process.run"
+  | .envGet => "Env.get"
+  | .timeNowMs => "Time.nowMs"
+  | .timeMonotonicMs => "Time.monotonicMs"
   | .taskScope => "Task.scope"
   | .taskSpawn => "Task.spawn"
   | .chanNew => "Channel.new"
@@ -740,32 +761,108 @@ private def checkGuardsExhaustive (gs : List TGuardBranch) : Except String Unit 
         .error "HOL export: `otherwise` guard may only appear as the final guard"
       else .ok ()
 
-/-- Split ADT `case` arms into explicit unique `.ctor` arms plus an optional trailing
-    `.wild`/`.var` catch-all arm. Rejects duplicate ctors or misplaced non-ctor arms. -/
-private def splitAdtCaseArms (adtName : String) (arms : List TCaseArm) :
-    Except String (List (String × List TPat × TCaseArm) × Option TCaseArm) :=
-  let rec go (rem : List TCaseArm) (seenCtors : List String)
-      (ctorsAcc : List (String × List TPat × TCaseArm)) :
-      Except String (List (String × List TPat × TCaseArm) × Option TCaseArm) :=
+/-- True iff `p` is an irrefutable pattern (`.var`, `.wild`, `.unitLit`, or nested `.tuple`/`.record`). -/
+private def isIrrefPat (fuel : Nat) (p : TPat) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    match p with
+    | .var _ _ _ | .wild _ _ | .unitLit _ => true
+    | .tuple ps _ _ => ps.all (isIrrefPat fuel')
+    | .record _ _ fs _ _ _ => fs.all (fun (_, _, sp) => isIrrefPat fuel' sp)
+    | _ => false
+
+/-- Group ADT `case` arms by outer constructor name (preserving order within each constructor
+    for nested refutable sub-patterns like `Err EmptyLine -> ...; Err _ -> ...`), plus an optional
+    trailing `.wild`/`.var` catch-all arm. Rejects misplaced non-ctor arms. -/
+private def groupAdtCaseArms (adtName : String) (arms : List TCaseArm) :
+    Except String (List (String × List (List TPat × TCaseArm)) × Option TCaseArm) :=
+  let addCtorArm (cname : String) (subPats : List TPat) (arm : TCaseArm)
+      (acc : List (String × List (List TPat × TCaseArm))) :
+      List (String × List (List TPat × TCaseArm)) :=
+    if acc.any (fun (cn, _) => cn == cname) then
+      acc.map fun (cn, grp) => if cn == cname then (cn, grp ++ [(subPats, arm)]) else (cn, grp)
+    else
+      acc ++ [(cname, [(subPats, arm)])]
+  let rec go (rem : List TCaseArm) (ctorsAcc : List (String × List (List TPat × TCaseArm))) :
+      Except String (List (String × List (List TPat × TCaseArm)) × Option TCaseArm) :=
     match rem with
     | [] => .ok (ctorsAcc, none)
     | [last] =>
       match last.pat with
-      | .ctor cname _ _ subPats _ _ =>
-        if seenCtors.contains cname then
-          .error s!"HOL export: duplicate constructor arm `{cname}` in `case`"
-        else .ok (ctorsAcc ++ [(cname, subPats, last)], none)
+      | .ctor cname _ _ subPats _ _ => .ok (addCtorArm cname subPats last ctorsAcc, none)
       | .wild _ _ | .var _ _ _ => .ok (ctorsAcc, some last)
       | _ => .error s!"HOL export: unsupported pattern in ADT `case` on `{adtName}`"
     | arm :: rest =>
       match arm.pat with
-      | .ctor cname _ _ subPats _ _ =>
-        if seenCtors.contains cname then
-          .error s!"HOL export: duplicate constructor arm `{cname}` in `case`"
-        else go rest (cname :: seenCtors) (ctorsAcc ++ [(cname, subPats, arm)])
+      | .ctor cname _ _ subPats _ _ => go rest (addCtorArm cname subPats arm ctorsAcc)
       | _ =>
         .error s!"HOL export: non-constructor pattern before final arm in ADT `case` on `{adtName}`"
-  go arms [] []
+  go arms []
+
+/-- Build a synthesized inner `TExpr.caseOf` for a constructor arm group that contains a single
+    refutable sub-pattern column (`Err EmptyLine -> ...; Err _ -> ...`, `Just (Just x) -> ...; _ -> ...`).
+    Fails closed on duplicate irrefutable arms or multi-column refutable patterns. -/
+private def buildNestedSingleColCase (cdefName : String) (instFieldTys : List HolTy)
+    (ctorGroup : List (List TPat × TCaseArm)) (catchAll? : Option TCaseArm)
+    (hps : List (String × HolTy)) (resTy : InferTy) (sp : Span) :
+    Except String TExpr := do
+  let k := instFieldTys.length
+  if ctorGroup.any (fun (ps, _) => ps.length != k) then
+    .error s!"HOL export: arity mismatch on constructor `{cdefName}`"
+  else
+    let refCols := (List.range k).filter fun idx =>
+      ctorGroup.any fun (ps, _) =>
+        match ps[idx]? with
+        | some p => !isIrrefPat 32 p
+        | none => false
+    match refCols with
+    | [] => .error s!"HOL export: duplicate constructor arm `{cdefName}` in `case`"
+    | [refIdx] =>
+      match hps[refIdx]?, ctorGroup.head? with
+      | some (refVar, _), some (firstPats, _) =>
+        match firstPats[refIdx]? with
+        | none => .error s!"HOL export: internal column index out of bounds on `{cdefName}`"
+        | some firstRefPat =>
+          let refInferTy := tpatTy firstRefPat
+          let innerArms0 <- ctorGroup.mapM fun (subPats, arm) =>
+            match subPats[refIdx]? with
+            | none => .error s!"HOL export: internal column index out of bounds on `{cdefName}`"
+            | some refPat =>
+              let otherBinds : List TLetBind :=
+                ((List.range k).zip (subPats.zip hps)).filterMap fun (idx, (p, (hn, _))) =>
+                  if idx == refIdx then none
+                  else
+                    match p with
+                    | .wild _ _ | .unitLit _ => none
+                    | _ =>
+                      let pt := tpatTy p
+                      some { pat := p, patTy := pt, rhs := .localVar hn pt sp }
+              let wrappedArm : TCaseArm :=
+                if otherBinds.isEmpty then { arm with pat := refPat }
+                else
+                  let innerBody :=
+                    match arm.body with
+                    | some b => b
+                    | none => .caseGuards arm.guards resTy sp
+                  { pat := refPat, guards := [], body := some (.letIn otherBinds innerBody resTy sp) }
+              .ok wrappedArm
+          let lastIsCatchAll :=
+            match innerArms0.reverse with
+            | last :: _ =>
+              match last.pat with
+              | .wild _ _ | .var _ _ _ => true
+              | _ => false
+            | [] => false
+          let innerArms :=
+            if lastIsCatchAll then innerArms0
+            else
+              match catchAll? with
+              | some defArm => innerArms0 ++ [{ defArm with pat := .wild refInferTy sp }]
+              | none => innerArms0
+          .ok (.caseOf (.localVar refVar refInferTy sp) refInferTy false innerArms resTy sp)
+      | _, _ => .error s!"HOL export: empty constructor arm group for `{cdefName}`"
+    | _ => .error "HOL export: multi-column nested refutable sub-patterns are not supported in verified HOL export"
 
 /-- Verify that a scalar `case` (`Bool`, `Int`, `Char`, `Unit`) is exhaustive on its own,
     so `texprToHol` and `collectExprVCs` are fail-closed even standalone. -/
@@ -1219,19 +1316,49 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             if adtArgs.length != adtInfo.typeParams.length then
               .error s!"HOL export: ADT `{adtName}` type-argument arity mismatch"
             else do
-              let (ctorArms, catchAll?) <- splitAdtCaseArms adtName arms
+              let (ctorGroups, catchAll?) <- groupAdtCaseArms adtName arms
               let tyMap := (adtInfo.typeParams.map (fun id => s!"a{id}")).zip adtArgs
               let hArms <- adtInfo.ctors.mapM fun cdef => do
                 let rawFieldTys <- cdef.fieldTys.mapM (inferTyToHol 64 [])
                 let instFieldTys <- rawFieldTys.mapM (substHolTyExport 64 tyMap)
-                match ctorArms.find? (fun (cn, _, _) => cn == cdef.name) with
-                | some (_, subPats, arm) =>
+                match ctorGroups.find? (fun (cn, _) => cn == cdef.name) with
+                | some (_, [(subPats, arm)]) =>
                   if subPats.length != instFieldTys.length then
                     .error s!"HOL export: arity mismatch on constructor `{cdef.name}`"
-                  else do
+                  else if subPats.all (isIrrefPat 32) then do
                     let (hps, innerWrap, armEnv, armUsed) <- bindIrrefSubPatsHol 32 tm (subPats.zip instFieldTys) hResTy env used
                     let bH <- translateArmBody armEnv armUsed arm
                     .ok (cdef.name, hps, innerWrap bH)
+                  else do
+                    let dummyEntries := instFieldTys.map (fun it => (none, it))
+                    let (hps, _, armUsed) := allocFlatBinders dummyEntries env used
+                    let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
+                    let baseEnv :=
+                      match catchAll? with
+                      | some defArm =>
+                        match defArm.pat with
+                        | .var vn _ _ => (vn, ctorTerm) :: dropShadowed [vn] env
+                        | _ => env
+                      | none => env
+                    let innerEnv := (hps.map fun (n, t) => (n, HolTerm.var n t)) ++ baseEnv
+                    let innerCase <- buildNestedSingleColCase cdef.name instFieldTys [(subPats, arm)] catchAll? hps resTy (Span.point { offset := 0, line := 1, col := 1 })
+                    let bH <- texprToHol fuel' tm innerEnv armUsed innerCase
+                    .ok (cdef.name, hps, bH)
+                | some (_, ctorGroup) => do
+                  let dummyEntries := instFieldTys.map (fun it => (none, it))
+                  let (hps, _, armUsed) := allocFlatBinders dummyEntries env used
+                  let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
+                  let baseEnv :=
+                    match catchAll? with
+                    | some defArm =>
+                      match defArm.pat with
+                      | .var vn _ _ => (vn, ctorTerm) :: dropShadowed [vn] env
+                      | _ => env
+                    | none => env
+                  let innerEnv := (hps.map fun (n, t) => (n, HolTerm.var n t)) ++ baseEnv
+                  let innerCase <- buildNestedSingleColCase cdef.name instFieldTys ctorGroup catchAll? hps resTy (Span.point { offset := 0, line := 1, col := 1 })
+                  let bH <- texprToHol fuel' tm innerEnv armUsed innerCase
+                  .ok (cdef.name, hps, bH)
                 | none =>
                   match catchAll? with
                   | none =>
@@ -1732,7 +1859,7 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
       let bodyVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds finalEnv finalAll finalExtra finalHyps body
       .ok (bindVCs ++ bodyVCs)
     | .caseGuards guards _ _ => walkGuards env allBinders extraBinders pathHyps guards
-    | .caseOf scrut scrutTy _ arms _ _ => do
+    | .caseOf scrut scrutTy _ arms caseResTy _ => do
       if arms.isEmpty then
         .error "HOL VC generation: empty `case` expression"
       else do
@@ -1800,22 +1927,54 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
             if adtArgs.length != adtInfo.typeParams.length then
               .error s!"HOL VC generation: ADT `{adtName}` type-argument arity mismatch"
             else do
-              let (ctorArms, catchAll?) <- splitAdtCaseArms adtName arms
+              let (ctorGroups, catchAll?) <- groupAdtCaseArms adtName arms
               let tyMap := (adtInfo.typeParams.map (fun id => s!"a{id}")).zip adtArgs
               let armVCs <- adtInfo.ctors.foldlM (fun acc cdef => do
                 let rawFieldTys <- cdef.fieldTys.mapM (inferTyToHol 64 [])
                 let instFieldTys <- rawFieldTys.mapM (substHolTyExport 64 tyMap)
-                match ctorArms.find? (fun (cn, _, _) => cn == cdef.name) with
-                | some (_, subPats, arm) =>
+                match ctorGroups.find? (fun (cn, _) => cn == cdef.name) with
+                | some (_, [(subPats, arm)]) =>
                   if subPats.length != instFieldTys.length then
                     .error s!"HOL VC generation: arity mismatch on constructor `{cdef.name}`"
-                  else do
+                  else if subPats.all (isIrrefPat 32) then do
                     let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC 32 tm (subPats.zip instFieldTys) env usedNames
                     let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
                     let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm] ++ nestedHyps
                     let allNew := hps ++ nestedExtra
                     let vs <- walkArm armEnv (allBinders ++ allNew) (extraBinders ++ allNew) curHyps arm
                     .ok (acc ++ vs)
+                  else do
+                    let dummyEntries := instFieldTys.map (fun it => (none, it))
+                    let (hps, _, _) := allocFlatBinders dummyEntries env usedNames
+                    let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
+                    let baseEnv :=
+                      match catchAll? with
+                      | some defArm =>
+                        match defArm.pat with
+                        | .var vn _ _ => (vn, ctorTerm) :: dropShadowed [vn] env
+                        | _ => env
+                      | none => env
+                    let innerEnv := (hps.map fun (n, t) => (n, HolTerm.var n t)) ++ baseEnv
+                    let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm]
+                    let innerCase <- buildNestedSingleColCase cdef.name instFieldTys [(subPats, arm)] catchAll? hps caseResTy (Span.point { offset := 0, line := 1, col := 1 })
+                    let vs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds innerEnv (allBinders ++ hps) (extraBinders ++ hps) curHyps innerCase
+                    .ok (acc ++ vs)
+                | some (_, ctorGroup) => do
+                  let dummyEntries := instFieldTys.map (fun it => (none, it))
+                  let (hps, _, _) := allocFlatBinders dummyEntries env usedNames
+                  let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
+                  let baseEnv :=
+                    match catchAll? with
+                    | some defArm =>
+                      match defArm.pat with
+                      | .var vn _ _ => (vn, ctorTerm) :: dropShadowed [vn] env
+                      | _ => env
+                    | none => env
+                  let innerEnv := (hps.map fun (n, t) => (n, HolTerm.var n t)) ++ baseEnv
+                  let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm]
+                  let innerCase <- buildNestedSingleColCase cdef.name instFieldTys ctorGroup catchAll? hps caseResTy (Span.point { offset := 0, line := 1, col := 1 })
+                  let vs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds innerEnv (allBinders ++ hps) (extraBinders ++ hps) curHyps innerCase
+                  .ok (acc ++ vs)
                 | none =>
                   match catchAll? with
                   | none =>

@@ -493,6 +493,74 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .int n => .ok (.string (toString n))
     | _ => .internalError "type error in Core IR stringFromInt"
+  | .stringFromFloat =>
+    match v with
+    | .float f => .ok (.string (toString f))
+    | _ => .internalError "type error in Core IR stringFromFloat"
+  | .floatParse =>
+    let mbName := match resTy with | .adt n => n | _ => "Maybe$$1_Float"
+    let parseStrictDecimalFloat (s : String) : Option Float :=
+      let cs := s.toList
+      let (isNeg, rest0) :=
+        match cs with
+        | '-' :: r => (true, r)
+        | '+' :: r => (false, r)
+        | _ => (false, cs)
+      let rec takeDigits (xs : List Char) (acc : List Nat) : List Nat × List Char :=
+        match xs with
+        | c :: r =>
+          if '0' <= c && c <= '9' then takeDigits r ((c.toNat - '0'.toNat) :: acc)
+          else (acc.reverse, xs)
+        | [] => (acc.reverse, [])
+      let (intDigs, rest1) := takeDigits rest0 []
+      let (fracDigs, rest2) :=
+        match rest1 with
+        | '.' :: r => takeDigits r []
+        | _ => ([], rest1)
+      if intDigs.isEmpty && fracDigs.isEmpty then none
+      else
+        let parseExp : List Char -> Option Int
+          | [] => some 0
+          | c :: r =>
+            if c == 'e' || c == 'E' then
+              let (eNeg, r1) :=
+                match r with
+                | '-' :: r' => (true, r')
+                | '+' :: r' => (false, r')
+                | _ => (false, r)
+              let (eDigs, r2) := takeDigits r1 []
+              if eDigs.isEmpty || !r2.isEmpty then none
+              else
+                let mag := eDigs.foldl (fun a d => if a > 100000 then 100000 else a * 10 + d) 0
+                some (if eNeg then -(Int.ofNat mag) else Int.ofNat mag)
+            else none
+        match parseExp rest2 with
+        | none => none
+        | some rawExp =>
+          let allDigs := (intDigs ++ fracDigs).dropWhile (· == 0)
+          match allDigs with
+          | [] => some (if isNeg then -0.0 else 0.0)
+          | _ =>
+            let trimmed := allDigs.take 24
+            let droppedLow := allDigs.length - trimmed.length
+            let mant := trimmed.foldl (fun a d => a * 10 + d) 0
+            let effExp : Int := rawExp - Int.ofNat fracDigs.length + Int.ofNat droppedLow
+            if effExp > 400 then none
+            else if effExp < -400 then some (if isNeg then -0.0 else 0.0)
+            else
+              let absF :=
+                if effExp < 0 then Float.ofScientific mant true (-effExp).toNat
+                else Float.ofScientific mant false effExp.toNat
+              if !absF.isFinite then none
+              else some (if isNeg then -absF else absF)
+    match v with
+    | .strSlice s =>
+      match parseStrictDecimalFloat s with
+      | some f =>
+        if !f.isNaN && !f.isInf then .ok (.ctor mbName 1 [.float f])
+        else .ok (.ctor mbName 0 [])
+      | none => .ok (.ctor mbName 0 [])
+    | _ => .internalError "type error in Core IR floatParse"
   | .stringFromUtf8 =>
     let resName := match resTy with | .adt n => n | _ => "Result$$2_Int_String"
     match v with
@@ -704,7 +772,9 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .gcArena _ _ => .ok (.string "<GcArena>")
     | .closure _ _ | .gcRemapFn _ _ _ => .ok (.string "<fn>")
     | _ => .ok (.string "<opaque>")
-  | .consoleReadLine | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
+  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
+  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver =>
@@ -1363,7 +1433,8 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
         | some v => .ok v
         | none => .trap .invalidHandle
     | _, _ => .internalError "type error in gcArenaGet"
-  | .consolePrint | .consolePrintInt | .fileWrite
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
+  | .fileWrite | .fileWriteBytes | .processRun
   | .chanSend | .oneshotSend | .reqChanCall =>
     .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 

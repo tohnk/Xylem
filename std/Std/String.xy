@@ -1,0 +1,192 @@
+core module Std.String exposing
+  ( startsWithSlice
+  , endsWithSlice
+  , containsSlice
+  , stripPrefixSlice
+  , stripSuffixSlice
+  , startsWith
+  , endsWith
+  , contains
+  , stripPrefix
+  , stripSuffix
+  , join
+  , joinSlices
+  , lines
+  , repeat
+  , parseIntSlice
+  , parseInt
+  )
+
+-- Exact byte-slice prefix comparison (valid UTF-8 guaranteed when matching a valid `StrSlice`).
+bytesMatchAt : StrSlice -> StrSlice -> Int -> Int -> Int -> Bool
+bytesMatchAt hay needle off i rem decreases rem =
+  case rem <= 0 of
+    True -> True
+    False ->
+      case StrSlice.byteAt hay (off + i) == StrSlice.byteAt needle i of
+        False -> False
+        True -> bytesMatchAt hay needle off (i + 1) (rem - 1)
+
+startsWithSlice : StrSlice -> StrSlice -> Bool
+startsWithSlice hay prefix =
+  let hlen = StrSlice.len hay
+      plen = StrSlice.len prefix
+  in case plen > hlen of
+    True -> False
+    False -> bytesMatchAt hay prefix 0 0 plen
+
+endsWithSlice : StrSlice -> StrSlice -> Bool
+endsWithSlice hay suffix =
+  let hlen = StrSlice.len hay
+      slen = StrSlice.len suffix
+  in case slen > hlen of
+    True -> False
+    False -> bytesMatchAt hay suffix (hlen - slen) 0 slen
+
+containsSliceLoop : StrSlice -> StrSlice -> Int -> Int -> Int -> Bool
+containsSliceLoop hay needle pos rem nlen decreases rem =
+  case rem <= 0 of
+    True -> False
+    False ->
+      case bytesMatchAt hay needle pos 0 nlen of
+        True -> True
+        False -> containsSliceLoop hay needle (pos + 1) (rem - 1) nlen
+
+containsSlice : StrSlice -> StrSlice -> Bool
+containsSlice hay needle =
+  let hlen = StrSlice.len hay
+      nlen = StrSlice.len needle
+  in case
+    | nlen == 0 -> True
+    | nlen > hlen -> False
+    | otherwise -> containsSliceLoop hay needle 0 (hlen - nlen + 1) nlen
+
+stripPrefixSlice : StrSlice 'a -> StrSlice -> Maybe (StrSlice 'a)
+stripPrefixSlice hay prefix =
+  case startsWithSlice hay prefix of
+    False -> Nothing
+    True -> StrSlice.trySub hay (StrSlice.len prefix) (StrSlice.len hay)
+
+stripSuffixSlice : StrSlice 'a -> StrSlice -> Maybe (StrSlice 'a)
+stripSuffixSlice hay suffix =
+  case endsWithSlice hay suffix of
+    False -> Nothing
+    True -> StrSlice.trySub hay 0 (StrSlice.len hay - StrSlice.len suffix)
+
+startsWith : &String -> &String -> Bool
+startsWith hay prefix =
+  startsWithSlice (String.asSlice hay) (String.asSlice prefix)
+
+endsWith : &String -> &String -> Bool
+endsWith hay suffix =
+  endsWithSlice (String.asSlice hay) (String.asSlice suffix)
+
+contains : &String -> &String -> Bool
+contains hay needle =
+  containsSlice (String.asSlice hay) (String.asSlice needle)
+
+stripPrefix : &String -> &String -> Maybe String
+stripPrefix hay prefix =
+  case stripPrefixSlice (String.asSlice hay) (String.asSlice prefix) of
+    Nothing -> Nothing
+    Just rest -> Just (StrSlice.toString rest)
+
+stripSuffix : &String -> &String -> Maybe String
+stripSuffix hay suffix =
+  case stripSuffixSlice (String.asSlice hay) (String.asSlice suffix) of
+    Nothing -> Nothing
+    Just rest -> Just (StrSlice.toString rest)
+
+joinLoop : &Array String -> &String -> Int -> Int -> String -> String
+joinLoop xs sep i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let acc =
+            case i == 0 of
+              True -> acc
+              False -> String.append acc (copy sep)
+          acc = String.append acc (copy (Array.get xs i))
+      in joinLoop xs sep (i + 1) (rem - 1) acc
+
+join : &Array String -> &String -> String
+join xs sep =
+  joinLoop xs sep 0 (Array.length xs) ""
+
+joinSlicesLoop : &Array (StrSlice 'a) -> &String -> Int -> Int -> String -> String
+joinSlicesLoop xs sep i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let acc =
+            case i == 0 of
+              True -> acc
+              False -> String.append acc (copy sep)
+          acc = String.append acc (StrSlice.toString (copy (Array.get xs i)))
+      in joinSlicesLoop xs sep (i + 1) (rem - 1) acc
+
+joinSlices : &Array (StrSlice 'a) -> &String -> String
+joinSlices xs sep =
+  joinSlicesLoop xs sep 0 (Array.length xs) ""
+
+lines : &'a String -> Array (StrSlice 'a)
+lines s = StrSlice.split (String.asSlice s) '\n'
+
+repeatLoop : &String -> Int -> String -> String
+repeatLoop s rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False -> repeatLoop s (rem - 1) (String.append acc (copy s))
+
+repeat : &String -> Int -> String
+repeat s n =
+  case n <= 0 of
+    True -> ""
+    False -> repeatLoop s n ""
+
+-- Exact signed 64-bit integer parser (handles full `[Int.min, Int.max]` without overflow traps!).
+-- Accumulates negatively (`acc <= 0`) so `-9223372036854775808` never overflows intermediate bounds.
+parseNegDigits : StrSlice -> Int -> Int -> Int -> Bool -> Maybe Int
+parseNegDigits sv i rem acc isNeg decreases rem =
+  case rem <= 0 of
+    True ->
+      case isNeg of
+        True -> Just acc
+        False ->
+          case acc == Int.min of
+            True -> Nothing
+            False -> Just (-acc)
+    False ->
+      let b = Byte.toInt (StrSlice.byteAt sv i)
+      in case b >= 48 && b <= 57 of
+        False -> Nothing
+        True ->
+          let d = b - 48
+              -- Check `acc * 10 - d >= Int.min` safely via quotient/remainder against `Int.min = -9223372036854775808`
+              minDiv10 = -922337203685477580
+          in case
+            | acc < minDiv10 -> Nothing
+            | acc == minDiv10 && d > 8 -> Nothing
+            | otherwise -> parseNegDigits sv (i + 1) (rem - 1) (acc * 10 - d) isNeg
+
+parseIntSlice : StrSlice -> Maybe Int
+parseIntSlice sv =
+  let n = StrSlice.len sv
+  in case n == 0 of
+    True -> Nothing
+    False ->
+      let first = Byte.toInt (StrSlice.byteAt sv 0)
+      in case
+        | first == 45 ->
+          case n == 1 of
+            True -> Nothing
+            False -> parseNegDigits sv 1 (n - 1) 0 True
+        | first == 43 ->
+          case n == 1 of
+            True -> Nothing
+            False -> parseNegDigits sv 1 (n - 1) 0 False
+        | otherwise ->
+          parseNegDigits sv 0 n 0 False
+
+parseInt : &String -> Maybe Int
+parseInt s = parseIntSlice (String.asSlice s)

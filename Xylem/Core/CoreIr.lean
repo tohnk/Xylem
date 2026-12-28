@@ -198,6 +198,8 @@ inductive CoreUnOp where
   | charFromInt
   | stringLength
   | stringFromInt
+  | stringFromFloat
+  | floatParse
   | stringFromUtf8
   | arrayLength
   | boxNew
@@ -218,9 +220,19 @@ inductive CoreUnOp where
   | gcIdIndex
   | consoleReadLine
   | fileOpenWrite
+  | fileOpenAppend
   | fileOpenRead
   | fileReadAll
+  | fileReadBytes
   | fileClose
+  | fileExists
+  | fileRemove
+  | dirList
+  | dirCreateAll
+  | processArgs
+  | envGet
+  | timeNowMs
+  | timeMonotonicMs
   | chanNew
   | chanCloneSender
   | chanCloseSender
@@ -368,8 +380,13 @@ inductive CoreBinOp where
   | gcArenaAlloc
   | gcArenaGet
   | consolePrint
+  | consolePrintRaw
+  | consoleEprint
+  | consoleEprintRaw
   | consolePrintInt
   | fileWrite
+  | fileWriteBytes
+  | processRun
   | chanSend
   | oneshotSend
   | reqChanCall

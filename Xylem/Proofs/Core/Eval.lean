@@ -1429,6 +1429,10 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.char]
   | .stringLength => stripBorrows argTy = .string ∧ stripBorrows resTy = .int
   | .stringFromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .string
+  | .stringFromFloat => stripBorrows argTy = .float ∧ stripBorrows resTy = .string
+  | .floatParse =>
+    stripBorrows argTy = .strSlice ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.float]
   | .stringFromUtf8 =>
     (∃ e, stripBorrows argTy = .array e ∧ stripBorrows e = .byte) ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [.int] ∧ AdtHasCtor prog mn 1 [.string]
@@ -1467,7 +1471,9 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .hashString => stripBorrows argTy = .string ∧ stripBorrows resTy = .uint64
   | .hashStrSlice => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .uint64
   | .debugScalar => stripBorrows resTy = .string
-  | .consoleReadLine | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
+  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
+  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => False
@@ -1772,6 +1778,20 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | stringFromInt =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | int n _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string (toString n)
+  | stringFromFloat =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float f _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string (toString f)
+  | floatParse =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | strSlice s =>
+      simp only [evalUnary]
+      split
+      · rename_i f _
+        split
+        · rename_i hFin
+          exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.float f hFin) .nil)
+        · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
   | stringFromUtf8 =>
     rcases hOp with ⟨⟨e, hA, hE⟩, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
     | array es _ hElems =>
@@ -1913,7 +1933,9 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
       exact .uint64 _ (hFold s.toUTF8.toList 14695981039346656037 (by decide))
   | debugScalar =>
     cases v <;> (try cases ‹Bool›) <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hOp]; exact .string _)
-  | consoleReadLine | fileOpenWrite | fileOpenRead | fileReadAll | fileClose
+  | consoleReadLine | fileOpenWrite | fileOpenAppend | fileOpenRead | fileReadAll | fileReadBytes | fileClose
+  | fileExists | fileRemove | dirList | dirCreateAll
+  | processArgs | envGet | timeNowMs | timeMonotonicMs
   | chanNew | chanCloneSender | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
   | oneshotNew | oneshotRecv
   | reqChanNew | reqChanCloneSender | reqChanCloseSender | reqChanAccept | reqChanCloseReceiver =>
@@ -2061,7 +2083,8 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
       stripBorrows resTy = .tuple [.gcArena e, .gcId e]
   | .gcArenaGet =>
     ∃ e1 e2, stripBorrows lhsTy = .gcArena e1 ∧ stripBorrows rhsTy = .gcId e2 ∧ stripBorrows resTy = stripBorrows e1
-  | .consolePrint | .consolePrintInt | .fileWrite
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
+  | .fileWrite | .fileWriteBytes | .processRun
   | .chanSend | .oneshotSend | .reqChanCall => False
 
 theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val}
@@ -2719,7 +2742,8 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
           | some v =>
             simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
             exact hElems v (List.mem_of_getElem? hget)
-  | consolePrint | consolePrintInt | fileWrite
+  | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt
+  | fileWrite | fileWriteBytes | processRun
   | chanSend | oneshotSend | reqChanCall => exact False.elim hOp
 
 /-- Tag refinement context tracking proven ADT tags from `ctorTag` + `caseInt` branches. -/

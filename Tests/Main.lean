@@ -2596,6 +2596,29 @@ private def testRejections : IO Unit := do
       "bad o = o.inner\n")]
     "opaque"
 
+  -- === CLI OS Shell Confinement & Diagnostic Pretty-Printing Regressions ===
+  assertReject "cli_reject_process_args_in_core"
+    "core module BadOs1 exposing (f)\n\nf : Unit -> Result IoError (Array String)\nf () = Process.args ()\n"
+    "shell"
+  assertReject "cli_reject_env_get_in_format"
+    "format module BadOs2 exposing (f)\n\nf : Unit -> Result IoError (Maybe String)\nf () = Env.get &\"HOME\"\n"
+    "shell"
+  assertReject "cli_reject_dir_list_in_core"
+    "core module BadOs3 exposing (f)\n\nf : Unit -> Result IoError (Array String)\nf () = Dir.list &\".\"\n"
+    "shell"
+  assertReject "cli_reject_time_in_format"
+    "format module BadOs4 exposing (f)\n\nf : Unit -> Int\nf () = Time.nowMs ()\n"
+    "shell"
+  assertReject "cli_reject_file_exists_in_core"
+    "core module BadOs5 exposing (f)\n\nf : Unit -> Bool\nf () = File.exists &\"a\"\n"
+    "shell"
+  assertReject "cli_diag_unescapes_canonical_module_type"
+    ("format module Format.Sub exposing (Thing(..), bad)\n\n" ++
+     "record Thing = { x : Int }\n" ++
+     "bad : Int -> Thing\n" ++
+     "bad n = n\n")
+    "Format.Sub.Thing"
+
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
   runDifferentialCase tc "arith_basic"
@@ -4589,6 +4612,70 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "    False -> -1\n")
     (.ok (.int 808))
 
+  -- === CLI Std.String + Float.parse + String.fromFloat differential suite ===
+  let stdStringSrc <- IO.FS.readFile "std/Std/String.xy"
+  let stdStringMain :=
+    "core module CliStrTest exposing (main)\n" ++
+    "import Std.String\n\n" ++
+    "main : Int\n" ++
+    "main =\n" ++
+    "  let s = \"hello,world,xylem\"\n" ++
+    "      okPreds = String.startsWith &s &\"hello\" && not (String.startsWith &s &\"world\")\n" ++
+    "             && String.endsWith &s &\"xylem\" && not (String.endsWith &s &\"hello\")\n" ++
+    "             && String.contains &s &\",world,\" && not (String.contains &s &\"rust\")\n" ++
+    "             && String.contains &s &\"\"\n" ++
+    "      okStrip = (String.stripPrefix &s &\"hello,\" == Just \"world,xylem\")\n" ++
+    "             && (String.stripPrefix &s &\"nope\" == Nothing)\n" ++
+    "             && (String.stripSuffix &s &\",xylem\" == Just \"hello,world\")\n" ++
+    "             && (String.stripSuffix &s &\"nope\" == Nothing)\n" ++
+    "      parts = [\"a\", \"bb\", \"ccc\"]\n" ++
+    "      joined = String.join &parts &\"-\"\n" ++
+    "      multi = \"l1\\nl2\\nl3\"\n" ++
+    "      ls = String.lines &multi\n" ++
+    "      joinedSl = String.joinSlices &ls &\"|\"\n" ++
+    "      rep = String.repeat &\"ab\" 3\n" ++
+    "      okJoin = (joined == \"a-bb-ccc\") && (joinedSl == \"l1|l2|l3\") && (rep == \"ababab\") && (String.repeat &\"x\" 0 == \"\")\n" ++
+    "      okInt = (String.parseInt &\"0\" == Just 0)\n" ++
+    "           && (String.parseInt &\"-42\" == Just (-42))\n" ++
+    "           && (String.parseInt &\"+12345\" == Just 12345)\n" ++
+    "           && (String.parseInt &\"9223372036854775807\" == Just Int.max)\n" ++
+    "           && (String.parseInt &\"-9223372036854775808\" == Just Int.min)\n" ++
+    "           && (String.parseInt &\"9223372036854775808\" == Nothing)\n" ++
+    "           && (String.parseInt &\"-9223372036854775809\" == Nothing)\n" ++
+    "           && (String.parseInt &\"\" == Nothing)\n" ++
+    "           && (String.parseInt &\"-\" == Nothing)\n" ++
+    "           && (String.parseInt &\"12a\" == Nothing)\n" ++
+    "      f1 = \"1.5\"\n" ++
+    "      f2 = \"-2.5e2\"\n" ++
+    "      f3 = \"2.5e-1\"\n" ++
+    "      f4 = \"1e-400\"\n" ++
+    "      fBad1 = \"\"\n" ++
+    "      fBad2 = \"NaN\"\n" ++
+    "      fBad3 = \"Inf\"\n" ++
+    "      fBad4 = \"1e400\"\n" ++
+    "      fBad5 = \"1.2x\"\n" ++
+    "      fBad6 = \" 1.2\"\n" ++
+    "      fBad7 = \".\"\n" ++
+    "      okFloat = (Float.parse (String.asSlice &f1) == Just 1.5)\n" ++
+    "             && (Float.parse (String.asSlice &f2) == Just (-250.0))\n" ++
+    "             && (Float.parse (String.asSlice &f3) == Just 0.25)\n" ++
+    "             && (Float.parse (String.asSlice &f4) == Just 0.0)\n" ++
+    "             && (Float.parse (String.asSlice &fBad1) == Nothing)\n" ++
+    "             && (Float.parse (String.asSlice &fBad2) == Nothing)\n" ++
+    "             && (Float.parse (String.asSlice &fBad3) == Nothing)\n" ++
+    "             && (Float.parse (String.asSlice &fBad4) == Nothing)\n" ++
+    "             && (Float.parse (String.asSlice &fBad5) == Nothing)\n" ++
+    "             && (Float.parse (String.asSlice &fBad6) == Nothing)\n" ++
+    "             && (Float.parse (String.asSlice &fBad7) == Nothing)\n" ++
+    "             && (String.fromFloat 1.5 == \"1.500000\")\n" ++
+    "  in case okPreds && okStrip && okJoin && okInt && okFloat of\n" ++
+    "    True -> 909\n" ++
+    "    False -> -1\n"
+  runDifferentialModules tc "cli_stdlib_string_and_float_parse"
+    [ ("std/Std/String.xy", stdStringSrc)
+    , ("CliStrTest.xy", stdStringMain) ]
+    (.ok (.int 909))
+
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
   IO.FS.createDirAll "out"
@@ -5494,6 +5581,112 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   let vmRun <- IO.Process.output { cmd := vmBin.toString, args := #[], env := leakEnv }
   if vmRun.exitCode != 0 || vmRun.stdout != vmExpected then
     throw <| IO.userError s!"FAIL [stress_expr_vm_run]: exit={vmRun.exitCode} stdout=`{vmRun.stdout}` stderr=`{vmRun.stderr}`"
+
+  -- === CLI OS Shell Primitives Native Suite (`Process.args`, `Env.get`, `Console.{printRaw,eprint,eprintRaw}`, `File.{openAppend,readBytes,writeBytes,exists,remove}`, `Dir.{createAll,list}`, `Process.run`, `Time`, & `Console -> (Console, Int)` exit code) ===
+  let cliOsSrc :=
+    "shell module CliOsTest exposing (main)\n" ++
+    "import Std.String\n\n" ++
+    "runFsAndProc : &String -> Result IoError String\n" ++
+    "runFsAndProc baseDir =\n" ++
+    "  let subDir = String.append (copy baseDir) \"/sub\"\n" ++
+    "      try Dir.createAll &subDir\n" ++
+    "      fPath = String.append (copy subDir) \"/bin.dat\"\n" ++
+    "      f = try File.openWrite &fPath\n" ++
+    "      defer File.close f\n" ++
+    "      rawBytes = [255u8, 0u8, 254u8, 65u8]\n" ++
+    "      try File.writeBytes !f &rawBytes\n" ++
+    "      _ = File.close f\n" ++
+    "      fApp = try File.openAppend &fPath\n" ++
+    "      defer File.close fApp\n" ++
+    "      extra = [66u8]\n" ++
+    "      try File.writeBytes !fApp &extra\n" ++
+    "      _ = File.close fApp\n" ++
+    "      ex1 = File.exists &fPath\n" ++
+    "      fRd = try File.openRead &fPath\n" ++
+    "      defer File.close fRd\n" ++
+    "      gotBytes = try File.readBytes !fRd\n" ++
+    "      _ = File.close fRd\n" ++
+    "      okBytes = (Array.length &gotBytes == 5)\n" ++
+    "             && (copy (Array.get &gotBytes 0) == 255u8)\n" ++
+    "             && (copy (Array.get &gotBytes 1) == 0u8)\n" ++
+    "             && (copy (Array.get &gotBytes 4) == 66u8)\n" ++
+    "      fPath2 = String.append (copy subDir) \"/a.txt\"\n" ++
+    "      f2 = try File.openWrite &fPath2\n" ++
+    "      defer File.close f2\n" ++
+    "      try File.write !f2 &\"hi\"\n" ++
+    "      _ = File.close f2\n" ++
+    "      entries = try Dir.list &subDir\n" ++
+    "      entryJoin = String.join &entries &\",\"\n" ++
+    "      try File.remove &fPath\n" ++
+    "      try File.remove &fPath2\n" ++
+    "      try File.remove &subDir\n" ++
+    "      ex2 = File.exists &fPath\n" ++
+    "      (rc1, out1, err1) = try Process.run &\"/bin/echo\" &[\"hi-proc\"]\n" ++
+    "      (rc2, out2, err2) = try Process.run &\"/bin/sh\" &[\"-c\", \"echo err-msg >&2; exit 7\"]\n" ++
+    "      missingProc = case Process.run &\"/nonexistent_xylem_cmd_9999\" &[] of\n" ++
+    "        Err NotFound -> True\n" ++
+    "        _ -> False\n" ++
+    "      tNow = Time.nowMs ()\n" ++
+    "      tM1 = Time.monotonicMs ()\n" ++
+    "      tM2 = Time.monotonicMs ()\n" ++
+    "      okAll = ex1 && not ex2 && okBytes && (entryJoin == \"a.txt,bin.dat\")\n" ++
+    "           && (rc1 == 0) && (out1 == \"hi-proc\\n\") && (err1 == \"\")\n" ++
+    "           && (rc2 == 7) && (out2 == \"\") && (err2 == \"err-msg\\n\")\n" ++
+    "           && missingProc && (tNow > 1000000000000) && (tM2 >= tM1)\n" ++
+    "  in case okAll of\n" ++
+    "    True -> Ok \"fs_proc_ok\"\n" ++
+    "    False -> Ok \"fs_proc_bad\"\n\n" ++
+    "main : Console -> (Console, Int)\n" ++
+    "main c =\n" ++
+    "  let args = case Process.args () of\n" ++
+    "        Ok xs -> xs\n" ++
+    "        Err _ -> []\n" ++
+    "      argc = Array.length &args\n" ++
+    "      arg1 = case argc >= 2 of\n" ++
+    "        True -> copy (Array.get &args 1)\n" ++
+    "        False -> \"\"\n" ++
+    "      ev1 = case Env.get &\"XYLEM_TEST_ENV_KEY\" of\n" ++
+    "        Ok (Just s) -> s\n" ++
+    "        _ -> \"bad\"\n" ++
+    "      ev2 = case Env.get &\"XYLEM_TEST_UNSET_99999\" of\n" ++
+    "        Ok Nothing -> \"none\"\n" ++
+    "        _ -> \"bad\"\n" ++
+    "      fsRes = case runFsAndProc &\"out/cli_os_tmp\" of\n" ++
+    "        Ok s -> s\n" ++
+    "        Err e -> IoError.debug &e\n" ++
+    "      Console.printRaw !c &\"RAW:\"\n" ++
+    "      Console.print !c &(String.append (copy arg1) (String.append \":\" (String.append ev1 (String.append \":\" (String.append ev2 (String.append \":\" fsRes))))))\n" ++
+    "      Console.eprintRaw !c &\"ERR:\"\n" ++
+    "      Console.eprint !c &\"done\"\n" ++
+    "      exitCode = case arg1 == \"--exit42\" of\n" ++
+    "        True -> 42\n" ++
+    "        False -> 0\n" ++
+    "  in (c, exitCode)\n"
+  let cliOsXyPath : System.FilePath := "out/cli_os_test.xy"
+  let cliOsBin : System.FilePath := "out/cli_os_test_bin"
+  let cliOsLl : System.FilePath := "out/cli_os_test.ll"
+  let cliOsAsanBin : System.FilePath := "out/cli_os_test_asan_bin"
+  IO.FS.writeFile cliOsXyPath cliOsSrc
+  let cliBuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", cliOsXyPath.toString, "-o", cliOsBin.toString] }
+  if cliBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [cli_os_shell_build]: exit={cliBuild.exitCode}\nstderr: {cliBuild.stderr}"
+  let cliEnv := #[("XYLEM_CHECK_LEAKS", some "1"), ("XYLEM_TEST_ENV_KEY", some "val123"), ("XYLEM_TEST_UNSET_99999", none)]
+  let cliRun0 <- IO.Process.output { cmd := cliOsBin.toString, args := #["hello"], env := cliEnv }
+  if cliRun0.exitCode != 0 || cliRun0.stdout != "RAW:hello:val123:none:fs_proc_ok\n" || cliRun0.stderr != "ERR:done\n" then
+    throw <| IO.userError s!"FAIL [cli_os_shell_run_0]: exit={cliRun0.exitCode} stdout=`{cliRun0.stdout}` stderr=`{cliRun0.stderr}`"
+  let cliRun42 <- IO.Process.output { cmd := cliOsBin.toString, args := #["--exit42"], env := cliEnv }
+  if cliRun42.exitCode != 42 || cliRun42.stdout != "RAW:--exit42:val123:none:fs_proc_ok\n" || cliRun42.stderr != "ERR:done\n" then
+    throw <| IO.userError s!"FAIL [cli_os_shell_run_42]: exit={cliRun42.exitCode} stdout=`{cliRun42.stdout}` stderr=`{cliRun42.stderr}`"
+  -- Also run CLI OS shell suite under ASan + UBSan + leak check!
+  let cliEmit <- IO.Process.output { cmd := xylemBin.toString, args := #["emit-ll", cliOsXyPath.toString, "-o", cliOsLl.toString] }
+  if cliEmit.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [cli_os_shell_emit_ll]: stderr={cliEmit.stderr}"
+  match <- compileLlvmIr tc cliOsLl [("runtime/xylem_rt.c" : System.FilePath)] cliOsAsanBin #["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] with
+  | .ok () => pure ()
+  | .error err => throw <| IO.userError s!"FAIL [cli_os_shell_asan_build]: {err}"
+  let cliRunAsan <- IO.Process.output { cmd := cliOsAsanBin.toString, args := #["--exit42"], env := cliEnv }
+  if cliRunAsan.exitCode != 42 || cliRunAsan.stdout != "RAW:--exit42:val123:none:fs_proc_ok\n" || cliRunAsan.stderr != "ERR:done\n" then
+    throw <| IO.userError s!"FAIL [cli_os_shell_asan_run]: exit={cliRunAsan.exitCode} stdout=`{cliRunAsan.stdout}` stderr=`{cliRunAsan.stderr}`"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
@@ -6592,16 +6785,52 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "theorem sample_eq : sampleVal = 60 by simp [sampleVal, extractSum]\n")
     2 3
 
-  -- 4. Nested refutable ADT sub-patterns (`Just (Just x)`) MUST still fail closed in HOL export!
-  assertVerifyReject "block6_reg_hol_nested_refutable_subpattern_still_rejected"
-    ("core module NestedRefut exposing (f)\n\n" ++
-     "f : Maybe (Maybe Int) -> Int\n" ++
-     "f m =\n" ++
-     "  case m of\n" ++
-     "    Just (Just x) -> x\n" ++
+  -- 4. Single-column nested refutable ADT sub-patterns (`Just (Just x)`, `Err EmptyLine` / `Err _`) now export cleanly to HOL!
+  --    Multi-column nested refutable patterns (`Pair (Just a) (Just b)`) MUST still fail closed!
+  let nestedRefutOkXy :=
+    "core module NestedRefutOk exposing (ErrK(..), unbox2, classify, sample1, sample2)\n\n" ++
+    "data ErrK = Empty | Bad Int\n\n" ++
+    "unbox2 : Maybe (Maybe Int) -> Int\n" ++
+    "unbox2 m =\n" ++
+    "  case m of\n" ++
+    "    Just (Just x) -> x\n" ++
+    "    _ -> 0\n\n" ++
+    "classify : Result ErrK Int -> Int\n" ++
+    "classify r =\n" ++
+    "  case r of\n" ++
+    "    Err Empty -> 0\n" ++
+    "    Err _ -> 1\n" ++
+    "    Ok v ->\n" ++
+    "      case v >= 0 && v <= 100 of\n" ++
+    "        True -> v + 2\n" ++
+    "        False -> 0\n\n" ++
+    "sample1 : Int\n" ++
+    "sample1 = unbox2 (Just (Just 41))\n\n" ++
+    "sample2 : Int\n" ++
+    "sample2 = classify (Err Empty) + classify (Err (Bad 9)) + classify (Ok 5)\n"
+  assertVerifyOk "block6_reg_hol_nested_refutable_single_col_ok"
+    nestedRefutOkXy
+    ("proof NestedRefutOk\n" ++
+     "discharge_all by simp [classify]\n" ++
+     "theorem s1 : sample1 = 41 by simp [sample1, unbox2]\n" ++
+     "theorem s2 : sample2 = 8 by simp [sample2, classify]\n")
+    3 5
+  assertVerifyReject "block6_reg_hol_nested_refutable_single_col_rejects_bogus"
+    nestedRefutOkXy
+    ("proof NestedRefutOk\n" ++
+     "discharge_all by simp [classify]\n" ++
+     "theorem bogus : sample2 = 99 by simp [sample2, classify]\n")
+    "failed"
+  assertVerifyReject "block6_reg_hol_nested_refutable_multi_col_rejected"
+    ("core module NestedMultiRefut exposing (P(..), f)\n\n" ++
+     "data P = P (Maybe Int) (Maybe Int)\n\n" ++
+     "f : P -> Int\n" ++
+     "f p =\n" ++
+     "  case p of\n" ++
+     "    P (Just a) (Just b) -> a + b\n" ++
      "    _ -> 0\n")
-    ("proof NestedRefut\n")
-    "nested sub-patterns are not supported"
+    ("proof NestedMultiRefut\n")
+    "multi-column nested refutable sub-patterns are not supported"
 
   -- 5. `HolKernel` nested `matchCtor` scrutinee + `ite` condition reduction (fixes composed-fn `induction` / `unfold`!)
   let nestedRedXy :=

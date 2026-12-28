@@ -370,6 +370,8 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .charToInt => some .charToInt
   | .stringLength => some .stringLength
   | .stringFromInt => some .stringFromInt
+  | .stringFromFloat => some .stringFromFloat
+  | .floatParse => some .floatParse
   | .stringFromUtf8 => some .stringFromUtf8
   | .arrayLength => some .arrayLength
   | .boxNew => some .boxNew
@@ -583,6 +585,7 @@ theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
   all_goals try (rename_i w; cases w)
   all_goals cases v <;> simp [evalUnary]
   all_goals try (intro hEq; split at hEq <;> cases hEq)
+  all_goals try (intro hEq; split at hEq <;> (try split at hEq) <;> cases hEq)
   · rename_i s
     have hOk := checkedI64_ofNat_ok_of_le s.utf8ByteSize (Nat.le_of_lt hFit)
     simp [liftIntResult, hOk]

@@ -1860,6 +1860,13 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .stringFromInt =>
     match args with | [a] => return (.unary .stringFromInt a .string, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for String.fromInt" }
+  | .stringFromFloat =>
+    match args with | [a] => return (.unary .stringFromFloat a .string, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.fromFloat" }
+  | .floatParse =>
+    let (mbTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Maybe" [] [.float]) curSt false
+    match args with | [a] => return (.unary .floatParse a mbTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Float.parse" }
   | .stringCompare =>
     let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .stringCompare a b ordTy, s')
@@ -2109,10 +2116,19 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .parMap =>
     match args with | [arr, f] => return (.primCall .parMap [arr, f] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Par.map" }
-  -- Layer 3 Linear IO & Structured Concurrency
+  -- Layer 3 Linear IO, OS/CLI, & Structured Concurrency
   | .consolePrint =>
     match args with | [c, s] => return (.binary .consolePrint c s .console, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Console.print" }
+  | .consolePrintRaw =>
+    match args with | [c, s] => return (.binary .consolePrintRaw c s .console, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Console.printRaw" }
+  | .consoleEprint =>
+    match args with | [c, s] => return (.binary .consoleEprint c s .console, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Console.eprint" }
+  | .consoleEprintRaw =>
+    match args with | [c, s] => return (.binary .consoleEprintRaw c s .console, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Console.eprintRaw" }
   | .consolePrintInt =>
     match args with | [c, n] => return (.binary .consolePrintInt c n .console, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Console.printInt" }
@@ -2124,6 +2140,10 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .file]) curSt false
     match args with | [p] => return (.unary .fileOpenWrite p resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.openWrite" }
+  | .fileOpenAppend =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .file]) curSt false
+    match args with | [p] => return (.unary .fileOpenAppend p resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.openAppend" }
   | .fileOpenRead =>
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .file]) curSt false
     match args with | [p] => return (.unary .fileOpenRead p resTy, s')
@@ -2132,14 +2152,56 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
     match args with | [f, s] => return (.binary .fileWrite f s retTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.write" }
+  | .fileWriteBytes =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [f, bs] => return (.binary .fileWriteBytes f bs retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.writeBytes" }
   | .fileReadAll =>
     let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .string]) curSt false
     match args with | [f] => return (.unary .fileReadAll f retTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.readAll" }
+  | .fileReadBytes =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .byte]) curSt false
+    match args with | [f] => return (.unary .fileReadBytes f retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.readBytes" }
   | .fileClose =>
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
     match args with | [f] => return (.unary .fileClose f resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.close" }
+  | .fileExists =>
+    match args with | [p] => return (.unary .fileExists p .bool, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for File.exists" }
+  | .fileRemove =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [p] => return (.unary .fileRemove p resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.remove" }
+  | .dirList =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .string]) curSt false
+    match args with | [p] => return (.unary .dirList p resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Dir.list" }
+  | .dirCreateAll =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [p] => return (.unary .dirCreateAll p resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Dir.createAll" }
+  | .processArgs =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .string]) curSt false
+    match args with | [u] => return (.unary .processArgs u resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.args" }
+  | .processRun =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .tuple [.int, .string, .string]]) curSt false
+    match args with | [progArg, argvArg] => return (.binary .processRun progArg argvArg resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.run" }
+  | .envGet =>
+    let (_, s1) <- resolveConcreteTy 64 pctx [] [] sp (.con "Maybe" [] [.string]) curSt false
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .con "Maybe" [] [.string]]) s1 false
+    match args with | [k] => return (.unary .envGet k resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Env.get" }
+  | .timeNowMs =>
+    match args with | [u] => return (.unary .timeNowMs u .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Time.nowMs" }
+  | .timeMonotonicMs =>
+    match args with | [u] => return (.unary .timeMonotonicMs u .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Time.monotonicMs" }
   | .taskScope =>
     match args with | [bodyFn] => return (.primCall .taskScope [bodyFn] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Task.scope" }

@@ -30,7 +30,7 @@ def isUnitTyExpr (t : TyExpr) : Bool :=
   | .unit _ | .con "Unit" [] [] _ => true
   | _ => false
 
-def isFfiSafeTy : TyExpr -> Bool
+def isFfiScalarRetTy : TyExpr -> Bool
   | .con "Int" [] [] _ => true
   | .con "Int32" [] [] _ => true
   | .con "UInt32" [] [] _ => true
@@ -42,12 +42,72 @@ def isFfiSafeTy : TyExpr -> Bool
   | .con "Char" [] [] _ => true
   | .con "Unit" [] [] _ => true
   | .unit _ => true
+  | .paren inner _ => isFfiScalarRetTy inner
+  | _ => false
+
+def isFfiElemTy (flatRecs : List String) : TyExpr -> Bool
+  | .con "Int" [] [] _ => true
+  | .con "Int32" [] [] _ => true
+  | .con "UInt32" [] [] _ => true
+  | .con "UInt64" [] [] _ => true
+  | .con "Byte" [] [] _ => true
+  | .con "Float" [] [] _ => true
+  | .con "Float32" [] [] _ => true
+  | .con "Vec2" [] [] _ => true
+  | .con "Vec3" [] [] _ => true
+  | .con "Vec4" [] [] _ => true
+  | .con "Bool" [] [] _ => true
+  | .con "Char" [] [] _ => true
+  | .con name [] [] _ => flatRecs.contains name
+  | .paren inner _ => isFfiElemTy flatRecs inner
+  | _ => false
+
+def isFfiSafeTy (t : TyExpr) : Bool :=
+  match unwrapTyParens t with
   | .borrow _ inner _ =>
     match unwrapTyParens inner with
     | .con "String" [] [] _ => true
     | _ => false
-  | .paren inner _ => isFfiSafeTy inner
+  | other => isFfiScalarRetTy other
+
+def isFfiViewParamTy (flatRecs : List String) (t : TyExpr) : Bool :=
+  match unwrapTyParens t with
+  | .borrow _ inner _ =>
+    match unwrapTyParens inner with
+    | .con "String" [] [] _ => true
+    | .con "Array" [] [elem] _ => isFfiElemTy flatRecs elem
+    | _ => false
+  | .con "Slice" lts [elem] _ => lts.length <= 1 && isFfiElemTy flatRecs elem
+  | .con "StrSlice" lts [] _ => lts.length <= 1
   | _ => false
+
+def ownedFfiArrayElem? (flatRecs : List String) (t : TyExpr) : Option TyExpr :=
+  match unwrapTyParens t with
+  | .con "Array" [] [elem] _ =>
+    if isFfiElemTy flatRecs elem then some (unwrapTyParens elem) else none
+  | _ => none
+
+def ffiElemName (t : TyExpr) : Option String :=
+  match unwrapTyParens t with
+  | .con name [] [] _ => some name
+  | _ => none
+
+def collectFfiFlatRecordNames (m : Module) : List String :=
+  m.decls.filterMap fun
+    | .recordDecl rd => some rd.name
+    | _ => none
+
+def checkFfiFlatRecord (file : String) (m : Module) (flatRecs : List String) (rd : RecordDecl) :
+    Except ModuleError Unit := do
+  if rd.isLinear then
+    throw { file := file, span := rd.span, message := s!"`ffi` record `{rd.name}` in `{m.name}` cannot be `linear` (must be a flat C-layout all-primitive record)" }
+  if !rd.lifetimeParams.isEmpty || !rd.typeParams.isEmpty then
+    throw { file := file, span := rd.span, message := s!"`ffi` record `{rd.name}` in `{m.name}` cannot have type or lifetime parameters (must be a flat C-layout all-primitive record)" }
+  if rd.fields.isEmpty then
+    throw { file := file, span := rd.span, message := s!"`ffi` record `{rd.name}` in `{m.name}` must have at least one field" }
+  for f in rd.fields do
+    if !isFfiElemTy flatRecs f.ty then
+      throw { file := file, span := f.ty.span, message := s!"`ffi` record `{rd.name}` field `{f.name}` must be a flat C-layout primitive, SIMD vector, or local flat record type" }
 
 def isReservedCSymbol (sym : String) : Bool :=
   let forbidden :=
@@ -71,10 +131,14 @@ def isValidCSymbol (sym : String) : Bool :=
       ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_'
     isStart && isRest && !isReservedCSymbol sym
 
-def checkFfiSignature (file : String) (fd : ForeignDecl) : Except ModuleError Unit :=
+def checkFfiSignature (file : String) (flatRecs : List String) (fd : ForeignDecl) : Except ModuleError Unit :=
   if !isValidCSymbol fd.cSymbol then
     .error { file := file, span := fd.span, message := s!"`foreign` function `{fd.name}` has invalid or reserved C symbol name `{fd.cSymbol}` (must match `[A-Za-z_][A-Za-z0-9_]*` and not clash with reserved runtime/C symbols)" }
   else
+    let unwrapTop :=
+      match unwrapTyParens fd.ty with
+      | .forallLt _ body _ => unwrapTyParens body
+      | other => other
     -- Collect unparenthesized top-level arrow chain (exact match with `TypeCheck.parseTyExprToInfer.collectChain`, `C1-S1-2`!).
     let rec collectChain (fuel : Nat) (t : TyExpr) (acc : List TyExpr) : List TyExpr × TyExpr :=
       match fuel with
@@ -83,22 +147,47 @@ def checkFfiSignature (file : String) (fd : ForeignDecl) : Except ModuleError Un
         match t with
         | .arrow a b _ => collectChain fuel' b (a :: acc)
         | other => (acc.reverse, other)
-    let (paramTys, retTy) := collectChain 64 (unwrapTyParens fd.ty) []
+    let (paramTys, retTy) := collectChain 64 unwrapTop []
     if paramTys.isEmpty then
       .error { file := file, span := retTy.span, message := s!"`foreign` declaration `{fd.name}` must have a function type `... -> ...` (use `Unit -> T` for 0-arg C functions)" }
     else do
+      let mut ownedArrs : List (TyExpr × Span) := []
       for p in paramTys do
-        if !isFfiSafeTy p then
-          throw { file := file, span := p.span, message := s!"`foreign` function `{fd.name}` parameter must be a primitive C-safe type (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Bool`, `Char`, `Unit`, or `&String`)" }
-        if isUnitTyExpr p && paramTys.length != 1 then
-          throw { file := file, span := p.span, message := s!"`foreign` function `{fd.name}` may only use `Unit` as the sole parameter of a 0-arg C function (`Unit -> T`)" }
-      if !isFfiSafeTy retTy then
-        throw { file := file, span := retTy.span, message := s!"`foreign` function `{fd.name}` return type must be a primitive C-safe type (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Bool`, `Char`, `Unit`)" }
-      -- Return type cannot be `&String` (even parenthesized — no borrowed C pointer escaping without validation)
-      match unwrapTyParens retTy with
-      | .borrow _ _ sp =>
-        throw { file := file, span := sp, message := s!"`foreign` function `{fd.name}` cannot return a borrowed `&String` directly" }
-      | _ => .ok ()
+        match ownedFfiArrayElem? flatRecs p with
+        | some elemTy =>
+          ownedArrs := ownedArrs ++ [(elemTy, p.span)]
+        | none =>
+          if !(isFfiScalarRetTy p || isFfiViewParamTy flatRecs p) then
+            throw { file := file, span := p.span, message := s!"`foreign` function `{fd.name}` parameter must be a primitive C-safe type (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Bool`, `Char`, `Unit`, `&String`) or a decoupled C buffer view (`&Array T`, `Slice T`, `StrSlice`, or uniquely owned `Array T`)" }
+          if isUnitTyExpr p && paramTys.length != 1 then
+            throw { file := file, span := p.span, message := s!"`foreign` function `{fd.name}` may only use `Unit` as the sole parameter of a 0-arg C function (`Unit -> T`)" }
+      match ownedArrs with
+      | [] =>
+        -- Return type cannot be `&String` (even parenthesized — no borrowed C pointer escaping without validation)
+        match unwrapTyParens retTy with
+        | .borrow _ _ sp =>
+          throw { file := file, span := sp, message := s!"`foreign` function `{fd.name}` cannot return a borrowed `&String` directly" }
+        | _ =>
+          if !isFfiScalarRetTy retTy then
+            throw { file := file, span := retTy.span, message := s!"`foreign` function `{fd.name}` return type must be a primitive C-safe type (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Float`, `Float32`, `Bool`, `Char`, `Unit`)" }
+      | [(inElem, _)] =>
+        match unwrapTyParens retTy with
+        | .con "Array" [] [outElem] sp =>
+          if ffiElemName inElem != ffiElemName outElem then
+            throw { file := file, span := sp, message := s!"`foreign` function `{fd.name}` returning owned `Array` must match its input owned `Array` element type" }
+        | .tuple [arrOut, primOut] sp =>
+          match unwrapTyParens arrOut with
+          | .con "Array" [] [outElem] _ =>
+            if ffiElemName inElem != ffiElemName outElem then
+              throw { file := file, span := sp, message := s!"`foreign` function `{fd.name}` returning `(Array T, R)` must match its input owned `Array` element type" }
+            if !isFfiScalarRetTy primOut || isUnitTyExpr primOut then
+              throw { file := file, span := primOut.span, message := s!"`foreign` function `{fd.name}` tuple return second component must be a non-Unit primitive C-safe type" }
+          | _ =>
+            throw { file := file, span := sp, message := s!"`foreign` function `{fd.name}` with an owned `Array T` fill parameter must return `Array T` or `(Array T, PrimRet)`" }
+        | other =>
+          throw { file := file, span := other.span, message := s!"`foreign` function `{fd.name}` with an owned `Array T` fill parameter must return `Array T` or `(Array T, PrimRet)`" }
+      | _ :: (_, sp2) :: _ =>
+        throw { file := file, span := sp2, message := s!"`foreign` function `{fd.name}` accepts at most one uniquely owned `Array T` fill buffer parameter" }
 
 def checkDeclForLayer (file : String) (m : Module) (d : Decl) : Except ModuleError Unit :=
   match d with
@@ -106,10 +195,10 @@ def checkDeclForLayer (file : String) (m : Module) (d : Decl) : Except ModuleErr
     if !m.layer.allowsForeign then
       .error { file := file, span := fd.span, message := s!"`foreign` declaration `{fd.name}` is only allowed in an `ffi` module (found in `{m.layer.name}` module `{m.name}`)" }
     else
-      checkFfiSignature file fd
+      checkFfiSignature file (collectFfiFlatRecordNames m) fd
   | .fn f =>
     if m.layer == .ffi then
-      .error { file := file, span := f.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations (move `{f.name}` to `shell`/`pure`/`core`)" }
+      .error { file := file, span := f.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations and flat C-layout `record` types (move `{f.name}` to `shell`/`pure`/`core`)" }
     else if f.isPartial && !m.layer.allowsLinearIoAndPartial then
       .error { file := file, span := f.span, message := s!"`partial` function `{f.name}` is only allowed in a `shell` module (found in `{m.layer.name}` module `{m.name}`)" }
     else if f.isPartial && f.decreases.isSome then
@@ -117,15 +206,15 @@ def checkDeclForLayer (file : String) (m : Module) (d : Decl) : Except ModuleErr
     else .ok ()
   | .sig s =>
     if m.layer == .ffi then
-      .error { file := file, span := s.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }
+      .error { file := file, span := s.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations and flat C-layout `record` types" }
     else .ok ()
   | .dataDecl dd =>
     if m.layer == .ffi then
-      .error { file := file, span := dd.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }
+      .error { file := file, span := dd.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations and flat C-layout `record` types" }
     else .ok ()
   | .recordDecl rd =>
     if m.layer == .ffi then
-      .error { file := file, span := rd.span, message := s!"`ffi` module `{m.name}` may only contain `foreign` declarations" }
+      checkFfiFlatRecord file m (collectFfiFlatRecordNames m) rd
     else .ok ()
 
 def checkDeclsForLayer (file : String) (m : Module) : List Decl -> Except ModuleError Unit

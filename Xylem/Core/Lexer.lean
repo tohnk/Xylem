@@ -28,6 +28,7 @@ inductive TokKind where
   | kwDecreases
   | kwForeign
   | kwCopy
+  | kwForall
   | kwLet
   | kwIn
   | kwCase
@@ -105,6 +106,7 @@ def TokKind.describe : TokKind -> String
   | .kwDecreases => "`decreases`"
   | .kwForeign => "`foreign`"
   | .kwCopy => "`copy`"
+  | .kwForall => "`forall`"
   | .kwLet => "`let`"
   | .kwIn => "`in`"
   | .kwCase => "`case`"
@@ -500,6 +502,7 @@ private def keywordOrLower (s : String) : TokKind :=
   | "decreases" => .kwDecreases
   | "foreign" => .kwForeign
   | "copy" => .kwCopy
+  | "forall" => .kwForall
   | "let" => .kwLet
   | "in" => .kwIn
   | "case" => .kwCase

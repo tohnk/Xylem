@@ -75,9 +75,10 @@ private def extractBorrowLifetimesChecked (fuel : Nat) (file : String) (sp : Spa
   | 0 => .error { file := file, span := sp, message := "lifetime extraction recursion depth exceeded" }
   | fuel' + 1 =>
     match applySubst s t with
-    | .borrow lt inner => do
+    | .borrow lt inner | .slice lt inner => do
       let rest <- extractBorrowLifetimesChecked fuel' file sp s inner
       .ok (lt :: rest)
+    | .strSlice lt => .ok [lt]
     | .con _ lts args => do
       let argLts <- args.foldlM (fun acc e => do
         .ok (acc ++ (<- extractBorrowLifetimesChecked fuel' file sp s e))) []
@@ -91,11 +92,11 @@ private def extractBorrowLifetimesChecked (fuel : Nat) (file : String) (sp : Spa
       let lq <- extractBorrowLifetimesChecked fuel' file sp s q
       let lr <- extractBorrowLifetimesChecked fuel' file sp s r
       .ok (lq ++ lr)
-    | .fn ps r => do
+    | .fn ps r hrLts => do
       let pLts <- ps.foldlM (fun acc e => do
         .ok (acc ++ (<- extractBorrowLifetimesChecked fuel' file sp s e))) []
       let rLts <- extractBorrowLifetimesChecked fuel' file sp s r
-      .ok (pLts ++ rLts)
+      .ok ((pLts ++ rLts).filter (fun l => !hrLts.contains l))
     | _ => .ok []
 
 /-- Fail-closed helper: instantiate a type expression `ty` using `mapping` (for record/ADT field checking). -/
@@ -111,6 +112,8 @@ private def instFieldTyChecked (file : String) (sp : Span) (mapping : List (Nat 
         | some (_, v) => .ok v
         | none => .ok (.tVar id)
       | .array e => .ok (.array (<- go f' e))
+      | .slice lt e => .ok (.slice lt (<- go f' e))
+      | .strSlice lt => .ok (.strSlice lt)
       | .box e => .ok (.box (<- go f' e))
       | .arena e => .ok (.arena (<- go f' e))
       | .arenaId e => .ok (.arenaId (<- go f' e))
@@ -130,7 +133,7 @@ private def instFieldTyChecked (file : String) (sp : Span) (mapping : List (Nat 
       | .borrow lt e => .ok (.borrow lt (<- go f' e))
       | .tuple es => .ok (.tuple (<- es.mapM (go f')))
       | .con n ls as => .ok (.con n ls (<- as.mapM (go f')))
-      | .fn ps r => .ok (.fn (<- ps.mapM (go f')) (<- go f' r))
+      | .fn ps r hrLts => .ok (.fn (<- ps.mapM (go f')) (<- go f' r) hrLts)
       | other => .ok other
   go 64 ty
 
@@ -147,7 +150,7 @@ private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
     | .bool | .char | .string | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => .ok false
-    | .borrow _ _ | .fn _ _ | .tVar _ => .ok true
+    | .borrow _ _ | .slice _ _ | .strSlice _ | .fn _ _ _ | .tVar _ => .ok true
     | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e
     | .sender e | .receiver e | .reply e | .awaiter e => tyCanCarryBorrowChecked fuel' file sp tenv visited s e
     | .reqSender q r | .reqReceiver q r => do
@@ -197,16 +200,16 @@ private def tyContainsScope (fuel : Nat) (file : String) (sp : Span)
     match applySubst s t with
     | .scope => true
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
-    | .bool | .char | .string | .unit | .console | .file
+    | .bool | .char | .string | .strSlice _ | .unit | .console | .file
     | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => false
     | .tVar _ => false
-    | .borrow _ inner | .array inner | .box inner | .arena inner | .slotMap inner | .compactSlotMap inner | .gcArena inner
+    | .borrow _ inner | .slice _ inner | .array inner | .box inner | .arena inner | .slotMap inner | .compactSlotMap inner | .gcArena inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
       tyContainsScope fuel' file sp tenv visited s inner
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
       tyContainsScope fuel' file sp tenv visited s q || tyContainsScope fuel' file sp tenv visited s r
     | .tuple es => es.any (tyContainsScope fuel' file sp tenv visited s)
-    | .fn ps r => ps.any (tyContainsScope fuel' file sp tenv visited s) || tyContainsScope fuel' file sp tenv visited s r
+    | .fn ps r _ => ps.any (tyContainsScope fuel' file sp tenv visited s) || tyContainsScope fuel' file sp tenv visited s r
     | .con n _ args =>
       if args.any (tyContainsScope fuel' file sp tenv visited s) then true
       else if visited.contains n then false
@@ -238,9 +241,10 @@ private def extractBorrowLifetimesRawChecked (fuel : Nat) (file : String) (sp : 
   | 0 => .error { file := file, span := sp, message := "raw lifetime extraction recursion depth exceeded" }
   | fuel' + 1 =>
     match t with
-    | .borrow lt inner => do
+    | .borrow lt inner | .slice lt inner => do
       let rest <- extractBorrowLifetimesRawChecked fuel' file sp inner
       .ok (lt :: rest)
+    | .strSlice lt => .ok [lt]
     | .con _ lts args => do
       let argLts <- args.foldlM (fun acc e => do
         .ok (acc ++ (<- extractBorrowLifetimesRawChecked fuel' file sp e))) []
@@ -254,11 +258,11 @@ private def extractBorrowLifetimesRawChecked (fuel : Nat) (file : String) (sp : 
       let lq <- extractBorrowLifetimesRawChecked fuel' file sp q
       let lr <- extractBorrowLifetimesRawChecked fuel' file sp r
       .ok (lq ++ lr)
-    | .fn ps r => do
+    | .fn ps r hrLts => do
       let pLts <- ps.foldlM (fun acc e => do
         .ok (acc ++ (<- extractBorrowLifetimesRawChecked fuel' file sp e))) []
       let rLts <- extractBorrowLifetimesRawChecked fuel' file sp r
-      .ok (pLts ++ rLts)
+      .ok ((pLts ++ rLts).filter (fun l => !hrLts.contains l))
     | _ => .ok []
 
 /-- Raw (unsubstituted) type-variable collector for scheme-instantiated call signatures. -/
@@ -269,7 +273,7 @@ private def extractTVarsRawChecked (fuel : Nat) (file : String) (sp : Span)
   | fuel' + 1 =>
     match t with
     | .tVar id => .ok [id]
-    | .borrow _ inner | .array inner | .box inner | .arena inner | .arenaId inner
+    | .borrow _ inner | .slice _ inner | .array inner | .box inner | .arena inner | .arenaId inner
     | .slotMap inner | .slotId inner | .compactSlotMap inner | .compactSlotId inner | .gcArena inner | .gcId inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
       extractTVarsRawChecked fuel' file sp inner
@@ -279,7 +283,7 @@ private def extractTVarsRawChecked (fuel : Nat) (file : String) (sp : Span)
       .ok (lq ++ lr)
     | .tuple es | .con _ _ es =>
       es.foldlM (fun acc e => do .ok (acc ++ (<- extractTVarsRawChecked fuel' file sp e))) []
-    | .fn ps r => do
+    | .fn ps r _ => do
       let pVs <- ps.foldlM (fun acc e => do .ok (acc ++ (<- extractTVarsRawChecked fuel' file sp e))) []
       let rVs <- extractTVarsRawChecked fuel' file sp r
       .ok (pVs ++ rVs)
@@ -293,11 +297,11 @@ private def tyContainsRawFnChecked (fuel : Nat) (file : String) (sp : Span)
   | 0 => .error { file := file, span := sp, message := "closure-containment check recursion depth exceeded" }
   | fuel' + 1 =>
     match t with
-    | .fn _ _ => .ok true
+    | .fn _ _ _ => .ok true
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
-    | .bool | .char | .string | .unit | .console | .file | .scope
+    | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ | .tVar _ => .ok false
-    | .borrow _ inner | .array inner | .box inner | .arena inner | .slotMap inner | .compactSlotMap inner | .gcArena inner
+    | .borrow _ inner | .slice _ inner | .array inner | .box inner | .arena inner | .slotMap inner | .compactSlotMap inner | .gcArena inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
       tyContainsRawFnChecked fuel' file sp tenv visited inner
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
@@ -335,11 +339,11 @@ private def tyContainsFnOrVar (fuel : Nat) (file : String) (sp : Span)
   | 0 => true
   | fuel' + 1 =>
     match applySubst s t with
-    | .fn _ _ | .tVar _ => true
+    | .fn _ _ _ | .tVar _ => true
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
-    | .bool | .char | .string | .unit | .console | .file | .scope
+    | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => false
-    | .borrow _ inner | .array inner | .box inner | .arena inner | .slotMap inner | .compactSlotMap inner | .gcArena inner
+    | .borrow _ inner | .slice _ inner | .array inner | .box inner | .arena inner | .slotMap inner | .compactSlotMap inner | .gcArena inner
     | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
       tyContainsFnOrVar fuel' file sp tenv visited s inner
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
@@ -941,7 +945,7 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
           -- confusing callee formal lifetime names with caller lifetime names!
           let filteredArgOrigs <-
             match applySubst ctx.subst (texprTy callee) with
-            | .fn paramTys calleeRetTy | .borrow _ (.fn paramTys calleeRetTy) => do
+            | .fn paramTys calleeRetTy _ | .borrow _ (.fn paramTys calleeRetTy _) => do
               let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
               (args.zip (paramTys.zip perArgOrigs)).foldlM (fun acc (aExpr, (pty, aOrigs)) => do
                 let formalIsUnreturnedOuterBorrow <-
@@ -980,7 +984,7 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
             | other => other
           if isGlobalCallee then
             match rawCalleeTy with
-            | .fn paramTys calleeRetTy => do
+            | .fn paramTys calleeRetTy _ => do
               let rawSigRetLts <- extractBorrowLifetimesRawChecked 256 ctx.file sp calleeRetTy
               let rawSigRetTVars <- extractTVarsRawChecked 256 ctx.file sp calleeRetTy
               let rawRetHasFn <- tyContainsRawFnChecked 128 ctx.file sp ctx.tenv [] calleeRetTy
@@ -1001,7 +1005,7 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
               | .borrow _ inner => inner
               | other => other
             match calleeTy with
-            | .fn paramTys calleeRetTy => do
+            | .fn paramTys calleeRetTy _ => do
               let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
               let retHasFnOrVar := tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst calleeRetTy
               let matched <- (paramTys.zip perArgOrigs).foldlM (fun acc (pty, aOrigs) => do
@@ -1168,6 +1172,8 @@ private inductive RTy where
   | scalar
   | borrow (r : RegionId) (inner : RTy)
   | array (elem : RTy)
+  | slice (r : RegionId) (elem : RTy)
+  | strSlice (r : RegionId)
   | box (elem : RTy)
   | arena (elem : RTy)
   | slotMap (elem : RTy)
@@ -1184,12 +1190,18 @@ private inductive RTy where
   | con (name : String) (lts : List RegionId) (args : List RTy)
         (extraCaps : List (List Nat × RegionId))
   | fn (cap : RegionId) (params : List RTy) (ret : RTy)
+       (hrSpec : Option (List String × List InferTy × InferTy × List (String × String)) := none)
+       (capNeg : List RegionId := [])
+       (negSkolems : List String := [])
   deriving Repr
 
 private structure RegionSink where
   region : RegionId
   allowedLts : List String
   isFnCap : Bool
+  allowOuterNonHrtb : Bool := false
+  forbiddenLts : List String := []
+  onlyForbid : Bool := false
   span : Span
   deriving Repr
 
@@ -1249,14 +1261,14 @@ mutual
     | 0 => .error { file := ctx.file, span := sp, message := "nominal closure-subset scan exceeded maximum type depth" }
     | fuel' + 1 =>
       match t with
-      | .fn ps r => do
-        let ltsInFn <- extractBorrowLifetimesRawChecked 256 ctx.file sp (.fn ps r)
+      | .fn ps r hrLts => do
+        let ltsInFn <- extractBorrowLifetimesRawChecked 256 ctx.file sp (.fn ps r hrLts)
         let idxs := normalizeNatSet (ltsInFn.filterMap (fun lt => formalLts.findIdx? (· == lt)))
         let pSubs <- ps.foldlM (fun acc p => do
           .ok (mergeUniqueNatSets acc (<- collectTyFnSubsets fuel' ctx sp visited formalLts p))) [idxs]
         let rSubs <- collectTyFnSubsets fuel' ctx sp visited formalLts r
         .ok (mergeUniqueNatSets pSubs rSubs)
-      | .borrow _ e | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e
+      | .borrow _ e | .slice _ e | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e
       | .sender e | .receiver e | .reply e | .awaiter e =>
         collectTyFnSubsets fuel' ctx sp visited formalLts e
       | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
@@ -1310,7 +1322,7 @@ private def tyContainsMonoChannel (fuel : Nat) (ctx : OwnCtx) (sp : Span)
   | fuel' + 1 =>
     match t with
     | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => .ok true
-    | .borrow _ e | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e =>
+    | .borrow _ e | .slice _ e | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e =>
       tyContainsMonoChannel fuel' ctx sp visited e
     | .secondaryMap _ v =>
       tyContainsMonoChannel fuel' ctx sp visited v
@@ -1364,6 +1376,8 @@ private def freshRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (ty : InferTy) : Re
     | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ | .tVar _ => pure .scalar
     | .borrow _ inner => pure (.borrow (<- freshRegion) (<- freshRTy fuel' ctx sp inner))
     | .array e => pure (.array (<- freshRTy fuel' ctx sp e))
+    | .slice _ e => pure (.slice (<- freshRegion) (<- freshRTy fuel' ctx sp e))
+    | .strSlice _ => pure (.strSlice (<- freshRegion))
     | .box e => pure (.box (<- freshRTy fuel' ctx sp e))
     | .arena e => pure (.arena (<- freshRTy fuel' ctx sp e))
     | .slotMap e => pure (.slotMap (<- freshRTy fuel' ctx sp e))
@@ -1383,7 +1397,7 @@ private def freshRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (ty : InferTy) : Re
       let subsets <- liftRegion (monoFnLifetimeSubsets 128 ctx sp [] name)
       let extraCaps <- subsets.mapM (fun idxs => do pure (idxs, <- freshRegion))
       pure (.con name rLts argRTys extraCaps)
-    | .fn ps r =>
+    | .fn ps r _ =>
       let cap <- freshRegion
       let pRTys <- ps.mapM (freshRTy fuel' ctx sp)
       let rRTy <- freshRTy fuel' ctx sp r
@@ -1391,88 +1405,119 @@ private def freshRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (ty : InferTy) : Re
 
 /-- Seed a function's parameter (`isSink = false`) or return (`isSink = true`) signature into an `RTy`,
     adding sources on positive positions, sinks on negative positions (flipping polarity on `.fn` params),
-    and both sources + sinks inside invariant channel endpoints. -/
+    both sources + sinks inside invariant channel endpoints, and skolemizing / re-instantiating HRTB `hrLts`. -/
 private def namedRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
     (isSink : Bool) (isInv : Bool) (enclosingFnRetLts : List String) (inFnParam : Bool)
-    (ty : InferTy) : RegionM RTy := do
+    (ty : InferTy) (skolemMap : List (String × String) := [])
+    (freshMap : List (String × RegionId) := []) : RegionM RTy := do
   match fuel with
   | 0 => throw { file := ctx.file, span := sp, message := "region-flow signature seeding exceeded maximum type depth" }
   | fuel' + 1 =>
     let resTy := applySubst ctx.subst ty
-    let seedLt (r : RegionId) (lt : String) : RegionM Unit := do
-      if isInv then
-        addSource r lt
-        if !(inFnParam && lt.startsWith "_elid" && !enclosingFnRetLts.contains lt) then
-          addSink { region := r, allowedLts := [lt], isFnCap := false, span := sp }
-      else if !isSink then
-        addSource r lt
-      else if !(inFnParam && lt.startsWith "_elid" && !enclosingFnRetLts.contains lt) then
-        addSink { region := r, allowedLts := [lt], isFnCap := false, span := sp }
+    let resolveAndSeed (lt : String) (effInv : Bool) : RegionM RegionId := do
+      match freshMap.find? (fun (k, _) => k == lt) with
+      | some (_, rExisting) => pure rExisting
+      | none =>
+        let r <- freshRegion
+        let effLt := match skolemMap.find? (fun (k, _) => k == lt) with | some (_, sk) => sk | none => lt
+        let isSk := effLt.startsWith "_hrtb_"
+        if effInv then
+          addSource r effLt
+          if !(inFnParam && lt.startsWith "_elid" && !isSk && !enclosingFnRetLts.contains lt) then
+            addSink { region := r, allowedLts := [effLt], isFnCap := false, allowOuterNonHrtb := isSk, span := sp }
+        else if !isSink then
+          addSource r effLt
+        else if !(inFnParam && lt.startsWith "_elid" && !isSk && !enclosingFnRetLts.contains lt) then
+          addSink { region := r, allowedLts := [effLt], isFnCap := false, allowOuterNonHrtb := isSk, span := sp }
+        pure r
     match resTy with
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
     | .bool | .char | .string | .unit | .console | .file | .scope
     | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ | .tVar _ => pure .scalar
     | .borrow lt inner =>
-      let r <- freshRegion
-      seedLt r lt
-      pure (.borrow r (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam inner))
-    | .array e => pure (.array (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
-    | .box e => pure (.box (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
-    | .arena e => pure (.arena (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
-    | .slotMap e => pure (.slotMap (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
-    | .compactSlotMap e => pure (.compactSlotMap (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
+      let r <- resolveAndSeed lt isInv
+      pure (.borrow r (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam inner skolemMap freshMap))
+    | .slice lt elem =>
+      let r <- resolveAndSeed lt isInv
+      pure (.slice r (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam elem skolemMap freshMap))
+    | .strSlice lt =>
+      let r <- resolveAndSeed lt isInv
+      pure (.strSlice r)
+    | .array e => pure (.array (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e skolemMap freshMap))
+    | .box e => pure (.box (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e skolemMap freshMap))
+    | .arena e => pure (.arena (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e skolemMap freshMap))
+    | .slotMap e => pure (.slotMap (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e skolemMap freshMap))
+    | .compactSlotMap e => pure (.compactSlotMap (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e skolemMap freshMap))
     | .secondaryMap k v =>
-      pure (.secondaryMap (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam k)
-                          (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam v))
-    | .gcArena e => pure (.gcArena (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e))
-    | .sender e => pure (.sender (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e))
-    | .receiver e => pure (.receiver (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e))
-    | .reply e => pure (.reply (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e))
-    | .awaiter e => pure (.awaiter (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e))
+      pure (.secondaryMap (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam k skolemMap freshMap)
+                          (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam v skolemMap freshMap))
+    | .gcArena e => pure (.gcArena (<- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e skolemMap freshMap))
+    | .sender e => pure (.sender (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e skolemMap freshMap))
+    | .receiver e => pure (.receiver (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e skolemMap freshMap))
+    | .reply e => pure (.reply (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e skolemMap freshMap))
+    | .awaiter e => pure (.awaiter (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam e skolemMap freshMap))
     | .reqSender q r =>
-      pure (.reqSender (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam q)
-                       (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam r))
+      pure (.reqSender (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam q skolemMap freshMap)
+                       (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam r skolemMap freshMap))
     | .reqReceiver q r =>
-      pure (.reqReceiver (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam q)
-                         (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam r))
+      pure (.reqReceiver (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam q skolemMap freshMap)
+                         (<- namedRTy fuel' ctx sp isSink true enclosingFnRetLts inFnParam r skolemMap freshMap))
     | .tuple es =>
-      pure (.tuple (<- es.mapM (namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam)))
+      pure (.tuple (<- es.mapM (fun e => namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts inFnParam e skolemMap freshMap)))
     | .con name lts args =>
       let hasChan <- liftRegion (conContainsMonoChannel ctx sp name)
       let effInv := isInv || hasChan
-      let rLts <- lts.mapM fun lt => do
-        let r <- freshRegion
-        if effInv then
-          addSource r lt
-          if !(inFnParam && lt.startsWith "_elid" && !enclosingFnRetLts.contains lt) then
-            addSink { region := r, allowedLts := [lt], isFnCap := false, span := sp }
-        else
-          seedLt r lt
-        pure r
-      let argRTys <- args.mapM (namedRTy fuel' ctx sp isSink effInv enclosingFnRetLts inFnParam)
+      let rLts <- lts.mapM fun lt => resolveAndSeed lt effInv
+      let argRTys <- args.mapM (fun a => namedRTy fuel' ctx sp isSink effInv enclosingFnRetLts inFnParam a skolemMap freshMap)
       let subsets <- liftRegion (monoFnLifetimeSubsets 128 ctx sp [] name)
       let extraCaps <- subsets.mapM fun idxs => do
         let capR <- freshRegion
         let allowed := idxs.filterMap (fun i => lts[i]?)
         if !isSink || effInv then
           for lt in allowed do
-            addSource capR lt
+            let effLt := match skolemMap.find? (fun (k, _) => k == lt) with | some (_, sk) => sk | none => lt
+            addSource capR effLt
         if isSink || effInv then
-          addSink { region := capR, allowedLts := allowed, isFnCap := true, span := sp }
+          let mappedAllowed := allowed.map fun lt =>
+            match skolemMap.find? (fun (k, _) => k == lt) with | some (_, sk) => sk | none => lt
+          addSink { region := capR, allowedLts := mappedAllowed, isFnCap := true, span := sp }
         pure (idxs, capR)
       pure (.con name rLts argRTys extraCaps)
-    | .fn ps r =>
+    | .fn ps r hrLts =>
       let cap <- freshRegion
       let declLts <- liftRegion (extractBorrowLifetimesChecked 256 ctx.file sp ctx.subst resTy)
+      let mappedDecl := declLts.map fun lt =>
+        match skolemMap.find? (fun (k, _) => k == lt) with | some (_, sk) => sk | none => lt
       if !isSink || isInv then
-        for lt in declLts do
+        for lt in mappedDecl do
           addSource cap lt
       if isSink || isInv then
-        addSink { region := cap, allowedLts := declLts, isFnCap := true, span := sp }
+        addSink { region := cap, allowedLts := mappedDecl, isFnCap := true, span := sp }
       let retLts <- liftRegion (extractBorrowLifetimesChecked 256 ctx.file sp ctx.subst r)
-      let pRTys <- ps.mapM (namedRTy fuel' ctx sp (!isSink) isInv retLts true)
-      let rRTy <- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts false r
-      pure (.fn cap pRTys rRTy)
+      if !hrLts.isEmpty then
+        if !isSink && !isInv then
+          let mut fm := freshMap
+          for h in hrLts do
+            let rh <- freshRegion
+            fm := (h, rh) :: fm
+          let pRTys <- ps.mapM (fun p => namedRTy fuel' ctx sp (!isSink) isInv retLts true p skolemMap fm)
+          let rRTy <- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts false r skolemMap fm
+          pure (.fn cap pRTys rRTy (some (hrLts, ps, r, skolemMap)))
+        else
+          let mut skm := skolemMap
+          let mut newSks : List String := []
+          for h in hrLts do
+            let skId <- freshRegion
+            let skName := s!"_hrtb_{skId}"
+            skm := (h, skName) :: skm
+            newSks := skName :: newSks
+          let pRTys <- ps.mapM (fun p => namedRTy fuel' ctx sp (!isSink) isInv retLts true p skm freshMap)
+          let rRTy <- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts false r skm freshMap
+          pure (.fn cap pRTys rRTy none [] newSks)
+      else
+        let pRTys <- ps.mapM (fun p => namedRTy fuel' ctx sp (!isSink) isInv retLts true p skolemMap freshMap)
+        let rRTy <- namedRTy fuel' ctx sp isSink isInv enclosingFnRetLts false r skolemMap freshMap
+        pure (.fn cap pRTys rRTy none [] [])
 
 /-- Collect all `RegionId`s at positive (`pos = true`) polarity in an `RTy`, flipping polarity
     across contravariant `.fn` params (so calling a closure param never pollutes a capturing lambda
@@ -1484,9 +1529,10 @@ private def collectRegionsAtPolarity (fuel : Nat) (file : String) (sp : Span)
   | fuel' + 1 =>
     match rty with
     | .scalar => .ok []
-    | .borrow r inner => do
+    | .borrow r inner | .slice r inner => do
       let rest <- collectRegionsAtPolarity fuel' file sp pos inner
       .ok (if pos then r :: rest else rest)
+    | .strSlice r => .ok (if pos then [r] else [])
     | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e =>
       collectRegionsAtPolarity fuel' file sp pos e
     | .secondaryMap _ v =>
@@ -1504,11 +1550,49 @@ private def collectRegionsAtPolarity (fuel : Nat) (file : String) (sp : Span)
         .ok (acc ++ (<- collectRegionsAtPolarity fuel' file sp pos a))) []
       let capRs := extraCaps.map Prod.snd
       .ok (if pos then lts ++ capRs ++ argRs else argRs)
-    | .fn cap ps r => do
+    | .fn cap ps r _ _ _ => do
       let pRs <- ps.foldlM (fun acc p => do
         .ok (acc ++ (<- collectRegionsAtPolarity fuel' file sp (!pos) p))) []
       let rRs <- collectRegionsAtPolarity fuel' file sp pos r
       .ok (if pos then cap :: (pRs ++ rRs) else (pRs ++ rRs))
+
+/-- Collect all negative or invariant `RegionId`s reachable inside `rty`, including nominal types
+    containing monomorphic channels (used to prevent HRTB skolems from escaping into captured state). -/
+private def collectNegativeAndInvRegions (fuel : Nat) (ctx : OwnCtx) (sp : Span)
+    (pos : Bool) (rty : RTy) : Except OwnershipError (List RegionId) :=
+  match fuel with
+  | 0 => .error { file := ctx.file, span := sp, message := "region-capture collection exceeded maximum type depth" }
+  | fuel' + 1 =>
+    match rty with
+    | .scalar => .ok []
+    | .borrow r inner | .slice r inner => do
+      let rest <- collectNegativeAndInvRegions fuel' ctx sp pos inner
+      .ok (if pos then r :: rest else rest)
+    | .strSlice r => .ok (if pos then [r] else [])
+    | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e =>
+      collectNegativeAndInvRegions fuel' ctx sp pos e
+    | .secondaryMap _ v =>
+      collectNegativeAndInvRegions fuel' ctx sp pos v
+    | .sender e | .receiver e | .reply e | .awaiter e =>
+      collectNegativeAndInvRegions fuel' ctx sp true e
+    | .reqSender q r | .reqReceiver q r => do
+      let rq <- collectNegativeAndInvRegions fuel' ctx sp true q
+      let rr <- collectNegativeAndInvRegions fuel' ctx sp true r
+      .ok (rq ++ rr)
+    | .tuple es =>
+      es.foldlM (fun acc e => do .ok (acc ++ (<- collectNegativeAndInvRegions fuel' ctx sp pos e))) []
+    | .con name lts args extraCaps => do
+      let hasChan <- conContainsMonoChannel ctx sp name
+      let effPos := pos || hasChan
+      let argRs <- args.foldlM (fun acc a => do
+        .ok (acc ++ (<- collectNegativeAndInvRegions fuel' ctx sp effPos a))) []
+      let capRs := extraCaps.map Prod.snd
+      .ok (if effPos then lts ++ capRs ++ argRs else argRs)
+    | .fn cap ps r _ capNeg _ => do
+      let pRs <- ps.foldlM (fun acc p => do
+        .ok (acc ++ (<- collectNegativeAndInvRegions fuel' ctx sp (!pos) p))) []
+      let rRs <- collectNegativeAndInvRegions fuel' ctx sp pos r
+      .ok (if pos then cap :: (pRs ++ rRs) else (capNeg ++ pRs ++ rRs))
 
 /-- Directed structural subtyping constraint `src <: dst` in the region-flow graph.
     Covariant on data & `.fn` returns, contravariant on `.fn` params, invariant on channels. -/
@@ -1518,9 +1602,11 @@ private def addSubFlow (fuel : Nat) (ctx : OwnCtx) (sp : Span) (src dst : RTy) :
   | fuel' + 1 =>
     match src, dst with
     | .scalar, .scalar => pure ()
-    | .borrow r1 i1, .borrow r2 i2 =>
+    | .borrow r1 i1, .borrow r2 i2 | .slice r1 i1, .slice r2 i2 =>
       addEdge r1 r2
       addSubFlow fuel' ctx sp i1 i2
+    | .strSlice r1, .strSlice r2 =>
+      addEdge r1 r2
     | .array e1, .array e2 | .box e1, .box e2 | .arena e1, .arena e2
     | .slotMap e1, .slotMap e2 | .compactSlotMap e1, .compactSlotMap e2 | .gcArena e1, .gcArena e2 =>
       addSubFlow fuel' ctx sp e1 e2
@@ -1558,10 +1644,13 @@ private def addSubFlow (fuel : Nat) (ctx : OwnCtx) (sp : Span) (src dst : RTy) :
           if isInv then addEdge r2 r1
         | none =>
           throw { file := ctx.file, span := sp, message := s!"internal region-flow closure-subset mismatch on `{n1}`" }
-    | .fn cap1 ps1 r1, .fn cap2 ps2 r2 =>
+    | .fn cap1 ps1 r1 _ capNeg1 _, .fn cap2 ps2 r2 _ _ negSks2 =>
       if ps1.length != ps2.length then
         throw { file := ctx.file, span := sp, message := "internal region-flow function arity mismatch" }
       addEdge cap1 cap2
+      if !negSks2.isEmpty then
+        for rNeg in capNeg1 do
+          addSink { region := rNeg, allowedLts := [], forbiddenLts := negSks2, onlyForbid := true, isFnCap := false, span := sp }
       for (p1, p2) in ps1.zip ps2 do
         addSubFlow fuel' ctx sp p2 p1
       addSubFlow fuel' ctx sp r1 r2
@@ -1591,6 +1680,16 @@ private def instFieldRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
         | some (_, r0) => pure r0
         | none => freshRegion
       pure (.borrow r (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps inner))
+    | .slice lt elem =>
+      let r <- match ltMap.find? (fun (k, _) => k == lt) with
+        | some (_, r0) => pure r0
+        | none => freshRegion
+      pure (.slice r (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps elem))
+    | .strSlice lt =>
+      let r <- match ltMap.find? (fun (k, _) => k == lt) with
+        | some (_, r0) => pure r0
+        | none => freshRegion
+      pure (.strSlice r)
     | .array e => pure (.array (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps e))
     | .box e => pure (.box (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps e))
     | .arena e => pure (.arena (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps e))
@@ -1612,15 +1711,16 @@ private def instFieldRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
                          (<- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps r))
     | .tuple es =>
       pure (.tuple (<- es.mapM (instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps)))
-    | .fn ps r =>
-      let ltsInFn <- liftRegion (extractBorrowLifetimesRawChecked 256 ctx.file sp (.fn ps r))
+    | .fn ps r hrLts =>
+      let ltsInFn <- liftRegion (extractBorrowLifetimesRawChecked 256 ctx.file sp (.fn ps r hrLts))
       let idxs := normalizeNatSet (ltsInFn.filterMap (fun lt => formalLts.findIdx? (· == lt)))
       let cap <- match extraCaps.find? (fun (k, _) => k == idxs) with
         | some (_, c) => pure c
         | none => freshRegion
       let pRTys <- ps.mapM (instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps)
       let rRTy <- instFieldRTy fuel' ctx sp formalLts ltMap tvMap extraCaps r
-      pure (.fn cap pRTys rRTy)
+      let hrSpec? := if hrLts.isEmpty then none else some (hrLts, ps, r, [])
+      pure (.fn cap pRTys rRTy hrSpec?)
     | .con subName subLts subArgs =>
       let rLts <- subLts.mapM fun slt =>
         match ltMap.find? (fun (k, _) => k == slt) with
@@ -1649,8 +1749,29 @@ private structure CallInstLocal where
     `.derivedCompareRef`) into an `RTy` with fresh local `ltMap` and `tvMap`, routing monomorphic
     input closure/tvar captures to output closures whenever `L_pos(F_in) ⊆ L_all(F_out)`. -/
 private def instCallRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (rawTy : InferTy) : RegionM RTy := do
-  let rec go (f : Nat) (isOut : Bool) (t : InferTy) (loc : CallInstLocal) :
+  let rec go (f : Nat) (isOut : Bool) (isInv : Bool) (skDepth : Nat) (skMap : List (String × String × Nat)) (t : InferTy) (loc : CallInstLocal) :
       RegionM (RTy × CallInstLocal) := do
+    let allSks := skMap.map (fun (_, sk, _) => sk)
+    let resolveCallLt (flt : String) (effInv : Bool) (curLoc : CallInstLocal) : RegionM (RegionId × CallInstLocal) := do
+      match skMap.find? (fun (k, _, _) => k == flt) with
+      | some (_, sk, d) =>
+        let r <- freshRegion
+        if isOut || effInv then
+          addSource r sk
+        if !isOut || effInv then
+          let forbid := skMap.filterMap (fun (_, sk', d') => if d' >= d && sk' != sk then some sk' else none)
+          addSink { region := r, allowedLts := [], forbiddenLts := forbid, onlyForbid := true, isFnCap := false, span := sp }
+        pure (r, curLoc)
+      | none =>
+        let (r, nextLoc) <-
+          match curLoc.ltMap.find? (fun (k, _) => k == flt) with
+          | some (_, existing) => pure (existing, curLoc)
+          | none =>
+            let fr <- freshRegion
+            pure (fr, { curLoc with ltMap := (flt, fr) :: curLoc.ltMap })
+        if (!isOut || effInv) && !allSks.isEmpty then
+          addSink { region := r, allowedLts := [], forbiddenLts := allSks, onlyForbid := true, isFnCap := false, span := sp }
+        pure (r, nextLoc)
     match f with
     | 0 => throw { file := ctx.file, span := sp, message := "region-flow call instantiation exceeded maximum type depth" }
     | f' + 1 =>
@@ -1665,74 +1786,81 @@ private def instCallRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (rawTy : InferTy
           | none =>
             let fresh <- freshRTy 256 ctx sp (.tVar id)
             pure (fresh, { loc with tvMap := (id, fresh) :: loc.tvMap })
-        if !isOut then
+        if !isOut || isInv then
           let posRs <- liftRegion (collectRegionsAtPolarity 256 ctx.file sp true rty)
-          let extraIn := posRs.map (fun r => (r, ([] : List String)))
-          pure (rty, { loc1 with inCaps := extraIn ++ loc1.inCaps })
+          if !allSks.isEmpty then
+            for rPos in posRs do
+              addSink { region := rPos, allowedLts := [], forbiddenLts := allSks, onlyForbid := true, isFnCap := false, span := sp }
+          if !isOut then
+            let extraIn := posRs.map (fun r => (r, ([] : List String)))
+            pure (rty, { loc1 with inCaps := extraIn ++ loc1.inCaps })
+          else
+            pure (rty, loc1)
         else
           pure (rty, loc1)
       | .borrow flt inner =>
-        let (r, loc1) <-
-          match loc.ltMap.find? (fun (k, _) => k == flt) with
-          | some (_, existing) => pure (existing, loc)
-          | none =>
-            let fr <- freshRegion
-            pure (fr, { loc with ltMap := (flt, fr) :: loc.ltMap })
-        let (iRTy, loc2) <- go f' isOut inner loc1
+        let (r, loc1) <- resolveCallLt flt isInv loc
+        let (iRTy, loc2) <- go f' isOut isInv skDepth skMap inner loc1
         pure (.borrow r iRTy, loc2)
+      | .slice flt elem =>
+        let (r, loc1) <- resolveCallLt flt isInv loc
+        let (eRTy, loc2) <- go f' isOut isInv skDepth skMap elem loc1
+        pure (.slice r eRTy, loc2)
+      | .strSlice flt =>
+        let (r, loc1) <- resolveCallLt flt isInv loc
+        pure (.strSlice r, loc1)
       | .array e =>
-        let (er, l1) <- go f' isOut e loc; pure (.array er, l1)
+        let (er, l1) <- go f' isOut isInv skDepth skMap e loc; pure (.array er, l1)
       | .box e =>
-        let (er, l1) <- go f' isOut e loc; pure (.box er, l1)
+        let (er, l1) <- go f' isOut isInv skDepth skMap e loc; pure (.box er, l1)
       | .arena e =>
-        let (er, l1) <- go f' isOut e loc; pure (.arena er, l1)
+        let (er, l1) <- go f' isOut isInv skDepth skMap e loc; pure (.arena er, l1)
       | .slotMap e =>
-        let (er, l1) <- go f' isOut e loc; pure (.slotMap er, l1)
+        let (er, l1) <- go f' isOut isInv skDepth skMap e loc; pure (.slotMap er, l1)
       | .compactSlotMap e =>
-        let (er, l1) <- go f' isOut e loc; pure (.compactSlotMap er, l1)
+        let (er, l1) <- go f' isOut isInv skDepth skMap e loc; pure (.compactSlotMap er, l1)
       | .secondaryMap k v =>
-        let (kr, l1) <- go f' isOut k loc
-        let (vr, l2) <- go f' isOut v l1
+        let (kr, l1) <- go f' isOut isInv skDepth skMap k loc
+        let (vr, l2) <- go f' isOut isInv skDepth skMap v l1
         pure (.secondaryMap kr vr, l2)
       | .gcArena e =>
-        let (er, l1) <- go f' isOut e loc; pure (.gcArena er, l1)
+        let (er, l1) <- go f' isOut isInv skDepth skMap e loc; pure (.gcArena er, l1)
       | .sender e =>
-        let (er, l1) <- go f' isOut e loc; pure (.sender er, l1)
+        let (er, l1) <- go f' isOut true skDepth skMap e loc; pure (.sender er, l1)
       | .receiver e =>
-        let (er, l1) <- go f' isOut e loc; pure (.receiver er, l1)
+        let (er, l1) <- go f' isOut true skDepth skMap e loc; pure (.receiver er, l1)
       | .reply e =>
-        let (er, l1) <- go f' isOut e loc; pure (.reply er, l1)
+        let (er, l1) <- go f' isOut true skDepth skMap e loc; pure (.reply er, l1)
       | .awaiter e =>
-        let (er, l1) <- go f' isOut e loc; pure (.awaiter er, l1)
+        let (er, l1) <- go f' isOut true skDepth skMap e loc; pure (.awaiter er, l1)
       | .reqSender q r =>
-        let (qr, l1) <- go f' isOut q loc
-        let (rr, l2) <- go f' isOut r l1
+        let (qr, l1) <- go f' isOut true skDepth skMap q loc
+        let (rr, l2) <- go f' isOut true skDepth skMap r l1
         pure (.reqSender qr rr, l2)
       | .reqReceiver q r =>
-        let (qr, l1) <- go f' isOut q loc
-        let (rr, l2) <- go f' isOut r l1
+        let (qr, l1) <- go f' isOut true skDepth skMap q loc
+        let (rr, l2) <- go f' isOut true skDepth skMap r l1
         pure (.reqReceiver qr rr, l2)
       | .tuple es =>
         let mut cur := loc
         let mut out : List RTy := []
         for e in es do
-          let (er, l1) <- go f' isOut e cur
+          let (er, l1) <- go f' isOut isInv skDepth skMap e cur
           cur := l1
           out := out ++ [er]
         pure (.tuple out, cur)
       | .con name flts fargs =>
+        let hasChan <- liftRegion (conContainsMonoChannel ctx sp name)
+        let effInv := isInv || hasChan
         let mut cur := loc
         let mut rLts : List RegionId := []
         for flt in flts do
-          match cur.ltMap.find? (fun (k, _) => k == flt) with
-          | some (_, existing) => rLts := rLts ++ [existing]
-          | none =>
-            let fr <- freshRegion
-            cur := { cur with ltMap := (flt, fr) :: cur.ltMap }
-            rLts := rLts ++ [fr]
+          let (fr, l1) <- resolveCallLt flt effInv cur
+          cur := l1
+          rLts := rLts ++ [fr]
         let mut argRTys : List RTy := []
         for fa in fargs do
-          let (ar, l1) <- go f' isOut fa cur
+          let (ar, l1) <- go f' isOut effInv skDepth skMap fa cur
           cur := l1
           argRTys := argRTys ++ [ar]
         let subsets <- liftRegion (monoFnLifetimeSubsets 128 ctx sp [] name)
@@ -1751,43 +1879,58 @@ private def instCallRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span) (rawTy : InferTy
             cur := { cur with outCaps := (capR, subLts) :: cur.outCaps }
           extraCaps := extraCaps ++ [(idxs, capR)]
         pure (.con name rLts argRTys extraCaps, cur)
-      | .fn ps r =>
+      | .fn ps r hrLts =>
         let cap <- freshRegion
         let mut cur := loc
-        let allLts <- liftRegion (extractBorrowLifetimesRawChecked 256 ctx.file sp (.fn ps r))
+        let allLts <- liftRegion (extractBorrowLifetimesRawChecked 256 ctx.file sp (.fn ps r hrLts))
         if !isOut then
           cur := { cur with inCaps := (cap, allLts) :: cur.inCaps }
+          if !allSks.isEmpty then
+            let forbidCap := skMap.filterMap (fun (orig, sk, _) => if allLts.contains orig then none else some sk)
+            if !forbidCap.isEmpty then
+              addSink { region := cap, allowedLts := [], forbiddenLts := forbidCap, onlyForbid := true, isFnCap := false, span := sp }
         else
           cur := { cur with outCaps := (cap, allLts) :: cur.outCaps }
+        let mut skMap' := skMap
+        let mut nextDepth := skDepth
+        let mut newNegSks : List String := []
+        if !isOut && !hrLts.isEmpty then
+          nextDepth := skDepth + 1
+          for h in hrLts do
+            let skId <- freshRegion
+            let skName := s!"_hrtb_{skId}"
+            skMap' := (h, skName, nextDepth) :: skMap'
+            newNegSks := skName :: newNegSks
         let mut pRTys : List RTy := []
         for p in ps do
-          let (pr, l1) <- go f' (!isOut) p cur
+          let (pr, l1) <- go f' (!isOut) isInv nextDepth skMap' p cur
           cur := l1
           pRTys := pRTys ++ [pr]
-        let (rRTy, curEnd) <- go f' isOut r cur
+        let (rRTy, curEnd) <- go f' isOut isInv nextDepth skMap' r cur
         if isOut then
           -- A returned closure may already capture any lifetime declared in its own signature!
           for flt in allLts do
             if let some (_, rLt) := curEnd.ltMap.find? (fun (k, _) => k == flt) then
               addEdge rLt cap
-        pure (.fn cap pRTys rRTy, curEnd)
+        let hrSpec? := if isOut && !hrLts.isEmpty then some (hrLts, ps, r, []) else none
+        pure (.fn cap pRTys rRTy hrSpec? [] newNegSks, curEnd)
   match rawTy with
-  | .fn paramTys retTy =>
+  | .fn paramTys retTy _ =>
     let topCap <- freshRegion
     let mut cur : CallInstLocal := {}
     let mut pRTys : List RTy := []
     for p in paramTys do
-      let (pr, l1) <- go fuel false p cur
+      let (pr, l1) <- go fuel false false 0 [] p cur
       cur := l1
       pRTys := pRTys ++ [pr]
-    let (rRTy, curEnd) <- go fuel true retTy cur
+    let (rRTy, curEnd) <- go fuel true false 0 [] retTy cur
     for (cIn, lIn) in curEnd.inCaps do
       for (cOut, lOut) in curEnd.outCaps do
         if lIn.all (fun lt => lOut.contains lt) then
           addEdge cIn cOut
-    pure (.fn topCap pRTys rRTy)
+    pure (.fn topCap pRTys rRTy none)
   | other =>
-    let (rty, _) <- go fuel true other {}
+    let (rty, _) <- go fuel true false 0 [] other {}
     pure rty
 
 private def peelRTyBorrows (fuel : Nat) (rty : RTy) : Option RegionId × RTy :=
@@ -2076,6 +2219,7 @@ private def evalRTy (fuel : Nat) (ctx : OwnCtx) (env : List (String × RTy))
       let cap <- freshRegion
       let freeOuter <- liftRegion (collectUsedVarsChecked 1024 ctx.file lamSp paramNames body)
       let mut seenFree : List String := []
+      let mut capNeg : List RegionId := []
       for vname in freeOuter do
         if !seenFree.contains vname then
           seenFree := vname :: seenFree
@@ -2083,7 +2227,9 @@ private def evalRTy (fuel : Nat) (ctx : OwnCtx) (env : List (String × RTy))
             let posRs <- liftRegion (collectRegionsAtPolarity 256 ctx.file lamSp true vRTy)
             for r in posRs do
               addEdge r cap
-      pure (.fn cap pRTys bodyRTy)
+            let negRs <- liftRegion (collectNegativeAndInvRegions 256 ctx lamSp false vRTy)
+            capNeg := negRs ++ capNeg
+      pure (.fn cap pRTys bodyRTy none capNeg [])
     | .letIn binds body _ letSp =>
       let mut curEnv := env
       for b in binds do
@@ -2123,12 +2269,28 @@ private def evalRTy (fuel : Nat) (ctx : OwnCtx) (env : List (String × RTy))
       let argRTys <- args.mapM (evalRTy fuel' ctx env)
       let (_, unwrappedCal) := peelRTyBorrows 64 calRTy
       match unwrappedCal with
-      | .fn _ paramRTys calRetRTy =>
-        if paramRTys.length != argRTys.length then
-          throw { file := ctx.file, span := callSp, message := "internal region-flow call arity mismatch" }
-        for (aRTy, pRTy) in argRTys.zip paramRTys do
-          addSubFlow 256 ctx callSp aRTy pRTy
-        pure calRetRTy
+      | .fn _ paramRTys calRetRTy hrSpec? _ _ =>
+        match hrSpec? with
+        | some (hrLts, rawPs, rawRet, skm) =>
+          if rawPs.length != argRTys.length then
+            throw { file := ctx.file, span := callSp, message := "internal region-flow call arity mismatch" }
+          -- Per-call-site fresh instantiation of higher-ranked lifetimes `hrLts`!
+          let mut fm : List (String × RegionId) := []
+          for h in hrLts do
+            let rh <- freshRegion
+            fm := (h, rh) :: fm
+          let retLts <- liftRegion (extractBorrowLifetimesChecked 256 ctx.file callSp ctx.subst rawRet)
+          let callParamRTys <- rawPs.mapM (fun p => namedRTy 256 ctx callSp true false retLts true p skm fm)
+          let callRetRTy <- namedRTy 256 ctx callSp false false [] false rawRet skm fm
+          for (aRTy, pRTy) in argRTys.zip callParamRTys do
+            addSubFlow 256 ctx callSp aRTy pRTy
+          pure callRetRTy
+        | none =>
+          if paramRTys.length != argRTys.length then
+            throw { file := ctx.file, span := callSp, message := "internal region-flow call arity mismatch" }
+          for (aRTy, pRTy) in argRTys.zip paramRTys do
+            addSubFlow 256 ctx callSp aRTy pRTy
+          pure calRetRTy
       | _ => throw { file := ctx.file, span := callSp, message := "internal region-flow call target is not a function" }
 
 /-- Total, `O(|sources| * (V + E))` BFS verifying that no seeded source lifetime reaches any sink
@@ -2158,10 +2320,16 @@ private def checkRegionReachability (file fnName : String) (sp : Span) (st : Reg
       let vis0 := (Array.replicate n false).set! srcR true
       let vis <- bfs (n + st.edges.length + 1) [srcR] vis0
       for sink in st.sinks do
-        if sink.region < n && vis.getD sink.region false && !sink.allowedLts.contains srcLt then
+        let allowedByOuter := sink.allowOuterNonHrtb && !srcLt.startsWith "_hrtb_"
+        let violatesForbid := sink.forbiddenLts.contains srcLt
+        let violatesAllow := !sink.onlyForbid && !sink.allowedLts.contains srcLt && !allowedByOuter
+        if sink.region < n && vis.getD sink.region false && (violatesForbid || violatesAllow) then
           if sink.isFnCap then
             throw { file := file, span := sink.span
                   , message := s!"returned closure captures borrow lifetime `'{srcLt}` not declared in return function type of `{fnName}`" }
+          else if srcLt.startsWith "_hrtb_" then
+            throw { file := file, span := sink.span
+                  , message := s!"higher-ranked lifetime escapes callback or violates `forall` lifetime contract in `{fnName}`" }
           else
             throw { file := file, span := sink.span
                   , message := s!"returned borrow lifetime `'{srcLt}` does not match declared return lifetime position in `{fnName}`" }

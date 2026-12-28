@@ -54,8 +54,9 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .vecScale _ | .vecDot _ | .vecLength _ | .vec3Cross
   | .byteAdd | .byteSub
   | .intQuot | .intRem
-  | .stringByteAt
-  | .arrayGet | .arraySet | .arraySwap
+  | .stringByteAt | .stringSlice | .strSliceByteAt | .strSliceSub
+  | .arrayGet | .arraySet | .arraySwap | .arrayReplicate | .arraySlice
+  | .sliceGet | .sliceSub
   | .arenaGet | .secMapSet | .gcArenaGet | .gcArenaSet | .gcArenaCompact => true
   | .intConst _ _
   | .intWrapAdd _ | .intWrapSub _ | .intWrapMul _
@@ -71,7 +72,10 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .charFromInt | .charToInt | .charCompare
   | .intCompare | .boolCompare | .unitCompare
   | .stringLength | .stringAppend | .stringFromInt | .stringCompare | .stringFromUtf8
-  | .arrayLength | .arrayPush | .arrayAppend
+  | .stringAsSlice | .stringTrySlice
+  | .strSliceLen | .strSliceTrySub | .strSliceToString | .strSliceTrim | .strSliceSplit | .strSliceCompare
+  | .arrayLength | .arrayPush | .arrayAppend | .arrayAsSlice | .arrayTrySlice
+  | .sliceLen | .sliceTryGet | .sliceTrySub | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex
   | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
@@ -100,8 +104,9 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .floatMathUn _ _
   | .vecLength _
   | .byteFromInt | .byteToInt | .charFromInt | .charToInt
-  | .stringLength | .stringFromInt | .stringFromUtf8
-  | .arrayLength
+  | .stringLength | .stringFromInt | .stringFromUtf8 | .stringAsSlice
+  | .strSliceLen | .strSliceToString | .strSliceTrim
+  | .arrayLength | .arrayAsSlice | .sliceLen | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaLen | .arenaIdIndex
   | .slotMapNew | .slotMapLen | .compactSlotMapNew | .compactSlotMapLen | .secMapNew | .secMapClear | .secMapLen
@@ -126,7 +131,9 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .byteAdd | .byteSub | .byteCompare | .charCompare
   | .intQuot | .intRem | .intCompare | .boolCompare | .unitCompare
   | .stringAppend | .stringCompare | .stringByteAt
-  | .arrayGet | .arrayPush | .arrayAppend
+  | .strSliceByteAt | .strSliceSplit | .strSliceCompare
+  | .arrayGet | .arrayPush | .arrayAppend | .arrayReplicate
+  | .sliceGet | .sliceTryGet
   | .arenaAlloc | .arenaGet | .arenaTryGet
   | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotIdCompare
   | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapRemove | .compactSlotIdCompare
@@ -136,7 +143,9 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .consolePrint | .consolePrintInt | .fileWrite
   | .chanSend | .oneshotSend | .reqChanCall => 2
   | .vecNew dim => dim
-  | .arraySet | .arraySwap | .slotMapDrain | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
+  | .arraySet | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
+  | .stringSlice | .stringTrySlice | .strSliceSub | .strSliceTrySub
+  | .slotMapDrain | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
   | .gcArenaCompact => 4
 
 def intWidthPrefix : IntWidth -> String
@@ -248,12 +257,33 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .stringFromInt => "String.fromInt"
   | .stringCompare => "String.compare"
   | .stringFromUtf8 => "String.fromUtf8"
+  | .stringAsSlice => "String.asSlice"
+  | .stringSlice => "String.slice"
+  | .stringTrySlice => "String.trySlice"
+  | .strSliceLen => "StrSlice.len"
+  | .strSliceByteAt => "StrSlice.byteAt"
+  | .strSliceSub => "StrSlice.sub"
+  | .strSliceTrySub => "StrSlice.trySub"
+  | .strSliceToString => "StrSlice.toString"
+  | .strSliceTrim => "StrSlice.trim"
+  | .strSliceSplit => "StrSlice.split"
+  | .strSliceCompare => "StrSlice.compare"
   | .arrayLength => "Array.length"
   | .arrayGet => "Array.get"
   | .arraySet => "Array.set"
   | .arrayPush => "Array.push"
   | .arraySwap => "Array.swap"
   | .arrayAppend => "Array.append"
+  | .arrayReplicate => "Array.replicate"
+  | .arrayAsSlice => "Array.asSlice"
+  | .arraySlice => "Array.slice"
+  | .arrayTrySlice => "Array.trySlice"
+  | .sliceLen => "Slice.len"
+  | .sliceGet => "Slice.get"
+  | .sliceTryGet => "Slice.tryGet"
+  | .sliceSub => "Slice.sub"
+  | .sliceTrySub => "Slice.trySub"
+  | .sliceToArray => "Slice.toArray"
   | .boxNew => "Box.new"
   | .boxUnbox => "Box.unbox"
   | .boxGet => "Box.get"
@@ -347,7 +377,8 @@ def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
     | .console => .ok (.adt "Console" [])
     | .file => .ok (.adt "File" [])
     | .scope => .ok (.adt "Scope" [])
-    | .array e => do .ok (.array (<- inferTyToHol fuel' s e))
+    | .array e | .slice _ e => do .ok (.array (<- inferTyToHol fuel' s e))
+    | .strSlice _ => .ok .string
     | .box e => inferTyToHol fuel' s e -- Box is pure heap layout indirection; transparent in HOL!
     | .arena e => do .ok (.arena (<- inferTyToHol fuel' s e))
     | .arenaId e => do .ok (.adt "ArenaId" [<- inferTyToHol fuel' s e])
@@ -371,7 +402,7 @@ def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
     | .con name _ args => do
       let hargs <- args.mapM (inferTyToHol fuel' s)
       .ok (.adt (stripCanonPrefix name) hargs)
-    | .fn ps ret => do
+    | .fn ps ret _ => do
       let r <- inferTyToHol fuel' s ret
       let hps <- ps.mapM (inferTyToHol fuel' s)
       .ok (hps.foldr (fun p acc => .arrow p acc) r)
@@ -878,16 +909,18 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
           | .byteToInt, [a] => .ok (.byteToInt a)
           | .byteAdd, [a, b] => .ok (.app (.app (.const "Byte.add" (.arrow .byte (.arrow .byte .byte))) a) b)
           | .byteSub, [a, b] => .ok (.app (.app (.const "Byte.sub" (.arrow .byte (.arrow .byte .byte))) a) b)
-          | .stringLength, [a] => .ok (.strLen a)
-          | .stringByteAt, [a, b] => .ok (.app (.app (.const "String.byteAt" (.arrow .string (.arrow .int .byte))) a) b)
-          | .arrayLength, [a] =>
+          | .stringLength, [a] | .strSliceLen, [a] => .ok (.strLen a)
+          | .stringByteAt, [a, b] | .strSliceByteAt, [a, b] => .ok (.app (.app (.const "String.byteAt" (.arrow .string (.arrow .int .byte))) a) b)
+          | .stringAsSlice, [x] | .strSliceToString, [x]
+          | .arrayAsSlice, [x] | .sliceToArray, [x] => .ok x
+          | .arrayLength, [a] | .sliceLen, [a] =>
             match holTermTy? 1024 a with
             | some (.array e) => .ok (.arrLen e a)
-            | _ => .error "HOL export: `Array.length` argument must have Array type"
-          | .arrayGet, [a, i] =>
+            | _ => .error "HOL export: `Array.length`/`Slice.len` argument must have Array/Slice type"
+          | .arrayGet, [a, i] | .sliceGet, [a, i] =>
             match holTermTy? 1024 a with
             | some (.array e) => .ok (.app (.app (.const "Array.get" (.arrow (.array e) (.arrow .int e))) a) i)
-            | _ => .error "HOL export: `Array.get` argument must have Array type"
+            | _ => .error "HOL export: `Array.get`/`Slice.get` argument must have Array/Slice type"
           | .boxNew, [x] | .boxUnbox, [x] | .boxGet, [x] => .ok x
           | .arenaLen, [a] =>
             match holTermTy? 1024 a with
@@ -1371,8 +1404,30 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
                 .ok [mk "handle_valid" sp
                   (.app (.app (.const "GcArena.rootsValid" (.arrow (.adt "GcArena" [ety]) (.arrow (.array (.adt "GcId" [ety])) .bool))) arn) rootsH)]
               | _ => .error "HOL VC generation: `GcArena.compact` argument must have GcArena type"
-            | .stringByteAt, [str, idx] =>
+            | .stringByteAt, [str, idx] | .strSliceByteAt, [str, idx] =>
               .ok [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.strLen str)))]
+            | .stringSlice, [str, s, e] | .strSliceSub, [str, s, e] =>
+              let isBnd (off : HolTerm) : HolTerm :=
+                .app (.app (.const "String.isBoundary" (.arrow .string (.arrow .int .bool))) str) off
+              .ok [mk "slice_bounds" sp
+                (.and (.le (.intLit 0) s)
+                  (.and (.le s e)
+                    (.and (.le e (.strLen str))
+                      (.and (isBnd s) (isBnd e)))))]
+            | .sliceGet, [sl, idx] =>
+              match holTermTy? 1024 sl with
+              | some (.array ety) =>
+                .ok [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.arrLen ety sl)))]
+              | _ => .error "HOL VC generation: `Slice.get` argument must have Slice type"
+            | .arraySlice, [arr, s, e] | .sliceSub, [arr, s, e] =>
+              match holTermTy? 1024 arr with
+              | some (.array ety) =>
+                .ok [mk "slice_bounds" sp
+                  (.and (.le (.intLit 0) s)
+                    (.and (.le s e) (.le e (.arrLen ety arr))))]
+              | _ => .error "HOL VC generation: `Array.slice`/`Slice.sub` argument must have Array/Slice type"
+            | .arrayReplicate, [n, _] =>
+              .ok [mk "index_bounds" sp (.le (.intLit 0) n)]
             | op', _ =>
               if op'.canTrap then
                 .error s!"HOL VC generation: unhandled trapping builtin `{repr op'}`"

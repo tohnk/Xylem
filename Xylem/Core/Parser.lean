@@ -181,21 +181,43 @@ mutual
           let endSp := match args.getLast? with | some a => a.span | none => startSp
           .ok (.con name ltsAcc.reverse args (Span.merge startSp endSp), st)
 
+  private def parseForallLts (fuel : Nat) (startSp : Span) (ltsAcc : List String) (st : PState) :
+      PResult TyExpr :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      match st.peek.kind with
+      | .lifetime lt =>
+        parseForallLts fuel' startSp (lt :: ltsAcc) { st with pos := st.pos + 1 }
+      | .dot =>
+        if ltsAcc.isEmpty then
+          .error { span := st.peek.span, message := "expected at least one lifetime parameter after `forall` (e.g. `forall 'a. ...`)" }
+        else
+          match parseTyExpr fuel' { st with pos := st.pos + 1 } with
+          | .error e => .error e
+          | .ok (body, st2) =>
+            .ok (.forallLt ltsAcc.reverse body (Span.merge startSp body.span), st2)
+      | k =>
+        .error { span := st.peek.span, message := s!"expected lifetime `'a` or `.` in `forall` type, got {k.describe}" }
+
   private def parseTyExpr (fuel : Nat) (st : PState) : PResult TyExpr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
-      match parseTyApp fuel' st with
-      | .error e => .error e
-      | .ok (lhs, st1) =>
-        if st1.peek.kind == TokKind.arrow then
-          let st2 := { st1 with pos := st1.pos + 1 }
-          match parseTyExpr fuel' st2 with
-          | .error e => .error e
-          | .ok (rhs, st3) =>
-            .ok (.arrow lhs rhs (Span.merge lhs.span rhs.span), st3)
-        else
-          .ok (lhs, st1)
+      if st.peek.kind == TokKind.kwForall then
+        parseForallLts fuel' st.peek.span [] { st with pos := st.pos + 1 }
+      else
+        match parseTyApp fuel' st with
+        | .error e => .error e
+        | .ok (lhs, st1) =>
+          if st1.peek.kind == TokKind.arrow then
+            let st2 := { st1 with pos := st1.pos + 1 }
+            match parseTyExpr fuel' st2 with
+            | .error e => .error e
+            | .ok (rhs, st3) =>
+              .ok (.arrow lhs rhs (Span.merge lhs.span rhs.span), st3)
+          else
+            .ok (lhs, st1)
 end
 
 private def canStartPatAtom (k : TokKind) : Bool :=

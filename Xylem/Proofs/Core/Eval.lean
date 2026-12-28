@@ -370,7 +370,10 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     (h : evalPrimCall prog step1 op argVals retTy = res) :
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
-  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | compactSlotMapGet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | compactSlotMapGet | compactSlotMapRemove
+  | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn
+  | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub
+  | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
     unfold evalPrimCall at h ⊢
     exact h
   | slotMapDrain =>
@@ -728,7 +731,7 @@ def stripBorrows : Ty -> Ty
   | .borrow inner => stripBorrows_idem inner
   | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
   | .bool | .char | .string | .unit | .console | .file
-  | .array _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+  | .array _ | .slice _ | .strSlice | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
   | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
   | .tuple _ | .adt _ | .record _ | .fn _ _ => rfl
 
@@ -756,6 +759,10 @@ mutual
     | array (es : List Val) (elem : Ty) :
         (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
         ValHasTyCore prog (.array es) (.array elem)
+    | slice (es : List Val) (elem : Ty) :
+        (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
+        ValHasTyCore prog (.slice es) (.slice elem)
+    | strSlice (s : String) : ValHasTyCore prog (.strSlice s) .strSlice
     | box (v : Val) (elem : Ty) :
         ValHasTyCore prog v (stripBorrows elem) ->
         ValHasTyCore prog (.box v) (.box elem)
@@ -1426,6 +1433,13 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
     (∃ e, stripBorrows argTy = .array e ∧ stripBorrows e = .byte) ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [.int] ∧ AdtHasCtor prog mn 1 [.string]
   | .arrayLength => (∃ e, stripBorrows argTy = .array e) ∧ stripBorrows resTy = .int
+  | .arrayAsSlice => ∃ e, stripBorrows argTy = .array e ∧ stripBorrows resTy = .slice e
+  | .sliceLen => (∃ e, stripBorrows argTy = .slice e) ∧ stripBorrows resTy = .int
+  | .sliceToArray => ∃ e, stripBorrows argTy = .slice e ∧ stripBorrows resTy = .array e
+  | .stringAsSlice => stripBorrows argTy = .string ∧ stripBorrows resTy = .strSlice
+  | .strSliceLen => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .int
+  | .strSliceToString => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .string
+  | .strSliceTrim => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .strSlice
   | .boxNew => ∃ e, stripBorrows argTy = stripBorrows e ∧ stripBorrows resTy = .box e
   | .boxUnbox | .boxGet => ∃ e, stripBorrows argTy = .box e ∧ stripBorrows resTy = stripBorrows e
   | .arenaNew => ∃ e, stripBorrows resTy = .arena e
@@ -1772,6 +1786,34 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | arrayLength =>
     rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
     | array es _ _ => exact resultHasTy_liftCheckedI64 hR
+  | arrayAsSlice =>
+    rcases hOp with ⟨e, hA, hR⟩; rw [hA] at hv; cases hv with
+    | array es _ hElems =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .slice es e hElems
+  | sliceLen =>
+    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | slice es _ _ => exact resultHasTy_liftCheckedI64 hR
+  | sliceToArray =>
+    rcases hOp with ⟨e, hA, hR⟩; rw [hA] at hv; cases hv with
+    | slice es _ hElems =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .array es e hElems
+  | stringAsSlice =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | string s =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .strSlice s
+  | strSliceLen =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | strSlice s => exact resultHasTy_liftCheckedI64 hR
+  | strSliceToString =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | strSlice s =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string s
+  | strSliceTrim =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | strSlice s =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .strSlice _
   | boxNew =>
     rcases hOp with ⟨e, hA, hR⟩; rw [hA] at hv
     simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
@@ -1938,6 +1980,19 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
   | .arrayAppend =>
     ∃ e1 e2 e3, stripBorrows lhsTy = .array e1 ∧ stripBorrows rhsTy = .array e2 ∧
       stripBorrows resTy = .array e3 ∧ stripBorrows e1 = stripBorrows e3 ∧ stripBorrows e2 = stripBorrows e3
+  | .arrayReplicate =>
+    ∃ e, stripBorrows lhsTy = .int ∧ stripBorrows rhsTy = stripBorrows e ∧ stripBorrows resTy = .array e
+  | .sliceGet =>
+    ∃ e, stripBorrows lhsTy = .slice e ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = stripBorrows e
+  | .strSliceByteAt =>
+    stripBorrows lhsTy = .strSlice ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = .byte
+  | .strSliceSplit =>
+    stripBorrows lhsTy = .strSlice ∧ stripBorrows rhsTy = .char ∧ stripBorrows resTy = .array .strSlice
+  | .eqStrSlice | .neqStrSlice =>
+    stripBorrows lhsTy = .strSlice ∧ stripBorrows rhsTy = .strSlice ∧ stripBorrows resTy = .bool
+  | .strSliceCompare =>
+    stripBorrows lhsTy = .strSlice ∧ stripBorrows rhsTy = .strSlice ∧
+    stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
   | .arenaAlloc =>
     ∃ e, stripBorrows lhsTy = .arena e ∧ stripBorrows rhsTy = stripBorrows e ∧
       stripBorrows resTy = .tuple [.arena e, .arenaId e]
@@ -2384,6 +2439,79 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
         rcases List.mem_append.mp hv with hm | hm
         · rw [← he1]; exact hElems1 v hm
         · rw [← he2]; exact hElems2 v hm
+  | arrayReplicate =>
+    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | int n _ =>
+      simp only [evalBinary]; split
+      · trivial
+      · simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        apply ValHasTyCore.array
+        intro v hv
+        rw [List.mem_replicate.mp hv |>.2]; exact hR
+  | sliceGet =>
+    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | slice es _ hElems =>
+      cases hR with
+      | int idx _ =>
+        simp only [evalBinary]; split
+        · trivial
+        · cases hget : es[idx.toNat]? with
+          | none => trivial
+          | some v =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+            exact hElems v (List.mem_of_getElem? hget)
+  | strSliceByteAt =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary]; split
+    · trivial
+    · split
+      · rename_i b _
+        simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        have hLt : b.toNat < 256 := UInt8.toNat_lt b
+        exact .byte b.toNat (by omega)
+      · trivial
+  | strSliceSplit =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | strSlice s =>
+      cases hR with
+      | char delim =>
+        simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        apply ValHasTyCore.array
+        have hGo : ∀ fuel pos segStart acc,
+            (∀ v ∈ acc, ValHasTyCore prog v (stripBorrows .strSlice)) ->
+            ∀ v ∈ evalStrSliceSplitLoop s.toUTF8 (String.singleton delim).toUTF8 fuel pos segStart acc,
+              ValHasTyCore prog v (stripBorrows .strSlice) := by
+          intro fuel
+          induction fuel with
+          | zero => intro _ _ acc hAcc v hv; exact hAcc v hv
+          | succ fuel' ih =>
+            intro pos segStart acc hAcc v hv
+            unfold evalStrSliceSplitLoop at hv
+            dsimp only at hv
+            split at hv
+            · rcases List.mem_append.mp hv with hm | hm
+              · exact hAcc v hm
+              · simp only [List.mem_singleton] at hm; subst hm; exact .strSlice _
+            · split at hv
+              · exact ih _ _ _ (fun w hw => by
+                  rcases List.mem_append.mp hw with hm | hm
+                  · exact hAcc w hm
+                  · simp only [List.mem_singleton] at hm; subst hm; exact .strSlice _) v hv
+              · exact ih _ _ _ hAcc v hv
+        exact hGo _ 0 0 [] (fun _ h => by cases h)
+  | eqStrSlice | neqStrSlice =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | strSliceCompare =>
+    rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
   | arenaAlloc =>
     rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with

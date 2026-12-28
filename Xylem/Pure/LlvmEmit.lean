@@ -85,6 +85,8 @@ mutual
     | .console => "Console"
     | .file => "File"
     | .array e => "Arr_" ++ mangleLlvmTy e ++ "_E"
+    | .slice e => "Slc_" ++ mangleLlvmTy e ++ "_E"
+    | .strSlice => "StrSlc"
     | .box e => "Box_" ++ mangleLlvmTy e ++ "_E"
     | .arena e => "Arn_" ++ mangleLlvmTy e ++ "_E"
     | .arenaId e => "ArnId_" ++ mangleLlvmTy e ++ "_E"
@@ -150,7 +152,7 @@ private def tyAbiLayout (fuel : Nat) (prog : CoreProgram) (t : Ty) : Nat × Nat 
     | .secondaryMap _ _ | .gcArena _ | .gcId _
     | .sender _ | .receiver _ | .reply _ | .awaiter _
     | .reqSender _ _ | .reqReceiver _ _ | .fn _ _ => (8, 8)
-    | .slotId _ => (16, 8)
+    | .slotId _ | .slice _ | .strSlice => (16, 8)
     | .vec2 => (8, 8)
     | .vec3 | .vec4 => (16, 16)
     | .borrow inner => tyAbiLayout fuel' prog inner
@@ -215,6 +217,7 @@ def llvmTyLoop (fuel : Nat) (prog : CoreProgram) (t : Ty) : String :=
     | .console => "i8"
     | .file => "ptr"
     | .array _ => "ptr"
+    | .slice _ | .strSlice => "{ ptr, i64 }"
     | .box _ => "ptr"
     | .arena _ => "ptr"
     | .arenaId _ => "i64"
@@ -260,6 +263,7 @@ def tyOwnsHeap (prog : CoreProgram) (t : Ty) : Bool :=
       match ty with
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
       | .bool | .char | .unit | .console | .file
+      | .slice _ | .strSlice
       | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _
       | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
       | .borrow _ => false
@@ -357,7 +361,7 @@ private def checkTyRepresentable (fuel : Nat) (unboxFuel : Nat)
     | .box e =>
       if boxedVisited.contains ("box:" ++ mangleLlvmTy e) then .ok ()
       else checkTyRepresentable fuel' 32 [] (("box:" ++ mangleLlvmTy e) :: boxedVisited) prog e
-    | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e
+    | .array e | .slice e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e
     | .gcArena e | .gcId e | .sender e | .receiver e | .reply e | .awaiter e =>
       if boxedVisited.contains ("con:" ++ mangleLlvmTy t) then .ok ()
       else checkTyRepresentable fuel' 32 [] (("con:" ++ mangleLlvmTy t) :: boxedVisited) prog e
@@ -377,7 +381,7 @@ private def checkTyRepresentable (fuel : Nat) (unboxFuel : Nat)
         ps.forM (checkTyRepresentable fuel' 32 [] bv' prog)
         checkTyRepresentable fuel' 32 [] bv' prog r
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
-    | .vec2 | .vec3 | .vec4 | .bool | .char | .string | .unit | .console | .file | .scope => .ok ()
+    | .vec2 | .vec3 | .vec4 | .bool | .char | .string | .strSlice | .unit | .console | .file | .scope => .ok ()
 
 private def llvmTyChecked (prog : CoreProgram) (t : Ty) : Except String String := do
   checkTyRepresentable 64 32 [] [] prog t
@@ -1330,6 +1334,81 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (re
   | .arrayLength =>
     let (r, st) := freshReg "alen" st
     .ok (r, emitLine s!"  {r} = call i64 @xylem_arr_len(ptr {aStr})" st)
+  | .arrayAsSlice =>
+    let (pR, st) := freshReg "asptr" st
+    let (lR, st) := freshReg "aslen" st
+    let st := emitLine s!"  {pR} = call ptr @xylem_arr_data_ptr(ptr {aStr})" st
+    let st := emitLine s!"  {lR} = call i64 @xylem_arr_len(ptr {aStr})" st
+    .ok (emitMakePair "ptr" pR "i64" lR st)
+  | .sliceLen | .strSliceLen =>
+    let (r, st) := freshReg "slen" st
+    .ok (r, emitLine s!"  {r} = extractvalue \{ ptr, i64 } {aStr}, 1" st)
+  | .sliceToArray => do
+    let elemTy <- match resTy with | .array e => .ok e | _ => .error "unexpected return type for Slice.toArray"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let (sPtr, st) := freshReg "s2ap" st
+    let (sLen, st) := freshReg "s2al" st
+    let (esz, st) := emitSizeOf elemLlvm st
+    let (arr, st) := freshReg "s2aa" st
+    let (loopLbl, st) := freshLbl "s2a_loop" st
+    let (bodyLbl, st) := freshLbl "s2a_body" st
+    let (doneLbl, st) := freshLbl "s2a_done" st
+    let (iPhi, st) := freshReg "s2ai" st
+    let (cond, st) := freshReg "s2ac" st
+    let (srcSlot, st) := freshReg "s2as" st
+    let (valR, st) := freshReg "s2av" st
+    let (dstSlot, st) := freshReg "s2ad" st
+    let (nextI, st) := freshReg "s2ani" st
+    let st := emitLine s!"  {sPtr} = extractvalue \{ ptr, i64 } {aStr}, 0" st
+    let st := emitLine s!"  {sLen} = extractvalue \{ ptr, i64 } {aStr}, 1" st
+    let st := emitLine s!"  {arr} = call ptr @xylem_arr_new_filled_zero(i64 {esz}, i64 {sLen})" st
+    let preBlk := st.currentBlock
+    let st := emitLine s!"  br label %{loopLbl}" st
+    let st := emitLabel loopLbl st
+    let st := emitLine s!"  {iPhi} = phi i64 [ 0, %{preBlk} ], [ {nextI}, %{bodyLbl} ]" st
+    let st := emitLine s!"  {cond} = icmp slt i64 {iPhi}, {sLen}" st
+    let st := emitLine s!"  br i1 {cond}, label %{bodyLbl}, label %{doneLbl}" st
+    let st := emitLabel bodyLbl st
+    let st := emitLine s!"  {srcSlot} = getelementptr inbounds {elemLlvm}, ptr {sPtr}, i64 {iPhi}" st
+    let st := emitLine s!"  {valR} = load {elemLlvm}, ptr {srcSlot}" st
+    let (storeVal, st) :=
+      if tyOwnsHeap prog elemTy then
+        let (cln, s1) := freshReg "s2acln" st
+        (cln, emitLine s!"  {cln} = call {elemLlvm} {llvmCloneName elemTy}({elemLlvm} {valR})" s1)
+      else (valR, st)
+    let st := emitLine s!"  {dstSlot} = call ptr @xylem_arr_slot_ptr(ptr {arr}, i64 {iPhi})" st
+    let st := emitLine s!"  store {elemLlvm} {storeVal}, ptr {dstSlot}" st
+    let st := emitLine s!"  {nextI} = add nuw i64 {iPhi}, 1" st
+    let st := emitLine s!"  br label %{loopLbl}" st
+    let st := emitLabel doneLbl st
+    .ok (arr, st)
+  | .stringAsSlice =>
+    let (pR, st) := freshReg "ssptr" st
+    let (lR, st) := freshReg "sslen" st
+    let st := emitLine s!"  {pR} = call ptr @xylem_str_data_ptr(ptr {aStr})" st
+    let st := emitLine s!"  {lR} = call i64 @xylem_str_len(ptr {aStr})" st
+    .ok (emitMakePair "ptr" pR "i64" lR st)
+  | .strSliceToString =>
+    let (pR, st) := freshReg "sstsp" st
+    let (lR, st) := freshReg "sstsl" st
+    let (r, st) := freshReg "sstsr" st
+    let st := emitLine s!"  {pR} = extractvalue \{ ptr, i64 } {aStr}, 0" st
+    let st := emitLine s!"  {lR} = extractvalue \{ ptr, i64 } {aStr}, 1" st
+    let st := emitLine s!"  {r} = call ptr @xylem_strslice_to_string(ptr {pR}, i64 {lR})" st
+    .ok (r, st)
+  | .strSliceTrim =>
+    let (pR, st) := freshReg "trp" st
+    let (lR, st) := freshReg "trl" st
+    let (opSlot, st) := emitEntryAlloca "trop" "ptr" st
+    let (olSlot, st) := emitEntryAlloca "trol" "i64" st
+    let (op, st) := freshReg "trnp" st
+    let (ol, st) := freshReg "trnl" st
+    let st := emitLine s!"  {pR} = extractvalue \{ ptr, i64 } {aStr}, 0" st
+    let st := emitLine s!"  {lR} = extractvalue \{ ptr, i64 } {aStr}, 1" st
+    let st := emitLine s!"  call void @xylem_strslice_trim(ptr {pR}, i64 {lR}, ptr {opSlot}, ptr {olSlot})" st
+    let st := emitLine s!"  {op} = load ptr, ptr {opSlot}" st
+    let st := emitLine s!"  {ol} = load i64, ptr {olSlot}" st
+    .ok (emitMakePair "ptr" op "i64" ol st)
   | .boxNew => do
     let elemTy <- match resTy with | .box e => .ok e | _ => .error "unexpected return type for Box.new"
     let elemLlvm <- llvmTyChecked prog elemTy
@@ -2102,6 +2181,140 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
   | .arrayAppend =>
     let (r, st) := freshReg "aapp" st
     .ok (r, emitLine s!"  {r} = call ptr @xylem_arr_append(ptr {lhs}, ptr {rhs})" st)
+  | .arrayReplicate => do
+    let elemTy := rhsTy.unborrow
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let (isNeg, st) := freshReg "repneg" st
+    let (trapLbl, st) := freshLbl "rep_trap" st
+    let (okLbl, st) := freshLbl "rep_ok" st
+    let (loopLbl, st) := freshLbl "rep_loop" st
+    let (bodyLbl, st) := freshLbl "rep_body" st
+    let (doneLbl, st) := freshLbl "rep_done" st
+    let st := emitLine s!"  {isNeg} = icmp slt i64 {lhs}, 0" st
+    let st := emitLine s!"  br i1 {isNeg}, label %{trapLbl}, label %{okLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.oob" st
+    let st := emitLabel okLbl st
+    let (esz, st) := emitSizeOf elemLlvm st
+    let (arr, st) := freshReg "repa" st
+    let st := emitLine s!"  {arr} = call ptr @xylem_arr_new_filled_zero(i64 {esz}, i64 {lhs})" st
+    let preBlk := st.currentBlock
+    let (iPhi, st) := freshReg "repi" st
+    let (cond, st) := freshReg "repc" st
+    let (dstSlot, st) := freshReg "repd" st
+    let (nextI, st) := freshReg "repni" st
+    let st := emitLine s!"  br label %{loopLbl}" st
+    let st := emitLabel loopLbl st
+    let st := emitLine s!"  {iPhi} = phi i64 [ 0, %{preBlk} ], [ {nextI}, %{bodyLbl} ]" st
+    let st := emitLine s!"  {cond} = icmp slt i64 {iPhi}, {lhs}" st
+    let st := emitLine s!"  br i1 {cond}, label %{bodyLbl}, label %{doneLbl}" st
+    let st := emitLabel bodyLbl st
+    let (elemVal, st) :=
+      if tyOwnsHeap prog elemTy then
+        let (cln, s1) := freshReg "repcln" st
+        (cln, emitLine s!"  {cln} = call {elemLlvm} {llvmCloneName elemTy}({elemLlvm} {rhs})" s1)
+      else (rhs, st)
+    let st := emitLine s!"  {dstSlot} = call ptr @xylem_arr_slot_ptr(ptr {arr}, i64 {iPhi})" st
+    let st := emitLine s!"  store {elemLlvm} {elemVal}, ptr {dstSlot}" st
+    let st := emitLine s!"  {nextI} = add nuw i64 {iPhi}, 1" st
+    let st := emitLine s!"  br label %{loopLbl}" st
+    let st := emitLabel doneLbl st
+    let st :=
+      if tyOwnsHeap prog elemTy then
+        emitLine s!"  call void {llvmDropName elemTy}({elemLlvm} {rhs})" st
+      else st
+    .ok (arr, st)
+  | .sliceGet => do
+    let elemLlvm <- llvmTyChecked prog resTy
+    let (sPtr, st) := freshReg "sgp" st
+    let (sLen, st) := freshReg "sgl" st
+    let (lt0, st) := freshReg "sglt0" st
+    let (geL, st) := freshReg "sgge" st
+    let (oob, st) := freshReg "sgoob" st
+    let (trapLbl, st) := freshLbl "sg_trap" st
+    let (okLbl, st) := freshLbl "sg_ok" st
+    let (slot, st) := freshReg "sgslot" st
+    let (val, st) := freshReg "sgval" st
+    let st := emitLine s!"  {sPtr} = extractvalue \{ ptr, i64 } {lhs}, 0" st
+    let st := emitLine s!"  {sLen} = extractvalue \{ ptr, i64 } {lhs}, 1" st
+    let st := emitLine s!"  {lt0} = icmp slt i64 {rhs}, 0" st
+    let st := emitLine s!"  {geL} = icmp sge i64 {rhs}, {sLen}" st
+    let st := emitLine s!"  {oob} = or i1 {lt0}, {geL}" st
+    let st := emitLine s!"  br i1 {oob}, label %{trapLbl}, label %{okLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.oob" st
+    let st := emitLabel okLbl st
+    let st := emitLine s!"  {slot} = getelementptr inbounds {elemLlvm}, ptr {sPtr}, i64 {rhs}" st
+    let st := emitLine s!"  {val} = load {elemLlvm}, ptr {slot}" st
+    .ok (val, st)
+  | .strSliceByteAt =>
+    let (sPtr, st) := freshReg "ssbp" st
+    let (sLen, st) := freshReg "ssbl" st
+    let (lt0, st) := freshReg "ssblt0" st
+    let (geL, st) := freshReg "ssbge" st
+    let (oob, st) := freshReg "ssboob" st
+    let (trapLbl, st) := freshLbl "ssb_trap" st
+    let (okLbl, st) := freshLbl "ssb_ok" st
+    let (slot, st) := freshReg "ssbslot" st
+    let (val, st) := freshReg "ssbval" st
+    let st := emitLine s!"  {sPtr} = extractvalue \{ ptr, i64 } {lhs}, 0" st
+    let st := emitLine s!"  {sLen} = extractvalue \{ ptr, i64 } {lhs}, 1" st
+    let st := emitLine s!"  {lt0} = icmp slt i64 {rhs}, 0" st
+    let st := emitLine s!"  {geL} = icmp sge i64 {rhs}, {sLen}" st
+    let st := emitLine s!"  {oob} = or i1 {lt0}, {geL}" st
+    let st := emitLine s!"  br i1 {oob}, label %{trapLbl}, label %{okLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.oob" st
+    let st := emitLabel okLbl st
+    let st := emitLine s!"  {slot} = getelementptr inbounds i8, ptr {sPtr}, i64 {rhs}" st
+    let st := emitLine s!"  {val} = load i8, ptr {slot}" st
+    .ok (val, st)
+  | .strSliceSplit =>
+    let (sPtr, st) := freshReg "sp_p" st
+    let (sLen, st) := freshReg "sp_l" st
+    let (arr, st) := freshReg "sp_r" st
+    let st := emitLine s!"  {sPtr} = extractvalue \{ ptr, i64 } {lhs}, 0" st
+    let st := emitLine s!"  {sLen} = extractvalue \{ ptr, i64 } {lhs}, 1" st
+    let st := emitLine s!"  {arr} = call ptr @xylem_strslice_split(ptr {sPtr}, i64 {sLen}, i32 {rhs})" st
+    .ok (arr, st)
+  | .eqStrSlice =>
+    let (p1, st) := freshReg "ssp1" st
+    let (l1, st) := freshReg "ssl1" st
+    let (p2, st) := freshReg "ssp2" st
+    let (l2, st) := freshReg "ssl2" st
+    let (r, st) := freshReg "sseq" st
+    let st := emitLine s!"  {p1} = extractvalue \{ ptr, i64 } {lhs}, 0" st
+    let st := emitLine s!"  {l1} = extractvalue \{ ptr, i64 } {lhs}, 1" st
+    let st := emitLine s!"  {p2} = extractvalue \{ ptr, i64 } {rhs}, 0" st
+    let st := emitLine s!"  {l2} = extractvalue \{ ptr, i64 } {rhs}, 1" st
+    let st := emitLine s!"  {r} = call zeroext i1 @xylem_strslice_eq(ptr {p1}, i64 {l1}, ptr {p2}, i64 {l2})" st
+    .ok (r, st)
+  | .neqStrSlice =>
+    let (p1, st) := freshReg "ssnp1" st
+    let (l1, st) := freshReg "ssnl1" st
+    let (p2, st) := freshReg "ssnp2" st
+    let (l2, st) := freshReg "ssnl2" st
+    let (eqR, st) := freshReg "ssneq0" st
+    let (r, st) := freshReg "ssneq" st
+    let st := emitLine s!"  {p1} = extractvalue \{ ptr, i64 } {lhs}, 0" st
+    let st := emitLine s!"  {l1} = extractvalue \{ ptr, i64 } {lhs}, 1" st
+    let st := emitLine s!"  {p2} = extractvalue \{ ptr, i64 } {rhs}, 0" st
+    let st := emitLine s!"  {l2} = extractvalue \{ ptr, i64 } {rhs}, 1" st
+    let st := emitLine s!"  {eqR} = call zeroext i1 @xylem_strslice_eq(ptr {p1}, i64 {l1}, ptr {p2}, i64 {l2})" st
+    let st := emitLine s!"  {r} = xor i1 {eqR}, true" st
+    .ok (r, st)
+  | .strSliceCompare =>
+    let (p1, st) := freshReg "sscp1" st
+    let (l1, st) := freshReg "sscl1" st
+    let (p2, st) := freshReg "sscp2" st
+    let (l2, st) := freshReg "sscl2" st
+    let (r, st) := freshReg "sscmp" st
+    let st := emitLine s!"  {p1} = extractvalue \{ ptr, i64 } {lhs}, 0" st
+    let st := emitLine s!"  {l1} = extractvalue \{ ptr, i64 } {lhs}, 1" st
+    let st := emitLine s!"  {p2} = extractvalue \{ ptr, i64 } {rhs}, 0" st
+    let st := emitLine s!"  {l2} = extractvalue \{ ptr, i64 } {rhs}, 1" st
+    let st := emitLine s!"  {r} = call i32 @xylem_strslice_cmp(ptr {p1}, i64 {l1}, ptr {p2}, i64 {l2})" st
+    .ok (r, st)
   | .arenaAlloc | .gcArenaAlloc => do
     let elemLlvm <- llvmTyChecked prog rhsTy
     let _ := lhsTy
@@ -2207,14 +2420,76 @@ private def ffiParamTyStr (prog : CoreProgram) (t : Ty) : String :=
   match t.unborrow with
   | .bool => "i1 zeroext"
   | .byte => "i8 zeroext"
+  | .array _ | .slice _ | .strSlice => "{ ptr, i64 }"
   | other => llvmTy prog other
 
 private def ffiRetTyStr (prog : CoreProgram) (t : Ty) : String :=
   match t.unborrow with
-  | .unit => "void"
+  | .unit | .array _ => "void"
+  | .tuple [.array _, primRet] =>
+    match primRet.unborrow with
+    | .unit => "void"
+    | .bool => "zeroext i1"
+    | .byte => "zeroext i8"
+    | other => llvmTy prog other
   | .bool => "zeroext i1"
   | .byte => "zeroext i8"
   | other => llvmTy prog other
+
+private def ffiElemNeedsValidation (fuel : Nat) (prog : CoreProgram) (t : Ty) : Bool :=
+  match fuel with
+  | 0 => true -- fail-closed
+  | fuel' + 1 =>
+    match t.unborrow with
+    | .float | .float32 | .vec2 | .vec3 | .vec4 | .char => true
+    | .record mn =>
+      match findMonoRecord prog mn with
+      | some r => r.fields.any (fun (_, ft) => ffiElemNeedsValidation fuel' prog ft)
+      | none => true
+    | _ => false
+
+private def emitValidateFfiElem (fuel : Nat) (prog : CoreProgram) (t : Ty) (valReg : String)
+    (st : EmitState) : EmitState :=
+  match fuel with
+  | 0 => st
+  | fuel' + 1 =>
+    match t.unborrow with
+    | .float => (emitCheckFinite valReg st).2
+    | .float32 => (emitCheckFiniteF32 valReg st).2
+    | .vec2 => (emitCheckFiniteVec 2 valReg st).2
+    | .vec3 => (emitCheckFiniteVec 3 valReg st).2
+    | .vec4 => (emitCheckFiniteVec 4 valReg st).2
+    | .char => (emitCheckCharScalar valReg st).2
+    | .record mn =>
+      match findMonoRecord prog mn with
+      | none => st
+      | some mrec =>
+        let rLlvm := llvmTy prog (.record mn)
+        let (_, stEnd) := mrec.fields.foldl (fun (idx, s) (_, fty) =>
+          let s' :=
+            if ffiElemNeedsValidation fuel' prog fty then
+              let (fv, s1) := freshReg "ffiv" s
+              let s2 := emitLine s!"  {fv} = extractvalue {rLlvm} {valReg}, {idx}" s1
+              emitValidateFfiElem fuel' prog fty fv s2
+            else s
+          (idx + 1, s')) (0, st)
+        stEnd
+    | _ => st
+
+private def emitSliceRangeView (elemLlvm basePtr baseLen startStr endStr : String)
+    (st : EmitState) : String × EmitState :=
+  let (newLen, st) := freshReg "slnl" st
+  let (isEmpty, st) := freshReg "slem" st
+  let (rawPtr, st) := freshReg "slgp" st
+  let (emptyPtr, st) := freshReg "slep" st
+  let (finPtr, st) := freshReg "slfp" st
+  let st := emitLine s!"  {newLen} = sub i64 {endStr}, {startStr}" st
+  let st := emitLine s!"  {isEmpty} = icmp eq i64 {newLen}, 0" st
+  let st := emitLine s!"  {rawPtr} = getelementptr inbounds {elemLlvm}, ptr {basePtr}, i64 {startStr}" st
+  let st := emitLine s!"  {emptyPtr} = call ptr @xylem_empty_buf_ptr()" st
+  let st := emitLine s!"  {finPtr} = select i1 {isEmpty}, ptr {emptyPtr}, ptr {rawPtr}" st
+  let _ := baseLen
+  emitMakePair "ptr" finPtr "i64" newLen st
 
 private def dedupIntBranches (brs : List (Int × CoreExpr)) : List (Int × CoreExpr) :=
   let rec go (seen : List Int) : List (Int × CoreExpr) -> List (Int × CoreExpr)
@@ -2778,6 +3053,326 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitStoreField ctxTy ctx 1 pLlvm payloadStr st
     let st := emitLine s!"  call void @xylem_scope_spawn(ptr {scStr}, ptr {llvmTaskSpawnRunnerName payloadAtom.ty fnAtom.ty}, ptr {ctx})" st
     .ok (scStr, st)
+  | .arraySlice, [arrAtom, startAtom, endAtom] => do
+    let elemTy <- match retTy with | .slice e => .ok e | _ => .error "unexpected return type for Array.slice"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let arrStr <- renderAtom vmap arrAtom
+    let sStr <- renderAtom vmap startAtom
+    let eStr <- renderAtom vmap endAtom
+    let (basePtr, st) := freshReg "aslp" st
+    let (baseLen, st) := freshReg "asll" st
+    let (ge0, st) := freshReg "asl0" st
+    let (leE, st) := freshReg "asl1" st
+    let (leL, st) := freshReg "asl2" st
+    let (ok0, st) := freshReg "aslo0" st
+    let (ok, st) := freshReg "aslo" st
+    let (trapLbl, st) := freshLbl "asl_trap" st
+    let (okLbl, st) := freshLbl "asl_ok" st
+    let st := emitLine s!"  {basePtr} = call ptr @xylem_arr_data_ptr(ptr {arrStr})" st
+    let st := emitLine s!"  {baseLen} = call i64 @xylem_arr_len(ptr {arrStr})" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
+    let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
+    let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
+    let st := emitLine s!"  {ok0} = and i1 {ge0}, {leE}" st
+    let st := emitLine s!"  {ok} = and i1 {ok0}, {leL}" st
+    let st := emitLine s!"  br i1 {ok}, label %{okLbl}, label %{trapLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.oob" st
+    let st := emitLabel okLbl st
+    .ok (emitSliceRangeView elemLlvm basePtr baseLen sStr eStr st)
+  | .arrayTrySlice, [arrAtom, startAtom, endAtom] => do
+    let mbName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Array.trySlice"
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let elemTy <- match arrAtom.ty.unborrow with | .array e => .ok e | _ => .error "Array.trySlice target must be Array"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let arrStr <- renderAtom vmap arrAtom
+    let sStr <- renderAtom vmap startAtom
+    let eStr <- renderAtom vmap endAtom
+    let (basePtr, st) := freshReg "atsp" st
+    let (baseLen, st) := freshReg "atsl" st
+    let (ge0, st) := freshReg "ats0" st
+    let (leE, st) := freshReg "ats1" st
+    let (leL, st) := freshReg "ats2" st
+    let (ok0, st) := freshReg "atso0" st
+    let (ok, st) := freshReg "atso" st
+    let (justLbl, st) := freshLbl "ats_just" st
+    let (nothLbl, st) := freshLbl "ats_noth" st
+    let (mergeLbl, st) := freshLbl "ats_merge" st
+    let st := emitLine s!"  {basePtr} = call ptr @xylem_arr_data_ptr(ptr {arrStr})" st
+    let st := emitLine s!"  {baseLen} = call i64 @xylem_arr_len(ptr {arrStr})" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
+    let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
+    let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
+    let st := emitLine s!"  {ok0} = and i1 {ge0}, {leE}" st
+    let st := emitLine s!"  {ok} = and i1 {ok0}, {leL}" st
+    let st := emitLine s!"  br i1 {ok}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (view, st) := emitSliceRangeView elemLlvm basePtr baseLen sStr eStr st
+    let (jVal, st) <- emitMakeCtor prog mbName 1 [("{ ptr, i64 }", view)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nVal, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "atsm" st
+    .ok (phiR, emitLine s!"  {phiR} = phi {mbLlvm} [ {jVal}, %{justEnd} ], [ {nVal}, %{nothEnd} ]" st)
+  | .sliceTryGet, [slAtom, idxAtom] => do
+    let mbName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Slice.tryGet"
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let elemTy <- match slAtom.ty.unborrow with | .slice e => .ok e | _ => .error "Slice.tryGet target must be Slice"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let slStr <- renderAtom vmap slAtom
+    let iStr <- renderAtom vmap idxAtom
+    let (sPtr, st) := freshReg "stgp" st
+    let (sLen, st) := freshReg "stgl" st
+    let (ge0, st) := freshReg "stg0" st
+    let (ltL, st) := freshReg "stg1" st
+    let (ok, st) := freshReg "stgo" st
+    let (justLbl, st) := freshLbl "stg_just" st
+    let (nothLbl, st) := freshLbl "stg_noth" st
+    let (mergeLbl, st) := freshLbl "stg_merge" st
+    let st := emitLine s!"  {sPtr} = extractvalue \{ ptr, i64 } {slStr}, 0" st
+    let st := emitLine s!"  {sLen} = extractvalue \{ ptr, i64 } {slStr}, 1" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {iStr}, 0" st
+    let st := emitLine s!"  {ltL} = icmp slt i64 {iStr}, {sLen}" st
+    let st := emitLine s!"  {ok} = and i1 {ge0}, {ltL}" st
+    let st := emitLine s!"  br i1 {ok}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (slot, st) := freshReg "stgs" st
+    let (val, st) := freshReg "stgv" st
+    let st := emitLine s!"  {slot} = getelementptr inbounds {elemLlvm}, ptr {sPtr}, i64 {iStr}" st
+    let st := emitLine s!"  {val} = load {elemLlvm}, ptr {slot}" st
+    let (jVal, st) <- emitMakeCtor prog mbName 1 [(elemLlvm, val)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nVal, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "stgm" st
+    .ok (phiR, emitLine s!"  {phiR} = phi {mbLlvm} [ {jVal}, %{justEnd} ], [ {nVal}, %{nothEnd} ]" st)
+  | .sliceSub, [slAtom, startAtom, endAtom] => do
+    let elemTy <- match retTy with | .slice e => .ok e | _ => .error "unexpected return type for Slice.sub"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let slStr <- renderAtom vmap slAtom
+    let sStr <- renderAtom vmap startAtom
+    let eStr <- renderAtom vmap endAtom
+    let (basePtr, st) := freshReg "ssbp" st
+    let (baseLen, st) := freshReg "ssbl" st
+    let (ge0, st) := freshReg "ssb0" st
+    let (leE, st) := freshReg "ssb1" st
+    let (leL, st) := freshReg "ssb2" st
+    let (ok0, st) := freshReg "ssbo0" st
+    let (ok, st) := freshReg "ssbo" st
+    let (trapLbl, st) := freshLbl "ssb_trap" st
+    let (okLbl, st) := freshLbl "ssb_ok" st
+    let st := emitLine s!"  {basePtr} = extractvalue \{ ptr, i64 } {slStr}, 0" st
+    let st := emitLine s!"  {baseLen} = extractvalue \{ ptr, i64 } {slStr}, 1" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
+    let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
+    let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
+    let st := emitLine s!"  {ok0} = and i1 {ge0}, {leE}" st
+    let st := emitLine s!"  {ok} = and i1 {ok0}, {leL}" st
+    let st := emitLine s!"  br i1 {ok}, label %{okLbl}, label %{trapLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.oob" st
+    let st := emitLabel okLbl st
+    .ok (emitSliceRangeView elemLlvm basePtr baseLen sStr eStr st)
+  | .sliceTrySub, [slAtom, startAtom, endAtom] => do
+    let mbName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Slice.trySub"
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let elemTy <- match slAtom.ty.unborrow with | .slice e => .ok e | _ => .error "Slice.trySub target must be Slice"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let slStr <- renderAtom vmap slAtom
+    let sStr <- renderAtom vmap startAtom
+    let eStr <- renderAtom vmap endAtom
+    let (basePtr, st) := freshReg "stsubp" st
+    let (baseLen, st) := freshReg "stsubl" st
+    let (ge0, st) := freshReg "stsub0" st
+    let (leE, st) := freshReg "stsub1" st
+    let (leL, st) := freshReg "stsub2" st
+    let (ok0, st) := freshReg "stsubo0" st
+    let (ok, st) := freshReg "stsubo" st
+    let (justLbl, st) := freshLbl "stsub_just" st
+    let (nothLbl, st) := freshLbl "stsub_noth" st
+    let (mergeLbl, st) := freshLbl "stsub_merge" st
+    let st := emitLine s!"  {basePtr} = extractvalue \{ ptr, i64 } {slStr}, 0" st
+    let st := emitLine s!"  {baseLen} = extractvalue \{ ptr, i64 } {slStr}, 1" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
+    let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
+    let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
+    let st := emitLine s!"  {ok0} = and i1 {ge0}, {leE}" st
+    let st := emitLine s!"  {ok} = and i1 {ok0}, {leL}" st
+    let st := emitLine s!"  br i1 {ok}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (view, st) := emitSliceRangeView elemLlvm basePtr baseLen sStr eStr st
+    let (jVal, st) <- emitMakeCtor prog mbName 1 [("{ ptr, i64 }", view)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nVal, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "stsubm" st
+    .ok (phiR, emitLine s!"  {phiR} = phi {mbLlvm} [ {jVal}, %{justEnd} ], [ {nVal}, %{nothEnd} ]" st)
+  | .stringSlice, [strAtom, startAtom, endAtom] => do
+    let strStr <- renderAtom vmap strAtom
+    let sStr <- renderAtom vmap startAtom
+    let eStr <- renderAtom vmap endAtom
+    let (basePtr, st) := freshReg "stsp" st
+    let (baseLen, st) := freshReg "stsl" st
+    let (ge0, st) := freshReg "sts0" st
+    let (leE, st) := freshReg "sts1" st
+    let (leL, st) := freshReg "sts2" st
+    let (b1, st) := freshReg "stsb1" st
+    let (b2, st) := freshReg "stsb2" st
+    let (o1, st) := freshReg "stso1" st
+    let (o2, st) := freshReg "stso2" st
+    let (o3, st) := freshReg "stso3" st
+    let (ok, st) := freshReg "stso" st
+    let (trapLbl, st) := freshLbl "sts_trap" st
+    let (okLbl, st) := freshLbl "sts_ok" st
+    let st := emitLine s!"  {basePtr} = call ptr @xylem_str_data_ptr(ptr {strStr})" st
+    let st := emitLine s!"  {baseLen} = call i64 @xylem_str_len(ptr {strStr})" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
+    let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
+    let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
+    let st := emitLine s!"  {b1} = call zeroext i1 @xylem_utf8_is_boundary(ptr {basePtr}, i64 {baseLen}, i64 {sStr})" st
+    let st := emitLine s!"  {b2} = call zeroext i1 @xylem_utf8_is_boundary(ptr {basePtr}, i64 {baseLen}, i64 {eStr})" st
+    let st := emitLine s!"  {o1} = and i1 {ge0}, {leE}" st
+    let st := emitLine s!"  {o2} = and i1 {o1}, {leL}" st
+    let st := emitLine s!"  {o3} = and i1 {o2}, {b1}" st
+    let st := emitLine s!"  {ok} = and i1 {o3}, {b2}" st
+    let st := emitLine s!"  br i1 {ok}, label %{okLbl}, label %{trapLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.oob" st
+    let st := emitLabel okLbl st
+    .ok (emitSliceRangeView "i8" basePtr baseLen sStr eStr st)
+  | .stringTrySlice, [strAtom, startAtom, endAtom] => do
+    let mbName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for String.trySlice"
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let strStr <- renderAtom vmap strAtom
+    let sStr <- renderAtom vmap startAtom
+    let eStr <- renderAtom vmap endAtom
+    let (basePtr, st) := freshReg "sttsp" st
+    let (baseLen, st) := freshReg "sttsl" st
+    let (ge0, st) := freshReg "stts0" st
+    let (leE, st) := freshReg "stts1" st
+    let (leL, st) := freshReg "stts2" st
+    let (b1, st) := freshReg "sttsb1" st
+    let (b2, st) := freshReg "sttsb2" st
+    let (o1, st) := freshReg "sttso1" st
+    let (o2, st) := freshReg "sttso2" st
+    let (o3, st) := freshReg "sttso3" st
+    let (ok, st) := freshReg "sttso" st
+    let (justLbl, st) := freshLbl "stts_just" st
+    let (nothLbl, st) := freshLbl "stts_noth" st
+    let (mergeLbl, st) := freshLbl "stts_merge" st
+    let st := emitLine s!"  {basePtr} = call ptr @xylem_str_data_ptr(ptr {strStr})" st
+    let st := emitLine s!"  {baseLen} = call i64 @xylem_str_len(ptr {strStr})" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
+    let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
+    let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
+    let st := emitLine s!"  {b1} = call zeroext i1 @xylem_utf8_is_boundary(ptr {basePtr}, i64 {baseLen}, i64 {sStr})" st
+    let st := emitLine s!"  {b2} = call zeroext i1 @xylem_utf8_is_boundary(ptr {basePtr}, i64 {baseLen}, i64 {eStr})" st
+    let st := emitLine s!"  {o1} = and i1 {ge0}, {leE}" st
+    let st := emitLine s!"  {o2} = and i1 {o1}, {leL}" st
+    let st := emitLine s!"  {o3} = and i1 {o2}, {b1}" st
+    let st := emitLine s!"  {ok} = and i1 {o3}, {b2}" st
+    let st := emitLine s!"  br i1 {ok}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (view, st) := emitSliceRangeView "i8" basePtr baseLen sStr eStr st
+    let (jVal, st) <- emitMakeCtor prog mbName 1 [("{ ptr, i64 }", view)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nVal, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "sttsm" st
+    .ok (phiR, emitLine s!"  {phiR} = phi {mbLlvm} [ {jVal}, %{justEnd} ], [ {nVal}, %{nothEnd} ]" st)
+  | .strSliceSub, [slAtom, startAtom, endAtom] => do
+    let slStr <- renderAtom vmap slAtom
+    let sStr <- renderAtom vmap startAtom
+    let eStr <- renderAtom vmap endAtom
+    let (basePtr, st) := freshReg "sssubp" st
+    let (baseLen, st) := freshReg "sssubl" st
+    let (ge0, st) := freshReg "sssub0" st
+    let (leE, st) := freshReg "sssub1" st
+    let (leL, st) := freshReg "sssub2" st
+    let (b1, st) := freshReg "sssubb1" st
+    let (b2, st) := freshReg "sssubb2" st
+    let (o1, st) := freshReg "sssubo1" st
+    let (o2, st) := freshReg "sssubo2" st
+    let (o3, st) := freshReg "sssubo3" st
+    let (ok, st) := freshReg "sssubo" st
+    let (trapLbl, st) := freshLbl "sssub_trap" st
+    let (okLbl, st) := freshLbl "sssub_ok" st
+    let st := emitLine s!"  {basePtr} = extractvalue \{ ptr, i64 } {slStr}, 0" st
+    let st := emitLine s!"  {baseLen} = extractvalue \{ ptr, i64 } {slStr}, 1" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
+    let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
+    let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
+    let st := emitLine s!"  {b1} = call zeroext i1 @xylem_utf8_is_boundary(ptr {basePtr}, i64 {baseLen}, i64 {sStr})" st
+    let st := emitLine s!"  {b2} = call zeroext i1 @xylem_utf8_is_boundary(ptr {basePtr}, i64 {baseLen}, i64 {eStr})" st
+    let st := emitLine s!"  {o1} = and i1 {ge0}, {leE}" st
+    let st := emitLine s!"  {o2} = and i1 {o1}, {leL}" st
+    let st := emitLine s!"  {o3} = and i1 {o2}, {b1}" st
+    let st := emitLine s!"  {ok} = and i1 {o3}, {b2}" st
+    let st := emitLine s!"  br i1 {ok}, label %{okLbl}, label %{trapLbl}" st
+    let st := emitLabel trapLbl st
+    let st := emitTrapBranch "@.str.trap.oob" st
+    let st := emitLabel okLbl st
+    .ok (emitSliceRangeView "i8" basePtr baseLen sStr eStr st)
+  | .strSliceTrySub, [slAtom, startAtom, endAtom] => do
+    let mbName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for StrSlice.trySub"
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let slStr <- renderAtom vmap slAtom
+    let sStr <- renderAtom vmap startAtom
+    let eStr <- renderAtom vmap endAtom
+    let (basePtr, st) := freshReg "sttsubp" st
+    let (baseLen, st) := freshReg "sttsubl" st
+    let (ge0, st) := freshReg "sttsub0" st
+    let (leE, st) := freshReg "sttsub1" st
+    let (leL, st) := freshReg "sttsub2" st
+    let (b1, st) := freshReg "sttsubb1" st
+    let (b2, st) := freshReg "sttsubb2" st
+    let (o1, st) := freshReg "sttsubo1" st
+    let (o2, st) := freshReg "sttsubo2" st
+    let (o3, st) := freshReg "sttsubo3" st
+    let (ok, st) := freshReg "sttsubo" st
+    let (justLbl, st) := freshLbl "sttsub_just" st
+    let (nothLbl, st) := freshLbl "sttsub_noth" st
+    let (mergeLbl, st) := freshLbl "sttsub_merge" st
+    let st := emitLine s!"  {basePtr} = extractvalue \{ ptr, i64 } {slStr}, 0" st
+    let st := emitLine s!"  {baseLen} = extractvalue \{ ptr, i64 } {slStr}, 1" st
+    let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
+    let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
+    let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
+    let st := emitLine s!"  {b1} = call zeroext i1 @xylem_utf8_is_boundary(ptr {basePtr}, i64 {baseLen}, i64 {sStr})" st
+    let st := emitLine s!"  {b2} = call zeroext i1 @xylem_utf8_is_boundary(ptr {basePtr}, i64 {baseLen}, i64 {eStr})" st
+    let st := emitLine s!"  {o1} = and i1 {ge0}, {leE}" st
+    let st := emitLine s!"  {o2} = and i1 {o1}, {leL}" st
+    let st := emitLine s!"  {o3} = and i1 {o2}, {b1}" st
+    let st := emitLine s!"  {ok} = and i1 {o3}, {b2}" st
+    let st := emitLine s!"  br i1 {ok}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (view, st) := emitSliceRangeView "i8" basePtr baseLen sStr eStr st
+    let (jVal, st) <- emitMakeCtor prog mbName 1 [("{ ptr, i64 }", view)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nVal, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "sttsubm" st
+    .ok (phiR, emitLine s!"  {phiR} = phi {mbLlvm} [ {jVal}, %{justEnd} ], [ {nVal}, %{nothEnd} ]" st)
   | _, _ => .error "arity/type mismatch in Core IR primCall LLVM emission"
 
 private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap : VarMap)
@@ -2816,33 +3411,89 @@ private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap
         match args with
         | [a] => a.ty.unborrow == Ty.unit
         | _ => false
-      let argStrs <-
-        if isZeroArgUnit then .ok []
-        else
-          args.mapM fun (a : Atom) => do
-            let _ <- llvmTyChecked prog a.ty
-            let av <- renderAtom vmap a
-            .ok s!"{ffiParamTyStr prog a.ty} {av}"
-      match retTy.unborrow with
-      | .unit =>
-        let st := emitLine s!"  call void @{cSymbol}({String.intercalate ", " argStrs})" st
-        .ok ("0", st)
-      | .float =>
-        let (r, st) := freshReg "ffi" st
-        let st := emitLine s!"  {r} = call {ffiRetTyStr prog retTy} @{cSymbol}({String.intercalate ", " argStrs})" st
-        .ok (emitCheckFinite r st)
-      | .float32 =>
-        let (r, st) := freshReg "ffi" st
-        let st := emitLine s!"  {r} = call {ffiRetTyStr prog retTy} @{cSymbol}({String.intercalate ", " argStrs})" st
-        .ok (emitCheckFiniteF32 r st)
-      | .char =>
-        let (r, st) := freshReg "ffi" st
-        let st := emitLine s!"  {r} = call {ffiRetTyStr prog retTy} @{cSymbol}({String.intercalate ", " argStrs})" st
-        .ok (emitCheckCharScalar r st)
-      | _ =>
-        let (r, st) := freshReg "ffi" st
-        let st := emitLine s!"  {r} = call {ffiRetTyStr prog retTy} @{cSymbol}({String.intercalate ", " argStrs})" st
-        .ok (r, st)
+      let mut stCur := st
+      let mut argStrs : List String := []
+      let mut ownedArr? : Option (String × Ty × String × String) := none
+      if !isZeroArgUnit then
+        for (a : Atom) in args do
+          let _ <- llvmTyChecked prog a.ty
+          let av <- renderAtom vmap a
+          match a.ty with
+          | .array elemTy =>
+            let (dPtr, s1) := freshReg "ffidp" stCur
+            let (dLen, s2) := freshReg "ffidl" s1
+            let s3 := emitLine s!"  {dPtr} = call ptr @xylem_arr_data_ptr(ptr {av})" s2
+            let s4 := emitLine s!"  {dLen} = call i64 @xylem_arr_len(ptr {av})" s3
+            let (view, s5) := emitMakePair "ptr" dPtr "i64" dLen s4
+            stCur := s5
+            argStrs := argStrs ++ [s!"\{ ptr, i64 } {view}"]
+            ownedArr? := some (av, elemTy, dPtr, dLen)
+          | .borrow (.array _) =>
+            let (dPtr, s1) := freshReg "ffirp" stCur
+            let (dLen, s2) := freshReg "ffirl" s1
+            let s3 := emitLine s!"  {dPtr} = call ptr @xylem_arr_data_ptr(ptr {av})" s2
+            let s4 := emitLine s!"  {dLen} = call i64 @xylem_arr_len(ptr {av})" s3
+            let (view, s5) := emitMakePair "ptr" dPtr "i64" dLen s4
+            stCur := s5
+            argStrs := argStrs ++ [s!"\{ ptr, i64 } {view}"]
+          | _ =>
+            argStrs := argStrs ++ [s!"{ffiParamTyStr prog a.ty} {av}"]
+      let validateOwnedArr (sIn : EmitState) : Except String EmitState :=
+        match ownedArr? with
+        | none => .ok sIn
+        | some (_, elemTy, dPtr, dLen) =>
+          if !ffiElemNeedsValidation 32 prog elemTy then .ok sIn
+          else do
+            let elemLlvm <- llvmTyChecked prog elemTy
+            let (loopLbl, s) := freshLbl "ffiv_loop" sIn
+            let (bodyLbl, s) := freshLbl "ffiv_body" s
+            let (latchLbl, s) := freshLbl "ffiv_latch" s
+            let (doneLbl, s) := freshLbl "ffiv_done" s
+            let (iPhi, s) := freshReg "ffivi" s
+            let (cond, s) := freshReg "ffivc" s
+            let (slot, s) := freshReg "ffivs" s
+            let (valR, s) := freshReg "ffivv" s
+            let (nextI, s) := freshReg "ffivn" s
+            let preBlk := s.currentBlock
+            let s := emitLine s!"  br label %{loopLbl}" s
+            let s := emitLabel loopLbl s
+            let s := emitLine s!"  {iPhi} = phi i64 [ 0, %{preBlk} ], [ {nextI}, %{latchLbl} ]" s
+            let s := emitLine s!"  {cond} = icmp slt i64 {iPhi}, {dLen}" s
+            let s := emitLine s!"  br i1 {cond}, label %{bodyLbl}, label %{doneLbl}" s
+            let s := emitLabel bodyLbl s
+            let s := emitLine s!"  {slot} = getelementptr inbounds {elemLlvm}, ptr {dPtr}, i64 {iPhi}" s
+            let s := emitLine s!"  {valR} = load {elemLlvm}, ptr {slot}" s
+            let s := emitValidateFfiElem 32 prog elemTy valR s
+            let s := emitLine s!"  br label %{latchLbl}" s
+            let s := emitLabel latchLbl s
+            let s := emitLine s!"  {nextI} = add nuw i64 {iPhi}, 1" s
+            let s := emitLine s!"  br label %{loopLbl}" s
+            .ok (emitLabel doneLbl s)
+      let validatePrimRet (pTy : Ty) (r : String) (sIn : EmitState) : String × EmitState :=
+        match pTy.unborrow with
+        | .float => emitCheckFinite r sIn
+        | .float32 => emitCheckFiniteF32 r sIn
+        | .char => emitCheckCharScalar r sIn
+        | _ => (r, sIn)
+      match retTy.unborrow, ownedArr? with
+      | .array _, some (arrReg, _, _, _) =>
+        let s1 := emitLine s!"  call void @{cSymbol}({String.intercalate ", " argStrs})" stCur
+        let s2 <- validateOwnedArr s1
+        .ok (arrReg, s2)
+      | .tuple [.array _, primRet], some (arrReg, _, _, _) =>
+        let primLlvm <- llvmTyChecked prog primRet
+        let (r, s1) := freshReg "ffi" stCur
+        let s2 := emitLine s!"  {r} = call {ffiRetTyStr prog retTy} @{cSymbol}({String.intercalate ", " argStrs})" s1
+        let s3 <- validateOwnedArr s2
+        let (rOk, s4) := validatePrimRet primRet r s3
+        .ok (emitMakePair "ptr" arrReg primLlvm rOk s4)
+      | .unit, _ =>
+        let s1 := emitLine s!"  call void @{cSymbol}({String.intercalate ", " argStrs})" stCur
+        .ok ("0", s1)
+      | _, _ =>
+        let (r, s1) := freshReg "ffi" stCur
+        let s2 := emitLine s!"  {r} = call {ffiRetTyStr prog retTy} @{cSymbol}({String.intercalate ", " argStrs})" s1
+        .ok (validatePrimRet retTy r s2)
     | .primCall op args retTy =>
       emitPrimCall prog vmap op args retTy st
     | .makeClosure cloFnName captures _ => do
@@ -3157,6 +3808,8 @@ private def collectExprMeta (fuel : Nat) (acc : MetaAcc) (e : CoreExpr) : Except
     | .unary .chanNew _ (.tuple [.sender eTy, _]) => .ok (acc.addDrop eTy)
     | .unary .reqChanNew _ (.tuple [.reqSender qTy _, _]) => .ok (acc.addDrop qTy)
     | .unary .secMapClear _ (.secondaryMap _ valTy) => .ok (acc.addDrop valTy)
+    | .unary .sliceToArray _ (.array elemTy) => .ok (acc.addClone elemTy)
+    | .binary .arrayReplicate _ _ (.array elemTy) => .ok (acc.addClone elemTy |>.addDrop elemTy)
     | .primCall .slotMapDrain [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
     | .primCall .compactSlotMapDrain [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
     | .primCall .secMapSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
@@ -3221,7 +3874,7 @@ private def expandTransitiveTys (prog : CoreProgram) (seeds : List Ty) : Except 
                 | .unboxedWrapper inner => .ok [inner]
                 | .unboxedTagged => .ok (a.ctors.foldl (fun acc c => acc ++ c.fields) [])
               | none => .error s!"unknown monomorphic ADT `{mn}` during drop/clone expansion"
-            | .string | .fn _ _ | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+            | .string | .strSlice | .slice _ | .fn _ _ | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
             | .vec2 | .vec3 | .vec4 | .bool | .char | .unit
             | .console | .file | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _
             | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _
@@ -3492,6 +4145,7 @@ private def emitDropHelper (prog : CoreProgram) (ty : Ty) : String :=
       emitLine "  call void @xylem_free(ptr %v)" s4
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
     | .vec2 | .vec3 | .vec4 | .bool | .char | .unit | .console | .file
+    | .slice _ | .strSlice
     | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ | .scope
     | .sender _ | .receiver _ | .reply _ | .awaiter _
     | .reqSender _ _ | .reqReceiver _ _ | .borrow _ => st0
@@ -3938,6 +4592,7 @@ private def emitCloneHelper (prog : CoreProgram) (ty : Ty) : String :=
       (newClo, s8)
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
     | .vec2 | .vec3 | .vec4 | .bool | .char | .unit | .console | .file
+    | .slice _ | .strSlice
     | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ | .scope
     | .sender _ | .receiver _ | .reply _ | .awaiter _
     | .reqSender _ _ | .reqReceiver _ _ | .borrow _ => ("%v", st0)
@@ -4149,16 +4804,24 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
     strTbl.map fun (s, gName, byteLen) =>
       s!"{gName} = private unnamed_addr constant [{byteLen + 1} x i8] {formatLlvmBytes s.toUTF8}"
 
-  let foreignDeclLines : List String <-
-    prog.foreigns.mapM fun ff => do
-      for pt in ff.paramTys do
-        let _ <- llvmTyChecked prog pt
-      let _ <- llvmTyChecked prog ff.retTy
-      let ps :=
-        match ff.paramTys with
-        | [.unit] => []
-        | pts => pts.map (ffiParamTyStr prog)
-      .ok s!"declare {ffiRetTyStr prog ff.retTy} @{ff.cSymbol}({String.intercalate ", " ps})"
+  let mut seenCSyms : List (String × String) := []
+  let mut foreignDeclLines : List String := []
+  for ff in prog.foreigns do
+    for pt in ff.paramTys do
+      let _ <- llvmTyChecked prog pt
+    let _ <- llvmTyChecked prog ff.retTy
+    let ps :=
+      match ff.paramTys with
+      | [.unit] => []
+      | pts => pts.map (ffiParamTyStr prog)
+    let declLine := s!"declare {ffiRetTyStr prog ff.retTy} @{ff.cSymbol}({String.intercalate ", " ps})"
+    match seenCSyms.find? (fun (sym, _) => sym == ff.cSymbol) with
+    | some (_, prevLine) =>
+      if prevLine != declLine then
+        .error s!"conflicting C ABI declarations for foreign symbol `@{ff.cSymbol}` (`{prevLine}` vs `{declLine}`)"
+    | none =>
+      seenCSyms := (ff.cSymbol, declLine) :: seenCSyms
+      foreignDeclLines := foreignDeclLines ++ [declLine]
 
   for a in prog.adts do
     let _ <- llvmTyChecked prog (.adt a.monoName)
@@ -4246,6 +4909,15 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_arr_append(ptr, ptr)"
        , "declare ptr @xylem_arr_clone_raw(ptr)"
        , "declare void @xylem_arr_free(ptr)"
+       , "declare ptr @xylem_empty_buf_ptr()"
+       , "declare ptr @xylem_arr_data_ptr(ptr)"
+       , "declare ptr @xylem_str_data_ptr(ptr)"
+       , "declare zeroext i1 @xylem_utf8_is_boundary(ptr, i64, i64)"
+       , "declare zeroext i1 @xylem_strslice_eq(ptr, i64, ptr, i64)"
+       , "declare i32 @xylem_strslice_cmp(ptr, i64, ptr, i64)"
+       , "declare ptr @xylem_strslice_to_string(ptr, i64)"
+       , "declare void @xylem_strslice_trim(ptr, i64, ptr, ptr)"
+       , "declare ptr @xylem_strslice_split(ptr, i64, i32)"
        , "declare ptr @xylem_arena_new(i64)"
        , "declare i32 @xylem_arena_uid(ptr)"
        , "declare void @xylem_arena_set_uid(ptr, i32)"

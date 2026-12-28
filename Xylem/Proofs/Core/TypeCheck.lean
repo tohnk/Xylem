@@ -105,6 +105,7 @@ private theorem unifyLoop_preserves_rigid_and_extends
     · cases h; exact ⟨hR, SubstExtends.refl s⟩
     · cases h; exact ⟨hR, SubstExtends.refl s⟩
     · cases h; exact ⟨hR, SubstExtends.refl s⟩
+    · cases h; exact ⟨hR, SubstExtends.refl s⟩
     · rename_i i j _ _
       by_cases hij : i = j
       · subst hij; simp at h; subst h; exact ⟨hR, SubstExtends.refl s⟩
@@ -135,6 +136,7 @@ private theorem unifyLoop_preserves_rigid_and_extends
         · simp only [Except.ok.injEq] at h
           subst h
           exact ⟨hR.cons (fun hin => hrj (List.contains_iff_mem.mpr hin)), SubstExtends.cons _ _ s⟩
+    · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR

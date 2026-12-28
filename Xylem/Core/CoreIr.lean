@@ -37,6 +37,8 @@ inductive Ty where
   | console
   | file
   | array (elem : Ty)
+  | slice (elem : Ty)
+  | strSlice
   | box (elem : Ty)
   | arena (elem : Ty)
   | arenaId (elem : Ty)
@@ -92,6 +94,8 @@ def Ty.render : Ty -> String :=
       | .console => "Console"
       | .file => "File"
       | .array e => s!"Array ({go fuel' e})"
+      | .slice e => s!"Slice ({go fuel' e})"
+      | .strSlice => "StrSlice"
       | .box e => s!"Box ({go fuel' e})"
       | .arena e => s!"Arena ({go fuel' e})"
       | .arenaId e => s!"ArenaId ({go fuel' e})"
@@ -230,6 +234,13 @@ inductive CoreUnOp where
   | reqChanCloseSender
   | reqChanAccept
   | reqChanCloseReceiver
+  | arrayAsSlice
+  | sliceLen
+  | sliceToArray
+  | stringAsSlice
+  | strSliceLen
+  | strSliceToString
+  | strSliceTrim
   deriving Repr, BEq, DecidableEq
 
 inductive CoreBinOp where
@@ -336,6 +347,13 @@ inductive CoreBinOp where
   | arrayGet
   | arrayPush
   | arrayAppend
+  | arrayReplicate
+  | sliceGet
+  | strSliceByteAt
+  | strSliceSplit
+  | eqStrSlice
+  | neqStrSlice
+  | strSliceCompare
   | arenaAlloc
   | arenaGet
   | slotMapInsert
@@ -369,6 +387,15 @@ inductive CorePrimOp where
   | taskScope
   | taskSpawn
   | vecNew (dim : Nat)
+  | arraySlice
+  | arrayTrySlice
+  | sliceTryGet
+  | sliceSub
+  | sliceTrySub
+  | stringSlice
+  | stringTrySlice
+  | strSliceSub
+  | strSliceTrySub
   deriving Repr, BEq, DecidableEq
 
 /-- Pure atomic scalar/variable values (no heap allocation, no traps). -/
@@ -501,6 +528,7 @@ def tyNeedsDrop (adts : List MonoAdt) (t : Ty) : Bool :=
       match ty with
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
       | .bool | .char | .unit | .console | .file
+      | .slice _ | .strSlice
       | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _
       | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
       | .borrow _ => false

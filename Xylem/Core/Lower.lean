@@ -51,6 +51,8 @@ def mangleTy : Ty -> String :=
       | .console => "Console"
       | .file => "File"
       | .array e => "Arr_" ++ go fuel' e ++ "_E"
+      | .slice e => "Slc_" ++ go fuel' e ++ "_E"
+      | .strSlice => "StrSlc"
       | .box e => "Box_" ++ go fuel' e ++ "_E"
       | .arena e => "Arn_" ++ go fuel' e ++ "_E"
       | .arenaId e => "Aid_" ++ go fuel' e ++ "_E"
@@ -140,12 +142,12 @@ def tyMentionsAdt (target : String) : Ty -> Bool :=
       match t with
       | .adt n => n == target
       | .tuple es => es.any (go fuel')
-      | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
+      | .array e | .slice e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow e => go fuel' e
       | .reqSender q r | .reqReceiver q r | .secondaryMap q r => go fuel' q || go fuel' r
       | .fn ps r => ps.any (go fuel') || go fuel' r
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
-      | .bool | .char | .string | .unit | .console | .file | .scope | .record _ => false
+      | .bool | .char | .string | .strSlice | .unit | .console | .file | .scope | .record _ => false
   go 48
 
 /-- Select representation strategy for a monomorphized ADT:
@@ -175,10 +177,10 @@ def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
     | fuel' + 1 =>
       match ty with
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
-      | .bool | .char | .string | .unit
+      | .bool | .char | .string | .strSlice | .unit
       | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => return ()
       | .borrow inner => go fuel' visited inner
-      | .array elem | .box elem => go fuel' visited elem
+      | .array elem | .slice elem | .box elem => go fuel' visited elem
       | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ =>
         throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Eq`" }
       | .console | .file | .scope
@@ -264,6 +266,10 @@ def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     | .array e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.array ce, s')
+    | .slice _ e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.slice ce, s')
+    | .strSlice _ => return (.strSlice, st)
     | .box e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.box ce, s')
@@ -331,7 +337,7 @@ def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
         ces := ces ++ [ce]
         curSt := s'
       return (.tuple ces, curSt)
-    | .fn ps r =>
+    | .fn ps r _ =>
       let mut curSt := st
       let mut cps : List Ty := []
       for p in ps do
@@ -454,6 +460,60 @@ private def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       let ((bL, wL), st1) := ensureBorrowed lhs st
       let ((bR, wR), st2) := ensureBorrowed rhs st1
       return (wL (wR (.binary .eqString bL bR .bool)), st2)
+    | .strSlice =>
+      return (.binary .eqStrSlice lhs rhs .bool, st)
+    | .slice elemTy =>
+      let eqFnName := s!"__eq_{mangleTy ty}"
+      let loopFnName := s!"__eq_loop_{mangleTy ty}"
+      let mut curSt := st
+      if !curSt.doneEqs.contains eqFnName then
+        curSt := { curSt with doneEqs := eqFnName :: curSt.doneEqs }
+        let pA := "a_eq"
+        let pB := "b_eq"
+        let aAtom := Atom.var pA ty
+        let bAtom := Atom.var pB ty
+        let elemRefTy := Ty.borrow elemTy
+        let pIdx := "idx_eq"
+        let pLen := "len_eq"
+        let (doneV, s1) := freshName "_done" curSt
+        let (ea, s2) := freshName "_ea" s1
+        let (eb, s3) := freshName "_eb" s2
+        let (ec, s4) := freshName "_ec" s3
+        let (nextI, s5) := freshName "_ni" s4
+        let (eqElem, s6) <- synthesizeEqExpr fuel' pctx sp elemTy (.var ea elemRefTy) (.var eb elemRefTy) s5
+        let loopBody : CoreExpr :=
+          .letVal doneV .bool (.binary .ge (.var pIdx .int) (.var pLen .int) .bool)
+            (.caseBool (.var doneV .bool)
+              (.atom (.boolLit true))
+              (.letVal ea elemRefTy (.binary .sliceGet aAtom (.var pIdx .int) elemRefTy)
+                (.letVal eb elemRefTy (.binary .sliceGet bAtom (.var pIdx .int) elemRefTy)
+                  (.letVal ec .bool eqElem
+                    (.caseBool (.var ec .bool)
+                      (.letVal nextI .int (.binary .add (.var pIdx .int) (.intLit 1) .int)
+                        (.callDirect loopFnName [aAtom, bAtom, .var nextI .int, .var pLen .int] .bool))
+                      (.atom (.boolLit false))
+                      .bool))))
+              .bool)
+        let loopFn : CoreFn :=
+          { name := loopFnName
+          , params := [(pA, ty), (pB, ty), (pIdx, .int), (pLen, .int)]
+          , retTy := .bool, body := loopBody, isCompilerGenerated := true }
+        let (la, s7) := freshName "_la" s6
+        let (lb, s8) := freshName "_lb" s7
+        let (sameL, s9) := freshName "_sl" s8
+        let mainBody : CoreExpr :=
+          .letVal la .int (.unary .sliceLen aAtom .int)
+            (.letVal lb .int (.unary .sliceLen bAtom .int)
+              (.letVal sameL .bool (.binary .eqInt (.var la .int) (.var lb .int) .bool)
+                (.caseBool (.var sameL .bool)
+                  (.callDirect loopFnName [aAtom, bAtom, .intLit 0, .var la .int] .bool)
+                  (.atom (.boolLit false))
+                  .bool)))
+        let eqFn : CoreFn :=
+          { name := eqFnName, params := [(pA, ty), (pB, ty)]
+          , retTy := .bool, body := mainBody, isCompilerGenerated := true }
+        curSt := { s9 with functions := s9.functions ++ [loopFn, eqFn] }
+      return (.callDirect eqFnName [lhs, rhs] .bool, curSt)
     | .console | .file | .scope
     | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _
     | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
@@ -678,6 +738,8 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       let ((bL, wL), st1) := ensureBorrowed lhs st0
       let ((bR, wR), st2) := ensureBorrowed rhs st1
       return (wL (wR (.binary .stringCompare bL bR ordTy)), st2)
+    | .strSlice =>
+      return (.binary .strSliceCompare lhs rhs ordTy, st0)
     | .slotId _ => return (.binary .slotIdCompare lhs rhs ordTy, st0)
     | .compactSlotId _ => return (.binary .compactSlotIdCompare lhs rhs ordTy, st0)
     | .box elemTy =>
@@ -689,7 +751,7 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       let (cmpInner, st5) <- synthesizeCompareExpr fuel' pctx sp elemTy (.var va innerRefTy) (.var vb innerRefTy) st4
       return (wL (wR (.letVal va innerRefTy (.unary .boxGet bL innerRefTy)
         (.letVal vb innerRefTy (.unary .boxGet bR innerRefTy) cmpInner))), st5)
-    | .console | .file | .scope | .array _
+    | .console | .file | .scope | .array _ | .slice _
     | .arena _ | .arenaId _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ | .gcId _
     | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
     | .fn _ _ =>
@@ -1169,6 +1231,40 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .string]) curSt false
     match args with | [a] => return (.unary .stringFromUtf8 a resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for String.fromUtf8" }
+  | .stringAsSlice =>
+    match args with | [s] => return (.unary .stringAsSlice s .strSlice, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.asSlice" }
+  | .stringSlice =>
+    match args with | [s, a, b] => return (.primCall .stringSlice [s, a, b] .strSlice, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.slice" }
+  | .stringTrySlice =>
+    match args with | [s, a, b] => return (.primCall .stringTrySlice [s, a, b] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.trySlice" }
+  | .strSliceLen =>
+    match args with | [s] => return (.unary .strSliceLen s .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.len" }
+  | .strSliceByteAt =>
+    match args with | [s, i] => return (.binary .strSliceByteAt s i .byte, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.byteAt" }
+  | .strSliceSub =>
+    match args with | [s, a, b] => return (.primCall .strSliceSub [s, a, b] .strSlice, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.sub" }
+  | .strSliceTrySub =>
+    match args with | [s, a, b] => return (.primCall .strSliceTrySub [s, a, b] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.trySub" }
+  | .strSliceToString =>
+    match args with | [s] => return (.unary .strSliceToString s .string, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.toString" }
+  | .strSliceTrim =>
+    match args with | [s] => return (.unary .strSliceTrim s .strSlice, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.trim" }
+  | .strSliceSplit =>
+    match args with | [s, d] => return (.binary .strSliceSplit s d (.array .strSlice), curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.split" }
+  | .strSliceCompare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary .strSliceCompare a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.compare" }
   -- Array
   | .arrayLength =>
     match args with | [a] => return (.unary .arrayLength a .int, curSt)
@@ -1190,6 +1286,37 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .arrayAppend =>
     match args with | [a, b] => return (.binary .arrayAppend a b retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Array.append" }
+  | .arrayReplicate =>
+    match args with | [n, v] => return (.binary .arrayReplicate n v retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.replicate" }
+  | .arrayAsSlice =>
+    match args with | [a] => return (.unary .arrayAsSlice a retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.asSlice" }
+  | .arraySlice =>
+    match args with | [a, s, e] => return (.primCall .arraySlice [a, s, e] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.slice" }
+  | .arrayTrySlice =>
+    match args with | [a, s, e] => return (.primCall .arrayTrySlice [a, s, e] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.trySlice" }
+  -- Stage 6: Zero-copy `Slice 'a a`
+  | .sliceLen =>
+    match args with | [s] => return (.unary .sliceLen s .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Slice.len" }
+  | .sliceGet =>
+    match args with | [s, i] => return (.binary .sliceGet s i retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Slice.get" }
+  | .sliceTryGet =>
+    match args with | [s, i] => return (.primCall .sliceTryGet [s, i] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Slice.tryGet" }
+  | .sliceSub =>
+    match args with | [s, a, b] => return (.primCall .sliceSub [s, a, b] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Slice.sub" }
+  | .sliceTrySub =>
+    match args with | [s, a, b] => return (.primCall .sliceTrySub [s, a, b] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Slice.trySub" }
+  | .sliceToArray =>
+    match args with | [s] => return (.unary .sliceToArray s retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Slice.toArray" }
   -- Stage 5: Explicit heap indirection `Box a`
   | .boxNew =>
     match args with | [x] => return (.unary .boxNew x retTy, curSt)

@@ -715,7 +715,8 @@ private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
     (h : evalPrimCall prog (evalExpr b' prog) op argVals retTy = res) :
     ∃ bOut, evalPrimCall (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) op argVals retTy = res := by
   cases op with
-  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | compactSlotMapGet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | compactSlotMapGet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn
+  | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
     exact ⟨0, h⟩
   | slotMapDrain =>
     unfold evalPrimCall at h ⊢
@@ -1643,7 +1644,7 @@ def tyCanCarryBorrowCore (prog : CoreProgram) (t : Ty) : Bool :=
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
       | .vec2 | .vec3 | .vec4 | .bool | .char | .string | .unit | .console | .file
       | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ | .scope => false
-      | .borrow _ | .fn _ _ => true
+      | .borrow _ | .slice _ | .strSlice | .fn _ _ => true
       | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e
       | .sender e | .receiver e | .reply e | .awaiter e => go fuel' visited e
       | .secondaryMap _ v => go fuel' visited v
@@ -2141,7 +2142,7 @@ private theorem needsDrop_implies_not_borrow (prog : CoreProgram) (t : Ty)
     cases h
   | int | int32 | uint32 | uint64 | byte | float | float32 | vec2 | vec3 | vec4
   | bool | char | string | unit | console | file
-  | array _ | box _ | arena _ | arenaId _ | slotMap _ | slotId _ | compactSlotMap _ | compactSlotId _ | secondaryMap _ _ | gcArena _ | gcId _
+  | array _ | slice _ | strSlice | box _ | arena _ | arenaId _ | slotMap _ | slotId _ | compactSlotMap _ | compactSlotId _ | secondaryMap _ _ | gcArena _ | gcId _
   | scope | sender _ | receiver _ | reply _ | awaiter _ | reqSender _ _ | reqReceiver _ _
   | tuple _ | adt _ | record _ | fn _ _ => rfl
 

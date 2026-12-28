@@ -703,6 +703,67 @@ private def testZeroCostRepresentations : IO Unit := do
   expect "REG-S1B-5: record pattern `Triple { a = _, .. }` drops fields in reverse order [2, 1, 0]"
     (dropIdxs == [2, 1, 0])
 
+  -- Stage 6 zero-cost IR checks: Slice / StrSlice compile to `{ ptr, i64 }` with ZERO alloc/drop,
+  -- and decoupled FFI views emit `{ ptr, i64 }` C ABI + `@xylem_empty_buf_sentinel`.
+  let srcStage6Ir :=
+    "core module SliceIr exposing (main)\n\n" ++
+    "sumView : Slice Int -> Int\n" ++
+    "sumView sl = copy (Slice.get sl 0) + Slice.len sl\n\n" ++
+    "strLenView : StrSlice -> Int\n" ++
+    "strLenView s = StrSlice.len s\n\n" ++
+    "main : Int\n" ++
+    "main =\n" ++
+    "  let arr = [10, 20, 30]\n" ++
+    "      sl = Array.slice &arr 1 3\n" ++
+    "      txt = \"hello\"\n" ++
+    "      sv = String.asSlice &txt\n" ++
+    "  in sumView sl + strLenView sv\n"
+  let progS6Ir <-
+    match compileToCore srcStage6Ir with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [stage6_slice_ir]: {e.message}"
+  let llS6Ir <-
+    match emitLlvmModule progS6Ir true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [stage6_slice_ir]: emitLlvmModule failed: {err}"
+  expect "Stage 6: Slice Int compiles to zero-cost `{ ptr, i64 }` param with no slice drop helper"
+    (containsSubstr llS6Ir "define i64 @xy_fn_SliceIr_M_sumView({ ptr, i64 } " &&
+     containsSubstr llS6Ir "define i64 @xy_fn_SliceIr_M_strLenView({ ptr, i64 } " &&
+     !(containsSubstr llS6Ir "define void @xy_drop_Slc_") &&
+     !(containsSubstr llS6Ir "define void @xy_drop_StrSlice"))
+
+  let srcStage6FfiIr :=
+    "ffi module Ffi.ViewIr exposing (Vtx(..), upload, uploadSlice, checkStr)\n\n" ++
+    "record Vtx = { pos : Vec3, uv : Vec2, color : UInt32 }\n" ++
+    "foreign upload \"xy_c_upload\" : &Array Vtx -> Int\n" ++
+    "foreign uploadSlice \"xy_c_upload_sl\" : Slice Vtx -> Int\n" ++
+    "foreign checkStr \"xy_c_check_str\" : StrSlice -> Int\n"
+  let srcStage6ShellIr :=
+    "shell module Main exposing (main)\n" ++
+    "import Ffi.ViewIr\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let vs = [ViewIr.Vtx { pos = Vec3.new 1.0f32 2.0f32 3.0f32, uv = Vec2.new 0.0f32 1.0f32, color = 0xFFu32 }]\n" ++
+    "      n1 = ViewIr.upload &vs\n" ++
+    "      n2 = ViewIr.uploadSlice (Array.asSlice &vs)\n" ++
+    "      s = \"hi\"\n" ++
+    "      n3 = ViewIr.checkStr (String.asSlice &s)\n" ++
+    "  in Console.printInt c (n1 + n2 + n3)\n"
+  let progS6FfiIr <-
+    match compileModulesToCore [("FfiViewIr.xy", srcStage6FfiIr), ("Main.xy", srcStage6ShellIr)] with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [stage6_ffi_ir]: {e.message}"
+  let llS6FfiIr <-
+    match emitLlvmModule progS6FfiIr true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [stage6_ffi_ir]: emitLlvmModule failed: {err}"
+  expect "Stage 6: decoupled FFI views emit `{ ptr, i64 }` C declarations and non-null empty sentinel"
+    (containsSubstr llS6FfiIr "declare i64 @xy_c_upload({ ptr, i64 })" &&
+     containsSubstr llS6FfiIr "declare i64 @xy_c_upload_sl({ ptr, i64 })" &&
+     containsSubstr llS6FfiIr "declare i64 @xy_c_check_str({ ptr, i64 })" &&
+     containsSubstr llS6FfiIr "call ptr @xylem_arr_data_ptr(" &&
+     containsSubstr llS6FfiIr "declare ptr @xylem_empty_buf_ptr()")
+
 private def testRejections : IO Unit := do
   -- === Milestone 1 rejections ===
   assertReject "tab_rejected"
@@ -974,8 +1035,12 @@ private def testRejections : IO Unit := do
     "strict leaf layer"
 
   assertReject "m3_ffi_bad_type_rejected"
-    "ffi module Native exposing (bad)\n\nforeign bad \"bad_fn\" : Array Int -> Int\n"
+    "ffi module Native exposing (bad)\n\nforeign bad \"bad_fn\" : Maybe Int -> Int\n"
     "primitive C-safe type"
+
+  assertReject "stage6_ffi_owned_array_without_array_ret_rejected"
+    "ffi module Native exposing (bad)\n\nforeign bad \"bad_fn\" : Array Int -> Int\n"
+    "must return `Array T` or `(Array T, PrimRet)`"
 
   assertRejectModules "m3_layer_core_imports_pure"
     [ ("Pure.xy", "pure module Pure.Util exposing (one)\n\none : Int\none = 1\n")
@@ -2234,6 +2299,112 @@ private def testRejections : IO Unit := do
     ("pure module M exposing (main)\n\n" ++
      "main : Unit\nmain = assert 1\n")
     "type mismatch"
+  -- Stage 6 rejections: dangling Slice/StrSlice, elision rules, HRTB escapes, and FFI view constraints
+  assertReject "stage6_reject_dangling_slice"
+    ("core module M exposing (bad)\n\n" ++
+     "bad : &'a Array Int -> Slice 'a Int\n" ++
+     "bad _xs =\n" ++
+     "  let a = [1, 2, 3]\n" ++
+     "  in Array.asSlice &a\n")
+    "cannot return borrow referencing local variable"
+  assertReject "stage6_reject_dangling_strslice"
+    ("core module M exposing (bad)\n\n" ++
+     "bad : &'a String -> StrSlice 'a\n" ++
+     "bad _s =\n" ++
+     "  let s = \"temp\"\n" ++
+     "  in String.asSlice &s\n")
+    "cannot return borrow referencing local variable"
+  assertReject "stage6_reject_elided_slice_in_record"
+    ("core module M exposing (main)\n\n" ++
+     "record BadView = { xs : Slice Int }\n\n" ++
+     "main : Int\nmain = 0\n")
+    "lifetime"
+  assertReject "stage6_reject_elided_strslice_in_record"
+    ("core module M exposing (main)\n\n" ++
+     "record BadText = { s : StrSlice }\n\n" ++
+     "main : Int\nmain = 0\n")
+    "lifetime"
+  assertReject "stage6_reject_ambiguous_elided_strslice_return"
+    ("core module M exposing (pick)\n\n" ++
+     "pick : StrSlice -> StrSlice -> StrSlice\n" ++
+     "pick a _b = a\n")
+    "cannot elide returned borrow lifetime"
+  assertReject "stage6_reject_hrtb_wrong_skolem_return"
+    ("pure module M exposing (main)\n\n" ++
+     "runPick : (forall 'a 'b. &'a String -> &'b String -> &'a String) -> Int\n" ++
+     "runPick f =\n" ++
+     "  let x = \"hi\"\n" ++
+     "      y = \"world\"\n" ++
+     "  in String.length (f &x &y)\n\n" ++
+     "main : Int\nmain = runPick (\\_x y -> y)\n")
+    "higher-ranked lifetime"
+  assertReject "stage6_reject_hrtb_skolem_escapes_to_outer_return"
+    ("pure module M exposing (main)\n\n" ++
+     "bad : &'b String -> (forall 'a. &'a String -> &'b String) -> Int\n" ++
+     "bad _outer f =\n" ++
+     "  let loc = \"temp\"\n" ++
+     "  in String.length (f &loc)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let s = \"outer\"\n" ++
+     "  in bad &s (\\x -> x)\n")
+    "higher-ranked lifetime"
+  assertReject "stage6_reject_hrtb_callee_returns_local_borrow"
+    ("pure module M exposing (bad)\n\n" ++
+     "bad : &'b String -> (forall 'a. &'a String -> &'a String) -> &'b String\n" ++
+     "bad _outer f =\n" ++
+     "  let loc = \"local\"\n" ++
+     "  in f &loc\n")
+    "cannot return borrow referencing local variable"
+  assertReject "stage6_reject_hrtb_escape_to_tvar"
+    ("pure module M exposing (main)\n\n" ++
+     "escapeGeneric : (forall 'a. &'a String -> r) -> r\n" ++
+     "escapeGeneric f =\n" ++
+     "  let loc = \"dead\"\n" ++
+     "  in f &loc\n\n" ++
+     "main : Int\n" ++
+     "main = String.length (escapeGeneric (\\x -> x))\n")
+    "cannot return borrow referencing local variable"
+  assertReject "stage6_reject_hrtb_caller_escape_to_tvar"
+    ("pure module M exposing (main)\n\n" ++
+     "useGeneric : r -> (forall 'a. &'a String -> r) -> Int\n" ++
+     "useGeneric _seed f =\n" ++
+     "  let loc = \"dead\"\n" ++
+     "      _r = f &loc\n" ++
+     "  in 0\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let outer = \"alive\"\n" ++
+     "  in useGeneric &outer (\\x -> x)\n")
+    "higher-ranked lifetime"
+  assertReject "stage6_reject_hrtb_escape_to_channel"
+    ("shell module M exposing (main)\n\n" ++
+     "withLocal : Sender r -> (forall 'a. Sender r -> &'a String -> Unit) -> Unit\n" ++
+     "withLocal tx f =\n" ++
+     "  let loc = \"dead\"\n" ++
+     "  in f tx &loc\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      () = withLocal tx (\\t s -> let (t, _ok) = Channel.send t s in Channel.closeSender t)\n" ++
+     "      (rx, m) = Channel.recv rx\n" ++
+     "      () = Channel.closeReceiver rx\n" ++
+     "      n = case m of\n" ++
+     "        Just s -> String.length s\n" ++
+     "        Nothing -> 0\n" ++
+     "  in Console.printInt c n\n")
+    "higher-ranked lifetime"
+  assertReject "stage6_reject_ffi_nonflat_record"
+    ("ffi module Ffi.Bad exposing (BadRec(..))\n\n" ++
+     "record BadRec = { label : String, count : Int }\n")
+    "flat C-layout"
+  assertReject "stage6_reject_ffi_mismatched_owned_array_return"
+    ("ffi module Ffi.Bad exposing (fillBad)\n\n" ++
+     "foreign fillBad \"xy_c_fill_bad\" : Array Float -> Array Int\n")
+    "must match its input owned `Array` element type"
+  assertReject "stage6_reject_ffi_two_owned_arrays"
+    ("ffi module Ffi.Bad exposing (fillTwo)\n\n" ++
+     "foreign fillTwo \"xy_c_fill_two\" : Array Float -> Array Float -> Array Float\n")
+    "at most one uniquely owned `Array T`"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -3842,6 +4013,145 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "    False -> -1\n")
     (.ok (.int (4 + 35 + 2 + 2)))
 
+  -- Stage 6 differential tests: Slice 'a a, StrSlice 'a, Array.replicate, UTF-8 boundaries,
+  -- trim/split/compare, HRTB `forall 'a.`, uniform elision, and `sortBy`-style callbacks!
+  runDifferentialCase tc "stage6_slices_and_strslice_ops"
+    ("core module Stage6Slices exposing (main)\n\n" ++
+     "record Tagged 'a = { tag : Int, text : StrSlice 'a } deriving (Eq, Ord)\n\n" ++
+     "isNothing : Maybe a -> Bool\n" ++
+     "isNothing m = case m of\n" ++
+     "  Nothing -> True\n" ++
+     "  Just _ -> False\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let arr = [10, 20, 30, 40, 50]\n" ++
+     "      full = Array.asSlice &arr\n" ++
+     "      mid = Array.slice &arr 1 4\n" ++
+     "      sub = Slice.sub mid 1 3\n" ++
+     "      sub2 = case Slice.trySub mid 1 3 of\n" ++
+     "        Just s -> s\n" ++
+     "        Nothing -> full\n" ++
+     "      okSliceEq = (sub == sub2) && (sub != full) && (Slice.len full == 5) && (Slice.len sub == 2)\n" ++
+     "      okTry = isNothing (Array.trySlice &arr 3 2) && isNothing (Array.trySlice &arr 0 6)\n" ++
+     "           && isNothing (Slice.tryGet sub 2) && isNothing (Slice.trySub sub (-1) 1)\n" ++
+     "      got = case Slice.tryGet sub 1 of\n" ++
+     "        Just x -> copy x\n" ++
+     "        Nothing -> -1\n" ++
+     "      mat = Slice.toArray sub\n" ++
+     "      rep = Array.replicate 4 \"xy\"\n" ++
+     "      okArr = (mat == [30, 40]) && (Array.length &rep == 4) && (Array.get &rep 3 == &\"xy\")\n" ++
+     "      -- UTF-8 StrSlice operations (α=2B, β=2B, γ=2B => 6 bytes total)\n" ++
+     "      greek = \"αβγ\"\n" ++
+     "      gAll = String.asSlice &greek\n" ++
+     "      gAlpha = String.slice &greek 0 2\n" ++
+     "      gBetaGamma = StrSlice.sub gAll 2 6\n" ++
+     "      okUtf8 = (StrSlice.len gAll == 6) && (StrSlice.toString gAlpha == \"α\")\n" ++
+     "            && (StrSlice.toString gBetaGamma == \"βγ\")\n" ++
+     "            && isNothing (String.trySlice &greek 0 1)\n" ++
+     "            && isNothing (StrSlice.trySub gBetaGamma 1 4)\n" ++
+     "            && (Byte.toInt (StrSlice.byteAt gAlpha 0) == 0xCE)\n" ++
+     "      -- trim & split (ASCII + Unicode delimiter + empty + trailing)\n" ++
+     "      padded = \"  \\t hello,world, \\r\\n \"\n" ++
+     "      trimmed = StrSlice.trim (String.asSlice &padded)\n" ++
+     "      parts = StrSlice.split trimmed ','\n" ++
+     "      emp = \"\"\n" ++
+     "      empParts = StrSlice.split (String.asSlice &emp) ','\n" ++
+     "      uni = \"foo—bar—\"\n" ++
+     "      uniParts = StrSlice.split (String.asSlice &uni) '—'\n" ++
+     "      okSplit = (Array.length &parts == 3) && (StrSlice.toString (copy (Array.get &parts 0)) == \"hello\")\n" ++
+     "             && (StrSlice.toString (copy (Array.get &parts 1)) == \"world\")\n" ++
+     "             && (StrSlice.len (copy (Array.get &parts 2)) == 0)\n" ++
+     "             && (Array.length &empParts == 1) && (StrSlice.len (copy (Array.get &empParts 0)) == 0)\n" ++
+     "             && (Array.length &uniParts == 3) && (StrSlice.toString (copy (Array.get &uniParts 1)) == \"bar\")\n" ++
+     "      -- StrSlice Eq, Ord, and derived record with StrSlice 'a\n" ++
+     "      a = \"apple\"\n" ++
+     "      b = \"apricot\"\n" ++
+     "      sa = String.asSlice &a\n" ++
+     "      sb = String.asSlice &b\n" ++
+     "      ta = Tagged { tag = 1, text = sa }\n" ++
+     "      tb = Tagged { tag = 1, text = sb }\n" ++
+     "      okOrd = (sa == String.slice &a 0 5) && (sa != sb)\n" ++
+     "           && (StrSlice.compare sa sb == LT) && (StrSlice.compare sb sa == GT)\n" ++
+     "           && (StrSlice.compare sa sa == EQ) && (Tagged.compare &ta &tb == LT)\n" ++
+     "  in case okSliceEq && okTry && okArr && okUtf8 && okSplit && okOrd of\n" ++
+     "    True -> copy (Slice.get mid 0) + got + StrSlice.len trimmed\n" ++
+     "    False -> -1\n")
+    (.ok (.int (20 + 40 + 12)))
+
+  runDifferentialCase tc "stage6_hrtb_forall_and_elision"
+    ("core module Stage6Hrtb exposing (main)\n\n" ++
+     "-- Explicit `forall 'a.` higher-ranked callback called on local String AND two distinct outer lifetimes\n" ++
+     "measureBoth : &'b String -> &'c String -> (forall 'a. &'a String -> Int) -> Int\n" ++
+     "measureBoth s1 s2 f =\n" ++
+     "  let loc = \"local!\"\n" ++
+     "  in f s1 + f s2 + f &loc\n\n" ++
+     "-- Elided callback parameter `(&String -> Int)` automatically becomes higher-ranked\n" ++
+     "withLocal : (&String -> Int) -> Int\n" ++
+     "withLocal f =\n" ++
+     "  let s = \"hello-hrtb\"\n" ++
+     "  in f &s\n\n" ++
+     "-- Elided slice transform `(StrSlice -> StrSlice)` called on local string\n" ++
+     "transformLocal : (StrSlice -> StrSlice) -> Int\n" ++
+     "transformLocal f =\n" ++
+     "  let raw = \"  abc  \"\n" ++
+     "      out = f (String.asSlice &raw)\n" ++
+     "  in StrSlice.len out\n\n" ++
+     "-- `Array.sortBy`-style comparator `(&a -> &a -> Ordering)` invoked on local references\n" ++
+     "countPairsGo : &Array a -> (&a -> &a -> Ordering) -> Int -> Int -> Int -> Int\n" ++
+     "countPairsGo xs cmp i rem acc decreases rem =\n" ++
+     "  case rem <= 0 of\n" ++
+     "    True -> acc\n" ++
+     "    False ->\n" ++
+     "      let a = Array.get xs i\n" ++
+     "          b = Array.get xs (i + 1)\n" ++
+     "          inc = case cmp a b of\n" ++
+     "            LT -> 1\n" ++
+     "            _ -> 0\n" ++
+     "      in countPairsGo xs cmp (i + 1) (rem - 1) (acc + inc)\n\n" ++
+     "countOrderedPairs : &Array a -> (&a -> &a -> Ordering) -> Int\n" ++
+     "countOrderedPairs xs cmp =\n" ++
+     "  let n = Array.length xs\n" ++
+     "  in countPairsGo xs cmp 0 (n - 1) 0\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let a = \"ab\"\n" ++
+     "      b = \"cde\"\n" ++
+     "      r1 = measureBoth &a &b (\\s -> String.length s)\n" ++
+     "      r2 = withLocal (\\s -> String.length s)\n" ++
+     "      r3 = transformLocal (\\sv -> StrSlice.trim sv)\n" ++
+     "      words = [\"alpha\", \"gamma\", \"beta\", \"zeta\"]\n" ++
+     "      r4 = countOrderedPairs &words (\\x y -> String.compare x y)\n" ++
+     "  in r1 * 100 + r2 * 10 + r3 + r4\n")
+    (.ok (.int ((2 + 3 + 6) * 100 + 10 * 10 + 3 + 2)))
+
+  -- Stage 6 trap differential tests
+  runDifferentialCase tc "stage6_trap_slice_get_oob"
+    ("pure module TrapSliceOob exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let a = [1, 2, 3]\n" ++
+     "      sl = Array.slice &a 1 2\n" ++
+     "  in copy (Slice.get sl 1)\n")
+    (.trap .indexOutOfBounds)
+
+  runDifferentialCase tc "stage6_trap_array_slice_inverted"
+    ("pure module TrapSliceInv exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let a = [1, 2, 3]\n" ++
+     "      sl = Array.slice &a 2 1\n" ++
+     "  in Slice.len sl\n")
+    (.trap .indexOutOfBounds)
+
+  runDifferentialCase tc "stage6_trap_string_slice_mid_utf8"
+    ("pure module TrapUtf8Slice exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let s = \"αβ\"\n" ++
+     "      sv = String.slice &s 0 1\n" ++
+     "  in StrSlice.len sv\n")
+    (.trap .indexOutOfBounds)
+
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
   IO.FS.createDirAll "out"
@@ -4373,6 +4683,126 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   let f32NanOut <- IO.Process.output { cmd := binF32NanPath.toString, args := #[], env := leakEnv }
   if f32NanOut.exitCode == 0 || !containsSubstr f32NanOut.stderr "non-finite float" then
     throw <| IO.userError s!"FAIL [v1_ffi_f32_nan_traps]: expected trap `non-finite float`, got exit={f32NanOut.exitCode} stderr=`{f32NanOut.stderr}`"
+
+  -- 10. Stage 6 Layer 4 FFI: decoupled 2-field C struct views (`&Array Vertex`, `Slice Vertex`, `StrSlice`,
+  -- empty buffer 16B-aligned non-null sentinel), uniquely owned `Array T` in-place fill (`void` & `(Array Byte, Int)`),
+  -- and boundary NaN validation trap!
+  let s6FfiShimPath : System.FilePath := "out/stage6_ffi_views_shim.c"
+  let s6FfiShimSrc :=
+    "#include <math.h>\n" ++
+    "#include <stddef.h>\n" ++
+    "#include <stdint.h>\n" ++
+    "typedef float xy_vec2 __attribute__((ext_vector_type(2)));\n" ++
+    "typedef float xy_vec3 __attribute__((ext_vector_type(3)));\n" ++
+    "typedef struct { xy_vec3 pos; xy_vec2 uv; uint32_t color; } CVertex;\n" ++
+    "typedef struct { const CVertex *ptr; int64_t len; } XyVertexView;\n" ++
+    "typedef struct { const int64_t *ptr; int64_t len; } XyIntView;\n" ++
+    "typedef struct { const uint8_t *ptr; int64_t len; } XyStrView;\n" ++
+    "typedef struct { double *ptr; int64_t len; } XyMutFloatView;\n" ++
+    "typedef struct { uint8_t *ptr; int64_t len; } XyMutByteView;\n" ++
+    "int64_t xy_s6_sum_verts(XyVertexView v) {\n" ++
+    "  if (sizeof(CVertex) != 32 || offsetof(CVertex, uv) != 16 || offsetof(CVertex, color) != 24) return -999;\n" ++
+    "  if (!v.ptr) return -888;\n" ++
+    "  int64_t acc = 0;\n" ++
+    "  for (int64_t i = 0; i < v.len; i++) {\n" ++
+    "    acc += (int64_t)v.ptr[i].pos[0] + (int64_t)v.ptr[i].pos[2] + (int64_t)v.ptr[i].uv[1] + (int64_t)v.ptr[i].color;\n" ++
+    "  }\n" ++
+    "  return acc;\n" ++
+    "}\n" ++
+    "int64_t xy_s6_sum_verts_sl(XyVertexView v) { return xy_s6_sum_verts(v); }\n" ++
+    "int64_t xy_s6_check_empty(XyIntView v) {\n" ++
+    "  if (v.ptr == NULL) return -1;\n" ++
+    "  if (((uintptr_t)v.ptr % 16) != 0) return -2;\n" ++
+    "  if (v.len != 0) return -3;\n" ++
+    "  return 1;\n" ++
+    "}\n" ++
+    "int64_t xy_s6_check_empty_sl(XyIntView v) { return xy_s6_check_empty(v); }\n" ++
+    "int64_t xy_s6_str_sum(XyStrView v) {\n" ++
+    "  if (!v.ptr) return -1;\n" ++
+    "  int64_t s = 0;\n" ++
+    "  for (int64_t i = 0; i < v.len; i++) s += (int64_t)v.ptr[i];\n" ++
+    "  return s;\n" ++
+    "}\n" ++
+    "void xy_s6_fill_floats(XyMutFloatView dst, double base) {\n" ++
+    "  for (int64_t i = 0; i < dst.len; i++) dst.ptr[i] = base + (double)i * 2.0;\n" ++
+    "}\n" ++
+    "int64_t xy_s6_fill_bytes(XyMutByteView dst) {\n" ++
+    "  int64_t n = dst.len < 3 ? dst.len : 3;\n" ++
+    "  for (int64_t i = 0; i < n; i++) dst.ptr[i] = (uint8_t)(65 + i);\n" ++
+    "  return n;\n" ++
+    "}\n" ++
+    "void xy_s6_fill_nan(XyMutFloatView dst) {\n" ++
+    "  if (dst.len > 0) dst.ptr[0] = NAN;\n" ++
+    "}\n"
+  IO.FS.writeFile s6FfiShimPath s6FfiShimSrc
+  let s6FfiMod :=
+    "ffi module Ffi.Views exposing (Vertex(..), sumVertsArr, sumVertsSlice, checkEmptyArr, checkEmptySlice, strSum, fillFloats, fillBytes, fillNan)\n\n" ++
+    "record Vertex = { pos : Vec3, uv : Vec2, color : UInt32 }\n" ++
+    "foreign sumVertsArr \"xy_s6_sum_verts\" : &Array Vertex -> Int\n" ++
+    "foreign sumVertsSlice \"xy_s6_sum_verts_sl\" : Slice Vertex -> Int\n" ++
+    "foreign checkEmptyArr \"xy_s6_check_empty\" : &Array Int -> Int\n" ++
+    "foreign checkEmptySlice \"xy_s6_check_empty_sl\" : Slice Int -> Int\n" ++
+    "foreign strSum \"xy_s6_str_sum\" : StrSlice -> Int\n" ++
+    "foreign fillFloats \"xy_s6_fill_floats\" : Array Float -> Float -> Array Float\n" ++
+    "foreign fillBytes \"xy_s6_fill_bytes\" : Array Byte -> (Array Byte, Int)\n" ++
+    "foreign fillNan \"xy_s6_fill_nan\" : Array Float -> Array Float\n"
+  let s6FfiShell :=
+    "shell module Main exposing (main)\n" ++
+    "import Ffi.Views\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let v0 = Views.Vertex { pos = Vec3.new 1.0f32 2.0f32 3.0f32, uv = Vec2.new 4.0f32 5.0f32, color = 10u32 }\n" ++
+    "      v1 = Views.Vertex { pos = Vec3.new 10.0f32 20.0f32 30.0f32, uv = Vec2.new 40.0f32 50.0f32, color = 100u32 }\n" ++
+    "      verts = [v0, v1]\n" ++
+    "      Console.printInt !c (Views.sumVertsArr &verts)\n" ++
+    "      Console.printInt !c (Views.sumVertsSlice (Array.slice &verts 1 2))\n" ++
+    "      emptyArr = Array.replicate 0 0\n" ++
+    "      Console.printInt !c (Views.checkEmptyArr &emptyArr + Views.checkEmptySlice (Array.asSlice &emptyArr))\n" ++
+    "      txt = \"  ABC  \"\n" ++
+    "      Console.printInt !c (Views.strSum (StrSlice.trim (String.asSlice &txt)))\n" ++
+    "      fbuf = Array.replicate 3 0.0\n" ++
+    "      fbuf = Views.fillFloats fbuf 10.0\n" ++
+    "      fsum = case Float.toInt (copy (Array.get &fbuf 0) + copy (Array.get &fbuf 1) + copy (Array.get &fbuf 2)) of\n" ++
+    "        Just n -> n\n" ++
+    "        Nothing -> -1\n" ++
+    "      Console.printInt !c fsum\n" ++
+    "      bbuf = Array.replicate 4 0u8\n" ++
+    "      nwritten = Views.fillBytes !bbuf\n" ++
+    "      Console.printInt !c (nwritten * 1000 + Byte.toInt (copy (Array.get &bbuf 0)) + Byte.toInt (copy (Array.get &bbuf 2)))\n" ++
+    "  in c\n"
+  runNativeCase tc "stage6_ffi_decoupled_views_and_owned_fill"
+    [("FfiViews.xy", s6FfiMod), ("Main.xy", s6FfiShell)]
+    [s6FfiShimPath]
+    "209\n190\n2\n198\n36\n3132\n"
+  -- Verify C writing NaN into uniquely owned `Array Float` fill buffer traps at the FFI return boundary!
+  let s6NanShell :=
+    "shell module Main exposing (main)\n" ++
+    "import Ffi.Views\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let buf = Array.replicate 2 1.0\n" ++
+    "      buf = Views.fillNan buf\n" ++
+    "  in Console.printInt c (Array.length &buf)\n"
+  let progS6Nan <-
+    match compileModulesToCore [("FfiViews.xy", s6FfiMod), ("Main.xy", s6NanShell)] with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [stage6_ffi_owned_fill_nan_traps]: compile error: {e.message}"
+  let llS6NanPath : System.FilePath := "out/m3_native/stage6_ffi_owned_fill_nan_traps.ll"
+  let llS6Nan <-
+    match emitLlvmModule progS6Nan true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [stage6_ffi_owned_fill_nan_traps]: emitLlvmModule failed: {err}"
+  IO.FS.writeFile llS6NanPath llS6Nan
+  match <- verifyLlvmIr tc llS6NanPath with
+  | .ok () => pure ()
+  | .error err => throw <| IO.userError s!"FAIL [stage6_ffi_owned_fill_nan_traps]: opt verify failed:\n{err}"
+  let binS6NanPath : System.FilePath := "out/m3_native/stage6_ffi_owned_fill_nan_traps_O3"
+  match <- compileLlvmIr tc llS6NanPath [("runtime/xylem_rt.c" : System.FilePath), s6FfiShimPath] binS6NanPath #["-O3"] with
+  | .ok () => pure ()
+  | .error err => throw <| IO.userError s!"FAIL [stage6_ffi_owned_fill_nan_traps]: clang failed:\n{err}"
+  let s6NanOut <- IO.Process.output { cmd := binS6NanPath.toString, args := #[], env := leakEnv }
+  if s6NanOut.exitCode == 0 || !containsSubstr s6NanOut.stderr "non-finite float" then
+    throw <| IO.userError s!"FAIL [stage6_ffi_owned_fill_nan_traps]: expected trap `non-finite float`, got exit={s6NanOut.exitCode} stderr=`{s6NanOut.stderr}`"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
@@ -5188,6 +5618,50 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "qed\n")
     0 2
 
+  -- Stage 6: HOL export & VCs for Slice / StrSlice (trapping bounds VCs proved by `arith`; `try*` / `asSlice` = 0 VCs)
+  assertVerifyOk "stage6_hol_slices_and_strslice_verified"
+    ("core module SliceHol exposing (safeHead, safeSliceLen, safeByte, safeTryOps)\n\n" ++
+     "safeHead : Slice Int -> Int\n" ++
+     "safeHead sl = copy (Slice.get sl 0)\n\n" ++
+     "safeSliceLen : &Array Int -> Int -> Int\n" ++
+     "safeSliceLen arr n =\n" ++
+     "  let sl = Array.slice arr 0 n\n" ++
+     "  in Slice.len sl\n\n" ++
+     "safeByte : StrSlice -> Byte\n" ++
+     "safeByte s = StrSlice.byteAt s 0\n\n" ++
+     "safeTryOps : &Array Int -> &String -> (Int, Int)\n" ++
+     "safeTryOps arr s =\n" ++
+     "  let sl = Array.asSlice arr\n" ++
+     "      sv = String.asSlice s\n" ++
+     "      _m1 = Array.trySlice arr 0 5\n" ++
+     "      _m2 = Slice.tryGet sl 99\n" ++
+     "      _m3 = StrSlice.trySub sv 0 1\n" ++
+     "  in (Slice.len sl, StrSlice.len sv)\n")
+    ("proof SliceHol\n" ++
+     "requires safeHead (sl : Array Int) : 1 <= Array.length sl\n" ++
+     "requires safeSliceLen (arr : Array Int) (n : Int) : 0 <= n /\\ n <= Array.length arr\n" ++
+     "requires safeByte (s : String) : 1 <= String.length s\n" ++
+     "requires safeTryOps (arr : Array Int) (s : String) : True\n" ++
+     "discharge_all by arith\n")
+    3 3
+
+  assertVerifyReject "stage6_hol_unguarded_slice_get_rejected"
+    ("core module BadSliceHol exposing (badHead)\n\n" ++
+     "badHead : Slice Int -> Int\n" ++
+     "badHead sl = copy (Slice.get sl 0)\n")
+    ("proof BadSliceHol\n" ++
+     "discharge_all by arith\n")
+    "badHead_index_bounds_1"
+
+  assertVerifyReject "stage6_hol_unguarded_string_slice_rejected"
+    ("core module BadStrSliceHol exposing (badSub)\n\n" ++
+     "badSub : &String -> StrSlice\n" ++
+     "badSub s = String.slice s 0 1\n")
+    ("proof BadStrSliceHol\n" ++
+     "requires badSub (s : String) : 1 <= String.length s\n" ++
+     "discharge_all by arith\n")
+    "badSub_slice_bounds_1"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -5198,5 +5672,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-5 tests passed (unit + zero-cost/unboxed/packed-handle IR checks + 222 rejection + 74+ HOL/Isar verification & soundness regression + 93 differential + 10 native shell/FFI/concurrency + 3 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-6 tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 233 rejection + 77+ HOL/Isar verification & soundness regression + 98 differential + 11 native shell/FFI/concurrency + 4 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

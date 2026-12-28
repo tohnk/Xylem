@@ -27,6 +27,7 @@ inductive TyExpr where
   | tuple (elems : List TyExpr) (span : Span)
   | borrow (lifetime : Option String) (inner : TyExpr) (span : Span)
   | arrow (arg : TyExpr) (ret : TyExpr) (span : Span)
+  | forallLt (lts : List String) (body : TyExpr) (span : Span)
   | paren (inner : TyExpr) (span : Span)
   deriving Repr, BEq
 
@@ -263,6 +264,7 @@ def TyExpr.span : TyExpr -> Span
   | .tuple _ s => s
   | .borrow _ _ s => s
   | .arrow _ _ s => s
+  | .forallLt _ _ s => s
   | .paren _ s => s
 
 end Xylem.Core

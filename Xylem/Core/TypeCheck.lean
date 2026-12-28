@@ -44,6 +44,8 @@ inductive InferTy where
   | console
   | file
   | array (elem : InferTy)
+  | slice (lifetime : String) (elem : InferTy)
+  | strSlice (lifetime : String)
   | box (elem : InferTy)
   | arena (elem : InferTy)
   | arenaId (elem : InferTy)
@@ -64,7 +66,7 @@ inductive InferTy where
   | borrow (lifetime : String) (inner : InferTy)
   | tuple (elems : List InferTy)
   | con (name : String) (lifetimes : List String) (args : List InferTy)
-  | fn (params : List InferTy) (ret : InferTy)
+  | fn (params : List InferTy) (ret : InferTy) (hrLts : List String := [])
   deriving Repr, BEq
 
 abbrev Subst := List (Nat × InferTy)
@@ -99,6 +101,8 @@ def applySubstLoop (fuel : Nat) (s : Subst) (t : InferTy) : InferTy :=
     | .console => .console
     | .file => .file
     | .array e => .array (applySubstLoop fuel' s e)
+    | .slice lt e => .slice lt (applySubstLoop fuel' s e)
+    | .strSlice lt => .strSlice lt
     | .box e => .box (applySubstLoop fuel' s e)
     | .arena e => .arena (applySubstLoop fuel' s e)
     | .arenaId e => .arenaId (applySubstLoop fuel' s e)
@@ -119,7 +123,7 @@ def applySubstLoop (fuel : Nat) (s : Subst) (t : InferTy) : InferTy :=
     | .borrow lt inner => .borrow lt (applySubstLoop fuel' s inner)
     | .tuple es => .tuple (es.map (applySubstLoop fuel' s))
     | .con n lts args => .con n lts (args.map (applySubstLoop fuel' s))
-    | .fn ps ret => .fn (ps.map (applySubstLoop fuel' s)) (applySubstLoop fuel' s ret)
+    | .fn ps ret hrLts => .fn (ps.map (applySubstLoop fuel' s)) (applySubstLoop fuel' s ret) hrLts
 
 def applySubst (s : Subst) (t : InferTy) : InferTy :=
   applySubstLoop (s.length + 32) s t
@@ -148,6 +152,11 @@ def InferTy.render : InferTy -> String :=
       | .console => "Console"
       | .file => "File"
       | .array e => s!"Array {go fuel' e}"
+      | .slice lt e =>
+        let ltStr := if lt.startsWith "_elid" then "" else s!"'{lt} "
+        s!"Slice {ltStr}{go fuel' e}"
+      | .strSlice lt =>
+        if lt.startsWith "_elid" then "StrSlice" else s!"StrSlice '{lt}"
       | .box e => s!"Box {go fuel' e}"
       | .arena e => s!"Arena {go fuel' e}"
       | .arenaId e => s!"ArenaId {go fuel' e}"
@@ -175,18 +184,21 @@ def InferTy.render : InferTy -> String :=
         let argParts := args.map fun a =>
           let s := go fuel' a
           match a with
-          | .con _ _ (_ :: _) | .fn _ _ | .array _ | .box _ | .arena _
+          | .con _ _ (_ :: _) | .fn _ _ _ | .array _ | .slice _ _ | .strSlice _ | .box _ | .arena _
           | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
           | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => s!"({s})"
           | _ => s
         n ++ " " ++ String.intercalate " " (ltParts ++ argParts)
-      | .fn ps ret =>
+      | .fn ps ret hrLts =>
         let pStrs := ps.map fun p =>
           let s := go fuel' p
           match p with
-          | .fn _ _ => s!"({s})"
+          | .fn _ _ _ => s!"({s})"
           | _ => s
-        String.intercalate " -> " (pStrs ++ [go fuel' ret])
+        let base := String.intercalate " -> " (pStrs ++ [go fuel' ret])
+        let explicitHr := hrLts.filter (fun l => !l.startsWith "_elid")
+        if explicitHr.isEmpty then base
+        else "forall " ++ String.intercalate " " (explicitHr.map (fun l => s!"'{l}")) ++ ". " ++ base
   go 64
 
 def occursInLoop (fuel : Nat) (id : Nat) (s : Subst) (t : InferTy) : Bool :=
@@ -196,13 +208,13 @@ def occursInLoop (fuel : Nat) (id : Nat) (s : Subst) (t : InferTy) : Bool :=
     match applySubst s t with
     | .tVar id' => id == id'
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
-    | .bool | .char | .string | .unit | .console | .file | .scope => false
-    | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
+    | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope => false
+    | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => occursInLoop fuel' id s e
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r => occursInLoop fuel' id s q || occursInLoop fuel' id s r
     | .tuple es => es.any (occursInLoop fuel' id s)
     | .con _ _ args => args.any (occursInLoop fuel' id s)
-    | .fn ps ret => ps.any (occursInLoop fuel' id s) || occursInLoop fuel' id s ret
+    | .fn ps ret _ => ps.any (occursInLoop fuel' id s) || occursInLoop fuel' id s ret
 
 mutual
   def unifyListLoop (fuel' : Nat) (rigidVars : List Nat) (sp : Span) :
@@ -225,7 +237,7 @@ mutual
       | .byte, .byte | .float, .float | .float32, .float32
       | .vec2, .vec2 | .vec3, .vec3 | .vec4, .vec4
       | .bool, .bool | .char, .char
-      | .string, .string | .unit, .unit | .console, .console | .file, .file | .scope, .scope =>
+      | .string, .string | .strSlice _, .strSlice _ | .unit, .unit | .console, .console | .file, .file | .scope, .scope =>
         .ok s
       | .tVar i, .tVar j =>
         if i == j then .ok s
@@ -250,6 +262,7 @@ mutual
         else
           .ok ((j, other) :: s)
       | .array e1, .array e2 => unifyLoop fuel' rigidVars sp e1 e2 s
+      | .slice _ e1, .slice _ e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .box e1, .box e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .arena e1, .arena e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .arenaId e1, .arenaId e2 => unifyLoop fuel' rigidVars sp e1 e2 s
@@ -282,7 +295,7 @@ mutual
           .error { span := sp, message := s!"type mismatch: expected `{a.render}`, got `{b.render}`" }
         else
           unifyListLoop fuel' rigidVars sp (args1.zip args2) s
-      | .fn ps1 r1, .fn ps2 r2 =>
+      | .fn ps1 r1 _, .fn ps2 r2 _ =>
         if ps1.length != ps2.length then
           .error { span := sp, message := s!"function arity mismatch: expected `{a.render}` ({ps1.length} arg(s)), got `{b.render}` ({ps2.length} arg(s)); Xylem has no implicit partial application" }
         else
@@ -370,7 +383,11 @@ inductive BuiltinOp where
   | boolCompare | unitCompare
   -- Milestone 3 String / Array / Arena / Linear IO
   | stringLength | stringAppend | stringFromInt | stringCompare | stringByteAt | stringFromUtf8
-  | arrayLength | arrayGet | arraySet | arrayPush | arraySwap | arrayAppend
+  | stringAsSlice | stringSlice | stringTrySlice
+  | strSliceLen | strSliceByteAt | strSliceSub | strSliceTrySub | strSliceToString | strSliceTrim | strSliceSplit | strSliceCompare
+  | arrayLength | arrayGet | arraySet | arrayPush | arraySwap | arrayAppend | arrayReplicate
+  | arrayAsSlice | arraySlice | arrayTrySlice
+  | sliceLen | sliceGet | sliceTryGet | sliceSub | sliceTrySub | sliceToArray
   | boxNew | boxUnbox | boxGet
   | arenaNew | arenaAlloc | arenaGet | arenaTryGet | arenaLen | arenaIdIndex
   | slotMapNew | slotMapInsert | slotMapGet | slotMapRemove | slotMapLen | slotMapDrain | slotIdCompare
@@ -534,6 +551,8 @@ private def substVars (mapping : List (Nat × InferTy)) (t : InferTy) : InferTy 
       | .char => .char | .string => .string | .unit => .unit
       | .console => .console | .file => .file | .scope => .scope
       | .array e => .array (go fuel' e)
+      | .slice lt e => .slice lt (go fuel' e)
+      | .strSlice lt => .strSlice lt
       | .box e => .box (go fuel' e)
       | .arena e => .arena (go fuel' e)
       | .arenaId e => .arenaId (go fuel' e)
@@ -553,7 +572,7 @@ private def substVars (mapping : List (Nat × InferTy)) (t : InferTy) : InferTy 
       | .borrow lt inner => .borrow lt (go fuel' inner)
       | .tuple es => .tuple (es.map (go fuel'))
       | .con n lts args => .con n lts (args.map (go fuel'))
-      | .fn ps ret => .fn (ps.map (go fuel')) (go fuel' ret)
+      | .fn ps ret hrLts => .fn (ps.map (go fuel')) (go fuel' ret) hrLts
   go 64 t
 
 structure TypeEnv where
@@ -590,6 +609,7 @@ def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : 
       match applySubst s ty with
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
       | .vec2 | .vec3 | .vec4 | .bool | .char | .unit | .borrow _ _
+      | .slice _ _ | .strSlice _
       | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => .copy
       | .console | .file | .scope
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => .linear
@@ -604,7 +624,7 @@ def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : 
         | _ => .affine
       | .tVar id =>
         if linearVars.contains id then .linear else .affine
-      | .fn _ _ => .affine
+      | .fn _ _ _ => .affine
       | .tuple es =>
         let ks := es.map (go fuel' visited)
         if ks.contains .linear then .linear
@@ -865,19 +885,52 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "String", "compare" => some (.stringCompare, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" .string] ordTy))
   | "String", "byteAt" => some (.stringByteAt, mono (.fn [.borrow "_elid0" .string, .int] .byte))
   | "String", "fromUtf8" => some (.stringFromUtf8, mono (.fn [.array .byte] resIntStr))
-  -- Array (polymorphic in affine `a`!)
+  | "String", "asSlice" => some (.stringAsSlice, mono (.fn [.borrow "a" .string] (.strSlice "a")))
+  | "String", "slice" => some (.stringSlice, mono (.fn [.borrow "a" .string, .int, .int] (.strSlice "a")))
+  | "String", "trySlice" => some (.stringTrySlice, mono (.fn [.borrow "a" .string, .int, .int] (.con "Maybe" [] [.strSlice "a"])))
+  -- Stage 6: Zero-copy `StrSlice 'a`
+  | "StrSlice", "len" => some (.strSliceLen, mono (.fn [.strSlice "_elid0"] .int))
+  | "StrSlice", "byteAt" => some (.strSliceByteAt, mono (.fn [.strSlice "_elid0", .int] .byte))
+  | "StrSlice", "sub" => some (.strSliceSub, mono (.fn [.strSlice "a", .int, .int] (.strSlice "a")))
+  | "StrSlice", "trySub" => some (.strSliceTrySub, mono (.fn [.strSlice "a", .int, .int] (.con "Maybe" [] [.strSlice "a"])))
+  | "StrSlice", "toString" => some (.strSliceToString, mono (.fn [.strSlice "_elid0"] .string))
+  | "StrSlice", "trim" => some (.strSliceTrim, mono (.fn [.strSlice "a"] (.strSlice "a")))
+  | "StrSlice", "split" => some (.strSliceSplit, mono (.fn [.strSlice "a", .char] (.array (.strSlice "a"))))
+  | "StrSlice", "compare" => some (.strSliceCompare, mono (.fn [.strSlice "_elid0", .strSlice "_elid1"] ordTy))
+  -- Array (polymorphic in affine `a`, read-only slices support `linear a`!)
   | "Array", "length" =>
-    some (.arrayLength, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.borrow "_elid0" (.array (.tVar 0))] .int })
+    some (.arrayLength, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "_elid0" (.array (.tVar 0))] .int })
   | "Array", "get" =>
-    some (.arrayGet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.borrow "a" (.array (.tVar 0)), .int] (.borrow "a" (.tVar 0)) })
+    some (.arrayGet, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "a" (.array (.tVar 0)), .int] (.borrow "a" (.tVar 0)) })
   | "Array", "set" =>
     some (.arraySet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.array (.tVar 0), .int, .tVar 0] (.array (.tVar 0)) })
   | "Array", "push" =>
-    some (.arrayPush, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.array (.tVar 0), .tVar 0] (.array (.tVar 0)) })
+    some (.arrayPush, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .tVar 0] (.array (.tVar 0)) })
   | "Array", "swap" =>
-    some (.arraySwap, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.array (.tVar 0), .int, .int] (.array (.tVar 0)) })
+    some (.arraySwap, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .int, .int] (.array (.tVar 0)) })
   | "Array", "append" =>
-    some (.arrayAppend, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.array (.tVar 0), .array (.tVar 0)] (.array (.tVar 0)) })
+    some (.arrayAppend, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .array (.tVar 0)] (.array (.tVar 0)) })
+  | "Array", "replicate" =>
+    some (.arrayReplicate, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.int, .tVar 0] (.array (.tVar 0)) })
+  | "Array", "asSlice" =>
+    some (.arrayAsSlice, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "a" (.array (.tVar 0))] (.slice "a" (.tVar 0)) })
+  | "Array", "slice" =>
+    some (.arraySlice, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "a" (.array (.tVar 0)), .int, .int] (.slice "a" (.tVar 0)) })
+  | "Array", "trySlice" =>
+    some (.arrayTrySlice, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "a" (.array (.tVar 0)), .int, .int] (.con "Maybe" [] [.slice "a" (.tVar 0)]) })
+  -- Stage 6: Zero-copy `Slice 'a a`
+  | "Slice", "len" =>
+    some (.sliceLen, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slice "_elid0" (.tVar 0)] .int })
+  | "Slice", "get" =>
+    some (.sliceGet, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slice "a" (.tVar 0), .int] (.borrow "a" (.tVar 0)) })
+  | "Slice", "tryGet" =>
+    some (.sliceTryGet, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slice "a" (.tVar 0), .int] (.con "Maybe" [] [.borrow "a" (.tVar 0)]) })
+  | "Slice", "sub" =>
+    some (.sliceSub, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slice "a" (.tVar 0), .int, .int] (.slice "a" (.tVar 0)) })
+  | "Slice", "trySub" =>
+    some (.sliceTrySub, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slice "a" (.tVar 0), .int, .int] (.con "Maybe" [] [.slice "a" (.tVar 0)]) })
+  | "Slice", "toArray" =>
+    some (.sliceToArray, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.slice "_elid0" (.tVar 0)] (.array (.tVar 0)) })
   -- Stage 5: Explicit heap indirection `Box a` (supports both affine and linear `a`)
   | "Box", "new" =>
     some (.boxNew, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.tVar 0] (.box (.tVar 0)) })
@@ -1058,21 +1111,27 @@ private def collectTyExprVars (te : TyExpr) : List (String × Bool) :=
     | .borrow _ inner _ => go acc inner
     | .tuple es _ => es.foldl go acc
     | .arrow a b _ => go (go acc a) b
+    | .forallLt _ body _ => go acc body
     | .paren inner _ => go acc inner
   go [] te
 
 private def countElidedBorrows (te : TyExpr) : List (Option String) :=
   let rec go : TyExpr -> List (Option String)
     | .borrow lt inner _ => lt :: go inner
+    | .con "Slice" lts args _ =>
+      (if lts.isEmpty then [none] else lts.map some) ++ args.foldl (fun a e => a ++ go e) []
+    | .con "StrSlice" lts _ _ =>
+      if lts.isEmpty then [none] else lts.map some
     | .con _ lts args _ => lts.map some ++ args.foldl (fun a e => a ++ go e) []
     | .tuple es _ => es.foldl (fun a e => a ++ go e) []
-    | .arrow _ _ _ => [] -- Nested function types have independent lifetime elision scopes
+    | .arrow _ _ _ | .forallLt _ _ _ => [] -- Nested function types have independent lifetime elision scopes
     | .paren inner _ => go inner
     | .unit _ | .var _ _ _ => []
   go te
 
 /-- Collect ALL explicit named lifetimes (`'a`) anywhere in a parameter `TyExpr`, including
-    inside higher-order function-type parameters such as `(Int -> (&'a String, &'b String)) -> ...`. -/
+    inside higher-order function-type parameters such as `(Int -> (&'a String, &'b String)) -> ...`,
+    while respecting `forall 'a.` binders (which do not escape outward). -/
 private def collectExplicitLts (te : TyExpr) : List String :=
   let rec go : TyExpr -> List String
     | .borrow (some lt) inner _ => lt :: go inner
@@ -1080,6 +1139,7 @@ private def collectExplicitLts (te : TyExpr) : List String :=
     | .con _ lts args _ => lts ++ args.foldl (fun a e => a ++ go e) []
     | .tuple es _ => es.foldl (fun a e => a ++ go e) []
     | .arrow a b _ => go a ++ go b
+    | .forallLt bound body _ => (go body).filter (fun l => !bound.contains l)
     | .paren inner _ => go inner
     | .unit _ | .var _ _ _ => []
   go te
@@ -1087,12 +1147,14 @@ private def collectExplicitLts (te : TyExpr) : List String :=
 private def collectInferOuterBorrows (t : InferTy) : List String :=
   let rec go : InferTy -> List String
     | .borrow lt inner => lt :: go inner
+    | .slice lt inner => lt :: go inner
+    | .strSlice lt => [lt]
     | .con _ lts args => lts ++ args.foldl (fun a e => a ++ go e) []
     | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e => go e
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r => go q ++ go r
     | .tuple es => es.foldl (fun a e => a ++ go e) []
-    | .fn _ _ => [] -- Nested function types have independent lifetime elision scopes
+    | .fn _ _ _ => [] -- Nested function types have independent lifetime elision scopes
     | _ => []
   go t
 
@@ -1100,7 +1162,40 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
     (tvMap : List (String × Nat)) (allowedLifetimes : Option (List String))
     (defaultReturnLt? : Option String) (t : TyExpr)
     (allowLinearVar : Bool := false) : Except TypeError InferTy := do
-  let rec go (fuel : Nat) (elidIdx : Nat) (retLt? : Option String) (isReturnPos : Bool)
+  let resolveLifetime (allowedLts : Option (List String)) (isReturnPos : Bool)
+      (retLt? : Option String) (inScopeLts : List String) (elidIdx : Nat)
+      (lt? : Option String) (sp : Span) (kindLabel : String) : Except TypeError (String × Nat) := do
+    match lt? with
+    | some lt =>
+      match allowedLts with
+      | some allowed =>
+        if !allowed.contains lt then
+          throw { span := sp, message := s!"undeclared lifetime `'{lt}` in type declaration" }
+        pure (lt, elidIdx)
+      | none =>
+        if isReturnPos && !inScopeLts.contains lt then
+          throw { span := sp, message := s!"undeclared return lifetime `'{lt}` (must appear in a parameter type)" }
+        pure (lt, elidIdx)
+    | none =>
+      match allowedLts with
+      | some _ =>
+        throw { span := sp, message := s!"{kindLabel} in `data` or `record` declarations must name an explicit lifetime (e.g. `&'a T` / `Slice 'a T` / `StrSlice 'a`)" }
+      | none =>
+        if isReturnPos then
+          match retLt? with
+          | some rlt => pure (rlt, elidIdx)
+          | none =>
+            throw { span := sp, message := "ambiguous or missing lifetime on returned borrow or slice (annotate explicitly with `'a`)" }
+        else
+          pure (s!"_elid{elidIdx}", elidIdx + 1)
+  let rec dedupLts : List String -> List String
+    | [] => []
+    | x :: xs => let r := dedupLts xs; if r.contains x then r else x :: r
+  let rec hasDupLts : List String -> Bool
+    | [] => false
+    | x :: xs => xs.contains x || hasDupLts xs
+  let rec go (fuel : Nat) (elidIdx : Nat) (allowedLts : Option (List String))
+      (retLt? : Option String) (isReturnPos : Bool) (isTopFn : Bool)
       (inScopeLts : List String) (te : TyExpr) :
       Except TypeError (InferTy × Nat) := do
     match fuel with
@@ -1108,7 +1203,7 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
     | fuel' + 1 =>
       match te with
       | .unit _ => return (.unit, elidIdx)
-      | .paren inner _ => go fuel' elidIdx retLt? isReturnPos inScopeLts inner
+      | .paren inner _ => go fuel' elidIdx allowedLts retLt? isReturnPos isTopFn inScopeLts inner
       | .var name isLin sp =>
         if isLin && !allowLinearVar then
           throw { span := sp, message := s!"`linear` type-variable kind annotation `{name}` is only allowed in top-level function type signatures" }
@@ -1116,37 +1211,14 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
         | some (_, id) => return (.tVar id, elidIdx)
         | none => throw { span := sp, message := s!"unbound type variable `{name}`" }
       | .borrow lt? inner sp =>
-        let (resolvedLt, nextIdx) <-
-          match lt? with
-          | some lt =>
-            match allowedLifetimes with
-            | some allowed =>
-              if !allowed.contains lt then
-                throw { span := sp, message := s!"undeclared lifetime `'{lt}` in type declaration" }
-              pure (lt, elidIdx)
-            | none =>
-              if isReturnPos && !inScopeLts.contains lt then
-                throw { span := sp, message := s!"undeclared return lifetime `'{lt}` (must appear in a parameter type)" }
-              pure (lt, elidIdx)
-          | none =>
-            match allowedLifetimes with
-            | some _ =>
-              throw { span := sp, message := "borrows in `data` or `record` declarations must name an explicit lifetime (e.g. `&'a T`)" }
-            | none =>
-              if isReturnPos then
-                match retLt? with
-                | some rlt => pure (rlt, elidIdx)
-                | none =>
-                  throw { span := sp, message := "ambiguous or missing lifetime on returned borrow (annotate explicitly with `&'a`)" }
-              else
-                pure (s!"_elid{elidIdx}", elidIdx + 1)
-        let (cInner, nextIdx2) <- go fuel' nextIdx retLt? isReturnPos inScopeLts inner
+        let (resolvedLt, nextIdx) <- resolveLifetime allowedLts isReturnPos retLt? inScopeLts elidIdx lt? sp "borrows"
+        let (cInner, nextIdx2) <- go fuel' nextIdx allowedLts retLt? isReturnPos false inScopeLts inner
         return (.borrow resolvedLt cInner, nextIdx2)
       | .tuple es _ =>
         let mut idx := elidIdx
         let mut out : List InferTy := []
         for e in es do
-          let (ce, idx') <- go fuel' idx retLt? isReturnPos inScopeLts e
+          let (ce, idx') <- go fuel' idx allowedLts retLt? isReturnPos false inScopeLts e
           out := out ++ [ce]
           idx := idx'
         return (.tuple out, idx)
@@ -1168,90 +1240,105 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
       | .con "File" [] [] _ => return (.file, elidIdx)
       | .con "Scope" [] [] _ => return (.scope, elidIdx)
       | .con "Array" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.array ce, idx')
       | .con "Array" _ args sp =>
         throw { span := sp, message := s!"`Array` expects 1 type argument, got {args.length}" }
+      | .con "Slice" lts [elem] sp =>
+        if lts.length > 1 then
+          throw { span := sp, message := s!"`Slice` expects at most 1 lifetime parameter, got {lts.length}" }
+        let (resolvedLt, nextIdx) <- resolveLifetime allowedLts isReturnPos retLt? inScopeLts elidIdx lts.head? sp "`Slice`"
+        let (ce, idx') <- go fuel' nextIdx allowedLts retLt? isReturnPos false inScopeLts elem
+        return (.slice resolvedLt ce, idx')
+      | .con "Slice" _ args sp =>
+        throw { span := sp, message := s!"`Slice` expects 1 type argument (and optional lifetime `'a`), got {args.length}" }
+      | .con "StrSlice" lts [] sp =>
+        if lts.length > 1 then
+          throw { span := sp, message := s!"`StrSlice` expects at most 1 lifetime parameter, got {lts.length}" }
+        let (resolvedLt, nextIdx) <- resolveLifetime allowedLts isReturnPos retLt? inScopeLts elidIdx lts.head? sp "`StrSlice`"
+        return (.strSlice resolvedLt, nextIdx)
+      | .con "StrSlice" _ args sp =>
+        throw { span := sp, message := s!"`StrSlice` expects 0 type arguments (and optional lifetime `'a`), got {args.length}" }
       | .con "Box" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.box ce, idx')
       | .con "Box" _ args sp =>
         throw { span := sp, message := s!"`Box` expects 1 type argument, got {args.length}" }
       | .con "Arena" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.arena ce, idx')
       | .con "Arena" _ args sp =>
         throw { span := sp, message := s!"`Arena` expects 1 type argument, got {args.length}" }
       | .con "ArenaId" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.arenaId ce, idx')
       | .con "ArenaId" _ args sp =>
         throw { span := sp, message := s!"`ArenaId` expects 1 type argument, got {args.length}" }
       | .con "SlotMap" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.slotMap ce, idx')
       | .con "SlotMap" _ args sp =>
         throw { span := sp, message := s!"`SlotMap` expects 1 type argument, got {args.length}" }
       | .con "SlotId" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.slotId ce, idx')
       | .con "SlotId" _ args sp =>
         throw { span := sp, message := s!"`SlotId` expects 1 type argument, got {args.length}" }
       | .con "CompactSlotMap" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.compactSlotMap ce, idx')
       | .con "CompactSlotMap" _ args sp =>
         throw { span := sp, message := s!"`CompactSlotMap` expects 1 type argument, got {args.length}" }
       | .con "CompactSlotId" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.compactSlotId ce, idx')
       | .con "CompactSlotId" _ args sp =>
         throw { span := sp, message := s!"`CompactSlotId` expects 1 type argument, got {args.length}" }
       | .con "SecondaryMap" [] [keyT, valT] _ =>
-        let (ck, idx1) <- go fuel' elidIdx retLt? isReturnPos inScopeLts keyT
-        let (cv, idx2) <- go fuel' idx1 retLt? isReturnPos inScopeLts valT
+        let (ck, idx1) <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts keyT
+        let (cv, idx2) <- go fuel' idx1 allowedLts retLt? isReturnPos false inScopeLts valT
         return (.secondaryMap ck cv, idx2)
       | .con "SecondaryMap" _ args sp =>
         throw { span := sp, message := s!"`SecondaryMap` expects 2 type arguments, got {args.length}" }
       | .con "GcArena" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.gcArena ce, idx')
       | .con "GcArena" _ args sp =>
         throw { span := sp, message := s!"`GcArena` expects 1 type argument, got {args.length}" }
       | .con "GcId" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.gcId ce, idx')
       | .con "GcId" _ args sp =>
         throw { span := sp, message := s!"`GcId` expects 1 type argument, got {args.length}" }
       | .con "Sender" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.sender ce, idx')
       | .con "Sender" _ args sp =>
         throw { span := sp, message := s!"`Sender` expects 1 type argument, got {args.length}" }
       | .con "Receiver" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.receiver ce, idx')
       | .con "Receiver" _ args sp =>
         throw { span := sp, message := s!"`Receiver` expects 1 type argument, got {args.length}" }
       | .con "Reply" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.reply ce, idx')
       | .con "Reply" _ args sp =>
         throw { span := sp, message := s!"`Reply` expects 1 type argument, got {args.length}" }
       | .con "Awaiter" [] [elem] _ =>
-        let (ce, idx') <- go fuel' elidIdx retLt? isReturnPos inScopeLts elem
+        let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.awaiter ce, idx')
       | .con "Awaiter" _ args sp =>
         throw { span := sp, message := s!"`Awaiter` expects 1 type argument, got {args.length}" }
       | .con "ReqSender" [] [reqT, respT] _ =>
-        let (cq, idx1) <- go fuel' elidIdx retLt? isReturnPos inScopeLts reqT
-        let (cr, idx2) <- go fuel' idx1 retLt? isReturnPos inScopeLts respT
+        let (cq, idx1) <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts reqT
+        let (cr, idx2) <- go fuel' idx1 allowedLts retLt? isReturnPos false inScopeLts respT
         return (.reqSender cq cr, idx2)
       | .con "ReqSender" _ args sp =>
         throw { span := sp, message := s!"`ReqSender` expects 2 type arguments, got {args.length}" }
       | .con "ReqReceiver" [] [reqT, respT] _ =>
-        let (cq, idx1) <- go fuel' elidIdx retLt? isReturnPos inScopeLts reqT
-        let (cr, idx2) <- go fuel' idx1 retLt? isReturnPos inScopeLts respT
+        let (cq, idx1) <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts reqT
+        let (cr, idx2) <- go fuel' idx1 allowedLts retLt? isReturnPos false inScopeLts respT
         return (.reqReceiver cq cr, idx2)
       | .con "ReqReceiver" _ args sp =>
         throw { span := sp, message := s!"`ReqReceiver` expects 2 type arguments, got {args.length}" }
@@ -1272,7 +1359,7 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
           if args.length != expArgs then
             throw { span := sp, message := s!"type `{name}` expects {expArgs} type argument(s), got {args.length}" }
           for lt in lts do
-            match allowedLifetimes with
+            match allowedLts with
             | some allowed =>
               if !allowed.contains lt then
                 throw { span := sp, message := s!"undeclared lifetime `'{lt}` in type declaration" }
@@ -1282,10 +1369,52 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
           let mut idx := elidIdx
           let mut cargs : List InferTy := []
           for a in args do
-            let (ca, idx') <- go fuel' idx retLt? isReturnPos inScopeLts a
+            let (ca, idx') <- go fuel' idx allowedLts retLt? isReturnPos false inScopeLts a
             cargs := cargs ++ [ca]
             idx := idx'
           return (.con canonName lts cargs, idx)
+      | .forallLt boundLts body sp =>
+        if hasDupLts boundLts then
+          throw { span := sp, message := "duplicate lifetime parameter in `forall`" }
+        let rec unwrapP : TyExpr -> TyExpr
+          | .paren inner _ => unwrapP inner
+          | other => other
+        match unwrapP body with
+        | .arrow a b _ =>
+          let rec collectForallChain (f : Nat) (cur : TyExpr) : List TyExpr × TyExpr :=
+            match f with
+            | 0 => ([], cur)
+            | f' + 1 =>
+              match cur with
+              | .arrow lhs rhs _ =>
+                let (ps, r) := collectForallChain f' rhs
+                (lhs :: ps, r)
+              | other => ([], other)
+          let (restPs, retTe) := collectForallChain 64 b
+          let paramTes := a :: restPs
+          let ownExplicitLts := boundLts ++ paramTes.foldl (fun acc p => acc ++ collectExplicitLts p) []
+          let retHasElided := (countElidedBorrows retTe).any Option.isNone
+          let innerAllowed := allowedLts.map (· ++ boundLts)
+          let mut idx := elidIdx
+          let mut cParams : List InferTy := []
+          for p in paramTes do
+            let (cp, idx') <- go fuel' idx innerAllowed none false false (inScopeLts ++ ownExplicitLts) p
+            cParams := cParams ++ [cp]
+            idx := idx'
+          let actualOuterBorrows := cParams.foldl (fun acc cp => acc ++ collectInferOuterBorrows cp) []
+          let singleInputLt? : Option String :=
+            match actualOuterBorrows with
+            | [lt] => some lt
+            | _ => none
+          if retHasElided && singleInputLt?.isNone then
+            throw { span := retTe.span, message := "cannot elide returned borrow lifetime (including Slice/StrSlice; requires exactly 1 input borrow/slice; annotate explicitly with `'a`)" }
+          let nextRetLt? := if retHasElided then singleInputLt? else retLt?
+          let (cRet, idxEnd) <- go fuel' idx innerAllowed nextRetLt? true false (inScopeLts ++ ownExplicitLts) retTe
+          let autoElids := actualOuterBorrows.filter (fun l => l.startsWith "_elid")
+          let hrLts := if isTopFn then [] else dedupLts (boundLts ++ autoElids)
+          return (.fn cParams cRet hrLts, idxEnd)
+        | _ =>
+          throw { span := sp, message := "`forall` lifetime quantification may only wrap a function type (`forall 'a. ... -> ...`)" }
       | .arrow a b _ =>
         let rec collectChain (f : Nat) (cur : TyExpr) : List TyExpr × TyExpr :=
           match f with
@@ -1303,7 +1432,7 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
         let mut idx := elidIdx
         let mut cParams : List InferTy := []
         for p in paramTes do
-          let (cp, idx') <- go fuel' idx none false (inScopeLts ++ ownExplicitLts) p
+          let (cp, idx') <- go fuel' idx allowedLts none false false (inScopeLts ++ ownExplicitLts) p
           cParams := cParams ++ [cp]
           idx := idx'
         -- Determine the sole outer input borrow lifetime AFTER translating parameters so any
@@ -1314,18 +1443,21 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
           | [lt] => some lt
           | _ => none
         if retHasElided && singleInputLt?.isNone then
-          throw { span := retTe.span, message := "cannot elide returned borrow lifetime (requires exactly 1 input borrow; annotate explicitly with `&'a`)" }
+          throw { span := retTe.span, message := "cannot elide returned borrow lifetime (including Slice/StrSlice; requires exactly 1 input borrow/slice; annotate explicitly with `'a`)" }
         let nextRetLt? := if retHasElided then singleInputLt? else retLt?
-        let (cRet, idxEnd) <- go fuel' idx nextRetLt? true (inScopeLts ++ ownExplicitLts) retTe
-        return (.fn cParams cRet, idxEnd)
+        let (cRet, idxEnd) <- go fuel' idx allowedLts nextRetLt? true false (inScopeLts ++ ownExplicitLts) retTe
+        let autoElids := actualOuterBorrows.filter (fun l => l.startsWith "_elid")
+        let hrLts := if isTopFn then [] else dedupLts autoElids
+        return (.fn cParams cRet hrLts, idxEnd)
   let initIsRet :=
     match allowedLifetimes with
     | some _ => false
     | none =>
       match t with
-      | .arrow _ _ _ => false
+      | .arrow _ _ _ | .forallLt _ _ _ => false
       | _ => true
-  let (res, _) <- go 128 0 defaultReturnLt? initIsRet [] t
+  let initIsTopFn := allowedLifetimes.isNone
+  let (res, _) <- go 128 0 allowedLifetimes defaultReturnLt? initIsRet initIsTopFn [] t
   return res
 
 private structure HoleRecord where
@@ -1449,14 +1581,15 @@ private def checkTypeSatisfiesEq (tenv : TypeEnv) (sp : Span) (s : Subst)
       | .console | .file | .scope
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ =>
         throw { span := sp, message := "linear IO/concurrency capability types do not satisfy `Eq`" }
-      | .borrow _ inner => go fuel' inner
+      | .borrow _ inner | .slice _ inner => go fuel' inner
+      | .strSlice _ => return []
       | .array elem | .box elem => go fuel' elem
       | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ =>
         throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Eq`" }
       | .tVar id =>
         if allowVars then return [id]
         else throw { span := sp, message := s!"cannot verify `Eq` for unresolved type `?t{id}`" }
-      | .fn _ _ =>
+      | .fn _ _ _ =>
         throw { span := sp, message := "function types do not satisfy `Eq` (cannot compare with `==` or `!=`)" }
       | .tuple es =>
         let mut vs : List Nat := []
@@ -1488,16 +1621,16 @@ private def checkTypeSupportsOrd (tenv : TypeEnv) (sp : Span) (t : InferTy) : Ex
     | fuel' + 1 =>
       match ty with
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
-      | .bool | .char | .string | .unit | .slotId _ | .compactSlotId _ => return ()
+      | .bool | .char | .string | .strSlice _ | .unit | .slotId _ | .compactSlotId _ => return ()
       | .box elem => go fuel' elem
       | .console | .file | .scope | .vec2 | .vec3 | .vec4
       | .arena _ | .arenaId _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ | .gcId _
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
-      | .array _ | .borrow _ _ =>
+      | .array _ | .slice _ _ | .borrow _ _ =>
         throw { span := sp, message := s!"cannot derive `Ord` for field type `{ty.render}`" }
       | .tVar _ =>
         throw { span := sp, message := "`deriving (Ord)` on generic type parameters is not supported without type classes; derive `Ord` on concrete types" }
-      | .fn _ _ =>
+      | .fn _ _ _ =>
         throw { span := sp, message := "cannot derive `Ord` for a type containing a function field" }
       | .tuple es =>
         for e in es do go fuel' e
@@ -1694,10 +1827,10 @@ private def inferToMColTy (fuel : Nat) (s : Subst) (t : InferTy) : MColTy :=
     | .borrow _ inner => inferToMColTy fuel' s inner
     | .tuple es => .tuple (es.map (inferToMColTy fuel' s))
     | .con n _ args => .nominal n (args.map (inferToMColTy fuel' s))
-    | .string | .int32 | .uint32 | .uint64 | .float32 | .vec2 | .vec3 | .vec4
-    | .array _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+    | .string | .strSlice _ | .int32 | .uint32 | .uint64 | .float32 | .vec2 | .vec3 | .vec4
+    | .array _ | .slice _ _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
     | .console | .file | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
-    | .fn _ _ | .tVar _ => .other
+    | .fn _ _ _ | .tVar _ => .other
 
 private def tpatToMPat (fuel : Nat) (tenv : TypeEnv) (sp : Span) (p : TPat) :
     Except TypeError MPat :=
@@ -1742,10 +1875,10 @@ private def substInferToMCol (paramMap : List (Nat × MColTy)) : InferTy -> MCol
   | .borrow _ inner => substInferToMCol paramMap inner
   | .tuple es => .tuple (es.map (substInferToMCol paramMap))
   | .con n _ as => .nominal n (as.map (substInferToMCol paramMap))
-  | .string | .int32 | .uint32 | .uint64 | .float32 | .vec2 | .vec3 | .vec4
-  | .array _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+  | .string | .strSlice _ | .int32 | .uint32 | .uint64 | .float32 | .vec2 | .vec3 | .vec4
+  | .array _ | .slice _ _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
   | .console | .file | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
-  | .fn _ _ => .other
+  | .fn _ _ _ => .other
 
 private def buildMarangetOracle (tenv : TypeEnv) : MarangetOracle :=
   { sigOf := fun colTy =>
@@ -1900,7 +2033,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st1)
           else
             match instTy with
-            | .fn _ _ =>
+            | .fn _ _ _ =>
               return ((.topRef canonName instArgs instTy sp, instTy), st1)
             | _ =>
               return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st1)
@@ -1925,7 +2058,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st1)
           else
             match instTy with
-            | .fn _ _ => return ((.topRef canonName instArgs instTy sp, instTy), st1)
+            | .fn _ _ _ => return ((.topRef canonName instArgs instTy sp, instTy), st1)
             | _ => return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st1)
         | none =>
           throw { span := sp, message := s!"unknown value `{member}` in module `{imp.modName}`" }
@@ -2205,7 +2338,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         let mut argTys : List InferTy := []
         let expParamTys? : Option (List InferTy) :=
           match (peelBorrows 32 st1.subst headTy).2 with
-          | .fn ps _ => if ps.length == args.length then some ps else none
+          | .fn ps _ _ => if ps.length == args.length then some ps else none
           | _ => none
         let mut argIdx : Nat := 0
         for a in args do
@@ -2215,7 +2348,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             | none => none
           let ((ta, aTy), st2) <-
             match a, expArgTy? with
-            | .lambda params body lsp, some (.fn expPs _) =>
+            | .lambda params body lsp, some (.fn expPs _ _) =>
               if expPs.length == params.length then do
                 let mut lamSt := curSt
                 let mut paramBinds : List LocalBinding := []
@@ -2364,7 +2497,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
           tarms := tarms ++ [{ pat := tpat, guards := tguards, body := none }]
       let (_, unwrappedScrut) := peelBorrows 32 curSt.subst scrutTy
       match unwrappedScrut with
-      | .fn _ _ => throw { span := sp, message := "cannot pattern match on a function value" }
+      | .fn _ _ _ => throw { span := sp, message := "cannot pattern match on a function value" }
       | .tVar _ => throw { span := sp, message := "cannot determine scrutinee type for `case` exhaustiveness check" }
       | _ =>
         let oracle := buildMarangetOracle ctx.tenv
@@ -2422,11 +2555,11 @@ private def hasIoCapType (tenv : TypeEnv) (s : Subst) (ty : InferTy) : Bool :=
       match applySubst s t with
       | .console | .file | .scope
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => true
-      | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e | .borrow _ e =>
+      | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e | .borrow _ e =>
         check fuel' visited e
       | .secondaryMap k v => check fuel' visited k || check fuel' visited v
       | .tuple es => es.any (check fuel' visited)
-      | .fn ps r => ps.any (check fuel' visited) || check fuel' visited r
+      | .fn ps r _ => ps.any (check fuel' visited) || check fuel' visited r
       | .con n _ args =>
         if args.any (check fuel' visited) then true
         else if visited.contains n then false
@@ -2557,15 +2690,15 @@ private def collectFreeTyVars (fuel : Nat) (s : Subst) (t : InferTy) (acc : List
     match applySubst s t with
     | .tVar id => if acc.contains id then acc else acc ++ [id]
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
-    | .bool | .char | .string | .unit | .console | .file | .scope => acc
-    | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
+    | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope => acc
+    | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => collectFreeTyVars fuel' s e acc
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
       let a1 := collectFreeTyVars fuel' s q acc
       collectFreeTyVars fuel' s r a1
     | .tuple es => es.foldl (fun a e => collectFreeTyVars fuel' s e a) acc
     | .con _ _ args => args.foldl (fun a e => collectFreeTyVars fuel' s e a) acc
-    | .fn ps r =>
+    | .fn ps r _ =>
       let a1 := ps.foldl (fun a p => collectFreeTyVars fuel' s p a) acc
       collectFreeTyVars fuel' s r a1
 
@@ -2574,7 +2707,7 @@ private def tyHasBorrowAny (fuel : Nat) (s : Subst) (t : InferTy) : Bool :=
   | 0 => true -- fail-closed
   | fuel' + 1 =>
     match applySubst s t with
-    | .borrow _ _ => true
+    | .borrow _ _ | .slice _ _ | .strSlice _ => true
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
     | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => false
     | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
@@ -2582,18 +2715,18 @@ private def tyHasBorrowAny (fuel : Nat) (s : Subst) (t : InferTy) : Bool :=
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r => tyHasBorrowAny fuel' s q || tyHasBorrowAny fuel' s r
     | .tuple es => es.any (tyHasBorrowAny fuel' s)
     | .con _ lts args => !lts.isEmpty || args.any (tyHasBorrowAny fuel' s)
-    | .fn ps r => ps.any (tyHasBorrowAny fuel' s) || tyHasBorrowAny fuel' s r
+    | .fn ps r _ => ps.any (tyHasBorrowAny fuel' s) || tyHasBorrowAny fuel' s r
 
 private def hasHigherRankedBorrowTy (fuel : Nat) (s : Subst) (t : InferTy) : Bool :=
   match fuel with
   | 0 => true -- fail-closed
   | fuel' + 1 =>
     match applySubst s t with
-    | .fn ps r =>
+    | .fn ps r _ =>
       ps.any (tyHasBorrowAny fuel' s) || tyHasBorrowAny fuel' s r
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
-    | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => false
-    | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
+    | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope | .tVar _ => false
+    | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => hasHigherRankedBorrowTy fuel' s e
     | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
       hasHigherRankedBorrowTy fuel' s q || hasHigherRankedBorrowTy fuel' s r
@@ -2606,6 +2739,8 @@ private def setOuterBorrowLtsConst (fuel : Nat) (ltName : String) (t : InferTy) 
   | fuel' + 1 =>
     match t with
     | .borrow _ inner => .borrow ltName (setOuterBorrowLtsConst fuel' ltName inner)
+    | .slice _ inner => .slice ltName (setOuterBorrowLtsConst fuel' ltName inner)
+    | .strSlice _ => .strSlice ltName
     | .array e => .array (setOuterBorrowLtsConst fuel' ltName e)
     | .box e => .box (setOuterBorrowLtsConst fuel' ltName e)
     | .arena e => .arena (setOuterBorrowLtsConst fuel' ltName e)
@@ -2626,7 +2761,7 @@ private def setOuterBorrowLtsConst (fuel : Nat) (ltName : String) (t : InferTy) 
     | .tuple es => .tuple (es.map (setOuterBorrowLtsConst fuel' ltName))
     | .con n lts args =>
       .con n (lts.map fun _ => ltName) (args.map (setOuterBorrowLtsConst fuel' ltName))
-    | .fn ps r => .fn ps r -- nested function types have independent lifetime scopes
+    | .fn ps r hrLts => .fn ps r hrLts -- nested function types have independent lifetime scopes
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
     | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => t
 
@@ -2639,6 +2774,13 @@ private def setOuterBorrowLtsFresh (fuel : Nat) (nextIdx : Nat) (t : InferTy) : 
       let lt := s!"_elid{nextIdx}"
       let (inner', idx') := setOuterBorrowLtsFresh fuel' (nextIdx + 1) inner
       (.borrow lt inner', idx')
+    | .slice _ inner =>
+      let lt := s!"_elid{nextIdx}"
+      let (inner', idx') := setOuterBorrowLtsFresh fuel' (nextIdx + 1) inner
+      (.slice lt inner', idx')
+    | .strSlice _ =>
+      let lt := s!"_elid{nextIdx}"
+      (.strSlice lt, nextIdx + 1)
     | .array e =>
       let (e', idx') := setOuterBorrowLtsFresh fuel' nextIdx e
       (.array e', idx')
@@ -2705,7 +2847,7 @@ private def setOuterBorrowLtsFresh (fuel : Nat) (nextIdx : Nat) (t : InferTy) : 
         let (a', i') := setOuterBorrowLtsFresh fuel' idx a
         (acc ++ [a'], i')) ([], idx1)
       (.con n lts' args', idx2)
-    | .fn ps r => (.fn ps r, nextIdx)
+    | .fn ps r hrLts => (.fn ps r hrLts, nextIdx)
     | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
     | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => (t, nextIdx)
 
@@ -2793,7 +2935,7 @@ private def rewriteSccTopRefs (fuel : Nat) (sccMap : List (String × List InferT
         if instArgs.isEmpty then
           let newTy :=
             match ty with
-            | .fn [] _ => .fn [] newSchemeTy
+            | .fn [] _ _ => .fn [] newSchemeTy
             | _ => newSchemeTy
           .topRef fnName newArgs newTy sp
         else .topRef fnName instArgs ty sp
@@ -3182,7 +3324,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
   let builtinModNames :=
     ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
-     "Bool", "Char", "String", "Array", "Box",
+     "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Par", "Task", "Channel", "Oneshot", "ReqChannel",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
@@ -3266,7 +3408,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   -- 3. Register local type names (placeholders first for recursive/mutually recursive types).
   let builtinTypeNames :=
     ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
-     "Bool", "Char", "String", "Array", "Box",
+     "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
      "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result"]
@@ -3395,7 +3537,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         args.foldlM (fun acc a => do
           let ds <- collectTyCons fuel' a
           some (acc ++ ds)) [n]
-      | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
+      | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => collectTyCons fuel' e
       | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
         let dq <- collectTyCons fuel' q
@@ -3405,7 +3547,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         es.foldlM (fun acc e => do
           let ds <- collectTyCons fuel' e
           some (acc ++ ds)) []
-      | .fn ps r => do
+      | .fn ps r _ => do
         let dr <- collectTyCons fuel' r
         ps.foldlM (fun acc p => do
           let dp <- collectTyCons fuel' p
@@ -3452,11 +3594,11 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       match t with
       | .tVar id => id == tv
       | .con _ _ args => args.any (mentionsVar fuel' tv)
-      | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
+      | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => mentionsVar fuel' tv e
       | .reqSender q r | .reqReceiver q r | .secondaryMap q r => mentionsVar fuel' tv q || mentionsVar fuel' tv r
       | .tuple es => es.any (mentionsVar fuel' tv)
-      | .fn ps r => ps.any (mentionsVar fuel' tv) || mentionsVar fuel' tv r
+      | .fn ps r _ => ps.any (mentionsVar fuel' tv) || mentionsVar fuel' tv r
       | _ => false
   -- Coinductive strict-positivity check with sound positive-result memoization (`!dep || visited.isEmpty`):
   -- returns `(ok, dependedOnOuterCycle, memo')`.
@@ -3476,10 +3618,10 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           | 0 => (false, false, m) -- conservative fail-closed
           | cf' + 1 =>
             match t with
-            | .fn ps r =>
+            | .fn ps r _ =>
               if ps.any (fun p => mentionsVar 64 tv p) then (false, false, m)
               else checkVarInTy cf' tv m r
-            | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
+            | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
             | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => checkVarInTy cf' tv m e
             | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
               let (ok1, d1, m1) := checkVarInTy cf' tv m q
@@ -3540,11 +3682,11 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       | fuel' + 1 =>
         match t with
         | .con n _ args => canReach n root || args.any (mentionsScc fuel')
-        | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
+        | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
         | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => mentionsScc fuel' e
         | .reqSender q r | .reqReceiver q r | .secondaryMap q r => mentionsScc fuel' q || mentionsScc fuel' r
         | .tuple es => es.any (mentionsScc fuel')
-        | .fn ps r => ps.any (mentionsScc fuel') || mentionsScc fuel' r
+        | .fn ps r _ => ps.any (mentionsScc fuel') || mentionsScc fuel' r
         | _ => false
     let rec checkPos (fuel : Nat) (memo : List (String × Nat)) (t : InferTy) :
         Bool × List (String × Nat) :=
@@ -3552,10 +3694,10 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       | 0 => (false, memo) -- conservative fail-closed
       | fuel' + 1 =>
         match t with
-        | .fn ps r =>
+        | .fn ps r _ =>
           if ps.any (fun p => mentionsScc 64 p) then (false, memo)
           else checkPos fuel' memo r
-        | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
+        | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
         | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => checkPos fuel' memo e
         | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
           let (ok1, m1) := checkPos fuel' memo q
@@ -3604,10 +3746,10 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
             | none => false
       | .tuple es => es.any (inlineReaches fuel' visited target)
       | .borrow _ inner => inlineReaches fuel' visited target inner
-      | .box _ | .array _ | .arena _ | .arenaId _
+      | .box _ | .array _ | .slice _ _ | .strSlice _ | .arena _ | .arenaId _
       | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _
       | .secondaryMap _ _ | .gcArena _ | .gcId _
-      | .fn _ _ | .sender _ | .receiver _ | .reply _ | .awaiter _
+      | .fn _ _ _ | .sender _ | .receiver _ | .reply _ | .awaiter _
       | .reqSender _ _ | .reqReceiver _ _
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
       | .vec2 | .vec3 | .vec4 | .bool | .char | .string | .unit
@@ -3693,7 +3835,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
   for fd in foreigns do
     let fullTy <- liftErr (parseTyExprToInfer tenv typeLookup [] none none fd.ty)
-    let (pTys, rTy) := match fullTy with | .fn ps r => (ps, r) | other => ([], other)
+    let (pTys, rTy) := match fullTy with | .fn ps r _ => (ps, r) | other => ([], other)
     let canon := qualifyName m.name false fd.name
     let sc : Scheme :=
       { quantVars := [], linearVars := [], eqVars := [], ty := fullTy
@@ -3733,7 +3875,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       let fullTy <- liftErr (parseTyExprToInfer tenv typeLookup tvMap none none sig.ty true)
       let (sigParams, sigRet) :=
         match fullTy with
-        | .fn ps r => (ps, r)
+        | .fn ps r _ => (ps, r)
         | other => ([], other)
       if sigParams.length != f.params.length then
         throw { file := file, span := f.span, message := s!"function `{f.name}` has {f.params.length} parameter(s), but its signature has {sigParams.length}" }
@@ -4047,6 +4189,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     | .borrow _ inner _ | .paren inner _ => recordTyExprUses inner curSt
     | .tuple es _ => es.foldl (fun acc e => recordTyExprUses e acc) curSt
     | .arrow a b _ => recordTyExprUses b (recordTyExprUses a curSt)
+    | .forallLt _ body _ => recordTyExprUses body curSt
     | .unit _ | .var _ _ _ => curSt
   for d in m.decls do
     match d with

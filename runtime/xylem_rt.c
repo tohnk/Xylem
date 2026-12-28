@@ -472,6 +472,136 @@ void xylem_arr_free(XyArray *a) {
     xylem_free(a);
 }
 
+/* ========================== Stage 6: Zero-Copy Slices, StrSlice, & Decoupled FFI Views ========================== */
+
+typedef struct XySliceView {
+    void *ptr;
+    int64_t len;
+} XySliceView;
+
+static _Alignas(16) uint8_t xylem_empty_buf_sentinel[16] = {0};
+
+void *xylem_empty_buf_ptr(void) {
+    return (void *)xylem_empty_buf_sentinel;
+}
+
+void *xylem_arr_data_ptr(const XyArray *a) {
+    if (a->len == 0 || a->data == NULL) {
+        return (void *)xylem_empty_buf_sentinel;
+    }
+    return (void *)a->data;
+}
+
+void *xylem_str_data_ptr(const XyString *s) {
+    if (s->len == 0 || s->data == NULL) {
+        return (void *)xylem_empty_buf_sentinel;
+    }
+    return (void *)s->data;
+}
+
+bool xylem_utf8_is_boundary(const uint8_t *data, int64_t len, int64_t off) {
+    if (off < 0 || off > len) {
+        return false;
+    }
+    if (off == 0 || off == len) {
+        return true;
+    }
+    return (data[off] & 0xC0U) != 0x80U;
+}
+
+bool xylem_strslice_eq(const uint8_t *p1, int64_t l1, const uint8_t *p2, int64_t l2) {
+    if (l1 != l2) {
+        return false;
+    }
+    if (l1 == 0) {
+        return true;
+    }
+    return memcmp(p1, p2, (size_t)l1) == 0;
+}
+
+int32_t xylem_strslice_cmp(const uint8_t *p1, int64_t l1, const uint8_t *p2, int64_t l2) {
+    int64_t min_len = (l1 < l2) ? l1 : l2;
+    if (min_len > 0) {
+        int c = memcmp(p1, p2, (size_t)min_len);
+        if (c < 0) return 0; /* LT */
+        if (c > 0) return 2; /* GT */
+    }
+    if (l1 < l2) return 0;
+    if (l1 > l2) return 2;
+    return 1; /* EQ */
+}
+
+XyString *xylem_strslice_to_string(const uint8_t *ptr, int64_t len) {
+    return xylem_str_from_lit(ptr, len);
+}
+
+void xylem_strslice_trim(const uint8_t *ptr, int64_t len, const uint8_t **out_ptr, int64_t *out_len) {
+    int64_t s = 0;
+    int64_t e = len;
+    while (s < e) {
+        uint8_t b = ptr[s];
+        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+            s += 1;
+        } else {
+            break;
+        }
+    }
+    while (e > s) {
+        uint8_t b = ptr[e - 1];
+        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+            e -= 1;
+        } else {
+            break;
+        }
+    }
+    *out_len = e - s;
+    *out_ptr = (e > s) ? (ptr + s) : xylem_empty_buf_sentinel;
+}
+
+XyArray *xylem_strslice_split(const uint8_t *ptr, int64_t len, uint32_t delim_cp) {
+    uint8_t d[4];
+    int64_t dlen = 0;
+    if (delim_cp <= 0x7FU) {
+        d[0] = (uint8_t)delim_cp;
+        dlen = 1;
+    } else if (delim_cp <= 0x7FFU) {
+        d[0] = (uint8_t)(0xC0U | (delim_cp >> 6));
+        d[1] = (uint8_t)(0x80U | (delim_cp & 0x3FU));
+        dlen = 2;
+    } else if (delim_cp <= 0xFFFFU) {
+        d[0] = (uint8_t)(0xE0U | (delim_cp >> 12));
+        d[1] = (uint8_t)(0x80U | ((delim_cp >> 6) & 0x3FU));
+        d[2] = (uint8_t)(0x80U | (delim_cp & 0x3FU));
+        dlen = 3;
+    } else {
+        d[0] = (uint8_t)(0xF0U | (delim_cp >> 18));
+        d[1] = (uint8_t)(0x80U | ((delim_cp >> 12) & 0x3FU));
+        d[2] = (uint8_t)(0x80U | ((delim_cp >> 6) & 0x3FU));
+        d[3] = (uint8_t)(0x80U | (delim_cp & 0x3FU));
+        dlen = 4;
+    }
+    XyArray *arr = xylem_arr_new((int64_t)sizeof(XySliceView), 4);
+    int64_t seg_start = 0;
+    int64_t pos = 0;
+    while (pos < len) {
+        if (pos + dlen <= len && memcmp(ptr + pos, d, (size_t)dlen) == 0) {
+            XySliceView *slot = (XySliceView *)xylem_arr_push_slot(arr);
+            int64_t slen = pos - seg_start;
+            slot->ptr = (slen > 0) ? (void *)(ptr + seg_start) : (void *)xylem_empty_buf_sentinel;
+            slot->len = slen;
+            pos += dlen;
+            seg_start = pos;
+        } else {
+            pos += 1;
+        }
+    }
+    XySliceView *last = (XySliceView *)xylem_arr_push_slot(arr);
+    int64_t slen = len - seg_start;
+    last->ptr = (slen > 0) ? (void *)(ptr + seg_start) : (void *)xylem_empty_buf_sentinel;
+    last->len = slen;
+    return arr;
+}
+
 XyArray *xylem_arr_append(XyArray *dst, XyArray *src) {
     if (src->len > 0) {
         int64_t total = xylem_checked_add_i64(dst->len, src->len, "array length overflow");

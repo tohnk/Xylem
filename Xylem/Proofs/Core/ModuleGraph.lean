@@ -49,17 +49,19 @@ theorem checkLayerConstructs_ffi_no_imports {file : String} {m : Module}
   | cons imp rest =>
     simp [himp] at h
 
-theorem checkFfiSignature_requires_valid_cSymbol {file : String} {fd : ForeignDecl}
-    (h : checkFfiSignature file fd = .ok ()) :
+theorem checkFfiSignature_requires_valid_cSymbol {file : String} {flatRecs : List String} {fd : ForeignDecl}
+    (h : checkFfiSignature file flatRecs fd = .ok ()) :
     isValidCSymbol fd.cSymbol = true := by
   unfold checkFfiSignature at h
   cases hv : isValidCSymbol fd.cSymbol with
   | true => rfl
   | false => simp [hv] at h
 
-theorem checkLayerConstructs_ffi_only_foreign {file : String} {m : Module}
+theorem checkLayerConstructs_ffi_only_foreign_or_flat_record {file : String} {m : Module}
     (h : checkLayerConstructs file m = .ok ()) (hffi : m.layer = .ffi) :
-    ∀ d ∈ m.decls, ∃ fd, d = .foreignDecl fd ∧ checkFfiSignature file fd = .ok () := by
+    ∀ d ∈ m.decls,
+      (∃ fd, d = .foreignDecl fd ∧ checkFfiSignature file (collectFfiFlatRecordNames m) fd = .ok ()) ∨
+      (∃ rd, d = .recordDecl rd ∧ checkFfiFlatRecord file m (collectFfiFlatRecordNames m) rd = .ok ()) := by
   intro d hd
   have hdecl := checkLayerConstructs_decls_ok h d hd
   unfold checkDeclForLayer at hdecl
@@ -67,8 +69,11 @@ theorem checkLayerConstructs_ffi_only_foreign {file : String} {m : Module}
   cases d with
   | foreignDecl fd =>
     simp [Layer.allowsForeign] at hdecl
-    exact ⟨fd, rfl, hdecl⟩
-  | fn _ | sig _ | dataDecl _ | recordDecl _ => simp at hdecl
+    exact Or.inl ⟨fd, rfl, hdecl⟩
+  | recordDecl rd =>
+    simp at hdecl
+    exact Or.inr ⟨rd, rfl, hdecl⟩
+  | fn _ | sig _ | dataDecl _ => simp at hdecl
 
 theorem checkLayerConstructs_partial_only_shell {file : String} {m : Module} {f : FnDecl}
     (h : checkLayerConstructs file m = .ok ()) (hf : .fn f ∈ m.decls)
@@ -393,17 +398,19 @@ theorem validateAndSortModules_layers_valid {modules out : List (String × Modul
   exact ⟨tf, hp.mem_iff.mpr htfIn, hname, hcan⟩
 
 /-- Every `ffi` module in a validated unit is a strict leaf (zero imports, `foreign` declarations
-    only, each passing `checkFfiSignature` including strict C symbol validation). -/
+    or flat C-layout `record` declarations only, each passing `checkFfiSignature` / `checkFfiFlatRecord`). -/
 theorem validateAndSortModules_ffi_strict_leaf {modules out : List (String × Module)}
     (h : validateAndSortModules modules = .ok out) :
     ∀ fm ∈ out, fm.2.layer = .ffi →
-      fm.2.imports = [] ∧ ∀ d ∈ fm.2.decls, ∃ fd, d = .foreignDecl fd ∧ checkFfiSignature fm.1 fd = .ok () := by
+      fm.2.imports = [] ∧ ∀ d ∈ fm.2.decls,
+        (∃ fd, d = .foreignDecl fd ∧ checkFfiSignature fm.1 (collectFfiFlatRecordNames fm.2) fd = .ok ()) ∨
+        (∃ rd, d = .recordDecl rd ∧ checkFfiFlatRecord fm.1 fm.2 (collectFfiFlatRecordNames fm.2) rd = .ok ()) := by
   have ⟨hnd, _, hkahn⟩ := validateAndSortModules_decompose h
   have hp : out.Perm modules := by simpa using kahnSortLoop_perm hkahn
   intro fm hmem hffi
   have hchk := checkNoDupAndConstructs_constructs hnd fm (hp.mem_iff.mp hmem)
   exact ⟨checkLayerConstructs_ffi_no_imports hchk hffi,
-         checkLayerConstructs_ffi_only_foreign hchk hffi⟩
+         checkLayerConstructs_ffi_only_foreign_or_flat_record hchk hffi⟩
 
 /-- Every `partial` function in a validated unit lives strictly in a `shell` module with no `decreases`. -/
 theorem validateAndSortModules_partial_only_shell {modules out : List (String × Module)}
@@ -436,12 +443,12 @@ theorem validateAndSortModules_topological_order {modules out : List (String × 
     intro i hi; simp at hi
   exact kahnSortLoop_topo rfl hEmptyTopo hkahn
 
-/-- Discriminating proof (`C1-S1-2`): for ANY `file`, `name`, `cSymbol`, and types `a`, `b`, `c`,
+/-- Discriminating proof (`C1-S1-2`): for ANY `file`, `flatRecs`, `name`, `cSymbol`, and types `a`, `b`, `c`,
     `checkFfiSignature` rejects parenthesized function-type returns `a -> (b -> c)` so FFI ABI
     checks match `TypeCheck.lean` (no closure across C ABI). -/
 theorem checkFfiSignature_rejects_paren_arrow_return
-    (file name cSymbol : String) (a b c : TyExpr) (sp1 sp2 sp3 : Span) :
-    ∃ e, checkFfiSignature file {
+    (file : String) (flatRecs : List String) (name cSymbol : String) (a b c : TyExpr) (sp1 sp2 sp3 : Span) :
+    ∃ e, checkFfiSignature file flatRecs {
       name := name, cSymbol := cSymbol
       ty := .arrow a (.paren (.arrow b c sp1) sp2) sp3
       span := sp3
@@ -450,27 +457,32 @@ theorem checkFfiSignature_rejects_paren_arrow_return
   cases hv : isValidCSymbol cSymbol
   · simp
   · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    dsimp only [unwrapTyParens]
     have hChain :
-        checkFfiSignature.collectChain 64
-          (unwrapTyParens (TyExpr.arrow a (.paren (.arrow b c sp1) sp2) sp3)) [] =
+        checkFfiSignature.collectChain 64 (TyExpr.arrow a (.paren (.arrow b c sp1) sp2) sp3) [] =
         ([a], .paren (.arrow b c sp1) sp2) := rfl
-    rw [hChain]
-    cases ha : isFfiSafeTy a <;>
-      simp [ha, isFfiSafeTy, bind, Except.bind, pure, Except.pure, throw, throwThe,
+    simp only [hChain]
+    cases ho : ownedFfiArrayElem? flatRecs a with
+    | some elem =>
+      simp [ho, unwrapTyParens, bind, Except.bind, pure, Except.pure, throw, throwThe,
         MonadExceptOf.throw, forIn, List.forIn'_cons, List.forIn'_nil]
+    | none =>
+      cases hs : isFfiScalarRetTy a <;> cases hv2 : isFfiViewParamTy flatRecs a <;>
+        simp [ho, hs, hv2, isFfiScalarRetTy, unwrapTyParens, bind, Except.bind, pure, Except.pure,
+          throw, throwThe, MonadExceptOf.throw, forIn, List.forIn'_cons, List.forIn'_nil]
 
-/-- Discriminating proof (`C1-S1-5`): for ANY `file`, `name`, `cSymbol`, `p1`, `sp`,
+/-- Discriminating proof (`C1-S1-5`): for ANY `file`, `flatRecs`, `name`, `cSymbol`, `p1`, `sp`,
     `checkFfiSignature` accepts `Unit -> Int` (when `isValidCSymbol cSymbol = true`) while
     rejecting `p1 -> Unit -> Int` (non-sole `Unit` parameter). -/
 theorem checkFfiSignature_unit_sole_param_only
-    (file name cSymbol : String) (p1 : TyExpr) (sp : Span)
+    (file : String) (flatRecs : List String) (name cSymbol : String) (p1 : TyExpr) (sp : Span)
     (hValid : isValidCSymbol cSymbol = true) :
-    (checkFfiSignature file {
+    (checkFfiSignature file flatRecs {
       name := name, cSymbol := cSymbol
       ty := .arrow (.unit sp) (.con "Int" [] [] sp) sp
       span := sp
     } = .ok ()) ∧
-    (∃ e, checkFfiSignature file {
+    (∃ e, checkFfiSignature file flatRecs {
       name := name, cSymbol := cSymbol
       ty := .arrow p1 (.arrow (.unit sp) (.con "Int" [] [] sp) sp) sp
       span := sp
@@ -478,24 +490,31 @@ theorem checkFfiSignature_unit_sole_param_only
   constructor
   · unfold checkFfiSignature
     simp only [hValid, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    dsimp only [unwrapTyParens]
     have hChain :
-        checkFfiSignature.collectChain 64
-          (unwrapTyParens (TyExpr.arrow (.unit sp) (.con "Int" [] [] sp) sp)) [] =
+        checkFfiSignature.collectChain 64 (TyExpr.arrow (.unit sp) (.con "Int" [] [] sp) sp) [] =
         ([.unit sp], .con "Int" [] [] sp) := rfl
-    rw [hChain]
-    simp [isFfiSafeTy, unwrapTyParens, bind, Except.bind, pure, Except.pure,
-      forIn, List.forIn'_cons, List.forIn'_nil]
+    simp only [hChain]
+    simp [ownedFfiArrayElem?, isFfiScalarRetTy, isFfiViewParamTy, isUnitTyExpr, unwrapTyParens,
+      bind, Except.bind, pure, Except.pure, forIn, List.forIn'_cons, List.forIn'_nil]
   · unfold checkFfiSignature
     simp only [hValid, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    dsimp only [unwrapTyParens]
     have hChain :
-        checkFfiSignature.collectChain 64
-          (unwrapTyParens (TyExpr.arrow p1 (.arrow (.unit sp) (.con "Int" [] [] sp) sp) sp)) [] =
+        checkFfiSignature.collectChain 64 (TyExpr.arrow p1 (.arrow (.unit sp) (.con "Int" [] [] sp) sp) sp) [] =
         ([p1, .unit sp], .con "Int" [] [] sp) := rfl
-    rw [hChain]
+    simp only [hChain]
     have hu2 : isUnitTyExpr (.unit sp) = true := rfl
-    cases hp : isFfiSafeTy p1 <;> cases hu : isUnitTyExpr p1 <;>
-      simp [hp, hu, hu2, isFfiSafeTy, bind, Except.bind, pure, Except.pure, throw, throwThe,
+    have ho2 : ownedFfiArrayElem? flatRecs (.unit sp) = none := rfl
+    have hs2 : isFfiScalarRetTy (.unit sp) = true := rfl
+    cases ho1 : ownedFfiArrayElem? flatRecs p1 with
+    | some elem =>
+      simp [ho1, ho2, hs2, hu2, bind, Except.bind, pure, Except.pure, throw, throwThe,
         MonadExceptOf.throw, forIn, List.forIn'_cons]
+    | none =>
+      cases hs1 : isFfiScalarRetTy p1 <;> cases hv1 : isFfiViewParamTy flatRecs p1 <;> cases hu1 : isUnitTyExpr p1 <;>
+        simp [ho1, ho2, hs1, hv1, hs2, hu1, hu2, bind, Except.bind, pure, Except.pure, throw, throwThe,
+          MonadExceptOf.throw, forIn, List.forIn'_cons]
 
 /-- Discriminating proof (`C1-S1-9`): parenthesized borrows `&((String))` are accepted by
     `isFfiSafeTy` (for any lifetime and spans), while `&((Int))` is rejected. -/

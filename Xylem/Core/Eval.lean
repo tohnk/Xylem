@@ -30,6 +30,8 @@ inductive Val where
   | string (s : String)
   | unit
   | array (elems : List Val)
+  | slice (elems : List Val)
+  | strSlice (s : String)
   | box (inner : Val)
   | arena (uid : Int) (elems : List Val)
   | arenaId (uid : Int) (idx : Int)
@@ -64,6 +66,8 @@ def Val.render : Val -> String
   | .string s => s
   | .unit => "()"
   | .array es => "[" ++ String.intercalate ", " (es.map Val.render) ++ "]"
+  | .slice es => "&[" ++ String.intercalate ", " (es.map Val.render) ++ "]"
+  | .strSlice s => s
   | .box inner => s!"Box({inner.render})"
   | .arena uid es => s!"<arena#{uid} len={es.length}>"
   | .arenaId uid idx => s!"<arenaId#{uid}:{idx}>"
@@ -514,6 +518,49 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .array es => liftIntResult (checkedI64 (Int.ofNat es.length))
     | _ => .internalError "type error in Core IR arrayLength"
+  | .arrayAsSlice =>
+    match v with
+    | .array es => .ok (.slice es)
+    | _ => .internalError "type error in Core IR arrayAsSlice"
+  | .sliceLen =>
+    match v with
+    | .slice es => liftIntResult (checkedI64 (Int.ofNat es.length))
+    | _ => .internalError "type error in Core IR sliceLen"
+  | .sliceToArray =>
+    match v with
+    | .slice es => .ok (.array es)
+    | _ => .internalError "type error in Core IR sliceToArray"
+  | .stringAsSlice =>
+    match v with
+    | .string s => .ok (.strSlice s)
+    | _ => .internalError "type error in Core IR stringAsSlice"
+  | .strSliceLen =>
+    match v with
+    | .strSlice s => liftIntResult (checkedI64 (Int.ofNat s.toUTF8.size))
+    | _ => .internalError "type error in Core IR strSliceLen"
+  | .strSliceToString =>
+    match v with
+    | .strSlice s => .ok (.string s)
+    | _ => .internalError "type error in Core IR strSliceToString"
+  | .strSliceTrim =>
+    match v with
+    | .strSlice s =>
+      let bs := s.toUTF8
+      let isWs (b : UInt8) : Bool := b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A
+      let rec findStart (fuel i : Nat) : Nat :=
+        match fuel with
+        | 0 => i
+        | fuel' + 1 =>
+          if i < bs.size && isWs (bs.get! i) then findStart fuel' (i + 1) else i
+      let rec findEnd (fuel j start : Nat) : Nat :=
+        match fuel with
+        | 0 => j
+        | fuel' + 1 =>
+          if j > start && isWs (bs.get! (j - 1)) then findEnd fuel' (j - 1) start else j
+      let stIdx := findStart bs.size 0
+      let enIdx := findEnd bs.size bs.size stIdx
+      .ok (.strSlice ((String.fromUTF8? (bs.extract stIdx enIdx)).getD ""))
+    | _ => .internalError "type error in Core IR strSliceTrim"
   | .boxNew => .ok (.box v)
   | .boxUnbox | .boxGet =>
     match v with
@@ -577,6 +624,20 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver =>
     .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
+
+def evalStrSliceSplitLoop (bs dbs : ByteArray) (fuel pos segStart : Nat) (acc : List Val) : List Val :=
+  match fuel with
+  | 0 => acc
+  | fuel' + 1 =>
+    let dlen := dbs.size
+    if pos >= bs.size then
+      acc ++ [.strSlice ((String.fromUTF8? (bs.extract segStart bs.size)).getD "")]
+    else if dlen != 0 && pos + dlen <= bs.size &&
+            (List.range dlen).all (fun k => bs.get! (pos + k) == dbs.get! k) then
+      let seg := (String.fromUTF8? (bs.extract segStart pos)).getD ""
+      evalStrSliceSplitLoop bs dbs fuel' (pos + dlen) (pos + dlen) (acc ++ [.strSlice seg])
+    else
+      evalStrSliceSplitLoop bs dbs fuel' (pos + 1) segStart acc
 
 def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   match op with
@@ -1072,6 +1133,51 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     match lhs, rhs with
     | .array a, .array b => .ok (.array (a ++ b))
     | _, _ => .internalError "type error in arrayAppend"
+  | .arrayReplicate =>
+    match lhs with
+    | .int n =>
+      if n < 0 then .trap .indexOutOfBounds
+      else .ok (.array (List.replicate n.toNat rhs))
+    | _ => .internalError "type error in arrayReplicate"
+  | .sliceGet =>
+    match lhs, rhs with
+    | .slice es, .int idx =>
+      if idx < 0 || idx >= Int.ofNat es.length then .trap .indexOutOfBounds
+      else
+        match es[idx.toNat]? with
+        | some v => .ok v
+        | none => .trap .indexOutOfBounds
+    | _, _ => .internalError "type error in sliceGet"
+  | .strSliceByteAt =>
+    match lhs, rhs with
+    | .strSlice s, .int idx =>
+      let bs := s.toUTF8
+      if idx < 0 || idx >= Int.ofNat bs.size then .trap .indexOutOfBounds
+      else
+        match bs.data[idx.toNat]? with
+        | some b => .ok (.byte b.toNat)
+        | none => .trap .indexOutOfBounds
+    | _, _ => .internalError "type error in strSliceByteAt"
+  | .strSliceSplit =>
+    match lhs, rhs with
+    | .strSlice s, .char delim =>
+      let bs := s.toUTF8
+      let dbs := (String.singleton delim).toUTF8
+      .ok (.array (evalStrSliceSplitLoop bs dbs (bs.size + 2) 0 0 []))
+    | _, _ => .internalError "type error in strSliceSplit"
+  | .eqStrSlice =>
+    match lhs, rhs with
+    | .strSlice a, .strSlice b => .ok (.bool (a == b))
+    | _, _ => .internalError "type error in eqStrSlice"
+  | .neqStrSlice =>
+    match lhs, rhs with
+    | .strSlice a, .strSlice b => .ok (.bool (a != b))
+    | _, _ => .internalError "type error in neqStrSlice"
+  | .strSliceCompare =>
+    match lhs, rhs with
+    | .strSlice a, .strSlice b =>
+      .ok (ordVal (compareByteLists a.toUTF8.toList b.toUTF8.toList))
+    | _, _ => .internalError "type error in strSliceCompare"
   | .arenaAlloc =>
     match lhs with
     | .arena uid es =>
@@ -1493,6 +1599,108 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .taskScope | .taskSpawn =>
     .internalError "Layer 3 concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
+  | .arraySlice =>
+    match argVals with
+    | [.array es, .int startIdx, .int endIdx] =>
+      if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat es.length then
+        .trap .indexOutOfBounds
+      else
+        .ok (.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat)))
+    | _ => .internalError "type/arity mismatch in Core IR arraySlice"
+  | .arrayTrySlice =>
+    match argVals, retTy with
+    | [.array es, .int startIdx, .int endIdx], .adt maybeName =>
+      if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat es.length then
+        .ok (.ctor maybeName 0 [])
+      else
+        .ok (.ctor maybeName 1 [.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat))])
+    | _, _ => .internalError "type/arity mismatch in Core IR arrayTrySlice"
+  | .sliceTryGet =>
+    match argVals, retTy with
+    | [.slice es, .int idx], .adt maybeName =>
+      if idx < 0 || idx >= Int.ofNat es.length then
+        .ok (.ctor maybeName 0 [])
+      else
+        match es[idx.toNat]? with
+        | some v => .ok (.ctor maybeName 1 [v])
+        | none => .ok (.ctor maybeName 0 [])
+    | _, _ => .internalError "type/arity mismatch in Core IR sliceTryGet"
+  | .sliceSub =>
+    match argVals with
+    | [.slice es, .int startIdx, .int endIdx] =>
+      if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat es.length then
+        .trap .indexOutOfBounds
+      else
+        .ok (.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat)))
+    | _ => .internalError "type/arity mismatch in Core IR sliceSub"
+  | .sliceTrySub =>
+    match argVals, retTy with
+    | [.slice es, .int startIdx, .int endIdx], .adt maybeName =>
+      if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat es.length then
+        .ok (.ctor maybeName 0 [])
+      else
+        .ok (.ctor maybeName 1 [.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat))])
+    | _, _ => .internalError "type/arity mismatch in Core IR sliceTrySub"
+  | .stringSlice =>
+    match argVals with
+    | [.string s, .int startIdx, .int endIdx] =>
+      let bs := s.toUTF8
+      let isBnd (off : Int) : Bool :=
+        if off < 0 || off > Int.ofNat bs.size then false
+        else if off == 0 || off == Int.ofNat bs.size then true
+        else match bs.data[off.toNat]? with | some b => (b &&& 0xC0) != 0x80 | none => false
+      if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat bs.size || !isBnd startIdx || !isBnd endIdx then
+        .trap .indexOutOfBounds
+      else
+        match String.fromUTF8? (bs.extract startIdx.toNat endIdx.toNat) with
+        | some sub => .ok (.strSlice sub)
+        | none => .trap .indexOutOfBounds
+    | _ => .internalError "type/arity mismatch in Core IR stringSlice"
+  | .stringTrySlice =>
+    match argVals, retTy with
+    | [.string s, .int startIdx, .int endIdx], .adt maybeName =>
+      let bs := s.toUTF8
+      let isBnd (off : Int) : Bool :=
+        if off < 0 || off > Int.ofNat bs.size then false
+        else if off == 0 || off == Int.ofNat bs.size then true
+        else match bs.data[off.toNat]? with | some b => (b &&& 0xC0) != 0x80 | none => false
+      if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat bs.size || !isBnd startIdx || !isBnd endIdx then
+        .ok (.ctor maybeName 0 [])
+      else
+        match String.fromUTF8? (bs.extract startIdx.toNat endIdx.toNat) with
+        | some sub => .ok (.ctor maybeName 1 [.strSlice sub])
+        | none => .ok (.ctor maybeName 0 [])
+    | _, _ => .internalError "type/arity mismatch in Core IR stringTrySlice"
+  | .strSliceSub =>
+    match argVals with
+    | [.strSlice s, .int startIdx, .int endIdx] =>
+      let bs := s.toUTF8
+      let isBnd (off : Int) : Bool :=
+        if off < 0 || off > Int.ofNat bs.size then false
+        else if off == 0 || off == Int.ofNat bs.size then true
+        else match bs.data[off.toNat]? with | some b => (b &&& 0xC0) != 0x80 | none => false
+      if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat bs.size || !isBnd startIdx || !isBnd endIdx then
+        .trap .indexOutOfBounds
+      else
+        match String.fromUTF8? (bs.extract startIdx.toNat endIdx.toNat) with
+        | some sub => .ok (.strSlice sub)
+        | none => .trap .indexOutOfBounds
+    | _ => .internalError "type/arity mismatch in Core IR strSliceSub"
+  | .strSliceTrySub =>
+    match argVals, retTy with
+    | [.strSlice s, .int startIdx, .int endIdx], .adt maybeName =>
+      let bs := s.toUTF8
+      let isBnd (off : Int) : Bool :=
+        if off < 0 || off > Int.ofNat bs.size then false
+        else if off == 0 || off == Int.ofNat bs.size then true
+        else match bs.data[off.toNat]? with | some b => (b &&& 0xC0) != 0x80 | none => false
+      if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat bs.size || !isBnd startIdx || !isBnd endIdx then
+        .ok (.ctor maybeName 0 [])
+      else
+        match String.fromUTF8? (bs.extract startIdx.toNat endIdx.toNat) with
+        | some sub => .ok (.ctor maybeName 1 [.strSlice sub])
+        | none => .ok (.ctor maybeName 0 [])
+    | _, _ => .internalError "type/arity mismatch in Core IR strSliceTrySub"
 
 def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr) : EvalResult :=
   match budget with

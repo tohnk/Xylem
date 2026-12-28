@@ -1,0 +1,6 @@
+[package]
+name = "expr_vm"
+entry = "src/Main.xy"
+
+[verify]
+no_traps_in_core = true

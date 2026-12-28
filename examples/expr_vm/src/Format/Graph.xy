@@ -1,0 +1,199 @@
+format module Format.Graph exposing
+  ( GraphReport(..)
+  , parseSumOfProducts
+  , runAstAndGraphPipeline
+  )
+
+import Core.Ast exposing (Expr(..))
+import Core.Eval
+import Std.HashSet
+import Std.BTreeMap
+
+data OpCode
+  = Push Int
+  | OpAdd
+  | OpMul
+  | OpNeg
+  deriving (Eq, Debug)
+
+record GraphNode =
+  { label : String
+  , weight : Int
+  , edge : Maybe (GcId GraphNode)
+  }
+
+record GraphReport =
+  { parsedVal : Int
+  , scaledVal : Int
+  , arenaOps : Int
+  , gcBefore : Int
+  , gcAfter1 : Int
+  , gcAfter2 : Int
+  , staleGone : Bool
+  , cycleWeight : Int
+  , uniqueLabels : Int
+  , orderedLabelCount : Int
+  }
+
+parseDigitsLoop : StrSlice -> Int -> Int -> Int -> Result String Int
+parseDigitsLoop sv i rem acc decreases rem =
+  case rem <= 0 of
+    True -> Ok acc
+    False ->
+      let b = Byte.toInt (StrSlice.byteAt sv i)
+      in case b >= 48 && b <= 57 of
+        False -> Err "bad digit"
+        True -> parseDigitsLoop sv (i + 1) (rem - 1) (acc * 10 + (b - 48))
+
+parseAtom : StrSlice -> Result String Expr
+parseAtom raw =
+  let s = StrSlice.trim raw
+      n = StrSlice.len s
+  in case n == 0 of
+    True -> Err "empty atom"
+    False ->
+      let first = Byte.toInt (StrSlice.byteAt s 0)
+      in case first == 45 of
+        True ->
+          let rest = StrSlice.sub s 1 n
+              v = try parseDigitsLoop rest 0 (StrSlice.len rest) 0
+          in Ok (Ast.mkNeg (Lit v))
+        False ->
+          let v = try parseDigitsLoop s 0 n 0
+          in Ok (Lit v)
+
+parseProdLoop : &Array (StrSlice 'a) -> Int -> Int -> Expr -> Result String Expr
+parseProdLoop factors i rem acc decreases rem =
+  case rem <= 0 of
+    True -> Ok acc
+    False ->
+      let rhs = try parseAtom (copy (Array.get factors i))
+      in parseProdLoop factors (i + 1) (rem - 1) (Ast.mkMul acc rhs)
+
+parseTerm : StrSlice -> Result String Expr
+parseTerm raw =
+  let factors = StrSlice.split raw '*'
+      n = Array.length &factors
+  in case n <= 0 of
+    True -> Err "empty term"
+    False ->
+      let first = try parseAtom (copy (Array.get &factors 0))
+      in parseProdLoop &factors 1 (n - 1) first
+
+parseSumLoop : &Array (StrSlice 'a) -> Int -> Int -> Expr -> Result String Expr
+parseSumLoop terms i rem acc decreases rem =
+  case rem <= 0 of
+    True -> Ok acc
+    False ->
+      let rhs = try parseTerm (copy (Array.get terms i))
+      in parseSumLoop terms (i + 1) (rem - 1) (Ast.mkAdd acc rhs)
+
+-- Zero-copy `StrSlice` expression parser (`a * b + c * -d`) using prefix `try`.
+parseSumOfProducts : StrSlice -> Result String Expr
+parseSumOfProducts raw =
+  let terms = StrSlice.split raw '+'
+      n = Array.length &terms
+  in case n <= 0 of
+    True -> Err "empty expr"
+    False ->
+      let first = try parseTerm (copy (Array.get &terms 0))
+      in parseSumLoop &terms 1 (n - 1) first
+
+-- Lower recursive `Box` AST into a flat immutable `Arena OpCode`!
+emitToArena : &Expr -> Arena OpCode -> Arena OpCode
+emitToArena e arn =
+  case e of
+    Lit n ->
+      let (arn, _id) = Arena.alloc arn (Push n)
+      in arn
+    Neg inner ->
+      let arn = emitToArena (Box.get inner) arn
+          (arn, _id) = Arena.alloc arn OpNeg
+      in arn
+    Add l r ->
+      let arn = emitToArena (Box.get l) arn
+          arn = emitToArena (Box.get r) arn
+          (arn, _id) = Arena.alloc arn OpAdd
+      in arn
+    Mul l r ->
+      let arn = emitToArena (Box.get l) arn
+          arn = emitToArena (Box.get r) arn
+          (arn, _id) = Arena.alloc arn OpMul
+      in arn
+
+nodeChildren : &GraphNode -> Array (GcId GraphNode)
+nodeChildren n =
+  case n.edge of
+    Just nextId -> [nextId]
+    Nothing -> []
+
+remapNode : GraphNode -> (GcId GraphNode -> GcId GraphNode) -> GraphNode
+remapNode (GraphNode { label, weight, edge }) remap =
+  let nextEdge =
+        case edge of
+          Just oldId -> Just (remap oldId)
+          Nothing -> Nothing
+  in GraphNode { label = label, weight = weight, edge = nextEdge }
+
+runAstAndGraphPipeline : &String -> Result String GraphReport
+runAstAndGraphPipeline src =
+  let expr = try parseSumOfProducts (String.asSlice src)
+      -- Compile into flat `Arena OpCode`
+      arn = emitToArena &expr (Arena.new ())
+      opCount = Arena.len &arn
+      -- Evaluate via verified `Core.Eval` (using `Core.Ast.flipSign` round-trip)
+      expr = Eval.doubleFlip expr
+      v = case Eval.evalExpr expr of
+        Just n -> n
+        Nothing -> -99999
+      scaled = Eval.safeScale v 5
+      -- Build a cyclic 2-node live component + 2 unreachable garbage nodes in `GcArena`
+      gc = GcArena.new ()
+      idA = GcArena.alloc !gc (GraphNode { label = "root", weight = v, edge = Nothing })
+      idB = GcArena.alloc !gc (GraphNode { label = "cycle", weight = scaled, edge = Just idA })
+      idDead1 = GcArena.alloc !gc (GraphNode { label = "garbage1", weight = 777, edge = Nothing })
+      _idDead2 = GcArena.alloc !gc (GraphNode { label = "garbage2", weight = 888, edge = Just idDead1 })
+      -- Close the cycle `idA -> idB -> idA`
+      gc = GcArena.set gc idA (GraphNode { label = "root", weight = v, edge = Just idB })
+      gcBefore = GcArena.len &gc
+      -- First mark-and-compact cycle (drops garbage1 & garbage2, remaps cycle)
+      (gc1, roots1) = GcArena.compact gc [idA] nodeChildren remapNode
+      gcAfter1 = GcArena.len &gc1
+      staleGone = case GcArena.tryGet &gc1 idA of
+        Nothing -> True
+        Just _ -> False
+      -- Second consecutive compaction on the live cycle!
+      (gc2, roots2) = GcArena.compact gc1 roots1 nodeChildren remapNode
+      gcAfter2 = GcArena.len &gc2
+      rA = copy (Array.get &roots2 0)
+      nA = GcArena.get &gc2 rA
+      (cycWeight, uniqCnt, ordCnt) =
+        case nA.edge of
+          Nothing -> (-1, 0, 0)
+          Just rB ->
+            let nB = GcArena.get &gc2 rB
+                backOk = case nB.edge of
+                  Just rBack -> rBack == rA
+                  Nothing -> False
+                hset = HashSet.new ()
+                hset = HashSet.insert hset (copy nA.label)
+                hset = HashSet.insert hset (copy nB.label)
+                hset = HashSet.insert hset (copy nA.label)
+                bmap = BTreeMap.new ()
+                bmap = BTreeMap.insert bmap (copy nA.label) nA.weight
+                bmap = BTreeMap.insert bmap (copy nB.label) nB.weight
+            in case backOk of
+              True -> (nA.weight + nB.weight, HashSet.len &hset, BTreeMap.len &bmap)
+              False -> (-2, 0, 0)
+  in Ok (GraphReport
+    { parsedVal = v
+    , scaledVal = scaled
+    , arenaOps = opCount
+    , gcBefore = gcBefore
+    , gcAfter1 = gcAfter1
+    , gcAfter2 = gcAfter2
+    , staleGone = staleGone
+    , cycleWeight = cycWeight
+    , uniqueLabels = uniqCnt
+    , orderedLabelCount = ordCnt
+    })

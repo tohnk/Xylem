@@ -1,0 +1,30 @@
+proof Core.Ast
+
+requires checkedScale (val : Int) (factor : Int) : val >= -10000 /\ val <= 10000 /\ factor >= 1 /\ factor <= 100
+
+discharge_all by arith
+
+theorem flipSign_inv : forall (e : Expr). flipSign (flipSign e) = e
+proof
+  induction e
+    case Lit (n : Int) =>
+      unfold flipSign
+      show Lit n = Lit n by refl
+    case Neg (inner : Expr) =>
+      unfold flipSign
+      by simp
+    case Add (l : Expr) (r : Expr) =>
+      unfold flipSign
+      by simp
+    case Mul (l : Expr) (r : Expr) =>
+      unfold flipSign
+      by simp
+qed
+
+theorem symKey_roundtrip : forall (n : Int). symKeyTag (makeSymKey n) = n
+proof
+  fix n : Int
+  unfold makeSymKey
+  unfold symKeyTag
+  show n = n by refl
+qed

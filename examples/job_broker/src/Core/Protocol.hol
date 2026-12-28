@@ -1,0 +1,16 @@
+proof Core.Protocol
+
+requires computeScore (raw : Int) (weight : Int) : raw >= 0 /\ raw <= 100000 /\ weight >= 1 /\ weight <= 100
+
+discharge_all by arith
+
+theorem safeScore_zero_weight : forall (r : Int). safeScore r 0 = 0
+proof
+  fix r : Int
+  unfold safeScore
+  by arith
+qed
+
+theorem safeScore_exact : safeScore 60 3 = 90 by simp [safeScore, computeScore]
+
+theorem priorityBonus_high : priorityBonus High = 4 by simp [priorityBonus]

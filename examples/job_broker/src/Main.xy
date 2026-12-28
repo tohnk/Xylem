@@ -1,0 +1,126 @@
+shell module Main exposing (main)
+
+import Core.Protocol
+import Format.Metrics
+
+-- Worker pulls jobs from its `Channel`, evaluates via `Core.Protocol`, reports each receipt
+-- to the aggregator actor over `ReqChannel`, and closes all linear endpoints on exit.
+workerLoop :
+  Int ->
+  Receiver Protocol.Job ->
+  ReqSender (Result Protocol.BrokerErr Protocol.JobReceipt) Int ->
+  Int ->
+  (Receiver Protocol.Job, ReqSender (Result Protocol.BrokerErr Protocol.JobReceipt) Int, Int)
+partial workerLoop wid rx reqTx ackSum =
+  let (rx, mbJob) = Channel.recv rx
+  in case mbJob of
+    Nothing -> (rx, reqTx, ackSum)
+    Just job ->
+      let payload = case Protocol.evalJob &job of
+            Ok sc -> Ok (Protocol.JobReceipt { jobId = job.id, workerId = wid, score = sc })
+            Err err -> Err err
+          (reqTx, mbAck) = ReqChannel.call reqTx payload
+          ack = case mbAck of
+            Just n -> n
+            Nothing -> 0
+      in workerLoop wid rx reqTx (ackSum + ack)
+
+-- Single-owner actor accepting `ReqChannel` messages until all worker senders close.
+aggregatorLoop :
+  ReqReceiver (Result Protocol.BrokerErr Protocol.JobReceipt) Int ->
+  Array Protocol.JobReceipt ->
+  Int ->
+  (ReqReceiver (Result Protocol.BrokerErr Protocol.JobReceipt) Int, Array Protocol.JobReceipt, Int)
+partial aggregatorLoop rrx receipts failed =
+  let (rrx, mbReq) = ReqChannel.accept rrx
+  in case mbReq of
+    Nothing -> (rrx, receipts, failed)
+    Just (msg, reply) ->
+      case msg of
+        Ok receipt ->
+          let _ = Oneshot.send reply 1
+          in aggregatorLoop rrx (Array.push receipts receipt) failed
+        Err _ ->
+          let _ = Oneshot.send reply 0
+          in aggregatorLoop rrx receipts (failed + 1)
+
+-- Persist report with `try` + `defer File.close` + `errdefer` rollback marker!
+writeReport : &String -> &String -> Result IoError Unit
+writeReport path body =
+  let f = try File.openWrite path
+      defer File.close f
+      try File.write !f body
+  in Ok ()
+
+-- Exercise `errdefer` on a deliberately failing read after opening an output handle.
+writeFromSource : &String -> &String -> Result IoError Unit
+writeFromSource srcPath dstPath =
+  let fOut = try File.openWrite dstPath
+      errdefer File.close fOut
+      fIn = try File.openRead srcPath
+      defer File.close fIn
+      txt = try File.readAll !fIn
+      try File.write !fOut &txt
+      _ = File.close fOut
+  in Ok ()
+
+main : Console -> Console
+main c =
+  let (summary, totalAcks) = Task.scope (\sc ->
+        let (tx1, rx1) = Channel.new ()
+            (tx2, rx2) = Channel.new ()
+            (rtx1, rrx) = ReqChannel.new ()
+            rtx2 = ReqChannel.cloneSender &rtx1
+            (doneRep1, doneAw1) = Oneshot.new ()
+            (doneRep2, doneAw2) = Oneshot.new ()
+            -- Spawn two worker tasks owning their linear `Receiver`, `ReqSender`, and `Oneshot` `Reply`.
+            sc = Task.spawn sc (rx1, rtx1, doneRep1) (\arg ->
+              let (rx, rtx, rep) = arg
+                  (rx, rtx, acks) = workerLoop 1 rx rtx 0
+                  _ = Channel.closeReceiver rx
+                  _ = ReqChannel.closeSender rtx
+              in Oneshot.send rep acks)
+            sc = Task.spawn sc (rx2, rtx2, doneRep2) (\arg ->
+              let (rx, rtx, rep) = arg
+                  (rx, rtx, acks) = workerLoop 2 rx rtx 0
+                  _ = Channel.closeReceiver rx
+                  _ = ReqChannel.closeSender rtx
+              in Oneshot.send rep acks)
+            -- Manage linear `Sender` endpoints inside a linear `SlotMap (Sender Protocol.Job)`!
+            (pool, w1Id) = SlotMap.insert (SlotMap.new ()) tx1
+            (pool, _w2Id) = SlotMap.insert pool tx2
+            -- Remove worker 1 sender early, dispatch its jobs, and close it.
+            (pool, mbTx1) = SlotMap.remove pool w1Id
+            _ = case mbTx1 of
+              Nothing -> ()
+              Just s1 ->
+                let (s1, _ok1) = Channel.send s1 (Protocol.Job { id = 1, priority = Protocol.High, kind = Protocol.Compute 20, weight = 3 })
+                    (s1, _ok2) = Channel.send s1 (Protocol.Job { id = 3, priority = Protocol.Normal, kind = Protocol.Failing, weight = 2 })
+                in Channel.closeSender s1
+            -- Drain remaining worker sender(s) from the linear `SlotMap`!
+            _ = SlotMap.drain pool () (\_u s2 ->
+              let (s2, _ok3) = Channel.send s2 (Protocol.Job { id = 2, priority = Protocol.Low, kind = Protocol.HashTag "abc", weight = 2 })
+                  (s2, _ok4) = Channel.send s2 (Protocol.Job { id = 4, priority = Protocol.Normal, kind = Protocol.Compute 10, weight = 4 })
+              in Channel.closeSender s2)
+            -- Run central `ReqChannel` aggregator actor until both workers close their `ReqSender`s.
+            (rrx, receipts, failed) = aggregatorLoop rrx [] 0
+            _ = ReqChannel.closeReceiver rrx
+            acks1 = Oneshot.recv doneAw1
+            acks2 = Oneshot.recv doneAw2
+        in (sc, (Protocol.summarizeReceipts receipts failed, acks1 + acks2)))
+      report = Metrics.renderSummary &summary
+      outPath = "out/stress_job_broker_report.txt"
+      savedOk = case writeReport &outPath &report of
+        Ok () -> 1
+        Err _ -> 0
+      errDeferOk = case writeFromSource &"out/missing_broker_input.txt" &"out/stress_job_broker_rollback.txt" of
+        Err NotFound -> 1
+        _ -> 0
+      Console.print !c &report
+      line2 = String.append "acks=" (String.fromInt totalAcks)
+      line2 = String.append line2 " saved="
+      line2 = String.append line2 (String.fromInt savedOk)
+      line2 = String.append line2 " errdefer="
+      line2 = String.append line2 (String.fromInt errDeferOk)
+      Console.print !c &line2
+  in c

@@ -1,0 +1,24 @@
+proof Core.Eval
+
+discharge_all by arith
+
+theorem doubleFlip_id : forall (e : Expr). doubleFlip e = e
+proof
+  fix e : Expr
+  unfold doubleFlip
+  by exact Core.Ast.flipSign_inv
+qed
+
+theorem symRoundtrip_id : forall (n : Int). symRoundtrip n = n
+proof
+  fix n : Int
+  unfold symRoundtrip
+  by exact Core.Ast.symKey_roundtrip
+qed
+
+theorem safeScale_zero : forall (v : Int). safeScale v 0 = 0
+proof
+  fix v : Int
+  unfold safeScale
+  by arith
+qed

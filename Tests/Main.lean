@@ -5456,6 +5456,45 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if ecsRun.exitCode != 0 || ecsRun.stdout != ecsExpected then
     throw <| IO.userError s!"FAIL [stress_ecs_sim_run]: exit={ecsRun.exitCode} stdout=`{ecsRun.stdout}` stderr=`{ecsRun.stderr}`"
 
+  -- Stress Test 3: Structured Concurrency + Channels + Linear Resource Lifecycle (`examples/job_broker`)
+  let brokerVerify <- IO.Process.output { cmd := xylemBin.toString, args := #["verify", "examples/job_broker/src/Main.xy"] }
+  if brokerVerify.exitCode != 0 || !containsSubstr brokerVerify.stdout "verified: Core.Protocol (core, 1/1 obligations, 4 theorem(s))" then
+    throw <| IO.userError s!"FAIL [stress_job_broker_verify]: exit={brokerVerify.exitCode}\nstdout: {brokerVerify.stdout}\nstderr: {brokerVerify.stderr}"
+  let brokerTest <- IO.Process.output { cmd := xylemBin.toString, args := #["test", "examples/job_broker/src/Core/Protocol.xy"] }
+  if brokerTest.exitCode != 0 || !containsSubstr brokerTest.stdout "test result: 2 passed, 0 failed" then
+    throw <| IO.userError s!"FAIL [stress_job_broker_test]: exit={brokerTest.exitCode}\nstdout: {brokerTest.stdout}\nstderr: {brokerTest.stderr}"
+  let brokerBin : System.FilePath := "out/stress_job_broker_bin"
+  let brokerBuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", "examples/job_broker/src/Main.xy", "-o", brokerBin.toString] }
+  if brokerBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stress_job_broker_build]: exit={brokerBuild.exitCode}\nstderr: {brokerBuild.stderr}"
+  let brokerExpected :=
+    "completed=3 failed=1 workers=2 total=181\n" ++
+    "job#1 worker=1 score=90\n" ++
+    "job#2 worker=2 score=31\n" ++
+    "job#4 worker=2 score=60\n" ++
+    "\nacks=3 saved=1 errdefer=1\n"
+  let brokerRun <- IO.Process.output { cmd := brokerBin.toString, args := #[], env := leakEnv }
+  if brokerRun.exitCode != 0 || brokerRun.stdout != brokerExpected then
+    throw <| IO.userError s!"FAIL [stress_job_broker_run]: exit={brokerRun.exitCode} stdout=`{brokerRun.stdout}` stderr=`{brokerRun.stderr}`"
+
+  -- Stress Test 4: Graphs, Cyclic `GcArena.compact`, `Arena`, Recursive `Box` ADTs, & 3-Module Verified Proof DAG (`examples/expr_vm`)
+  let vmVerify <- IO.Process.output { cmd := xylemBin.toString, args := #["verify", "examples/expr_vm/src/Main.xy"] }
+  if vmVerify.exitCode != 0 ||
+     !containsSubstr vmVerify.stdout "verified: Core.Ast (core, 2/2 obligations, 4 theorem(s))" ||
+     !containsSubstr vmVerify.stdout "verified: Core.Eval (core, 4/4 obligations, 7 theorem(s))" then
+    throw <| IO.userError s!"FAIL [stress_expr_vm_verify]: exit={vmVerify.exitCode}\nstdout: {vmVerify.stdout}\nstderr: {vmVerify.stderr}"
+  let vmTest <- IO.Process.output { cmd := xylemBin.toString, args := #["test", "examples/expr_vm/src/Core/Eval.xy"] }
+  if vmTest.exitCode != 0 || !containsSubstr vmTest.stdout "test result: 1 passed, 0 failed" then
+    throw <| IO.userError s!"FAIL [stress_expr_vm_test]: exit={vmTest.exitCode}\nstdout: {vmTest.stdout}\nstderr: {vmTest.stderr}"
+  let vmBin : System.FilePath := "out/stress_expr_vm_bin"
+  let vmBuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", "examples/expr_vm/src/Main.xy", "-o", vmBin.toString] }
+  if vmBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stress_expr_vm_build]: exit={vmBuild.exitCode}\nstderr: {vmBuild.stderr}"
+  let vmExpected := "val=20 scaled=10 ops=10 gc=4->2->2 stale=1 cyc=30 labels=2/2 sym=42\n"
+  let vmRun <- IO.Process.output { cmd := vmBin.toString, args := #[], env := leakEnv }
+  if vmRun.exitCode != 0 || vmRun.stdout != vmExpected then
+    throw <| IO.userError s!"FAIL [stress_expr_vm_run]: exit={vmRun.exitCode} stdout=`{vmRun.stdout}` stderr=`{vmRun.stderr}`"
+
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
   match verifyModulesWithProof [(s!"{name}.xy", xySrc)] s!"{name}.hol" holSrc with
@@ -6619,5 +6658,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-8 + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 92+ HOL/Isar/modular verification & soundness regression + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 2 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-8 + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 94+ HOL/Isar/modular verification & soundness regression + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

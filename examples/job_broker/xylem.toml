@@ -1,0 +1,6 @@
+[package]
+name = "job_broker"
+entry = "src/Main.xy"
+
+[verify]
+no_traps_in_core = false

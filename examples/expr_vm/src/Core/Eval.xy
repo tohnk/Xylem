@@ -1,0 +1,75 @@
+core module Core.Eval exposing
+  ( evalExpr
+  , doubleFlip
+  , safeScale
+  , symRoundtrip
+  , test_eval_and_flip
+  )
+
+import Core.Ast exposing (Expr(..))
+
+boundedAdd : Int -> Int -> Maybe Int
+boundedAdd a b =
+  case a >= -1000000 && a <= 1000000 && b >= -1000000 && b <= 1000000 of
+    True -> Just (a + b)
+    False -> Nothing
+
+boundedMul : Int -> Int -> Maybe Int
+boundedMul a b =
+  case a >= -10000 && a <= 10000 && b >= -10000 && b <= 10000 of
+    True -> Just (a * b)
+    False -> Nothing
+
+boundedNeg : Int -> Maybe Int
+boundedNeg a =
+  case a >= -1000000 && a <= 1000000 of
+    True -> Just (-a)
+    False -> Nothing
+
+-- Structurally recursive, overflow-checked AST evaluator (verified trap-free under `no_traps_in_core = true`!).
+evalExpr : Expr -> Maybe Int
+evalExpr e =
+  case e of
+    Lit n -> Just n
+    Neg inner ->
+      case evalExpr (Box.unbox inner) of
+        Just v -> boundedNeg v
+        Nothing -> Nothing
+    Add l r ->
+      case evalExpr (Box.unbox l) of
+        Nothing -> Nothing
+        Just lv ->
+          case evalExpr (Box.unbox r) of
+            Nothing -> Nothing
+            Just rv -> boundedAdd lv rv
+    Mul l r ->
+      case evalExpr (Box.unbox l) of
+        Nothing -> Nothing
+        Just lv ->
+          case evalExpr (Box.unbox r) of
+            Nothing -> Nothing
+            Just rv -> boundedMul lv rv
+
+doubleFlip : Expr -> Expr
+doubleFlip e = Ast.flipSign (Ast.flipSign e)
+
+-- Precondition-free wrapper proving `Core.Ast.checkedScale`'s upstream `requires` contract!
+safeScale : Int -> Int -> Int
+safeScale v factor =
+  case v >= -10000 && v <= 10000 && factor >= 1 && factor <= 100 of
+    True -> Ast.checkedScale v factor
+    False -> 0
+
+symRoundtrip : Int -> Int
+symRoundtrip n = Ast.symKeyTag (Ast.makeSymKey n)
+
+test_eval_and_flip : Unit -> Bool
+test_eval_and_flip () =
+  let e = Ast.mkAdd (Ast.mkMul (Lit 3) (Lit 4)) (Ast.mkNeg (Lit (-2)))
+      e2 = doubleFlip (copy e)
+      res = evalExpr e
+  in (res == Just 14)
+    && (e2 == Ast.mkAdd (Ast.mkMul (Lit 3) (Lit 4)) (Ast.mkNeg (Lit (-2))))
+    && (safeScale 250 4 == 100)
+    && (safeScale 250 0 == 0)
+    && (symRoundtrip 77 == 77)

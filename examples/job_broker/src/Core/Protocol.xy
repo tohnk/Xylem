@@ -1,0 +1,141 @@
+core module Core.Protocol exposing
+  ( Priority(..)
+  , JobKind(..)
+  , BrokerErr(..)
+  , Job(..)
+  , JobReceipt(..)
+  , BrokerSummary(..)
+  , computeScore
+  , safeScore
+  , priorityBonus
+  , evalJob
+  , summarizeReceipts
+  , test_protocol_eval
+  , test_protocol_summarize
+  )
+
+import Std.Array
+import Std.HashMap
+import Std.BTreeMap
+
+data Priority = Low | Normal | High deriving (Eq, Ord, Hash, Debug)
+
+data JobKind
+  = Compute Int
+  | HashTag String
+  | Failing
+  deriving (Eq, Ord, Hash, Debug)
+
+data BrokerErr
+  = InvalidBudget
+  | RejectedJob
+  deriving (Eq, Ord, Hash, Debug)
+
+record Job =
+  { id : Int
+  , priority : Priority
+  , kind : JobKind
+  , weight : Int
+  } deriving (Eq, Ord, Hash, Debug)
+
+record JobReceipt =
+  { jobId : Int
+  , workerId : Int
+  , score : Int
+  } deriving (Eq, Ord, Hash, Debug)
+
+record BrokerSummary =
+  { completed : Int
+  , failed : Int
+  , totalScore : Int
+  , distinctWorkers : Int
+  , ranked : Array JobReceipt
+  } deriving (Eq, Debug)
+
+-- `requires`-guarded scoring core (unverified `format`/`shell` cannot call directly!).
+computeScore : Int -> Int -> Int
+computeScore raw weight = (raw * weight) / 2
+
+safeScore : Int -> Int -> Int
+safeScore raw weight =
+  case raw >= 0 && raw <= 100000 && weight >= 1 && weight <= 100 of
+    True -> computeScore raw weight
+    False -> 0
+
+priorityBonus : Priority -> Int
+priorityBonus p =
+  case p of
+    Low -> 1
+    Normal -> 2
+    High -> 4
+
+evalJob : &Job -> Result BrokerErr Int
+evalJob job =
+  case job.weight <= 0 of
+    True -> Err InvalidBudget
+    False ->
+      let bonus = priorityBonus job.priority
+      in case &job.kind of
+        Failing -> Err RejectedJob
+        Compute n -> Ok (safeScore (n + bonus * 10) job.weight)
+        HashTag tag -> Ok (safeScore (String.length tag * 10 + bonus) job.weight)
+
+collectReceiptsLoop :
+  &Array JobReceipt ->
+  Int ->
+  Int ->
+  Int ->
+  HashMap.HashMap Int Int ->
+  BTreeMap.BTreeMap Int Int ->
+  (Int, HashMap.HashMap Int Int, BTreeMap.BTreeMap Int Int)
+collectReceiptsLoop xs i rem total jobMap workerMap decreases rem =
+  case rem <= 0 of
+    True -> (total, jobMap, workerMap)
+    False ->
+      let r = Array.get xs i
+          jobMap = HashMap.insert jobMap r.jobId r.score
+          prevWorker = case BTreeMap.get &workerMap &r.workerId of
+            Just prev -> copy prev
+            Nothing -> 0
+          workerMap = BTreeMap.insert workerMap r.workerId (prevWorker + r.score)
+      in collectReceiptsLoop xs (i + 1) (rem - 1) (total + r.score) jobMap workerMap
+
+summarizeReceipts : Array JobReceipt -> Int -> BrokerSummary
+summarizeReceipts receipts failedCount =
+  let sorted = Array.sortBy receipts (\a b -> Int.compare &a.jobId &b.jobId)
+      n = Array.length &sorted
+      (total, jobMap, workerMap) =
+        collectReceiptsLoop &sorted 0 n 0 (HashMap.new ()) (BTreeMap.new ())
+      distinctJobs = HashMap.len &jobMap
+      distinctWorkers = BTreeMap.len &workerMap
+  in BrokerSummary
+    { completed = distinctJobs
+    , failed = failedCount
+    , totalScore = total
+    , distinctWorkers = distinctWorkers
+    , ranked = sorted
+    }
+
+test_protocol_eval : Unit -> Bool
+test_protocol_eval () =
+  let j1 = Job { id = 1, priority = High, kind = Compute 20, weight = 3 }
+      j2 = Job { id = 2, priority = Low, kind = HashTag "abc", weight = 2 }
+      j3 = Job { id = 3, priority = Normal, kind = Failing, weight = 2 }
+      j4 = Job { id = 4, priority = Low, kind = Compute 10, weight = 0 }
+  in (evalJob &j1 == Ok 90)
+    && (evalJob &j2 == Ok 31)
+    && (evalJob &j3 == Err RejectedJob)
+    && (evalJob &j4 == Err InvalidBudget)
+
+test_protocol_summarize : Unit -> Bool
+test_protocol_summarize () =
+  let r2 = JobReceipt { jobId = 2, workerId = 2, score = 31 }
+      r1 = JobReceipt { jobId = 1, workerId = 1, score = 90 }
+      BrokerSummary { completed, failed, totalScore, distinctWorkers, ranked } =
+        summarizeReceipts [r2, r1] 1
+      first = Array.get &ranked 0
+  in (completed == 2)
+    && (failed == 1)
+    && (totalScore == 121)
+    && (distinctWorkers == 2)
+    && (first.jobId == 1)

@@ -1,0 +1,32 @@
+format module Format.Metrics exposing (renderSummary)
+
+import Core.Protocol
+
+formatReceipt : &Protocol.JobReceipt -> String
+formatReceipt r =
+  let s1 = String.append "job#" (String.fromInt r.jobId)
+      s2 = String.append s1 " worker="
+      s3 = String.append s2 (String.fromInt r.workerId)
+      s4 = String.append s3 " score="
+      s5 = String.append s4 (String.fromInt r.score)
+  in String.append s5 "\n"
+
+renderLoop : &Array Protocol.JobReceipt -> Int -> Int -> String -> String
+renderLoop rs i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let line = formatReceipt (Array.get rs i)
+      in renderLoop rs (i + 1) (rem - 1) (String.append acc line)
+
+renderSummary : &Protocol.BrokerSummary -> String
+renderSummary sum =
+  let h1 = String.append "completed=" (String.fromInt sum.completed)
+      h2 = String.append h1 " failed="
+      h3 = String.append h2 (String.fromInt sum.failed)
+      h4 = String.append h3 " workers="
+      h5 = String.append h4 (String.fromInt sum.distinctWorkers)
+      h6 = String.append h5 " total="
+      h7 = String.append h6 (String.fromInt sum.totalScore)
+      header = String.append h7 "\n"
+  in renderLoop &sum.ranked 0 (Array.length &sum.ranked) header

@@ -1,0 +1,49 @@
+core module Core.Ast exposing
+  ( Expr(..)
+  , SymKey
+  , makeSymKey
+  , symKeyTag
+  , flipSign
+  , checkedScale
+  , mkAdd
+  , mkMul
+  , mkNeg
+  )
+
+data Expr
+  = Lit Int
+  | Neg (Box Expr)
+  | Add (Box Expr) (Box Expr)
+  | Mul (Box Expr) (Box Expr)
+  deriving (Eq, Ord, Hash, Debug)
+
+-- Opaque exported type in a verified multi-module DAG!
+record SymKey = { tag : Int } deriving (Eq, Ord, Hash, Debug)
+
+makeSymKey : Int -> SymKey
+makeSymKey n = SymKey { tag = n }
+
+symKeyTag : SymKey -> Int
+symKeyTag (SymKey { tag }) = tag
+
+mkNeg : Expr -> Expr
+mkNeg e = Neg (Box.new e)
+
+mkAdd : Expr -> Expr -> Expr
+mkAdd l r = Add (Box.new l) (Box.new r)
+
+mkMul : Expr -> Expr -> Expr
+mkMul l r = Mul (Box.new l) (Box.new r)
+
+-- Structural involutive transformation over recursive `Box` ADT (verified by LCF `induction` in `Core/Ast.hol`).
+flipSign : Expr -> Expr
+flipSign e =
+  case e of
+    Lit n -> Lit n
+    Neg inner -> Neg (Box.new (flipSign (Box.unbox inner)))
+    Add l r -> Add (Box.new (flipSign (Box.unbox l))) (Box.new (flipSign (Box.unbox r)))
+    Mul l r -> Mul (Box.new (flipSign (Box.unbox l))) (Box.new (flipSign (Box.unbox r)))
+
+-- `requires`-guarded scaling helper (downstream `Core.Eval` must prove precondition; `format`/`shell` forbidden!).
+checkedScale : Int -> Int -> Int
+checkedScale val factor = (val * factor) / 10

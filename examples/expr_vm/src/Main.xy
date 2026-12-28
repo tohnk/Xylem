@@ -1,0 +1,37 @@
+shell module Main exposing (main)
+
+import Core.Eval
+import Format.Graph
+
+main : Console -> Console
+main c =
+  let exprSrc = "3 * 4 + 2 * 5 + -2"
+      sym = Eval.symRoundtrip 42
+      line = case Graph.runAstAndGraphPipeline &exprSrc of
+        Err msg -> String.append "error=" msg
+        Ok (Graph.GraphReport { parsedVal, scaledVal, arenaOps, gcBefore, gcAfter1, gcAfter2, staleGone, cycleWeight, uniqueLabels, orderedLabelCount }) ->
+          let staleInt = case staleGone of
+                True -> 1
+                False -> 0
+              s1 = String.append "val=" (String.fromInt parsedVal)
+              s2 = String.append s1 " scaled="
+              s3 = String.append s2 (String.fromInt scaledVal)
+              s4 = String.append s3 " ops="
+              s5 = String.append s4 (String.fromInt arenaOps)
+              s6 = String.append s5 " gc="
+              s7 = String.append s6 (String.fromInt gcBefore)
+              s8 = String.append s7 "->"
+              s9 = String.append s8 (String.fromInt gcAfter1)
+              s10 = String.append s9 "->"
+              s11 = String.append s10 (String.fromInt gcAfter2)
+              s12 = String.append s11 " stale="
+              s13 = String.append s12 (String.fromInt staleInt)
+              s14 = String.append s13 " cyc="
+              s15 = String.append s14 (String.fromInt cycleWeight)
+              s16 = String.append s15 " labels="
+              s17 = String.append s16 (String.fromInt uniqueLabels)
+              s18 = String.append s17 "/"
+              s19 = String.append s18 (String.fromInt orderedLabelCount)
+              s20 = String.append s19 " sym="
+          in String.append s20 (String.fromInt sym)
+  in Console.print c &line

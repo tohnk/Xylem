@@ -256,7 +256,7 @@ Layers 1 (`core`) and 2 (`format`, renamed from `pure` in Stage 8) share the **e
 
 | Layer | Header | Allowed Imports | Purity / Totality | Runtime Traps | Linear IO / `partial` | `foreign` FFI | Verification / Audit |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. `core`** | `core module` | `core` | Pure, total | Loud trap at runtime; opt-in HOL trap VCs (`check_no_traps`) | No | No | Separate Isar-HOL behavioral theorems + opt-in trap-freedom proofs |
+| **1. `core`** | `core module` | `core` | Pure, total | Loud trap at runtime; opt-in HOL trap VCs (`no_traps_in_core`) | No | No | Separate Isar-HOL behavioral theorems + opt-in project-wide trap-freedom proofs |
 | **2. `format`** | `format module` *(currently `pure` until Stage 8)* | `core`, `format` | Pure, total | Loud trap at runtime | No | No | Tautological/presentation logic: code review + snapshot/diff tests + optional lightweight proofs |
 | **3. `shell`** | `shell module` | `core`, `format`, `shell`, `ffi` | Effectful via linear tokens; `partial` allowed | Loud trap at runtime | Yes | No | Line-by-line IO/TOCTOU/domain-leak audit |
 | **4. `ffi`** | `ffi module` | *(none — strict leaf)* | Unsafe C/OS boundary | Trapping / validated at boundary | No | **Yes** | Adversarial line-by-line audit + sanitizers + diff tests |
@@ -284,7 +284,7 @@ The following operations **never** produce undefined behavior or silent sentinel
 7. Stack or heap exhaustion *(runtime-only resource limit)*
 
 - **Runtime safety everywhere:** conditions 1–6 always trap immediately and cleanly at runtime (defensive trap checks stay enabled in compiled binaries).
-- **Opt-in formal trap-freedom proofs *(Stage 8)*:** in `.hol` proof files, authors choose which behavioral `theorem`s to prove across `core` (and optionally `format`), and opt critical functions or modules into automatic trap-freedom VC generation via explicit proof directives (`check_no_traps <fn>` / `check_no_traps_module`). *(Until Stage 8 lands, Layer 1 `core` currently emits trap VCs automatically on every `core` function.)*
+- **Project-wide opt-in trap-freedom proofs *(Stage 8)*:** by default (`[verify] no_traps_in_core = false` in `xylem.toml`), **zero** automatic trap VCs are generated — authors choose contextually which behavioral `theorem`s (and optional `requires` preconditions) to prove in `.hol` files. Setting `[verify] no_traps_in_core = true` in `xylem.toml` enables exhaustive compiler-generated trap-freedom VCs across all `core` modules: routine obligations are proved automatically inside the LCF HOL kernel, and any remaining unproven trap sites fail `xylem verify` until manually proved unreachable or guarded in code. *(Until Stage 8 lands, Layer 1 `core` currently emits trap VCs automatically on every `core` function.)*
 
 ---
 
@@ -355,7 +355,7 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
   - **Decoupled fast builds + verification gate:** `xylem build` / `xylem run` stay fast for iteration (keeping all defensive runtime traps enabled), while `xylem verify` and `xylem build --verify` enforce all `.hol` proofs for CI and releases.
   - **Bottom-up Verified Interfaces:** `xylem verify` checks modules in topological DAG order, exporting proved `theorem`s, `requires` preconditions, and exposed definitions across module boundaries while respecting opaque exports.
   - **Strict `requires` enforcement:** any call to a `requires`-guarded function must prove its precondition in HOL; unverified `format`/`shell` callers may only call precondition-free `core` entry points (enforced by `xylem verify`).
-  - **Opt-in trap VCs:** `check_no_traps <fn>` / `check_no_traps_module` enables automatic trap-freedom VCs on selected functions/modules; otherwise authors choose which behavioral theorems to prove.
+  - **Project-wide trap VCs (`xylem.toml`):** `[verify] no_traps_in_core = false` (default) generates zero automatic trap VCs so authors prove behavioral theorems contextually; setting `no_traps_in_core = true` enables exhaustive trap-freedom VCs across all `core` modules (auto-proving routine sites inside the HOL kernel and surfacing any remaining unproven sites for manual proof or code guards).
 - **Project workflow & tooling:**
   - **Core workflow *(Stage 7)*:** minimal `xylem.toml` project manifest, automatic `import Foo.Bar` → `src/Foo/Bar.xy` and built-in `std/` resolution, and `xylem test` (discovering and running `test_*` functions).
   - **Post-stabilization tooling *(Stage 9)*:** canonical Elm-style `xylem fmt` formatter and a basic LSP (`diagnostics`, hover types, go-to-definition).
@@ -413,7 +413,7 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
   - **Stage 7 (Locked — Pending Implementation: `Ord`/`Hash`, Unified `compare`, `Debug`, & Project/Stdlib Workflow):**
     - Built-in `Ord` and `Hash` constraints (`Ord.compare : Ord a => &a -> &a -> Ordering`, unified `&T -> &T -> Ordering` across all `T.compare`, `Hash.hash : Hash a => &a -> UInt64`), `deriving (Debug)`, minimal `xylem.toml` + `src/`/`std/` resolution + `xylem test`, and `.xy` stdlib `HashMap`, `HashSet`, `BTreeMap`, `BTreeSet`, `Array.sort`, and `By` escape hatches.
   - **Stage 8 (Locked — Pending Implementation: Layer 2 `format` Rename, Modular Verification, & Error Ergonomics):**
-    - Rename Layer 2 `pure` → `format`, make trap VCs opt-in (`check_no_traps`), add `xylem build --verify` + bottom-up Verified Interfaces + strict `requires` boundary checking.
+    - Rename Layer 2 `pure` → `format`, gate trap VCs behind `[verify] no_traps_in_core = false` (default) / `true` in `xylem.toml`, add `xylem build --verify` + bottom-up Verified Interfaces + strict `requires` boundary checking.
     - Prefix `try` (for `Result` and `Maybe`), lexical `defer`/`errdefer` in `shell`, and structured `IoError` ADT.
   - **Stage 9 (Locked — Pending Implementation: CompCert-Level Proof Pass & Post-Stabilization Tooling):**
     - Close remaining end-to-end Lean 4 proofs once the language surface stabilizes (`Ownership` region-flow lifetime soundness, `HolExport` VC + Verified Interface soundness, `TypeCheck` HM soundness, `Lower` semantic preservation).

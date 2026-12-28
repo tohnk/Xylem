@@ -19,7 +19,7 @@ Every failure mode belongs to the highest tier it can statically inhabit:
 1. **Guaranteed at compile time (default goal):** type safety, memory safety, use-after-free
    freedom, linear resource discharge, pattern and guard exhaustiveness, 4-layer purity/FFI
    boundaries, totality in pure layers, and—in Layer 1 (`core`)—modular behavioral proofs plus
-   opt-in formal trap-freedom proofs for high-assurance critical functions.
+   opt-in project-wide formal trap-freedom proofs for high-assurance codebases.
 2. **Explicit structured values for expected external failures:** operations that can fail due to
    external data or the environment (malformed UTF-8 from C, missing files, EOF, user-input
    parsing, untrusted lookups) return explicit sum types rather than sentinel values, magic error
@@ -118,10 +118,10 @@ Every failure mode belongs to the highest tier it can statically inhabit:
   Isar-style HOL files** beside `core` (and optionally `format`) modules, checked by Xylem's own
   small LCF-style HOL kernel (avoiding Isabelle's silent partiality and UTF-8 warts, with SMT/ATP
   automation planned later). Modules compose bottom-up via **verified interfaces** exporting proved
-  theorems, preconditions, and definitions. Authors choose which behavioral theorems to prove, with
-  automatic trap-freedom verification conditions available on an **opt-in** basis for critical
-  functions—keeping regular development builds fast while enforcing verification at an explicit
-  verification gate.
+  theorems, preconditions, and definitions. Authors choose contextually which behavioral theorems
+  to prove, with compiler-generated trap-freedom verification conditions available as an **opt-in**
+  project-wide setting—keeping regular development builds fast while enforcing verification at an
+  explicit verification gate.
 - **Verified compiler core & backend.** Implemented and **formally verified in Lean 4**, targeting
   CompCert-style extrinsic soundness and semantic-preservation theorems across the full compiler
   core once the language surface stabilizes:

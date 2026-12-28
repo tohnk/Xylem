@@ -266,6 +266,34 @@ private def extractBorrowLifetimesRawChecked (fuel : Nat) (file : String) (sp : 
     | _ => .ok []
 
 /-- Raw (unsubstituted) type-variable collector for scheme-instantiated call signatures. -/
+private def extractPositiveTVarsRawChecked (fuel : Nat) (file : String) (sp : Span)
+    (pos : Bool) (t : InferTy) : Except OwnershipError (List Nat) :=
+  match fuel with
+  | 0 => .error { file := file, span := sp, message := "raw type-variable extraction recursion depth exceeded" }
+  | fuel' + 1 =>
+    match t with
+    | .tVar id => .ok (if pos then [id] else [])
+    | .borrow _ inner | .slice _ inner | .array inner | .box inner | .arena inner | .arenaId inner
+    | .slotMap inner | .slotId inner | .compactSlotMap inner | .compactSlotId inner | .gcArena inner | .gcId inner =>
+      extractPositiveTVarsRawChecked fuel' file sp pos inner
+    | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
+      extractPositiveTVarsRawChecked fuel' file sp true inner
+    | .reqSender q r | .reqReceiver q r => do
+      let lq <- extractPositiveTVarsRawChecked fuel' file sp true q
+      let lr <- extractPositiveTVarsRawChecked fuel' file sp true r
+      .ok (lq ++ lr)
+    | .secondaryMap q r => do
+      let lq <- extractPositiveTVarsRawChecked fuel' file sp pos q
+      let lr <- extractPositiveTVarsRawChecked fuel' file sp pos r
+      .ok (lq ++ lr)
+    | .tuple es | .con _ _ es =>
+      es.foldlM (fun acc e => do .ok (acc ++ (<- extractPositiveTVarsRawChecked fuel' file sp pos e))) []
+    | .fn ps r _ => do
+      let pVs <- ps.foldlM (fun acc e => do .ok (acc ++ (<- extractPositiveTVarsRawChecked fuel' file sp (!pos) e))) []
+      let rVs <- extractPositiveTVarsRawChecked fuel' file sp pos r
+      .ok (pVs ++ rVs)
+    | _ => .ok []
+
 private def extractTVarsRawChecked (fuel : Nat) (file : String) (sp : Span)
     (t : InferTy) : Except OwnershipError (List Nat) :=
   match fuel with
@@ -328,6 +356,162 @@ private def tyContainsRawFnChecked (fuel : Nat) (file : String) (sp : Span)
           | some r =>
             r.fields.foldlM (fun acc (_, fty) =>
               if acc then .ok true else tyContainsRawFnChecked fuel' file sp tenv vis' fty) false
+          | none => .ok true
+
+/-- True iff RAW (unsubstituted) `InferTy` can carry a borrow, closure, or unresolved polymorphic
+    type variable. Strictly fail-closed on fuel 0 or unknown nominal type. -/
+private def tyCanCarryBorrowRawChecked (fuel : Nat) (file : String) (sp : Span)
+    (tenv : TypeEnv) (visited : List String) (t : InferTy) : Except OwnershipError Bool :=
+  match fuel with
+  | 0 => .error { file := file, span := sp, message := "raw borrow-containment check recursion depth exceeded" }
+  | fuel' + 1 =>
+    match t with
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .unit | .console | .file | .scope
+    | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => .ok false
+    | .borrow _ _ | .slice _ _ | .strSlice _ | .fn _ _ _ | .tVar _ => .ok true
+    | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e
+    | .sender e | .receiver e | .reply e | .awaiter e =>
+      tyCanCarryBorrowRawChecked fuel' file sp tenv visited e
+    | .reqSender q r | .reqReceiver q r => do
+      if <- tyCanCarryBorrowRawChecked fuel' file sp tenv visited q then .ok true
+      else tyCanCarryBorrowRawChecked fuel' file sp tenv visited r
+    | .secondaryMap _ v => tyCanCarryBorrowRawChecked fuel' file sp tenv visited v
+    | .tuple es =>
+      es.foldlM (fun acc e =>
+        if acc then .ok true else tyCanCarryBorrowRawChecked fuel' file sp tenv visited e) false
+    | .con n lts args => do
+      if !lts.isEmpty then .ok true
+      else
+        let argHas <- args.foldlM (fun acc a =>
+          if acc then .ok true else tyCanCarryBorrowRawChecked fuel' file sp tenv visited a) false
+        if argHas then .ok true
+        else if visited.contains n then .ok false
+        else
+          let vis' := n :: visited
+          match tenv.findAdt n with
+          | some adt =>
+            let mp := adt.typeParams.zip args
+            adt.ctors.foldlM (fun acc ci =>
+              if acc then .ok true
+              else ci.fieldTys.foldlM (fun acc2 fty =>
+                if acc2 then .ok true
+                else do
+                  let inst <- instFieldTyChecked file sp mp fty
+                  tyCanCarryBorrowRawChecked fuel' file sp tenv vis' inst) false) false
+          | none =>
+            match tenv.findRecord n with
+            | some r =>
+              let mp := r.typeParams.zip args
+              r.fields.foldlM (fun acc (_, fty) =>
+                if acc then .ok true
+                else do
+                  let inst <- instFieldTyChecked file sp mp fty
+                  tyCanCarryBorrowRawChecked fuel' file sp tenv vis' inst) false
+            | none => .ok true
+
+/-- True iff RAW (unsubstituted) `InferTy` contains a channel/sync handle (`.sender`, `.receiver`,
+    `.reqSender`, `.reqReceiver`, `.reply`, `.awaiter`), directly or inside nominal types. -/
+private def tyContainsChannelRawChecked (fuel : Nat) (file : String) (sp : Span)
+    (tenv : TypeEnv) (visited : List String) (t : InferTy) : Except OwnershipError Bool :=
+  match fuel with
+  | 0 => .error { file := file, span := sp, message := "channel-containment check recursion depth exceeded" }
+  | fuel' + 1 =>
+    match t with
+    | .sender _ | .receiver _ | .reqSender _ _ | .reqReceiver _ _ | .reply _ | .awaiter _ => .ok true
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope
+    | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ | .tVar _ => .ok false
+    | .borrow _ inner | .slice _ inner | .array inner | .box inner | .arena inner
+    | .slotMap inner | .compactSlotMap inner | .gcArena inner =>
+      tyContainsChannelRawChecked fuel' file sp tenv visited inner
+    | .secondaryMap q r => do
+      if <- tyContainsChannelRawChecked fuel' file sp tenv visited q then .ok true
+      else tyContainsChannelRawChecked fuel' file sp tenv visited r
+    | .tuple es =>
+      es.foldlM (fun acc e =>
+        if acc then .ok true else tyContainsChannelRawChecked fuel' file sp tenv visited e) false
+    | .fn ps r _ => do
+      let pHas <- ps.foldlM (fun acc p =>
+        if acc then .ok true else tyContainsChannelRawChecked fuel' file sp tenv visited p) false
+      if pHas then .ok true else tyContainsChannelRawChecked fuel' file sp tenv visited r
+    | .con n _ args => do
+      let argHas <- args.foldlM (fun acc a =>
+        if acc then .ok true else tyContainsChannelRawChecked fuel' file sp tenv visited a) false
+      if argHas then .ok true
+      else if visited.contains n then .ok false
+      else
+        let vis' := n :: visited
+        match tenv.findAdt n with
+        | some adt =>
+          adt.ctors.foldlM (fun acc ci =>
+            if acc then .ok true
+            else ci.fieldTys.foldlM (fun acc2 fty =>
+              if acc2 then .ok true else tyContainsChannelRawChecked fuel' file sp tenv vis' fty) false) false
+        | none =>
+          match tenv.findRecord n with
+          | some r =>
+            r.fields.foldlM (fun acc (_, fty) =>
+              if acc then .ok true else tyContainsChannelRawChecked fuel' file sp tenv vis' fty) false
+          | none => .ok true
+
+/-- True iff RAW (unsubstituted) `InferTy` contains a callback `.fn ps r _` that can return a
+    borrow-capable value (`tyCanCarryBorrowRawChecked r`) OR takes a higher-order callback/channel
+    argument through which a value could be smuggled back out into the callee. -/
+private def tyHasDangerousCallbackRawChecked (fuel : Nat) (file : String) (sp : Span)
+    (tenv : TypeEnv) (visited : List String) (t : InferTy) : Except OwnershipError Bool :=
+  match fuel with
+  | 0 => .error { file := file, span := sp, message := "callback-flow check recursion depth exceeded" }
+  | fuel' + 1 =>
+    match t with
+    | .fn ps r _ => do
+      if <- tyCanCarryBorrowRawChecked fuel' file sp tenv [] r then .ok true
+      else
+        ps.foldlM (fun acc p =>
+          if acc then .ok true
+          else do
+            let pHasFn <- tyContainsRawFnChecked fuel' file sp tenv [] p
+            if pHasFn then .ok true
+            else tyContainsChannelRawChecked fuel' file sp tenv [] p) false
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
+    | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope
+    | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ | .tVar _ => .ok false
+    | .borrow _ inner | .slice _ inner | .array inner | .box inner | .arena inner
+    | .slotMap inner | .compactSlotMap inner | .gcArena inner
+    | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
+      tyHasDangerousCallbackRawChecked fuel' file sp tenv visited inner
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
+      if <- tyHasDangerousCallbackRawChecked fuel' file sp tenv visited q then .ok true
+      else tyHasDangerousCallbackRawChecked fuel' file sp tenv visited r
+    | .tuple es =>
+      es.foldlM (fun acc e =>
+        if acc then .ok true else tyHasDangerousCallbackRawChecked fuel' file sp tenv visited e) false
+    | .con n _ args => do
+      let argHas <- args.foldlM (fun acc a =>
+        if acc then .ok true else tyHasDangerousCallbackRawChecked fuel' file sp tenv visited a) false
+      if argHas then .ok true
+      else if visited.contains n then .ok false
+      else
+        let vis' := n :: visited
+        match tenv.findAdt n with
+        | some adt =>
+          let mp := adt.typeParams.zip args
+          adt.ctors.foldlM (fun acc ci =>
+            if acc then .ok true
+            else ci.fieldTys.foldlM (fun acc2 fty =>
+              if acc2 then .ok true
+              else do
+                let inst <- instFieldTyChecked file sp mp fty
+                tyHasDangerousCallbackRawChecked fuel' file sp tenv vis' inst) false) false
+        | none =>
+          match tenv.findRecord n with
+          | some r =>
+            let mp := r.typeParams.zip args
+            r.fields.foldlM (fun acc (_, fty) =>
+              if acc then .ok true
+              else do
+                let inst <- instFieldTyChecked file sp mp fty
+                tyHasDangerousCallbackRawChecked fuel' file sp tenv vis' inst) false
           | none => .ok true
 
 /-- True iff resolved `InferTy` can carry an unlabeled closure or unresolved polymorphic value
@@ -404,7 +588,7 @@ private def texprTy : TExpr -> InferTy
   | .topRef _ _ ty _ => ty
   | .foreignRef _ _ ty _ => ty
   | .builtinRef _ _ ty _ => ty
-  | .derivedCompareRef _ _ ty _ => ty
+  | .derivedCompareRef _ _ ty _ | .derivedDebugRef _ _ ty _ => ty
   | .ctorVal _ _ _ _ ty _ => ty
   | .tupleLit _ ty _ => ty
   | .arrayLit _ _ ty _ => ty
@@ -425,7 +609,7 @@ private def texprSpan : TExpr -> Span
   | .intLit _ sp | .int32Lit _ sp | .uint32Lit _ sp | .uint64Lit _ sp | .byteLit _ sp
   | .floatLit _ sp | .float32Lit _ sp | .boolLit _ sp | .charLit _ sp | .stringLit _ sp
   | .unitLit sp | .localVar _ _ sp | .topRef _ _ _ sp | .foreignRef _ _ _ sp
-  | .builtinRef _ _ _ sp | .derivedCompareRef _ _ _ sp | .ctorVal _ _ _ _ _ sp
+  | .builtinRef _ _ _ sp | .derivedCompareRef _ _ _ sp | .derivedDebugRef _ _ _ sp | .ctorVal _ _ _ _ _ sp
   | .tupleLit _ _ sp | .arrayLit _ _ _ sp | .recordLit _ _ _ _ sp
   | .fieldAccess _ _ _ _ _ _ _ sp | .recordUpdate _ _ _ _ _ sp
   | .borrow _ _ sp | .copyExpr _ _ _ sp | .lambda _ _ _ sp
@@ -445,7 +629,7 @@ private def collectUsedVarsChecked (fuel : Nat) (file : String) (sp : Span)
     match e with
     | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
     | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => .ok []
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => .ok []
     | .localVar n _ _ => .ok (addIfFree n)
     | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => walkList args
     | .recordLit _ _ fs _ _ => walkList (fs.map Prod.snd)
@@ -696,7 +880,7 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
     match e with
     | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
     | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ =>
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ =>
       return (env, [])
     | .localVar name _ sp =>
       match lookupSlot name env with
@@ -934,92 +1118,172 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
           -- itself mentions `olt`, while preserving all `.localOwner` & inner captured lifetimes!
           if retLts.contains olt then calCapOrigs
           else calCapOrigs.filter (fun o => o != .paramLifetime olt)
+      let isGlobalCallee :=
+        match callee with
+        | .topRef _ _ _ _ | .builtinRef _ _ _ _ | .foreignRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => true
+        | _ => false
+      let rawCalleeTy :=
+        match texprTy callee with
+        | .borrow _ inner => inner
+        | other => other
       let retOrigs <-
         if !retCanHold then pure []
-        else if retLts.isEmpty then
-          -- Returning a closure or polymorphic type: keep all `.localOwner`s & callee captures,
-          -- and ONLY strip a `.paramLifetime argLt` that belongs strictly to a non-returned
-          -- top-level outer borrow of the actual argument (e.g. `f : &'_elid0 (a -> b)` in
-          -- `mapTree : Tree a -> &(a -> b) -> Tree b`), NEVER stripping inner lifetimes inside
-          -- tuples/records/ADTs (closing `REG-S1R2-2` `dropFirst (makeClos a)` UAF) and NEVER
-          -- confusing callee formal lifetime names with caller lifetime names!
-          let filteredArgOrigs <-
-            match applySubst ctx.subst (texprTy callee) with
-            | .fn paramTys calleeRetTy _ | .borrow _ (.fn paramTys calleeRetTy _) => do
-              let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
-              (args.zip (paramTys.zip perArgOrigs)).foldlM (fun acc (aExpr, (pty, aOrigs)) => do
-                let formalIsUnreturnedOuterBorrow <-
-                  match applySubst ctx.subst pty with
-                  | .borrow flt finner => do
-                    let fInnerLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst finner
-                    pure (!fInnerLts.contains flt && !sigRetLts.contains flt)
-                  | _ => pure false
-                let actualOuterOnlyLt? : Option String <-
-                  if !formalIsUnreturnedOuterBorrow then pure none
-                  else
-                    match applySubst ctx.subst (texprTy aExpr) with
-                    | .borrow alt ainner => do
-                      let aInnerLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst ainner
-                      pure (if !alt.isEmpty && !aInnerLts.contains alt then some alt else none)
-                    | _ => pure none
-                let kept :=
-                  match actualOuterOnlyLt? with
-                  | some alt => aOrigs.filter (fun o => o != .paramLifetime alt)
-                  | none => aOrigs
-                pure (unionOrigins acc kept)) []
-            | _ => pure allArgOrigs
-          pure (unionOrigins calCaptureOrigs filteredArgOrigs)
         else
-          -- Scheme-instantiated globals (`.topRef`/`.builtinRef`/`.foreignRef`/`.derivedCompareRef`)
-          -- MUST match formal lifetimes & type variables on the RAW (unsubstituted) signature so
-          -- caller lifetimes substituted into unrelated `.tVar`s (e.g. `selectFirst b a` where
-          -- `selectFirst : &'a String -> t -> &'a String`) are never conflated with callee formal `'a`!
-          let isGlobalCallee :=
-            match callee with
-            | .topRef _ _ _ _ | .builtinRef _ _ _ _ | .foreignRef _ _ _ _ | .derivedCompareRef _ _ _ _ => true
-            | _ => false
-          let rawCalleeTy :=
-            match texprTy callee with
-            | .borrow _ inner => inner
-            | other => other
-          if isGlobalCallee then
-            match rawCalleeTy with
-            | .fn paramTys calleeRetTy _ => do
-              let rawSigRetLts <- extractBorrowLifetimesRawChecked 256 ctx.file sp calleeRetTy
-              let rawSigRetTVars <- extractTVarsRawChecked 256 ctx.file sp calleeRetTy
-              let rawRetHasFn <- tyContainsRawFnChecked 128 ctx.file sp ctx.tenv [] calleeRetTy
-              let matched <- (paramTys.zip perArgOrigs).foldlM (fun acc (pty, aOrigs) => do
-                let rawPLts <- extractBorrowLifetimesRawChecked 256 ctx.file sp pty
-                let rawPTVars <- extractTVarsRawChecked 256 ctx.file sp pty
-                let rawPHasFn <- tyContainsRawFnChecked 128 ctx.file sp ctx.tenv [] pty
-                if rawPLts.any (fun lt => rawSigRetLts.contains lt) ||
-                   rawPTVars.any (fun tv => rawSigRetTVars.contains tv) ||
-                   (rawRetHasFn && (rawPHasFn || !rawPTVars.isEmpty)) then
-                  pure (unionOrigins acc aOrigs)
-                else pure acc) []
-              pure (unionOrigins calCaptureOrigs matched)
-            | _ => pure (unionOrigins calCaptureOrigs allArgOrigs)
-          else
-            let calleeTy :=
-              match applySubst ctx.subst (texprTy callee) with
-              | .borrow _ inner => inner
-              | other => other
-            match calleeTy with
-            | .fn paramTys calleeRetTy _ => do
-              let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
-              let retHasFnOrVar := tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst calleeRetTy
-              let matched <- (paramTys.zip perArgOrigs).foldlM (fun acc (pty, aOrigs) => do
-                let pLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst pty
-                if pLts.any (fun lt => sigRetLts.contains lt) then
-                  pure (unionOrigins acc aOrigs)
-                else if retHasFnOrVar && tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst pty then
-                  pure (unionOrigins acc aOrigs)
-                else pure acc) []
-              let fromArgs :=
-                if matched.isEmpty && calCaptureOrigs.isEmpty && !allArgOrigs.isEmpty then allArgOrigs
-                else matched
-              pure (unionOrigins calCaptureOrigs fromArgs)
-            | _ => pure (unionOrigins calCaptureOrigs allArgOrigs)
+          -- For global callees whose raw return type has no `.fn` AND whose parameters have no
+          -- borrow-producing/channel-smuggling callbacks, parametricity + lifetime scoping guarantee
+          -- that argument `i` can flow into the return value ONLY if `pty_i` shares a raw lifetime
+          -- or positive raw type variable with `calleeRetTy`. This holds uniformly whether or not
+          -- `retLts` is empty (e.g., `heapifyLoop arr &cmp ... : Array a` where `&cmp : &(&a -> &a -> Ordering)`),
+          -- while remaining fail-closed for higher-order/channel callbacks (`apply`, `Array.map`, `Channel`).
+          let globalFiltered? : Option (List BorrowOrigin) <-
+            if isGlobalCallee then
+              match rawCalleeTy with
+              | .fn paramTys calleeRetTy _ => do
+                let rawRetHasFn <- tyContainsRawFnChecked 128 ctx.file sp ctx.tenv [] calleeRetTy
+                let anyParamDangerousCb <- paramTys.foldlM (fun acc pty =>
+                  if acc then pure true
+                  else tyHasDangerousCallbackRawChecked 128 ctx.file sp ctx.tenv [] pty) false
+                let anyParamHasCh <- paramTys.foldlM (fun acc pty =>
+                  if acc then pure true
+                  else tyContainsChannelRawChecked 128 ctx.file sp ctx.tenv [] pty) false
+                let anyParamHasFn <- paramTys.foldlM (fun acc pty =>
+                  if acc then pure true
+                  else tyContainsRawFnChecked 128 ctx.file sp ctx.tenv [] pty) false
+                let anyCallbackCanSmuggle := anyParamDangerousCb || (anyParamHasCh && anyParamHasFn)
+                if !rawRetHasFn && !anyCallbackCanSmuggle then
+                  let rawSigRetLts <- extractBorrowLifetimesRawChecked 256 ctx.file sp calleeRetTy
+                  let rawSigRetTVars <- extractTVarsRawChecked 256 ctx.file sp calleeRetTy
+                  let matched <- (args.zip (paramTys.zip perArgOrigs)).foldlM (fun acc (aExpr, (pty, aOrigs)) => do
+                    let rawPLts <- extractBorrowLifetimesRawChecked 256 ctx.file sp pty
+                    let rawPosPTVars <- extractPositiveTVarsRawChecked 256 ctx.file sp true pty
+                    if rawPLts.any (fun lt => rawSigRetLts.contains lt) ||
+                       rawPosPTVars.any (fun tv => rawSigRetTVars.contains tv) then
+                      let kept <-
+                        if !retLts.isEmpty then pure aOrigs
+                        else
+                          let formalIsUnreturnedOuterBorrow <-
+                            match pty with
+                            | .borrow flt finner => do
+                              let fInnerLts <- extractBorrowLifetimesRawChecked 256 ctx.file sp finner
+                              pure (!fInnerLts.contains flt && !rawSigRetLts.contains flt)
+                            | _ => pure false
+                          if !formalIsUnreturnedOuterBorrow then pure aOrigs
+                          else
+                            match applySubst ctx.subst (texprTy aExpr) with
+                            | .borrow alt ainner => do
+                              let aInnerLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst ainner
+                              pure (if !alt.isEmpty && !aInnerLts.contains alt then aOrigs.filter (fun o => o != .paramLifetime alt) else aOrigs)
+                            | _ => pure aOrigs
+                      pure (unionOrigins acc kept)
+                    else pure acc) []
+                  pure (some (unionOrigins calCaptureOrigs matched))
+                else if !retLts.isEmpty && anyCallbackCanSmuggle then
+                  pure (some (unionOrigins calCaptureOrigs allArgOrigs))
+                else pure none
+              | _ => pure none
+            else pure none
+          match globalFiltered? with
+          | some origs => pure origs
+          | none =>
+            if retLts.isEmpty then
+              -- Returning a closure or polymorphic type: keep all `.localOwner`s & callee captures,
+              -- and ONLY strip a `.paramLifetime argLt` that belongs strictly to a non-returned
+              -- top-level outer borrow of the actual argument (e.g. `f : &'_elid0 (a -> b)` in
+              -- `mapTree : Tree a -> &(a -> b) -> Tree b`), NEVER stripping inner lifetimes inside
+              -- tuples/records/ADTs (closing `REG-S1R2-2` `dropFirst (makeClos a)` UAF) and NEVER
+              -- confusing callee formal lifetime names with caller lifetime names!
+              let filteredArgOrigs <-
+                match applySubst ctx.subst (texprTy callee) with
+                | .fn paramTys calleeRetTy hrLts | .borrow _ (.fn paramTys calleeRetTy hrLts) => do
+                  let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
+                  let indexedParams := (List.range paramTys.length).zip (args.zip (paramTys.zip perArgOrigs))
+                  let allParamLts <- paramTys.mapM (extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst)
+                  indexedParams.foldlM (fun acc (pIdx, (aExpr, (pty, aOrigs))) => do
+                    let (formalIsUnreturnedOuterBorrow, formalIsIsolatedOuterBorrow) <-
+                      match applySubst ctx.subst pty with
+                      | .borrow flt finner => do
+                        let fInnerLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst finner
+                        let unret := !fInnerLts.contains flt && !sigRetLts.contains flt
+                        let otherHasFlt :=
+                          ((List.range allParamLts.length).zip allParamLts).any fun (j, lts) =>
+                            j != pIdx && lts.contains flt
+                        let isolated := unret && (hrLts.contains flt || (isGlobalCallee && !otherHasFlt))
+                        pure (unret, isolated)
+                      | _ => pure (false, false)
+                    let kept <-
+                      if !formalIsUnreturnedOuterBorrow then pure aOrigs
+                      else
+                        match applySubst ctx.subst (texprTy aExpr) with
+                        | .borrow alt ainner => do
+                          let aInnerLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst ainner
+                          if formalIsIsolatedOuterBorrow then
+                            -- Strip outer `.localOwner v` ONLY when `aExpr` is `&v` on an owned
+                            -- local `v`, preserving all inner `slot.origins` (captured/stored borrows).
+                            let afterLocal :=
+                              match aExpr with
+                              | .borrow (.localVar vname vty _) _ _ =>
+                                match applySubst ctx.subst vty with
+                                | .borrow _ _ => aOrigs
+                                | _ =>
+                                  match lookupSlot vname env with
+                                  | some slot => slot.origins
+                                  | none => aOrigs
+                              | _ => aOrigs
+                            let ainnerHasFn <- tyContainsRawFnChecked 128 ctx.file sp ctx.tenv [] (applySubst ctx.subst ainner)
+                            if !ainnerHasFn then
+                              pure (afterLocal.filter (fun o =>
+                                match o with
+                                | .paramLifetime plt => aInnerLts.contains plt
+                                | .localOwner _ _ _ => true))
+                            else if !alt.isEmpty && !aInnerLts.contains alt then
+                              pure (afterLocal.filter (fun o => o != .paramLifetime alt))
+                            else pure afterLocal
+                          else if !alt.isEmpty && !aInnerLts.contains alt then
+                            pure (aOrigs.filter (fun o => o != .paramLifetime alt))
+                          else pure aOrigs
+                        | _ => pure aOrigs
+                    pure (unionOrigins acc kept)) []
+                | _ => pure allArgOrigs
+              pure (unionOrigins calCaptureOrigs filteredArgOrigs)
+            else if isGlobalCallee then
+              match rawCalleeTy with
+              | .fn paramTys calleeRetTy _ => do
+                let rawSigRetLts <- extractBorrowLifetimesRawChecked 256 ctx.file sp calleeRetTy
+                let rawSigRetTVars <- extractTVarsRawChecked 256 ctx.file sp calleeRetTy
+                let rawRetHasFn <- tyContainsRawFnChecked 128 ctx.file sp ctx.tenv [] calleeRetTy
+                let matched <- (paramTys.zip perArgOrigs).foldlM (fun acc (pty, aOrigs) => do
+                  let rawPLts <- extractBorrowLifetimesRawChecked 256 ctx.file sp pty
+                  let rawPosPTVars <- extractPositiveTVarsRawChecked 256 ctx.file sp true pty
+                  let rawPHasFn <- tyContainsRawFnChecked 128 ctx.file sp ctx.tenv [] pty
+                  let rawPCanCarry <- tyCanCarryBorrowRawChecked 128 ctx.file sp ctx.tenv [] pty
+                  if rawPLts.any (fun lt => rawSigRetLts.contains lt) ||
+                     rawPosPTVars.any (fun tv => rawSigRetTVars.contains tv) ||
+                     (rawRetHasFn && (rawPHasFn || rawPCanCarry || !rawPosPTVars.isEmpty)) then
+                    pure (unionOrigins acc aOrigs)
+                  else pure acc) []
+                pure (unionOrigins calCaptureOrigs matched)
+              | _ => pure (unionOrigins calCaptureOrigs allArgOrigs)
+            else
+              let calleeTy :=
+                match applySubst ctx.subst (texprTy callee) with
+                | .borrow _ inner => inner
+                | other => other
+              match calleeTy with
+              | .fn paramTys calleeRetTy _ => do
+                let sigRetLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst calleeRetTy
+                let retHasFnOrVar := tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst calleeRetTy
+                let matched <- (paramTys.zip perArgOrigs).foldlM (fun acc (pty, aOrigs) => do
+                  let pLts <- extractBorrowLifetimesChecked 128 ctx.file sp ctx.subst pty
+                  if pLts.any (fun lt => sigRetLts.contains lt) then
+                    pure (unionOrigins acc aOrigs)
+                  else if retHasFnOrVar && tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst pty then
+                    pure (unionOrigins acc aOrigs)
+                  else pure acc) []
+                let fromArgs :=
+                  if matched.isEmpty && calCaptureOrigs.isEmpty && !allArgOrigs.isEmpty then allArgOrigs
+                  else matched
+                pure (unionOrigins calCaptureOrigs fromArgs)
+              | _ => pure (unionOrigins calCaptureOrigs allArgOrigs)
       return (curEnv, retOrigs)
     | .lambda params body _ sp =>
       -- 1. Check all captured outer variables: FORBID capturing `linear` values (SPEC.md Section 3)!
@@ -2106,7 +2370,7 @@ private def evalRTy (fuel : Nat) (ctx : OwnCtx) (env : List (String × RTy))
       match env.find? (fun (k, _) => k == name) with
       | some (_, rty) => pure rty
       | none => freshRTy 256 ctx sp ty
-    | .topRef _ _ ty _ | .foreignRef _ _ ty _ | .builtinRef _ _ ty _ | .derivedCompareRef _ _ ty _ =>
+    | .topRef _ _ ty _ | .foreignRef _ _ ty _ | .builtinRef _ _ ty _ | .derivedCompareRef _ _ ty _ | .derivedDebugRef _ _ ty _ =>
       instCallRTy 256 ctx sp ty
     | .borrow target _ _ =>
       let tRTy <- evalRTy fuel' ctx env target

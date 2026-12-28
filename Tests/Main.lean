@@ -1,6 +1,7 @@
 import Xylem.Core.Span
 import Xylem.Core.Layer
 import Xylem.Core.Int64
+import Xylem.Core.Manifest
 import Xylem.Core.Compile
 import Xylem.Pure.Diag
 import Xylem.Pure.LlvmSmoke
@@ -1844,10 +1845,10 @@ private def testRejections : IO Unit := do
 
   -- === Stage 1 rejections: explicit `Eq a =>` syntax, strict written contracts, principal Affine/Linear inference ===
   assertReject "stage1_eq_unknown_typeclass"
-    "core module M exposing (main)\n\nf : Ord a => a -> Bool\nf _x = True\n\nmain = 0\n"
+    "core module M exposing (main)\n\nf : Show a => a -> Bool\nf _x = True\n\nmain = 0\n"
     "no user-defined type classes"
   assertReject "stage1_eq_paren_unknown_typeclass"
-    "core module M exposing (main)\n\nf : (Eq a, Ord b) => a -> b -> Bool\nf x _y = x == x\n\nmain = 0\n"
+    "core module M exposing (main)\n\nf : (Eq a, Num b) => a -> b -> Bool\nf x _y = x == x\n\nmain = 0\n"
     "no user-defined type classes"
   assertReject "stage1_eq_unused_constraint"
     "core module M exposing (main)\n\nf : Eq z => a -> a\nf x = x\n\nmain = f 1\n"
@@ -2363,7 +2364,7 @@ private def testRejections : IO Unit := do
      "  in f &loc\n\n" ++
      "main : Int\n" ++
      "main = String.length (escapeGeneric (\\x -> x))\n")
-    "cannot return borrow referencing local variable"
+    "higher-ranked lifetime"
   assertReject "stage6_reject_hrtb_caller_escape_to_tvar"
     ("pure module M exposing (main)\n\n" ++
      "useGeneric : r -> (forall 'a. &'a String -> r) -> Int\n" ++
@@ -2405,6 +2406,85 @@ private def testRejections : IO Unit := do
     ("ffi module Ffi.Bad exposing (fillTwo)\n\n" ++
      "foreign fillTwo \"xy_c_fill_two\" : Array Float -> Array Float -> Array Float\n")
     "at most one uniquely owned `Array T`"
+
+  -- === Stage 7 rejections: closed Ord/Hash constraints, Debug deriving, manifest, callback-flow soundness ===
+  assertReject "stage7_ord_undeclared_on_written_sig"
+    "core module M exposing (cmp)\n\ncmp : a -> a -> Ordering\ncmp x y = Ord.compare &x &y\n"
+    "requires `Ord` in"
+  assertReject "stage7_hash_undeclared_on_written_sig"
+    "core module M exposing (h)\n\nh : a -> UInt64\nh x = Hash.hash &x\n"
+    "requires `Hash` in"
+  assertReject "stage7_ord_linear_conflict"
+    "core module M exposing (f)\n\nf : Ord a => linear a -> Ordering\nf x = Ord.compare &x &x\n"
+    "cannot combine `Ord` and `linear`"
+  assertReject "stage7_hash_linear_conflict"
+    "core module M exposing (f)\n\nf : Hash a => linear a -> UInt64\nf x = Hash.hash &x\n"
+    "cannot combine `Hash` and `linear`"
+  assertReject "stage7_ord_unused_constraint"
+    "core module M exposing (f)\n\nf : Ord z => a -> a\nf x = x\n"
+    "unused `Ord` constraint on `z`"
+  assertReject "stage7_hash_unused_constraint"
+    "core module M exposing (f)\n\nf : Hash z => a -> a\nf x = x\n"
+    "unused `Hash` constraint on `z`"
+  assertReject "stage7_ord_duplicate_constraint"
+    "core module M exposing (f)\n\nf : (Ord a, Ord a) => a -> a -> Ordering\nf x y = Ord.compare &x &y\n"
+    "duplicate `Ord a` constraint"
+  assertReject "stage7_hash_duplicate_constraint"
+    "core module M exposing (f)\n\nf : (Hash a, Hash a) => a -> UInt64\nf x = Hash.hash &x\n"
+    "duplicate `Hash a` constraint"
+  assertReject "stage7_ord_vec2_rejected"
+    "core module M exposing (main)\n\nmain : Ordering\nmain =\n  let a = Vec2.new 1.0f32 2.0f32\n      b = Vec2.new 3.0f32 4.0f32\n  in Ord.compare &a &b\n"
+    "does not satisfy `Ord`"
+  assertReject "stage7_ord_non_ord_record_rejected"
+    "core module M exposing (main)\n\nrecord Plain = { x : Int }\n\nmain : Ordering\nmain =\n  let a = Plain { x = 1 }\n      b = Plain { x = 2 }\n  in Ord.compare &a &b\n"
+    "does not satisfy `Ord`"
+  assertReject "stage7_hash_non_hash_record_rejected"
+    "core module M exposing (main)\n\nrecord Plain = { x : Int }\n\nmain : UInt64\nmain =\n  let a = Plain { x = 1 }\n  in Hash.hash &a\n"
+    "does not satisfy `Hash`"
+  assertReject "stage7_hash_fn_rejected"
+    "core module M exposing (main)\n\nf : Int -> Int\nf x = x\n\nmain : UInt64\nmain =\n  let g = f\n  in Hash.hash &g\n"
+    "do not satisfy `Hash`"
+  assertReject "stage7_linear_deriving_hash_rejected"
+    "core module M exposing (Tok(..))\n\nlinear data Tok = Tok Int deriving (Hash)\n"
+    "cannot derive `Eq`, `Ord`, or `Hash`"
+  assertReject "stage7_missing_deriving_debug_rejected"
+    "core module M exposing (main)\n\nrecord Pt = { x : Int }\n\nmain : String\nmain =\n  let p = Pt { x = 1 }\n  in Pt.debug &p\n"
+    "does not derive `Debug`"
+  assertReject "stage7_dangling_apply_ref_still_rejected"
+    ("pure module M exposing (bad)\n\n" ++
+     "applyRef : (a -> &'r b) -> a -> &'r b\n" ++
+     "applyRef f x = f x\n\n" ++
+     "bad : &'r String -> &'r String\n" ++
+     "bad _outer =\n" ++
+     "  let loc = \"temp\"\n" ++
+     "  in applyRef (\\s -> s) &loc\n")
+    "cannot return borrow referencing local"
+  assertReject "stage7_dangling_callback_capture_through_fold"
+    ("pure module M exposing (bad)\n\n" ++
+     "applyCb : &(Int -> b) -> b\n" ++
+     "applyCb f = f 1\n\n" ++
+     "bad : &'r String -> &'r String\n" ++
+     "bad _outer =\n" ++
+     "  let loc = \"dead\"\n" ++
+     "      f = \\_n -> &loc\n" ++
+     "  in applyCb &f\n")
+    "cannot return borrow referencing local"
+  -- Manifest parser rejection checks
+  match parseManifest "[package]\nversion = \"0.1.0\"\n" with
+  | .ok _ => throw <| IO.userError "FAIL [stage7_manifest_missing_name]: expected error"
+  | .error e =>
+    if !containsSubstr e.message "missing required `name`" then
+      throw <| IO.userError s!"FAIL [stage7_manifest_missing_name]: unexpected `{e.message}`"
+  match parseManifest "[package]\nname = \"app\"\n[verify]\nno_traps_in_core = \"yes\"\n" with
+  | .ok _ => throw <| IO.userError "FAIL [stage7_manifest_bad_bool]: expected error"
+  | .error e =>
+    if !containsSubstr e.message "expected `true` or `false`" then
+      throw <| IO.userError s!"FAIL [stage7_manifest_bad_bool]: unexpected `{e.message}`"
+  match parseManifest "[package]\nname = \"app\"\n[bogus]\nx = 1\n" with
+  | .ok _ => throw <| IO.userError "FAIL [stage7_manifest_unknown_section]: expected error"
+  | .error e =>
+    if !containsSubstr e.message "unknown section" then
+      throw <| IO.userError s!"FAIL [stage7_manifest_unknown_section]: unexpected `{e.message}`"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -2540,7 +2620,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      c1 = ordCode (Tag.compare &t1 &t2)\n" ++
      "      c2 = ordCode (Tag.compare &t2 &t2)\n" ++
      "      c3 = ordCode (Tag.compare &t3 &t2)\n" ++
-     "      c4 = ordCode (Color.compare Blue Red)\n" ++
+     "      c4 = ordCode (Color.compare &Blue &Red)\n" ++
      "  in c1 * 1000 + c2 * 100 + c3 * 10 + c4\n")
     (.ok (.int (-1000 + 0 + 10 + 1)))
 
@@ -2618,7 +2698,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "    && (d == 1.0)\n" ++
      "    && (negZ == 0.0)\n" ++
      "    && Float.lt (-2.5) 1.0\n" ++
-     "    && (Float.compare 2.0 3.0 == LT)\n" ++
+     "    && (Float.compare &2.0 &3.0 == LT)\n" ++
      "    && (Float.abs (-3.25) == 3.25)\n" ++
      "    && qOk\n")
     (.ok (.bool true))
@@ -3279,19 +3359,19 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "        Nothing -> -100\n" ++
      "      -- Reinsert reuses slot 0 with bumped generation (ABA protection + SlotId.compare ordering!)\n" ++
      "      (sm, id0New) = SlotMap.insert sm \"reused_slot\"\n" ++
-     "      cmpLt1 = case SlotId.compare id0 id0New of\n" ++
+     "      cmpLt1 = case SlotId.compare &id0 &id0New of\n" ++
      "        LT -> True\n" ++
      "        _ -> False\n" ++
-     "      cmpLt2 = case SlotId.compare id0New id1 of\n" ++
+     "      cmpLt2 = case SlotId.compare &id0New &id1 of\n" ++
      "        LT -> True\n" ++
      "        _ -> False\n" ++
-     "      cmpEq = case SlotId.compare id0 id0 of\n" ++
+     "      cmpEq = case SlotId.compare &id0 &id0 of\n" ++
      "        EQ -> True\n" ++
      "        _ -> False\n" ++
-     "      cmpGt = case SlotId.compare id1 id0New of\n" ++
+     "      cmpGt = case SlotId.compare &id1 &id0New of\n" ++
      "        GT -> True\n" ++
      "        _ -> False\n" ++
-     "      cmpOther = case SlotId.compare id1 idOther of\n" ++
+     "      cmpOther = case SlotId.compare &id1 &idOther of\n" ++
      "        LT -> True\n" ++
      "        _ -> False\n" ++
      "      abaIdxOk = (id0 != id0New) && cmpLt1 && cmpLt2 && cmpEq && cmpGt && cmpOther\n" ++
@@ -3987,18 +4067,18 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      id2 = SlotMap.insert !sm \"reused0\"\n" ++
      "      id3 = SlotMap.insert !sm \"reused1\"\n" ++
      "      -- Because FIFO reused slot 0 before slot 1, id2 has idx=0 < id3 idx=1 => id2 < id3!\n" ++
-     "      ok2 = (SlotId.compare id2 id3 == LT) && isNoneStr (SlotMap.get &sm id0) && isNoneStr (SlotMap.get &sm id1)\n" ++
+     "      ok2 = (SlotId.compare &id2 &id3 == LT) && isNoneStr (SlotMap.get &sm id0) && isNoneStr (SlotMap.get &sm id1)\n" ++
      "      -- 2. Opt-in 8-byte CompactSlotMap & CompactSlotId (with String drop, FIFO, compare, Eq, clone)\n" ++
      "      csm = CompactSlotMap.new ()\n" ++
      "      cid0 = CompactSlotMap.insert !csm \"a\"\n" ++
      "      cid1 = CompactSlotMap.insert !csm \"bb\"\n" ++
-     "      ok3 = (CompactSlotMap.len &csm == 2) && (cid0 != cid1) && (CompactSlotId.compare cid0 cid1 == LT)\n" ++
+     "      ok3 = (CompactSlotMap.len &csm == 2) && (cid0 != cid1) && (CompactSlotId.compare &cid0 &cid1 == LT)\n" ++
      "      cr0 = CompactSlotMap.remove !csm cid0\n" ++
      "      cr1 = CompactSlotMap.remove !csm cid1\n" ++
      "      ok4 = (cr0 == Just \"a\") && (cr1 == Just \"bb\") && (CompactSlotMap.len &csm == 0)\n" ++
      "      cid2 = CompactSlotMap.insert !csm \"ccc\"\n" ++
      "      cid3 = CompactSlotMap.insert !csm \"dddd\"\n" ++
-     "      ok5 = (CompactSlotId.compare cid2 cid3 == LT) && isNoneStr (CompactSlotMap.get &csm cid0)\n" ++
+     "      ok5 = (CompactSlotId.compare &cid2 &cid3 == LT) && isNoneStr (CompactSlotMap.get &csm cid0)\n" ++
      "      csmCopy = copy csm\n" ++
      "      gotCopy = case CompactSlotMap.get &csmCopy cid3 of\n" ++
      "        Just s -> String.length s\n" ++
@@ -4071,8 +4151,8 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      ta = Tagged { tag = 1, text = sa }\n" ++
      "      tb = Tagged { tag = 1, text = sb }\n" ++
      "      okOrd = (sa == String.slice &a 0 5) && (sa != sb)\n" ++
-     "           && (StrSlice.compare sa sb == LT) && (StrSlice.compare sb sa == GT)\n" ++
-     "           && (StrSlice.compare sa sa == EQ) && (Tagged.compare &ta &tb == LT)\n" ++
+     "           && (StrSlice.compare &sa &sb == LT) && (StrSlice.compare &sb &sa == GT)\n" ++
+     "           && (StrSlice.compare &sa &sa == EQ) && (Tagged.compare &ta &tb == LT)\n" ++
      "  in case okSliceEq && okTry && okArr && okUtf8 && okSplit && okOrd of\n" ++
      "    True -> copy (Slice.get mid 0) + got + StrSlice.len trimmed\n" ++
      "    False -> -1\n")
@@ -4151,6 +4231,204 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      sv = String.slice &s 0 1\n" ++
      "  in StrSlice.len sv\n")
     (.trap .indexOutOfBounds)
+
+  -- === Stage 7 differential tests: Ord/Hash constraints, unified &T -> &T -> Ordering, deriving (Hash, Debug), Array.pop/replace, stdlib ===
+  runDifferentialCase tc "stage7_ord_hash_debug_and_array_pop_replace"
+    ("core module Stage7Core exposing (main)\n\n" ++
+     "record Entry a = { key : String, val : a } deriving (Eq, Ord, Hash, Debug)\n\n" ++
+     "data Tree a = Leaf | Node a (Box (Tree a)) (Box (Tree a)) deriving (Eq, Ord, Hash, Debug)\n\n" ++
+     "data Token = Token Int String\n\n" ++
+     "isSortedPair : Ord a => &a -> &a -> Bool\n" ++
+     "isSortedPair x y = Ord.compare x y != GT\n\n" ++
+     "-- Unannotated generic functions automatically infer `Ord` and `Hash` constraints!\n" ++
+     "inferredLess x y = Ord.compare x y == LT\n" ++
+     "inferredHash x = Hash.hash x\n\n" ++
+     "sameHashAndEq : (Hash a, Eq a) => &a -> &a -> Bool\n" ++
+     "sameHashAndEq x y = (x == y) && (Hash.hash x == Hash.hash y)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let e1 = Entry { key = \"alpha\", val = 10 }\n" ++
+     "      e2 = Entry { key = \"beta\", val = 5 }\n" ++
+     "      e1b = copy e1\n" ++
+     "      t1 = Node 2 (Box.new (Node 1 (Box.new Leaf) (Box.new Leaf))) (Box.new Leaf)\n" ++
+     "      t2 = Node 2 (Box.new (Node 3 (Box.new Leaf) (Box.new Leaf))) (Box.new Leaf)\n" ++
+     "      -- Unified `&T -> &T -> Ordering` across primitives, handles, slices, and derived generics\n" ++
+     "      (ar, aid0) = Arena.alloc (Arena.new ()) \"a\"\n" ++
+     "      (_ar, aid1) = Arena.alloc ar \"b\"\n" ++
+     "      (gc, gid0) = GcArena.alloc (GcArena.new ()) 1\n" ++
+     "      (_gc, gid1) = GcArena.alloc gc 2\n" ++
+     "      s1 = \"hello\"\n" ++
+     "      s1Slice = String.asSlice &s1\n" ++
+     "      arr1 = [1, 2, 3]\n" ++
+     "      arrSlice = Array.asSlice &arr1\n" ++
+     "      nz = Float.neg 0.0\n" ++
+     "      pz = 0.0\n" ++
+     "      okOrd = isSortedPair &e1 &e2 && inferredLess &t1 &t2\n" ++
+     "           && (Int.compare &3 &7 == LT) && (ArenaId.compare &aid0 &aid1 == LT)\n" ++
+     "           && (GcId.compare &gid0 &gid1 == LT) && (Ord.compare &arr1 &[1, 2, 4] == LT)\n" ++
+     "      okHash = sameHashAndEq &e1 &e1b && (inferredHash &t1 == Hash.hash &t1)\n" ++
+     "            && (Hash.hash &nz == Hash.hash &pz)\n" ++
+     "            && (Hash.hash &s1 == Hash.hash &s1Slice)\n" ++
+     "            && (Hash.hash &arr1 == Hash.hash &arrSlice)\n" ++
+     "            && (Hash.hash &e1 != Hash.hash &e2)\n" ++
+     "      dbgEntry = Entry.debug &e1\n" ++
+     "      dbgTree = Tree.debug &t1\n" ++
+     "      esc = Entry { key = \"a\\nb\", val = 0 }\n" ++
+     "      dbgEsc = Entry.debug &esc\n" ++
+     "      okDbg = (dbgEntry == \"Entry { key = \\\"alpha\\\", val = 10 }\")\n" ++
+     "           && (dbgTree == \"Node(2, Box(Node(1, Box(Leaf), Box(Leaf))), Box(Leaf))\")\n" ++
+     "           && (dbgEsc == \"Entry { key = \\\"a\\\\nb\\\", val = 0 }\")\n" ++
+     "      -- Zero-clone Array.pop and Array.replace on affine & linear elements\n" ++
+     "      xs = [\"one\", \"two\", \"three\"]\n" ++
+     "      (xs, oldMid) = Array.replace xs 1 \"TWO\"\n" ++
+     "      (xs, p3) = Array.pop xs\n" ++
+     "      (xs, p2) = Array.pop xs\n" ++
+     "      (xs, p1) = Array.pop xs\n" ++
+     "      (xs, p0) = Array.pop xs\n" ++
+     "      okPop = (oldMid == \"two\") && (p3 == Just \"three\") && (p2 == Just \"TWO\")\n" ++
+     "           && (p1 == Just \"one\") && (p0 == Nothing) && (Array.length &xs == 0)\n" ++
+     "      ts = [Token 10 \"a\", Token 20 \"bb\"]\n" ++
+     "      (ts, Token r0 s0) = Array.replace ts 0 (Token 100 \"ccc\")\n" ++
+     "      (ts, m1) = Array.pop ts\n" ++
+     "      (ts, m2) = Array.pop ts\n" ++
+     "      v1 = case m1 of\n" ++
+     "        Just (Token n s) -> n + String.length &s\n" ++
+     "        Nothing -> -1\n" ++
+     "      v2 = case m2 of\n" ++
+     "        Just (Token n s) -> n + String.length &s\n" ++
+     "        Nothing -> -1\n" ++
+     "      affSum = r0 + String.length &s0 + v1 + v2 + Array.length &ts\n" ++
+     "  in case okOrd && okHash && okDbg && okPop of\n" ++
+     "    True -> affSum\n" ++
+     "    False -> -1\n")
+    (.ok (.int (10 + 1 + 22 + 103)))
+
+  runDifferentialCase tc "stage7_trap_array_replace_oob"
+    ("pure module TrapArrReplace exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let (_a, x) = Array.replace [1, 2] 5 99\n" ++
+     "  in x\n")
+    (.trap .indexOutOfBounds)
+
+  -- Stage 7 multi-module stdlib differential test: Std.Array, Std.HashMap, Std.HashSet, Std.BTreeMap, Std.BTreeSet!
+  let stdArraySrc <- IO.FS.readFile "std/Std/Array.xy"
+  let stdHashMapSrc <- IO.FS.readFile "std/Std/HashMap.xy"
+  let stdHashSetSrc <- IO.FS.readFile "std/Std/HashSet.xy"
+  let stdBTreeMapSrc <- IO.FS.readFile "std/Std/BTreeMap.xy"
+  let stdBTreeSetSrc <- IO.FS.readFile "std/Std/BTreeSet.xy"
+  let stdlibMainSrc :=
+    "core module Stage7Stdlib exposing (main)\n" ++
+    "import Std.Array\n" ++
+    "import Std.HashMap\n" ++
+    "import Std.HashSet\n" ++
+    "import Std.BTreeMap\n" ++
+    "import Std.BTreeSet\n\n" ++
+    "record Score = { name : String, pts : Int } deriving (Eq, Ord, Hash, Debug)\n\n" ++
+    "fillHashMap : HashMap.HashMap String Int -> Int -> Int -> HashMap.HashMap String Int\n" ++
+    "fillHashMap m i rem decreases rem =\n" ++
+    "  case rem <= 0 of\n" ++
+    "    True -> m\n" ++
+    "    False ->\n" ++
+    "      let k = String.append \"k_\" (String.fromInt i)\n" ++
+    "          m = HashMap.insert m k (i * 10)\n" ++
+    "      in fillHashMap m (i + 1) (rem - 1)\n\n" ++
+    "fillBTree : BTreeMap.BTreeMap Int String -> Int -> Int -> BTreeMap.BTreeMap Int String\n" ++
+    "fillBTree m i rem decreases rem =\n" ++
+    "  case rem <= 0 of\n" ++
+    "    True -> m\n" ++
+    "    False ->\n" ++
+    "      let k = (i * 17) % 31\n" ++
+    "          v = String.append \"v_\" (String.fromInt k)\n" ++
+    "          m = BTreeMap.insert m k v\n" ++
+    "      in fillBTree m (i + 1) (rem - 1)\n\n" ++
+    "removeEvenBTree : BTreeMap.BTreeMap Int String -> Int -> Int -> BTreeMap.BTreeMap Int String\n" ++
+    "removeEvenBTree m i rem decreases rem =\n" ++
+    "  case rem <= 0 of\n" ++
+    "    True -> m\n" ++
+    "    False ->\n" ++
+    "      let k = i * 2\n" ++
+    "          (m, _old) = BTreeMap.remove m &k\n" ++
+    "      in removeEvenBTree m (i + 1) (rem - 1)\n\n" ++
+    "main : Int\n" ++
+    "main =\n" ++
+    "  -- 1. Std.Array: sort, sortBy, reverse, map, fold, filter, contains, any, all\n" ++
+    "  let nums = Array.sort [9, 1, 5, 3, 7, 2, 8, 4, 6, 0]\n" ++
+    "      words = Array.sortBy [\"pear\", \"apple\", \"fig\", \"banana\"] (\\a b -> String.compare b a)\n" ++
+    "      revNums = Array.reverse (copy nums)\n" ++
+    "      doubled = Array.map &nums (\\x -> copy x * 2)\n" ++
+    "      sumNums = Array.fold &doubled 0 (\\acc x -> acc + copy x)\n" ++
+    "      evens = Array.filter [1, 2, 3, 4, 5, 6] (\\x -> copy x % 2 == 0)\n" ++
+    "      okArr = (nums == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])\n" ++
+    "           && (words == [\"pear\", \"fig\", \"banana\", \"apple\"])\n" ++
+    "           && (revNums == [9, 8, 7, 6, 5, 4, 3, 2, 1, 0])\n" ++
+    "           && (sumNums == 90) && (evens == [2, 4, 6])\n" ++
+    "           && Array.contains &nums &7 && not (Array.contains &nums &99)\n" ++
+    "           && Array.any &evens (\\x -> copy x == 4)\n" ++
+    "           && Array.all &evens (\\x -> copy x % 2 == 0)\n" ++
+    "      -- 2. Std.HashMap: 35 keys (triggers multiple resizes), overwrite, get, remove, tombstone reuse, fold\n" ++
+    "      hm = fillHashMap (HashMap.new ()) 0 35\n" ++
+    "      hm = HashMap.insert hm \"k_10\" 999\n" ++
+    "      (hm, rem5) = HashMap.remove hm &\"k_5\"\n" ++
+    "      (hm, remMiss) = HashMap.remove hm &\"missing\"\n" ++
+    "      hm = HashMap.insert hm \"k_5\" 555\n" ++
+    "      got10 = case HashMap.get &hm &\"k_10\" of\n" ++
+    "        Just v -> copy v\n" ++
+    "        Nothing -> -1\n" ++
+    "      got5 = case HashMap.get &hm &\"k_5\" of\n" ++
+    "        Just v -> copy v\n" ++
+    "        Nothing -> -1\n" ++
+    "      hmFold = HashMap.fold &hm 0 (\\acc _k v -> acc + copy v)\n" ++
+    "      hmKeys = HashMap.keys &hm\n" ++
+    "      okHm = (HashMap.len &hm == 35) && (Array.length &hmKeys == 35)\n" ++
+    "          && (rem5 == Just 50) && (remMiss == Nothing)\n" ++
+    "          && (got10 == 999) && (got5 == 555)\n" ++
+    "          && HashMap.contains &hm &\"k_34\" && not (HashMap.contains &hm &\"k_99\")\n" ++
+    "          && (hmFold == 5950 - 100 + 999 - 50 + 555)\n" ++
+    "      -- 3. Std.HashSet\n" ++
+    "      hs = HashSet.new ()\n" ++
+    "      hs = HashSet.insert hs (Score { name = \"a\", pts = 1 })\n" ++
+    "      hs = HashSet.insert hs (Score { name = \"b\", pts = 2 })\n" ++
+    "      hs = HashSet.insert hs (Score { name = \"a\", pts = 1 })\n" ++
+    "      (hs, removedA) = HashSet.remove hs &(Score { name = \"a\", pts = 1 })\n" ++
+    "      okHs = (HashSet.len &hs == 1) && removedA && HashSet.contains &hs &(Score { name = \"b\", pts = 2 })\n" ++
+    "      -- 4. Std.BTreeMap: 31 keys (all 4 AVL rotations!), overwrite, remove evens, sorted keys, fold\n" ++
+    "      bm = fillBTree (BTreeMap.new ()) 0 31\n" ++
+    "      bm = BTreeMap.insert bm 7 \"SEVEN\"\n" ++
+    "      bm = removeEvenBTree bm 0 16\n" ++
+    "      bKeys = BTreeMap.keys &bm\n" ++
+    "      firstKey = copy (copy (Array.get &bKeys 0))\n" ++
+    "      lastKey = copy (copy (Array.get &bKeys 14))\n" ++
+    "      got7 = case BTreeMap.get &bm &7 of\n" ++
+    "        Just s -> copy s\n" ++
+    "        Nothing -> \"bad\"\n" ++
+    "      bKeySum = BTreeMap.fold &bm 0 (\\acc k _v -> acc + copy k)\n" ++
+    "      okBm = (BTreeMap.len &bm == 15) && (Array.length &bKeys == 15)\n" ++
+    "          && (firstKey == 1) && (lastKey == 29) && (got7 == \"SEVEN\")\n" ++
+    "          && not (BTreeMap.contains &bm &10) && BTreeMap.contains &bm &15\n" ++
+    "          && (bKeySum == 225)\n" ++
+    "      -- 5. Std.BTreeSet\n" ++
+    "      bs = BTreeSet.new ()\n" ++
+    "      bs = BTreeSet.insert bs \"cherry\"\n" ++
+    "      bs = BTreeSet.insert bs \"apple\"\n" ++
+    "      bs = BTreeSet.insert bs \"banana\"\n" ++
+    "      bs = BTreeSet.insert bs \"apple\"\n" ++
+    "      (bs, rmBan) = BTreeSet.remove bs &\"banana\"\n" ++
+    "      bsArr = BTreeSet.toArray &bs\n" ++
+    "      okBs = (BTreeSet.len &bs == 2) && rmBan\n" ++
+    "          && (copy (Array.get &bsArr 0) == &\"apple\")\n" ++
+    "          && (copy (Array.get &bsArr 1) == &\"cherry\")\n" ++
+    "  in case okArr && okHm && okHs && okBm && okBs of\n" ++
+    "    True -> sumNums + bKeySum + got5\n" ++
+    "    False -> -1\n"
+  runDifferentialModules tc "stage7_stdlib_collections_and_sort"
+    [ ("std/Std/Array.xy", stdArraySrc)
+    , ("std/Std/HashMap.xy", stdHashMapSrc)
+    , ("std/Std/HashSet.xy", stdHashSetSrc)
+    , ("std/Std/BTreeMap.xy", stdBTreeMapSrc)
+    , ("std/Std/BTreeSet.xy", stdBTreeSetSrc)
+    , ("Stage7Stdlib.xy", stdlibMainSrc) ]
+    (.ok (.int (90 + 225 + 555)))
 
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
@@ -4803,6 +5081,53 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   let s6NanOut <- IO.Process.output { cmd := binS6NanPath.toString, args := #[], env := leakEnv }
   if s6NanOut.exitCode == 0 || !containsSubstr s6NanOut.stderr "non-finite float" then
     throw <| IO.userError s!"FAIL [stage6_ffi_owned_fill_nan_traps]: expected trap `non-finite float`, got exit={s6NanOut.exitCode} stderr=`{s6NanOut.stderr}`"
+
+  -- Stage 7: end-to-end project workflow (`xylem.toml`, automatic `src/` + `std/` module resolution, `xylem build`, `xylem test [--filter]`)
+  let projDir : System.FilePath := "out/stage7_proj"
+  IO.FS.createDirAll (projDir / "src" / "Math")
+  IO.FS.writeFile (projDir / "xylem.toml")
+    ("[package]\nname = \"stage7_demo\"\nversion = \"0.1.0\"\nentry = \"src/Main.xy\"\n\n[verify]\nno_traps_in_core = false\n")
+  IO.FS.writeFile (projDir / "src" / "Math" / "Stats.xy")
+    ("core module Math.Stats exposing (median, test_median, test_map_count)\n" ++
+     "import Std.Array\n" ++
+     "import Std.HashMap\n\n" ++
+     "median : Array Int -> Int\n" ++
+     "median xs =\n" ++
+     "  let s = Array.sort xs\n" ++
+     "      n = Array.length &s\n" ++
+     "  in case n == 0 of\n" ++
+     "    True -> 0\n" ++
+     "    False -> copy (Array.get &s (n / 2))\n\n" ++
+     "test_median : Unit -> Bool\n" ++
+     "test_median () = median [9, 1, 5, 3, 7] == 5\n\n" ++
+     "test_map_count : Unit -> Unit\n" ++
+     "test_map_count () =\n" ++
+     "  let m = HashMap.insert (HashMap.new ()) \"x\" 42\n" ++
+     "      () = assert (HashMap.len &m == 1)\n" ++
+     "  in ()\n")
+  IO.FS.writeFile (projDir / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import Math.Stats\n" ++
+     "import Std.Array\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let m = Stats.median [40, 10, 30, 20, 50]\n" ++
+     "      sorted = Array.sort [3, 1, 2]\n" ++
+     "  in Console.printInt c (m * 10 + copy (Array.get &sorted 0))\n")
+  let xylemBin : System.FilePath := ".lake/build/bin/xylem"
+  let projBin : System.FilePath := projDir / "demo_bin"
+  let buildProjOut <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (projDir / "src" / "Main.xy").toString, "-o", projBin.toString] }
+  if buildProjOut.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage7_cli_project_build]: exit={buildProjOut.exitCode}\nstdout: {buildProjOut.stdout}\nstderr: {buildProjOut.stderr}"
+  let runProjOut <- IO.Process.output { cmd := projBin.toString, args := #[], env := leakEnv }
+  if runProjOut.exitCode != 0 || runProjOut.stdout != "301\n" then
+    throw <| IO.userError s!"FAIL [stage7_cli_project_run]: exit={runProjOut.exitCode} stdout=`{runProjOut.stdout}` stderr=`{runProjOut.stderr}`"
+  let testProjOut <- IO.Process.output { cmd := xylemBin.toString, args := #["test", (projDir / "src" / "Math" / "Stats.xy").toString] }
+  if testProjOut.exitCode != 0 || !containsSubstr testProjOut.stdout "2 passed, 0 failed" then
+    throw <| IO.userError s!"FAIL [stage7_cli_xylem_test]: exit={testProjOut.exitCode}\nstdout: {testProjOut.stdout}\nstderr: {testProjOut.stderr}"
+  let testFilterOut <- IO.Process.output { cmd := xylemBin.toString, args := #["test", (projDir / "src" / "Math" / "Stats.xy").toString, "--filter", "median"] }
+  if testFilterOut.exitCode != 0 || !containsSubstr testFilterOut.stdout "1 passed, 0 failed" then
+    throw <| IO.userError s!"FAIL [stage7_cli_xylem_test_filter]: exit={testFilterOut.exitCode}\nstdout: {testFilterOut.stdout}\nstderr: {testFilterOut.stderr}"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
@@ -5501,7 +5826,7 @@ private def testMilestone4VerificationSuite : IO Unit := do
     if !containsSubstr e.message "cannot silently omit upstream Layer 1 `core`" then
       throw <| IO.userError s!"FAIL [s1_seam_2_export_omits_core]: unexpected error: {e.message}"
   -- SEAM-S1-3: `HolExport` emits canonical builtin names (never Lean `Xylem.Core.BuiltinOp.*`)
-  match exportModulesToHol [("CmpHol.xy", "pure module CmpHol exposing (f)\nf : Float -> Float -> Ordering\nf a b = Float.compare a b\n")] with
+  match exportModulesToHol [("CmpHol.xy", "pure module CmpHol exposing (f)\nf : Float -> Float -> Ordering\nf a b = Float.compare &a &b\n")] with
   | .error e => throw <| IO.userError s!"FAIL [s1_seam_3_hol_builtin_name]: {e.message}"
   | .ok exp =>
     let rendered := exp.render
@@ -5662,6 +5987,33 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "discharge_all by arith\n")
     "badSub_slice_bounds_1"
 
+  -- Stage 7: HOL export & VCs for Array.pop (0 VCs), Array.replace (bounds VC), Ord.compare, Hash.hash
+  assertVerifyOk "stage7_hol_array_pop_replace_ord_hash"
+    ("core module Stage7Hol exposing (safeReplace, popAndHash, cmpInt)\n\n" ++
+     "safeReplace : Array Int -> Int -> (Array Int, Int)\n" ++
+     "safeReplace arr v = Array.replace arr 0 v\n\n" ++
+     "popAndHash : Array Int -> (Array Int, Maybe Int, UInt64)\n" ++
+     "popAndHash arr =\n" ++
+     "  let h = Hash.hash &arr\n" ++
+     "      (arr, m) = Array.pop arr\n" ++
+     "  in (arr, m, h)\n\n" ++
+     "cmpInt : Int -> Int -> Ordering\n" ++
+     "cmpInt a b = Ord.compare &a &b\n")
+    ("proof Stage7Hol\n" ++
+     "requires safeReplace (arr : Array Int) (v : Int) : 1 <= Array.length arr\n" ++
+     "requires popAndHash (arr : Array Int) : True\n" ++
+     "requires cmpInt (a : Int) (b : Int) : True\n" ++
+     "discharge_all by arith\n")
+    1 1
+
+  assertVerifyReject "stage7_hol_unguarded_array_replace_rejected"
+    ("core module BadReplaceHol exposing (badReplace)\n\n" ++
+     "badReplace : Array Int -> Int -> (Array Int, Int)\n" ++
+     "badReplace arr v = Array.replace arr 0 v\n")
+    ("proof BadReplaceHol\n" ++
+     "discharge_all by arith\n")
+    "badReplace_index_bounds_1"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -5672,5 +6024,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-6 tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 233 rejection + 77+ HOL/Isar verification & soundness regression + 98 differential + 11 native shell/FFI/concurrency + 4 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-7 tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 250+ rejection + 79+ HOL/Isar verification & soundness regression + 101 differential + stdlib + CLI/project/test + 12 native shell/FFI/concurrency + 4 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

@@ -55,7 +55,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .byteAdd | .byteSub
   | .intQuot | .intRem
   | .stringByteAt | .stringSlice | .strSliceByteAt | .strSliceSub
-  | .arrayGet | .arraySet | .arraySwap | .arrayReplicate | .arraySlice
+  | .arrayGet | .arraySet | .arrayReplace | .arraySwap | .arrayReplicate | .arraySlice
   | .sliceGet | .sliceSub
   | .arenaGet | .secMapSet | .gcArenaGet | .gcArenaSet | .gcArenaCompact => true
   | .intConst _ _
@@ -74,14 +74,15 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .stringLength | .stringAppend | .stringFromInt | .stringCompare | .stringFromUtf8
   | .stringAsSlice | .stringTrySlice
   | .strSliceLen | .strSliceTrySub | .strSliceToString | .strSliceTrim | .strSliceSplit | .strSliceCompare
-  | .arrayLength | .arrayPush | .arrayAppend | .arrayAsSlice | .arrayTrySlice
+  | .arrayLength | .arrayPush | .arrayPop | .arrayAppend | .arrayAsSlice | .arrayTrySlice
   | .sliceLen | .sliceTryGet | .sliceTrySub | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
-  | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex
+  | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex | .arenaIdCompare
   | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
   | .compactSlotMapNew | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapRemove | .compactSlotMapLen | .compactSlotMapDrain | .compactSlotIdCompare
   | .secMapNew | .secMapGet | .secMapRemove | .secMapClear | .secMapLen
-  | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex
+  | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex | .gcIdCompare
+  | .ordCompare | .hashHash
   | .parJoin | .parMap
   | .consolePrint | .consolePrintInt | .consoleReadLine
   | .fileOpenWrite | .fileOpenRead | .fileWrite | .fileReadAll | .fileClose
@@ -106,11 +107,11 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .byteFromInt | .byteToInt | .charFromInt | .charToInt
   | .stringLength | .stringFromInt | .stringFromUtf8 | .stringAsSlice
   | .strSliceLen | .strSliceToString | .strSliceTrim
-  | .arrayLength | .arrayAsSlice | .sliceLen | .sliceToArray
+  | .arrayLength | .arrayPop | .arrayAsSlice | .sliceLen | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaLen | .arenaIdIndex
   | .slotMapNew | .slotMapLen | .compactSlotMapNew | .compactSlotMapLen | .secMapNew | .secMapClear | .secMapLen
-  | .gcArenaNew | .gcArenaLen | .gcIdIndex
+  | .gcArenaNew | .gcArenaLen | .gcIdIndex | .hashHash
   | .consoleReadLine
   | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
   | .taskScope
@@ -134,16 +135,17 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .strSliceByteAt | .strSliceSplit | .strSliceCompare
   | .arrayGet | .arrayPush | .arrayAppend | .arrayReplicate
   | .sliceGet | .sliceTryGet
-  | .arenaAlloc | .arenaGet | .arenaTryGet
+  | .arenaAlloc | .arenaGet | .arenaTryGet | .arenaIdCompare
   | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotIdCompare
   | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapRemove | .compactSlotIdCompare
   | .secMapGet | .secMapRemove
-  | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet
+  | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet | .gcIdCompare
+  | .ordCompare
   | .parJoin | .parMap
   | .consolePrint | .consolePrintInt | .fileWrite
   | .chanSend | .oneshotSend | .reqChanCall => 2
   | .vecNew dim => dim
-  | .arraySet | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
+  | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
   | .stringSlice | .stringTrySlice | .strSliceSub | .strSliceTrySub
   | .slotMapDrain | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
   | .gcArenaCompact => 4
@@ -272,6 +274,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .arrayGet => "Array.get"
   | .arraySet => "Array.set"
   | .arrayPush => "Array.push"
+  | .arrayPop => "Array.pop"
+  | .arrayReplace => "Array.replace"
   | .arraySwap => "Array.swap"
   | .arrayAppend => "Array.append"
   | .arrayReplicate => "Array.replicate"
@@ -293,6 +297,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .arenaTryGet => "Arena.tryGet"
   | .arenaLen => "Arena.len"
   | .arenaIdIndex => "ArenaId.index"
+  | .arenaIdCompare => "ArenaId.compare"
   | .slotMapNew => "SlotMap.new"
   | .slotMapInsert => "SlotMap.insert"
   | .slotMapGet => "SlotMap.get"
@@ -320,7 +325,10 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .gcArenaSet => "GcArena.set"
   | .gcArenaLen => "GcArena.len"
   | .gcIdIndex => "GcId.index"
+  | .gcIdCompare => "GcId.compare"
   | .gcArenaCompact => "GcArena.compact"
+  | .ordCompare => "Ord.compare"
+  | .hashHash => "Hash.hash"
   | .parJoin => "Par.join"
   | .parMap => "Par.map"
   | .consolePrint => "Console.print"
@@ -670,6 +678,9 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
     | .derivedCompareRef tname _ ty _ => do
       let hty <- inferTyToHol 64 tm.subst ty
       .ok (.const s!"{stripCanonPrefix tname}.compare" hty)
+    | .derivedDebugRef tname _ ty _ => do
+      let hty <- inferTyToHol 64 tm.subst ty
+      .ok (.const s!"{stripCanonPrefix tname}.debug" hty)
     | .borrow target _ _ => texprToHol fuel' tm env used target
     | .copyExpr target _ _ _ => texprToHol fuel' tm env used target
     | .ctorVal cname tname _ args ty _ => do
@@ -1145,7 +1156,7 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
     match e with
     | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
     | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .localVar _ _ _ | .derivedCompareRef _ _ _ _ => .ok []
+    | .localVar _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => .ok []
     | .foreignRef fnName _ _ _ =>
       .error s!"HOL VC generation: foreign function `{stripCanonPrefix fnName}` is forbidden in Layer 1 `core`"
     | .builtinRef op _ _ _ =>
@@ -1428,6 +1439,11 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
               | _ => .error "HOL VC generation: `Array.slice`/`Slice.sub` argument must have Array/Slice type"
             | .arrayReplicate, [n, _] =>
               .ok [mk "index_bounds" sp (.le (.intLit 0) n)]
+            | .arrayReplace, [arr, idx, _] =>
+              match holTermTy? 1024 arr with
+              | some (.array ety) =>
+                .ok [mk "index_bounds" sp (.and (.le (.intLit 0) idx) (.lt idx (.arrLen ety arr)))]
+              | _ => .error "HOL VC generation: `Array.replace` argument must have Array type"
             | op', _ =>
               if op'.canTrap then
                 .error s!"HOL VC generation: unhandled trapping builtin `{repr op'}`"

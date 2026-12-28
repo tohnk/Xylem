@@ -940,7 +940,29 @@ private def emitResultUnitFromErr (prog : CoreProgram) (resMonoName errCodeReg :
   let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errVal}, %{errEnd} ]" st
   .ok (phiR, st)
 
-private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (resTy : Ty)
+private def emitHashMix (hReg xReg : String) (st : EmitState) : String × EmitState :=
+  let (xr, st) := freshReg "hmx" st
+  let (mr, st) := freshReg "hmm" st
+  let (sr, st) := freshReg "hms" st
+  let (rr, st) := freshReg "hmr" st
+  let st := emitLine s!"  {xr} = xor i64 {hReg}, {xReg}" st
+  let st := emitLine s!"  {mr} = mul i64 {xr}, -7046029254386353131" st
+  let st := emitLine s!"  {sr} = lshr i64 {mr}, 30" st
+  let st := emitLine s!"  {rr} = xor i64 {mr}, {sr}" st
+  (rr, st)
+
+private def emitCanonF32Bits64 (fReg : String) (st : EmitState) : String × EmitState :=
+  let (isZ, st) := freshReg "hfz" st
+  let (cF, st) := freshReg "hfc" st
+  let (b32, st) := freshReg "hfb" st
+  let (b64, st) := freshReg "hfe" st
+  let st := emitLine s!"  {isZ} = fcmp oeq float {fReg}, 0.0" st
+  let st := emitLine s!"  {cF} = select i1 {isZ}, float 0.0, float {fReg}" st
+  let st := emitLine s!"  {b32} = bitcast float {cF} to i32" st
+  let st := emitLine s!"  {b64} = zext i32 {b32} to i64" st
+  (b64, st)
+
+private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (argTy resTy : Ty)
     (st : EmitState) : Except String (String × EmitState) :=
   match op with
   | .neg => .ok (emitOverflowBin "llvm.ssub.with.overflow.i64" "i64" "@.str.trap.ovf" "0" aStr st)
@@ -1409,6 +1431,220 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (re
     let st := emitLine s!"  {op} = load ptr, ptr {opSlot}" st
     let st := emitLine s!"  {ol} = load i64, ptr {olSlot}" st
     .ok (emitMakePair "ptr" op "i64" ol st)
+  | .hashScalar =>
+    let fnvOff := "-3750763034362895579"
+    match argTy.unborrow with
+    | .int | .uint64 | .arenaId _ | .compactSlotId _ | .gcId _ =>
+      .ok (emitHashMix fnvOff aStr st)
+    | .int32 | .uint32 | .char =>
+      let (ext, st) := freshReg "hze" st
+      let st := emitLine s!"  {ext} = zext i32 {aStr} to i64" st
+      .ok (emitHashMix fnvOff ext st)
+    | .byte =>
+      let (ext, st) := freshReg "hze" st
+      let st := emitLine s!"  {ext} = zext i8 {aStr} to i64" st
+      .ok (emitHashMix fnvOff ext st)
+    | .bool =>
+      let (ext, st) := freshReg "hze" st
+      let st := emitLine s!"  {ext} = zext i1 {aStr} to i64" st
+      .ok (emitHashMix fnvOff ext st)
+    | .unit =>
+      .ok (emitHashMix fnvOff "0" st)
+    | .float =>
+      let (isZ, st) := freshReg "hfz" st
+      let (cF, st) := freshReg "hfc" st
+      let (b64, st) := freshReg "hfb" st
+      let st := emitLine s!"  {isZ} = fcmp oeq double {aStr}, 0.0" st
+      let st := emitLine s!"  {cF} = select i1 {isZ}, double 0.0, double {aStr}" st
+      let st := emitLine s!"  {b64} = bitcast double {cF} to i64" st
+      .ok (emitHashMix fnvOff b64 st)
+    | .float32 =>
+      let (b64, st) := emitCanonF32Bits64 aStr st
+      .ok (emitHashMix fnvOff b64 st)
+    | .vec2 =>
+      let (e0, st) := freshReg "hv0" st
+      let (e1, st) := freshReg "hv1" st
+      let st := emitLine s!"  {e0} = extractelement <2 x float> {aStr}, i32 0" st
+      let st := emitLine s!"  {e1} = extractelement <2 x float> {aStr}, i32 1" st
+      let (b0, st) := emitCanonF32Bits64 e0 st
+      let (b1, st) := emitCanonF32Bits64 e1 st
+      let (h0, st) := emitHashMix fnvOff b0 st
+      .ok (emitHashMix h0 b1 st)
+    | .vec3 =>
+      let (e0, st) := freshReg "hv0" st
+      let (e1, st) := freshReg "hv1" st
+      let (e2, st) := freshReg "hv2" st
+      let st := emitLine s!"  {e0} = extractelement <3 x float> {aStr}, i32 0" st
+      let st := emitLine s!"  {e1} = extractelement <3 x float> {aStr}, i32 1" st
+      let st := emitLine s!"  {e2} = extractelement <3 x float> {aStr}, i32 2" st
+      let (b0, st) := emitCanonF32Bits64 e0 st
+      let (b1, st) := emitCanonF32Bits64 e1 st
+      let (b2, st) := emitCanonF32Bits64 e2 st
+      let (h0, st) := emitHashMix fnvOff b0 st
+      let (h1, st) := emitHashMix h0 b1 st
+      .ok (emitHashMix h1 b2 st)
+    | .vec4 =>
+      let (e0, st) := freshReg "hv0" st
+      let (e1, st) := freshReg "hv1" st
+      let (e2, st) := freshReg "hv2" st
+      let (e3, st) := freshReg "hv3" st
+      let st := emitLine s!"  {e0} = extractelement <4 x float> {aStr}, i32 0" st
+      let st := emitLine s!"  {e1} = extractelement <4 x float> {aStr}, i32 1" st
+      let st := emitLine s!"  {e2} = extractelement <4 x float> {aStr}, i32 2" st
+      let st := emitLine s!"  {e3} = extractelement <4 x float> {aStr}, i32 3" st
+      let (b0, st) := emitCanonF32Bits64 e0 st
+      let (b1, st) := emitCanonF32Bits64 e1 st
+      let (b2, st) := emitCanonF32Bits64 e2 st
+      let (b3, st) := emitCanonF32Bits64 e3 st
+      let (h0, st) := emitHashMix fnvOff b0 st
+      let (h1, st) := emitHashMix h0 b1 st
+      let (h2, st) := emitHashMix h1 b2 st
+      .ok (emitHashMix h2 b3 st)
+    | .slotId _ =>
+      let (u, st) := freshReg "hsu" st
+      let (g32, st) := freshReg "hsg" st
+      let (i32, st) := freshReg "hsi" st
+      let (g64, st) := freshReg "hsge" st
+      let (i64, st) := freshReg "hsie" st
+      let st := emitLine s!"  {u} = extractvalue \{ i64, i32, i32 } {aStr}, 0" st
+      let st := emitLine s!"  {g32} = extractvalue \{ i64, i32, i32 } {aStr}, 1" st
+      let st := emitLine s!"  {i32} = extractvalue \{ i64, i32, i32 } {aStr}, 2" st
+      let st := emitLine s!"  {g64} = zext i32 {g32} to i64" st
+      let st := emitLine s!"  {i64} = zext i32 {i32} to i64" st
+      let (h0, st) := emitHashMix fnvOff u st
+      let (h1, st) := emitHashMix h0 g64 st
+      .ok (emitHashMix h1 i64 st)
+    | other => .error s!"unexpected type `{other.render}` for Core IR hashScalar"
+  | .hashString =>
+    let (r, st) := freshReg "hstr" st
+    .ok (r, emitLine s!"  {r} = call i64 @xylem_hash_str(ptr {aStr})" st)
+  | .hashStrSlice =>
+    let (pR, st) := freshReg "hsp" st
+    let (lR, st) := freshReg "hsl" st
+    let (r, st) := freshReg "hsr" st
+    let st := emitLine s!"  {pR} = extractvalue \{ ptr, i64 } {aStr}, 0" st
+    let st := emitLine s!"  {lR} = extractvalue \{ ptr, i64 } {aStr}, 1" st
+    let st := emitLine s!"  {r} = call i64 @xylem_hash_bytes(ptr {pR}, i64 {lR})" st
+    .ok (r, st)
+  | .debugScalar =>
+    match argTy.unborrow with
+    | .int =>
+      let (r, st) := freshReg "dbg" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_str_from_int(i64 {aStr})" st)
+    | .int32 =>
+      let (ext, st) := freshReg "dbge" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {ext} = sext i32 {aStr} to i64" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_str_from_int(i64 {ext})" st)
+    | .uint32 =>
+      let (ext, st) := freshReg "dbge" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {ext} = zext i32 {aStr} to i64" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_str_from_int(i64 {ext})" st)
+    | .uint64 =>
+      let (r, st) := freshReg "dbg" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_uint64(i64 {aStr})" st)
+    | .byte =>
+      let (ext, st) := freshReg "dbge" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {ext} = zext i8 {aStr} to i64" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_str_from_int(i64 {ext})" st)
+    | .float =>
+      let (r, st) := freshReg "dbg" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_float(double {aStr})" st)
+    | .float32 =>
+      let (ext, st) := freshReg "dbgf" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {ext} = fpext float {aStr} to double" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_float(double {ext})" st)
+    | .vec2 =>
+      let (e0, st) := freshReg "dv0" st
+      let (e1, st) := freshReg "dv1" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {e0} = extractelement <2 x float> {aStr}, i32 0" st
+      let st := emitLine s!"  {e1} = extractelement <2 x float> {aStr}, i32 1" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_vec2(float {e0}, float {e1})" st)
+    | .vec3 =>
+      let (e0, st) := freshReg "dv0" st
+      let (e1, st) := freshReg "dv1" st
+      let (e2, st) := freshReg "dv2" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {e0} = extractelement <3 x float> {aStr}, i32 0" st
+      let st := emitLine s!"  {e1} = extractelement <3 x float> {aStr}, i32 1" st
+      let st := emitLine s!"  {e2} = extractelement <3 x float> {aStr}, i32 2" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_vec3(float {e0}, float {e1}, float {e2})" st)
+    | .vec4 =>
+      let (e0, st) := freshReg "dv0" st
+      let (e1, st) := freshReg "dv1" st
+      let (e2, st) := freshReg "dv2" st
+      let (e3, st) := freshReg "dv3" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {e0} = extractelement <4 x float> {aStr}, i32 0" st
+      let st := emitLine s!"  {e1} = extractelement <4 x float> {aStr}, i32 1" st
+      let st := emitLine s!"  {e2} = extractelement <4 x float> {aStr}, i32 2" st
+      let st := emitLine s!"  {e3} = extractelement <4 x float> {aStr}, i32 3" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_vec4(float {e0}, float {e1}, float {e2}, float {e3})" st)
+    | .bool =>
+      let (k, st) := freshReg "dbgk" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {k} = select i1 {aStr}, i64 0, i64 1" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_const(i64 {k})" st)
+    | .char =>
+      let (r, st) := freshReg "dbg" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_char(i32 {aStr})" st)
+    | .string =>
+      let (r, st) := freshReg "dbg" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_quote_str(ptr {aStr})" st)
+    | .strSlice =>
+      let (pR, st) := freshReg "dsp" st
+      let (lR, st) := freshReg "dsl" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {pR} = extractvalue \{ ptr, i64 } {aStr}, 0" st
+      let st := emitLine s!"  {lR} = extractvalue \{ ptr, i64 } {aStr}, 1" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_quote_bytes(ptr {pR}, i64 {lR})" st)
+    | .unit =>
+      let (r, st) := freshReg "dbg" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_const(i64 2)" st)
+    | .arenaId _ =>
+      let (idx, st) := freshReg "dai" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {idx} = and i64 {aStr}, 4294967295" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_handle2(i64 0, i64 {idx})" st)
+    | .gcId _ =>
+      let (idx, st) := freshReg "dgi" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {idx} = and i64 {aStr}, 4294967295" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_handle2(i64 1, i64 {idx})" st)
+    | .slotId _ =>
+      let (g32, st) := freshReg "dsg" st
+      let (i32, st) := freshReg "dsi" st
+      let (g64, st) := freshReg "dsge" st
+      let (i64, st) := freshReg "dsie" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {g32} = extractvalue \{ i64, i32, i32 } {aStr}, 1" st
+      let st := emitLine s!"  {i32} = extractvalue \{ i64, i32, i32 } {aStr}, 2" st
+      let st := emitLine s!"  {g64} = zext i32 {g32} to i64" st
+      let st := emitLine s!"  {i64} = zext i32 {i32} to i64" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_handle3(i64 0, i64 {i64}, i64 {g64})" st)
+    | .compactSlotId _ =>
+      let (idx, st) := freshReg "dci" st
+      let (gs, st) := freshReg "dcgs" st
+      let (gen, st) := freshReg "dcg" st
+      let (r, st) := freshReg "dbg" st
+      let st := emitLine s!"  {idx} = and i64 {aStr}, 16777215" st
+      let st := emitLine s!"  {gs} = lshr i64 {aStr}, 24" st
+      let st := emitLine s!"  {gen} = and i64 {gs}, 16777215" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_handle3(i64 1, i64 {idx}, i64 {gen})" st)
+    | other =>
+      let kindCode : Nat :=
+        match other with
+        | .fn _ _ => 3 | .console => 4 | .file => 5 | .arena _ => 6
+        | .slotMap _ => 7 | .compactSlotMap _ => 8 | .secondaryMap _ _ => 9
+        | .gcArena _ => 10 | .scope => 11
+        | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => 12
+        | _ => 99
+      let (r, st) := freshReg "dbg" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_debug_const(i64 {kindCode})" st)
   | .boxNew => do
     let elemTy <- match resTy with | .box e => .ok e | _ => .error "unexpected return type for Box.new"
     let elemLlvm <- llvmTyChecked prog elemTy
@@ -2144,6 +2380,14 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let st := emitLine s!"  {igLt} = select i1 {iEq}, i1 {gLt}, i1 {iLt}" st
     let st := emitLine s!"  {allLt} = select i1 {uEq}, i1 {igLt}, i1 {uLt}" st
     .ok (emitOrderingFromPreds allLt allEq st)
+  | .arenaIdCompare | .gcIdCompare =>
+    let (ltR, st) := freshReg "hilt" st
+    let (eqR, st) := freshReg "hieq" st
+    let st := emitLine s!"  {ltR} = icmp ult i64 {lhs}, {rhs}" st
+    let st := emitLine s!"  {eqR} = icmp eq i64 {lhs}, {rhs}" st
+    .ok (emitOrderingFromPreds ltR eqR st)
+  | .hashCombine =>
+    .ok (emitHashMix lhs rhs st)
   | .lt =>
     let (r, st) := freshReg "cmp" st
     .ok (r, emitLine s!"  {r} = icmp slt i64 {lhs}, {rhs}" st)
@@ -3053,6 +3297,48 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitStoreField ctxTy ctx 1 pLlvm payloadStr st
     let st := emitLine s!"  call void @xylem_scope_spawn(ptr {scStr}, ptr {llvmTaskSpawnRunnerName payloadAtom.ty fnAtom.ty}, ptr {ctx})" st
     .ok (scStr, st)
+  | .arrayPop, [arrAtom] => do
+    let (elemTy, mbName) <-
+      match retTy with
+      | .tuple [.array e, .adt mn] => .ok (e, mn)
+      | _ => .error "unexpected return type for Array.pop"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let arrStr <- renderAtom vmap arrAtom
+    let (slot, st) := freshReg "apops" st
+    let (isNull, st) := freshReg "apopn" st
+    let (justLbl, st) := freshLbl "apop_just" st
+    let (nothLbl, st) := freshLbl "apop_noth" st
+    let (mergeLbl, st) := freshLbl "apop_merge" st
+    let st := emitLine s!"  {slot} = call ptr @xylem_arr_pop_slot(ptr {arrStr})" st
+    let st := emitLine s!"  {isNull} = icmp eq ptr {slot}, null" st
+    let st := emitLine s!"  br i1 {isNull}, label %{nothLbl}, label %{justLbl}" st
+    let st := emitLabel justLbl st
+    let (valR, st) := freshReg "apopv" st
+    let st := emitLine s!"  {valR} = load {elemLlvm}, ptr {slot}" st
+    let (jVal, st) <- emitMakeCtor prog mbName 1 [(elemLlvm, valR)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nVal, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "apopm" st
+    let st := emitLine s!"  {phiR} = phi {mbLlvm} [ {jVal}, %{justEnd} ], [ {nVal}, %{nothEnd} ]" st
+    .ok (emitMakePair "ptr" arrStr mbLlvm phiR st)
+  | .arrayReplace, [arrAtom, idxAtom, valAtom] => do
+    let elemTy <- match retTy with | .tuple [.array _, e] => .ok e | _ => .error "unexpected return type for Array.replace"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let arrStr <- renderAtom vmap arrAtom
+    let idxStr <- renderAtom vmap idxAtom
+    let valStr <- renderAtom vmap valAtom
+    let (slot, st) := freshReg "areps" st
+    let (oldV, st) := freshReg "arepo" st
+    let st := emitLine s!"  {slot} = call ptr @xylem_arr_slot_ptr(ptr {arrStr}, i64 {idxStr})" st
+    let st := emitLine s!"  {oldV} = load {elemLlvm}, ptr {slot}" st
+    let st := emitLine s!"  store {elemLlvm} {valStr}, ptr {slot}" st
+    .ok (emitMakePair "ptr" arrStr elemLlvm oldV st)
   | .arraySlice, [arrAtom, startAtom, endAtom] => do
     let elemTy <- match retTy with | .slice e => .ok e | _ => .error "unexpected return type for Array.slice"
     let elemLlvm <- llvmTyChecked prog elemTy
@@ -3390,7 +3676,7 @@ private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap
       .ok (r, emitLine s!"  {r} = call ptr @xylem_str_from_lit(ptr {gName}, i64 {byteLen})" st)
     | .unary op arg resTy => do
       let aStr <- renderAtom vmap arg
-      emitUnaryOp prog op aStr resTy st
+      emitUnaryOp prog op aStr arg.ty resTy st
     | .binary op lhs rhs resTy => do
       let lStr <- renderAtom vmap lhs
       let rStr <- renderAtom vmap rhs
@@ -4905,6 +5191,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare i64 @xylem_arr_len(ptr)"
        , "declare ptr @xylem_arr_slot_ptr(ptr, i64)"
        , "declare ptr @xylem_arr_push_slot(ptr)"
+       , "declare ptr @xylem_arr_pop_slot(ptr)"
        , "declare void @xylem_arr_swap(ptr, i64, i64)"
        , "declare ptr @xylem_arr_append(ptr, ptr)"
        , "declare ptr @xylem_arr_clone_raw(ptr)"
@@ -4918,6 +5205,19 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_strslice_to_string(ptr, i64)"
        , "declare void @xylem_strslice_trim(ptr, i64, ptr, ptr)"
        , "declare ptr @xylem_strslice_split(ptr, i64, i32)"
+       , "declare i64 @xylem_hash_bytes(ptr, i64)"
+       , "declare i64 @xylem_hash_str(ptr)"
+       , "declare ptr @xylem_debug_const(i64)"
+       , "declare ptr @xylem_debug_uint64(i64)"
+       , "declare ptr @xylem_debug_float(double)"
+       , "declare ptr @xylem_debug_vec2(float, float)"
+       , "declare ptr @xylem_debug_vec3(float, float, float)"
+       , "declare ptr @xylem_debug_vec4(float, float, float, float)"
+       , "declare ptr @xylem_debug_char(i32)"
+       , "declare ptr @xylem_debug_quote_bytes(ptr, i64)"
+       , "declare ptr @xylem_debug_quote_str(ptr)"
+       , "declare ptr @xylem_debug_handle2(i64, i64)"
+       , "declare ptr @xylem_debug_handle3(i64, i64, i64)"
        , "declare ptr @xylem_arena_new(i64)"
        , "declare i32 @xylem_arena_uid(ptr)"
        , "declare void @xylem_arena_set_uid(ptr, i32)"

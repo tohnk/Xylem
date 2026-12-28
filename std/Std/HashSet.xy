@@ -1,0 +1,62 @@
+core module Std.HashSet exposing
+  ( HashSet
+  , new
+  , len
+  , isEmpty
+  , insert
+  , contains
+  , remove
+  , toArray
+  , insertBy
+  , containsBy
+  , removeBy
+  )
+
+import Std.HashMap
+
+record HashSet k = { inner : HashMap.HashMap k Unit }
+
+new : Unit -> HashSet k
+new () = HashSet { inner = HashMap.new () }
+
+len : &HashSet k -> Int
+len s = HashMap.len &s.inner
+
+isEmpty : &HashSet k -> Bool
+isEmpty s = HashMap.isEmpty &s.inner
+
+insertBy : HashSet k -> k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> HashSet k
+insertBy (HashSet { inner }) key hashFn eqFn =
+  HashSet { inner = HashMap.insertBy inner key () hashFn eqFn }
+
+insert : (Hash k, Eq k) => HashSet k -> k -> HashSet k
+insert (HashSet { inner }) key =
+  HashSet { inner = HashMap.insert inner key () }
+
+containsBy : &HashSet k -> &k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> Bool
+containsBy s key hashFn eqFn =
+  HashMap.containsBy &s.inner key hashFn eqFn
+
+contains : (Hash k, Eq k) => &HashSet k -> &k -> Bool
+contains s key = HashMap.contains &s.inner key
+
+removeBy : HashSet k -> &k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> (HashSet k, Bool)
+removeBy (HashSet { inner }) key hashFn eqFn =
+  let (inner, removed) = HashMap.removeBy inner key hashFn eqFn
+      ok =
+        case removed of
+          Just _ -> True
+          Nothing -> False
+  in (HashSet { inner = inner }, ok)
+
+remove : (Hash k, Eq k) => HashSet k -> &k -> (HashSet k, Bool)
+remove (HashSet { inner }) key =
+  let (inner, removed) = HashMap.remove inner key
+      ok =
+        case removed of
+          Just _ -> True
+          Nothing -> False
+  in (HashSet { inner = inner }, ok)
+
+toArray : &'a HashSet k -> Array (&'a k)
+toArray s = HashMap.keys &s.inner

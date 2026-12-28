@@ -18,6 +18,8 @@ Adds:
 inductive DerivingItem where
   | eq
   | ord
+  | hash
+  | debug
   deriving Repr, BEq, DecidableEq
 
 inductive TyExpr where
@@ -155,6 +157,8 @@ structure RecordDecl where
 structure SigDecl where
   name : String
   eqConstraints : List String := []
+  ordConstraints : List String := []
+  hashConstraints : List String := []
   ty : TyExpr
   span : Span
   deriving Repr, BEq

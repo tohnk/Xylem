@@ -334,6 +334,8 @@ structure AdtInfo where
   ctors : List CtorInfo
   hasEq : Bool
   hasOrd : Bool
+  hasHash : Bool := false
+  hasDebug : Bool := false
   isBuiltin : Bool
   isOpaqueExternal : Bool := false
   deriving Repr
@@ -347,6 +349,8 @@ structure RecordInfo where
   fields : List (String × InferTy)
   hasEq : Bool
   hasOrd : Bool
+  hasHash : Bool := false
+  hasDebug : Bool := false
   isOpaqueExternal : Bool := false
   deriving Repr
 
@@ -354,6 +358,8 @@ structure Scheme where
   quantVars : List Nat
   linearVars : List Nat -- subset of `quantVars` marked `linear a`
   eqVars : List Nat
+  ordVars : List Nat := []
+  hashVars : List Nat := []
   ty : InferTy
   isForeign : Bool := false
   cSymbol : String := ""
@@ -385,15 +391,16 @@ inductive BuiltinOp where
   | stringLength | stringAppend | stringFromInt | stringCompare | stringByteAt | stringFromUtf8
   | stringAsSlice | stringSlice | stringTrySlice
   | strSliceLen | strSliceByteAt | strSliceSub | strSliceTrySub | strSliceToString | strSliceTrim | strSliceSplit | strSliceCompare
-  | arrayLength | arrayGet | arraySet | arrayPush | arraySwap | arrayAppend | arrayReplicate
+  | arrayLength | arrayGet | arraySet | arrayPush | arrayPop | arrayReplace | arraySwap | arrayAppend | arrayReplicate
   | arrayAsSlice | arraySlice | arrayTrySlice
   | sliceLen | sliceGet | sliceTryGet | sliceSub | sliceTrySub | sliceToArray
   | boxNew | boxUnbox | boxGet
-  | arenaNew | arenaAlloc | arenaGet | arenaTryGet | arenaLen | arenaIdIndex
+  | arenaNew | arenaAlloc | arenaGet | arenaTryGet | arenaLen | arenaIdIndex | arenaIdCompare
   | slotMapNew | slotMapInsert | slotMapGet | slotMapRemove | slotMapLen | slotMapDrain | slotIdCompare
   | compactSlotMapNew | compactSlotMapInsert | compactSlotMapGet | compactSlotMapRemove | compactSlotMapLen | compactSlotMapDrain | compactSlotIdCompare
   | secMapNew | secMapSet | secMapGet | secMapRemove | secMapClear | secMapLen
-  | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcArenaCompact
+  | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcIdCompare | gcArenaCompact
+  | ordCompare | hashHash
   | parJoin | parMap
   | consolePrint | consolePrintInt | consoleReadLine
   | fileOpenWrite | fileOpenRead | fileWrite | fileReadAll | fileClose
@@ -439,6 +446,7 @@ mutual
     | foreignRef (fnName : String) (cSymbol : String) (ty : InferTy) (span : Span)
     | builtinRef (op : BuiltinOp) (instArgs : List InferTy) (ty : InferTy) (span : Span)
     | derivedCompareRef (typeName : String) (instArgs : List InferTy) (ty : InferTy) (span : Span)
+    | derivedDebugRef (typeName : String) (instArgs : List InferTy) (ty : InferTy) (span : Span)
     | ctorVal (ctorName : String) (typeName : String) (instArgs : List InferTy) (args : List TExpr) (ty : InferTy) (span : Span)
     | tupleLit (elems : List TExpr) (ty : InferTy) (span : Span)
     | arrayLit (elems : List TExpr) (elemTy : InferTy) (ty : InferTy) (span : Span)
@@ -494,6 +502,8 @@ structure TFn where
   quantVars : List Nat
   linearVars : List Nat
   eqVars : List Nat
+  ordVars : List Nat := []
+  hashVars : List Nat := []
   params : List (TPat × InferTy)
   retTy : InferTy
   decreases : Option TExpr := none
@@ -663,7 +673,7 @@ def preludeTypeEnv : TypeEnv :=
       , { name := "EQ", tag := 1, typeName := "Ordering", lifetimeParams := [], typeParams := [], fieldTys := [] }
       , { name := "GT", tag := 2, typeName := "Ordering", lifetimeParams := [], typeParams := [], fieldTys := [] }
       ]
-    , hasEq := true, hasOrd := true, isBuiltin := true
+    , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
     }
   let maybe : AdtInfo :=
     { name := "Maybe", displayName := "Maybe", isLinear := false
@@ -672,7 +682,7 @@ def preludeTypeEnv : TypeEnv :=
       [ { name := "Nothing", tag := 0, typeName := "Maybe", lifetimeParams := [], typeParams := [0], fieldTys := [] }
       , { name := "Just", tag := 1, typeName := "Maybe", lifetimeParams := [], typeParams := [0], fieldTys := [.tVar 0] }
       ]
-    , hasEq := true, hasOrd := false, isBuiltin := true
+    , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
     }
   let result : AdtInfo :=
     { name := "Result", displayName := "Result", isLinear := false
@@ -681,7 +691,7 @@ def preludeTypeEnv : TypeEnv :=
       [ { name := "Err", tag := 0, typeName := "Result", lifetimeParams := [], typeParams := [0, 1], fieldTys := [.tVar 0] }
       , { name := "Ok", tag := 1, typeName := "Result", lifetimeParams := [], typeParams := [0, 1], fieldTys := [.tVar 1] }
       ]
-    , hasEq := true, hasOrd := false, isBuiltin := true
+    , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
     }
   { adts := [ordering, maybe, result], records := [] }
 
@@ -709,7 +719,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Float", "le" => some (.floatLe, mono (.fn [.float, .float] .bool))
   | "Float", "gt" => some (.floatGt, mono (.fn [.float, .float] .bool))
   | "Float", "ge" => some (.floatGe, mono (.fn [.float, .float] .bool))
-  | "Float", "compare" => some (.floatCompare, mono (.fn [.float, .float] ordTy))
+  | "Float", "compare" => some (.floatCompare, mono (.fn [.borrow "_elid0" .float, .borrow "_elid1" .float] ordTy))
   | "Float", "fromInt" => some (.floatFromInt, mono (.fn [.int] .float))
   | "Float", "toFloat32" => some (.floatToFloat32, mono (.fn [.float] .float32))
   | "Float", "toInt" => some (.floatToInt, mono (.fn [.float] maybeInt))
@@ -738,7 +748,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Float32", "le" => some (.float32Le, mono (.fn [.float32, .float32] .bool))
   | "Float32", "gt" => some (.float32Gt, mono (.fn [.float32, .float32] .bool))
   | "Float32", "ge" => some (.float32Ge, mono (.fn [.float32, .float32] .bool))
-  | "Float32", "compare" => some (.float32Compare, mono (.fn [.float32, .float32] ordTy))
+  | "Float32", "compare" => some (.float32Compare, mono (.fn [.borrow "_elid0" .float32, .borrow "_elid1" .float32] ordTy))
   | "Float32", "fromInt" => some (.float32FromInt, mono (.fn [.int] .float32))
   | "Float32", "fromFloat" => some (.float32FromFloat, mono (.fn [.float] .float32))
   | "Float32", "toFloat" => some (.float32ToFloat, mono (.fn [.float32] .float))
@@ -790,10 +800,10 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Byte", "countOnes" => some (.intCountOnes .u8, mono (.fn [.byte] .int))
   | "Byte", "leadingZeros" => some (.intLeadingZeros .u8, mono (.fn [.byte] .int))
   | "Byte", "trailingZeros" => some (.intTrailingZeros .u8, mono (.fn [.byte] .int))
-  | "Byte", "compare" => some (.byteCompare, mono (.fn [.byte, .byte] ordTy))
+  | "Byte", "compare" => some (.byteCompare, mono (.fn [.borrow "_elid0" .byte, .borrow "_elid1" .byte] ordTy))
   | "Char", "fromInt" => some (.charFromInt, mono (.fn [.int] maybeChar))
   | "Char", "toInt" => some (.charToInt, mono (.fn [.char] .int))
-  | "Char", "compare" => some (.charCompare, mono (.fn [.char, .char] ordTy))
+  | "Char", "compare" => some (.charCompare, mono (.fn [.borrow "_elid0" .char, .borrow "_elid1" .char] ordTy))
   | "Int", "min" => some (.intConst .i64 false, mono .int)
   | "Int", "max" => some (.intConst .i64 true, mono .int)
   | "Int", "quot" => some (.intQuot, mono (.fn [.int, .int] .int))
@@ -813,7 +823,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Int", "countOnes" => some (.intCountOnes .i64, mono (.fn [.int] .int))
   | "Int", "leadingZeros" => some (.intLeadingZeros .i64, mono (.fn [.int] .int))
   | "Int", "trailingZeros" => some (.intTrailingZeros .i64, mono (.fn [.int] .int))
-  | "Int", "compare" => some (.intCompare, mono (.fn [.int, .int] ordTy))
+  | "Int", "compare" => some (.intCompare, mono (.fn [.borrow "_elid0" .int, .borrow "_elid1" .int] ordTy))
   | "Int32", "min" => some (.intConst .i32 false, mono .int32)
   | "Int32", "max" => some (.intConst .i32 true, mono .int32)
   | "Int32", "fromInt" => some (.int32FromInt, mono (.fn [.int] maybeI32))
@@ -835,7 +845,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Int32", "countOnes" => some (.intCountOnes .i32, mono (.fn [.int32] .int))
   | "Int32", "leadingZeros" => some (.intLeadingZeros .i32, mono (.fn [.int32] .int))
   | "Int32", "trailingZeros" => some (.intTrailingZeros .i32, mono (.fn [.int32] .int))
-  | "Int32", "compare" => some (.int32Compare, mono (.fn [.int32, .int32] ordTy))
+  | "Int32", "compare" => some (.int32Compare, mono (.fn [.borrow "_elid0" .int32, .borrow "_elid1" .int32] ordTy))
   | "UInt32", "min" => some (.intConst .u32 false, mono .uint32)
   | "UInt32", "max" => some (.intConst .u32 true, mono .uint32)
   | "UInt32", "fromInt" => some (.uint32FromInt, mono (.fn [.int] maybeU32))
@@ -854,7 +864,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "UInt32", "countOnes" => some (.intCountOnes .u32, mono (.fn [.uint32] .int))
   | "UInt32", "leadingZeros" => some (.intLeadingZeros .u32, mono (.fn [.uint32] .int))
   | "UInt32", "trailingZeros" => some (.intTrailingZeros .u32, mono (.fn [.uint32] .int))
-  | "UInt32", "compare" => some (.uint32Compare, mono (.fn [.uint32, .uint32] ordTy))
+  | "UInt32", "compare" => some (.uint32Compare, mono (.fn [.borrow "_elid0" .uint32, .borrow "_elid1" .uint32] ordTy))
   | "UInt64", "min" => some (.intConst .u64 false, mono .uint64)
   | "UInt64", "max" => some (.intConst .u64 true, mono .uint64)
   | "UInt64", "fromInt" => some (.uint64FromInt, mono (.fn [.int] maybeU64))
@@ -875,9 +885,16 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "UInt64", "countOnes" => some (.intCountOnes .u64, mono (.fn [.uint64] .int))
   | "UInt64", "leadingZeros" => some (.intLeadingZeros .u64, mono (.fn [.uint64] .int))
   | "UInt64", "trailingZeros" => some (.intTrailingZeros .u64, mono (.fn [.uint64] .int))
-  | "UInt64", "compare" => some (.uint64Compare, mono (.fn [.uint64, .uint64] ordTy))
-  | "Bool", "compare" => some (.boolCompare, mono (.fn [.bool, .bool] ordTy))
-  | "Unit", "compare" => some (.unitCompare, mono (.fn [.unit, .unit] ordTy))
+  | "UInt64", "compare" => some (.uint64Compare, mono (.fn [.borrow "_elid0" .uint64, .borrow "_elid1" .uint64] ordTy))
+  | "Bool", "compare" => some (.boolCompare, mono (.fn [.borrow "_elid0" .bool, .borrow "_elid1" .bool] ordTy))
+  | "Unit", "compare" => some (.unitCompare, mono (.fn [.borrow "_elid0" .unit, .borrow "_elid1" .unit] ordTy))
+  -- Stage 7: Built-in polymorphic `Ord.compare` & `Hash.hash`
+  | "Ord", "compare" =>
+    some (.ordCompare, { quantVars := [0], linearVars := [], eqVars := [], ordVars := [0], hashVars := []
+                       , ty := .fn [.borrow "_elid0" (.tVar 0), .borrow "_elid1" (.tVar 0)] ordTy })
+  | "Hash", "hash" =>
+    some (.hashHash, { quantVars := [0], linearVars := [], eqVars := [], ordVars := [], hashVars := [0]
+                     , ty := .fn [.borrow "_elid0" (.tVar 0)] .uint64 })
   -- String
   | "String", "length" => some (.stringLength, mono (.fn [.borrow "_elid0" .string] .int))
   | "String", "append" => some (.stringAppend, mono (.fn [.string, .string] .string))
@@ -896,7 +913,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "StrSlice", "toString" => some (.strSliceToString, mono (.fn [.strSlice "_elid0"] .string))
   | "StrSlice", "trim" => some (.strSliceTrim, mono (.fn [.strSlice "a"] (.strSlice "a")))
   | "StrSlice", "split" => some (.strSliceSplit, mono (.fn [.strSlice "a", .char] (.array (.strSlice "a"))))
-  | "StrSlice", "compare" => some (.strSliceCompare, mono (.fn [.strSlice "_elid0", .strSlice "_elid1"] ordTy))
+  | "StrSlice", "compare" => some (.strSliceCompare, mono (.fn [.borrow "_elid0" (.strSlice "_elid2"), .borrow "_elid1" (.strSlice "_elid3")] ordTy))
   -- Array (polymorphic in affine `a`, read-only slices support `linear a`!)
   | "Array", "length" =>
     some (.arrayLength, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "_elid0" (.array (.tVar 0))] .int })
@@ -906,6 +923,10 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
     some (.arraySet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.array (.tVar 0), .int, .tVar 0] (.array (.tVar 0)) })
   | "Array", "push" =>
     some (.arrayPush, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .tVar 0] (.array (.tVar 0)) })
+  | "Array", "pop" =>
+    some (.arrayPop, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0)] (.tuple [.array (.tVar 0), .con "Maybe" [] [.tVar 0]]) })
+  | "Array", "replace" =>
+    some (.arrayReplace, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .int, .tVar 0] (.tuple [.array (.tVar 0), .tVar 0]) })
   | "Array", "swap" =>
     some (.arraySwap, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .int, .int] (.array (.tVar 0)) })
   | "Array", "append" =>
@@ -951,6 +972,9 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
     some (.arenaLen, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.borrow "_elid0" (.arena (.tVar 0))] .int })
   | "ArenaId", "index" =>
     some (.arenaIdIndex, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.arenaId (.tVar 0)] .int })
+  | "ArenaId", "compare" =>
+    some (.arenaIdCompare, { quantVars := [0], linearVars := [], eqVars := []
+                           , ty := .fn [.borrow "_elid0" (.arenaId (.tVar 0)), .borrow "_elid1" (.arenaId (.tVar 0))] ordTy })
   | "SlotMap", "new" =>
     some (.slotMapNew, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.unit] (.slotMap (.tVar 0)) })
   | "SlotMap", "insert" =>
@@ -966,7 +990,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
                          , ty := .fn [.slotMap (.tVar 0), .tVar 1, .fn [.tVar 1, .tVar 0] (.tVar 1)] (.tVar 1) })
   | "SlotId", "compare" =>
     some (.slotIdCompare, { quantVars := [0], linearVars := [0], eqVars := []
-                          , ty := .fn [.slotId (.tVar 0), .slotId (.tVar 0)] ordTy })
+                          , ty := .fn [.borrow "_elid0" (.slotId (.tVar 0)), .borrow "_elid1" (.slotId (.tVar 0))] ordTy })
   -- Stage 5: Opt-in 8-byte bit-packed `CompactSlotMap` / `CompactSlotId` (`16-bit uid | 24-bit gen | 24-bit idx`)
   | "CompactSlotMap", "new" =>
     some (.compactSlotMapNew, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.unit] (.compactSlotMap (.tVar 0)) })
@@ -983,7 +1007,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
                                 , ty := .fn [.compactSlotMap (.tVar 0), .tVar 1, .fn [.tVar 1, .tVar 0] (.tVar 1)] (.tVar 1) })
   | "CompactSlotId", "compare" =>
     some (.compactSlotIdCompare, { quantVars := [0], linearVars := [0], eqVars := []
-                                 , ty := .fn [.compactSlotId (.tVar 0), .compactSlotId (.tVar 0)] ordTy })
+                                 , ty := .fn [.borrow "_elid0" (.compactSlotId (.tVar 0)), .borrow "_elid1" (.compactSlotId (.tVar 0))] ordTy })
   | "SecondaryMap", "new" =>
     some (.secMapNew, { quantVars := [0, 1], linearVars := [0], eqVars := []
                       , ty := .fn [.borrow "_elid0" (.slotMap (.tVar 0))] (.secondaryMap (.tVar 0) (.tVar 1)) })
@@ -1016,6 +1040,9 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
     some (.gcArenaLen, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.borrow "_elid0" (.gcArena (.tVar 0))] .int })
   | "GcId", "index" =>
     some (.gcIdIndex, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.gcId (.tVar 0)] .int })
+  | "GcId", "compare" =>
+    some (.gcIdCompare, { quantVars := [0], linearVars := [], eqVars := []
+                        , ty := .fn [.borrow "_elid0" (.gcId (.tVar 0)), .borrow "_elid1" (.gcId (.tVar 0))] ordTy })
   | "GcArena", "compact" =>
     let a := InferTy.tVar 0
     let gid := InferTy.gcId a
@@ -1508,6 +1535,8 @@ private structure TCState where
   usedExposed : List (String × String) := [] -- `(modName, exposingItemName)` referenced
   holes : List HoleRecord
   eqChecks : List EqConstraint
+  ordChecks : List EqConstraint := []
+  hashChecks : List EqConstraint := []
   affineChecks : List AffineKindConstraint
   numChecks : List NumOpConstraint := []
 
@@ -1562,11 +1591,23 @@ private def instantiateScheme (sp : Span) (sc : Scheme) (st : TCState) :
     match mapping.find? (fun (k, _) => k == ev) with
     | some (_, tv) => some { ty := tv, span := sp : EqConstraint }
     | none => none
+  let newOrds := sc.ordVars.filterMap fun ov =>
+    match mapping.find? (fun (k, _) => k == ov) with
+    | some (_, tv) => some { ty := tv, span := sp : EqConstraint }
+    | none => none
+  let newHashes := sc.hashVars.filterMap fun hv =>
+    match mapping.find? (fun (k, _) => k == hv) with
+    | some (_, tv) => some { ty := tv, span := sp : EqConstraint }
+    | none => none
   -- Any quantified var NOT in `sc.linearVars` requires non-linear (`Affine`/`Copy`) argument!
   let newAffs := (sc.quantVars.zip freshArgs).filterMap fun (qv, tv) =>
     if sc.linearVars.contains qv then none
     else some { ty := tv, span := sp : AffineKindConstraint }
-  ((instTy, freshArgs), { st1 with eqChecks := newEqs ++ st1.eqChecks, affineChecks := newAffs ++ st1.affineChecks })
+  ((instTy, freshArgs), { st1 with
+    eqChecks := newEqs ++ st1.eqChecks
+    ordChecks := newOrds ++ st1.ordChecks
+    hashChecks := newHashes ++ st1.hashChecks
+    affineChecks := newAffs ++ st1.affineChecks })
 
 private def checkTypeSatisfiesEq (tenv : TypeEnv) (sp : Span) (s : Subst)
     (allowVars : Bool) (t : InferTy) : Except TypeError (List Nat) :=
@@ -1614,26 +1655,35 @@ private def checkTypeSatisfiesEq (tenv : TypeEnv) (sp : Span) (s : Subst)
         return vs
   go 64 t
 
-private def checkTypeSupportsOrd (tenv : TypeEnv) (sp : Span) (t : InferTy) : Except TypeError Unit :=
-  let rec go (fuel : Nat) (ty : InferTy) : Except TypeError Unit := do
+private def checkTypeSatisfiesOrd (tenv : TypeEnv) (sp : Span) (s : Subst)
+    (allowVars : Bool) (t : InferTy) : Except TypeError (List Nat) :=
+  let rec go (fuel : Nat) (ty : InferTy) : Except TypeError (List Nat) := do
     match fuel with
-    | 0 => throw { span := sp, message := "Ord check depth exceeded" }
+    | 0 => throw { span := sp, message := "Ord constraint check depth exceeded" }
     | fuel' + 1 =>
-      match ty with
+      match applySubst s ty with
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
-      | .bool | .char | .string | .strSlice _ | .unit | .slotId _ | .compactSlotId _ => return ()
-      | .box elem => go fuel' elem
-      | .console | .file | .scope | .vec2 | .vec3 | .vec4
-      | .arena _ | .arenaId _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ | .gcId _
-      | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
-      | .array _ | .slice _ _ | .borrow _ _ =>
-        throw { span := sp, message := s!"cannot derive `Ord` for field type `{ty.render}`" }
-      | .tVar _ =>
-        throw { span := sp, message := "`deriving (Ord)` on generic type parameters is not supported without type classes; derive `Ord` on concrete types" }
+      | .bool | .char | .string | .strSlice _ | .unit
+      | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => return []
+      | .console | .file | .scope
+      | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ =>
+        throw { span := sp, message := "linear IO/concurrency capability types do not satisfy `Ord`" }
+      | .vec2 | .vec3 | .vec4 =>
+        throw { span := sp, message := s!"SIMD vector type `{(applySubst s ty).render}` does not satisfy `Ord`" }
+      | .borrow _ inner | .slice _ inner | .array inner | .box inner => go fuel' inner
+      | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ =>
+        throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Ord`" }
+      | .tVar id =>
+        if allowVars then return [id]
+        else throw { span := sp, message := s!"cannot verify `Ord` for unresolved type `?t{id}`" }
       | .fn _ _ _ =>
-        throw { span := sp, message := "cannot derive `Ord` for a type containing a function field" }
+        throw { span := sp, message := "function types do not satisfy `Ord`" }
       | .tuple es =>
-        for e in es do go fuel' e
+        let mut vs : List Nat := []
+        for e in es do
+          let ev <- go fuel' e
+          for v in ev do if !vs.contains v then vs := vs ++ [v]
+        return vs
       | .con name _ args =>
         let hasOrd :=
           match tenv.findAdt name with
@@ -1643,8 +1693,56 @@ private def checkTypeSupportsOrd (tenv : TypeEnv) (sp : Span) (t : InferTy) : Ex
             | some r => r.hasOrd && !r.isLinear
             | none => false
         if !hasOrd then
-          throw { span := sp, message := s!"cannot derive `Ord`: field type `{name}` does not have `deriving (Ord)`" }
-        for a in args do go fuel' a
+          throw { span := sp, message := s!"type `{name}` does not satisfy `Ord` (add `deriving (Ord)`)" }
+        let mut vs : List Nat := []
+        for a in args do
+          let av <- go fuel' a
+          for v in av do if !vs.contains v then vs := vs ++ [v]
+        return vs
+  go 64 t
+
+private def checkTypeSatisfiesHash (tenv : TypeEnv) (sp : Span) (s : Subst)
+    (allowVars : Bool) (t : InferTy) : Except TypeError (List Nat) :=
+  let rec go (fuel : Nat) (ty : InferTy) : Except TypeError (List Nat) := do
+    match fuel with
+    | 0 => throw { span := sp, message := "Hash constraint check depth exceeded" }
+    | fuel' + 1 =>
+      match applySubst s ty with
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+      | .vec2 | .vec3 | .vec4 | .bool | .char | .string | .strSlice _ | .unit
+      | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => return []
+      | .console | .file | .scope
+      | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ =>
+        throw { span := sp, message := "linear IO/concurrency capability types do not satisfy `Hash`" }
+      | .borrow _ inner | .slice _ inner | .array inner | .box inner => go fuel' inner
+      | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ =>
+        throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Hash`" }
+      | .tVar id =>
+        if allowVars then return [id]
+        else throw { span := sp, message := s!"cannot verify `Hash` for unresolved type `?t{id}`" }
+      | .fn _ _ _ =>
+        throw { span := sp, message := "function types do not satisfy `Hash`" }
+      | .tuple es =>
+        let mut vs : List Nat := []
+        for e in es do
+          let ev <- go fuel' e
+          for v in ev do if !vs.contains v then vs := vs ++ [v]
+        return vs
+      | .con name _ args =>
+        let hasHash :=
+          match tenv.findAdt name with
+          | some a => a.hasHash && !a.isLinear
+          | none =>
+            match tenv.findRecord name with
+            | some r => r.hasHash && !r.isLinear
+            | none => false
+        if !hasHash then
+          throw { span := sp, message := s!"type `{name}` does not satisfy `Hash` (add `deriving (Hash)`)" }
+        let mut vs : List Nat := []
+        for a in args do
+          let av <- go fuel' a
+          for v in av do if !vs.contains v then vs := vs ++ [v]
+        return vs
   go 64 t
 
 /-- Compute projected field/sub-pattern type when matching or accessing through a read-only borrow `&'lt`.
@@ -2047,23 +2145,32 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       -- 1. Check imported module aliases first
       match ctx.imports.find? (fun imp => imp.aliasName == modName) with
       | some imp =>
-        let stM := markImportUsed imp.modName st
         let isExportedVal := imp.iface.exports.any (fun ex => ex.kind == .value && ex.name == member)
-        if !isExportedVal then
-          throw { span := sp, message := s!"module `{imp.modName}` does not export `{member}`" }
-        match imp.iface.fnSchemes.find? (fun (surf, _, _) => surf == member) with
-        | some (_, canonName, sc) =>
-          let ((instTy, instArgs), st1) := instantiateScheme sp sc stM
-          if sc.isForeign then
-            return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st1)
-          else
-            match instTy with
-            | .fn _ _ _ => return ((.topRef canonName instArgs instTy sp, instTy), st1)
-            | _ => return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st1)
-        | none =>
-          throw { span := sp, message := s!"unknown value `{member}` in module `{imp.modName}`" }
+        if isExportedVal then
+          let stM := markImportUsed imp.modName st
+          match imp.iface.fnSchemes.find? (fun (surf, _, _) => surf == member) with
+          | some (_, canonName, sc) =>
+            let ((instTy, instArgs), st1) := instantiateScheme sp sc stM
+            if sc.isForeign then
+              return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st1)
+            else
+              match instTy with
+              | .fn _ _ _ => return ((.topRef canonName instArgs instTy sp, instTy), st1)
+              | _ => return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st1)
+          | none =>
+            throw { span := sp, message := s!"unknown value `{member}` in module `{imp.modName}`" }
+        else
+          -- Allow `import Std.Array` etc. to coexist seamlessly with built-in `Array.*` operations!
+          match lookupBuiltin? modName member with
+          | some (op, sc) =>
+            if op.requiresShellLayer && !ctx.curLayer.allowsLinearIoAndPartial then
+              throw { span := sp, message := s!"linear IO operation `{modName}.{member}` is only permitted in a `shell` module (found in `{ctx.curLayer.name}` module)" }
+            let ((instTy, instArgs), st1) := instantiateScheme sp sc st
+            return ((.builtinRef op instArgs instTy sp, instTy), st1)
+          | none =>
+            throw { span := sp, message := s!"module `{imp.modName}` does not export `{member}`" }
       | none =>
-        -- 2. Check built-in module functions (`Float.*`, `String.*`, `Array.*`, `Arena.*`, `Console.*`, `File.*`, ...)
+        -- 2. Check built-in module functions (`Float.*`, `String.*`, `Array.*`, `Ord.*`, `Hash.*`, `Arena.*`, `Console.*`, `File.*`, ...)
         match lookupBuiltin? modName member with
         | some (op, sc) =>
           if op.requiresShellLayer && !ctx.curLayer.allowsLinearIoAndPartial then
@@ -2071,8 +2178,8 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
           let ((instTy, instArgs), st1) := instantiateScheme sp sc st
           return ((.builtinRef op instArgs instTy sp, instTy), st1)
         | none =>
-          -- 3. Check `Type.compare` for `deriving (Ord)` on visible local/exposed/prelude types ONLY
-          if member == "compare" then
+          -- 3. Check `Type.compare` (`deriving (Ord)`) & `Type.debug` (`deriving (Debug)`) on visible local/exposed/prelude types ONLY
+          if member == "compare" || member == "debug" then
             let ordTy := InferTy.con "Ordering" [] []
             let canonAndOrig? : Option (String × Option (String × Option String)) :=
               match ctx.typeLookupWithOrigin modName with
@@ -2085,27 +2192,41 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
               let stM := recordOriginUse orig? st
               match ctx.tenv.findAdt canonT with
               | some adt =>
-                if !adt.hasOrd then
-                  throw { span := sp, message := s!"`{modName}` does not derive `Ord` (add `deriving (Ord)` to generate `{modName}.compare`)" }
-                let (instArgs, st1) := freshTyVars adt.typeParams.length stM
-                let t := InferTy.con adt.name adt.lifetimeParams instArgs
-                let isCopy := classifyOwnership ctx.tenv st1.linearRigidVars st1.subst t == .copy
-                let cmpTy :=
-                  if isCopy then InferTy.fn [t, t] ordTy
-                  else InferTy.fn [.borrow "_elid0" t, .borrow "_elid1" t] ordTy
-                return ((.derivedCompareRef adt.name instArgs cmpTy sp, cmpTy), st1)
+                if member == "compare" then
+                  if !adt.hasOrd then
+                    throw { span := sp, message := s!"`{modName}` does not derive `Ord` (add `deriving (Ord)` to generate `{modName}.compare`)" }
+                  let (instArgs, st1) := freshTyVars adt.typeParams.length stM
+                  let t := InferTy.con adt.name adt.lifetimeParams instArgs
+                  let cmpTy := InferTy.fn [.borrow "_elid0" t, .borrow "_elid1" t] ordTy
+                  let newOrds := instArgs.map (fun tv => { ty := tv, span := sp : EqConstraint })
+                  let st2 := { st1 with ordChecks := newOrds ++ st1.ordChecks }
+                  return ((.derivedCompareRef adt.name instArgs cmpTy sp, cmpTy), st2)
+                else
+                  if !adt.hasDebug then
+                    throw { span := sp, message := s!"`{modName}` does not derive `Debug` (add `deriving (Debug)` to generate `{modName}.debug`)" }
+                  let (instArgs, st1) := freshTyVars adt.typeParams.length stM
+                  let t := InferTy.con adt.name adt.lifetimeParams instArgs
+                  let dbgTy := InferTy.fn [.borrow "_elid0" t] .string
+                  return ((.derivedDebugRef adt.name instArgs dbgTy sp, dbgTy), st1)
               | none =>
                 match ctx.tenv.findRecord canonT with
                 | some recInfo =>
-                  if !recInfo.hasOrd then
-                    throw { span := sp, message := s!"`{modName}` does not derive `Ord` (add `deriving (Ord)` to generate `{modName}.compare`)" }
-                  let (instArgs, st1) := freshTyVars recInfo.typeParams.length stM
-                  let t := InferTy.con recInfo.name recInfo.lifetimeParams instArgs
-                  let isCopy := classifyOwnership ctx.tenv st1.linearRigidVars st1.subst t == .copy
-                  let cmpTy :=
-                    if isCopy then InferTy.fn [t, t] ordTy
-                    else InferTy.fn [.borrow "_elid0" t, .borrow "_elid1" t] ordTy
-                  return ((.derivedCompareRef recInfo.name instArgs cmpTy sp, cmpTy), st1)
+                  if member == "compare" then
+                    if !recInfo.hasOrd then
+                      throw { span := sp, message := s!"`{modName}` does not derive `Ord` (add `deriving (Ord)` to generate `{modName}.compare`)" }
+                    let (instArgs, st1) := freshTyVars recInfo.typeParams.length stM
+                    let t := InferTy.con recInfo.name recInfo.lifetimeParams instArgs
+                    let cmpTy := InferTy.fn [.borrow "_elid0" t, .borrow "_elid1" t] ordTy
+                    let newOrds := instArgs.map (fun tv => { ty := tv, span := sp : EqConstraint })
+                    let st2 := { st1 with ordChecks := newOrds ++ st1.ordChecks }
+                    return ((.derivedCompareRef recInfo.name instArgs cmpTy sp, cmpTy), st2)
+                  else
+                    if !recInfo.hasDebug then
+                      throw { span := sp, message := s!"`{modName}` does not derive `Debug` (add `deriving (Debug)` to generate `{modName}.debug`)" }
+                    let (instArgs, st1) := freshTyVars recInfo.typeParams.length stM
+                    let t := InferTy.con recInfo.name recInfo.lifetimeParams instArgs
+                    let dbgTy := InferTy.fn [.borrow "_elid0" t] .string
+                    return ((.derivedDebugRef recInfo.name instArgs dbgTy sp, dbgTy), st1)
                 | none =>
                   throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
           else
@@ -2929,6 +3050,7 @@ private def rewriteSccTopRefs (fuel : Nat) (sccMap : List (String × List InferT
     | .foreignRef fn sym ty sp => .foreignRef fn sym ty sp
     | .builtinRef op ias ty sp => .builtinRef op ias ty sp
     | .derivedCompareRef tn ias ty sp => .derivedCompareRef tn ias ty sp
+    | .derivedDebugRef tn ias ty sp => .derivedDebugRef tn ias ty sp
     | .topRef fnName instArgs ty sp =>
       match sccMap.find? (fun (cn, _, _) => cn == fnName) with
       | some (_, newArgs, newSchemeTy) =>
@@ -2996,7 +3118,7 @@ private def texprTyLocal : TExpr -> InferTy
   | .stringLit _ _ => .string
   | .unitLit _ => .unit
   | .localVar _ t _ | .topRef _ _ t _ | .foreignRef _ _ t _ | .builtinRef _ _ t _
-  | .derivedCompareRef _ _ t _ | .ctorVal _ _ _ _ t _ | .tupleLit _ t _ | .arrayLit _ _ t _
+  | .derivedCompareRef _ _ t _ | .derivedDebugRef _ _ t _ | .ctorVal _ _ _ _ t _ | .tupleLit _ t _ | .arrayLit _ _ t _
   | .recordLit _ _ _ t _ | .fieldAccess _ _ _ _ _ _ t _ | .recordUpdate _ _ _ _ t _
   | .borrow _ t _ | .copyExpr _ _ t _ | .lambda _ _ t _ | .call _ _ t _ | .unary _ _ t _
   | .binary _ _ _ _ t _ | .letIn _ _ t _ | .caseOf _ _ _ _ t _ | .caseGuards _ t _ => t
@@ -3024,7 +3146,7 @@ private def collectTExprFreeVarsLocal (fuel : Nat) (bound : List String) (e : TE
     match e with
     | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
     | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => []
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => []
     | .localVar n _ _ => if bound.contains n then [] else [n]
     | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
       args.foldl (fun acc a => acc ++ collectTExprFreeVarsLocal fuel' bound a) []
@@ -3132,7 +3254,7 @@ private def checkLinExpr (fuel : Nat) (tenv : TypeEnv) (linVars : List Nat) (s :
     match e with
     | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
     | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ =>
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ =>
       some env
     | .localVar name _ _ =>
       match lookupLinSlot name env with
@@ -3324,14 +3446,15 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
 
   let builtinModNames :=
     ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
-     "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
+     "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box", "Ord", "Hash",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Par", "Task", "Channel", "Oneshot", "ReqChannel",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
      "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result"]
   let mut seenExposedOpenCtors : List String := []
   for imp in m.imports do
-    if builtinModNames.contains imp.aliasName then
+    let isStdExtension := imp.moduleName == "Std.Array" && imp.aliasName == "Array"
+    if builtinModNames.contains imp.aliasName && !isStdExtension then
       throw { file := file, span := imp.span, message := s!"import alias `{imp.aliasName}` cannot shadow built-in module `{imp.aliasName}`" }
     let iface <-
       match upstreamIfaces.find? (fun i => i.name == imp.moduleName) with
@@ -3428,6 +3551,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       name := canon, displayName := dd.name, isLinear := dd.isLinear
       lifetimeParams := dd.lifetimeParams, typeParams := List.range dd.typeParams.length
       ctors := [], hasEq := dd.derivings.contains .eq, hasOrd := dd.derivings.contains .ord
+      hasHash := dd.derivings.contains .hash, hasDebug := dd.derivings.contains .debug
       isBuiltin := false, isOpaqueExternal := false
     }] }
   for rd in recordDecls do
@@ -3443,6 +3567,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       name := canon, displayName := rd.name, isLinear := rd.isLinear
       lifetimeParams := rd.lifetimeParams, typeParams := List.range rd.typeParams.length
       fields := [], hasEq := rd.derivings.contains .eq, hasOrd := rd.derivings.contains .ord
+      hasHash := rd.derivings.contains .hash, hasDebug := rd.derivings.contains .debug
       isOpaqueExternal := false
     }] }
 
@@ -3502,6 +3627,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       name := canon, displayName := dd.name, isLinear := dd.isLinear
       lifetimeParams := dd.lifetimeParams, typeParams := List.range dd.typeParams.length
       ctors := ctors, hasEq := dd.derivings.contains .eq, hasOrd := dd.derivings.contains .ord
+      hasHash := dd.derivings.contains .hash, hasDebug := dd.derivings.contains .debug
       isBuiltin := false, isOpaqueExternal := false
     }]
 
@@ -3519,6 +3645,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       name := canon, displayName := rd.name, isLinear := rd.isLinear
       lifetimeParams := rd.lifetimeParams, typeParams := List.range rd.typeParams.length
       fields := rfields, hasEq := rd.derivings.contains .eq, hasOrd := rd.derivings.contains .ord
+      hasHash := rd.derivings.contains .hash, hasDebug := rd.derivings.contains .debug
       isOpaqueExternal := false
     }]
 
@@ -3765,8 +3892,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
             throw { file := file, span := dd.span, message := s!"recursive type `{adt.displayName}` has infinite unboxed size; wrap recursive self-references in `Box` (or store nodes in an `Arena`/`SlotMap`/`GcArena`)" }
           if !m.layer.allowsLinearIoAndPartial && hasIoCapType tenv [] fty then
             throw { file := file, span := dd.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `data {adt.displayName}`)" }
-      if adt.isLinear && (adt.hasEq || adt.hasOrd) then
-        throw { file := file, span := dd.span, message := s!"linear type `{adt.displayName}` cannot derive `Eq` or `Ord`" }
+      if adt.isLinear && (adt.hasEq || adt.hasOrd || adt.hasHash) then
+        throw { file := file, span := dd.span, message := s!"linear type `{adt.displayName}` cannot derive `Eq`, `Ord`, or `Hash`" }
       if !adt.isLinear then
         for ci in adt.ctors do
           for fty in ci.fieldTys do
@@ -3777,11 +3904,13 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           for fty in ci.fieldTys do
             let _ <- liftErr (checkTypeSatisfiesEq tenv dd.span [] true fty)
       if adt.hasOrd then
-        if !adt.typeParams.isEmpty then
-          throw { file := file, span := dd.span, message := s!"`deriving (Ord)` on generic type `{adt.displayName}` is not supported without type classes" }
         for ci in adt.ctors do
           for fty in ci.fieldTys do
-            liftErr (checkTypeSupportsOrd tenv dd.span fty)
+            let _ <- liftErr (checkTypeSatisfiesOrd tenv dd.span [] true fty)
+      if adt.hasHash then
+        for ci in adt.ctors do
+          for fty in ci.fieldTys do
+            let _ <- liftErr (checkTypeSatisfiesHash tenv dd.span [] true fty)
 
   for rd in recordDecls do
     let canon := qualifyName m.name false rd.name
@@ -3793,8 +3922,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           throw { file := file, span := rd.span, message := s!"recursive record `{rinfo.displayName}` has infinite unboxed size; wrap recursive self-references in `Box` (or store nodes in an `Arena`/`SlotMap`/`GcArena`)" }
         if !m.layer.allowsLinearIoAndPartial && hasIoCapType tenv [] fty then
           throw { file := file, span := rd.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `record {rinfo.displayName}` field `{fn}`)" }
-      if rinfo.isLinear && (rinfo.hasEq || rinfo.hasOrd) then
-        throw { file := file, span := rd.span, message := s!"linear record `{rinfo.displayName}` cannot derive `Eq` or `Ord`" }
+      if rinfo.isLinear && (rinfo.hasEq || rinfo.hasOrd || rinfo.hasHash) then
+        throw { file := file, span := rd.span, message := s!"linear record `{rinfo.displayName}` cannot derive `Eq`, `Ord`, or `Hash`" }
       if !rinfo.isLinear then
         for (_, fty) in rinfo.fields do
           if classifyOwnership tenv [] [] fty == .linear then
@@ -3803,10 +3932,11 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         for (_, fty) in rinfo.fields do
           let _ <- liftErr (checkTypeSatisfiesEq tenv rd.span [] true fty)
       if rinfo.hasOrd then
-        if !rinfo.typeParams.isEmpty then
-          throw { file := file, span := rd.span, message := s!"`deriving (Ord)` on generic record `{rinfo.displayName}` is not supported without type classes" }
         for (_, fty) in rinfo.fields do
-          liftErr (checkTypeSupportsOrd tenv rd.span fty)
+          let _ <- liftErr (checkTypeSatisfiesOrd tenv rd.span [] true fty)
+      if rinfo.hasHash then
+        for (_, fty) in rinfo.fields do
+          let _ <- liftErr (checkTypeSatisfiesHash tenv rd.span [] true fty)
 
   -- 6. Validate orphan signatures & module exports.
   for s in sigs do
@@ -3843,8 +3973,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     localTopEnv := localTopEnv ++ [(fd.name, canon, sc)]
     checkedForeigns := checkedForeigns ++ [{ name := canon, cSymbol := fd.cSymbol, paramTys := pTys, retTy := rTy, span := fd.span }]
 
-  -- `(decl, canon, qVars, linVars, declEqVars, tvMap, paramTys, retTy, hasSig)`
-  let mut signedPlan : List (FnDecl × String × List Nat × List Nat × List Nat × List (String × Nat) × List InferTy × InferTy) := []
+  -- `(decl, canon, qVars, linVars, declEqVars, declOrdVars, declHashVars, tvMap, paramTys, retTy)`
+  let mut signedPlan : List (FnDecl × String × List Nat × List Nat × List Nat × List Nat × List Nat × List (String × Nat) × List InferTy × InferTy) := []
   let mut unannotPlan : List (FnDecl × String × List InferTy × InferTy) := []
   for f in fns do
     let sig? := sigs.find? (fun s => s.name == f.name)
@@ -3861,7 +3991,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         tvMap := tvMap ++ [(tvn, vid)]
         qVars := qVars ++ [vid]
         if isLin then linVars := linVars ++ [vid]
-      -- Validate explicit `Eq` constraints on written signature (SPEC.md Section 3).
+      -- Validate explicit `Eq`, `Ord`, `Hash` constraints on written signature (SPEC.md Section 3).
       let mut declEqVars : List Nat := []
       for eqTv in sig.eqConstraints do
         match tvMap.find? (fun (n, _) => n == eqTv) with
@@ -3872,6 +4002,26 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
             throw { file := file, span := sig.span, message := s!"type variable `{eqTv}` cannot combine `Eq` and `linear` in `{f.name}` (linear types do not satisfy `Eq`)" }
           if !declEqVars.contains vid then
             declEqVars := declEqVars ++ [vid]
+      let mut declOrdVars : List Nat := []
+      for ordTv in sig.ordConstraints do
+        match tvMap.find? (fun (n, _) => n == ordTv) with
+        | none =>
+          throw { file := file, span := sig.span, message := s!"unused `Ord` constraint on `{ordTv}` (type variable does not appear in signature of `{f.name}`)" }
+        | some (_, vid) =>
+          if linVars.contains vid then
+            throw { file := file, span := sig.span, message := s!"type variable `{ordTv}` cannot combine `Ord` and `linear` in `{f.name}` (linear types do not satisfy `Ord`)" }
+          if !declOrdVars.contains vid then
+            declOrdVars := declOrdVars ++ [vid]
+      let mut declHashVars : List Nat := []
+      for hashTv in sig.hashConstraints do
+        match tvMap.find? (fun (n, _) => n == hashTv) with
+        | none =>
+          throw { file := file, span := sig.span, message := s!"unused `Hash` constraint on `{hashTv}` (type variable does not appear in signature of `{f.name}`)" }
+        | some (_, vid) =>
+          if linVars.contains vid then
+            throw { file := file, span := sig.span, message := s!"type variable `{hashTv}` cannot combine `Hash` and `linear` in `{f.name}` (linear types do not satisfy `Hash`)" }
+          if !declHashVars.contains vid then
+            declHashVars := declHashVars ++ [vid]
       let fullTy <- liftErr (parseTyExprToInfer tenv typeLookup tvMap none none sig.ty true)
       let (sigParams, sigRet) :=
         match fullTy with
@@ -3883,8 +4033,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       if !m.layer.allowsLinearIoAndPartial && hasIoCapType tenv [] fullTy then
         throw { file := file, span := sig.span, message := s!"linear IO types (`Console`/`File`) are only permitted in `shell` modules (found in `{m.layer.name}` module `{m.name}`)" }
       let schemeTy := if sigParams.isEmpty then sigRet else InferTy.fn sigParams sigRet
-      signedPlan := signedPlan ++ [(f, canon, qVars, linVars, declEqVars, tvMap, sigParams, sigRet)]
-      localTopEnv := localTopEnv ++ [(f.name, canon, { quantVars := qVars, linearVars := linVars, eqVars := declEqVars, ty := schemeTy })]
+      signedPlan := signedPlan ++ [(f, canon, qVars, linVars, declEqVars, declOrdVars, declHashVars, tvMap, sigParams, sigRet)]
+      localTopEnv := localTopEnv ++ [(f.name, canon, { quantVars := qVars, linearVars := linVars, eqVars := declEqVars, ordVars := declOrdVars, hashVars := declHashVars, ty := schemeTy })]
     | none =>
       let (pTys, st1) := freshTyVars f.params.length st
       let (rTy, st2) := freshTyVar st1
@@ -3964,6 +4114,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     let sccItems := sccNames.filterMap fun nm =>
       unannotPlan.find? (fun (f, _, _, _) => f.name == nm)
     let eqStart := st.eqChecks.length
+    let ordStart := st.ordChecks.length
+    let hashStart := st.hashChecks.length
     let affStart := st.affineChecks.length
     let mut rawSccFns : List (FnDecl × String × List (TPat × InferTy) × InferTy × Option TExpr × TExpr) := []
     for (f, canon, paramTys, retTy) in sccItems do
@@ -3996,8 +4148,10 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       liftErr (checkUnused paramLocals st)
       rawSccFns := rawSccFns ++ [(f, canon, typedParams, retTy, tdecreases, tbody)]
 
-    -- Compute SCC `Eq` requirements & `Affine` constraints collected during this SCC.
+    -- Compute SCC `Eq` / `Ord` / `Hash` requirements & `Affine` constraints collected during this SCC.
     let sccEqs := st.eqChecks.take (st.eqChecks.length - eqStart)
+    let sccOrds := st.ordChecks.take (st.ordChecks.length - ordStart)
+    let sccHashes := st.hashChecks.take (st.hashChecks.length - hashStart)
     let sccAffs := st.affineChecks.take (st.affineChecks.length - affStart)
     let mut sccReqEqVars : List Nat := []
     for eqc in sccEqs do
@@ -4005,7 +4159,22 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       for v in vs do
         if !sccReqEqVars.contains v then
           sccReqEqVars := sccReqEqVars ++ [v]
+    let mut sccReqOrdVars : List Nat := []
+    for ordc in sccOrds do
+      let vs <- liftErr (checkTypeSatisfiesOrd tenv ordc.span st.subst true ordc.ty)
+      for v in vs do
+        if !sccReqOrdVars.contains v then
+          sccReqOrdVars := sccReqOrdVars ++ [v]
+    let mut sccReqHashVars : List Nat := []
+    for hashc in sccHashes do
+      let vs <- liftErr (checkTypeSatisfiesHash tenv hashc.span st.subst true hashc.ty)
+      for v in vs do
+        if !sccReqHashVars.contains v then
+          sccReqHashVars := sccReqHashVars ++ [v]
     let mut sccForcedAffineVars : List Nat := sccReqEqVars
+    for v in sccReqOrdVars ++ sccReqHashVars do
+      if !sccForcedAffineVars.contains v then
+        sccForcedAffineVars := sccForcedAffineVars ++ [v]
     for affc in sccAffs do
       let vs := collectFreeTyVars 64 st.subst affc.ty []
       for v in vs do
@@ -4046,12 +4215,14 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       let qvFromParams := normParams.foldl (fun acc (_, pt) => collectFreeTyVars 64 st.subst pt acc) []
       let qVars := collectFreeTyVars 64 st.subst normRetTy qvFromParams
       let eqVars := qVars.filter (sccReqEqVars.contains ·)
+      let ordVars := qVars.filter (sccReqOrdVars.contains ·)
+      let hashVars := qVars.filter (sccReqHashVars.contains ·)
       let normParamTys := normParams.map Prod.snd
       let schemeTy := if normParamTys.isEmpty then normRetTy else InferTy.fn normParamTys normRetTy
       sccTopRefMap := sccTopRefMap ++ [(canon, qVars.map InferTy.tVar, schemeTy)]
       prelimSccFns := prelimSccFns ++ [{
         name := canon, displayName := f.name, isPartial := f.isPartial
-        quantVars := qVars, linearVars := [], eqVars := eqVars
+        quantVars := qVars, linearVars := [], eqVars := eqVars, ordVars := ordVars, hashVars := hashVars
         params := normParams, retTy := normRetTy, decreases := tdecreases, body := tbody, span := f.span
       }]
 
@@ -4085,15 +4256,17 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       let schemeTy := if paramTysF.isEmpty then finalTf.retTy else InferTy.fn paramTysF finalTf.retTy
       let finalScheme : Scheme :=
         { quantVars := finalTf.quantVars, linearVars := finalTf.linearVars
-        , eqVars := finalTf.eqVars, ty := schemeTy }
+        , eqVars := finalTf.eqVars, ordVars := finalTf.ordVars, hashVars := finalTf.hashVars, ty := schemeTy }
       topEnv := topEnv.map fun (surf, cn, sc) =>
         if cn == finalTf.name then (surf, cn, finalScheme) else (surf, cn, sc)
       checkedFnsUnordered := checkedFnsUnordered ++ [finalTf]
 
   -- 8b. Typecheck functions with explicit written signatures (strict contract: zero hidden constraints!).
-  for (f, canon, qVars, linVars, declEqVars, tvMap, paramTys, retTy) in signedPlan do
+  for (f, canon, qVars, linVars, declEqVars, declOrdVars, declHashVars, tvMap, paramTys, retTy) in signedPlan do
     st := { st with rigidVars := qVars, linearRigidVars := linVars }
     let eqStart := st.eqChecks.length
+    let ordStart := st.ordChecks.length
+    let hashStart := st.hashChecks.length
     let mut paramLocals : List LocalBinding := []
     let mut typedParams : List (TPat × InferTy) := []
     for (pat, pty) in f.params.zip paramTys do
@@ -4121,7 +4294,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     st := { st with subst := s', rigidVars := [], linearRigidVars := [] }
     liftErr (checkUnused paramLocals st)
 
-    -- Strict written-signature `Eq` check: reject any rigid type variable needing `Eq` that was not declared!
+    -- Strict written-signature `Eq` / `Ord` / `Hash` checks: reject any undeclared rigid constraint!
     let fnEqs := st.eqChecks.take (st.eqChecks.length - eqStart)
     for eqc in fnEqs do
       let vs <- liftErr (checkTypeSatisfiesEq tenv eqc.span st.subst true eqc.ty)
@@ -4133,10 +4306,32 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
             | none => s!"?t{v}"
           throw { file := file, span := eqc.span
                 , message := s!"type variable `{tvName}` requires `Eq` in `{f.name}` (add `Eq {tvName} =>` to its signature)" }
+    let fnOrds := st.ordChecks.take (st.ordChecks.length - ordStart)
+    for ordc in fnOrds do
+      let vs <- liftErr (checkTypeSatisfiesOrd tenv ordc.span st.subst true ordc.ty)
+      for v in vs do
+        if qVars.contains v && !declOrdVars.contains v then
+          let tvName :=
+            match tvMap.find? (fun (_, id) => id == v) with
+            | some (n, _) => n
+            | none => s!"?t{v}"
+          throw { file := file, span := ordc.span
+                , message := s!"type variable `{tvName}` requires `Ord` in `{f.name}` (add `Ord {tvName} =>` to its signature)" }
+    let fnHashes := st.hashChecks.take (st.hashChecks.length - hashStart)
+    for hashc in fnHashes do
+      let vs <- liftErr (checkTypeSatisfiesHash tenv hashc.span st.subst true hashc.ty)
+      for v in vs do
+        if qVars.contains v && !declHashVars.contains v then
+          let tvName :=
+            match tvMap.find? (fun (_, id) => id == v) with
+            | some (n, _) => n
+            | none => s!"?t{v}"
+          throw { file := file, span := hashc.span
+                , message := s!"type variable `{tvName}` requires `Hash` in `{f.name}` (add `Hash {tvName} =>` to its signature)" }
 
     checkedFnsUnordered := checkedFnsUnordered ++ [{
       name := canon, displayName := f.name, isPartial := f.isPartial
-      quantVars := qVars, linearVars := linVars, eqVars := declEqVars
+      quantVars := qVars, linearVars := linVars, eqVars := declEqVars, ordVars := declOrdVars, hashVars := declHashVars
       params := typedParams, retTy := retTy, decreases := tdecreases, body := tbody, span := f.span
     }]
 
@@ -4208,7 +4403,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       if !st.usedExposed.contains (imp.moduleName, ex.name) then
         throw { file := file, span := ex.span, message := s!"unused exposed import `{ex.name}` from `{imp.moduleName}`" }
 
-  -- 11. Validate all `Eq` constraints & `Affine` kind constraints!
+  -- 11. Validate all `Eq` / `Ord` / `Hash` constraints & `Affine` kind constraints!
   let allQuantVars := checkedFns.foldl (fun acc f => acc ++ f.quantVars) []
   let allLinVars := checkedFns.foldl (fun acc f => acc ++ f.linearVars) []
   for eqc in st.eqChecks do
@@ -4216,6 +4411,16 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     for rv in reqVars do
       if !allQuantVars.contains rv then
         throw { file := file, span := eqc.span, message := s!"ambiguous operand type `?t{rv}` for `==` / `!=`" }
+  for ordc in st.ordChecks do
+    let reqVars <- liftErr (checkTypeSatisfiesOrd tenv ordc.span st.subst true ordc.ty)
+    for rv in reqVars do
+      if !allQuantVars.contains rv then
+        throw { file := file, span := ordc.span, message := s!"ambiguous operand type `?t{rv}` for `Ord.compare`" }
+  for hashc in st.hashChecks do
+    let reqVars <- liftErr (checkTypeSatisfiesHash tenv hashc.span st.subst true hashc.ty)
+    for rv in reqVars do
+      if !allQuantVars.contains rv then
+        throw { file := file, span := hashc.span, message := s!"ambiguous operand type `?t{rv}` for `Hash.hash`" }
   for affc in st.affineChecks do
     let resolved := applySubst st.subst affc.ty
     if classifyOwnership tenv allLinVars st.subst resolved == .linear then

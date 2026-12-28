@@ -1287,10 +1287,26 @@ private def parseDerivingItems (fuel : Nat) (st : PState) (acc : List DerivingIt
         match expectTok .rParen st1 with
         | .error e => .error e
         | .ok (_, st2) => .ok ((.ord :: acc).reverse, st2)
+    | .upperIdent "Hash" =>
+      let st1 := { st with pos := st.pos + 1 }
+      if st1.peek.kind == TokKind.comma then
+        parseDerivingItems fuel' { st1 with pos := st1.pos + 1 } (.hash :: acc)
+      else
+        match expectTok .rParen st1 with
+        | .error e => .error e
+        | .ok (_, st2) => .ok ((.hash :: acc).reverse, st2)
+    | .upperIdent "Debug" =>
+      let st1 := { st with pos := st.pos + 1 }
+      if st1.peek.kind == TokKind.comma then
+        parseDerivingItems fuel' { st1 with pos := st1.pos + 1 } (.debug :: acc)
+      else
+        match expectTok .rParen st1 with
+        | .error e => .error e
+        | .ok (_, st2) => .ok ((.debug :: acc).reverse, st2)
     | .upperIdent other =>
-      .error { span := st.peek.span, message := s!"unknown deriving target `{other}` (supported: `Eq`, `Ord`)" }
+      .error { span := st.peek.span, message := s!"unknown deriving target `{other}` (supported: `Eq`, `Ord`, `Hash`, `Debug`)" }
     | _ =>
-      .error { span := st.peek.span, message := s!"expected `Eq` or `Ord` in `deriving (...)`, got {st.peek.kind.describe}" }
+      .error { span := st.peek.span, message := s!"expected `Eq`, `Ord`, `Hash`, or `Debug` in `deriving (...)`, got {st.peek.kind.describe}" }
 
 private def parseOptionalDeriving (fuel : Nat) (st : PState) : PResult (List DerivingItem) :=
   if st.peek.kind == TokKind.kwDeriving then
@@ -1458,71 +1474,97 @@ private def findMatchingRParen (fuel : Nat) (st : PState) (delta depth : Nat) : 
       else findMatchingRParen fuel' st (delta + 1) (depth - 1)
     | _ => findMatchingRParen fuel' st (delta + 1) depth
 
-private def parseParenEqConstraints (fuel : Nat) (st : PState) (acc : List String) : PResult (List String) :=
+private structure ParsedConstraints where
+  eqs : List String := []
+  ords : List String := []
+  hashes : List String := []
+
+private def isBuiltinConstraintName (cname : String) : Bool :=
+  cname == "Eq" || cname == "Ord" || cname == "Hash"
+
+private def addParsedConstraint (sp : Span) (cname tv : String) (acc : ParsedConstraints) :
+    Except ParseError ParsedConstraints :=
+  match cname with
+  | "Eq" =>
+    if acc.eqs.contains tv then .error { span := sp, message := s!"duplicate `Eq {tv}` constraint in signature" }
+    else .ok { acc with eqs := tv :: acc.eqs }
+  | "Ord" =>
+    if acc.ords.contains tv then .error { span := sp, message := s!"duplicate `Ord {tv}` constraint in signature" }
+    else .ok { acc with ords := tv :: acc.ords }
+  | "Hash" =>
+    if acc.hashes.contains tv then .error { span := sp, message := s!"duplicate `Hash {tv}` constraint in signature" }
+    else .ok { acc with hashes := tv :: acc.hashes }
+  | other =>
+    .error { span := sp, message := s!"unknown type constraint `{other}` (Xylem has no user-defined type classes; only built-in `Eq`, `Ord`, and `Hash` are supported)" }
+
+private def parseParenConstraints (fuel : Nat) (st : PState) (acc : ParsedConstraints) :
+    PResult ParsedConstraints :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>
     let tok := st.peek
     match tok.kind with
     | .upperIdent cname =>
-      if cname != "Eq" then
-        .error { span := tok.span, message := s!"unknown type constraint `{cname}` (Xylem has no user-defined type classes; only built-in `Eq` is supported)" }
+      if !isBuiltinConstraintName cname then
+        .error { span := tok.span, message := s!"unknown type constraint `{cname}` (Xylem has no user-defined type classes; only built-in `Eq`, `Ord`, and `Hash` are supported)" }
       else
         let st1 := { st with pos := st.pos + 1 }
         match st1.peek.kind with
         | .lowerIdent tv =>
-          if acc.contains tv then
-            .error { span := st1.peek.span, message := s!"duplicate `Eq {tv}` constraint in signature" }
-          else
+          match addParsedConstraint st1.peek.span cname tv acc with
+          | .error e => .error e
+          | .ok acc' =>
             let st2 := { st1 with pos := st1.pos + 1 }
-            let acc' := tv :: acc
             if st2.peek.kind == TokKind.comma then
-              parseParenEqConstraints fuel' { st2 with pos := st2.pos + 1 } acc'
+              parseParenConstraints fuel' { st2 with pos := st2.pos + 1 } acc'
             else if st2.peek.kind == TokKind.rParen then
               let st3 := { st2 with pos := st2.pos + 1 }
               match expectTok .fatArrow st3 with
               | .error e => .error e
-              | .ok (_, st4) => .ok (acc'.reverse, st4)
+              | .ok (_, st4) =>
+                .ok ({ eqs := acc'.eqs.reverse, ords := acc'.ords.reverse, hashes := acc'.hashes.reverse }, st4)
             else
-              .error { span := st2.peek.span, message := s!"expected `,` or `)` in `Eq` constraint list, got {st2.peek.kind.describe}" }
+              .error { span := st2.peek.span, message := s!"expected `,` or `)` in constraint list, got {st2.peek.kind.describe}" }
         | _ =>
-          .error { span := st1.peek.span, message := s!"expected type variable after `Eq` constraint, got {st1.peek.kind.describe}" }
+          .error { span := st1.peek.span, message := s!"expected type variable after `{cname}` constraint, got {st1.peek.kind.describe}" }
     | .rParen =>
-      if acc.isEmpty then
+      if acc.eqs.isEmpty && acc.ords.isEmpty && acc.hashes.isEmpty then
         .error { span := tok.span, message := "empty constraint list before `=>`" }
       else
-        .error { span := tok.span, message := "trailing comma in `Eq` constraint list" }
+        .error { span := tok.span, message := "trailing comma in constraint list" }
     | _ =>
-      .error { span := tok.span, message := s!"expected `Eq <typeVar>` constraint, got {tok.kind.describe}" }
+      .error { span := tok.span, message := s!"expected `Eq`, `Ord`, or `Hash` constraint, got {tok.kind.describe}" }
 
-private def parseSigConstraints (fuel : Nat) (st : PState) : PResult (List String) :=
+private def parseSigConstraints (fuel : Nat) (st : PState) : PResult ParsedConstraints :=
   let tok := st.peek
   match tok.kind with
   | .upperIdent cname =>
     let t1 := st.peekAt 1
     let t2 := st.peekAt 2
     if t2.kind == TokKind.fatArrow then
-      if cname != "Eq" then
-        .error { span := tok.span, message := s!"unknown type constraint `{cname}` (Xylem has no user-defined type classes; only built-in `Eq` is supported)" }
+      if !isBuiltinConstraintName cname then
+        .error { span := tok.span, message := s!"unknown type constraint `{cname}` (Xylem has no user-defined type classes; only built-in `Eq`, `Ord`, and `Hash` are supported)" }
       else
         match t1.kind with
         | .lowerIdent tv =>
-          .ok ([tv], { st with pos := st.pos + 3 })
+          match addParsedConstraint t1.span cname tv {} with
+          | .error e => .error e
+          | .ok cs => .ok (cs, { st with pos := st.pos + 3 })
         | _ =>
-          .error { span := t1.span, message := s!"expected type variable after `Eq` constraint, got {t1.kind.describe}" }
-    else if cname == "Eq" && t1.kind == TokKind.fatArrow then
-      .error { span := t1.span, message := "expected type variable after `Eq` constraint" }
+          .error { span := t1.span, message := s!"expected type variable after `{cname}` constraint, got {t1.kind.describe}" }
+    else if isBuiltinConstraintName cname && t1.kind == TokKind.fatArrow then
+      .error { span := t1.span, message := s!"expected type variable after `{cname}` constraint" }
     else
-      .ok ([], st)
+      .ok ({}, st)
   | .lParen =>
     match findMatchingRParen fuel st 1 1 with
     | some endDelta =>
       if (st.peekAt (endDelta + 1)).kind == TokKind.fatArrow then
-        parseParenEqConstraints fuel { st with pos := st.pos + 1 } []
+        parseParenConstraints fuel { st with pos := st.pos + 1 } {}
       else
-        .ok ([], st)
-    | none => .ok ([], st)
-  | _ => .ok ([], st)
+        .ok ({}, st)
+    | none => .ok ({}, st)
+  | _ => .ok ({}, st)
 
 private def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
   let tok := st.peek
@@ -1577,14 +1619,14 @@ private def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
       let st2 := { st1 with pos := st1.pos + 1 }
       match parseSigConstraints fuel st2 with
       | .error e => .error e
-      | .ok (eqCs, st2b) =>
+      | .ok (cs, st2b) =>
         match parseTyExpr fuel st2b with
         | .error e => .error e
         | .ok (ty, st3) =>
           if st3.peek.kind == TokKind.fatArrow then
-            .error { span := st3.peek.span, message := "unexpected `=>` in type signature (only top-level `Eq a => ...` or `(Eq a, Eq b) => ...` constraints are supported)" }
+            .error { span := st3.peek.span, message := "unexpected `=>` in type signature (only top-level `Eq`/`Ord`/`Hash` constraints are supported)" }
           else
-            .ok (.sig { name := name, eqConstraints := eqCs, ty := ty, span := Span.merge tok.span ty.span }, st3)
+            .ok (.sig { name := name, eqConstraints := cs.eqs, ordConstraints := cs.ords, hashConstraints := cs.hashes, ty := ty, span := Span.merge tok.span ty.span }, st3)
     else
       match parseParamsAndDecreases fuel st1 [] with
       | .error e => .error e

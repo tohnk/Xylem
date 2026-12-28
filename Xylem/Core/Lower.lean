@@ -105,6 +105,8 @@ structure MonoState where
   cyclicTypes : List String := []
   doneEqs : List String
   doneCmps : List String
+  doneHashes : List String := []
+  doneDebugs : List String := []
 
 def freshName (pfx : String) (st : MonoState) : String × MonoState :=
   (s!"{pfx}_{st.nextTemp}", { st with nextTemp := st.nextTemp + 1 })
@@ -740,8 +742,10 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       return (wL (wR (.binary .stringCompare bL bR ordTy)), st2)
     | .strSlice =>
       return (.binary .strSliceCompare lhs rhs ordTy, st0)
+    | .arenaId _ => return (.binary .arenaIdCompare lhs rhs ordTy, st0)
     | .slotId _ => return (.binary .slotIdCompare lhs rhs ordTy, st0)
     | .compactSlotId _ => return (.binary .compactSlotIdCompare lhs rhs ordTy, st0)
+    | .gcId _ => return (.binary .gcIdCompare lhs rhs ordTy, st0)
     | .box elemTy =>
       let ((bL, wL), st1) := ensureBorrowed lhs st0
       let ((bR, wR), st2) := ensureBorrowed rhs st1
@@ -751,8 +755,119 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       let (cmpInner, st5) <- synthesizeCompareExpr fuel' pctx sp elemTy (.var va innerRefTy) (.var vb innerRefTy) st4
       return (wL (wR (.letVal va innerRefTy (.unary .boxGet bL innerRefTy)
         (.letVal vb innerRefTy (.unary .boxGet bR innerRefTy) cmpInner))), st5)
-    | .console | .file | .scope | .array _ | .slice _
-    | .arena _ | .arenaId _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+    | .array elemTy =>
+      let cmpFnName := s!"__cmp_{mangleTy ty}"
+      let loopFnName := s!"__cmp_loop_{mangleTy ty}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st0
+      if !curSt.doneCmps.contains cmpFnName then
+        curSt := { curSt with doneCmps := cmpFnName :: curSt.doneCmps }
+        let pA := "a_cmp"
+        let pB := "b_cmp"
+        let aAtom := Atom.var pA refTy
+        let bAtom := Atom.var pB refTy
+        let elemRefTy := Ty.borrow elemTy
+        let pIdx := "idx_cmp"
+        let pMin := "min_cmp"
+        let pLa := "la_cmp"
+        let pLb := "lb_cmp"
+        let (doneV, s1) := freshName "_cdone" curSt
+        let (ea, s2) := freshName "_cea" s1
+        let (eb, s3) := freshName "_ceb" s2
+        let (cr, s4) := freshName "_ccr" s3
+        let (ct, s5) := freshName "_cct" s4
+        let (nextI, s6) := freshName "_cni" s5
+        let (cmpElem, s7) <- synthesizeCompareExpr fuel' pctx sp elemTy (.var ea elemRefTy) (.var eb elemRefTy) s6
+        let loopBody : CoreExpr :=
+          .letVal doneV .bool (.binary .ge (.var pIdx .int) (.var pMin .int) .bool)
+            (.caseBool (.var doneV .bool)
+              (.binary .intCompare (.var pLa .int) (.var pLb .int) ordTy)
+              (.letVal ea elemRefTy (.binary .arrayGet aAtom (.var pIdx .int) elemRefTy)
+                (.letVal eb elemRefTy (.binary .arrayGet bAtom (.var pIdx .int) elemRefTy)
+                  (.letVal cr ordTy cmpElem
+                    (.letVal ct .int (.ctorTag (.var cr ordTy) "Ordering")
+                      (.caseInt (.var ct .int)
+                        [(1, .letVal nextI .int (.binary .add (.var pIdx .int) (.intLit 1) .int)
+                               (.callDirect loopFnName [aAtom, bAtom, .var nextI .int, .var pMin .int, .var pLa .int, .var pLb .int] ordTy))]
+                        (.atom (.var cr ordTy)) ordTy)))))
+              ordTy)
+        let loopFn : CoreFn :=
+          { name := loopFnName
+          , params := [(pA, refTy), (pB, refTy), (pIdx, .int), (pMin, .int), (pLa, .int), (pLb, .int)]
+          , retTy := ordTy, body := loopBody, isCompilerGenerated := true }
+        let (la, s8) := freshName "_cla" s7
+        let (lb, s9) := freshName "_clb" s8
+        let (ltL, s10) := freshName "_clt" s9
+        let (minL, s11) := freshName "_cmin" s10
+        let mainBody : CoreExpr :=
+          .letVal la .int (.unary .arrayLength aAtom .int)
+            (.letVal lb .int (.unary .arrayLength bAtom .int)
+              (.letVal ltL .bool (.binary .lt (.var la .int) (.var lb .int) .bool)
+                (.letVal minL .int (.caseBool (.var ltL .bool) (.atom (.var la .int)) (.atom (.var lb .int)) .int)
+                  (.callDirect loopFnName [aAtom, bAtom, .intLit 0, .var minL .int, .var la .int, .var lb .int] ordTy))))
+        let cmpFn : CoreFn :=
+          { name := cmpFnName, params := [(pA, refTy), (pB, refTy)]
+          , retTy := ordTy, body := mainBody, isCompilerGenerated := true }
+        curSt := { s11 with functions := s11.functions ++ [loopFn, cmpFn] }
+      let ((bL, wL), st1) := ensureBorrowed lhs curSt
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      return (wL (wR (.callDirect cmpFnName [bL, bR] ordTy)), st2)
+    | .slice elemTy =>
+      let cmpFnName := s!"__cmp_{mangleTy ty}"
+      let loopFnName := s!"__cmp_loop_{mangleTy ty}"
+      let mut curSt := st0
+      if !curSt.doneCmps.contains cmpFnName then
+        curSt := { curSt with doneCmps := cmpFnName :: curSt.doneCmps }
+        let pA := "a_cmp"
+        let pB := "b_cmp"
+        let aAtom := Atom.var pA ty
+        let bAtom := Atom.var pB ty
+        let elemRefTy := Ty.borrow elemTy
+        let pIdx := "idx_cmp"
+        let pMin := "min_cmp"
+        let pLa := "la_cmp"
+        let pLb := "lb_cmp"
+        let (doneV, s1) := freshName "_cdone" curSt
+        let (ea, s2) := freshName "_cea" s1
+        let (eb, s3) := freshName "_ceb" s2
+        let (cr, s4) := freshName "_ccr" s3
+        let (ct, s5) := freshName "_cct" s4
+        let (nextI, s6) := freshName "_cni" s5
+        let (cmpElem, s7) <- synthesizeCompareExpr fuel' pctx sp elemTy (.var ea elemRefTy) (.var eb elemRefTy) s6
+        let loopBody : CoreExpr :=
+          .letVal doneV .bool (.binary .ge (.var pIdx .int) (.var pMin .int) .bool)
+            (.caseBool (.var doneV .bool)
+              (.binary .intCompare (.var pLa .int) (.var pLb .int) ordTy)
+              (.letVal ea elemRefTy (.binary .sliceGet aAtom (.var pIdx .int) elemRefTy)
+                (.letVal eb elemRefTy (.binary .sliceGet bAtom (.var pIdx .int) elemRefTy)
+                  (.letVal cr ordTy cmpElem
+                    (.letVal ct .int (.ctorTag (.var cr ordTy) "Ordering")
+                      (.caseInt (.var ct .int)
+                        [(1, .letVal nextI .int (.binary .add (.var pIdx .int) (.intLit 1) .int)
+                               (.callDirect loopFnName [aAtom, bAtom, .var nextI .int, .var pMin .int, .var pLa .int, .var pLb .int] ordTy))]
+                        (.atom (.var cr ordTy)) ordTy)))))
+              ordTy)
+        let loopFn : CoreFn :=
+          { name := loopFnName
+          , params := [(pA, ty), (pB, ty), (pIdx, .int), (pMin, .int), (pLa, .int), (pLb, .int)]
+          , retTy := ordTy, body := loopBody, isCompilerGenerated := true }
+        let (la, s8) := freshName "_cla" s7
+        let (lb, s9) := freshName "_clb" s8
+        let (ltL, s10) := freshName "_clt" s9
+        let (minL, s11) := freshName "_cmin" s10
+        let mainBody : CoreExpr :=
+          .letVal la .int (.unary .sliceLen aAtom .int)
+            (.letVal lb .int (.unary .sliceLen bAtom .int)
+              (.letVal ltL .bool (.binary .lt (.var la .int) (.var lb .int) .bool)
+                (.letVal minL .int (.caseBool (.var ltL .bool) (.atom (.var la .int)) (.atom (.var lb .int)) .int)
+                  (.callDirect loopFnName [aAtom, bAtom, .intLit 0, .var minL .int, .var la .int, .var lb .int] ordTy))))
+        let cmpFn : CoreFn :=
+          { name := cmpFnName, params := [(pA, ty), (pB, ty)]
+          , retTy := ordTy, body := mainBody, isCompilerGenerated := true }
+        curSt := { s11 with functions := s11.functions ++ [loopFn, cmpFn] }
+      return (.callDirect cmpFnName [lhs, rhs] ordTy, curSt)
+    | .console | .file | .scope
+    | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _
     | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
     | .fn _ _ =>
       throw { span := sp, message := s!"cannot compare `{ty.render}` values with `Ord`" }
@@ -902,6 +1017,531 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       let ((bL, wL), st1) := ensureBorrowed lhs curSt
       let ((bR, wR), st2) := ensureBorrowed rhs st1
       return (wL (wR (.callDirect cmpFnName [bL, bR] ordTy)), st2)
+
+/-- FNV-1a 64-bit offset basis (`0xcbf29ce484222325`) used across `synthesizeHashExpr`. -/
+private def fnvOffsetU64 : Nat := 14695981039346656037
+
+/-- Synthesize a deterministic Core IR `Hash.hash` expression returning `UInt64`. -/
+private def synthesizeHashExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
+    (ty : Ty) (arg : Atom) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
+  match fuel with
+  | 0 => throw { span := sp, message := "Hash synthesis depth exceeded" }
+  | fuel' + 1 =>
+    match ty with
+    | .borrow inner => synthesizeHashExpr fuel' pctx sp inner arg st
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+    | .vec2 | .vec3 | .vec4 | .bool | .char | .unit
+    | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ =>
+      return (.unary .hashScalar arg .uint64, st)
+    | .string =>
+      let ((bA, wA), st1) := ensureBorrowed arg st
+      return (wA (.unary .hashString bA .uint64), st1)
+    | .strSlice =>
+      return (.unary .hashStrSlice arg .uint64, st)
+    | .box elemTy =>
+      let ((bA, wA), st1) := ensureBorrowed arg st
+      let innerRefTy := Ty.borrow elemTy
+      let (va, st2) := freshName "_hbx" st1
+      let (hInner, st3) <- synthesizeHashExpr fuel' pctx sp elemTy (.var va innerRefTy) st2
+      return (wA (.letVal va innerRefTy (.unary .boxGet bA innerRefTy) hInner), st3)
+    | .array elemTy =>
+      let hFnName := s!"__hash_{mangleTy ty}"
+      let loopFnName := s!"__hash_loop_{mangleTy ty}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st
+      if !curSt.doneHashes.contains hFnName then
+        curSt := { curSt with doneHashes := hFnName :: curSt.doneHashes }
+        let pA := "a_h"
+        let aAtom := Atom.var pA refTy
+        let elemRefTy := Ty.borrow elemTy
+        let pIdx := "idx_h"
+        let pLen := "len_h"
+        let pAcc := "acc_h"
+        let (doneV, s1) := freshName "_hd" curSt
+        let (ea, s2) := freshName "_hea" s1
+        let (eh, s3) := freshName "_heh" s2
+        let (accN, s4) := freshName "_hac" s3
+        let (nextI, s5) := freshName "_hni" s4
+        let (hashElem, s6) <- synthesizeHashExpr fuel' pctx sp elemTy (.var ea elemRefTy) s5
+        let loopBody : CoreExpr :=
+          .letVal doneV .bool (.binary .ge (.var pIdx .int) (.var pLen .int) .bool)
+            (.caseBool (.var doneV .bool)
+              (.atom (.var pAcc .uint64))
+              (.letVal ea elemRefTy (.binary .arrayGet aAtom (.var pIdx .int) elemRefTy)
+                (.letVal eh .uint64 hashElem
+                  (.letVal accN .uint64 (.binary .hashCombine (.var pAcc .uint64) (.var eh .uint64) .uint64)
+                    (.letVal nextI .int (.binary .add (.var pIdx .int) (.intLit 1) .int)
+                      (.callDirect loopFnName [aAtom, .var nextI .int, .var pLen .int, .var accN .uint64] .uint64)))))
+              .uint64)
+        let loopFn : CoreFn :=
+          { name := loopFnName
+          , params := [(pA, refTy), (pIdx, .int), (pLen, .int), (pAcc, .uint64)]
+          , retTy := .uint64, body := loopBody, isCompilerGenerated := true }
+        let (la, s7) := freshName "_hla" s6
+        let (lu, s8) := freshName "_hlu" s7
+        let (seed, s9) := freshName "_hsd" s8
+        let mainBody : CoreExpr :=
+          .letVal la .int (.unary .arrayLength aAtom .int)
+            (.letVal lu .uint64 (.unary .uint64WrapFromInt (.var la .int) .uint64)
+              (.letVal seed .uint64 (.binary .hashCombine (.uint64Lit fnvOffsetU64) (.var lu .uint64) .uint64)
+                (.callDirect loopFnName [aAtom, .intLit 0, .var la .int, .var seed .uint64] .uint64)))
+        let hFn : CoreFn :=
+          { name := hFnName, params := [(pA, refTy)], retTy := .uint64, body := mainBody, isCompilerGenerated := true }
+        curSt := { s9 with functions := s9.functions ++ [loopFn, hFn] }
+      let ((bA, wA), st1) := ensureBorrowed arg curSt
+      return (wA (.callDirect hFnName [bA] .uint64), st1)
+    | .slice elemTy =>
+      let hFnName := s!"__hash_{mangleTy ty}"
+      let loopFnName := s!"__hash_loop_{mangleTy ty}"
+      let mut curSt := st
+      if !curSt.doneHashes.contains hFnName then
+        curSt := { curSt with doneHashes := hFnName :: curSt.doneHashes }
+        let pA := "a_h"
+        let aAtom := Atom.var pA ty
+        let elemRefTy := Ty.borrow elemTy
+        let pIdx := "idx_h"
+        let pLen := "len_h"
+        let pAcc := "acc_h"
+        let (doneV, s1) := freshName "_hd" curSt
+        let (ea, s2) := freshName "_hea" s1
+        let (eh, s3) := freshName "_heh" s2
+        let (accN, s4) := freshName "_hac" s3
+        let (nextI, s5) := freshName "_hni" s4
+        let (hashElem, s6) <- synthesizeHashExpr fuel' pctx sp elemTy (.var ea elemRefTy) s5
+        let loopBody : CoreExpr :=
+          .letVal doneV .bool (.binary .ge (.var pIdx .int) (.var pLen .int) .bool)
+            (.caseBool (.var doneV .bool)
+              (.atom (.var pAcc .uint64))
+              (.letVal ea elemRefTy (.binary .sliceGet aAtom (.var pIdx .int) elemRefTy)
+                (.letVal eh .uint64 hashElem
+                  (.letVal accN .uint64 (.binary .hashCombine (.var pAcc .uint64) (.var eh .uint64) .uint64)
+                    (.letVal nextI .int (.binary .add (.var pIdx .int) (.intLit 1) .int)
+                      (.callDirect loopFnName [aAtom, .var nextI .int, .var pLen .int, .var accN .uint64] .uint64)))))
+              .uint64)
+        let loopFn : CoreFn :=
+          { name := loopFnName
+          , params := [(pA, ty), (pIdx, .int), (pLen, .int), (pAcc, .uint64)]
+          , retTy := .uint64, body := loopBody, isCompilerGenerated := true }
+        let (la, s7) := freshName "_hla" s6
+        let (lu, s8) := freshName "_hlu" s7
+        let (seed, s9) := freshName "_hsd" s8
+        let mainBody : CoreExpr :=
+          .letVal la .int (.unary .sliceLen aAtom .int)
+            (.letVal lu .uint64 (.unary .uint64WrapFromInt (.var la .int) .uint64)
+              (.letVal seed .uint64 (.binary .hashCombine (.uint64Lit fnvOffsetU64) (.var lu .uint64) .uint64)
+                (.callDirect loopFnName [aAtom, .intLit 0, .var la .int, .var seed .uint64] .uint64)))
+        let hFn : CoreFn :=
+          { name := hFnName, params := [(pA, ty)], retTy := .uint64, body := mainBody, isCompilerGenerated := true }
+        curSt := { s9 with functions := s9.functions ++ [loopFn, hFn] }
+      return (.callDirect hFnName [arg] .uint64, curSt)
+    | .tuple es =>
+      let hFnName := s!"__hash_{mangleTy ty}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st
+      if !curSt.doneHashes.contains hFnName then
+        curSt := { curSt with doneHashes := hFnName :: curSt.doneHashes }
+        let pA := "a_h"
+        let aAtom := Atom.var pA refTy
+        let (acc0, s0) := freshName "_hacc" curSt
+        curSt := s0
+        let mut wrap : CoreExpr -> CoreExpr := fun k => .letVal acc0 .uint64 (.atom (.uint64Lit fnvOffsetU64)) k
+        let mut curAcc := acc0
+        let mut idx : Nat := 0
+        for ety in es do
+          let projTy := if tyNeedsDrop curSt.adts ety then Ty.borrow ety else ety
+          let (vf, s1) := freshName "_htf" curSt
+          let (vh, s2) := freshName "_hth" s1
+          let (vn, s3) := freshName "_htn" s2
+          let (hField, s4) <- synthesizeHashExpr fuel' pctx sp ety (.var vf projTy) s3
+          let prevW := wrap
+          let prevAcc := curAcc
+          wrap := fun k =>
+            prevW (.letVal vf projTy (.tupleProj aAtom idx projTy)
+              (.letVal vh .uint64 hField
+                (.letVal vn .uint64 (.binary .hashCombine (.var prevAcc .uint64) (.var vh .uint64) .uint64) k)))
+          curAcc := vn
+          curSt := s4
+          idx := idx + 1
+        let fn : CoreFn :=
+          { name := hFnName, params := [(pA, refTy)], retTy := .uint64
+          , body := wrap (.atom (.var curAcc .uint64)), isCompilerGenerated := true }
+        curSt := { curSt with functions := curSt.functions ++ [fn] }
+      let ((bA, wA), st1) := ensureBorrowed arg curSt
+      return (wA (.callDirect hFnName [bA] .uint64), st1)
+    | .record monoName =>
+      let hFnName := s!"__hash_{monoName}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st
+      if !curSt.doneHashes.contains hFnName then
+        curSt := { curSt with doneHashes := hFnName :: curSt.doneHashes }
+        let mrec <-
+          match findMonoRecord curSt monoName with
+          | some r => pure r
+          | none => throw { span := sp, message := s!"internal error: missing mono record `{monoName}`" }
+        let pA := "a_h"
+        let aAtom := Atom.var pA refTy
+        let (acc0, s0) := freshName "_hacc" curSt
+        curSt := s0
+        let mut wrap : CoreExpr -> CoreExpr := fun k => .letVal acc0 .uint64 (.atom (.uint64Lit fnvOffsetU64)) k
+        let mut curAcc := acc0
+        let mut idx : Nat := 0
+        for (_, fty) in mrec.fields do
+          let projTy := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
+          let (vf, s1) := freshName "_hrf" curSt
+          let (vh, s2) := freshName "_hrh" s1
+          let (vn, s3) := freshName "_hrn" s2
+          let (hField, s4) <- synthesizeHashExpr fuel' pctx sp fty (.var vf projTy) s3
+          let prevW := wrap
+          let prevAcc := curAcc
+          wrap := fun k =>
+            prevW (.letVal vf projTy (.recordProj aAtom monoName idx projTy)
+              (.letVal vh .uint64 hField
+                (.letVal vn .uint64 (.binary .hashCombine (.var prevAcc .uint64) (.var vh .uint64) .uint64) k)))
+          curAcc := vn
+          curSt := s4
+          idx := idx + 1
+        let fn : CoreFn :=
+          { name := hFnName, params := [(pA, refTy)], retTy := .uint64
+          , body := wrap (.atom (.var curAcc .uint64)), isCompilerGenerated := true }
+        curSt := { curSt with functions := curSt.functions ++ [fn] }
+      let ((bA, wA), st1) := ensureBorrowed arg curSt
+      return (wA (.callDirect hFnName [bA] .uint64), st1)
+    | .adt monoName =>
+      let hFnName := s!"__hash_{monoName}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st
+      if !curSt.doneHashes.contains hFnName then
+        curSt := { curSt with doneHashes := hFnName :: curSt.doneHashes }
+        let madt <-
+          match findMonoAdt curSt monoName with
+          | some a => pure a
+          | none => throw { span := sp, message := s!"internal error: missing mono ADT `{monoName}`" }
+        let pA := "a_h"
+        let aAtom := Atom.var pA refTy
+        let body <-
+          match madt.repr with
+          | .fieldlessEnum =>
+            let (ta, s1) := freshName "_hta" curSt
+            let (tu, s2) := freshName "_htu" s1
+            curSt := s2
+            pure <|
+              .letVal ta .int (.ctorTag aAtom monoName)
+                (.letVal tu .uint64 (.unary .uint64WrapFromInt (.var ta .int) .uint64)
+                  (.binary .hashCombine (.uint64Lit fnvOffsetU64) (.var tu .uint64) .uint64))
+          | .unboxedWrapper innerTy =>
+            let projTy := if tyNeedsDrop curSt.adts innerTy then Ty.borrow innerTy else innerTy
+            let (fa, s1) := freshName "_hua" curSt
+            let (hInner, s2) <- synthesizeHashExpr fuel' pctx sp innerTy (.var fa projTy) s1
+            curSt := s2
+            pure <| .letVal fa projTy (.ctorProj aAtom monoName 0 0 projTy) hInner
+          | .unboxedTagged =>
+            let (ta, s1) := freshName "_hta" curSt
+            curSt := s1
+            let mut branches : List (Int × CoreExpr) := []
+            for ctor in madt.ctors do
+              let (acc0, sA) := freshName "_hca" curSt
+              curSt := sA
+              let mut wrap : CoreExpr -> CoreExpr :=
+                fun k => .letVal acc0 .uint64 (.binary .hashCombine (.uint64Lit fnvOffsetU64) (.uint64Lit ctor.tag) .uint64) k
+              let mut curAcc := acc0
+              let mut idx : Nat := 0
+              for fty in ctor.fields do
+                let projTy := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
+                let (vf, sB) := freshName "_hcf" curSt
+                let (vh, sC) := freshName "_hch" sB
+                let (vn, sD) := freshName "_hcn" sC
+                let (hField, sE) <- synthesizeHashExpr fuel' pctx sp fty (.var vf projTy) sD
+                let prevW := wrap
+                let prevAcc := curAcc
+                wrap := fun k =>
+                  prevW (.letVal vf projTy (.ctorProj aAtom monoName ctor.tag idx projTy)
+                    (.letVal vh .uint64 hField
+                      (.letVal vn .uint64 (.binary .hashCombine (.var prevAcc .uint64) (.var vh .uint64) .uint64) k)))
+                curAcc := vn
+                curSt := sE
+                idx := idx + 1
+              branches := branches ++ [(Int.ofNat ctor.tag, wrap (.atom (.var curAcc .uint64)))]
+            pure <|
+              .letVal ta .int (.ctorTag aAtom monoName)
+                (.caseInt (.var ta .int) branches (.atom (.uint64Lit fnvOffsetU64)) .uint64)
+        let fn : CoreFn :=
+          { name := hFnName, params := [(pA, refTy)], retTy := .uint64, body := body, isCompilerGenerated := true }
+        curSt := { curSt with functions := curSt.functions ++ [fn] }
+      let ((bA, wA), st1) := ensureBorrowed arg curSt
+      return (wA (.callDirect hFnName [bA] .uint64), st1)
+    | .console | .file | .scope
+    | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _
+    | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
+    | .fn _ _ =>
+      throw { span := sp, message := s!"type `{ty.render}` does not satisfy `Hash`" }
+
+/-- Helper: concatenate a non-empty list of owned `String`-producing `CoreExpr`s left-to-right
+    using `.stringAppend` with single-use temporaries (100% leak-free under `DropReuse`). -/
+private def concatDebugExprs (exprs : List CoreExpr) (st : MonoState) : CoreExpr × MonoState :=
+  match exprs with
+  | [] => (.stringLit "", st)
+  | [e] => (e, st)
+  | first :: rest =>
+    let (v0, st0) := freshName "_ds" st
+    let initW : CoreExpr -> CoreExpr := fun k => CoreExpr.letVal v0 .string first k
+    let (finalVar, wrap, stEnd) :=
+      rest.foldl
+        (fun (acc : String × (CoreExpr -> CoreExpr) × MonoState) (nextE : CoreExpr) =>
+          let (accVar, w, s) := acc
+          let (vn, s1) := freshName "_ds" s
+          let (vc, s2) := freshName "_dc" s1
+          let w' : CoreExpr -> CoreExpr := fun k =>
+            w (CoreExpr.letVal vn .string nextE
+                (CoreExpr.letVal vc .string (.binary .stringAppend (.var accVar .string) (.var vn .string) .string) k))
+          (vc, w', s2))
+        (v0, initW, st0)
+    (wrap (.atom (.var finalVar .string)), stEnd)
+
+/-- Synthesize a Core IR `Debug` string expression (`&T -> String`) for `deriving (Debug)`. -/
+private def synthesizeDebugExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
+    (ty : Ty) (arg : Atom) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
+  match fuel with
+  | 0 => throw { span := sp, message := "Debug synthesis depth exceeded" }
+  | fuel' + 1 =>
+    match ty with
+    | .borrow inner => synthesizeDebugExpr fuel' pctx sp inner arg st
+    | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+    | .vec2 | .vec3 | .vec4 | .bool | .char | .strSlice | .unit
+    | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _
+    | .console | .file | .scope =>
+      return (.unary .debugScalar arg .string, st)
+    | .string | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _
+    | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
+    | .fn _ _ =>
+      let ((bA, wA), st1) := ensureBorrowed arg st
+      return (wA (.unary .debugScalar bA .string), st1)
+    | .box elemTy =>
+      let ((bA, wA), st1) := ensureBorrowed arg st
+      let innerRefTy := Ty.borrow elemTy
+      let (va, st2) := freshName "_dbx" st1
+      let (dInner, st3) <- synthesizeDebugExpr fuel' pctx sp elemTy (.var va innerRefTy) st2
+      let (cat, st4) := concatDebugExprs [.stringLit "Box(", dInner, .stringLit ")"] st3
+      return (wA (.letVal va innerRefTy (.unary .boxGet bA innerRefTy) cat), st4)
+    | .array elemTy =>
+      let dFnName := s!"__debug_{mangleTy ty}"
+      let loopFnName := s!"__debug_loop_{mangleTy ty}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st
+      if !curSt.doneDebugs.contains dFnName then
+        curSt := { curSt with doneDebugs := dFnName :: curSt.doneDebugs }
+        let pA := "a_dbg"
+        let aAtom := Atom.var pA refTy
+        let elemRefTy := Ty.borrow elemTy
+        let pIdx := "idx_dbg"
+        let pLen := "len_dbg"
+        let pAcc := "acc_dbg"
+        let (doneV, s1) := freshName "_dd" curSt
+        let (ea, s2) := freshName "_dea" s1
+        let (es, s3) := freshName "_des" s2
+        let (isFirst, s4) := freshName "_df0" s3
+        let (sepS, s5) := freshName "_dsep" s4
+        let (accSep, s6) := freshName "_das" s5
+        let (accNext, s7) := freshName "_dan" s6
+        let (nextI, s8) := freshName "_dni" s7
+        let (dElem, s9) <- synthesizeDebugExpr fuel' pctx sp elemTy (.var ea elemRefTy) s8
+        let (endBr, s10) := freshName "_deb" s9
+        let loopBody : CoreExpr :=
+          .letVal doneV .bool (.binary .ge (.var pIdx .int) (.var pLen .int) .bool)
+            (.caseBool (.var doneV .bool)
+              (.letVal endBr .string (.stringLit "]")
+                (.binary .stringAppend (.var pAcc .string) (.var endBr .string) .string))
+              (.letVal ea elemRefTy (.binary .arrayGet aAtom (.var pIdx .int) elemRefTy)
+                (.letVal es .string dElem
+                  (.letVal isFirst .bool (.binary .eqInt (.var pIdx .int) (.intLit 0) .bool)
+                    (.letVal accNext .string
+                      (.caseBool (.var isFirst .bool)
+                        (.binary .stringAppend (.var pAcc .string) (.var es .string) .string)
+                        (.letVal sepS .string (.stringLit ", ")
+                          (.letVal accSep .string (.binary .stringAppend (.var pAcc .string) (.var sepS .string) .string)
+                            (.binary .stringAppend (.var accSep .string) (.var es .string) .string)))
+                        .string)
+                      (.letVal nextI .int (.binary .add (.var pIdx .int) (.intLit 1) .int)
+                        (.callDirect loopFnName [aAtom, .var nextI .int, .var pLen .int, .var accNext .string] .string))))))
+              .string)
+        let loopFn : CoreFn :=
+          { name := loopFnName
+          , params := [(pA, refTy), (pIdx, .int), (pLen, .int), (pAcc, .string)]
+          , retTy := .string, body := loopBody, isCompilerGenerated := true }
+        let (la, s11) := freshName "_dla" s10
+        let (openB, s12) := freshName "_dob" s11
+        let mainBody : CoreExpr :=
+          .letVal la .int (.unary .arrayLength aAtom .int)
+            (.letVal openB .string (.stringLit "[")
+              (.callDirect loopFnName [aAtom, .intLit 0, .var la .int, .var openB .string] .string))
+        let dFn : CoreFn :=
+          { name := dFnName, params := [(pA, refTy)], retTy := .string, body := mainBody, isCompilerGenerated := true }
+        curSt := { s12 with functions := s12.functions ++ [loopFn, dFn] }
+      let ((bA, wA), st1) := ensureBorrowed arg curSt
+      return (wA (.callDirect dFnName [bA] .string), st1)
+    | .slice elemTy =>
+      let dFnName := s!"__debug_{mangleTy ty}"
+      let loopFnName := s!"__debug_loop_{mangleTy ty}"
+      let mut curSt := st
+      if !curSt.doneDebugs.contains dFnName then
+        curSt := { curSt with doneDebugs := dFnName :: curSt.doneDebugs }
+        let pA := "a_dbg"
+        let aAtom := Atom.var pA ty
+        let elemRefTy := Ty.borrow elemTy
+        let pIdx := "idx_dbg"
+        let pLen := "len_dbg"
+        let pAcc := "acc_dbg"
+        let (doneV, s1) := freshName "_dd" curSt
+        let (ea, s2) := freshName "_dea" s1
+        let (es, s3) := freshName "_des" s2
+        let (isFirst, s4) := freshName "_df0" s3
+        let (sepS, s5) := freshName "_dsep" s4
+        let (accSep, s6) := freshName "_das" s5
+        let (accNext, s7) := freshName "_dan" s6
+        let (nextI, s8) := freshName "_dni" s7
+        let (dElem, s9) <- synthesizeDebugExpr fuel' pctx sp elemTy (.var ea elemRefTy) s8
+        let (endBr, s10) := freshName "_deb" s9
+        let loopBody : CoreExpr :=
+          .letVal doneV .bool (.binary .ge (.var pIdx .int) (.var pLen .int) .bool)
+            (.caseBool (.var doneV .bool)
+              (.letVal endBr .string (.stringLit "]")
+                (.binary .stringAppend (.var pAcc .string) (.var endBr .string) .string))
+              (.letVal ea elemRefTy (.binary .sliceGet aAtom (.var pIdx .int) elemRefTy)
+                (.letVal es .string dElem
+                  (.letVal isFirst .bool (.binary .eqInt (.var pIdx .int) (.intLit 0) .bool)
+                    (.letVal accNext .string
+                      (.caseBool (.var isFirst .bool)
+                        (.binary .stringAppend (.var pAcc .string) (.var es .string) .string)
+                        (.letVal sepS .string (.stringLit ", ")
+                          (.letVal accSep .string (.binary .stringAppend (.var pAcc .string) (.var sepS .string) .string)
+                            (.binary .stringAppend (.var accSep .string) (.var es .string) .string)))
+                        .string)
+                      (.letVal nextI .int (.binary .add (.var pIdx .int) (.intLit 1) .int)
+                        (.callDirect loopFnName [aAtom, .var nextI .int, .var pLen .int, .var accNext .string] .string))))))
+              .string)
+        let loopFn : CoreFn :=
+          { name := loopFnName
+          , params := [(pA, ty), (pIdx, .int), (pLen, .int), (pAcc, .string)]
+          , retTy := .string, body := loopBody, isCompilerGenerated := true }
+        let (la, s11) := freshName "_dla" s10
+        let (openB, s12) := freshName "_dob" s11
+        let mainBody : CoreExpr :=
+          .letVal la .int (.unary .sliceLen aAtom .int)
+            (.letVal openB .string (.stringLit "[")
+              (.callDirect loopFnName [aAtom, .intLit 0, .var la .int, .var openB .string] .string))
+        let dFn : CoreFn :=
+          { name := dFnName, params := [(pA, ty)], retTy := .string, body := mainBody, isCompilerGenerated := true }
+        curSt := { s12 with functions := s12.functions ++ [loopFn, dFn] }
+      return (.callDirect dFnName [arg] .string, curSt)
+    | .tuple es =>
+      let dFnName := s!"__debug_{mangleTy ty}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st
+      if !curSt.doneDebugs.contains dFnName then
+        curSt := { curSt with doneDebugs := dFnName :: curSt.doneDebugs }
+        let pA := "a_dbg"
+        let aAtom := Atom.var pA refTy
+        let mut parts : List CoreExpr := [.stringLit "("]
+        let mut idx : Nat := 0
+        for ety in es do
+          if idx > 0 then parts := parts ++ [.stringLit ", "]
+          let projTy := if tyNeedsDrop curSt.adts ety then Ty.borrow ety else ety
+          let (vf, s1) := freshName "_dtf" curSt
+          let (df, s2) <- synthesizeDebugExpr fuel' pctx sp ety (.var vf projTy) s1
+          parts := parts ++ [.letVal vf projTy (.tupleProj aAtom idx projTy) df]
+          curSt := s2
+          idx := idx + 1
+        parts := parts ++ [.stringLit ")"]
+        let (body, sEnd) := concatDebugExprs parts curSt
+        let fn : CoreFn :=
+          { name := dFnName, params := [(pA, refTy)], retTy := .string, body := body, isCompilerGenerated := true }
+        curSt := { sEnd with functions := sEnd.functions ++ [fn] }
+      let ((bA, wA), st1) := ensureBorrowed arg curSt
+      return (wA (.callDirect dFnName [bA] .string), st1)
+    | .record monoName =>
+      let dFnName := s!"__debug_{monoName}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st
+      if !curSt.doneDebugs.contains dFnName then
+        curSt := { curSt with doneDebugs := dFnName :: curSt.doneDebugs }
+        let mrec <-
+          match findMonoRecord curSt monoName with
+          | some r => pure r
+          | none => throw { span := sp, message := s!"internal error: missing mono record `{monoName}`" }
+        let dispName :=
+          match findRecordInfo pctx mrec.baseName with
+          | some ri => ri.displayName
+          | none => monoName
+        let pA := "a_dbg"
+        let aAtom := Atom.var pA refTy
+        let mut parts : List CoreExpr := [.stringLit s!"{dispName} \{ "]
+        let mut idx : Nat := 0
+        for (fname, fty) in mrec.fields do
+          if idx > 0 then parts := parts ++ [.stringLit ", "]
+          let projTy := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
+          let (vf, s1) := freshName "_drf" curSt
+          let (df, s2) <- synthesizeDebugExpr fuel' pctx sp fty (.var vf projTy) s1
+          parts := parts ++ [.stringLit s!"{fname} = ", .letVal vf projTy (.recordProj aAtom monoName idx projTy) df]
+          curSt := s2
+          idx := idx + 1
+        parts := parts ++ [.stringLit " }"]
+        let (body, sEnd) := concatDebugExprs parts curSt
+        let fn : CoreFn :=
+          { name := dFnName, params := [(pA, refTy)], retTy := .string, body := body, isCompilerGenerated := true }
+        curSt := { sEnd with functions := sEnd.functions ++ [fn] }
+      let ((bA, wA), st1) := ensureBorrowed arg curSt
+      return (wA (.callDirect dFnName [bA] .string), st1)
+    | .adt monoName =>
+      let dFnName := s!"__debug_{monoName}"
+      let refTy := Ty.borrow ty
+      let mut curSt := st
+      if !curSt.doneDebugs.contains dFnName then
+        curSt := { curSt with doneDebugs := dFnName :: curSt.doneDebugs }
+        let madt <-
+          match findMonoAdt curSt monoName with
+          | some a => pure a
+          | none => throw { span := sp, message := s!"internal error: missing mono ADT `{monoName}`" }
+        let pA := "a_dbg"
+        let aAtom := Atom.var pA refTy
+        let body <-
+          match madt.repr with
+          | .unboxedWrapper innerTy =>
+            let cname := match madt.ctors.head? with | some c => c.name | none => monoName
+            let projTy := if tyNeedsDrop curSt.adts innerTy then Ty.borrow innerTy else innerTy
+            let (fa, s1) := freshName "_dua" curSt
+            let (di, s2) <- synthesizeDebugExpr fuel' pctx sp innerTy (.var fa projTy) s1
+            let (cat, s3) := concatDebugExprs [.stringLit s!"{cname}(", .letVal fa projTy (.ctorProj aAtom monoName 0 0 projTy) di, .stringLit ")"] s2
+            curSt := s3
+            pure cat
+          | .fieldlessEnum | .unboxedTagged =>
+            let (ta, s1) := freshName "_dta" curSt
+            curSt := s1
+            let mut branches : List (Int × CoreExpr) := []
+            for ctor in madt.ctors do
+              let cBody <-
+                if ctor.fields.isEmpty then
+                  pure (.stringLit ctor.name)
+                else do
+                  let mut parts : List CoreExpr := [.stringLit s!"{ctor.name}("]
+                  let mut idx : Nat := 0
+                  for fty in ctor.fields do
+                    if idx > 0 then parts := parts ++ [.stringLit ", "]
+                    let projTy := if tyNeedsDrop curSt.adts fty then Ty.borrow fty else fty
+                    let (vf, sA) := freshName "_dcf" curSt
+                    let (df, sB) <- synthesizeDebugExpr fuel' pctx sp fty (.var vf projTy) sA
+                    parts := parts ++ [.letVal vf projTy (.ctorProj aAtom monoName ctor.tag idx projTy) df]
+                    curSt := sB
+                    idx := idx + 1
+                  parts := parts ++ [.stringLit ")"]
+                  let (cat, sEnd) := concatDebugExprs parts curSt
+                  curSt := sEnd
+                  pure cat
+              branches := branches ++ [(Int.ofNat ctor.tag, cBody)]
+            pure <| .letVal ta .int (.ctorTag aAtom monoName) (.caseInt (.var ta .int) branches (.stringLit "<invalid>") .string)
+        let fn : CoreFn :=
+          { name := dFnName, params := [(pA, refTy)], retTy := .string, body := body, isCompilerGenerated := true }
+        curSt := { curSt with functions := curSt.functions ++ [fn] }
+      let ((bA, wA), st1) := ensureBorrowed arg curSt
+      return (wA (.callDirect dFnName [bA] .string), st1)
 
 /-- Exhaustively collect free local variables referenced inside a `CoreExpr` (for closure capture). -/
 private def freeVarsAtom (bound : List String) (acc : List (String × Ty)) : Atom -> List (String × Ty)
@@ -1292,6 +1932,12 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .arrayAsSlice =>
     match args with | [a] => return (.unary .arrayAsSlice a retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Array.asSlice" }
+  | .arrayPop =>
+    match args with | [a] => return (.primCall .arrayPop [a] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.pop" }
+  | .arrayReplace =>
+    match args with | [a, i, v] => return (.primCall .arrayReplace [a, i, v] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Array.replace" }
   | .arraySlice =>
     match args with | [a, s, e] => return (.primCall .arraySlice [a, s, e] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Array.slice" }
@@ -1348,6 +1994,10 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .arenaIdIndex =>
     match args with | [id] => return (.unary .arenaIdIndex id .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for ArenaId.index" }
+  | .arenaIdCompare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary .arenaIdCompare a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for ArenaId.compare" }
   | .slotMapNew =>
     let siteUid := Int.ofNat (curSt.nextTemp + 1)
     let st' := { curSt with nextTemp := curSt.nextTemp + 1 }
@@ -1437,9 +2087,21 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .gcIdIndex =>
     match args with | [id] => return (.unary .gcIdIndex id .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for GcId.index" }
+  | .gcIdCompare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary .gcIdCompare a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for GcId.compare" }
   | .gcArenaCompact =>
     match args with | [gc, roots, chFn, rmFn] => return (.primCall .gcArenaCompact [gc, roots, chFn, rmFn] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for GcArena.compact" }
+  | .ordCompare =>
+    match args with
+    | [a, b] => synthesizeCompareExpr 64 pctx sp a.ty a b curSt
+    | _ => throw { span := sp, message := "arity mismatch for Ord.compare" }
+  | .hashHash =>
+    match args with
+    | [a] => synthesizeHashExpr 64 pctx sp a.ty a curSt
+    | _ => throw { span := sp, message := "arity mismatch for Hash.hash" }
   -- Stage 3 (Layers 1 & 2): Scoped Fork-Join Parallelism
   | .parJoin =>
     match args with | [f, g] => return (.primCall .parJoin [f, g] retTy, curSt)
@@ -2229,6 +2891,18 @@ mutual
           let st5 := { st4 with closures := st4.closures ++ [cloFn] }
           return (.makeClosure cloName [] fnTy, st5)
         | _ => throw { span := sp, message := s!"internal error: malformed derived compare ref for `{typeName}`" }
+      | .derivedDebugRef typeName _instArgs ty sp =>
+        let (fnTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
+        match fnTy with
+        | .fn [tA] retTy =>
+          let (cloName, st1) := freshClosureName st0
+          let (pa, st2) := freshName "_da" st1
+          let (body, st3) <- synthesizeDebugExpr 64 pctx sp tA (.var pa tA) st2
+          let cloFn : CoreClosureFn :=
+            { name := cloName, captures := [], params := [(pa, tA)], retTy := retTy, body := body }
+          let st4 := { st3 with closures := st3.closures ++ [cloFn] }
+          return (.makeClosure cloName [] fnTy, st4)
+        | _ => throw { span := sp, message := s!"internal error: malformed derived debug ref for `{typeName}`" }
       | .ctorVal cname _ _ args ty sp =>
         let (cty, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         let monoName := match cty with | .adt n => n | _ => ""
@@ -2435,6 +3109,12 @@ mutual
             let (cmpExpr, st1) <- synthesizeCompareExpr 64 pctx sp a1.ty a1 a2 curSt
             return (wrap cmpExpr, st1)
           | _ => throw { span := sp, message := "arity mismatch calling derived compare" }
+        | .derivedDebugRef _ _ _ _ =>
+          match argAtoms with
+          | [a1] =>
+            let (dbgExpr, st1) <- synthesizeDebugExpr 64 pctx sp a1.ty a1 curSt
+            return (wrap dbgExpr, st1)
+          | _ => throw { span := sp, message := "arity mismatch calling derived debug" }
         | otherCallee =>
           let ((atCallee, wCallee), st1) <- lowerPlaceBorrowed 64 otherCallee curSt
           return (wCallee (wrap (.callClosure atCallee argAtoms cRet)), st1)

@@ -716,7 +716,7 @@ private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
     ∃ bOut, evalPrimCall (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) op argVals retTy = res := by
   cases op with
   | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | compactSlotMapGet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn
-  | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
+  | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
     exact ⟨0, h⟩
   | slotMapDrain =>
     unfold evalPrimCall at h ⊢

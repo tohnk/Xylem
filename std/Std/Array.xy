@@ -1,0 +1,149 @@
+core module Std.Array exposing (sort, sortBy, reverse, map, fold, filter, contains, any, all)
+
+-- In-place O(n log n) heapsort using only `Array.get` (borrows) and `Array.swap` (zero element cloning).
+siftDown : Array a -> &(&a -> &a -> Ordering) -> Int -> Int -> Int -> Array a
+siftDown arr cmp root heapSize rem decreases rem =
+  let left = root * 2 + 1
+  in case rem <= 0 || left >= heapSize of
+    True -> arr
+    False ->
+      let right = left + 1
+          largest =
+            case cmp (Array.get &arr left) (Array.get &arr root) of
+              GT -> left
+              _ -> root
+          largest =
+            case right < heapSize of
+              False -> largest
+              True ->
+                case cmp (Array.get &arr right) (Array.get &arr largest) of
+                  GT -> right
+                  _ -> largest
+      in case largest == root of
+        True -> arr
+        False ->
+          let arr = Array.swap arr root largest
+          in siftDown arr cmp largest heapSize (rem - 1)
+
+heapifyLoop : Array a -> &(&a -> &a -> Ordering) -> Int -> Int -> Array a
+heapifyLoop arr cmp i n decreases i + 1 =
+  case i < 0 of
+    True -> arr
+    False ->
+      let arr = siftDown arr cmp i n n
+      in heapifyLoop arr cmp (i - 1) n
+
+sortDrainLoop : Array a -> &(&a -> &a -> Ordering) -> Int -> Array a
+sortDrainLoop arr cmp endIdx decreases endIdx =
+  case endIdx <= 0 of
+    True -> arr
+    False ->
+      let arr = Array.swap arr 0 endIdx
+          arr = siftDown arr cmp 0 endIdx endIdx
+      in sortDrainLoop arr cmp (endIdx - 1)
+
+sortBy : Array a -> (&a -> &a -> Ordering) -> Array a
+sortBy arr cmp =
+  let n = Array.length &arr
+  in case n <= 1 of
+    True -> arr
+    False ->
+      let arr = heapifyLoop arr &cmp ((n / 2) - 1) n
+      in sortDrainLoop arr &cmp (n - 1)
+
+sort : Ord a => Array a -> Array a
+sort arr = sortBy arr (\x y -> Ord.compare x y)
+
+reverseLoop : Array a -> Int -> Int -> Array a
+reverseLoop arr lo hi decreases hi - lo =
+  case lo >= hi of
+    True -> arr
+    False ->
+      let arr = Array.swap arr lo hi
+      in reverseLoop arr (lo + 1) (hi - 1)
+
+reverse : Array a -> Array a
+reverse arr =
+  let n = Array.length &arr
+  in case n <= 1 of
+    True -> arr
+    False -> reverseLoop arr 0 (n - 1)
+
+mapLoop : &Array a -> (&a -> b) -> Int -> Int -> Array b -> Array b
+mapLoop src f i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let out = f (Array.get src i)
+          acc = Array.push acc out
+      in mapLoop src f (i + 1) (rem - 1) acc
+
+map : &Array a -> (&a -> b) -> Array b
+map src f = mapLoop src f 0 (Array.length src) []
+
+foldLoop : &Array a -> b -> (b -> &a -> b) -> Int -> Int -> b
+foldLoop src acc f i rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let next = f acc (Array.get src i)
+      in foldLoop src next f (i + 1) (rem - 1)
+
+fold : &Array a -> b -> (b -> &a -> b) -> b
+fold src init f = foldLoop src init f 0 (Array.length src)
+
+filterLoop : Array a -> (&a -> Bool) -> Int -> Array a -> Array a
+filterLoop src pred rem acc decreases rem =
+  case rem <= 0 of
+    True -> reverse acc
+    False ->
+      let (src, popped) = Array.pop src
+      in case popped of
+        Nothing -> reverse acc
+        Just elem ->
+          let acc =
+                case pred &elem of
+                  True -> Array.push acc elem
+                  False -> acc
+          in filterLoop src pred (rem - 1) acc
+
+filter : Array a -> (&a -> Bool) -> Array a
+filter src pred =
+  let n = Array.length &src
+  in filterLoop src pred n []
+
+containsLoop : Eq a => &Array a -> &a -> Int -> Int -> Bool
+containsLoop xs needle i rem decreases rem =
+  case rem <= 0 of
+    True -> False
+    False ->
+      case Array.get xs i == needle of
+        True -> True
+        False -> containsLoop xs needle (i + 1) (rem - 1)
+
+contains : Eq a => &Array a -> &a -> Bool
+contains xs needle = containsLoop xs needle 0 (Array.length xs)
+
+anyLoop : &Array a -> (&a -> Bool) -> Int -> Int -> Bool
+anyLoop xs pred i rem decreases rem =
+  case rem <= 0 of
+    True -> False
+    False ->
+      case pred (Array.get xs i) of
+        True -> True
+        False -> anyLoop xs pred (i + 1) (rem - 1)
+
+any : &Array a -> (&a -> Bool) -> Bool
+any xs pred = anyLoop xs pred 0 (Array.length xs)
+
+allLoop : &Array a -> (&a -> Bool) -> Int -> Int -> Bool
+allLoop xs pred i rem decreases rem =
+  case rem <= 0 of
+    True -> True
+    False ->
+      case pred (Array.get xs i) of
+        False -> False
+        True -> allLoop xs pred (i + 1) (rem - 1)
+
+all : &Array a -> (&a -> Bool) -> Bool
+all xs pred = allLoop xs pred 0 (Array.length xs)

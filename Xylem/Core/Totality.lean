@@ -267,7 +267,7 @@ private def collectCallSites (fuel : Nat) (file : String) (localNames : List Str
     match e with
     | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
     | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .localVar _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ => .ok []
+    | .localVar _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => .ok []
     | .topRef fnName _ _ sp =>
       if localNames.contains fnName then
         .ok [{ callee := fnName, args := [], isHigherOrderRef := true

@@ -42,19 +42,23 @@ def typeCheckModules (sources : List (String × String)) : Except CompileError (
     | .ok s => pure s
     | .error e => throw { file := e.file, span := e.span, message := e.message }
 
-  -- Identify entry module (reject duplicate `main` across modules; prefer single `main` module, else last in topo order)
+  -- Identify entry module (prefer `XylemTestRunner` when present so test harnesses can import
+  -- modules that define `main`; otherwise reject duplicate `main` across modules).
   let hasMainFn (m : Module) : Bool :=
     m.decls.any fun d => match d with | .fn f => f.name == "main" | _ => false
+  let hasTestRunner := sorted.any fun (_, m) => m.name == "XylemTestRunner"
   let mainMods := sorted.filter (fun (_, m) => hasMainFn m)
-  if mainMods.length > 1 then
+  if !hasTestRunner && mainMods.length > 1 then
     match mainMods with
     | (_, m1) :: (f2, m2) :: _ =>
       throw { file := f2, span := m2.span, message := s!"duplicate `main` entry point defined in both `{m1.name}` and `{m2.name}`" }
     | _ => pure ()
   let entryModName :=
-    match mainMods with
-    | (_, m) :: _ => m.name
-    | [] => match sorted.getLast? with | some (_, m) => m.name | none => ""
+    if hasTestRunner then "XylemTestRunner"
+    else
+      match mainMods with
+      | (_, m) :: _ => m.name
+      | [] => match sorted.getLast? with | some (_, m) => m.name | none => ""
 
   -- 3. Typecheck + exhaustiveness + ownership/lifetime/linearity + unconditional totality
   let (_, tmods, entryTMod?) <-

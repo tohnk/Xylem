@@ -440,8 +440,10 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .arrayAppend => some .arrayAppend
   | .arenaAlloc => some .arenaAlloc
   | .arenaGet => some .arenaGet
+  | .arenaIdCompare => some .arenaIdCompare
   | .slotIdCompare => some .slotIdCompare
   | .compactSlotIdCompare => some .compactSlotIdCompare
+  | .gcIdCompare => some .gcIdCompare
   | _ => none
 
 /-- Machine 64-bit container-length bound matching `runtime/xylem_rt.c:151,453`:

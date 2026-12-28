@@ -619,6 +619,91 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .gcId _ idx => liftIntResult (checkedI64 idx)
     | _ => .internalError "type error in Core IR gcIdIndex"
+  | .hashScalar =>
+    let fnvOff : Nat := 14695981039346656037
+    let mix (h x : Nat) : Nat :=
+      let h64 := h &&& u64Max
+      let x64 := x &&& u64Max
+      let z := ((h64 ^^^ x64) * 11400714819323198485) &&& u64Max
+      (z ^^^ (z >>> 30)) &&& u64Max
+    let i64Bits (n : Int) : Nat :=
+      if n >= 0 then n.toNat &&& u64Max else ((1 <<< 64) - ((-n).toNat % (1 <<< 64))) &&& u64Max
+    let i32Bits (n : Int) : Nat :=
+      if n >= 0 then n.toNat &&& u32Max else ((1 <<< 32) - ((-n).toNat % (1 <<< 32))) &&& u32Max
+    let f64Bits (f : Float) : Nat := if f == 0.0 then 0 else f.toBits.toNat &&& u64Max
+    let f32Bits (f : Float32) : Nat := if f == 0.0 then 0 else f.toBits.toNat &&& u32Max
+    match v with
+    | .int n => .ok (.uint64 (mix fnvOff (i64Bits n)))
+    | .int32 n => .ok (.uint64 (mix fnvOff (i32Bits n)))
+    | .uint32 n => .ok (.uint64 (mix fnvOff (n &&& u32Max)))
+    | .uint64 n => .ok (.uint64 (mix fnvOff (n &&& u64Max)))
+    | .byte n => .ok (.uint64 (mix fnvOff (n &&& 0xFF)))
+    | .bool b => .ok (.uint64 (mix fnvOff (if b then 1 else 0)))
+    | .char c => .ok (.uint64 (mix fnvOff c.toNat))
+    | .unit => .ok (.uint64 (mix fnvOff 0))
+    | .float f => .ok (.uint64 (mix fnvOff (f64Bits f)))
+    | .float32 f => .ok (.uint64 (mix fnvOff (f32Bits f)))
+    | .vec2 x y => .ok (.uint64 (mix (mix fnvOff (f32Bits x)) (f32Bits y)))
+    | .vec3 x y z => .ok (.uint64 (mix (mix (mix fnvOff (f32Bits x)) (f32Bits y)) (f32Bits z)))
+    | .vec4 x y z w => .ok (.uint64 (mix (mix (mix (mix fnvOff (f32Bits x)) (f32Bits y)) (f32Bits z)) (f32Bits w)))
+    | .arenaId u i | .gcId u i =>
+      let packed := (((i32Bits u) &&& u32Max) <<< 32) ||| ((i32Bits i) &&& u32Max)
+      .ok (.uint64 (mix fnvOff packed))
+    | .compactSlotId u i g =>
+      let packed := (((i64Bits u) &&& 0xFFFF) <<< 48) ||| (((i64Bits g) &&& 0xFFFFFF) <<< 24) ||| ((i64Bits i) &&& 0xFFFFFF)
+      .ok (.uint64 (mix fnvOff packed))
+    | .slotId u i g =>
+      .ok (.uint64 (mix (mix (mix fnvOff (i64Bits u)) (i32Bits g)) (i32Bits i)))
+    | _ => .internalError "type error in Core IR hashScalar"
+  | .hashString =>
+    match v with
+    | .string s =>
+      let h := s.toUTF8.toList.foldl (fun acc b => (((acc ^^^ b.toNat) * 1099511628211) &&& u64Max)) 14695981039346656037
+      .ok (.uint64 h)
+    | _ => .internalError "type error in Core IR hashString"
+  | .hashStrSlice =>
+    match v with
+    | .strSlice s =>
+      let h := s.toUTF8.toList.foldl (fun acc b => (((acc ^^^ b.toNat) * 1099511628211) &&& u64Max)) 14695981039346656037
+      .ok (.uint64 h)
+    | _ => .internalError "type error in Core IR hashStrSlice"
+  | .debugScalar =>
+    let quoteStr (s : String) : String :=
+      let body := s.toList.foldl (fun acc c =>
+        if c == '"' then acc ++ "\\\""
+        else if c == '\\' then acc ++ "\\\\"
+        else if c == '\n' then acc ++ "\\n"
+        else if c == '\r' then acc ++ "\\r"
+        else if c == '\t' then acc ++ "\\t"
+        else acc.push c) ""
+      "\"" ++ body ++ "\""
+    match v with
+    | .int n => .ok (.string (toString n))
+    | .int32 n => .ok (.string (toString n))
+    | .uint32 n => .ok (.string (toString n))
+    | .uint64 n => .ok (.string (toString n))
+    | .byte n => .ok (.string (toString n))
+    | .float f => .ok (.string (toString f))
+    | .float32 f => .ok (.string (toString f.toFloat))
+    | .vec2 x y => .ok (.string s!"Vec2({x.toFloat}, {y.toFloat})")
+    | .vec3 x y z => .ok (.string s!"Vec3({x.toFloat}, {y.toFloat}, {z.toFloat})")
+    | .vec4 x y z w => .ok (.string s!"Vec4({x.toFloat}, {y.toFloat}, {z.toFloat}, {w.toFloat})")
+    | .bool true => .ok (.string "True")
+    | .bool false => .ok (.string "False")
+    | .char c => .ok (.string s!"'{c}'")
+    | .string s | .strSlice s => .ok (.string (quoteStr s))
+    | .unit => .ok (.string "()")
+    | .arenaId _ idx => .ok (.string s!"ArenaId({idx})")
+    | .slotId _ idx gen => .ok (.string s!"SlotId({idx}@{gen})")
+    | .compactSlotId _ idx gen => .ok (.string s!"CompactSlotId({idx}@{gen})")
+    | .gcId _ idx => .ok (.string s!"GcId({idx})")
+    | .arena _ _ => .ok (.string "<Arena>")
+    | .slotMap _ _ _ _ => .ok (.string "<SlotMap>")
+    | .compactSlotMap _ _ _ _ => .ok (.string "<CompactSlotMap>")
+    | .secondaryMap _ _ _ => .ok (.string "<SecondaryMap>")
+    | .gcArena _ _ => .ok (.string "<GcArena>")
+    | .closure _ _ | .gcRemapFn _ _ _ => .ok (.string "<fn>")
+    | _ => .ok (.string "<opaque>")
   | .consoleReadLine | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
@@ -1051,6 +1136,12 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     match lhs, rhs with
     | .arenaId u1 i1, .arenaId u2 i2 => .ok (.bool (!(u1 == u2 && i1 == i2)))
     | _, _ => .internalError "type error in neqArenaId"
+  | .arenaIdCompare =>
+    match lhs, rhs with
+    | .arenaId u1 i1, .arenaId u2 i2 =>
+      let c := if u1 < u2 then -1 else if u1 > u2 then 1 else if i1 < i2 then -1 else if i1 > i2 then 1 else 0
+      .ok (ordVal c)
+    | _, _ => .internalError "type error in arenaIdCompare"
   | .eqSlotId =>
     match lhs, rhs with
     | .slotId u1 i1 g1, .slotId u2 i2 g2 => .ok (.bool (u1 == u2 && i1 == i2 && g1 == g2))
@@ -1093,6 +1184,20 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     match lhs, rhs with
     | .gcId u1 i1, .gcId u2 i2 => .ok (.bool (!(u1 == u2 && i1 == i2)))
     | _, _ => .internalError "type error in neqGcId"
+  | .gcIdCompare =>
+    match lhs, rhs with
+    | .gcId u1 i1, .gcId u2 i2 =>
+      let c := if u1 < u2 then -1 else if u1 > u2 then 1 else if i1 < i2 then -1 else if i1 > i2 then 1 else 0
+      .ok (ordVal c)
+    | _, _ => .internalError "type error in gcIdCompare"
+  | .hashCombine =>
+    match lhs, rhs with
+    | .uint64 h, .uint64 x =>
+      let h64 := h &&& u64Max
+      let x64 := x &&& u64Max
+      let z := ((h64 ^^^ x64) * 11400714819323198485) &&& u64Max
+      .ok (.uint64 ((z ^^^ (z >>> 30)) &&& u64Max))
+    | _, _ => .internalError "type error in hashCombine"
   | .lt => match lhs, rhs with | .int a, .int b => .ok (.bool (a < b)) | _, _ => .internalError "type error in lt"
   | .le => match lhs, rhs with | .int a, .int b => .ok (.bool (a <= b)) | _, _ => .internalError "type error in le"
   | .gt => match lhs, rhs with | .int a, .int b => .ok (.bool (a > b)) | _, _ => .internalError "type error in gt"
@@ -1599,6 +1704,22 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .taskScope | .taskSpawn =>
     .internalError "Layer 3 concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
+  | .arrayPop =>
+    match argVals, retTy with
+    | [.array es], .tuple [_, .adt maybeName] =>
+      match es.reverse with
+      | [] => .ok (.tuple [.array [], .ctor maybeName 0 []])
+      | last :: revInit => .ok (.tuple [.array revInit.reverse, .ctor maybeName 1 [last]])
+    | _, _ => .internalError "type/arity mismatch in Core IR arrayPop"
+  | .arrayReplace =>
+    match argVals with
+    | [.array es, .int idx, newVal] =>
+      if idx < 0 || idx >= Int.ofNat es.length then .trap .indexOutOfBounds
+      else
+        match es[idx.toNat]? with
+        | some oldVal => .ok (.tuple [.array (es.set idx.toNat newVal), oldVal])
+        | none => .trap .indexOutOfBounds
+    | _ => .internalError "type/arity mismatch in Core IR arrayReplace"
   | .arraySlice =>
     match argVals with
     | [.array es, .int startIdx, .int endIdx] =>

@@ -6,6 +6,7 @@ import Xylem.Core.CoreIr
 import Xylem.Core.Lexer
 import Xylem.Core.Layout
 import Xylem.Core.Parser
+import Xylem.Core.Manifest
 import Xylem.Core.ModuleGraph
 import Xylem.Core.Maranget
 import Xylem.Core.TypeCheck

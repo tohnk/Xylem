@@ -1,0 +1,61 @@
+core module Std.BTreeSet exposing
+  ( BTreeSet
+  , new
+  , len
+  , isEmpty
+  , insert
+  , contains
+  , remove
+  , toArray
+  , insertBy
+  , containsBy
+  , removeBy
+  )
+
+import Std.BTreeMap
+
+record BTreeSet k = { inner : BTreeMap.BTreeMap k Unit }
+
+new : Unit -> BTreeSet k
+new () = BTreeSet { inner = BTreeMap.new () }
+
+len : &BTreeSet k -> Int
+len s = BTreeMap.len &s.inner
+
+isEmpty : &BTreeSet k -> Bool
+isEmpty s = BTreeMap.isEmpty &s.inner
+
+insertBy : BTreeSet k -> k -> (&k -> &k -> Ordering) -> BTreeSet k
+insertBy (BTreeSet { inner }) key cmp =
+  BTreeSet { inner = BTreeMap.insertBy inner key () cmp }
+
+insert : Ord k => BTreeSet k -> k -> BTreeSet k
+insert (BTreeSet { inner }) key =
+  BTreeSet { inner = BTreeMap.insert inner key () }
+
+containsBy : &BTreeSet k -> &k -> (&k -> &k -> Ordering) -> Bool
+containsBy s key cmp = BTreeMap.containsBy &s.inner key cmp
+
+contains : Ord k => &BTreeSet k -> &k -> Bool
+contains s key = BTreeMap.contains &s.inner key
+
+removeBy : BTreeSet k -> &k -> (&k -> &k -> Ordering) -> (BTreeSet k, Bool)
+removeBy (BTreeSet { inner }) key cmp =
+  let (inner, removed) = BTreeMap.removeBy inner key cmp
+      ok =
+        case removed of
+          Just _ -> True
+          Nothing -> False
+  in (BTreeSet { inner = inner }, ok)
+
+remove : Ord k => BTreeSet k -> &k -> (BTreeSet k, Bool)
+remove (BTreeSet { inner }) key =
+  let (inner, removed) = BTreeMap.remove inner key
+      ok =
+        case removed of
+          Just _ -> True
+          Nothing -> False
+  in (BTreeSet { inner = inner }, ok)
+
+toArray : &'a BTreeSet k -> Array (&'a k)
+toArray s = BTreeMap.keys &s.inner

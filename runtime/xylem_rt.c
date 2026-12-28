@@ -448,6 +448,14 @@ void *xylem_arr_push_slot(XyArray *a) {
     return slot;
 }
 
+void *xylem_arr_pop_slot(XyArray *a) {
+    if (a->len <= 0) {
+        return NULL;
+    }
+    a->len -= 1;
+    return (void *)(a->data + (size_t)a->len * (size_t)a->elem_size);
+}
+
 void xylem_arr_swap(XyArray *a, int64_t i, int64_t j) {
     if (i < 0 || i >= a->len || j < 0 || j >= a->len) {
         xylem_trap("index out of bounds");
@@ -2072,4 +2080,147 @@ int64_t xylem_file_close(void *fp_raw) {
         return (saved_errno > 0) ? (int64_t)saved_errno : 1;
     }
     return 0;
+}
+
+/* ============================================================================
+ * Stage 7: Deterministic Hashing (`Hash.hash`) & Diagnostic Formatting (`Debug`)
+ * ============================================================================ */
+
+uint64_t xylem_hash_bytes(const uint8_t *ptr, int64_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (int64_t i = 0; i < len; i++) {
+        h ^= (uint64_t)ptr[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t xylem_hash_str(const XyString *s) {
+    return xylem_hash_bytes(s->data, s->len);
+}
+
+XyString *xylem_debug_const(int64_t kind) {
+    const char *lit = "<opaque>";
+    switch (kind) {
+        case 0: lit = "True"; break;
+        case 1: lit = "False"; break;
+        case 2: lit = "()"; break;
+        case 3: lit = "<fn>"; break;
+        case 4: lit = "<Console>"; break;
+        case 5: lit = "<File>"; break;
+        case 6: lit = "<Arena>"; break;
+        case 7: lit = "<SlotMap>"; break;
+        case 8: lit = "<CompactSlotMap>"; break;
+        case 9: lit = "<SecondaryMap>"; break;
+        case 10: lit = "<GcArena>"; break;
+        case 11: lit = "<Scope>"; break;
+        case 12: lit = "<Channel>"; break;
+        default: lit = "<opaque>"; break;
+    }
+    return xylem_str_from_lit((const uint8_t *)lit, (int64_t)strlen(lit));
+}
+
+XyString *xylem_debug_uint64(uint64_t v) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%" PRIu64, v);
+    if (n < 0) xylem_trap("format error");
+    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+}
+
+XyString *xylem_debug_float(double v) {
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%f", v);
+    if (n < 0) xylem_trap("format error");
+    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+}
+
+XyString *xylem_debug_vec2(float x, float y) {
+    char buf[160];
+    int n = snprintf(buf, sizeof(buf), "Vec2(%f, %f)", (double)x, (double)y);
+    if (n < 0) xylem_trap("format error");
+    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+}
+
+XyString *xylem_debug_vec3(float x, float y, float z) {
+    char buf[224];
+    int n = snprintf(buf, sizeof(buf), "Vec3(%f, %f, %f)", (double)x, (double)y, (double)z);
+    if (n < 0) xylem_trap("format error");
+    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+}
+
+XyString *xylem_debug_vec4(float x, float y, float z, float w) {
+    char buf[288];
+    int n = snprintf(buf, sizeof(buf), "Vec4(%f, %f, %f, %f)", (double)x, (double)y, (double)z, (double)w);
+    if (n < 0) xylem_trap("format error");
+    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+}
+
+XyString *xylem_debug_char(uint32_t cp) {
+    uint8_t buf[8];
+    int n = 0;
+    buf[n++] = '\'';
+    if (cp <= 0x7FU) {
+        buf[n++] = (uint8_t)cp;
+    } else if (cp <= 0x7FFU) {
+        buf[n++] = (uint8_t)(0xC0U | (cp >> 6));
+        buf[n++] = (uint8_t)(0x80U | (cp & 0x3FU));
+    } else if (cp <= 0xFFFFU) {
+        buf[n++] = (uint8_t)(0xE0U | (cp >> 12));
+        buf[n++] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+        buf[n++] = (uint8_t)(0x80U | (cp & 0x3FU));
+    } else {
+        buf[n++] = (uint8_t)(0xF0U | (cp >> 18));
+        buf[n++] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
+        buf[n++] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+        buf[n++] = (uint8_t)(0x80U | (cp & 0x3FU));
+    }
+    buf[n++] = '\'';
+    return xylem_str_from_lit(buf, (int64_t)n);
+}
+
+XyString *xylem_debug_quote_bytes(const uint8_t *ptr, int64_t len) {
+    int64_t extra = 2;
+    for (int64_t i = 0; i < len; i++) {
+        uint8_t c = ptr[i];
+        if (c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t') {
+            extra++;
+        }
+    }
+    int64_t out_len = xylem_checked_add_i64(len, extra, "debug string overflow");
+    uint8_t *buf = (uint8_t *)xylem_alloc(out_len);
+    int64_t pos = 0;
+    buf[pos++] = '"';
+    for (int64_t i = 0; i < len; i++) {
+        uint8_t c = ptr[i];
+        if (c == '"') { buf[pos++] = '\\'; buf[pos++] = '"'; }
+        else if (c == '\\') { buf[pos++] = '\\'; buf[pos++] = '\\'; }
+        else if (c == '\n') { buf[pos++] = '\\'; buf[pos++] = 'n'; }
+        else if (c == '\r') { buf[pos++] = '\\'; buf[pos++] = 'r'; }
+        else if (c == '\t') { buf[pos++] = '\\'; buf[pos++] = 't'; }
+        else { buf[pos++] = c; }
+    }
+    buf[pos++] = '"';
+    XyString *s = xylem_str_from_lit(buf, pos);
+    xylem_free(buf);
+    return s;
+}
+
+XyString *xylem_debug_quote_str(const XyString *s) {
+    return xylem_debug_quote_bytes(s->data, s->len);
+}
+
+XyString *xylem_debug_handle2(int64_t kind, int64_t idx) {
+    char buf[64];
+    const char *pfx = (kind == 0) ? "ArenaId" : "GcId";
+    int n = snprintf(buf, sizeof(buf), "%s(%" PRId64 ")", pfx, idx);
+    if (n < 0) xylem_trap("format error");
+    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+}
+
+XyString *xylem_debug_handle3(int64_t kind, int64_t idx, int64_t gen) {
+    char buf[80];
+    const char *pfx = (kind == 0) ? "SlotId" : "CompactSlotId";
+    int n = snprintf(buf, sizeof(buf), "%s(%" PRId64 "@%" PRId64 ")", pfx, idx, gen);
+    if (n < 0) xylem_trap("format error");
+    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
 }

@@ -241,6 +241,10 @@ inductive CoreUnOp where
   | strSliceLen
   | strSliceToString
   | strSliceTrim
+  | hashScalar
+  | hashString
+  | hashStrSlice
+  | debugScalar
   deriving Repr, BEq, DecidableEq
 
 inductive CoreBinOp where
@@ -329,6 +333,7 @@ inductive CoreBinOp where
   | neqUnit
   | eqArenaId
   | neqArenaId
+  | arenaIdCompare
   | eqSlotId
   | neqSlotId
   | slotIdCompare
@@ -337,6 +342,8 @@ inductive CoreBinOp where
   | compactSlotIdCompare
   | eqGcId
   | neqGcId
+  | gcIdCompare
+  | hashCombine
   | lt
   | le
   | gt
@@ -387,6 +394,8 @@ inductive CorePrimOp where
   | taskScope
   | taskSpawn
   | vecNew (dim : Nat)
+  | arrayPop
+  | arrayReplace
   | arraySlice
   | arrayTrySlice
   | sliceTryGet

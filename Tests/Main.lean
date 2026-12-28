@@ -6564,6 +6564,51 @@ private def testMilestone4VerificationSuite : IO Unit := do
     ("proof NestedRefut\n")
     "nested sub-patterns are not supported"
 
+  -- 5. `HolKernel` nested `matchCtor` scrutinee + `ite` condition reduction (fixes composed-fn `induction` / `unfold`!)
+  let nestedRedXy :=
+    "core module NestedRed exposing (Tree(..), mirror, isLeaf, chooseMul)\n\n" ++
+    "data Tree = Leaf Int | Node (Box Tree) (Box Tree)\n\n" ++
+    "mirror : Tree -> Tree\n" ++
+    "mirror t =\n" ++
+    "  case t of\n" ++
+    "    Leaf n -> Leaf n\n" ++
+    "    Node l r -> Node (Box.new (mirror (Box.unbox r))) (Box.new (mirror (Box.unbox l)))\n\n" ++
+    "isLeaf : Tree -> Bool\n" ++
+    "isLeaf t =\n" ++
+    "  case t of\n" ++
+    "    Leaf _ -> True\n" ++
+    "    Node _ _ -> False\n\n" ++
+    "chooseMul : Tree -> Int -> Int\n" ++
+    "chooseMul t x =\n" ++
+    "  case isLeaf t of\n" ++
+    "    True ->\n" ++
+    "      case x >= 0 && x <= 100 of\n" ++
+    "        True -> x * 2\n" ++
+    "        False -> 0\n" ++
+    "    False -> 0\n"
+  assertVerifyOk "block6_reg_hol_nested_match_and_ite_reduction"
+    nestedRedXy
+    ("proof NestedRed\n" ++
+     "discharge_all by arith\n" ++
+     "theorem mirror_inv : forall (t : Tree). mirror (mirror t) = t\n" ++
+     "proof\n" ++
+     "  induction t\n" ++
+     "    case Leaf (n : Int) =>\n" ++
+     "      unfold mirror\n" ++
+     "      show Leaf n = Leaf n by refl\n" ++
+     "    case Node (l : Tree) (r : Tree) =>\n" ++
+     "      unfold mirror\n" ++
+     "      by simp\n" ++
+     "qed\n" ++
+     "theorem choose_leaf_5 : chooseMul (Leaf 1) 5 = 10 by simp [chooseMul, isLeaf]\n")
+    1 3
+  assertVerifyReject "block6_reg_hol_nested_match_reduction_rejects_bogus"
+    nestedRedXy
+    ("proof NestedRed\n" ++
+     "discharge_all by arith\n" ++
+     "theorem bogus : chooseMul (Leaf 1) 5 = 99 by simp [chooseMul, isLeaf]\n")
+    "failed"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations

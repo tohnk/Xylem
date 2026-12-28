@@ -2174,6 +2174,8 @@ def unfoldTermWithProof (fuel : Nat) (thy : HolTheory) (fnNames : List String) (
             return (t3, thAll)
           | _ => return (t2, th2)
         | _ => return (t1, th1)
+      | .matchCtor s adt arms ty =>
+        rewriteSub t s (fun x => .matchCtor x adt arms ty)
       | .ctorApp adt cn cargs ty => do
         let th0 <- Thm.refl t
         let (finT, finTh, _) <-
@@ -2195,85 +2197,71 @@ def unfoldTermWithProof (fuel : Nat) (thy : HolTheory) (fnNames : List String) (
         let th <- Thm.refl t
         return (t, th)
 
-/-- Reduce `matchCtor` on concrete constructors, `ite` on `True`/`False`, and beta redexes,
-    producing a verified equality proof `[] ⊢ t = t'`. -/
+/-- Reduce `matchCtor` on concrete constructors (reducing scrutinees first!), `ite` on
+    `True`/`False` (reducing conditions first!), and beta redexes, producing a verified
+    equality proof `[] ⊢ t = t'`. -/
 def reduceTermWithProof (fuel : Nat) (thy : HolTheory) (t : HolTerm) :
     Except String (HolTerm × Thm) :=
   match fuel with
   | 0 => do let th <- Thm.refl t; return (t, th)
   | fuel' + 1 =>
+    let redBin (l r : HolTerm) (mk : HolTerm -> HolTerm -> HolTerm) : Except String (HolTerm × Thm) := do
+      let (l', thL) <- reduceTermWithProof fuel' thy l
+      let t1 := mk l' r
+      let th1 <- Thm.rewriteTerm thL t t1
+      let (r', thR) <- reduceTermWithProof fuel' thy r
+      let t2 := mk l' r'
+      let th2 <- Thm.rewriteTerm thR t1 t2
+      let thAll <- Thm.trans th1 th2
+      return (t2, thAll)
+    let redUn (a : HolTerm) (mk : HolTerm -> HolTerm) : Except String (HolTerm × Thm) := do
+      let (a', thA) <- reduceTermWithProof fuel' thy a
+      let t1 := mk a'
+      let th1 <- Thm.rewriteTerm thA t t1
+      return (t1, th1)
     match t with
-    | .matchCtor (.ctorApp _ _ _ _) _ _ _ => do
-      let th1 <- Thm.matchReduce thy t
-      match th1.concl with
-      | .eq _ rhs =>
-        let (rhs', th2) <- reduceTermWithProof fuel' thy rhs
-        let thAll <- Thm.trans th1 th2
-        return (rhs', thAll)
-      | _ => return (t, th1)
-    | .ite (.boolLit true) onT onF => do
-      let th1 <- Thm.iteTrue onT onF
-      let (onT', th2) <- reduceTermWithProof fuel' thy onT
-      let thAll <- Thm.trans th1 th2
-      return (onT', thAll)
-    | .ite (.boolLit false) onT onF => do
-      let th1 <- Thm.iteFalse onT onF
-      let (onF', th2) <- reduceTermWithProof fuel' thy onF
-      let thAll <- Thm.trans th1 th2
-      return (onF', thAll)
-    | .app (.lam v vty b) arg => do
-      let th1 <- Thm.beta v vty b arg
-      match th1.concl with
-      | .eq _ rhs =>
-        let (rhs', th2) <- reduceTermWithProof fuel' thy rhs
-        let thAll <- Thm.trans th1 th2
-        return (rhs', thAll)
-      | _ => return (t, th1)
-    | .eq l r => do
-      let (l', thL) <- reduceTermWithProof fuel' thy l
-      let t1 := HolTerm.eq l' r
-      let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' thy r
-      let t2 := HolTerm.eq l' r'
-      let th2 <- Thm.rewriteTerm thR t1 t2
-      let thAll <- Thm.trans th1 th2
-      return (t2, thAll)
-    | .add l r => do
-      let (l', thL) <- reduceTermWithProof fuel' thy l
-      let t1 := HolTerm.add l' r
-      let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' thy r
-      let t2 := HolTerm.add l' r'
-      let th2 <- Thm.rewriteTerm thR t1 t2
-      let thAll <- Thm.trans th1 th2
-      return (t2, thAll)
-    | .sub l r => do
-      let (l', thL) <- reduceTermWithProof fuel' thy l
-      let t1 := HolTerm.sub l' r
-      let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' thy r
-      let t2 := HolTerm.sub l' r'
-      let th2 <- Thm.rewriteTerm thR t1 t2
-      let thAll <- Thm.trans th1 th2
-      return (t2, thAll)
-    | .lt l r => do
-      let (l', thL) <- reduceTermWithProof fuel' thy l
-      let t1 := HolTerm.lt l' r
-      let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' thy r
-      let t2 := HolTerm.lt l' r'
-      let th2 <- Thm.rewriteTerm thR t1 t2
-      let thAll <- Thm.trans th1 th2
-      return (t2, thAll)
-    | .le l r => do
-      let (l', thL) <- reduceTermWithProof fuel' thy l
-      let t1 := HolTerm.le l' r
-      let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceTermWithProof fuel' thy r
-      let t2 := HolTerm.le l' r'
-      let th2 <- Thm.rewriteTerm thR t1 t2
-      let thAll <- Thm.trans th1 th2
-      return (t2, thAll)
+    | .matchCtor s adt arms ty => do
+      let (s', thS) <- reduceTermWithProof fuel' thy s
+      let t1 := HolTerm.matchCtor s' adt arms ty
+      let th1 <- Thm.rewriteTerm thS t t1
+      match s' with
+      | .ctorApp _ _ _ _ => do
+        let thM <- Thm.matchReduce thy t1
+        let th1M <- Thm.trans th1 thM
+        match thM.concl with
+        | .eq _ rhs =>
+          let (rhs', th2) <- reduceTermWithProof fuel' thy rhs
+          let thAll <- Thm.trans th1M th2
+          return (rhs', thAll)
+        | _ => return (t1, th1M)
+      | _ => return (t1, th1)
+    | .ite c onT onF => do
+      let (c', thC) <- reduceTermWithProof fuel' thy c
+      let t1 := HolTerm.ite c' onT onF
+      let th1 <- Thm.rewriteTerm thC t t1
+      match c' with
+      | .boolLit true => do
+        let thI <- Thm.iteTrue onT onF
+        let th1I <- Thm.trans th1 thI
+        let (onT', th2) <- reduceTermWithProof fuel' thy onT
+        let thAll <- Thm.trans th1I th2
+        return (onT', thAll)
+      | .boolLit false => do
+        let thI <- Thm.iteFalse onT onF
+        let th1I <- Thm.trans th1 thI
+        let (onF', th2) <- reduceTermWithProof fuel' thy onF
+        let thAll <- Thm.trans th1I th2
+        return (onF', thAll)
+      | _ => do
+        let (onT', thT) <- reduceTermWithProof fuel' thy onT
+        let t2 := HolTerm.ite c' onT' onF
+        let th2 <- Thm.rewriteTerm thT t1 t2
+        let (onF', thF) <- reduceTermWithProof fuel' thy onF
+        let t3 := HolTerm.ite c' onT' onF'
+        let th3 <- Thm.rewriteTerm thF t2 t3
+        let th12 <- Thm.trans th1 th2
+        let thAll <- Thm.trans th12 th3
+        return (t3, thAll)
     | .app f a => do
       let (f', thF) <- reduceTermWithProof fuel' thy f
       let t1 := HolTerm.app f' a
@@ -2281,8 +2269,31 @@ def reduceTermWithProof (fuel : Nat) (thy : HolTheory) (t : HolTerm) :
       let (a', thA) <- reduceTermWithProof fuel' thy a
       let t2 := HolTerm.app f' a'
       let th2 <- Thm.rewriteTerm thA t1 t2
-      let thAll <- Thm.trans th1 th2
-      return (t2, thAll)
+      let th12 <- Thm.trans th1 th2
+      match f' with
+      | .lam v vty b => do
+        let thB <- Thm.beta v vty b a'
+        let th12B <- Thm.trans th12 thB
+        match thB.concl with
+        | .eq _ rhs =>
+          let (rhs', th3) <- reduceTermWithProof fuel' thy rhs
+          let thAll <- Thm.trans th12B th3
+          return (rhs', thAll)
+        | _ => return (t2, th12B)
+      | _ => return (t2, th12)
+    | .eq l r => redBin l r HolTerm.eq
+    | .and l r => redBin l r HolTerm.and
+    | .or l r => redBin l r HolTerm.or
+    | .imp l r => redBin l r HolTerm.imp
+    | .add l r => redBin l r HolTerm.add
+    | .sub l r => redBin l r HolTerm.sub
+    | .mul l r => redBin l r HolTerm.mul
+    | .ediv l r => redBin l r HolTerm.ediv
+    | .emod l r => redBin l r HolTerm.emod
+    | .lt l r => redBin l r HolTerm.lt
+    | .le l r => redBin l r HolTerm.le
+    | .not a => redUn a HolTerm.not
+    | .neg a => redUn a HolTerm.neg
     | .ctorApp adt cn cargs ty => do
       let th0 <- Thm.refl t
       let (finT, finTh, _) <-
@@ -2379,10 +2390,21 @@ def tacticSimp (thy : HolTheory) (fnNames : List String) (hyps : List HolTerm) (
                   else
                     match tm with
                     | .eq a b => .eq (rwTerm rf' a) (rwTerm rf' b)
+                    | .and a b => .and (rwTerm rf' a) (rwTerm rf' b)
+                    | .or a b => .or (rwTerm rf' a) (rwTerm rf' b)
+                    | .imp a b => .imp (rwTerm rf' a) (rwTerm rf' b)
+                    | .not a => .not (rwTerm rf' a)
+                    | .neg a => .neg (rwTerm rf' a)
                     | .app f a => .app (rwTerm rf' f) (rwTerm rf' a)
                     | .add a b => .add (rwTerm rf' a) (rwTerm rf' b)
                     | .sub a b => .sub (rwTerm rf' a) (rwTerm rf' b)
                     | .mul a b => .mul (rwTerm rf' a) (rwTerm rf' b)
+                    | .ediv a b => .ediv (rwTerm rf' a) (rwTerm rf' b)
+                    | .emod a b => .emod (rwTerm rf' a) (rwTerm rf' b)
+                    | .lt a b => .lt (rwTerm rf' a) (rwTerm rf' b)
+                    | .le a b => .le (rwTerm rf' a) (rwTerm rf' b)
+                    | .ite c a b => .ite (rwTerm rf' c) (rwTerm rf' a) (rwTerm rf' b)
+                    | .matchCtor s adt arms ty => .matchCtor (rwTerm rf' s) adt arms ty
                     | .ctorApp adt cn as ty => .ctorApp adt cn (as.map (rwTerm rf')) ty
                     | other => other
               let nextG := rwTerm 32 acc.1

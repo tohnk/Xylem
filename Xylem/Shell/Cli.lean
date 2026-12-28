@@ -92,10 +92,88 @@ def loadManifestAt (manifestPath : System.FilePath) : IO (Except String ProjectM
   | .ok m => return .ok m
   | .error e => return .error s!"{manifestPath}:{e.line}: error: {e.message}"
 
+structure ResolvedProjectConfig where
+  entryPath? : Option System.FilePath := none
+  searchDirs : List System.FilePath := []
+  cShims : List System.FilePath := []
+  cFlags : List String := []
+  linkFlags : List String := []
+  noTrapsInCore : Bool := false
+  deriving Repr
+
+private def canonicalizePath (p : System.FilePath) : IO System.FilePath := do
+  try IO.FS.realPath p
+  catch _ => pure p
+
+private def appendUniquePath (xs : List System.FilePath) (p : System.FilePath) : List System.FilePath :=
+  if xs.contains p then xs else xs ++ [p]
+
+/-- Recursively load a project's `xylem.toml` and all transitive local path `[dependencies]`,
+    collecting module search directories, base + host-OS C/Obj-C shims, compiler flags, and link flags.
+    Detects circular dependencies and visits diamond dependencies only once. -/
+def loadProjectGraph (projRoot : System.FilePath) : IO (Except String ResolvedProjectConfig) := do
+  let rootCanon <- canonicalizePath projRoot
+  let rec visit (fuel : Nat) (pkgRoot : System.FilePath) (isRoot : Bool)
+      (activeStack : List System.FilePath) (visited : List System.FilePath)
+      (acc : ResolvedProjectConfig) :
+      IO (Except String (ResolvedProjectConfig × List System.FilePath)) := do
+    match fuel with
+    | 0 => return .error s!"dependency graph depth limit exceeded at `{pkgRoot}`"
+    | fuel' + 1 =>
+      let canon <- canonicalizePath pkgRoot
+      if activeStack.contains canon then
+        return .error s!"circular dependency detected in `xylem.toml` involving `{canon}`"
+      if visited.contains canon then
+        return .ok (acc, visited)
+      let manifestPath := canon / "xylem.toml"
+      if !(<- isUsableFile manifestPath) then
+        return .error s!"dependency manifest not found: {manifestPath}"
+      let mf <-
+        match <- loadManifestAt manifestPath with
+        | .ok m => pure m
+        | .error err => return .error err
+      let mut curAcc := acc
+      if isRoot then
+        curAcc := { curAcc with
+          entryPath? := some (canon / mf.entry)
+          noTrapsInCore := mf.noTrapsInCore
+        }
+      let srcDir := canon / "src"
+      if (<- isUsableDir srcDir) then
+        curAcc := { curAcc with searchDirs := appendUniquePath curAcc.searchDirs srcDir }
+      curAcc := { curAcc with searchDirs := appendUniquePath curAcc.searchDirs canon }
+      let osShims := if hostIsMacOS then mf.macosCShims else mf.linuxCShims
+      let osCFlags := if hostIsMacOS then mf.macosCFlags else mf.linuxCFlags
+      let osLinkFlags := if hostIsMacOS then mf.macosLinkFlags else mf.linuxLinkFlags
+      for s in mf.cShims ++ osShims do
+        let shimPath <- canonicalizePath (canon / (s : System.FilePath))
+        curAcc := { curAcc with cShims := appendUniquePath curAcc.cShims shimPath }
+      curAcc := { curAcc with
+        cFlags := curAcc.cFlags ++ mf.cFlags ++ osCFlags
+        linkFlags := curAcc.linkFlags ++ mf.linkFlags ++ osLinkFlags
+      }
+      let mut curVisited := visited
+      let nextStack := canon :: activeStack
+      for (depName, depRel) in mf.dependencies do
+        let depDir := canon / (depRel : System.FilePath)
+        if !(<- isUsableDir depDir) then
+          return .error s!"dependency `{depName}` directory not found: {depDir} (referenced by {manifestPath})"
+        match <- visit fuel' depDir false nextStack curVisited curAcc with
+        | .error err => return .error err
+        | .ok (nextAcc, nextVisited) =>
+          curAcc := nextAcc
+          curVisited := nextVisited
+      return .ok (curAcc, canon :: curVisited)
+  match <- visit 64 rootCanon true [] [] {} with
+  | .error err => return .error err
+  | .ok (cfg, _) => return .ok cfg
+
 /-- Resolve all transitive `import Foo.Bar` dependencies for an initial set of `(filePath, sourceText)`
-    files, searching `<projectRoot>/src/`, each loaded file's parent directory, and `<stdDir>/`. -/
+    files, searching `<projectRoot>/src/`, dependency search directories, each loaded file's parent
+    directory, and `<stdDir>/`. -/
 def resolveImportedSources (initialSources : List (String × String))
-    (projectRoot? : Option System.FilePath := none) : IO (Except String (List (String × String))) := do
+    (projectRoot? : Option System.FilePath := none)
+    (extraSearchDirs : List System.FilePath := []) : IO (Except String (List (String × String))) := do
   let stdDir? <- resolveStdDir
   let mut loaded : List (String × String) := initialSources
   let mut loadedModNames : List String := []
@@ -104,13 +182,15 @@ def resolveImportedSources (initialSources : List (String × String))
   if let some root := projectRoot? then
     let srcDir := root / "src"
     if (<- isUsableDir srcDir) then
-      searchDirs := searchDirs ++ [srcDir]
-    searchDirs := searchDirs ++ [root]
+      searchDirs := appendUniquePath searchDirs srcDir
+    searchDirs := appendUniquePath searchDirs root
+  for d in extraSearchDirs do
+    if (<- isUsableDir d) then
+      searchDirs := appendUniquePath searchDirs d
   for (fp, src) in initialSources do
     let p : System.FilePath := fp
     if let some par := p.parent then
-      if !searchDirs.contains par then
-        searchDirs := searchDirs ++ [par]
+      searchDirs := appendUniquePath searchDirs par
     match parse src with
     | .ok m =>
       loadedModNames := m.name :: loadedModNames
@@ -121,8 +201,7 @@ def resolveImportedSources (initialSources : List (String × String))
       -- Leave parse errors to be reported cleanly by `compileModulesToCore` with full spans.
       pure ()
   if let some stdD := stdDir? then
-    if !searchDirs.contains stdD then
-      searchDirs := searchDirs ++ [stdD]
+    searchDirs := appendUniquePath searchDirs stdD
 
   let mut fuel : Nat := 256
   while !pendingImports.isEmpty && fuel > 0 do
@@ -164,53 +243,54 @@ private def discoverSiblingProofs (sources : List (String × String)) :
 
 private def loadSourceFiles (filePaths : List String)
     (projectRoot? : Option System.FilePath := none) :
-    IO (Except String (List (String × String) × List System.FilePath × Bool)) := do
+    IO (Except String (List (String × String) × ResolvedProjectConfig)) := do
   let cwd <- IO.currentDir
   let mut actualPaths := filePaths
-  let mut extraShims : List System.FilePath := []
-  let mut noTrapsInCore : Bool := false
+  let mut projCfg : ResolvedProjectConfig := {}
   let mut root? := projectRoot?
   if actualPaths.isEmpty then
     match <- findProjectManifest cwd with
     | none =>
       return .error "no input `.xy` files specified (and no `xylem.toml` found)"
-    | some (projRoot, manifestPath) =>
+    | some (projRoot, _) =>
       root? := some projRoot
-      match <- loadManifestAt manifestPath with
+      match <- loadProjectGraph projRoot with
       | .error err => return .error err
-      | .ok mf =>
-        let entryP := projRoot / mf.entry
+      | .ok cfg =>
+        projCfg := cfg
+        let entryP := cfg.entryPath?.getD (projRoot / "src/Main.xy")
         actualPaths := [entryP.toString]
-        extraShims := mf.cShims.map (fun (s : String) => projRoot / (s : System.FilePath))
-        noTrapsInCore := mf.noTrapsInCore
   else if root?.isNone then
     if let some firstFp := actualPaths.head? then
       let p : System.FilePath := firstFp
       let startD := (p.parent).getD cwd
-      if let some (projRoot, manifestPath) <- findProjectManifest startD then
+      if let some (projRoot, _) <- findProjectManifest startD then
         root? := some projRoot
-        match <- loadManifestAt manifestPath with
+        match <- loadProjectGraph projRoot with
         | .error err => return .error err
-        | .ok mf =>
-          extraShims := mf.cShims.map (fun (s : String) => projRoot / (s : System.FilePath))
-          noTrapsInCore := mf.noTrapsInCore
+        | .ok cfg => projCfg := cfg
+  else if let some projRoot := root? then
+    if (<- isUsableFile (projRoot / "xylem.toml")) then
+      match <- loadProjectGraph projRoot with
+      | .error err => return .error err
+      | .ok cfg => projCfg := cfg
   let mut sources : List (String × String) := []
   for fp in actualPaths do
     if !(<- System.FilePath.pathExists fp) then
       return .error s!"file not found: {fp}"
     let src <- IO.FS.readFile fp
     sources := sources ++ [(fp, src)]
-  match <- resolveImportedSources sources root? with
+  match <- resolveImportedSources sources root? projCfg.searchDirs with
   | .error err => return .error err
-  | .ok resolved => return .ok (resolved, extraShims, noTrapsInCore)
+  | .ok resolved => return .ok (resolved, projCfg)
 
 private def loadAndCompileFiles (filePaths : List String) :
-    IO (Except String (CoreProgram × List (String × String) × List System.FilePath × Bool)) := do
+    IO (Except String (CoreProgram × List (String × String) × ResolvedProjectConfig)) := do
   match <- loadSourceFiles filePaths with
   | .error msg => return .error msg
-  | .ok (sources, manifestShims, noTrapsInCore) =>
+  | .ok (sources, projCfg) =>
     match compileModulesToCore sources with
-    | .ok prog => return .ok (prog, sources, manifestShims, noTrapsInCore)
+    | .ok prog => return .ok (prog, sources, projCfg)
     | .error err =>
       let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
       return .error d.format
@@ -256,7 +336,7 @@ private def runExportHol (filePaths : List String) : IO UInt32 := do
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (sources, _, _) =>
+  | .ok (sources, _) =>
     match exportModulesToHol sources with
     | .error err =>
       let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
@@ -271,7 +351,8 @@ private def runVerify (parsed : ParsedArgs) : IO UInt32 := do
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (sources, _, noTrapsInCore) =>
+  | .ok (sources, projCfg) =>
+    let noTrapsInCore := projCfg.noTrapsInCore
     match parsed.proofPath? with
     | some proofPath =>
       if !(<- System.FilePath.pathExists proofPath) then
@@ -301,7 +382,7 @@ private def runCheck (filePaths : List String) : IO UInt32 := do
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (prog, _, _, _) =>
+  | .ok (prog, _, _) =>
     IO.println s!"ok: {prog.moduleName} ({prog.layer.name}, {prog.functions.length} fn(s))"
     return 0
 
@@ -310,7 +391,7 @@ private def runEval (filePaths : List String) : IO UInt32 := do
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (prog, _, _, _) =>
+  | .ok (prog, _, _) =>
     match evalMain prog with
     | .ok v =>
       IO.println v.render
@@ -330,7 +411,7 @@ private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO 
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (prog, _, _, _) =>
+  | .ok (prog, _, _) =>
     let ll <-
       match emitLlvmModule prog true with
       | .ok s => pure s
@@ -366,13 +447,13 @@ private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO 
 def buildFiles (filePaths : List String) (outBin : System.FilePath)
     (cShims : List System.FilePath := [])
     (extraFlags : Array String := #["-O2"]) : IO (Except String Unit) := do
-  let (prog, sources, manifestShims, noTrapsInCore) <-
+  let (prog, sources, projCfg) <-
     match <- loadAndCompileFiles filePaths with
     | .ok p => pure p
     | .error msg => return .error msg
   -- When `[verify] no_traps_in_core = true` in `xylem.toml`, `xylem build` automatically runs
   -- full bottom-up verification before codegen so strict projects cannot emit unverified binaries.
-  if noTrapsInCore then
+  if projCfg.noTrapsInCore then
     let proofs <- discoverSiblingProofs sources
     match verifyProjectModules sources proofs true filePaths with
     | .error msg => return .error msg
@@ -398,7 +479,8 @@ def buildFiles (filePaths : List String) (outBin : System.FilePath)
   match <- verifyLlvmIr tc llPath with
   | .error err => return .error err
   | .ok () => pure ()
-  compileLlvmIr tc llPath (runtimeC :: (manifestShims ++ cShims)) outBin extraFlags
+  compileLlvmIr tc llPath (runtimeC :: (projCfg.cShims ++ cShims)) outBin extraFlags
+    projCfg.cFlags.toArray projCfg.linkFlags.toArray
 
 private def runBuild (parsed : ParsedArgs) : IO UInt32 := do
   let outBin : System.FilePath := parsed.outPath?.getD "out/a.out"
@@ -469,28 +551,35 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
   let cwd <- IO.currentDir
   let mut targetFiles := filePaths
   let mut root? := projectRoot?
-  let mut manifestShims : List System.FilePath := []
+  let mut projCfg : ResolvedProjectConfig := {}
   if targetFiles.isEmpty then
     let searchStart := root?.getD cwd
     match <- findProjectManifest searchStart with
     | none => return .error "no `.xy` files specified and no `xylem.toml` found for `xylem test`"
-    | some (projRoot, manifestPath) =>
+    | some (projRoot, _) =>
       root? := some projRoot
-      match <- loadManifestAt manifestPath with
+      match <- loadProjectGraph projRoot with
       | .error err => return .error err
-      | .ok mf =>
-        manifestShims := mf.cShims.map (fun (s : String) => projRoot / (s : System.FilePath))
+      | .ok cfg =>
+        projCfg := cfg
         targetFiles <- collectXyFilesRecursive (projRoot / "src")
         if targetFiles.isEmpty then
-          targetFiles := [(projRoot / mf.entry).toString]
+          let entryP := cfg.entryPath?.getD (projRoot / "src/Main.xy")
+          targetFiles := [entryP.toString]
   else if root?.isNone then
     if let some firstFp := targetFiles.head? then
       let p : System.FilePath := firstFp
       let startD := (p.parent).getD cwd
-      if let some (projRoot, manifestPath) <- findProjectManifest startD then
+      if let some (projRoot, _) <- findProjectManifest startD then
         root? := some projRoot
-        if let .ok mf <- loadManifestAt manifestPath then
-          manifestShims := mf.cShims.map (fun (s : String) => projRoot / (s : System.FilePath))
+        match <- loadProjectGraph projRoot with
+        | .error err => return .error err
+        | .ok cfg => projCfg := cfg
+  else if let some projRoot := root? then
+    if (<- isUsableFile (projRoot / "xylem.toml")) then
+      match <- loadProjectGraph projRoot with
+      | .error err => return .error err
+      | .ok cfg => projCfg := cfg
 
   let mut initSources : List (String × String) := []
   for fp in targetFiles do
@@ -500,7 +589,7 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
     initSources := initSources ++ [(fp, src)]
 
   let allSources <-
-    match <- resolveImportedSources initSources root? with
+    match <- resolveImportedSources initSources root? projCfg.searchDirs with
     | .ok s => pure s
     | .error err => return .error err
 
@@ -593,7 +682,8 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
   match <- verifyLlvmIr tc llPath with
   | .error err => return .error err
   | .ok () => pure ()
-  match <- compileLlvmIr tc llPath (runtimeC :: (manifestShims ++ cShims)) binPath #["-O2"] with
+  match <- compileLlvmIr tc llPath (runtimeC :: (projCfg.cShims ++ cShims)) binPath #["-O2"]
+      projCfg.cFlags.toArray projCfg.linkFlags.toArray with
   | .error err => return .error err
   | .ok () => pure ()
   let res <- IO.Process.output { cmd := binPath.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }

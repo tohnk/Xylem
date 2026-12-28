@@ -8,6 +8,21 @@ Supports:
   name = "my_app"
   entry = "src/Main.xy"
   c_shims = ["c/shim.c"]
+  c_flags = ["-O2"]
+  link_flags = ["-lm"]
+
+  [package.macos]
+  c_shims = ["c/platform_macos.m"]
+  c_flags = ["-fobjc-arc"]
+  link_flags = ["-framework", "Cocoa", "-framework", "Metal"]
+
+  [package.linux]
+  c_shims = ["c/platform_linux.c"]
+  c_flags = []
+  link_flags = []
+
+  [dependencies]
+  platform = "../../libs/platform"
 
   [verify]
   no_traps_in_core = false
@@ -23,6 +38,15 @@ structure ProjectManifest where
   name : String := "xylem_project"
   entry : String := "src/Main.xy"
   cShims : List String := []
+  cFlags : List String := []
+  linkFlags : List String := []
+  macosCShims : List String := []
+  macosCFlags : List String := []
+  macosLinkFlags : List String := []
+  linuxCShims : List String := []
+  linuxCFlags : List String := []
+  linuxLinkFlags : List String := []
+  dependencies : List (String × String) := []
   noTrapsInCore : Bool := false
   deriving Repr, BEq
 
@@ -126,8 +150,9 @@ def parseManifest (src : String) : Except ManifestError ProjectManifest := do
       pure ()
     else if cleaned.startsWith "[" && cleaned.endsWith "]" then
       let secName := ((cleaned.drop 1).dropEnd 1).toString.trimAscii.toString
-      if secName != "package" && secName != "verify" then
-        throw { line := lineNo, message := s!"unknown section `[{secName}]` in `xylem.toml` (supported: `[package]`, `[verify]`)" }
+      if secName != "package" && secName != "package.macos" && secName != "package.linux"
+          && secName != "dependencies" && secName != "verify" then
+        throw { line := lineNo, message := s!"unknown section `[{secName}]` in `xylem.toml` (supported: `[package]`, `[package.macos]`, `[package.linux]`, `[dependencies]`, `[verify]`)" }
       curSection := secName
     else
       match splitKeyVal cleaned with
@@ -150,11 +175,44 @@ def parseManifest (src : String) : Except ManifestError ProjectManifest := do
         | "package", "c_shims" =>
           let xs <- parseTomlStringArray lineNo v
           manifest := { manifest with cShims := xs }
+        | "package", "c_flags" =>
+          let xs <- parseTomlStringArray lineNo v
+          manifest := { manifest with cFlags := xs }
+        | "package", "link_flags" =>
+          let xs <- parseTomlStringArray lineNo v
+          manifest := { manifest with linkFlags := xs }
+        | "package.macos", "c_shims" =>
+          let xs <- parseTomlStringArray lineNo v
+          manifest := { manifest with macosCShims := xs }
+        | "package.macos", "c_flags" =>
+          let xs <- parseTomlStringArray lineNo v
+          manifest := { manifest with macosCFlags := xs }
+        | "package.macos", "link_flags" =>
+          let xs <- parseTomlStringArray lineNo v
+          manifest := { manifest with macosLinkFlags := xs }
+        | "package.linux", "c_shims" =>
+          let xs <- parseTomlStringArray lineNo v
+          manifest := { manifest with linuxCShims := xs }
+        | "package.linux", "c_flags" =>
+          let xs <- parseTomlStringArray lineNo v
+          manifest := { manifest with linuxCFlags := xs }
+        | "package.linux", "link_flags" =>
+          let xs <- parseTomlStringArray lineNo v
+          manifest := { manifest with linuxLinkFlags := xs }
+        | "dependencies", depName =>
+          if depName.isEmpty then
+            throw { line := lineNo, message := "empty dependency name in `[dependencies]` of `xylem.toml`" }
+          if manifest.dependencies.any (fun (n, _) => n == depName) then
+            throw { line := lineNo, message := s!"duplicate dependency `{depName}` in `[dependencies]` of `xylem.toml`" }
+          let depPath <- parseTomlString lineNo v
+          if depPath.isEmpty then
+            throw { line := lineNo, message := s!"empty path for dependency `{depName}` in `xylem.toml`" }
+          manifest := { manifest with dependencies := manifest.dependencies ++ [(depName, depPath)] }
         | "verify", "no_traps_in_core" =>
           let b <- parseTomlBool lineNo v
           manifest := { manifest with noTrapsInCore := b }
         | "", _ =>
-          throw { line := lineNo, message := s!"key `{k}` must appear inside a `[package]` or `[verify]` section in `xylem.toml`" }
+          throw { line := lineNo, message := s!"key `{k}` must appear inside a `[package]`, `[dependencies]`, or `[verify]` section in `xylem.toml`" }
         | sec, key =>
           throw { line := lineNo, message := s!"unknown key `{key}` in `[{sec}]` of `xylem.toml`" }
   if !sawName then

@@ -416,7 +416,7 @@ inductive BuiltinOp where
   | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine
   | fileOpenWrite | fileOpenAppend | fileOpenRead | fileWrite | fileWriteBytes | fileReadAll | fileReadBytes | fileClose
   | fileExists | fileRemove | dirList | dirCreateAll
-  | processArgs | processRun | envGet | timeNowMs | timeMonotonicMs
+  | processArgs | processRun | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
   | taskScope | taskSpawn
   | chanNew | chanCloneSender | chanSend | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
   | oneshotNew | oneshotSend | oneshotRecv
@@ -427,7 +427,7 @@ def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .dirList | .dirCreateAll
-  | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs
+  | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
@@ -1120,6 +1120,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Env", "get" => some (.envGet, mono (.fn [.borrow "_elid0" .string] resIoMaybeStr))
   | "Time", "nowMs" => some (.timeNowMs, mono (.fn [.unit] .int))
   | "Time", "monotonicMs" => some (.timeMonotonicMs, mono (.fn [.unit] .int))
+  | "Time", "monotonicNs" => some (.timeMonotonicNs, mono (.fn [.unit] .int))
+  | "Time", "sleepMs" => some (.timeSleepMs, mono (.fn [.int] .unit))
   | "Task", "scope" =>
     some (.taskScope, { quantVars := [0], linearVars := [0], eqVars := []
                       , ty := .fn [.fn [.scope] (.tuple [.scope, .tVar 0])] (.tVar 0) })

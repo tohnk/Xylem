@@ -1473,7 +1473,7 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .debugScalar => stripBorrows resTy = .string
   | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .dirList | .dirCreateAll
-  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs
+  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => False
@@ -1935,7 +1935,7 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
     cases v <;> (try cases ‹Bool›) <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hOp]; exact .string _)
   | consoleReadLine | fileOpenWrite | fileOpenAppend | fileOpenRead | fileReadAll | fileReadBytes | fileClose
   | fileExists | fileRemove | dirList | dirCreateAll
-  | processArgs | envGet | timeNowMs | timeMonotonicMs
+  | processArgs | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
   | chanNew | chanCloneSender | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
   | oneshotNew | oneshotRecv
   | reqChanNew | reqChanCloneSender | reqChanCloseSender | reqChanAccept | reqChanCloseReceiver =>

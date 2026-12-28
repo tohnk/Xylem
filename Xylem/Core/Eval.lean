@@ -774,7 +774,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | _ => .ok (.string "<opaque>")
   | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .dirList | .dirCreateAll
-  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs
+  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver =>

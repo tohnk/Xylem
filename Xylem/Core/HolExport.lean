@@ -87,7 +87,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .dirList | .dirCreateAll
-  | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs
+  | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
@@ -117,7 +117,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .consoleReadLine
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .dirList | .dirCreateAll
-  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs
+  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
@@ -360,6 +360,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .envGet => "Env.get"
   | .timeNowMs => "Time.nowMs"
   | .timeMonotonicMs => "Time.monotonicMs"
+  | .timeMonotonicNs => "Time.monotonicNs"
+  | .timeSleepMs => "Time.sleepMs"
   | .taskScope => "Task.scope"
   | .taskSpawn => "Task.spawn"
   | .chanNew => "Channel.new"

@@ -2202,6 +2202,12 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .timeMonotonicMs =>
     match args with | [u] => return (.unary .timeMonotonicMs u .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Time.monotonicMs" }
+  | .timeMonotonicNs =>
+    match args with | [u] => return (.unary .timeMonotonicNs u .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Time.monotonicNs" }
+  | .timeSleepMs =>
+    match args with | [ms] => return (.unary .timeSleepMs ms .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Time.sleepMs" }
   | .taskScope =>
     match args with | [bodyFn] => return (.primCall .taskScope [bodyFn] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Task.scope" }

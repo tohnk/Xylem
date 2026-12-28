@@ -2485,6 +2485,33 @@ private def testRejections : IO Unit := do
   | .error e =>
     if !containsSubstr e.message "unknown section" then
       throw <| IO.userError s!"FAIL [stage7_manifest_unknown_section]: unexpected `{e.message}`"
+  -- Block A manifest parser positive & negative tests (dependencies + OS-scoped flags/shims)
+  let blockAMfSrc :=
+    "[package]\nname = \"my_game\"\nc_flags = [\"-Wall\"]\nlink_flags = [\"-lm\"]\n\n" ++
+    "[package.macos]\nc_shims = [\"c/plat.m\"]\nc_flags = [\"-fobjc-arc\"]\nlink_flags = [\"-framework\", \"Cocoa\", \"-framework\", \"Metal\"]\n\n" ++
+    "[package.linux]\nc_shims = [\"c/plat.c\"]\nlink_flags = [\"-lX11\"]\n\n" ++
+    "[dependencies]\nplatform = \"../../libs/platform\"\nui = \"../../libs/ui\"\n\n" ++
+    "[verify]\nno_traps_in_core = true\n"
+  match parseManifest blockAMfSrc with
+  | .error e => throw <| IO.userError s!"FAIL [block_a_manifest_ok]: {e.message}"
+  | .ok mf =>
+    if mf.name != "my_game" || mf.cFlags != ["-Wall"] || mf.linkFlags != ["-lm"]
+        || mf.macosCShims != ["c/plat.m"] || mf.macosCFlags != ["-fobjc-arc"]
+        || mf.macosLinkFlags != ["-framework", "Cocoa", "-framework", "Metal"]
+        || mf.linuxCShims != ["c/plat.c"] || mf.linuxLinkFlags != ["-lX11"]
+        || mf.dependencies != [("platform", "../../libs/platform"), ("ui", "../../libs/ui")]
+        || !mf.noTrapsInCore then
+      throw <| IO.userError s!"FAIL [block_a_manifest_ok]: unexpected parsed manifest: {repr mf}"
+  match parseManifest "[package]\nname = \"a\"\n[dependencies]\nfoo = \"../a\"\nfoo = \"../b\"\n" with
+  | .ok _ => throw <| IO.userError "FAIL [block_a_manifest_dup_dep]: expected error"
+  | .error e =>
+    if !containsSubstr e.message "duplicate dependency" then
+      throw <| IO.userError s!"FAIL [block_a_manifest_dup_dep]: unexpected `{e.message}`"
+  match parseManifest "[package]\nname = \"a\"\n[package.macos]\nbogus = []\n" with
+  | .ok _ => throw <| IO.userError "FAIL [block_a_manifest_bad_macos_key]: expected error"
+  | .error e =>
+    if !containsSubstr e.message "unknown key" then
+      throw <| IO.userError s!"FAIL [block_a_manifest_bad_macos_key]: unexpected `{e.message}`"
 
   -- === Stage 8 rejections: `format` layer rename, `try` rules, `defer`/`errdefer` layer & linearity ===
   assertReject "stage8_reject_old_pure_module_header"
@@ -2608,6 +2635,12 @@ private def testRejections : IO Unit := do
     "shell"
   assertReject "cli_reject_time_in_format"
     "format module BadOs4 exposing (f)\n\nf : Unit -> Int\nf () = Time.nowMs ()\n"
+    "shell"
+  assertReject "block_a_reject_monotonic_ns_in_core"
+    "core module BadTimeNs exposing (f)\n\nf : Unit -> Int\nf () = Time.monotonicNs ()\n"
+    "shell"
+  assertReject "block_a_reject_sleep_ms_in_format"
+    "format module BadSleep exposing (f)\n\nf : Int -> Unit\nf n = Time.sleepMs n\n"
     "shell"
   assertReject "cli_reject_file_exists_in_core"
     "core module BadOs5 exposing (f)\n\nf : Unit -> Bool\nf () = File.exists &\"a\"\n"
@@ -5687,6 +5720,97 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   let cliRunAsan <- IO.Process.output { cmd := cliOsAsanBin.toString, args := #["--exit42"], env := cliEnv }
   if cliRunAsan.exitCode != 42 || cliRunAsan.stdout != "RAW:--exit42:val123:none:fs_proc_ok\n" || cliRunAsan.stderr != "ERR:done\n" then
     throw <| IO.userError s!"FAIL [cli_os_shell_asan_run]: exit={cliRunAsan.exitCode} stdout=`{cliRunAsan.stdout}` stderr=`{cliRunAsan.stderr}`"
+
+  -- Block A end-to-end test: local path `[dependencies]`, OS-scoped Objective-C `.m` + `-fobjc-arc`
+  -- + `-framework Foundation` linking, opaque linear handle `defer`, and `Time.{monotonicNs, sleepMs}`!
+  let depRoot : System.FilePath := "out/block_a_dep_lib"
+  let appRoot : System.FilePath := "out/block_a_app"
+  let cycARoot : System.FilePath := "out/block_a_cyc_a"
+  let cycBRoot : System.FilePath := "out/block_a_cyc_b"
+  IO.FS.createDirAll (depRoot / "c")
+  IO.FS.createDirAll (depRoot / "src" / "DepLib")
+  IO.FS.createDirAll (appRoot / "src")
+  IO.FS.createDirAll (cycARoot / "src")
+  IO.FS.createDirAll cycBRoot
+  IO.FS.writeFile (cycARoot / "xylem.toml") "[package]\nname = \"cyc_a\"\n[dependencies]\nb = \"../block_a_cyc_b\"\n"
+  IO.FS.writeFile (cycARoot / "src" / "Main.xy") "core module Main exposing (main)\nmain : Int\nmain = 0\n"
+  IO.FS.writeFile (cycBRoot / "xylem.toml") "[package]\nname = \"cyc_b\"\n[dependencies]\na = \"../block_a_cyc_a\"\n"
+  let cycRes <- IO.Process.output { cmd := xylemBin.toString, args := #["check", (cycARoot / "src" / "Main.xy").toString] }
+  if cycRes.exitCode == 0 || !containsSubstr cycRes.stderr "circular dependency" then
+    throw <| IO.userError s!"FAIL [block_a_cycle_detect]: exit={cycRes.exitCode} stderr=`{cycRes.stderr}`"
+
+  IO.FS.writeFile (depRoot / "xylem.toml")
+    ("[package]\nname = \"deplib\"\n\n" ++
+     "[package.macos]\nc_shims = [\"c/objc_shim.m\"]\nc_flags = [\"-fobjc-arc\"]\nlink_flags = [\"-framework\", \"Foundation\"]\n\n" ++
+     "[package.linux]\nc_shims = [\"c/linux_shim.c\"]\n")
+  IO.FS.writeFile (depRoot / "c" / "objc_shim.m")
+    ("#import <Foundation/Foundation.h>\n#include <stdint.h>\n" ++
+     "int64_t xy_block_a_objc_len(int64_t n) {\n" ++
+     "  @autoreleasepool {\n" ++
+     "    NSString *s = [NSString stringWithFormat:@\"xylem-%lld\", (long long)n];\n" ++
+     "    return (int64_t)[s length];\n" ++
+     "  }\n" ++
+     "}\n")
+  IO.FS.writeFile (depRoot / "c" / "linux_shim.c")
+    ("#include <stdint.h>\n#include <stdio.h>\n" ++
+     "int64_t xy_block_a_objc_len(int64_t n) {\n" ++
+     "  char buf[64];\n" ++
+     "  return (int64_t)snprintf(buf, sizeof(buf), \"xylem-%lld\", (long long)n);\n" ++
+     "}\n")
+  IO.FS.writeFile (depRoot / "src" / "DepLib" / "Native.xy")
+    ("ffi module DepLib.Native exposing (objcLen)\n\n" ++
+     "foreign objcLen \"xy_block_a_objc_len\" : Int -> Int\n")
+  IO.FS.writeFile (depRoot / "src" / "DepLib" / "Pure.xy")
+    ("core module DepLib.Pure exposing (doubleVal, test_double)\n\n" ++
+     "doubleVal : Int -> Int\n" ++
+     "doubleVal x = x * 2\n\n" ++
+     "test_double : Unit -> Bool\n" ++
+     "test_double () = doubleVal 21 == 42\n")
+  IO.FS.writeFile (depRoot / "src" / "DepLib" / "Api.xy")
+    ("shell module DepLib.Api exposing (Handle, open, measure, close)\n" ++
+     "import DepLib.Native\n\n" ++
+     "linear record Handle = { seed : Int }\n\n" ++
+     "open : Int -> Handle\n" ++
+     "open n = Handle { seed = n }\n\n" ++
+     "measure : &Handle -> Int\n" ++
+     "measure h = Native.objcLen h.seed\n\n" ++
+     "close : Handle -> Unit\n" ++
+     "close (Handle { seed }) =\n" ++
+     "  let _ = seed\n" ++
+     "  in ()\n")
+  IO.FS.writeFile (appRoot / "xylem.toml")
+    ("[package]\nname = \"block_a_app\"\nentry = \"src/Main.xy\"\n\n" ++
+     "[dependencies]\ndeplib = \"../block_a_dep_lib\"\n")
+  IO.FS.writeFile (appRoot / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import DepLib.Api\n" ++
+     "import DepLib.Pure\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let h = Api.open 1234\n" ++
+     "      defer Api.close h\n" ++
+     "      objcLen = Api.measure &h\n" ++
+     "      p = Pure.doubleVal 21\n" ++
+     "      t1 = Time.monotonicNs ()\n" ++
+     "      () = Time.sleepMs 5\n" ++
+     "      t2 = Time.monotonicNs ()\n" ++
+     "      okTime = (t2 > t1) && ((t2 - t1) >= 1000000)\n" ++
+     "      c = Console.printInt c objcLen\n" ++
+     "      c = Console.printInt c p\n" ++
+     "      c = case okTime of\n" ++
+     "        True -> Console.print c &\"time_ok\"\n" ++
+     "        False -> Console.print c &\"time_bad\"\n" ++
+     "  in c\n")
+  let blockABin : System.FilePath := "out/block_a_app_bin"
+  let blockABuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (appRoot / "src" / "Main.xy").toString, "-o", blockABin.toString] }
+  if blockABuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [block_a_dep_objc_build]: exit={blockABuild.exitCode}\nstderr: {blockABuild.stderr}"
+  let blockARun <- IO.Process.output { cmd := blockABin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if blockARun.exitCode != 0 || blockARun.stdout != "10\n42\ntime_ok\n" then
+    throw <| IO.userError s!"FAIL [block_a_dep_objc_run]: exit={blockARun.exitCode} stdout=`{blockARun.stdout}` stderr=`{blockARun.stderr}`"
+  let blockATest <- IO.Process.output { cmd := xylemBin.toString, args := #["test", (depRoot / "src" / "DepLib" / "Pure.xy").toString] }
+  if blockATest.exitCode != 0 || !containsSubstr blockATest.stdout "PASS DepLib.Pure.test_double" then
+    throw <| IO.userError s!"FAIL [block_a_dep_test]: exit={blockATest.exitCode} stdout=`{blockATest.stdout}` stderr=`{blockATest.stderr}`"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do

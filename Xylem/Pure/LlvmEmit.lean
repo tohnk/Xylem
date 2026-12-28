@@ -2048,6 +2048,11 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
   | .timeMonotonicMs =>
     let (r, st) := freshReg "tmms" st
     .ok (r, emitLine s!"  {r} = call i64 @xylem_time_monotonic_ms()" st)
+  | .timeMonotonicNs =>
+    let (r, st) := freshReg "tmns" st
+    .ok (r, emitLine s!"  {r} = call i64 @xylem_time_monotonic_ns()" st)
+  | .timeSleepMs =>
+    .ok ("0", emitLine s!"  call void @xylem_time_sleep_ms(i64 {aStr})" st)
 
 private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     (lhsTy rhsTy resTy : Ty) (st : EmitState) : Except String (String × EmitState) :=
@@ -5525,6 +5530,8 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_env_get(ptr, ptr, ptr)"
        , "declare i64 @xylem_time_now_ms()"
        , "declare i64 @xylem_time_monotonic_ms()"
+       , "declare i64 @xylem_time_monotonic_ns()"
+       , "declare void @xylem_time_sleep_ms(i64)"
        , "declare i64 @xylem_io_error_classify(i64, ptr)"
        , "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)"
        , "declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)"

@@ -233,6 +233,8 @@ inductive CoreUnOp where
   | envGet
   | timeNowMs
   | timeMonotonicMs
+  | timeMonotonicNs
+  | timeSleepMs
   | chanNew
   | chanCloneSender
   | chanCloseSender

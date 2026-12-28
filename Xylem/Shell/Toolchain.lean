@@ -102,14 +102,53 @@ def verifyLlvmIr (tc : Toolchain) (llPath : System.FilePath) : IO (Except String
   else
     return .error s!"opt verify failed (exit {out.exitCode}):\n{out.stderr}"
 
-/-- Compile textual LLVM IR together with optional C runtime sources via `clang`. -/
+/-- True when running on macOS (Darwin). -/
+def hostIsMacOS : Bool := System.Platform.isOSX
+
+/-- Discover the active macOS SDK path via `xcrun --show-sdk-path` so Homebrew `clang`
+    can compile Objective-C `.m` files and link Apple frameworks (`Cocoa`, `Metal`, etc.). -/
+def resolveMacOsSdkPath : IO (Option String) := do
+  if !hostIsMacOS then
+    return none
+  let xcrunCmd <-
+    if (<- isUsableToolFile "/usr/bin/xcrun") then pure "/usr/bin/xcrun"
+    else pure "xcrun"
+  try
+    let out <- runExternalTool xcrunCmd #["--show-sdk-path"]
+    if out.exitCode == 0 then
+      let trimmed := out.stdout.trimAscii.toString
+      if trimmed.isEmpty then return none else return some trimmed
+    else
+      return none
+  catch _ =>
+    return none
+
+/-- Compile textual LLVM IR together with optional C/Objective-C runtime and shim sources via `clang`. -/
 def compileLlvmIr (tc : Toolchain) (llPath : System.FilePath)
     (cSources : List System.FilePath) (outBin : System.FilePath)
-    (extraFlags : Array String := #["-O2"]) : IO (Except String Unit) := do
+    (extraFlags : Array String := #["-O2"])
+    (cFlags : Array String := #[])
+    (linkFlags : Array String := #[]) : IO (Except String Unit) := do
+  let hasIsysroot := extraFlags.any (· == "-isysroot") || cFlags.any (· == "-isysroot")
+  let needsMacSdk :=
+    hostIsMacOS && !hasIsysroot &&
+    (cSources.any (fun p => p.extension == some "m" || p.extension == some "mm") ||
+     linkFlags.any (· == "-framework") ||
+     cFlags.any (· == "-framework"))
+  let sdkFlags : Array String <-
+    if needsMacSdk then
+      match <- resolveMacOsSdkPath with
+      | some sdk => pure #["-isysroot", sdk]
+      | none => pure #[]
+    else
+      pure #[]
   let args : Array String :=
     extraFlags
+    ++ sdkFlags
+    ++ cFlags
     ++ #["-pthread", "-lm", "-Wno-override-module", llPath.toString]
     ++ (cSources.map (·.toString)).toArray
+    ++ linkFlags
     ++ #["-o", outBin.toString]
   let out <- runExternalTool tc.clangPath args
   if out.exitCode == 0 then

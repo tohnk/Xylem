@@ -15,7 +15,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - **Literals.**
   - `Int`: bare decimal (`42`, `1_000_000`) and hex (`0xFF`) literals are always 64-bit signed `Int`.
   - `Float`: bare decimal literals with fractional part (`3.14`, `1.0e-5`) are always 64-bit `Float`.
-  - **Strict typed numeric literal suffixes *(locked, Stage 4)*:** fixed-width numeric constants use explicit suffixes (`42i32`, `10u32`, `0xFFu64`, `255u8`, `1.5f32`), checked for exact range/finiteness **at compile time** (e.g., `300u8` or `1.0e50f32` is a compile-time error). Every literal token has a single unambiguous type, preserving pure HM inference with zero numeric defaulting.
+  - **Strict typed numeric literal suffixes *(implemented, Stage 4)*:** fixed-width numeric constants use explicit suffixes (`42i32`, `10u32`, `0xFFu64`, `255u8`, `1.5f32`), checked for exact range/finiteness **at compile time** (e.g., `300u8` or `1.0e50f32` is a compile-time error). Every literal token has a single unambiguous type, preserving pure HM inference with zero numeric defaulting.
   - `Char`: single-quoted Unicode scalar (`'a'`, `'\n'`).
   - `String`: double-quoted valid UTF-8 (`"hello"`).
   - `Unit`: `()`.
@@ -400,7 +400,7 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
     - Layers 1 & 2 (`core`/`pure`): deterministic scoped fork-join (`Par.join`, `Par.map`) sharing read-only `&'a T` across worker threads with zero `Arc`, atomic runtime alloc/FD/sync counters in `runtime/xylem_rt.c`, and unchanged sequential `Eval`/`HolExport` semantics (verified end-to-end in HOL/Isar and Lean `DropReuse` proofs).
     - Layer 3 (`shell`): structured concurrency (`Task.scope`, `Task.spawn` with compile-time scoped borrow barrier) + split linear channels (`Channel`, `Oneshot`, `ReqChannel`) with **zero `async`/`await` function coloring**, `Console.readLine`, and `!token` linear/state threading sugar.
     - Numerics & SIMD: `assert`, named integer bounds (`*.min`/`*.max`), fixed-width `Int32`/`UInt32`/`UInt64` + wrapping/bitwise ops, `Float`/`Float32` trig & math, SIMD `Vec2`/`Vec3`/`Vec4`, and Odin/Zig built-in primitive/vector operators with zero user-defined overloading and zero numeric defaulting.
-  - **Stage 4 (Locked — Pending Implementation: Bit Shifts & Typed Numeric Literal Suffixes):**
+  - **Stage 4 (Implemented — Bit Shifts & Typed Numeric Literal Suffixes):**
     - `shl`, `lshr`, `ashr` (`Int`/`Int32`), `rotl`, `rotr` (`T -> Int -> T`, trapping `.invalidShift` + HOL VC), plus total `countOnes`, `leadingZeros`, `trailingZeros`.
     - Compile-time range-checked typed literal suffixes (`42i32`, `10u32`, `0xFFu64`, `255u8`, `1.5f32`).
   - **Stage 5 (Locked — Pending Implementation: Unboxed-by-Default Layout, `Box a`, & Bit-Packed Handles):**

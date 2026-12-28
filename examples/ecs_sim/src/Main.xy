@@ -1,0 +1,47 @@
+shell module Main exposing (main)
+
+import Core.Rules
+import Format.Sim
+import Ffi.Renderer
+
+toVerticesLoop : &Array Sim.RenderItem -> Int -> Int -> Array Renderer.Vertex -> Array Renderer.Vertex
+toVerticesLoop items i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let it = Array.get items i
+          v = Renderer.Vertex { pos = it.pos, color = it.color, entityId = it.entityId }
+      in toVerticesLoop items (i + 1) (rem - 1) (Array.push acc v)
+
+sumHeightmapLoop : &Array Float32 -> Int -> Int -> Int -> Int
+sumHeightmapLoop hm i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let v = copy (Array.get hm i)
+          iv = case Float32.toInt v of
+            Just n -> n
+            Nothing -> 0
+      in sumHeightmapLoop hm (i + 1) (rem - 1) (acc + iv)
+
+main : Console -> Console
+main c =
+  let regHp = Rules.spawnAndCheckRegistry ()
+      hmap = Renderer.fillHeightmap (Array.replicate 4 0.0f32) 2.0f32
+      hsum = sumHeightmapLoop &hmap 0 (Array.length &hmap) 0
+      bodies0 = Sim.initialBodies ()
+      bodies1 = Sim.stepBodies 0.5f32 &bodies0
+      bodies2 = Sim.stepBodies 0.5f32 &bodies1
+      sorted = Sim.sortBackToFront bodies2
+      items = Sim.buildRenderItems &sorted
+      verts = toVerticesLoop &items 0 (Array.length &items) []
+      checksum = Renderer.submitVertices &verts
+      hud = Sim.summarizeFrame &sorted 2
+      Console.print !c &hud
+      line2 = String.append "reg_hp=" (String.fromInt regHp)
+      line2 = String.append line2 " hmap_sum="
+      line2 = String.append line2 (String.fromInt hsum)
+      line2 = String.append line2 " vtx_checksum="
+      line2 = String.append line2 (String.fromInt checksum)
+      Console.print !c &line2
+  in c

@@ -1,0 +1,37 @@
+shell module Main exposing (main)
+
+import Core.Model
+import Format.Report
+
+runPipeline : &String -> &String -> Result IoError String
+runPipeline inPath outPath =
+  let fIn = try File.openRead inPath
+      defer File.close fIn
+      raw = try File.readAll !fIn
+      summary = Model.analyzeLog &raw
+      report = Report.renderSummary &summary
+      fOut = try File.openWrite outPath
+      defer File.close fOut
+      try File.write !fOut &report
+  in Ok report
+
+main : Console -> Console
+main c =
+  let inPath = "out/stress_log_input.txt"
+      outPath = "out/stress_log_report.txt"
+      sample = "INFO|api|12\nWARN|api|38\nERROR|db|180\nERROR|db|220\nINFO|auth|15\nERROR|auth|95\ncorrupt_line\n   \nINFO|db|50\n"
+      _ = case File.openWrite &inPath of
+        Ok fw ->
+          let _ = File.write !fw &sample
+              _ = File.close fw
+          in ()
+        Err _ -> ()
+      c = case runPipeline &inPath &outPath of
+        Ok report -> Console.print c &report
+        Err err -> Console.print c &(IoError.debug &err)
+      missingPath = "out/does_not_exist_stress_log.txt"
+      c = case runPipeline &missingPath &outPath of
+        Err NotFound -> Console.print c &"missing_file=NotFound"
+        Err err -> Console.print c &(IoError.debug &err)
+        Ok _ -> Console.print c &"missing_file=unexpected_ok"
+  in c

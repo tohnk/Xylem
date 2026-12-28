@@ -5416,6 +5416,46 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if s8RunOk.exitCode != 0 || s8RunOk.stdout != "7\n" then
     throw <| IO.userError s!"FAIL [stage8_cli_run_strict_ok]: exit={s8RunOk.exitCode} stdout=`{s8RunOk.stdout}` stderr=`{s8RunOk.stderr}`"
 
+  -- === Block 6 Real-World 4-Layer Stress Tests (`examples/log_analyzer` & `examples/ecs_sim`) ===
+  -- Stress Test 1: CLI log analyzer (`no_traps_in_core = false`, zero-copy StrSlice, HashMap, BTreeSet, Array.sortBy, try/defer/IoError, Core.Model.hol)
+  let logVerify <- IO.Process.output { cmd := xylemBin.toString, args := #["verify", "examples/log_analyzer/src/Main.xy"] }
+  if logVerify.exitCode != 0 || !containsSubstr logVerify.stdout "verified: Core.Model (core, 1/1 obligations, 3 theorem(s))" then
+    throw <| IO.userError s!"FAIL [stress_log_analyzer_verify]: exit={logVerify.exitCode}\nstdout: {logVerify.stdout}\nstderr: {logVerify.stderr}"
+  let logTest <- IO.Process.output { cmd := xylemBin.toString, args := #["test", "examples/log_analyzer/src/Core/Model.xy"] }
+  if logTest.exitCode != 0 || !containsSubstr logTest.stdout "test result: 2 passed, 0 failed" then
+    throw <| IO.userError s!"FAIL [stress_log_analyzer_test]: exit={logTest.exitCode}\nstdout: {logTest.stdout}\nstderr: {logTest.stderr}"
+  let logBin : System.FilePath := "out/stress_log_analyzer_bin"
+  let logBuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", "examples/log_analyzer/src/Main.xy", "-o", logBin.toString] }
+  if logBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stress_log_analyzer_build]: exit={logBuild.exitCode}\nstderr: {logBuild.stderr}"
+  let logExpected :=
+    "valid=7 invalid=1 services=3\n" ++
+    "db: total=3 errors=2 avg=150ms max=220ms\n" ++
+    "auth: total=2 errors=1 avg=55ms max=95ms\n" ++
+    "api: total=2 errors=0 avg=25ms max=38ms\n" ++
+    "\nmissing_file=NotFound\n"
+  let logRun <- IO.Process.output { cmd := logBin.toString, args := #[], env := leakEnv }
+  if logRun.exitCode != 0 || logRun.stdout != logExpected then
+    throw <| IO.userError s!"FAIL [stress_log_analyzer_run]: exit={logRun.exitCode} stdout=`{logRun.stdout}` stderr=`{logRun.stderr}`"
+
+  -- Stress Test 2: 4-Layer ECS/Physics Game Simulation (`no_traps_in_core = true` auto-gated `xylem build`, SlotMap/SecondaryMap/CompactSlotMap, Vec3/Vec4/Float32, Par.map, Std.Array.sortBy, flat C-layout Vertex FFI + Array Float32 FFI fill)
+  let ecsVerify <- IO.Process.output { cmd := xylemBin.toString, args := #["verify", "examples/ecs_sim/src/Main.xy"] }
+  if ecsVerify.exitCode != 0 || !containsSubstr ecsVerify.stdout "verified: Core.Rules (core, 4/4 obligations, 8 theorem(s))" then
+    throw <| IO.userError s!"FAIL [stress_ecs_sim_verify]: exit={ecsVerify.exitCode}\nstdout: {ecsVerify.stdout}\nstderr: {ecsVerify.stderr}"
+  let ecsTest <- IO.Process.output { cmd := xylemBin.toString, args := #["test", "examples/ecs_sim/src/Core/Rules.xy"] }
+  if ecsTest.exitCode != 0 || !containsSubstr ecsTest.stdout "test result: 2 passed, 0 failed" then
+    throw <| IO.userError s!"FAIL [stress_ecs_sim_test]: exit={ecsTest.exitCode}\nstdout: {ecsTest.stdout}\nstderr: {ecsTest.stderr}"
+  let ecsBin : System.FilePath := "out/stress_ecs_sim_bin"
+  let ecsBuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", "examples/ecs_sim/src/Main.xy", "-o", ecsBin.toString] }
+  if ecsBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stress_ecs_sim_build]: exit={ecsBuild.exitCode}\nstderr: {ecsBuild.stderr}"
+  let ecsExpected :=
+    "tick=2 bodies=3 front_id=2 reward=2333 tags=2 flags=2 cross=1\n" ++
+    "reg_hp=75 hmap_sum=20 vtx_checksum=800\n"
+  let ecsRun <- IO.Process.output { cmd := ecsBin.toString, args := #[], env := leakEnv }
+  if ecsRun.exitCode != 0 || ecsRun.stdout != ecsExpected then
+    throw <| IO.userError s!"FAIL [stress_ecs_sim_run]: exit={ecsRun.exitCode} stdout=`{ecsRun.stdout}` stderr=`{ecsRun.stderr}`"
+
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
   match verifyModulesWithProof [(s!"{name}.xy", xySrc)] s!"{name}.hol" holSrc with
@@ -6534,5 +6574,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-8 tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 260+ rejection + 86+ HOL/Isar/modular verification & soundness regression + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-8 + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 92+ HOL/Isar/modular verification & soundness regression + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 2 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

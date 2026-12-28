@@ -1,0 +1,119 @@
+core module Core.Rules exposing
+  ( EntityKind(..)
+  , EntityRecord(..)
+  , flagSolid
+  , flagDynamic
+  , flagPlayer
+  , mergeFlags
+  , hasFlag
+  , flagCount
+  , clampHp
+  , applyDamage
+  , computeReward
+  , safeReward
+  , spawnAndCheckRegistry
+  , test_rules_and_flags
+  , test_registry_handles
+  )
+
+data EntityKind = Player | Enemy | Prop deriving (Eq, Ord, Hash, Debug)
+
+record EntityRecord =
+  { kind : EntityKind
+  , hp : Int
+  , flags : UInt32
+  } deriving (Eq, Ord, Hash, Debug)
+
+flagSolid : Unit -> UInt32
+flagSolid () = 1u32
+
+flagDynamic : Unit -> UInt32
+flagDynamic () = 2u32
+
+flagPlayer : Unit -> UInt32
+flagPlayer () = 4u32
+
+mergeFlags : UInt32 -> UInt32 -> UInt32
+mergeFlags a b = UInt32.bitOr a b
+
+hasFlag : UInt32 -> UInt32 -> Bool
+hasFlag mask bit = UInt32.bitAnd mask bit == bit
+
+flagCount : UInt32 -> Int
+flagCount mask = UInt32.countOnes mask
+
+clampHp : Int -> Int -> Int
+clampHp hp maxHp =
+  case maxHp <= 0 of
+    True -> 0
+    False ->
+      case
+        | hp < 0 -> 0
+        | hp > maxHp -> maxHp
+        | otherwise -> hp
+
+applyDamage : Int -> Int -> Int
+applyDamage hp dmg =
+  case hp >= 0 && hp <= 10000 && dmg >= 0 && dmg <= 10000 of
+    False -> 0
+    True ->
+      case dmg >= hp of
+        True -> 0
+        False -> hp - dmg
+
+-- `requires`-guarded core reward formula (enforced by Core/Rules.hol; `format`/`shell` cannot call directly!).
+computeReward : Int -> Int -> Int
+computeReward basePts aliveCount = (basePts * 100) / aliveCount
+
+-- Safe precondition-free entry point for `format` / `shell`.
+safeReward : Int -> Int -> Int
+safeReward basePts aliveCount =
+  case basePts >= 0 && basePts <= 100000 && aliveCount > 0 && aliveCount <= 10000 of
+    True -> computeReward basePts aliveCount
+    False -> 0
+
+-- Verify generational `SlotMap` + `CompactSlotMap` entity storage in Layer 1 `core` (zero traps!).
+spawnAndCheckRegistry : Unit -> Int
+spawnAndCheckRegistry () =
+  let sm = SlotMap.new ()
+      pFlags = mergeFlags (flagSolid ()) (mergeFlags (flagDynamic ()) (flagPlayer ()))
+      eFlags = mergeFlags (flagSolid ()) (flagDynamic ())
+      id0 = SlotMap.insert !sm (EntityRecord { kind = Player, hp = 100, flags = pFlags })
+      id1 = SlotMap.insert !sm (EntityRecord { kind = Enemy, hp = 60, flags = eFlags })
+      id2 = SlotMap.insert !sm (EntityRecord { kind = Prop, hp = 10, flags = flagSolid () })
+      removed = SlotMap.remove !sm id2
+      staleCheck = case SlotMap.get &sm id2 of
+        Nothing -> 1
+        Just _ -> 0
+      hpCheck = case SlotMap.get &sm id0 of
+        Just r -> applyDamage r.hp 25
+        Nothing -> 0
+      _ = removed
+      _ = id1
+      csm = CompactSlotMap.new ()
+      cid0 = CompactSlotMap.insert !csm (EntityRecord { kind = Player, hp = hpCheck, flags = pFlags })
+      cid1 = CompactSlotMap.insert !csm (EntityRecord { kind = Enemy, hp = 40, flags = eFlags })
+      _ = CompactSlotMap.remove !csm cid1
+      cLive = CompactSlotMap.len &csm
+      _ = cid0
+  in case staleCheck == 1 && SlotMap.len &sm == 2 && cLive == 1 of
+    True -> hpCheck
+    False -> 0
+
+test_rules_and_flags : Unit -> Bool
+test_rules_and_flags () =
+  let mask = mergeFlags (flagSolid ()) (flagPlayer ())
+  in hasFlag mask (flagSolid ())
+    && hasFlag mask (flagPlayer ())
+    && not (hasFlag mask (flagDynamic ()))
+    && (flagCount mask == 2)
+    && (clampHp 150 100 == 100)
+    && (clampHp (-5) 100 == 0)
+    && (applyDamage 100 35 == 65)
+    && (applyDamage 20 50 == 0)
+    && (safeReward 15 3 == 500)
+    && (safeReward 15 0 == 0)
+
+test_registry_handles : Unit -> Bool
+test_registry_handles () =
+  spawnAndCheckRegistry () == 75

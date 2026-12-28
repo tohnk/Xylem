@@ -1,0 +1,30 @@
+proof Core.Rules
+
+requires computeReward (basePts : Int) (aliveCount : Int) : basePts >= 0 /\ basePts <= 100000 /\ aliveCount > 0 /\ aliveCount <= 10000
+
+discharge_all by arith
+
+theorem safeReward_zero : forall (p : Int). safeReward p 0 = 0
+proof
+  fix p : Int
+  unfold safeReward
+  by arith
+qed
+
+theorem safeReward_exact : safeReward 15 3 = 500 by simp [safeReward, computeReward]
+
+theorem applyDamage_nonneg : forall (hp : Int). forall (dmg : Int). applyDamage hp dmg >= 0
+proof
+  fix hp : Int
+  fix dmg : Int
+  unfold applyDamage
+  by arith
+qed
+
+theorem clampHp_nonneg : forall (hp : Int). forall (maxHp : Int). clampHp hp maxHp >= 0
+proof
+  fix hp : Int
+  fix maxHp : Int
+  unfold clampHp
+  by arith
+qed

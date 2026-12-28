@@ -1,0 +1,125 @@
+format module Format.Sim exposing
+  ( Body(..)
+  , RenderItem(..)
+  , initialBodies
+  , stepBodies
+  , sortBackToFront
+  , buildRenderItems
+  , summarizeFrame
+  )
+
+import Std.Array
+import Core.Rules
+
+record Body =
+  { entityId : UInt32
+  , pos : Vec3
+  , vel : Vec3
+  , hp : Int
+  , flags : UInt32
+  }
+
+record RenderItem =
+  { pos : Vec3
+  , color : Vec4
+  , entityId : UInt32
+  }
+
+initialBodies : Unit -> Array Body
+initialBodies () =
+  let pFlags = Rules.mergeFlags (Rules.flagSolid ()) (Rules.mergeFlags (Rules.flagDynamic ()) (Rules.flagPlayer ()))
+      eFlags = Rules.mergeFlags (Rules.flagSolid ()) (Rules.flagDynamic ())
+      sFlags = Rules.flagSolid ()
+      b0 = Body
+        { entityId = 1u32
+        , pos = Vec3.new 0.0f32 1.0f32 2.0f32
+        , vel = Vec3.new 2.0f32 0.0f32 1.0f32
+        , hp = Rules.clampHp 100 100
+        , flags = pFlags
+        }
+      b1 = Body
+        { entityId = 2u32
+        , pos = Vec3.new 3.0f32 0.0f32 6.0f32
+        , vel = Vec3.new (-1.0f32) 1.0f32 (-2.0f32)
+        , hp = Rules.applyDamage 80 20
+        , flags = eFlags
+        }
+      b2 = Body
+        { entityId = 3u32
+        , pos = Vec3.new 1.0f32 2.0f32 1.0f32
+        , vel = Vec3.new 0.0f32 0.0f32 0.0f32
+        , hp = 50
+        , flags = sFlags
+        }
+  in [b0, b1, b2]
+
+integrateBody : Float32 -> &Body -> Body
+integrateBody dt b =
+  let nextPos =
+        case Rules.hasFlag b.flags (Rules.flagDynamic ()) of
+          True -> b.pos + Vec3.scale b.vel dt
+          False -> b.pos
+  in Body
+    { entityId = b.entityId
+    , pos = nextPos
+    , vel = b.vel
+    , hp = b.hp
+    , flags = b.flags
+    }
+
+-- Parallel kinematics step over `&Array Body` using `Par.map`!
+stepBodies : Float32 -> &Array Body -> Array Body
+stepBodies dt bodies =
+  Par.map bodies (\b -> integrateBody dt b)
+
+-- Back-to-front depth sort (larger `pos.z` drawn first) using `Std.Array.sortBy`.
+sortBackToFront : Array Body -> Array Body
+sortBackToFront bodies =
+  Array.sortBy bodies (\a b -> Float32.compare &b.pos.z &a.pos.z)
+
+packItem : &Body -> RenderItem
+packItem b =
+  let col =
+        case Rules.hasFlag b.flags (Rules.flagPlayer ()) of
+          True -> Vec4.new 0.0f32 1.0f32 0.0f32 1.0f32
+          False ->
+            case Rules.hasFlag b.flags (Rules.flagDynamic ()) of
+              True -> Vec4.new 1.0f32 0.0f32 0.0f32 1.0f32
+              False -> Vec4.new 0.5f32 0.5f32 0.5f32 1.0f32
+  in RenderItem { pos = b.pos, color = col, entityId = b.entityId }
+
+buildRenderItems : &Array Body -> Array RenderItem
+buildRenderItems bodies =
+  Par.map bodies (\b -> packItem b)
+
+-- Combine `SlotMap`, `SecondaryMap`, `CompactSlotMap`, `Vec3.cross`/`dot`, and verified `Core.Rules.safeReward`.
+summarizeFrame : &Array Body -> Int -> String
+summarizeFrame bodies tick =
+  let sm = SlotMap.new ()
+      id0 = SlotMap.insert !sm 10
+      id1 = SlotMap.insert !sm 20
+      tags = SecondaryMap.new &sm
+      tags = SecondaryMap.set tags id0 "hero"
+      tags = SecondaryMap.set tags id1 "boss"
+      tagCount = SecondaryMap.len &tags
+      _ = id1
+      n = Array.length bodies
+      first = Array.get bodies 0
+      reward = Rules.safeReward (first.hp + tick * 5) n
+      crossLen = Vec3.length (Vec3.cross (Vec3.new 1.0f32 0.0f32 0.0f32) (Vec3.new 0.0f32 1.0f32 0.0f32))
+      unitCross = case Float32.toInt crossLen of
+        Just v -> v
+        Nothing -> -1
+      s1 = String.append "tick=" (String.fromInt tick)
+      s2 = String.append s1 " bodies="
+      s3 = String.append s2 (String.fromInt n)
+      s4 = String.append s3 " front_id="
+      s5 = String.append s4 (String.fromInt (UInt32.toInt first.entityId))
+      s6 = String.append s5 " reward="
+      s7 = String.append s6 (String.fromInt reward)
+      s8 = String.append s7 " tags="
+      s9 = String.append s8 (String.fromInt tagCount)
+      s10 = String.append s9 " flags="
+      s11 = String.append s10 (String.fromInt (Rules.flagCount first.flags))
+      s12 = String.append s11 " cross="
+  in String.append s12 (String.fromInt unitCross)

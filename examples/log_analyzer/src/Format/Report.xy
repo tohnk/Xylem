@@ -1,0 +1,34 @@
+format module Format.Report exposing (renderSummary)
+
+import Core.Model
+
+formatRow : &Model.ServiceStats -> String
+formatRow st =
+  let avg = Model.safeAvgLatency st.totalLatencyMs st.total
+      s1 = String.append (copy st.name) ": total="
+      s2 = String.append s1 (String.fromInt st.total)
+      s3 = String.append s2 " errors="
+      s4 = String.append s3 (String.fromInt st.errors)
+      s5 = String.append s4 " avg="
+      s6 = String.append s5 (String.fromInt avg)
+      s7 = String.append s6 "ms max="
+      s8 = String.append s7 (String.fromInt st.maxLatencyMs)
+  in String.append s8 "ms\n"
+
+renderRowsLoop : &Array Model.ServiceStats -> Int -> Int -> String -> String
+renderRowsLoop rows i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let line = formatRow (Array.get rows i)
+      in renderRowsLoop rows (i + 1) (rem - 1) (String.append acc line)
+
+renderSummary : &Model.Summary -> String
+renderSummary summary =
+  let h1 = String.append "valid=" (String.fromInt summary.validLines)
+      h2 = String.append h1 " invalid="
+      h3 = String.append h2 (String.fromInt summary.invalidLines)
+      h4 = String.append h3 " services="
+      h5 = String.append h4 (String.fromInt summary.distinctServices)
+      header = String.append h5 "\n"
+  in renderRowsLoop &summary.ranked 0 (Array.length &summary.ranked) header

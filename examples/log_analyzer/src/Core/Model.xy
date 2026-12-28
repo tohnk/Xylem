@@ -1,0 +1,221 @@
+core module Core.Model exposing
+  ( Severity(..)
+  , ParseErr(..)
+  , LogEntry(..)
+  , ServiceStats(..)
+  , Summary(..)
+  , avgLatency
+  , safeAvgLatency
+  , parseUintSlice
+  , parseSeverity
+  , parseLine
+  , analyzeLog
+  , test_parse_line
+  , test_analyze_log
+  )
+
+import Std.Array
+import Std.HashMap
+import Std.BTreeSet
+
+data Severity = Info | Warn | Error deriving (Eq, Ord, Hash, Debug)
+
+data ParseErr
+  = EmptyLine
+  | BadFieldCount Int
+  | UnknownSeverity
+  | BadLatency
+  deriving (Eq, Ord, Hash, Debug)
+
+record LogEntry 'a =
+  { sev : Severity
+  , service : StrSlice 'a
+  , latencyMs : Int
+  } deriving (Eq, Ord)
+
+record ServiceStats =
+  { name : String
+  , total : Int
+  , errors : Int
+  , totalLatencyMs : Int
+  , maxLatencyMs : Int
+  } deriving (Eq, Ord, Hash, Debug)
+
+record Summary =
+  { validLines : Int
+  , invalidLines : Int
+  , distinctServices : Int
+  , ranked : Array ServiceStats
+  } deriving (Eq, Debug)
+
+-- `requires`-guarded core helper (verified via Core/Model.hol; unverified format/shell cannot call directly!).
+avgLatency : Int -> Int -> Int
+avgLatency totalMs count = totalMs / count
+
+-- Precondition-free core entry point safe for `format` / `shell` callers.
+safeAvgLatency : Int -> Int -> Int
+safeAvgLatency totalMs count =
+  case count > 0 && totalMs >= 0 of
+    True -> avgLatency totalMs count
+    False -> 0
+
+parseDigitsLoop : StrSlice -> Int -> Int -> Int -> Result ParseErr Int
+parseDigitsLoop sv i rem acc decreases rem =
+  case rem <= 0 of
+    True -> Ok acc
+    False ->
+      let b = Byte.toInt (StrSlice.byteAt sv i)
+      in case b >= 48 && b <= 57 of
+        False -> Err BadLatency
+        True ->
+          let d = b - 48
+          in parseDigitsLoop sv (i + 1) (rem - 1) (acc * 10 + d)
+
+parseUintSlice : StrSlice -> Result ParseErr Int
+parseUintSlice sv =
+  let s = StrSlice.trim sv
+      n = StrSlice.len s
+  in case n == 0 || n > 12 of
+    True -> Err BadLatency
+    False -> parseDigitsLoop s 0 n 0
+
+parseSeverity : StrSlice -> Result ParseErr Severity
+parseSeverity sv =
+  let s = StrSlice.trim sv
+      infoS = "INFO"
+      warnS = "WARN"
+      errS = "ERROR"
+  in case
+    | s == String.asSlice &infoS -> Ok Info
+    | s == String.asSlice &warnS -> Ok Warn
+    | s == String.asSlice &errS -> Ok Error
+    | otherwise -> Err UnknownSeverity
+
+-- Zero-copy line parser using `StrSlice` + prefix `try` (`LEVEL|service|latency_ms`).
+parseLine : StrSlice 'a -> Result ParseErr (LogEntry 'a)
+parseLine raw =
+  let trimmed = StrSlice.trim raw
+  in case StrSlice.len trimmed == 0 of
+    True -> Err EmptyLine
+    False ->
+      let parts = StrSlice.split trimmed '|'
+          n = Array.length &parts
+      in case n == 3 of
+        False -> Err (BadFieldCount n)
+        True ->
+          let sev = try parseSeverity (copy (Array.get &parts 0))
+              svc = StrSlice.trim (copy (Array.get &parts 1))
+              lat = try parseUintSlice (copy (Array.get &parts 2))
+          in case StrSlice.len svc == 0 of
+            True -> Err (BadFieldCount 2)
+            False -> Ok (LogEntry { sev = sev, service = svc, latencyMs = lat })
+
+maxInt : Int -> Int -> Int
+maxInt a b =
+  case a >= b of
+    True -> a
+    False -> b
+
+recordEntry :
+  HashMap.HashMap String ServiceStats ->
+  BTreeSet.BTreeSet String ->
+  LogEntry 'a ->
+  (HashMap.HashMap String ServiceStats, BTreeSet.BTreeSet String)
+recordEntry statsMap svcSet (LogEntry { sev, service, latencyMs }) =
+  let key = StrSlice.toString service
+      isErr = case sev of
+        Error -> 1
+        _ -> 0
+      svcSet = BTreeSet.insert svcSet (copy key)
+      updated =
+        case HashMap.get &statsMap &key of
+          Nothing ->
+            ServiceStats
+              { name = copy key
+              , total = 1
+              , errors = isErr
+              , totalLatencyMs = latencyMs
+              , maxLatencyMs = latencyMs
+              }
+          Just prev ->
+            ServiceStats
+              { name = copy key
+              , total = prev.total + 1
+              , errors = prev.errors + isErr
+              , totalLatencyMs = prev.totalLatencyMs + latencyMs
+              , maxLatencyMs = maxInt prev.maxLatencyMs latencyMs
+              }
+      statsMap = HashMap.insert statsMap key updated
+  in (statsMap, svcSet)
+
+analyzeLoop :
+  &Array (StrSlice 'a) ->
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  HashMap.HashMap String ServiceStats ->
+  BTreeSet.BTreeSet String ->
+  (Int, Int, HashMap.HashMap String ServiceStats, BTreeSet.BTreeSet String)
+analyzeLoop lines i rem valid invalid statsMap svcSet decreases rem =
+  case rem <= 0 of
+    True -> (valid, invalid, statsMap, svcSet)
+    False ->
+      let line = copy (Array.get lines i)
+      in case parseLine line of
+        Err err ->
+          case err of
+            EmptyLine ->
+              analyzeLoop lines (i + 1) (rem - 1) valid invalid statsMap svcSet
+            _ ->
+              analyzeLoop lines (i + 1) (rem - 1) valid (invalid + 1) statsMap svcSet
+        Ok entry ->
+          let (statsMap, svcSet) = recordEntry statsMap svcSet entry
+          in analyzeLoop lines (i + 1) (rem - 1) (valid + 1) invalid statsMap svcSet
+
+compareStatsRank : &ServiceStats -> &ServiceStats -> Ordering
+compareStatsRank a b =
+  -- Sort by errors descending, then maxLatencyMs descending, then name ascending
+  case Int.compare &b.errors &a.errors of
+    EQ ->
+      case Int.compare &b.maxLatencyMs &a.maxLatencyMs of
+        EQ -> String.compare &a.name &b.name
+        other -> other
+    other -> other
+
+analyzeLog : &String -> Summary
+analyzeLog raw =
+  let lines = StrSlice.split (String.asSlice raw) '\n'
+      (valid, invalid, statsMap, svcSet) =
+        analyzeLoop &lines 0 (Array.length &lines) 0 0 (HashMap.new ()) (BTreeSet.new ())
+      rows = HashMap.fold &statsMap [] (\acc _k st -> Array.push acc (copy st))
+      ranked = Array.sortBy rows (\a b -> compareStatsRank a b)
+  in Summary
+    { validLines = valid
+    , invalidLines = invalid
+    , distinctServices = BTreeSet.len &svcSet
+    , ranked = ranked
+    }
+
+test_parse_line : Unit -> Bool
+test_parse_line () =
+  let raw = " ERROR | auth | 240 "
+      bad = "DEBUG|auth|10"
+      ok1 = case parseLine (String.asSlice &raw) of
+        Ok (LogEntry { sev, service, latencyMs }) ->
+          (sev == Error) && (StrSlice.toString service == "auth") && (latencyMs == 240)
+        Err _ -> False
+      ok2 = parseLine (String.asSlice &bad) == Err UnknownSeverity
+  in ok1 && ok2
+
+test_analyze_log : Unit -> Bool
+test_analyze_log () =
+  let sample = "INFO|api|20\nERROR|db|150\nWARN|api|40\nERROR|db|50\nbadline\nERROR|auth|300\n"
+      Summary { validLines, invalidLines, distinctServices, ranked } = analyzeLog &sample
+      topSvc = Array.get &ranked 0
+  in (validLines == 5)
+    && (invalidLines == 1)
+    && (distinctServices == 3)
+    && (topSvc.name == &"db")
+    && (topSvc.errors == 2)
+    && (safeAvgLatency topSvc.totalLatencyMs topSvc.total == 100)

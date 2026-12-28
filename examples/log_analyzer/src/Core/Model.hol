@@ -1,0 +1,14 @@
+proof Core.Model
+
+requires avgLatency (totalMs : Int) (count : Int) : count > 0 /\ totalMs >= 0
+
+discharge_all by arith
+
+theorem safeAvg_zero : forall (t : Int). safeAvgLatency t 0 = 0
+proof
+  fix t : Int
+  unfold safeAvgLatency
+  by arith
+qed
+
+theorem safeAvg_exact : safeAvgLatency 200 2 = 100 by simp [safeAvgLatency, avgLatency]

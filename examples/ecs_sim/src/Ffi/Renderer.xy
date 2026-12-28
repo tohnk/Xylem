@@ -1,0 +1,10 @@
+ffi module Ffi.Renderer exposing (Vertex(..), submitVertices, fillHeightmap)
+
+record Vertex =
+  { pos : Vec3
+  , color : Vec4
+  , entityId : UInt32
+  }
+
+foreign submitVertices "xy_ecs_submit_vertices" : &Array Vertex -> Int
+foreign fillHeightmap "xy_ecs_fill_heightmap" : Array Float32 -> Float32 -> Array Float32

@@ -372,8 +372,15 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .stringFromInt => some .stringFromInt
   | .stringFromUtf8 => some .stringFromUtf8
   | .arrayLength => some .arrayLength
+  | .boxNew => some .boxNew
+  | .boxUnbox => some .boxUnbox
+  | .boxGet => some .boxGet
   | .arenaNew => some .arenaNew
   | .arenaLen => some .arenaLen
+  | .slotMapNew => some .slotMapNew
+  | .slotMapLen => some .slotMapLen
+  | .compactSlotMapNew => some .compactSlotMapNew
+  | .compactSlotMapLen => some .compactSlotMapLen
   | _ => none
 
 /-- Map every pure binary `BuiltinOp` to its `CoreBinOp` (mirroring `Lower.lean`). -/
@@ -434,6 +441,7 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .arenaAlloc => some .arenaAlloc
   | .arenaGet => some .arenaGet
   | .slotIdCompare => some .slotIdCompare
+  | .compactSlotIdCompare => some .compactSlotIdCompare
   | _ => none
 
 /-- Machine 64-bit container-length bound matching `runtime/xylem_rt.c:151,453`:
@@ -446,6 +454,7 @@ def ValFitsI64Len : Val -> Prop
   | .arena _ es => es.length ≤ i64Max.toNat
   | .gcArena _ es => es.length ≤ i64Max.toNat
   | .slotMap _ slots _ liveLen => slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat
+  | .compactSlotMap _ slots _ liveLen => slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat
   | .secondaryMap _ slots liveLen => slots.length ≤ i64Max.toNat ∧ liveLen ≤ i64Max.toNat
   | _ => True
 
@@ -472,17 +481,18 @@ private theorem checkedI64_ofNat_ok_of_le (n : Nat) (h : n ≤ i64Max.toNat) :
     omega
   simp [checkedI64, hIn]
 
-/-- **Inductivity Proof (`REG-S1A-4`):** When an arena has spare capacity (`es.length < i64Max.toNat`,
-    matching `runtime/xylem_rt.c:453`), `evalBinary .arenaAlloc` succeeds and produces a new arena
-    that STILL satisfies `ValFitsI64Len`! -/
+/-- **Inductivity Proof (`REG-S1A-4`):** When an arena has spare capacity (`es.length ≤ u32Max`,
+    matching Stage 5 32-bit `ArenaId` index cap in `runtime/xylem_rt.c`), `evalBinary .arenaAlloc`
+    succeeds and produces a new arena that STILL satisfies `ValFitsI64Len`! -/
 theorem evalBinary_arenaAlloc_preserves_valFitsI64Len (uid : Int) (es : List Val) (rhs : Val)
-    (hCap : es.length < i64Max.toNat) :
+    (hCap : es.length ≤ u32Max) :
     evalBinary .arenaAlloc (.arena uid es) rhs = .ok (.tuple [.arena uid (es ++ [rhs]), .arenaId uid (Int.ofNat es.length)]) ∧
     ValFitsI64Len (.arena uid (es ++ [rhs])) := by
-  have hNotGe : ¬ (es.length ≥ i64Max.toNat) := Nat.not_le.mpr hCap
-  have hOk := checkedI64_ofNat_ok_of_le es.length (Nat.le_of_lt hCap)
+  have hNotGt : ¬ (es.length > u32Max) := Nat.not_lt.mpr hCap
+  have hU32LtI64 : u32Max < i64Max.toNat := by decide
+  have hOk := checkedI64_ofNat_ok_of_le es.length (Nat.le_trans hCap (Nat.le_of_lt hU32LtI64))
   constructor
-  · simp [evalBinary, hNotGe, hOk]
+  · simp [evalBinary, hNotGt, hOk]
   · simp [ValFitsI64Len]; omega
 
 private theorem decodeUtf8Strict_go_error_le (fuel idx : Nat) (rem : List Nat)
@@ -594,15 +604,21 @@ theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
   · rename_i elems
     have hOk := checkedI64_ofNat_ok_of_le elems.length hFit
     simp [liftIntResult, hOk]
+  · rename_i liveLen
+    have hOk := checkedI64_ofNat_ok_of_le liveLen hFit.2
+    simp [liftIntResult, hOk]
+  · rename_i liveLen
+    have hOk := checkedI64_ofNat_ok_of_le liveLen hFit.2
+    simp [liftIntResult, hOk]
 
 /-- Exhaustive semantic soundness of `BuiltinOp.canTrap` for binary builtins:
     if `op.canTrap = false`, its lowered `CoreBinOp` NEVER returns `.trap` in `evalBinary`
-    for ANY 64-bit-bounded runtime values (`ValFitsI64Len v1`) with spare arena capacity
-    (`es.length < i64Max.toNat` on `.arenaAlloc`, matching `runtime/xylem_rt.c:453`)! -/
+    for ANY 64-bit-bounded runtime values (`ValFitsI64Len v1`) with spare 32-bit arena capacity
+    (`es.length ≤ u32Max` on `.arenaAlloc`, matching Stage 5 packed 32/32 `ArenaId` in `runtime/xylem_rt.c`)! -/
 theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
     (hMap : builtinToCoreBinOp? op = some bop) (hNoTrap : op.canTrap = false)
     (v1 v2 : Val) (hFit1 : ValFitsI64Len v1)
-    (hCap : op = .arenaAlloc -> ∀ uid es, v1 = .arena uid es -> es.length < i64Max.toNat)
+    (hCap : op = .arenaAlloc -> ∀ uid es, v1 = .arena uid es -> es.length ≤ u32Max)
     (tr : TrapReason) :
     evalBinary bop v1 v2 ≠ .trap tr := by
   cases op <;> simp [builtinToCoreBinOp?, BuiltinOp.canTrap] at hMap hNoTrap
@@ -613,11 +629,10 @@ theorem builtinOp_canTrap_sound_binary (op : BuiltinOp) (bop : CoreBinOp)
     dsimp only
     split <;> try simp
   · rename_i uid elems
-    have hLt := hCap rfl uid elems rfl
-    have hMax : i64Max = 9223372036854775807 := rfl
-    have hToNat : i64Max.toNat = 9223372036854775807 := by decide
-    have hNotLe : ¬ i64Max ≤ (elems.length : Int) := by omega
-    have hOk := checkedI64_ofNat_ok_of_le elems.length (Nat.le_of_lt hLt)
-    simp [hNotLe, hOk]
+    have hLe := hCap rfl uid elems rfl
+    have hNotGt : ¬ (elems.length > u32Max) := Nat.not_lt.mpr hLe
+    have hU32LtI64 : u32Max < i64Max.toNat := by decide
+    have hOk := checkedI64_ofNat_ok_of_le elems.length (Nat.le_trans hLe (Nat.le_of_lt hU32LtI64))
+    simp [hNotGt, hOk]
 
 end Xylem.Proofs.Core.HolExport

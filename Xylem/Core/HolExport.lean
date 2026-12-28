@@ -72,8 +72,10 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .intCompare | .boolCompare | .unitCompare
   | .stringLength | .stringAppend | .stringFromInt | .stringCompare | .stringFromUtf8
   | .arrayLength | .arrayPush | .arrayAppend
+  | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex
   | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
+  | .compactSlotMapNew | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapRemove | .compactSlotMapLen | .compactSlotMapDrain | .compactSlotIdCompare
   | .secMapNew | .secMapGet | .secMapRemove | .secMapClear | .secMapLen
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex
   | .parJoin | .parMap
@@ -100,8 +102,9 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .byteFromInt | .byteToInt | .charFromInt | .charToInt
   | .stringLength | .stringFromInt | .stringFromUtf8
   | .arrayLength
+  | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaLen | .arenaIdIndex
-  | .slotMapNew | .slotMapLen | .secMapNew | .secMapClear | .secMapLen
+  | .slotMapNew | .slotMapLen | .compactSlotMapNew | .compactSlotMapLen | .secMapNew | .secMapClear | .secMapLen
   | .gcArenaNew | .gcArenaLen | .gcIdIndex
   | .consoleReadLine
   | .fileOpenWrite | .fileOpenRead | .fileReadAll | .fileClose
@@ -125,13 +128,15 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .stringAppend | .stringCompare | .stringByteAt
   | .arrayGet | .arrayPush | .arrayAppend
   | .arenaAlloc | .arenaGet | .arenaTryGet
-  | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotIdCompare | .secMapGet | .secMapRemove
+  | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotIdCompare
+  | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapRemove | .compactSlotIdCompare
+  | .secMapGet | .secMapRemove
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet
   | .parJoin | .parMap
   | .consolePrint | .consolePrintInt | .fileWrite
   | .chanSend | .oneshotSend | .reqChanCall => 2
   | .vecNew dim => dim
-  | .arraySet | .arraySwap | .slotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
+  | .arraySet | .arraySwap | .slotMapDrain | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
   | .gcArenaCompact => 4
 
 def intWidthPrefix : IntWidth -> String
@@ -249,6 +254,9 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .arrayPush => "Array.push"
   | .arraySwap => "Array.swap"
   | .arrayAppend => "Array.append"
+  | .boxNew => "Box.new"
+  | .boxUnbox => "Box.unbox"
+  | .boxGet => "Box.get"
   | .arenaNew => "Arena.new"
   | .arenaAlloc => "Arena.alloc"
   | .arenaGet => "Arena.get"
@@ -262,6 +270,13 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .slotMapLen => "SlotMap.len"
   | .slotMapDrain => "SlotMap.drain"
   | .slotIdCompare => "SlotId.compare"
+  | .compactSlotMapNew => "CompactSlotMap.new"
+  | .compactSlotMapInsert => "CompactSlotMap.insert"
+  | .compactSlotMapGet => "CompactSlotMap.get"
+  | .compactSlotMapRemove => "CompactSlotMap.remove"
+  | .compactSlotMapLen => "CompactSlotMap.len"
+  | .compactSlotMapDrain => "CompactSlotMap.drain"
+  | .compactSlotIdCompare => "CompactSlotId.compare"
   | .secMapNew => "SecondaryMap.new"
   | .secMapSet => "SecondaryMap.set"
   | .secMapGet => "SecondaryMap.get"
@@ -333,10 +348,13 @@ def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
     | .file => .ok (.adt "File" [])
     | .scope => .ok (.adt "Scope" [])
     | .array e => do .ok (.array (<- inferTyToHol fuel' s e))
+    | .box e => inferTyToHol fuel' s e -- Box is pure heap layout indirection; transparent in HOL!
     | .arena e => do .ok (.arena (<- inferTyToHol fuel' s e))
     | .arenaId e => do .ok (.adt "ArenaId" [<- inferTyToHol fuel' s e])
     | .slotMap e => do .ok (.adt "SlotMap" [<- inferTyToHol fuel' s e])
     | .slotId e => do .ok (.adt "SlotId" [<- inferTyToHol fuel' s e])
+    | .compactSlotMap e => do .ok (.adt "CompactSlotMap" [<- inferTyToHol fuel' s e])
+    | .compactSlotId e => do .ok (.adt "CompactSlotId" [<- inferTyToHol fuel' s e])
     | .secondaryMap k v => do .ok (.adt "SecondaryMap" [<- inferTyToHol fuel' s k, <- inferTyToHol fuel' s v])
     | .gcArena e => do .ok (.adt "GcArena" [<- inferTyToHol fuel' s e])
     | .gcId e => do .ok (.adt "GcId" [<- inferTyToHol fuel' s e])
@@ -870,6 +888,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             match holTermTy? 1024 a with
             | some (.array e) => .ok (.app (.app (.const "Array.get" (.arrow (.array e) (.arrow .int e))) a) i)
             | _ => .error "HOL export: `Array.get` argument must have Array type"
+          | .boxNew, [x] | .boxUnbox, [x] | .boxGet, [x] => .ok x
           | .arenaLen, [a] =>
             match holTermTy? 1024 a with
             | some (.arena e) => .ok (.arnLen e a)

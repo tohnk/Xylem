@@ -23,10 +23,35 @@
 static _Atomic int64_t g_live_allocs = 0;
 static _Atomic int64_t g_live_files = 0;
 static _Atomic int64_t g_live_sync_objs = 0;
-static _Atomic int64_t g_next_heap_uid = 1;
+static _Atomic uint64_t g_next_heap_uid = 1;
+static _Atomic uint64_t g_next_arena_uid = 1;
+static _Atomic uint64_t g_next_compact_uid = 1;
 
-static int64_t xylem_next_uid(void) {
-    return atomic_fetch_add_explicit(&g_next_heap_uid, 1, memory_order_relaxed);
+__attribute__((noreturn))
+void xylem_trap(const char *msg);
+
+static uint64_t xylem_next_uid(void) {
+    uint64_t uid = atomic_fetch_add_explicit(&g_next_heap_uid, 1, memory_order_relaxed);
+    if (uid == 0 || uid == UINT64_MAX) {
+        xylem_trap("heap uid overflow");
+    }
+    return uid;
+}
+
+static uint32_t xylem_next_arena_uid(void) {
+    uint64_t uid = atomic_fetch_add_explicit(&g_next_arena_uid, 1, memory_order_relaxed);
+    if (uid == 0 || uid > 0xFFFFFFFFULL) {
+        xylem_trap("arena uid overflow");
+    }
+    return (uint32_t)uid;
+}
+
+static uint16_t xylem_next_compact_uid(void) {
+    uint64_t uid = atomic_fetch_add_explicit(&g_next_compact_uid, 1, memory_order_relaxed);
+    if (uid == 0 || uid > 0xFFFFULL) {
+        xylem_trap("compact slotmap uid overflow");
+    }
+    return (uint16_t)uid;
 }
 
 /* Immediate deterministic trap for unproved Layer 2/3 runtime invariant violations. */
@@ -483,12 +508,13 @@ XyString *xylem_str_from_utf8_arr(XyArray *arr, int64_t *out_err_idx) {
     return s;
 }
 
-/* ========================== Slab-Backed Arena (Stage 2: Runtime-Tagged UID) ========================== */
+/* ========================== Slab-Backed Arena (Stage 5: 8B Packed 32/32 Handles) ========================== */
 
 #define XY_ARENA_SLAB_ELEMS 64
+#define XY_ARENA_MAX_LEN 0x100000000LL /* 2^32 items (indices 0..0xFFFFFFFF) */
 
 typedef struct XyArena {
-    int64_t uid;
+    uint32_t uid;
     int64_t len;
     int64_t elem_size;
     int64_t slab_count;
@@ -501,7 +527,7 @@ XyArena *xylem_arena_new(int64_t elem_size) {
         elem_size = 1;
     }
     XyArena *a = (XyArena *)xylem_alloc((int64_t)sizeof(XyArena));
-    a->uid = xylem_next_uid();
+    a->uid = xylem_next_arena_uid();
     a->len = 0;
     a->elem_size = elem_size;
     a->slab_count = 0;
@@ -510,11 +536,11 @@ XyArena *xylem_arena_new(int64_t elem_size) {
     return a;
 }
 
-int64_t xylem_arena_uid(const XyArena *a) {
+uint32_t xylem_arena_uid(const XyArena *a) {
     return a->uid;
 }
 
-void xylem_arena_set_uid(XyArena *a, int64_t uid) {
+void xylem_arena_set_uid(XyArena *a, uint32_t uid) {
     a->uid = uid;
 }
 
@@ -522,9 +548,9 @@ int64_t xylem_arena_len(const XyArena *a) {
     return a->len;
 }
 
-void *xylem_arena_alloc_slot(XyArena *a, int64_t *out_id) {
-    if (a->len == INT64_MAX) {
-        xylem_trap("arena length overflow");
+void *xylem_arena_alloc_slot(XyArena *a, uint64_t *out_packed_id) {
+    if (a->len >= XY_ARENA_MAX_LEN) {
+        xylem_trap("arena index overflow");
     }
     int64_t id = a->len;
     int64_t slab_idx = id / XY_ARENA_SLAB_ELEMS;
@@ -553,7 +579,7 @@ void *xylem_arena_alloc_slot(XyArena *a, int64_t *out_id) {
         a->slab_count += 1;
     }
     a->len += 1;
-    *out_id = id;
+    *out_packed_id = ((uint64_t)a->uid << 32) | (uint64_t)(uint32_t)id;
     return (void *)(a->slabs[slab_idx] + (size_t)offset * (size_t)a->elem_size);
 }
 
@@ -566,21 +592,25 @@ void *xylem_arena_slot_ptr(const XyArena *a, int64_t idx) {
     return (void *)(a->slabs[slab_idx] + (size_t)offset * (size_t)a->elem_size);
 }
 
-void *xylem_arena_slot_ptr_checked(const XyArena *a, int64_t id_uid, int64_t idx) {
-    if (id_uid != a->uid || idx < 0 || idx >= a->len) {
+void *xylem_arena_slot_ptr_checked(const XyArena *a, uint64_t packed_id) {
+    uint32_t id_uid = (uint32_t)(packed_id >> 32);
+    uint32_t idx = (uint32_t)(packed_id & 0xFFFFFFFFULL);
+    if (id_uid != a->uid || (int64_t)idx >= a->len) {
         xylem_trap("invalid handle");
     }
-    int64_t slab_idx = idx / XY_ARENA_SLAB_ELEMS;
-    int64_t offset = idx % XY_ARENA_SLAB_ELEMS;
+    int64_t slab_idx = (int64_t)idx / XY_ARENA_SLAB_ELEMS;
+    int64_t offset = (int64_t)idx % XY_ARENA_SLAB_ELEMS;
     return (void *)(a->slabs[slab_idx] + (size_t)offset * (size_t)a->elem_size);
 }
 
-void *xylem_arena_try_slot_ptr(const XyArena *a, int64_t id_uid, int64_t idx) {
-    if (id_uid != a->uid || idx < 0 || idx >= a->len) {
+void *xylem_arena_try_slot_ptr(const XyArena *a, uint64_t packed_id) {
+    uint32_t id_uid = (uint32_t)(packed_id >> 32);
+    uint32_t idx = (uint32_t)(packed_id & 0xFFFFFFFFULL);
+    if (id_uid != a->uid || (int64_t)idx >= a->len) {
         return NULL;
     }
-    int64_t slab_idx = idx / XY_ARENA_SLAB_ELEMS;
-    int64_t offset = idx % XY_ARENA_SLAB_ELEMS;
+    int64_t slab_idx = (int64_t)idx / XY_ARENA_SLAB_ELEMS;
+    int64_t offset = (int64_t)idx % XY_ARENA_SLAB_ELEMS;
     return (void *)(a->slabs[slab_idx] + (size_t)offset * (size_t)a->elem_size);
 }
 
@@ -595,17 +625,56 @@ void xylem_arena_free(XyArena *a) {
     xylem_free(a);
 }
 
-/* ========================== Stage 2: Generational SlotMap ========================== */
+/* ========================== Stage 5: FIFO Ring Buffer Helper for SlotMaps ========================== */
+
+static void xylem_fifo_push_u32(uint32_t **q, int64_t *head, int64_t *len, int64_t *cap, uint32_t val, const char *err_msg) {
+    if (*len >= *cap) {
+        int64_t old_cap = *cap;
+        int64_t new_cap = (old_cap == 0) ? 8 : (old_cap > INT64_MAX / 2 ? (xylem_trap(err_msg), 0) : old_cap * 2);
+        uint32_t *nq = (uint32_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, (int64_t)sizeof(uint32_t), err_msg));
+        if (*len > 0 && *q != NULL) {
+            int64_t first = old_cap - *head;
+            if (first > *len) {
+                first = *len;
+            }
+            memcpy(nq, *q + *head, (size_t)first * sizeof(uint32_t));
+            int64_t rem = *len - first;
+            if (rem > 0) {
+                memcpy(nq + first, *q, (size_t)rem * sizeof(uint32_t));
+            }
+        }
+        xylem_free(*q);
+        *q = nq;
+        *head = 0;
+        *cap = new_cap;
+    }
+    int64_t tail = (*head + *len) % *cap;
+    (*q)[tail] = val;
+    *len += 1;
+}
+
+static uint32_t xylem_fifo_pop_u32(uint32_t *q, int64_t *head, int64_t *len, int64_t cap) {
+    uint32_t val = q[*head];
+    *head = (*head + 1) % cap;
+    *len -= 1;
+    return val;
+}
+
+/* ========================== Stage 5: Generational SlotMap (16B Handles, 4B gens, FIFO, Retirement) ========================== */
+
+#define XY_SLOTMAP_MAX_CAP 0x100000000LL /* 2^32 slots (indices 0..0xFFFFFFFF) */
 
 typedef struct XySlotMap {
-    int64_t uid;
+    uint64_t uid;
     int64_t elem_size;
     int64_t len;       /* live count */
+    int64_t used;      /* high-water mark of ever-allocated slots */
     int64_t cap;       /* allocated slot capacity */
-    int64_t *gens;     /* per-slot generation counter */
-    uint8_t *occupied; /* 1 if live, 0 if free */
+    uint32_t *gens;    /* 4B per-slot generation counter */
+    uint8_t *occupied; /* 1 if live, 0 if free/retired */
     uint8_t *data;     /* contiguous elem storage */
-    int64_t *free_stack;
+    uint32_t *free_queue;
+    int64_t free_head;
     int64_t free_len;
     int64_t free_cap;
 } XySlotMap;
@@ -618,17 +687,19 @@ XySlotMap *xylem_slotmap_new(int64_t elem_size) {
     sm->uid = xylem_next_uid();
     sm->elem_size = elem_size;
     sm->len = 0;
+    sm->used = 0;
     sm->cap = 0;
     sm->gens = NULL;
     sm->occupied = NULL;
     sm->data = NULL;
-    sm->free_stack = NULL;
+    sm->free_queue = NULL;
+    sm->free_head = 0;
     sm->free_len = 0;
     sm->free_cap = 0;
     return sm;
 }
 
-int64_t xylem_slotmap_uid(const XySlotMap *sm) {
+uint64_t xylem_slotmap_uid(const XySlotMap *sm) {
     return sm->uid;
 }
 
@@ -651,51 +722,35 @@ void *xylem_slotmap_slot_ptr_raw(const XySlotMap *sm, int64_t idx) {
     return (void *)(sm->data + (size_t)idx * (size_t)sm->elem_size);
 }
 
-void *xylem_slotmap_insert_slot(XySlotMap *sm, int64_t *out_idx, int64_t *out_gen) {
-    int64_t idx;
+void *xylem_slotmap_insert_slot(XySlotMap *sm, uint32_t *out_idx, uint32_t *out_gen) {
+    uint32_t idx;
     if (sm->free_len > 0) {
-        sm->free_len -= 1;
-        idx = sm->free_stack[sm->free_len];
+        idx = xylem_fifo_pop_u32(sm->free_queue, &sm->free_head, &sm->free_len, sm->free_cap);
     } else {
-        if (sm->cap == INT64_MAX) {
-            xylem_trap("slotmap capacity overflow");
-        }
-        int64_t old_cap = sm->cap;
-        int64_t new_cap = (old_cap == 0) ? 8 : (old_cap > INT64_MAX / 2 ? xylem_trap("slotmap capacity overflow"), 0 : old_cap * 2);
-        int64_t *ngens = (int64_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, (int64_t)sizeof(int64_t), "slotmap gens overflow"));
-        uint8_t *nocc = (uint8_t *)xylem_alloc(new_cap);
-        uint8_t *ndata = (uint8_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, sm->elem_size, "slotmap data overflow"));
-        if (old_cap > 0) {
-            memcpy(ngens, sm->gens, (size_t)old_cap * sizeof(int64_t));
-            memcpy(nocc, sm->occupied, (size_t)old_cap);
-            memcpy(ndata, sm->data, (size_t)old_cap * (size_t)sm->elem_size);
-        }
-        xylem_free(sm->gens);
-        xylem_free(sm->occupied);
-        xylem_free(sm->data);
-        sm->gens = ngens;
-        sm->occupied = nocc;
-        sm->data = ndata;
-        /* Push newly grown slots [old_cap + 1 .. new_cap - 1] onto freelist in reverse so allocations grow sequentially */
-        int64_t add_free = (new_cap - old_cap) - 1;
-        if (add_free > 0) {
-            int64_t need = sm->free_len + add_free;
-            if (need > sm->free_cap) {
-                int64_t nfc = need;
-                int64_t *nfs = (int64_t *)xylem_alloc(xylem_checked_mul_i64(nfc, (int64_t)sizeof(int64_t), "slotmap freelist overflow"));
-                if (sm->free_len > 0) {
-                    memcpy(nfs, sm->free_stack, (size_t)sm->free_len * sizeof(int64_t));
-                }
-                xylem_free(sm->free_stack);
-                sm->free_stack = nfs;
-                sm->free_cap = nfc;
+        if (sm->used >= sm->cap) {
+            if (sm->cap >= XY_SLOTMAP_MAX_CAP) {
+                xylem_trap("slotmap capacity overflow");
             }
-            for (int64_t k = new_cap - 1; k > old_cap; k--) {
-                sm->free_stack[sm->free_len++] = k;
+            int64_t old_cap = sm->cap;
+            int64_t new_cap = (old_cap == 0) ? 8 : (old_cap > XY_SLOTMAP_MAX_CAP / 2 ? XY_SLOTMAP_MAX_CAP : old_cap * 2);
+            uint32_t *ngens = (uint32_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, (int64_t)sizeof(uint32_t), "slotmap gens overflow"));
+            uint8_t *nocc = (uint8_t *)xylem_alloc(new_cap);
+            uint8_t *ndata = (uint8_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, sm->elem_size, "slotmap data overflow"));
+            if (old_cap > 0) {
+                memcpy(ngens, sm->gens, (size_t)old_cap * sizeof(uint32_t));
+                memcpy(nocc, sm->occupied, (size_t)old_cap);
+                memcpy(ndata, sm->data, (size_t)old_cap * (size_t)sm->elem_size);
             }
+            xylem_free(sm->gens);
+            xylem_free(sm->occupied);
+            xylem_free(sm->data);
+            sm->gens = ngens;
+            sm->occupied = nocc;
+            sm->data = ndata;
+            sm->cap = new_cap;
         }
-        sm->cap = new_cap;
-        idx = old_cap;
+        idx = (uint32_t)sm->used;
+        sm->used += 1;
     }
     sm->occupied[idx] = 1;
     sm->len += 1;
@@ -704,8 +759,8 @@ void *xylem_slotmap_insert_slot(XySlotMap *sm, int64_t *out_idx, int64_t *out_ge
     return (void *)(sm->data + (size_t)idx * (size_t)sm->elem_size);
 }
 
-void *xylem_slotmap_try_slot_ptr(const XySlotMap *sm, int64_t id_uid, int64_t idx, int64_t gen) {
-    if (id_uid != sm->uid || idx < 0 || idx >= sm->cap) {
+void *xylem_slotmap_try_slot_ptr(const XySlotMap *sm, uint64_t id_uid, uint32_t idx, uint32_t gen) {
+    if (id_uid != sm->uid || (int64_t)idx >= sm->cap) {
         return NULL;
     }
     if (sm->occupied[idx] == 0 || sm->gens[idx] != gen) {
@@ -714,8 +769,8 @@ void *xylem_slotmap_try_slot_ptr(const XySlotMap *sm, int64_t id_uid, int64_t id
     return (void *)(sm->data + (size_t)idx * (size_t)sm->elem_size);
 }
 
-bool xylem_slotmap_remove_slot(XySlotMap *sm, int64_t id_uid, int64_t idx, int64_t gen, void *out_elem) {
-    if (id_uid != sm->uid || idx < 0 || idx >= sm->cap) {
+bool xylem_slotmap_remove_slot(XySlotMap *sm, uint64_t id_uid, uint32_t idx, uint32_t gen, void *out_elem) {
+    if (id_uid != sm->uid || (int64_t)idx >= sm->cap) {
         return false;
     }
     if (sm->occupied[idx] == 0 || sm->gens[idx] != gen) {
@@ -723,22 +778,12 @@ bool xylem_slotmap_remove_slot(XySlotMap *sm, int64_t id_uid, int64_t idx, int64
     }
     memcpy(out_elem, sm->data + (size_t)idx * (size_t)sm->elem_size, (size_t)sm->elem_size);
     sm->occupied[idx] = 0;
-    if (sm->gens[idx] == INT64_MAX) {
-        xylem_trap("slotmap generation overflow");
-    }
-    sm->gens[idx] += 1;
     sm->len -= 1;
-    if (sm->free_len >= sm->free_cap) {
-        int64_t nfc = (sm->free_cap == 0) ? 8 : sm->free_cap * 2;
-        int64_t *nfs = (int64_t *)xylem_alloc(xylem_checked_mul_i64(nfc, (int64_t)sizeof(int64_t), "slotmap freelist overflow"));
-        if (sm->free_len > 0) {
-            memcpy(nfs, sm->free_stack, (size_t)sm->free_len * sizeof(int64_t));
-        }
-        xylem_free(sm->free_stack);
-        sm->free_stack = nfs;
-        sm->free_cap = nfc;
+    /* Stage 5 deterministic slot retirement on generation overflow: never wrap or crash! */
+    if (sm->gens[idx] < UINT32_MAX) {
+        sm->gens[idx] += 1;
+        xylem_fifo_push_u32(&sm->free_queue, &sm->free_head, &sm->free_len, &sm->free_cap, idx, "slotmap freelist overflow");
     }
-    sm->free_stack[sm->free_len++] = idx;
     return true;
 }
 
@@ -747,22 +792,22 @@ XySlotMap *xylem_slotmap_clone_shell(const XySlotMap *src) {
     dst->uid = src->uid;
     dst->elem_size = src->elem_size;
     dst->len = src->len;
+    dst->used = src->used;
     dst->cap = src->cap;
+    dst->free_head = src->free_head;
     dst->free_len = src->free_len;
     dst->free_cap = src->free_cap;
     if (src->cap > 0) {
-        dst->gens = (int64_t *)xylem_alloc(xylem_checked_mul_i64(src->cap, (int64_t)sizeof(int64_t), "slotmap clone gens overflow"));
+        dst->gens = (uint32_t *)xylem_alloc(xylem_checked_mul_i64(src->cap, (int64_t)sizeof(uint32_t), "slotmap clone gens overflow"));
         dst->occupied = (uint8_t *)xylem_alloc(src->cap);
         dst->data = (uint8_t *)xylem_alloc(xylem_checked_mul_i64(src->cap, src->elem_size, "slotmap clone data overflow"));
-        memcpy(dst->gens, src->gens, (size_t)src->cap * sizeof(int64_t));
+        memcpy(dst->gens, src->gens, (size_t)src->cap * sizeof(uint32_t));
         memcpy(dst->occupied, src->occupied, (size_t)src->cap);
         memcpy(dst->data, src->data, (size_t)src->cap * (size_t)src->elem_size);
     }
     if (src->free_cap > 0) {
-        dst->free_stack = (int64_t *)xylem_alloc(xylem_checked_mul_i64(src->free_cap, (int64_t)sizeof(int64_t), "slotmap clone freelist overflow"));
-        if (src->free_len > 0) {
-            memcpy(dst->free_stack, src->free_stack, (size_t)src->free_len * sizeof(int64_t));
-        }
+        dst->free_queue = (uint32_t *)xylem_alloc(xylem_checked_mul_i64(src->free_cap, (int64_t)sizeof(uint32_t), "slotmap clone freelist overflow"));
+        memcpy(dst->free_queue, src->free_queue, (size_t)src->free_cap * sizeof(uint32_t));
     }
     return dst;
 }
@@ -774,23 +819,189 @@ void xylem_slotmap_free(XySlotMap *sm) {
     xylem_free(sm->gens);
     xylem_free(sm->occupied);
     xylem_free(sm->data);
-    xylem_free(sm->free_stack);
+    xylem_free(sm->free_queue);
     xylem_free(sm);
 }
 
-/* ========================== Stage 2: Generational SecondaryMap ========================== */
+/* ========================== Stage 5: Opt-In 8B CompactSlotMap (16/24/24 Packed, FIFO, Retirement) ========================== */
+
+#define XY_CSLOTMAP_MAX_CAP 0x1000000LL /* 2^24 slots (indices 0..0xFFFFFF) */
+#define XY_CSLOTMAP_GEN_MAX 0xFFFFFFU   /* 24-bit generation counter */
+
+typedef struct XyCompactSlotMap {
+    uint16_t uid;
+    int64_t elem_size;
+    int64_t len;
+    int64_t used;
+    int64_t cap;
+    uint32_t *gens;    /* 24-bit generation in 4B slot */
+    uint8_t *occupied;
+    uint8_t *data;
+    uint32_t *free_queue;
+    int64_t free_head;
+    int64_t free_len;
+    int64_t free_cap;
+} XyCompactSlotMap;
+
+XyCompactSlotMap *xylem_cslotmap_new(int64_t elem_size) {
+    if (elem_size <= 0) {
+        elem_size = 1;
+    }
+    XyCompactSlotMap *sm = (XyCompactSlotMap *)xylem_alloc((int64_t)sizeof(XyCompactSlotMap));
+    sm->uid = xylem_next_compact_uid();
+    sm->elem_size = elem_size;
+    sm->len = 0;
+    sm->used = 0;
+    sm->cap = 0;
+    sm->gens = NULL;
+    sm->occupied = NULL;
+    sm->data = NULL;
+    sm->free_queue = NULL;
+    sm->free_head = 0;
+    sm->free_len = 0;
+    sm->free_cap = 0;
+    return sm;
+}
+
+int64_t xylem_cslotmap_len(const XyCompactSlotMap *sm) {
+    return sm->len;
+}
+
+int64_t xylem_cslotmap_cap(const XyCompactSlotMap *sm) {
+    return sm->cap;
+}
+
+bool xylem_cslotmap_slot_occupied(const XyCompactSlotMap *sm, int64_t idx) {
+    if (idx < 0 || idx >= sm->cap) {
+        return false;
+    }
+    return sm->occupied[idx] != 0;
+}
+
+void *xylem_cslotmap_slot_ptr_raw(const XyCompactSlotMap *sm, int64_t idx) {
+    return (void *)(sm->data + (size_t)idx * (size_t)sm->elem_size);
+}
+
+void *xylem_cslotmap_insert_slot(XyCompactSlotMap *sm, uint64_t *out_packed_id) {
+    uint32_t idx;
+    if (sm->free_len > 0) {
+        idx = xylem_fifo_pop_u32(sm->free_queue, &sm->free_head, &sm->free_len, sm->free_cap);
+    } else {
+        if (sm->used >= sm->cap) {
+            if (sm->cap >= XY_CSLOTMAP_MAX_CAP) {
+                xylem_trap("compact slotmap capacity overflow");
+            }
+            int64_t old_cap = sm->cap;
+            int64_t new_cap = (old_cap == 0) ? 8 : (old_cap > XY_CSLOTMAP_MAX_CAP / 2 ? XY_CSLOTMAP_MAX_CAP : old_cap * 2);
+            uint32_t *ngens = (uint32_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, (int64_t)sizeof(uint32_t), "compact slotmap gens overflow"));
+            uint8_t *nocc = (uint8_t *)xylem_alloc(new_cap);
+            uint8_t *ndata = (uint8_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, sm->elem_size, "compact slotmap data overflow"));
+            if (old_cap > 0) {
+                memcpy(ngens, sm->gens, (size_t)old_cap * sizeof(uint32_t));
+                memcpy(nocc, sm->occupied, (size_t)old_cap);
+                memcpy(ndata, sm->data, (size_t)old_cap * (size_t)sm->elem_size);
+            }
+            xylem_free(sm->gens);
+            xylem_free(sm->occupied);
+            xylem_free(sm->data);
+            sm->gens = ngens;
+            sm->occupied = nocc;
+            sm->data = ndata;
+            sm->cap = new_cap;
+        }
+        idx = (uint32_t)sm->used;
+        sm->used += 1;
+    }
+    sm->occupied[idx] = 1;
+    sm->len += 1;
+    uint32_t gen = sm->gens[idx];
+    *out_packed_id = ((uint64_t)sm->uid << 48) | ((uint64_t)(gen & 0xFFFFFFU) << 24) | (uint64_t)(idx & 0xFFFFFFU);
+    return (void *)(sm->data + (size_t)idx * (size_t)sm->elem_size);
+}
+
+void *xylem_cslotmap_try_slot_ptr(const XyCompactSlotMap *sm, uint64_t packed_id) {
+    uint16_t id_uid = (uint16_t)(packed_id >> 48);
+    uint32_t gen = (uint32_t)((packed_id >> 24) & 0xFFFFFFULL);
+    uint32_t idx = (uint32_t)(packed_id & 0xFFFFFFULL);
+    if (id_uid != sm->uid || (int64_t)idx >= sm->cap) {
+        return NULL;
+    }
+    if (sm->occupied[idx] == 0 || sm->gens[idx] != gen) {
+        return NULL;
+    }
+    return (void *)(sm->data + (size_t)idx * (size_t)sm->elem_size);
+}
+
+bool xylem_cslotmap_remove_slot(XyCompactSlotMap *sm, uint64_t packed_id, void *out_elem) {
+    uint16_t id_uid = (uint16_t)(packed_id >> 48);
+    uint32_t gen = (uint32_t)((packed_id >> 24) & 0xFFFFFFULL);
+    uint32_t idx = (uint32_t)(packed_id & 0xFFFFFFULL);
+    if (id_uid != sm->uid || (int64_t)idx >= sm->cap) {
+        return false;
+    }
+    if (sm->occupied[idx] == 0 || sm->gens[idx] != gen) {
+        return false;
+    }
+    memcpy(out_elem, sm->data + (size_t)idx * (size_t)sm->elem_size, (size_t)sm->elem_size);
+    sm->occupied[idx] = 0;
+    sm->len -= 1;
+    /* Stage 5 deterministic slot retirement on 24-bit generation exhaustion (0xFFFFFF) */
+    if (sm->gens[idx] < XY_CSLOTMAP_GEN_MAX) {
+        sm->gens[idx] += 1;
+        xylem_fifo_push_u32(&sm->free_queue, &sm->free_head, &sm->free_len, &sm->free_cap, idx, "compact slotmap freelist overflow");
+    }
+    return true;
+}
+
+XyCompactSlotMap *xylem_cslotmap_clone_shell(const XyCompactSlotMap *src) {
+    XyCompactSlotMap *dst = (XyCompactSlotMap *)xylem_alloc((int64_t)sizeof(XyCompactSlotMap));
+    dst->uid = src->uid;
+    dst->elem_size = src->elem_size;
+    dst->len = src->len;
+    dst->used = src->used;
+    dst->cap = src->cap;
+    dst->free_head = src->free_head;
+    dst->free_len = src->free_len;
+    dst->free_cap = src->free_cap;
+    if (src->cap > 0) {
+        dst->gens = (uint32_t *)xylem_alloc(xylem_checked_mul_i64(src->cap, (int64_t)sizeof(uint32_t), "compact slotmap clone gens overflow"));
+        dst->occupied = (uint8_t *)xylem_alloc(src->cap);
+        dst->data = (uint8_t *)xylem_alloc(xylem_checked_mul_i64(src->cap, src->elem_size, "compact slotmap clone data overflow"));
+        memcpy(dst->gens, src->gens, (size_t)src->cap * sizeof(uint32_t));
+        memcpy(dst->occupied, src->occupied, (size_t)src->cap);
+        memcpy(dst->data, src->data, (size_t)src->cap * (size_t)src->elem_size);
+    }
+    if (src->free_cap > 0) {
+        dst->free_queue = (uint32_t *)xylem_alloc(xylem_checked_mul_i64(src->free_cap, (int64_t)sizeof(uint32_t), "compact slotmap clone freelist overflow"));
+        memcpy(dst->free_queue, src->free_queue, (size_t)src->free_cap * sizeof(uint32_t));
+    }
+    return dst;
+}
+
+void xylem_cslotmap_free(XyCompactSlotMap *sm) {
+    if (sm == NULL) {
+        return;
+    }
+    xylem_free(sm->gens);
+    xylem_free(sm->occupied);
+    xylem_free(sm->data);
+    xylem_free(sm->free_queue);
+    xylem_free(sm);
+}
+
+/* ========================== Stage 5: Generational SecondaryMap (u64 uid, u32 gen/idx) ========================== */
 
 typedef struct XySecondaryMap {
-    int64_t uid;
+    uint64_t uid;
     int64_t elem_size;
     int64_t len;       /* live occupied count */
     int64_t cap;       /* allocated slot capacity */
-    int64_t *gens;     /* max observed generation per slot (-1 if never written) */
-    uint8_t *occupied; /* 1 if live, 0 if empty */
+    uint32_t *gens;    /* max observed 32-bit generation per slot */
+    uint8_t *state;    /* bit 0 = seen, bit 1 = occupied */
     uint8_t *data;     /* contiguous elem storage */
 } XySecondaryMap;
 
-XySecondaryMap *xylem_secmap_new(int64_t uid, int64_t elem_size) {
+XySecondaryMap *xylem_secmap_new(uint64_t uid, int64_t elem_size) {
     if (elem_size <= 0) {
         elem_size = 1;
     }
@@ -800,7 +1011,7 @@ XySecondaryMap *xylem_secmap_new(int64_t uid, int64_t elem_size) {
     sec->len = 0;
     sec->cap = 0;
     sec->gens = NULL;
-    sec->occupied = NULL;
+    sec->state = NULL;
     sec->data = NULL;
     return sec;
 }
@@ -817,85 +1028,85 @@ bool xylem_secmap_slot_occupied(const XySecondaryMap *sec, int64_t idx) {
     if (idx < 0 || idx >= sec->cap) {
         return false;
     }
-    return sec->occupied[idx] != 0;
+    return (sec->state[idx] & 2) != 0;
 }
 
 void *xylem_secmap_slot_ptr_raw(const XySecondaryMap *sec, int64_t idx) {
     return (void *)(sec->data + (size_t)idx * (size_t)sec->elem_size);
 }
 
-void *xylem_secmap_prepare_set(XySecondaryMap *sec, int64_t id_uid, int64_t idx, int64_t gen, bool *out_was_occupied) {
-    if (id_uid != sec->uid || idx < 0) {
+void *xylem_secmap_prepare_set(XySecondaryMap *sec, uint64_t id_uid, uint32_t idx, uint32_t gen, bool *out_was_occupied) {
+    if (id_uid != sec->uid) {
         xylem_trap("invalid handle");
     }
-    if (idx >= sec->cap) {
+    int64_t idx64 = (int64_t)idx;
+    if (idx64 >= sec->cap) {
         int64_t old_cap = sec->cap;
         int64_t new_cap = (old_cap == 0) ? 8 : old_cap;
-        while (new_cap <= idx) {
-            if (new_cap > INT64_MAX / 2) {
-                xylem_trap("secondary map capacity overflow");
+        while (new_cap <= idx64) {
+            if (new_cap > XY_SLOTMAP_MAX_CAP / 2) {
+                new_cap = XY_SLOTMAP_MAX_CAP;
+                break;
             }
             new_cap *= 2;
         }
-        int64_t *ngens = (int64_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, (int64_t)sizeof(int64_t), "secmap gens overflow"));
-        uint8_t *nocc = (uint8_t *)xylem_alloc(new_cap);
+        uint32_t *ngens = (uint32_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, (int64_t)sizeof(uint32_t), "secmap gens overflow"));
+        uint8_t *nstate = (uint8_t *)xylem_alloc(new_cap);
         uint8_t *ndata = (uint8_t *)xylem_alloc(xylem_checked_mul_i64(new_cap, sec->elem_size, "secmap data overflow"));
         if (old_cap > 0) {
-            memcpy(ngens, sec->gens, (size_t)old_cap * sizeof(int64_t));
-            memcpy(nocc, sec->occupied, (size_t)old_cap);
+            memcpy(ngens, sec->gens, (size_t)old_cap * sizeof(uint32_t));
+            memcpy(nstate, sec->state, (size_t)old_cap);
             memcpy(ndata, sec->data, (size_t)old_cap * (size_t)sec->elem_size);
         }
-        for (int64_t i = old_cap; i < new_cap; i++) {
-            ngens[i] = -1;
-            nocc[i] = 0;
-        }
         xylem_free(sec->gens);
-        xylem_free(sec->occupied);
+        xylem_free(sec->state);
         xylem_free(sec->data);
         sec->gens = ngens;
-        sec->occupied = nocc;
+        sec->state = nstate;
         sec->data = ndata;
         sec->cap = new_cap;
     }
-    if (gen < sec->gens[idx]) {
+    if ((sec->state[idx] & 1) != 0 && gen < sec->gens[idx]) {
         xylem_trap("invalid handle");
     }
-    bool was_occ = (sec->occupied[idx] != 0);
+    bool was_occ = ((sec->state[idx] & 2) != 0);
     *out_was_occupied = was_occ;
     if (!was_occ) {
-        sec->occupied[idx] = 1;
         sec->len += 1;
     }
+    sec->state[idx] = 3; /* seen + occupied */
     sec->gens[idx] = gen;
     return (void *)(sec->data + (size_t)idx * (size_t)sec->elem_size);
 }
 
-void *xylem_secmap_try_slot_ptr(const XySecondaryMap *sec, int64_t id_uid, int64_t idx, int64_t gen) {
-    if (id_uid != sec->uid || idx < 0 || idx >= sec->cap) {
+void *xylem_secmap_try_slot_ptr(const XySecondaryMap *sec, uint64_t id_uid, uint32_t idx, uint32_t gen) {
+    if (id_uid != sec->uid || (int64_t)idx >= sec->cap) {
         return NULL;
     }
-    if (sec->occupied[idx] == 0 || sec->gens[idx] != gen) {
+    if ((sec->state[idx] & 2) == 0 || sec->gens[idx] != gen) {
         return NULL;
     }
     return (void *)(sec->data + (size_t)idx * (size_t)sec->elem_size);
 }
 
-bool xylem_secmap_remove_slot(XySecondaryMap *sec, int64_t id_uid, int64_t idx, int64_t gen, void *out_elem) {
-    if (id_uid != sec->uid || idx < 0 || idx >= sec->cap) {
+bool xylem_secmap_remove_slot(XySecondaryMap *sec, uint64_t id_uid, uint32_t idx, uint32_t gen, void *out_elem) {
+    if (id_uid != sec->uid || (int64_t)idx >= sec->cap) {
         return false;
     }
-    if (sec->occupied[idx] == 0 || sec->gens[idx] != gen) {
+    if ((sec->state[idx] & 2) == 0 || sec->gens[idx] != gen) {
         return false;
     }
     memcpy(out_elem, sec->data + (size_t)idx * (size_t)sec->elem_size, (size_t)sec->elem_size);
-    sec->occupied[idx] = 0;
+    sec->state[idx] = 1; /* seen, unoccupied */
     sec->len -= 1;
     return true;
 }
 
 void xylem_secmap_clear_meta(XySecondaryMap *sec) {
-    if (sec->cap > 0 && sec->occupied != NULL) {
-        memset(sec->occupied, 0, (size_t)sec->cap);
+    if (sec->cap > 0 && sec->state != NULL) {
+        for (int64_t i = 0; i < sec->cap; i++) {
+            sec->state[i] &= (uint8_t)(~2U); /* preserve seen bit & gens[i] */
+        }
     }
     sec->len = 0;
 }
@@ -907,14 +1118,14 @@ XySecondaryMap *xylem_secmap_clone_shell(const XySecondaryMap *src) {
     dst->len = src->len;
     dst->cap = src->cap;
     dst->gens = NULL;
-    dst->occupied = NULL;
+    dst->state = NULL;
     dst->data = NULL;
     if (src->cap > 0) {
-        dst->gens = (int64_t *)xylem_alloc(xylem_checked_mul_i64(src->cap, (int64_t)sizeof(int64_t), "secmap clone gens overflow"));
-        dst->occupied = (uint8_t *)xylem_alloc(src->cap);
+        dst->gens = (uint32_t *)xylem_alloc(xylem_checked_mul_i64(src->cap, (int64_t)sizeof(uint32_t), "secmap clone gens overflow"));
+        dst->state = (uint8_t *)xylem_alloc(src->cap);
         dst->data = (uint8_t *)xylem_alloc(xylem_checked_mul_i64(src->cap, src->elem_size, "secmap clone data overflow"));
-        memcpy(dst->gens, src->gens, (size_t)src->cap * sizeof(int64_t));
-        memcpy(dst->occupied, src->occupied, (size_t)src->cap);
+        memcpy(dst->gens, src->gens, (size_t)src->cap * sizeof(uint32_t));
+        memcpy(dst->state, src->state, (size_t)src->cap);
         memcpy(dst->data, src->data, (size_t)src->cap * (size_t)src->elem_size);
     }
     return dst;
@@ -925,16 +1136,16 @@ void xylem_secmap_free(XySecondaryMap *sec) {
         return;
     }
     xylem_free(sec->gens);
-    xylem_free(sec->occupied);
+    xylem_free(sec->state);
     xylem_free(sec->data);
     xylem_free(sec);
 }
 
-/* ========================== Stage 2: GcArena Cheney BFS Scratch ========================== */
+/* ========================== Stage 5: GcArena Cheney BFS Scratch (8B Packed 32/32 Handles) ========================== */
 
 typedef struct XyGcBfs {
-    int64_t old_uid;
-    int64_t new_uid;
+    uint32_t old_uid;
+    uint32_t new_uid;
     int64_t old_len;
     int64_t live_count;
     int64_t q_head;
@@ -942,7 +1153,7 @@ typedef struct XyGcBfs {
     int64_t *order; /* new_idx -> old_idx (also acts as BFS queue!) */
 } XyGcBfs;
 
-XyGcBfs *xylem_gc_bfs_new(int64_t old_uid, int64_t new_uid, int64_t old_len) {
+XyGcBfs *xylem_gc_bfs_new(uint32_t old_uid, uint32_t new_uid, int64_t old_len) {
     XyGcBfs *b = (XyGcBfs *)xylem_alloc((int64_t)sizeof(XyGcBfs));
     b->old_uid = old_uid;
     b->new_uid = new_uid;
@@ -963,14 +1174,16 @@ XyGcBfs *xylem_gc_bfs_new(int64_t old_uid, int64_t new_uid, int64_t old_len) {
     return b;
 }
 
-void xylem_gc_bfs_mark(XyGcBfs *b, int64_t id_uid, int64_t idx) {
-    if (id_uid != b->old_uid || idx < 0 || idx >= b->old_len) {
+void xylem_gc_bfs_mark(XyGcBfs *b, uint64_t packed_id) {
+    uint32_t id_uid = (uint32_t)(packed_id >> 32);
+    uint32_t idx = (uint32_t)(packed_id & 0xFFFFFFFFULL);
+    if (id_uid != b->old_uid || (int64_t)idx >= b->old_len) {
         xylem_trap("invalid handle");
     }
     if (b->fwd[idx] < 0) {
         int64_t nidx = b->live_count;
         b->fwd[idx] = nidx;
-        b->order[nidx] = idx;
+        b->order[nidx] = (int64_t)idx;
         b->live_count += 1;
     }
 }
@@ -997,15 +1210,13 @@ int64_t xylem_gc_bfs_fwd_at(const XyGcBfs *b, int64_t old_idx) {
     return b->fwd[old_idx];
 }
 
-int64_t xylem_gc_bfs_remap_idx(const XyGcBfs *b, int64_t id_uid, int64_t idx) {
-    if (id_uid != b->old_uid || idx < 0 || idx >= b->old_len || b->fwd[idx] < 0) {
+uint64_t xylem_gc_bfs_remap(const XyGcBfs *b, uint64_t packed_id) {
+    uint32_t id_uid = (uint32_t)(packed_id >> 32);
+    uint32_t idx = (uint32_t)(packed_id & 0xFFFFFFFFULL);
+    if (id_uid != b->old_uid || (int64_t)idx >= b->old_len || b->fwd[idx] < 0) {
         xylem_trap("invalid handle");
     }
-    return b->fwd[idx];
-}
-
-int64_t xylem_gc_bfs_new_uid(const XyGcBfs *b) {
-    return b->new_uid;
+    return ((uint64_t)b->new_uid << 32) | (uint64_t)(uint32_t)b->fwd[idx];
 }
 
 void xylem_gc_bfs_free(XyGcBfs *b) {

@@ -140,6 +140,9 @@ private theorem unifyLoop_preserves_rigid_and_extends
     · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
+    · exact ih _ _ s s' h hR
     · exact ihList _ s s' h hR
     · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR

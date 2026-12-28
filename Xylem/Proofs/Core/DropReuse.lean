@@ -715,7 +715,7 @@ private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
     (h : evalPrimCall prog (evalExpr b' prog) op argVals retTy = res) :
     ∃ bOut, evalPrimCall (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) op argVals retTy = res := by
   cases op with
-  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | compactSlotMapGet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
     exact ⟨0, h⟩
   | slotMapDrain =>
     unfold evalPrimCall at h ⊢
@@ -723,6 +723,23 @@ private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
     | cons smVal rest =>
       cases smVal with
       | slotMap _ slots _ _ =>
+        cases rest with
+        | cons initVal rest2 =>
+          cases rest2 with
+          | cons fnVal rest3 =>
+            cases rest3 with
+            | nil => exact evalSlotMapDrainLoop_sim prog b' hClo fnVal slots initVal hNe h
+            | cons _ _ => exact ⟨0, h⟩
+          | nil => exact ⟨0, h⟩
+        | nil => exact ⟨0, h⟩
+      | _ => exact ⟨0, h⟩
+    | nil => exact ⟨0, h⟩
+  | compactSlotMapDrain =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons smVal rest =>
+      cases smVal with
+      | compactSlotMap _ slots _ _ =>
         cases rest with
         | cons initVal rest2 =>
           cases rest2 with
@@ -1625,9 +1642,9 @@ def tyCanCarryBorrowCore (prog : CoreProgram) (t : Ty) : Bool :=
       match ty with
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
       | .vec2 | .vec3 | .vec4 | .bool | .char | .string | .unit | .console | .file
-      | .arenaId _ | .slotId _ | .gcId _ | .scope => false
+      | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ | .scope => false
       | .borrow _ | .fn _ _ => true
-      | .array e | .arena e | .slotMap e | .gcArena e
+      | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e
       | .sender e | .receiver e | .reply e | .awaiter e => go fuel' visited e
       | .secondaryMap _ v => go fuel' visited v
       | .reqSender q r | .reqReceiver q r => go fuel' visited q || go fuel' visited r
@@ -1646,7 +1663,7 @@ def tyCanCarryBorrowCore (prog : CoreProgram) (t : Ty) : Bool :=
             match madt.repr with
             | .fieldlessEnum => false
             | .unboxedWrapper inner => go fuel' (mn :: visited) inner
-            | .boxedTagged => madt.ctors.any (fun c => c.fields.any (go fuel' (mn :: visited)))
+            | .unboxedTagged => madt.ctors.any (fun c => c.fields.any (go fuel' (mn :: visited)))
           | none => true
   go 64 [] t
 
@@ -2124,7 +2141,7 @@ private theorem needsDrop_implies_not_borrow (prog : CoreProgram) (t : Ty)
     cases h
   | int | int32 | uint32 | uint64 | byte | float | float32 | vec2 | vec3 | vec4
   | bool | char | string | unit | console | file
-  | array _ | arena _ | arenaId _ | slotMap _ | slotId _ | secondaryMap _ _ | gcArena _ | gcId _
+  | array _ | box _ | arena _ | arenaId _ | slotMap _ | slotId _ | compactSlotMap _ | compactSlotId _ | secondaryMap _ _ | gcArena _ | gcId _
   | scope | sender _ | receiver _ | reply _ | awaiter _ | reqSender _ _ | reqReceiver _ _
   | tuple _ | adt _ | record _ | fn _ _ => rfl
 
@@ -6540,7 +6557,7 @@ theorem heapBalanced_rejects_dropVal_declared_borrow_field :
     and dropping both (`pathsOverlap` compares field indices regardless of tag)! -/
 theorem heapBalanced_rejects_ctorProj_different_tag_same_idx_double_drop :
     let adtInfo : MonoAdt :=
-      { monoName := "Either", baseName := "Either", repr := .boxedTagged
+      { monoName := "Either", baseName := "Either", repr := .unboxedTagged
       , ctors := [{ name := "L", tag := 0, fields := [.string] }, { name := "R", tag := 1, fields := [.string] }] }
     let prog : CoreProgram :=
       { layer := .core, moduleName := "BadCrossTag", exports := []
@@ -6980,7 +6997,7 @@ theorem heapBalanced_rejects_proj_nominal_and_crosstag_borrow_drop :
     let userRec : MonoRecord :=
       { monoName := "User", baseName := "User", fields := [("name", .string)] }
     let mixedAdt : MonoAdt :=
-      { monoName := "Mixed", baseName := "Mixed", repr := .boxedTagged
+      { monoName := "Mixed", baseName := "Mixed", repr := .unboxedTagged
       , ctors := [{ name := "Owned", tag := 0, fields := [.string] }
                 , { name := "Borrowed", tag := 1, fields := [.borrow .string] }] }
     let prog : CoreProgram :=

@@ -370,7 +370,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     (h : evalPrimCall prog step1 op argVals retTy = res) :
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
-  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
+  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | compactSlotMapGet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn =>
     unfold evalPrimCall at h ⊢
     exact h
   | slotMapDrain =>
@@ -379,6 +379,23 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     | cons smVal rest =>
       cases smVal with
       | slotMap _ slots _ _ =>
+        cases rest with
+        | cons initVal rest2 =>
+          cases rest2 with
+          | cons fnVal rest3 =>
+            cases rest3 with
+            | nil => exact evalSlotMapDrainLoop_mono hStep fnVal slots initVal hNe h
+            | cons _ _ => exact h
+          | nil => exact h
+        | nil => exact h
+      | _ => exact h
+    | nil => exact h
+  | compactSlotMapDrain =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons smVal rest =>
+      cases smVal with
+      | compactSlotMap _ slots _ _ =>
         cases rest with
         | cons initVal rest2 =>
           cases rest2 with
@@ -711,7 +728,7 @@ def stripBorrows : Ty -> Ty
   | .borrow inner => stripBorrows_idem inner
   | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
   | .bool | .char | .string | .unit | .console | .file
-  | .array _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+  | .array _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
   | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
   | .tuple _ | .adt _ | .record _ | .fn _ _ => rfl
 
@@ -739,6 +756,9 @@ mutual
     | array (es : List Val) (elem : Ty) :
         (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
         ValHasTyCore prog (.array es) (.array elem)
+    | box (v : Val) (elem : Ty) :
+        ValHasTyCore prog v (stripBorrows elem) ->
+        ValHasTyCore prog (.box v) (.box elem)
     | arena (uid : Int) (es : List Val) (elem : Ty) :
         (∀ v ∈ es, ValHasTyCore prog v (stripBorrows elem)) ->
         ValHasTyCore prog (.arena uid es) (.arena elem)
@@ -751,6 +771,13 @@ mutual
         ValHasTyCore prog (.slotMap uid slots freeList liveLen) (.slotMap elem)
     | slotId (uid idx gen : Int) (elem : Ty) :
         ValHasTyCore prog (.slotId uid idx gen) (.slotId elem)
+    | compactSlotMap (uid : Int) (slots : List (Int × Option Val)) (freeList : List Nat) (liveLen : Nat) (elem : Ty) :
+        (∀ p ∈ slots, ∀ v, p.2 = some v -> ValHasTyCore prog v (stripBorrows elem)) ->
+        (∀ r ∈ freeList, ∃ g, slots[r]? = some (g, none)) ->
+        freeList.Nodup ->
+        ValHasTyCore prog (.compactSlotMap uid slots freeList liveLen) (.compactSlotMap elem)
+    | compactSlotId (uid idx gen : Int) (elem : Ty) :
+        ValHasTyCore prog (.compactSlotId uid idx gen) (.compactSlotId elem)
     | secondaryMap (uid : Int) (slots : List (Int × Option Val)) (liveLen : Nat) (keyElem valElem : Ty) :
         (∀ p ∈ slots, ∀ v, p.2 = some v -> ValHasTyCore prog v (stripBorrows valElem)) ->
         ValHasTyCore prog (.secondaryMap uid slots liveLen) (.secondaryMap keyElem valElem)
@@ -1399,11 +1426,15 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
     (∃ e, stripBorrows argTy = .array e ∧ stripBorrows e = .byte) ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [.int] ∧ AdtHasCtor prog mn 1 [.string]
   | .arrayLength => (∃ e, stripBorrows argTy = .array e) ∧ stripBorrows resTy = .int
+  | .boxNew => ∃ e, stripBorrows argTy = stripBorrows e ∧ stripBorrows resTy = .box e
+  | .boxUnbox | .boxGet => ∃ e, stripBorrows argTy = .box e ∧ stripBorrows resTy = stripBorrows e
   | .arenaNew => ∃ e, stripBorrows resTy = .arena e
   | .arenaLen => (∃ e, stripBorrows argTy = .arena e) ∧ stripBorrows resTy = .int
   | .arenaIdIndex => (∃ e, stripBorrows argTy = .arenaId e) ∧ stripBorrows resTy = .int
   | .slotMapNew => ∃ e, stripBorrows resTy = .slotMap e
   | .slotMapLen => (∃ e, stripBorrows argTy = .slotMap e) ∧ stripBorrows resTy = .int
+  | .compactSlotMapNew => ∃ e, stripBorrows resTy = .compactSlotMap e
+  | .compactSlotMapLen => (∃ e, stripBorrows argTy = .compactSlotMap e) ∧ stripBorrows resTy = .int
   | .secMapNew => ∃ k v, stripBorrows argTy = .slotMap k ∧ stripBorrows resTy = .secondaryMap k v
   | .secMapLen => (∃ k v, stripBorrows argTy = .secondaryMap k v) ∧ stripBorrows resTy = .int
   | .secMapClear => ∃ k v, stripBorrows argTy = .secondaryMap k v ∧ stripBorrows resTy = .secondaryMap k v
@@ -1741,6 +1772,14 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | arrayLength =>
     rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
     | array es _ _ => exact resultHasTy_liftCheckedI64 hR
+  | boxNew =>
+    rcases hOp with ⟨e, hA, hR⟩; rw [hA] at hv
+    simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+    exact .box v e hv
+  | boxUnbox | boxGet =>
+    rcases hOp with ⟨e, hA, hR⟩; rw [hA] at hv; cases hv with
+    | box inner _ hInner =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact hInner
   | arenaNew =>
     rcases hOp with ⟨e, hR⟩
     cases v <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .arena _ [] e (fun _ h => by cases h))
@@ -1756,6 +1795,12 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | slotMapLen =>
     rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
     | slotMap _ _ _ liveLen _ _ _ _ => exact resultHasTy_liftCheckedI64 hR
+  | compactSlotMapNew =>
+    rcases hOp with ⟨e, hR⟩
+    cases v <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .compactSlotMap _ [] [] 0 e (fun _ h => by cases h) (fun _ h => by cases h) List.nodup_nil)
+  | compactSlotMapLen =>
+    rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
+    | compactSlotMap _ _ _ liveLen _ _ _ _ => exact resultHasTy_liftCheckedI64 hR
   | secMapNew =>
     rcases hOp with ⟨k, valTy, hA, hR⟩; rw [hA] at hv; cases hv with
     | slotMap uid _ _ _ _ _ _ _ =>
@@ -1872,6 +1917,11 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
   | .slotIdCompare =>
     ∃ e1 e2, stripBorrows lhsTy = .slotId e1 ∧ stripBorrows rhsTy = .slotId e2 ∧
       stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
+  | .eqCompactSlotId | .neqCompactSlotId =>
+    ∃ e1 e2, stripBorrows lhsTy = .compactSlotId e1 ∧ stripBorrows rhsTy = .compactSlotId e2 ∧ stripBorrows resTy = .bool
+  | .compactSlotIdCompare =>
+    ∃ e1 e2, stripBorrows lhsTy = .compactSlotId e1 ∧ stripBorrows rhsTy = .compactSlotId e2 ∧
+      stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
   | .eqGcId | .neqGcId =>
     ∃ e1 e2, stripBorrows lhsTy = .gcId e1 ∧ stripBorrows rhsTy = .gcId e2 ∧ stripBorrows resTy = .bool
   | .stringAppend =>
@@ -1896,6 +1946,9 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
   | .slotMapInsert =>
     ∃ e, stripBorrows lhsTy = .slotMap e ∧ stripBorrows rhsTy = stripBorrows e ∧
       stripBorrows resTy = .tuple [.slotMap e, .slotId e]
+  | .compactSlotMapInsert =>
+    ∃ e, stripBorrows lhsTy = .compactSlotMap e ∧ stripBorrows rhsTy = stripBorrows e ∧
+      stripBorrows resTy = .tuple [.compactSlotMap e, .compactSlotId e]
   | .gcArenaAlloc =>
     ∃ e, stripBorrows lhsTy = .gcArena e ∧ stripBorrows rhsTy = stripBorrows e ∧
       stripBorrows resTy = .tuple [.gcArena e, .gcId e]
@@ -2263,6 +2316,15 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     cases hL; cases hR
     simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
     exact valHasTy_ordVal hOrd _
+  | eqCompactSlotId | neqCompactSlotId =>
+    rcases hOp with ⟨_, _, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .bool _
+  | compactSlotIdCompare =>
+    rcases hOp with ⟨_, _, hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+    exact valHasTy_ordVal hOrd _
   | eqGcId | neqGcId =>
     rcases hOp with ⟨_, _, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR
@@ -2384,6 +2446,46 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
           have hNdParts := List.nodup_cons.mp hNodup
           refine .tuple _ _ (.cons ?_ (.cons (.slotId uid idx64 gen e) .nil))
           refine .slotMap uid (slots.set reuseIdx (gen, some rv)) restFree (liveLen + 1) e ?_ ?_ hNdParts.2
+          · intro p hp v hv
+            rcases mem_set_or hp with rfl | hm
+            · injection hv with hveq; subst hveq; exact hR
+            · exact hSlots p hm v hv
+          · intro r hr
+            have hNe : reuseIdx ≠ r := fun heq => hNdParts.1 (heq ▸ hr)
+            rw [List.getElem?_set_ne hNe]
+            exact hFree r (List.Mem.tail _ hr)
+  | compactSlotMapInsert =>
+    rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | compactSlotMap uid slots freeList liveLen _ hSlots hFree hNodup =>
+      simp only [evalBinary]
+      cases freeList with
+      | nil =>
+        dsimp only
+        split
+        · trivial
+        · cases hc : checkedI64 (Int.ofNat slots.length) with
+          | trap _ => trivial
+          | ok idx64 =>
+            simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+            refine .tuple _ _ (.cons ?_ (.cons (.compactSlotId uid idx64 0 e) .nil))
+            refine .compactSlotMap uid (slots ++ [(0, some rv)]) [] (liveLen + 1) e ?_ (fun _ h => by cases h) List.nodup_nil
+            intro p hp v hv
+            rcases List.mem_append.mp hp with hm | hm
+            · exact hSlots p hm v hv
+            · simp only [List.mem_singleton] at hm; subst hm
+              injection hv with hveq; subst hveq; exact hR
+      | cons reuseIdx restFree =>
+        dsimp only
+        rcases hFree reuseIdx (List.Mem.head _) with ⟨gen, hGetReuse⟩
+        simp only [hGetReuse]
+        cases hc : checkedI64 (Int.ofNat reuseIdx) with
+        | trap _ => trivial
+        | ok idx64 =>
+          simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+          have hNdParts := List.nodup_cons.mp hNodup
+          refine .tuple _ _ (.cons ?_ (.cons (.compactSlotId uid idx64 gen e) .nil))
+          refine .compactSlotMap uid (slots.set reuseIdx (gen, some rv)) restFree (liveLen + 1) e ?_ ?_ hNdParts.2
           · intro p hp v hv
             rcases mem_set_or hp with rfl | hm
             · injection hv with hveq; subst hveq; exact hR
@@ -2856,7 +2958,7 @@ theorem evalExpr_type_sound
       | fieldlessEnum =>
         simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]
         exact .ctorRegistered _ _ _ _ vals hFind hNotUnbox hcIn hcTag hVs
-      | boxedTagged =>
+      | unboxedTagged =>
         simp only [resultHasTy_ok]; unfold ValHasTy; rw [hTy]
         exact .ctorRegistered _ _ _ _ vals hFind hNotUnbox hcIn hcTag hVs
     | @makeCtorUnboxed _ _ mn madt _ inner tag a _ hFind hRepr _ _ hA hTy =>
@@ -2882,7 +2984,7 @@ theorem evalExpr_type_sound
         cases mRepr with
         | unboxedWrapper inner =>
           simp only [htvEv, resultHasTy_ok]; exact ValHasTyCore.int 0 (by decide)
-        | fieldlessEnum | boxedTagged =>
+        | fieldlessEnum | unboxedTagged =>
           unfold ValHasTy at htvTy; simp only [stripBorrows] at htvTy
           cases htvTy with
           | ctorRegistered _ _ _ tag _ _ =>
@@ -2936,7 +3038,7 @@ theorem evalExpr_type_sound
         simp only [evalExpr, hFind]
         cases mRepr with
         | unboxedWrapper inner => exact absurd rfl (hNotUnbox inner)
-        | fieldlessEnum | boxedTagged =>
+        | fieldlessEnum | unboxedTagged =>
           simp only [htvEv, hfvGet, resultHasTy_ok]
           unfold ValHasTy at hfvTy ⊢; rw [← hFtyEq]; exact hfvTy
     | makeArray hElems =>
@@ -3052,7 +3154,7 @@ theorem evalExpr_type_sound
                 simp only [hFind] at hEv
                 cases mRepr with
                 | unboxedWrapper inner => exact absurd rfl (hNotUnbox _ hFind inner)
-                | fieldlessEnum | boxedTagged =>
+                | fieldlessEnum | unboxedTagged =>
                   simp only [evalAtom] at hEv
                   cases hLx : lookupVal x env with
                   | none => simp [hLx] at hEv
@@ -3128,7 +3230,7 @@ theorem evalExpr_type_sound
                       simp only [hFind] at hFM
                       cases mRepr with
                       | unboxedWrapper inner => simp at hFM
-                      | fieldlessEnum | boxedTagged =>
+                      | fieldlessEnum | unboxedTagged =>
                         simp only [Option.some.injEq, Prod.mk.injEq] at hFM
                         rcases hFM with ⟨rfl, rfl, rfl⟩
                         exact hTags.2 tv' x' mn' hMemTV n hLookTv hNonNeg
@@ -3163,7 +3265,7 @@ theorem pureProgWellTyped_non_vacuity_witness :
     let pairAdt : MonoAdt :=
       { monoName := "Pair", baseName := "Pair"
       , ctors := [{ name := "Pair", tag := 0, fields := [.int, .int] }]
-      , repr := .boxedTagged }
+      , repr := .unboxedTagged }
     let nodeIdAdt : MonoAdt :=
       { monoName := "NodeId", baseName := "NodeId"
       , ctors := [{ name := "NodeId", tag := 0, fields := [.int] }]

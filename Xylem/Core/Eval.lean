@@ -30,10 +30,13 @@ inductive Val where
   | string (s : String)
   | unit
   | array (elems : List Val)
+  | box (inner : Val)
   | arena (uid : Int) (elems : List Val)
   | arenaId (uid : Int) (idx : Int)
   | slotMap (uid : Int) (slots : List (Int × Option Val)) (freeList : List Nat) (liveLen : Nat)
   | slotId (uid : Int) (idx : Int) (gen : Int)
+  | compactSlotMap (uid : Int) (slots : List (Int × Option Val)) (freeList : List Nat) (liveLen : Nat)
+  | compactSlotId (uid : Int) (idx : Int) (gen : Int)
   | secondaryMap (uid : Int) (slots : List (Int × Option Val)) (liveLen : Nat)
   | gcArena (uid : Int) (elems : List Val)
   | gcId (uid : Int) (idx : Int)
@@ -61,10 +64,13 @@ def Val.render : Val -> String
   | .string s => s
   | .unit => "()"
   | .array es => "[" ++ String.intercalate ", " (es.map Val.render) ++ "]"
+  | .box inner => s!"Box({inner.render})"
   | .arena uid es => s!"<arena#{uid} len={es.length}>"
   | .arenaId uid idx => s!"<arenaId#{uid}:{idx}>"
   | .slotMap uid _ _ liveLen => s!"<slotMap#{uid} len={liveLen}>"
   | .slotId uid idx gen => s!"<slotId#{uid}:{idx}@{gen}>"
+  | .compactSlotMap uid _ _ liveLen => s!"<compactSlotMap#{uid} len={liveLen}>"
+  | .compactSlotId uid idx gen => s!"<compactSlotId#{uid}:{idx}@{gen}>"
   | .secondaryMap uid _ liveLen => s!"<secondaryMap#{uid} len={liveLen}>"
   | .gcArena uid es => s!"<gcArena#{uid} len={es.length}>"
   | .gcId uid idx => s!"<gcId#{uid}:{idx}>"
@@ -508,6 +514,11 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .array es => liftIntResult (checkedI64 (Int.ofNat es.length))
     | _ => .internalError "type error in Core IR arrayLength"
+  | .boxNew => .ok (.box v)
+  | .boxUnbox | .boxGet =>
+    match v with
+    | .box inner => .ok inner
+    | _ => .internalError "type error in Core IR boxUnbox/boxGet"
   | .arenaNew =>
     match v with
     | .int siteUid => .ok (.arena siteUid [])
@@ -528,6 +539,14 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .slotMap _ _ _ liveLen => liftIntResult (checkedI64 (Int.ofNat liveLen))
     | _ => .internalError "type error in Core IR slotMapLen"
+  | .compactSlotMapNew =>
+    match v with
+    | .int siteUid => .ok (.compactSlotMap siteUid [] [] 0)
+    | _ => .ok (.compactSlotMap 1 [] [] 0)
+  | .compactSlotMapLen =>
+    match v with
+    | .compactSlotMap _ _ _ liveLen => liftIntResult (checkedI64 (Int.ofNat liveLen))
+    | _ => .internalError "type error in Core IR compactSlotMapLen"
   | .secMapNew =>
     match v with
     | .slotMap uid _ _ _ => .ok (.secondaryMap uid [] 0)
@@ -988,6 +1007,23 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
         else if g1 < g2 then -1 else if g1 > g2 then 1 else 0
       .ok (ordVal c)
     | _, _ => .internalError "type error in slotIdCompare"
+  | .eqCompactSlotId =>
+    match lhs, rhs with
+    | .compactSlotId u1 i1 g1, .compactSlotId u2 i2 g2 => .ok (.bool (u1 == u2 && i1 == i2 && g1 == g2))
+    | _, _ => .internalError "type error in eqCompactSlotId"
+  | .neqCompactSlotId =>
+    match lhs, rhs with
+    | .compactSlotId u1 i1 g1, .compactSlotId u2 i2 g2 => .ok (.bool (!(u1 == u2 && i1 == i2 && g1 == g2)))
+    | _, _ => .internalError "type error in neqCompactSlotId"
+  | .compactSlotIdCompare =>
+    match lhs, rhs with
+    | .compactSlotId u1 i1 g1, .compactSlotId u2 i2 g2 =>
+      let c :=
+        if u1 < u2 then -1 else if u1 > u2 then 1
+        else if i1 < i2 then -1 else if i1 > i2 then 1
+        else if g1 < g2 then -1 else if g1 > g2 then 1 else 0
+      .ok (ordVal c)
+    | _, _ => .internalError "type error in compactSlotIdCompare"
   | .eqGcId =>
     match lhs, rhs with
     | .gcId u1 i1, .gcId u2 i2 => .ok (.bool (u1 == u2 && i1 == i2))
@@ -1039,7 +1075,7 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   | .arenaAlloc =>
     match lhs with
     | .arena uid es =>
-      if es.length >= i64Max.toNat then .trap .intOverflow
+      if es.length > u32Max then .trap .intOverflow
       else
         match checkedI64 (Int.ofNat es.length) with
         | .ok idx => .ok (.tuple [.arena uid (es ++ [rhs]), .arenaId uid idx])
@@ -1068,7 +1104,7 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
           | .trap trap => .trap trap
         | _ => .internalError "corrupted freelist in SlotMap.insert"
       | [] =>
-        if slots.length >= i64Max.toNat then .trap .intOverflow
+        if slots.length > u32Max then .trap .intOverflow
         else
           match checkedI64 (Int.ofNat slots.length) with
           | .ok idx64 =>
@@ -1076,10 +1112,32 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
             .ok (.tuple [.slotMap uid slots' [] (liveLen + 1), .slotId uid idx64 0])
           | .trap trap => .trap trap
     | _ => .internalError "type error in slotMapInsert"
+  | .compactSlotMapInsert =>
+    match lhs with
+    | .compactSlotMap uid slots freeList liveLen =>
+      match freeList with
+      | reuseIdx :: restFree =>
+        match slots[reuseIdx]? with
+        | some (gen, none) =>
+          match checkedI64 (Int.ofNat reuseIdx) with
+          | .ok idx64 =>
+            let slots' := slots.set reuseIdx (gen, some rhs)
+            .ok (.tuple [.compactSlotMap uid slots' restFree (liveLen + 1), .compactSlotId uid idx64 gen])
+          | .trap trap => .trap trap
+        | _ => .internalError "corrupted freelist in CompactSlotMap.insert"
+      | [] =>
+        if slots.length > 16777215 then .trap .intOverflow
+        else
+          match checkedI64 (Int.ofNat slots.length) with
+          | .ok idx64 =>
+            let slots' := slots ++ [(0, some rhs)]
+            .ok (.tuple [.compactSlotMap uid slots' [] (liveLen + 1), .compactSlotId uid idx64 0])
+          | .trap trap => .trap trap
+    | _ => .internalError "type error in compactSlotMapInsert"
   | .gcArenaAlloc =>
     match lhs with
     | .gcArena uid es =>
-      if es.length >= i64Max.toNat then .trap .intOverflow
+      if es.length > u32Max then .trap .intOverflow
       else
         match checkedI64 (Int.ofNat es.length) with
         | .ok idx => .ok (.tuple [.gcArena uid (es ++ [rhs]), .gcId uid idx])
@@ -1259,10 +1317,15 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           match slots[idx.toNat]? with
           | some (slotGen, some v) =>
             if slotGen == gen then
-              let nextGen := slotGen + 1
-              let slots' := slots.set idx.toNat (nextGen, none)
-              let free' := idx.toNat :: freeList
-              .ok (.tuple [.slotMap uid slots' free' (liveLen - 1), .ctor maybeName 1 [v]])
+              -- Stage 5: deterministic slot retirement on 32-bit generation exhaustion + FIFO freelist!
+              if slotGen >= Int.ofNat u32Max then
+                let slots' := slots.set idx.toNat (slotGen, none)
+                .ok (.tuple [.slotMap uid slots' freeList (liveLen - 1), .ctor maybeName 1 [v]])
+              else
+                let nextGen := slotGen + 1
+                let slots' := slots.set idx.toNat (nextGen, none)
+                let free' := freeList ++ [idx.toNat]
+                .ok (.tuple [.slotMap uid slots' free' (liveLen - 1), .ctor maybeName 1 [v]])
             else
               .ok (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
           | _ =>
@@ -1272,6 +1335,52 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
   | .slotMapDrain =>
     match argVals with
     | [.slotMap _ slots _ _, initVal, fnVal] =>
+      evalSlotMapDrainLoop prog step fnVal slots initVal
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .compactSlotMapGet =>
+    match argVals with
+    | [.compactSlotMap uid slots _ _, .compactSlotId idUid idx gen] =>
+      match retTy with
+      | .adt maybeName =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+          .ok (.ctor maybeName 0 [])
+        else
+          match slots[idx.toNat]? with
+          | some (slotGen, some v) =>
+            if slotGen == gen then .ok (.ctor maybeName 1 [v])
+            else .ok (.ctor maybeName 0 [])
+          | _ => .ok (.ctor maybeName 0 [])
+      | _ => .internalError "unexpected return type for CompactSlotMap.get"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .compactSlotMapRemove =>
+    match argVals with
+    | [.compactSlotMap uid slots freeList liveLen, .compactSlotId idUid idx gen] =>
+      match retTy with
+      | .tuple [_, .adt maybeName] =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+          .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+        else
+          match slots[idx.toNat]? with
+          | some (slotGen, some v) =>
+            if slotGen == gen then
+              -- Stage 5: deterministic slot retirement on 24-bit generation exhaustion (0xFFFFFF) + FIFO freelist!
+              if slotGen >= 16777215 then
+                let slots' := slots.set idx.toNat (slotGen, none)
+                .ok (.tuple [.compactSlotMap uid slots' freeList (liveLen - 1), .ctor maybeName 1 [v]])
+              else
+                let nextGen := slotGen + 1
+                let slots' := slots.set idx.toNat (nextGen, none)
+                let free' := freeList ++ [idx.toNat]
+                .ok (.tuple [.compactSlotMap uid slots' free' (liveLen - 1), .ctor maybeName 1 [v]])
+            else
+              .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+          | _ =>
+            .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+      | _ => .internalError "unexpected return type for CompactSlotMap.remove"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .compactSlotMapDrain =>
+    match argVals with
+    | [.compactSlotMap _ slots _ _, initVal, fnVal] =>
       evalSlotMapDrainLoop prog step fnVal slots initVal
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .secMapSet =>

@@ -51,10 +51,13 @@ def mangleTy : Ty -> String :=
       | .console => "Console"
       | .file => "File"
       | .array e => "Arr_" ++ go fuel' e ++ "_E"
+      | .box e => "Box_" ++ go fuel' e ++ "_E"
       | .arena e => "Arn_" ++ go fuel' e ++ "_E"
       | .arenaId e => "Aid_" ++ go fuel' e ++ "_E"
       | .slotMap e => "Smp_" ++ go fuel' e ++ "_E"
       | .slotId e => "Sid_" ++ go fuel' e ++ "_E"
+      | .compactSlotMap e => "Csmp_" ++ go fuel' e ++ "_E"
+      | .compactSlotId e => "Csid_" ++ go fuel' e ++ "_E"
       | .secondaryMap k v => "Sec_" ++ go fuel' k ++ "_" ++ go fuel' v ++ "_E"
       | .gcArena e => "Gca_" ++ go fuel' e ++ "_E"
       | .gcId e => "Gid_" ++ go fuel' e ++ "_E"
@@ -137,7 +140,7 @@ def tyMentionsAdt (target : String) : Ty -> Bool :=
       match t with
       | .adt n => n == target
       | .tuple es => es.any (go fuel')
-      | .array e | .arena e | .arenaId e | .slotMap e | .slotId e | .gcArena e | .gcId e
+      | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow e => go fuel' e
       | .reqSender q r | .reqReceiver q r | .secondaryMap q r => go fuel' q || go fuel' r
       | .fn ps r => ps.any (go fuel') || go fuel' r
@@ -147,7 +150,7 @@ def tyMentionsAdt (target : String) : Ty -> Bool :=
 
 /-- Select representation strategy for a monomorphized ADT:
     fieldless enums get bare integer tags, non-linear non-recursive 1-ctor 1-field ADTs
-    automatically unbox (`.unboxedWrapper`), and all others use `.boxedTagged`. -/
+    automatically unbox (`.unboxedWrapper`), and all others use inline `.unboxedTagged`. -/
 def chooseAdtRepr (isLinear : Bool) (monoName : String) (mctors : List MonoCtor) : AdtRepr :=
   if mctors.all (fun c => c.fields.isEmpty) then
     .fieldlessEnum
@@ -157,9 +160,9 @@ def chooseAdtRepr (isLinear : Bool) (monoName : String) (mctors : List MonoCtor)
       match single.fields with
       | [innerTy] =>
         if !isLinear && !tyMentionsAdt monoName innerTy then .unboxedWrapper innerTy
-        else .boxedTagged
-      | _ => .boxedTagged
-    | _ => .boxedTagged
+        else .unboxedTagged
+      | _ => .unboxedTagged
+    | _ => .unboxedTagged
 
 /-- Check whether a concrete `Ty` satisfies `Eq`.
     Uses explicit `baseName` on `MonoAdt`/`MonoRecord` (never lossy `splitOn "__"`), tracks
@@ -173,10 +176,10 @@ def checkConcreteEq (pctx : ProgramCtx) (sp : Span) (t : Ty) (st : MonoState) :
       match ty with
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
       | .bool | .char | .string | .unit
-      | .arenaId _ | .slotId _ | .gcId _ => return ()
+      | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => return ()
       | .borrow inner => go fuel' visited inner
-      | .array elem => go fuel' visited elem
-      | .arena _ | .slotMap _ | .secondaryMap _ _ | .gcArena _ =>
+      | .array elem | .box elem => go fuel' visited elem
+      | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ =>
         throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Eq`" }
       | .console | .file | .scope
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ =>
@@ -261,6 +264,9 @@ def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     | .array e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.array ce, s')
+    | .box e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.box ce, s')
     | .arena e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.arena ce, s')
@@ -273,6 +279,12 @@ def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     | .slotId e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.slotId ce, s')
+    | .compactSlotMap e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.compactSlotMap ce, s')
+    | .compactSlotId e =>
+      let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
+      return (.compactSlotId ce, s')
     | .secondaryMap k v =>
       let (ck, s1) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp k st useSubst
       let (cv, s2) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp v s1 useSubst
@@ -427,13 +439,23 @@ private def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
     | .unit => return (.binary .eqUnit lhs rhs .bool, st)
     | .arenaId _ => return (.binary .eqArenaId lhs rhs .bool, st)
     | .slotId _ => return (.binary .eqSlotId lhs rhs .bool, st)
+    | .compactSlotId _ => return (.binary .eqCompactSlotId lhs rhs .bool, st)
     | .gcId _ => return (.binary .eqGcId lhs rhs .bool, st)
+    | .box elemTy =>
+      let ((bL, wL), st1) := ensureBorrowed lhs st
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      let innerRefTy := Ty.borrow elemTy
+      let (va, st3) := freshName "_bxa" st2
+      let (vb, st4) := freshName "_bxb" st3
+      let (eqInner, st5) <- synthesizeEqExpr fuel' pctx sp elemTy (.var va innerRefTy) (.var vb innerRefTy) st4
+      return (wL (wR (.letVal va innerRefTy (.unary .boxGet bL innerRefTy)
+        (.letVal vb innerRefTy (.unary .boxGet bR innerRefTy) eqInner))), st5)
     | .string =>
       let ((bL, wL), st1) := ensureBorrowed lhs st
       let ((bR, wR), st2) := ensureBorrowed rhs st1
       return (wL (wR (.binary .eqString bL bR .bool)), st2)
     | .console | .file | .scope
-    | .arena _ | .slotMap _ | .secondaryMap _ _ | .gcArena _
+    | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _
     | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
     | .fn _ _ =>
       throw { span := sp, message := s!"type `{ty.render}` does not satisfy `Eq`" }
@@ -594,7 +616,7 @@ private def synthesizeEqExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
             pure <|
               .letVal fa projTy (.ctorProj aAtom monoName 0 0 projTy)
                 (.letVal fb projTy (.ctorProj bAtom monoName 0 0 projTy) eqInner)
-          | .boxedTagged =>
+          | .unboxedTagged =>
             let (ta, s1) := freshName "_ta" curSt
             let (tb, s2) := freshName "_tb" s1
             let (sameTag, s3) := freshName "_st" s2
@@ -657,8 +679,18 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
       let ((bR, wR), st2) := ensureBorrowed rhs st1
       return (wL (wR (.binary .stringCompare bL bR ordTy)), st2)
     | .slotId _ => return (.binary .slotIdCompare lhs rhs ordTy, st0)
+    | .compactSlotId _ => return (.binary .compactSlotIdCompare lhs rhs ordTy, st0)
+    | .box elemTy =>
+      let ((bL, wL), st1) := ensureBorrowed lhs st0
+      let ((bR, wR), st2) := ensureBorrowed rhs st1
+      let innerRefTy := Ty.borrow elemTy
+      let (va, st3) := freshName "_bxa" st2
+      let (vb, st4) := freshName "_bxb" st3
+      let (cmpInner, st5) <- synthesizeCompareExpr fuel' pctx sp elemTy (.var va innerRefTy) (.var vb innerRefTy) st4
+      return (wL (wR (.letVal va innerRefTy (.unary .boxGet bL innerRefTy)
+        (.letVal vb innerRefTy (.unary .boxGet bR innerRefTy) cmpInner))), st5)
     | .console | .file | .scope | .array _
-    | .arena _ | .arenaId _ | .slotMap _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+    | .arena _ | .arenaId _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ | .gcId _
     | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
     | .fn _ _ =>
       throw { span := sp, message := s!"cannot compare `{ty.render}` values with `Ord`" }
@@ -767,7 +799,7 @@ private def synthesizeCompareExpr (fuel : Nat) (pctx : ProgramCtx) (sp : Span)
             pure <|
               .letVal fa projTy (.ctorProj aAtom monoName 0 0 projTy)
                 (.letVal fb projTy (.ctorProj bAtom monoName 0 0 projTy) cmpInner)
-          | .boxedTagged =>
+          | .unboxedTagged =>
             let (ta, s1) := freshName "_ta" curSt
             let (tb, s2) := freshName "_tb" s1
             let (tagCmp, s3) := freshName "_tcmp" s2
@@ -1158,6 +1190,16 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .arrayAppend =>
     match args with | [a, b] => return (.binary .arrayAppend a b retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Array.append" }
+  -- Stage 5: Explicit heap indirection `Box a`
+  | .boxNew =>
+    match args with | [x] => return (.unary .boxNew x retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Box.new" }
+  | .boxUnbox =>
+    match args with | [b] => return (.unary .boxUnbox b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Box.unbox" }
+  | .boxGet =>
+    match args with | [b] => return (.unary .boxGet b retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Box.get" }
   -- Stage 2: Arena (runtime-tagged `ArenaId`), SlotMap (`SlotId`), & GcArena (`GcId`)
   | .arenaNew =>
     let siteUid := Int.ofNat (curSt.nextTemp + 1)
@@ -1203,6 +1245,30 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .slotIdCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for SlotId.compare" }
+  | .compactSlotMapNew =>
+    let siteUid := Int.ofNat (curSt.nextTemp + 1)
+    let st' := { curSt with nextTemp := curSt.nextTemp + 1 }
+    match args with | [_] => return (.unary .compactSlotMapNew (.intLit siteUid) retTy, st')
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.new" }
+  | .compactSlotMapInsert =>
+    match args with | [sm, v] => return (.binary .compactSlotMapInsert sm v retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.insert" }
+  | .compactSlotMapGet =>
+    match args with | [sm, id] => return (.primCall .compactSlotMapGet [sm, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.get" }
+  | .compactSlotMapRemove =>
+    match args with | [sm, id] => return (.primCall .compactSlotMapRemove [sm, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.remove" }
+  | .compactSlotMapLen =>
+    match args with | [sm] => return (.unary .compactSlotMapLen sm .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.len" }
+  | .compactSlotMapDrain =>
+    match args with | [sm, init, fn] => return (.primCall .compactSlotMapDrain [sm, init, fn] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.drain" }
+  | .compactSlotIdCompare =>
+    let (ordTy, s') <- ensureOrdering pctx sp curSt
+    match args with | [a, b] => return (.binary .compactSlotIdCompare a b ordTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSlotId.compare" }
   | .secMapNew =>
     match args with | [sm] => return (.unary .secMapNew sm retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for SecondaryMap.new" }
@@ -1518,7 +1584,7 @@ private def bindIrrefutablePat (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
             | _ => walk f' rest commit curEnv s0
           | .fieldlessEnum =>
             walk f' rest commit curEnv s0
-          | .boxedTagged =>
+          | .unboxedTagged =>
             let mut s := s0
             let mut projWrap : CoreExpr -> CoreExpr := id
             let mut subWork : List (TPat × Atom × Bool) := []
@@ -1723,7 +1789,7 @@ private def testPatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
             let (tagV, st2) := freshName "_tag" st1
             return (.letVal tagV .int (.ctorTag scrut monoName)
               (.caseInt (.var tagV .int) [(Int.ofNat ctorInfo.tag, inner)] onFail resTy), st2)
-        | .boxedTagged =>
+        | .unboxedTagged =>
           let mut curSt := st0
           let mut projs : List (String × Ty × Nat) := []
           let mut subWork : List (TPat × Atom) := []

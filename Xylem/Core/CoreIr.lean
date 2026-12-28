@@ -37,10 +37,13 @@ inductive Ty where
   | console
   | file
   | array (elem : Ty)
+  | box (elem : Ty)
   | arena (elem : Ty)
   | arenaId (elem : Ty)
   | slotMap (elem : Ty)
   | slotId (elem : Ty)
+  | compactSlotMap (elem : Ty)
+  | compactSlotId (elem : Ty)
   | secondaryMap (keyElem : Ty) (valElem : Ty)
   | gcArena (elem : Ty)
   | gcId (elem : Ty)
@@ -89,10 +92,13 @@ def Ty.render : Ty -> String :=
       | .console => "Console"
       | .file => "File"
       | .array e => s!"Array ({go fuel' e})"
+      | .box e => s!"Box ({go fuel' e})"
       | .arena e => s!"Arena ({go fuel' e})"
       | .arenaId e => s!"ArenaId ({go fuel' e})"
       | .slotMap e => s!"SlotMap ({go fuel' e})"
       | .slotId e => s!"SlotId ({go fuel' e})"
+      | .compactSlotMap e => s!"CompactSlotMap ({go fuel' e})"
+      | .compactSlotId e => s!"CompactSlotId ({go fuel' e})"
       | .secondaryMap k v => s!"SecondaryMap ({go fuel' k}) ({go fuel' v})"
       | .gcArena e => s!"GcArena ({go fuel' e})"
       | .gcId e => s!"GcId ({go fuel' e})"
@@ -112,11 +118,15 @@ def Ty.render : Ty -> String :=
         String.intercalate " -> " (ps ++ [go fuel' ret])
   go 64
 
-/-- Representation strategy chosen for each monomorphic ADT. -/
+/-- Representation strategy chosen for each monomorphic ADT.
+    Stage 5: All non-recursive ADTs are unboxed inline by value:
+    - `.fieldlessEnum`: bare `i32` tag.
+    - `.unboxedWrapper innerTy`: zero-overhead identity to `innerTy` (non-linear 1-ctor 1-field).
+    - `.unboxedTagged`: inline `{ f0, ... }` for 1-ctor ADTs or inline `{ i32, [N x carrier] }` for multi-ctor ADTs. -/
 inductive AdtRepr where
   | fieldlessEnum
   | unboxedWrapper (innerTy : Ty)
-  | boxedTagged
+  | unboxedTagged
   deriving Repr, BEq
 
 structure MonoCtor where
@@ -186,11 +196,16 @@ inductive CoreUnOp where
   | stringFromInt
   | stringFromUtf8
   | arrayLength
+  | boxNew
+  | boxUnbox
+  | boxGet
   | arenaNew
   | arenaLen
   | arenaIdIndex
   | slotMapNew
   | slotMapLen
+  | compactSlotMapNew
+  | compactSlotMapLen
   | secMapNew
   | secMapLen
   | secMapClear
@@ -306,6 +321,9 @@ inductive CoreBinOp where
   | eqSlotId
   | neqSlotId
   | slotIdCompare
+  | eqCompactSlotId
+  | neqCompactSlotId
+  | compactSlotIdCompare
   | eqGcId
   | neqGcId
   | lt
@@ -321,6 +339,7 @@ inductive CoreBinOp where
   | arenaAlloc
   | arenaGet
   | slotMapInsert
+  | compactSlotMapInsert
   | gcArenaAlloc
   | gcArenaGet
   | consolePrint
@@ -336,6 +355,9 @@ inductive CorePrimOp where
   | slotMapGet
   | slotMapRemove
   | slotMapDrain
+  | compactSlotMapGet
+  | compactSlotMapRemove
+  | compactSlotMapDrain
   | secMapSet
   | secMapGet
   | secMapRemove
@@ -479,10 +501,10 @@ def tyNeedsDrop (adts : List MonoAdt) (t : Ty) : Bool :=
       match ty with
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32 | .vec2 | .vec3 | .vec4
       | .bool | .char | .unit | .console | .file
-      | .arenaId _ | .slotId _ | .gcId _
+      | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _
       | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
       | .borrow _ => false
-      | .string | .array _ | .arena _ | .slotMap _ | .secondaryMap _ _ | .gcArena _ | .tuple _ | .record _ | .fn _ _ => true
+      | .string | .array _ | .box _ | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ | .tuple _ | .record _ | .fn _ _ => true
       | .adt monoName =>
         if visited.contains monoName then true
         else
@@ -491,20 +513,22 @@ def tyNeedsDrop (adts : List MonoAdt) (t : Ty) : Bool :=
             match madt.repr with
             | .fieldlessEnum => false
             | .unboxedWrapper inner => go fuel' (monoName :: visited) inner
-            | .boxedTagged => true
+            | .unboxedTagged => true
           | none => true
   go 128 [] t
 
 def CoreProgram.needsDrop (prog : CoreProgram) (t : Ty) : Bool :=
   tyNeedsDrop prog.adts t
 
-/-- True when `t` has an outer heap container struct that needs `freeShallow` upon destructuring. -/
+/-- True when destructuring `t` marks an ownership split via `freeShallow` in Core IR
+    (preventing `DropReuse` from double-dropping moved fields; in LLVM codegen, unboxed
+    aggregates emit `freeShallow` as a zero-instruction no-op). -/
 def tyIsShallowBoxed (adts : List MonoAdt) (t : Ty) : Bool :=
   match t with
   | .tuple _ | .record _ => true
   | .adt monoName =>
     match adts.find? (fun a => a.monoName == monoName) with
-    | some madt => madt.repr == .boxedTagged
+    | some madt => madt.repr == .unboxedTagged
     | none => false
   | _ => false
 

@@ -28,6 +28,18 @@ theorem llvmTy_bool (prog : CoreProgram) : llvmTy prog .bool = "i1" := rfl
 theorem llvmTy_char (prog : CoreProgram) : llvmTy prog .char = "i32" := rfl
 theorem llvmTy_string (prog : CoreProgram) : llvmTy prog .string = "ptr" := rfl
 theorem llvmTy_unit (prog : CoreProgram) : llvmTy prog .unit = "i8" := rfl
+theorem llvmTy_box (prog : CoreProgram) (e : Ty) : llvmTy prog (.box e) = "ptr" := rfl
+theorem llvmTy_arenaId_packed_i64 (prog : CoreProgram) (e : Ty) : llvmTy prog (.arenaId e) = "i64" := rfl
+theorem llvmTy_gcId_packed_i64 (prog : CoreProgram) (e : Ty) : llvmTy prog (.gcId e) = "i64" := rfl
+theorem llvmTy_compactSlotId_packed_i64 (prog : CoreProgram) (e : Ty) : llvmTy prog (.compactSlotId e) = "i64" := rfl
+theorem llvmTy_slotId_16b (prog : CoreProgram) (e : Ty) : llvmTy prog (.slotId e) = "{ i64, i32, i32 }" := rfl
+theorem llvmTy_tuple_inline (prog : CoreProgram) : llvmTy prog (.tuple [.int, .float32]) = "{ i64, float }" := rfl
+
+/-- Flat records compile directly to inline C-layout-compatible LLVM struct values (zero heap indirection). -/
+theorem llvmTy_record_unboxed (prog : CoreProgram) (name : String) (mrec : MonoRecord)
+    (hFind : findMonoRecord prog name = some mrec) :
+    llvmTy prog (.record name) = llvmStructTy (mrec.fields.map (fun (_, ft) => llvmTyLoop 31 prog ft)) := by
+  simp [llvmTy, llvmTyLoop, hFind]
 
 /-- Zero-cost read-only lifetime erasure: `.borrow inner` lowers to the exact same LLVM type as `inner`
     (for any borrow nesting depth within `fuel`). -/

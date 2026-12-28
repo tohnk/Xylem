@@ -204,23 +204,33 @@ private def testUnitCore : IO Unit := do
     (match emitLlvmModule badRecWrapProg with
      | .error msg => containsSubstr msg "unboxed/borrow type depth limit (32)"
      | .ok _ => false)
-  -- REG2B-6 / REG3B-3: Truly discriminating `.adt "Same"` vs `.record "Same"` namespace test:
-  -- 62 tuple layers inside `.adt "Same"` put `.record "Same"` at fuel=1; pre-fix (`56554e9`)
-  -- collided `"Same"` in `boxedVisited` and returned `.ok`, whereas post-fix `"rec:Same" ∉ ["adt:Same"]`
-  -- descends into `.int` at fuel=0 and fails with `"type nesting depth limit (64)"`!
-  let rec nestCoreTuple (n : Nat) (t : Ty) : Ty :=
-    match n with | 0 => t | k + 1 => .tuple [nestCoreTuple k t]
+  -- REG2B-6 / REG3B-3: Discriminating `.adt "Same"` vs `.record "Same"` namespace test in `unboxVisited`:
+  -- `.adt "Same"` wrapping `.record "Same"` (with field `x : Int`) must NOT falsely trigger cycle detection
+  -- (which would happen if `"adt:Same"` and `"rec:Same"` collided in `unboxVisited`), while an actual
+  -- mutual cycle `.adt "Same" -> .record "Same" -> .adt "Same"` must be rejected.
   let sameNameNsProg : CoreProgram :=
     { layer := .core, moduleName := "SameNs", exports := []
-    , adts := [{ monoName := "Same", baseName := "Same", repr := .boxedTagged
-               , ctors := [{ name := "MkSame", tag := 0, fields := [nestCoreTuple 62 (.record "Same")] }] }]
+    , adts := [{ monoName := "Same", baseName := "Same", repr := .unboxedTagged
+               , ctors := [{ name := "MkSame", tag := 0, fields := [.record "Same"] }] }]
     , records := [{ monoName := "Same", baseName := "Same", fields := [("x", .int)] }]
     , foreigns := []
     , functions := [{ name := "f", params := [("x", .adt "Same")], retTy := .int, body := .atom (.intLit 0), isCompilerGenerated := false }]
     , closures := [] }
-  expect "REG2B-6 emitLlvmModule distinguishes .adt and .record namespaces in boxedVisited"
+  expect "REG2B-6 emitLlvmModule distinguishes .adt and .record namespaces in unboxVisited"
     (match emitLlvmModule sameNameNsProg with
-     | .error msg => containsSubstr msg "type nesting depth limit (64)"
+     | .ok _ => true
+     | .error _ => false)
+  let sameNameCycleProg : CoreProgram :=
+    { layer := .core, moduleName := "SameNsCycle", exports := []
+    , adts := [{ monoName := "Same", baseName := "Same", repr := .unboxedTagged
+               , ctors := [{ name := "MkSame", tag := 0, fields := [.record "Same"] }] }]
+    , records := [{ monoName := "Same", baseName := "Same", fields := [("x", .adt "Same")] }]
+    , foreigns := []
+    , functions := [{ name := "f", params := [("x", .adt "Same")], retTy := .int, body := .atom (.intLit 0), isCompilerGenerated := false }]
+    , closures := [] }
+  expect "REG2B-6b emitLlvmModule rejects mutual .adt/.record unboxed cycle"
+    (match emitLlvmModule sameNameCycleProg with
+     | .error msg => containsSubstr msg "cyclic unboxed"
      | .ok _ => false)
 
   -- REG2-3 / REG2B-5: Truly discriminating Lexer float exponent saturation test
@@ -448,16 +458,27 @@ private def testZeroCostRepresentations : IO Unit := do
   expect "Color fieldless enum uses bare i32" (containsSubstr llE "define i64 @xy_fn_EnumMod_M_toCode(i32 ")
   expect "Color program emits zero xylem_alloc calls" (!(containsSubstr llE "call ptr @xylem_alloc"))
 
-  -- 3. Zero-check in-place record update emits `noalias` & zero `xylem_alloc` inside updater!
+  -- 3. Stage 5: Unboxed-by-default inline records, tuples, non-recursive ADTs, & bit-packed handles!
   let srcInPlace :=
-    "core module InPlace exposing (main)\n\n" ++
-    "record Point = { x : Int, y : Int }\n\n" ++
+    "core module InPlace exposing (main, pushZero)\n\n" ++
+    "record Point = { x : Int, y : Int }\n" ++
+    "record Vertex = { pos : Vec3, uv : Vec2, color : UInt32 }\n\n" ++
     "bumpX : Point -> Point\n" ++
     "bumpX p = { p | x = p.x + 1 }\n\n" ++
+    "mkMaybe : Int -> Maybe Int\n" ++
+    "mkMaybe n = Just n\n\n" ++
+    "idVertex : Vertex -> Vertex\n" ++
+    "idVertex v = v\n\n" ++
+    "pushZero : Array Int -> Array Int\n" ++
+    "pushZero xs = Array.push xs 0\n\n" ++
     "main : Int\n" ++
     "main =\n" ++
     "  let p = bumpX (Point { x = 41, y = 9 })\n" ++
-    "  in p.x\n"
+    "      v = idVertex (Vertex { pos = Vec3.new 1.0f32 2.0f32 3.0f32, uv = Vec2.new 0.5f32 0.25f32, color = 0xFFu32 })\n" ++
+    "      _vs = [v]\n" ++
+    "      _m = mkMaybe p.x\n" ++
+    "      xs = pushZero []\n" ++
+    "  in p.x + Array.length &xs\n"
   let progIp <-
     match compileToCore srcInPlace with
     | .ok p => pure p
@@ -466,10 +487,61 @@ private def testZeroCostRepresentations : IO Unit := do
     match emitLlvmModule progIp true with
     | .ok s => pure s
     | .error err => throw <| IO.userError s!"FAIL [inplace_check]: emitLlvmModule failed: {err}"
-  expect "bumpX carries noalias on uniquely owned Point" (containsSubstr llIp "define ptr @xy_fn_InPlace_M_bumpX(ptr noalias ")
-  let bumpBody := (llIp.splitOn "define ptr @xy_fn_InPlace_M_bumpX").getD 1 ""
-  let bumpOnly := (bumpBody.splitOn "\n}").headD bumpBody
-  expect "bumpX performs zero-check in-place update with zero xylem_alloc" (!(containsSubstr bumpOnly "call ptr @xylem_alloc"))
+  expect "Stage 5: Point record compiles inline unboxed to { i64, i64 }"
+    (containsSubstr llIp "define { i64, i64 } @xy_fn_InPlace_M_bumpX({ i64, i64 } ")
+  expect "Stage 5: Flat primitive Vertex record compiles to C-layout { <3 x float>, <2 x float>, i32 }"
+    (containsSubstr llIp "define { <3 x float>, <2 x float>, i32 } @xy_fn_InPlace_M_idVertex({ <3 x float>, <2 x float>, i32 } ")
+  expect "Stage 5: Array Vertex stores unboxed { <3 x float>, <2 x float>, i32 } inline with LLVM sizeof stride"
+    (containsSubstr llIp "getelementptr { <3 x float>, <2 x float>, i32 }, ptr null, i32 1" &&
+     containsSubstr llIp "store { <3 x float>, <2 x float>, i32 } ")
+  expect "Stage 5: Maybe Int compiles inline unboxed to { i32, [1 x i64] }"
+    (containsSubstr llIp "define { i32, [1 x i64] } @xy_fn_InPlace_M_mkMaybe(i64 ")
+  expect "Stage 5: owned Array Int carries ptr noalias"
+    (containsSubstr llIp "define ptr @xy_fn_InPlace_M_pushZero(ptr noalias ")
+  expect "Stage 5: entire unboxed aggregate program emits ZERO xylem_alloc and ZERO xylem_free calls"
+    (!(containsSubstr llIp "call ptr @xylem_alloc") && !(containsSubstr llIp "call void @xylem_free"))
+
+  -- 3b. Stage 5: Bit-packed handle LLVM layouts (8B ArenaId/GcId/CompactSlotId, 16B SlotId)
+  let srcHandles :=
+    "pure module HandleLayout exposing (idA, idG, idS, idC)\n\n" ++
+    "idA : ArenaId Int -> ArenaId Int\nidA h = h\n" ++
+    "idG : GcId Int -> GcId Int\nidG h = h\n" ++
+    "idS : SlotId Int -> SlotId Int\nidS h = h\n" ++
+    "idC : CompactSlotId Int -> CompactSlotId Int\nidC h = h\n"
+  let progH <-
+    match compileToCore srcHandles with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [handle_layout_check]: {e.message}"
+  let llH <-
+    match emitLlvmModule progH true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [handle_layout_check]: emitLlvmModule failed: {err}"
+  expect "Stage 5: ArenaId compiles to 8B packed i64"
+    (containsSubstr llH "define i64 @xy_fn_HandleLayout_M_idA(i64 ")
+  expect "Stage 5: GcId compiles to 8B packed i64"
+    (containsSubstr llH "define i64 @xy_fn_HandleLayout_M_idG(i64 ")
+  expect "Stage 5: SlotId compiles to 16B { i64, i32, i32 }"
+    (containsSubstr llH "define { i64, i32, i32 } @xy_fn_HandleLayout_M_idS({ i64, i32, i32 } ")
+  expect "Stage 5: CompactSlotId compiles to 8B packed i64"
+    (containsSubstr llH "define i64 @xy_fn_HandleLayout_M_idC(i64 ")
+
+  -- 3c. Stage 5: Deterministic slot retirement on generation overflow (Eval unit test)
+  let dummyProg : CoreProgram :=
+    { layer := .pure, moduleName := "Retire", exports := [], adts := [], records := []
+    , foreigns := [], functions := [], closures := [] }
+  let dummyStep : ValEnv -> CoreExpr -> EvalResult := fun _ _ => .internalError "unused"
+  let smMax := Val.slotMap 1 [(Int.ofNat u32Max, some (.int 99))] [] 1
+  let sidMax := Val.slotId 1 0 (Int.ofNat u32Max)
+  match evalPrimCall dummyProg dummyStep .slotMapRemove [smMax, sidMax] (.tuple [.slotMap .int, .adt "Maybe"]) with
+  | .ok (.tuple [.slotMap 1 [(g', none)] [] 0, .ctor "Maybe" 1 [.int 99]]) =>
+    expect "Stage 5: SlotMap retires slot at u32Max without pushing to freelist" (g' == Int.ofNat u32Max)
+  | other => throw <| IO.userError s!"FAIL [stage5_slotmap_retire]: unexpected {repr other}"
+  let csmMax := Val.compactSlotMap 1 [(16777215, some (.int 77))] [] 1
+  let csidMax := Val.compactSlotId 1 0 16777215
+  match evalPrimCall dummyProg dummyStep .compactSlotMapRemove [csmMax, csidMax] (.tuple [.compactSlotMap .int, .adt "Maybe"]) with
+  | .ok (.tuple [.compactSlotMap 1 [(g', none)] [] 0, .ctor "Maybe" 1 [.int 77]]) =>
+    expect "Stage 5: CompactSlotMap retires slot at 2^24-1 without pushing to freelist" (g' == 16777215)
+  | other => throw <| IO.userError s!"FAIL [stage5_cslotmap_retire]: unexpected {repr other}"
 
   -- 4. Batch 4 LLVM emission invariants (`C4-1-3`, `C4-1-5`, `C4-1-10`, `C4-1-12`, `C4-1-13`)
   expect "runtime byte/bool ABI uses zeroext" (containsSubstr llIp "declare void @xylem_print_byte(i8 zeroext)" &&
@@ -545,9 +617,9 @@ private def testZeroCostRepresentations : IO Unit := do
     match emitLlvmModule progBm true with
     | .ok s => pure s
     | .error err => throw <| IO.userError s!"FAIL [s1_c4_1_mangle_ir]: emitLlvmModule failed: {err}"
-  expect "C4-S1-1: distinct drop helpers for (Int, String) vs (Int, &String)"
+  expect "C4-S1-1: owned (Int, String) emits drop helper while unboxed (Int, &String) needs none"
     (containsSubstr llBm2 "define void @xy_drop_Tup2_Int_String_E(" &&
-     containsSubstr llBm2 "define void @xy_drop_Tup2_Int_Ref_String_E(")
+     !(containsSubstr llBm2 "define void @xy_drop_Tup2_Int_Ref_String_E("))
   expect "C4-S1-1: distinct drop helpers for Array String vs Array (&String)"
     (containsSubstr llBm2 "define void @xy_drop_Arr_String_E(" &&
      containsSubstr llBm2 "define void @xy_drop_Arr_Ref_String_E(")
@@ -986,7 +1058,7 @@ private def testRejections : IO Unit := do
 
   -- === Milestone 5 Audit Batch 1 Rejections (Totality shadowing, self-call decreases, strict positivity) ===
   assertReject "m5_totality_structural_shadow_loop"
-    "core module M exposing (main)\n\ndata MyNat = Z | S MyNat\n\nloop : MyNat -> Int\nloop n =\n  case n of\n    Z -> 0\n    S k ->\n      let k = S k\n      in loop k\n\nmain : Int\nmain = loop (S Z)\n"
+    "core module M exposing (main)\n\ndata MyNat = Z | S (Box MyNat)\n\nloop : MyNat -> Int\nloop n =\n  case n of\n    Z -> 0\n    S k ->\n      let k = S k\n      in loop k\n\nmain : Int\nmain = loop (S (Box.new Z))\n"
     "requires an explicit `decreases <expr>` clause"
 
   assertReject "m5_totality_div_decrease_shadow_loop"
@@ -1171,12 +1243,12 @@ private def testRejections : IO Unit := do
   -- Positive control for REG1-2: Rose tree & non-recursive same-module Callback over Point MUST compile!
   match compileToCore
       ("core module PosControls exposing (MyList(..), Rose(..), Point, Callback, getX, main)\n\n" ++
-       "data MyList a = Nil | Cons a (MyList a)\n" ++
-       "data Rose a = Rose a (MyList (Rose a))\n" ++
+       "data MyList a = Nil | Cons a (Box (MyList a))\n" ++
+       "data Rose a = Rose a (Box (MyList (Rose a)))\n" ++
        "record Point = { x : Int }\n" ++
        "record Callback = { f : Point -> Int }\n\n" ++
        "getX : Point -> Int\ngetX pt = pt.x\n\n" ++
-       "main : Int\nmain =\n  let p = Point { x = 7 }\n  in let cb = Callback { f = getX }\n  in let r = Rose 1 Nil\n  in case r of\n    Rose n _ -> n + cb.f p\n") with
+       "main : Int\nmain =\n  let p = Point { x = 7 }\n  in let cb = Callback { f = getX }\n  in let r = Rose 1 (Box.new Nil)\n  in case r of\n    Rose n _ -> n + cb.f p\n") with
   | .ok _ => pure ()
   | .error e =>
     throw <| IO.userError s!"FAIL [m5_reg1_2_positive_controls]: expected compile success, got:\n  {e.message}"
@@ -1334,10 +1406,10 @@ private def testRejections : IO Unit := do
 
   -- C1-S1-11: `linear a` rejected in `data` and `record` declarations
   assertReject "s1_c1_11_linear_var_in_data"
-    "pure module LinData exposing (Box(..), main)\ndata Box a = Box (linear a)\nmain : Int\nmain = 0\n"
+    "pure module LinData exposing (Wrap(..), main)\ndata Wrap a = Wrap (linear a)\nmain : Int\nmain = 0\n"
     "only allowed in top-level function type signatures"
   assertReject "s1_c1_11_linear_var_in_record"
-    "pure module LinRec exposing (Box(..), main)\nrecord Box a = { v : linear a }\nmain : Int\nmain = 0\n"
+    "pure module LinRec exposing (Wrap(..), main)\nrecord Wrap a = { v : linear a }\nmain : Int\nmain = 0\n"
     "only allowed in top-level function type signatures"
 
   -- C4-S1-2: qualified `Mod.Type`, `Mod.Ctor`, `Mod.Rec` in signatures, patterns, and literals (and opaque rejected!)
@@ -2122,6 +2194,28 @@ private def testRejections : IO Unit := do
      "f : Byte -> Int\n" ++
      "f b = case b of\n  0u8 -> 1\n  0u8 -> 2\n  _ -> 3\n")
     "redundant `case` arm"
+  -- Stage 5 rejections: unboxed recursive cycles, Box affine/linear rules, built-in shadowing
+  assertReject "stage5_reject_direct_recursive_unboxed_adt"
+    "core module M exposing (main)\n\ndata BadList a = Nil | Cons a (BadList a)\n\nmain : Int\nmain = 0\n"
+    "has infinite unboxed size"
+  assertReject "stage5_reject_mutual_recursive_unboxed_adt"
+    "core module M exposing (main)\n\ndata CycA = CycA CycB\ndata CycB = CycB CycA\n\nmain : Int\nmain = 0\n"
+    "has infinite unboxed size"
+  assertReject "stage5_reject_recursive_record_via_maybe"
+    "core module M exposing (main)\n\nrecord BadNode = { val : Int, next : Maybe BadNode }\n\nmain : Int\nmain = 0\n"
+    "has infinite unboxed size"
+  assertReject "stage5_reject_box_implicit_copy"
+    "pure module M exposing (main)\n\nmain : Int\nmain =\n  let b = Box.new 10\n      a = Box.unbox b\n      c = Box.unbox b\n  in a + c\n"
+    "moved"
+  assertReject "stage5_reject_linear_box_dropped"
+    "pure module M exposing (main)\n\nlinear data Tx = Tx Int\n\nmain : Int\nmain =\n  let _b = Box.new (Tx 1)\n  in 0\n"
+    "linear"
+  assertReject "stage5_reject_linear_compact_slotmap_dropped"
+    "pure module M exposing (main)\n\nlinear data Tx = Tx Int\n\nmain : Int\nmain =\n  let (sm, _id) = CompactSlotMap.insert (CompactSlotMap.new ()) (Tx 1)\n  in CompactSlotMap.len &sm\n"
+    "linear"
+  assertReject "stage5_reject_redefine_builtin_box"
+    "pure module M exposing (main)\n\ndata Box = MkBox Int\n\nmain : Int\nmain = 0\n"
+    "cannot redefine built-in type `Box`"
   assertReject "odin_zig_vec2_bad_field_z_rejected"
     ("pure module M exposing (badZ)\n\n" ++
      "badZ : Vec2 -> Float32\nbadZ v = v.z\n")
@@ -2191,32 +2285,32 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     "core module Rec exposing (main)\n\nfib : Int -> Int\nfib n decreases n =\n  case n <= 1 of\n    True ->\n      case n <= 0 of\n        True -> 0\n        False -> 1\n    False -> fib (n - 1) + fib (n - 2)\n\nisEven : Int -> Bool\nisEven n decreases n =\n  case n <= 0 of\n    True -> True\n    False -> isOdd (n - 1)\n\nisOdd : Int -> Bool\nisOdd n decreases n =\n  case n <= 0 of\n    True -> False\n    False -> isEven (n - 1)\n\nsumTo : Int -> Int -> Int\nsumTo n acc decreases n =\n  case n <= 0 of\n    True  -> acc\n    False -> sumTo (n - 1) (acc + n)\n\nmain : Int\nmain =\n  let f = fib 15\n      s = sumTo 100 0\n  in case isEven 20 && not (isOdd 20) of\n    True  -> f + s\n    False -> 0\n"
     (.ok (.int (610 + 5050)))
 
-  -- === Milestone 2 differential suite (updated for M3 affine ownership & 0-leak verified!) ===
+  -- === Milestone 2 differential suite (updated for M3 affine ownership & Stage 5 explicit Box!) ===
   runDifferentialCase tc "m2_generic_tree_and_eq"
     ("core module Trees exposing (main)\n\n" ++
      "data Tree a\n" ++
      "  = Leaf\n" ++
-     "  | Node (Tree a) a (Tree a)\n" ++
+     "  | Node (Box (Tree a)) a (Box (Tree a))\n" ++
      "  deriving (Eq)\n\n" ++
      "mapTree : Tree a -> &(a -> b) -> Tree b\n" ++
      "mapTree t f =\n" ++
      "  case t of\n" ++
      "    Leaf -> Leaf\n" ++
-     "    Node l v r -> Node (mapTree l f) (f v) (mapTree r f)\n\n" ++
+     "    Node l v r -> Node (Box.new (mapTree (Box.unbox l) f)) (f v) (Box.new (mapTree (Box.unbox r) f))\n\n" ++
      "sumTree : Tree Int -> Int\n" ++
      "sumTree t =\n" ++
      "  case t of\n" ++
      "    Leaf -> 0\n" ++
-     "    Node l v r -> sumTree l + v + sumTree r\n\n" ++
+     "    Node l v r -> sumTree (Box.unbox l) + v + sumTree (Box.unbox r)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
-     "  let t1 = Node (Node Leaf 1 Leaf) 2 (Node Leaf 3 Leaf)\n" ++
+     "  let t1 = Node (Box.new (Node (Box.new Leaf) 1 (Box.new Leaf))) 2 (Box.new (Node (Box.new Leaf) 3 (Box.new Leaf)))\n" ++
      "      f10 = \\x -> x * 10\n" ++
      "      fgt = \\x -> x > 1\n" ++
      "      t2 = copy t1 |> mapTree &f10\n" ++
-     "      t3 = Node (Node Leaf 10 Leaf) 20 (Node Leaf 30 Leaf)\n" ++
+     "      t3 = Node (Box.new (Node (Box.new Leaf) 10 (Box.new Leaf))) 20 (Box.new (Node (Box.new Leaf) 30 (Box.new Leaf)))\n" ++
      "      t4 = copy t1 |> mapTree &fgt\n" ++
-     "      eqOk = (t2 == t3) && (t1 != t2) && (t4 == Node (Node Leaf False Leaf) True (Node Leaf True Leaf))\n" ++
+     "      eqOk = (t2 == t3) && (t1 != t2) && (t4 == Node (Box.new (Node (Box.new Leaf) False (Box.new Leaf))) True (Box.new (Node (Box.new Leaf) True (Box.new Leaf))))\n" ++
      "  in case eqOk of\n" ++
      "    True -> sumTree t2\n" ++
      "    False -> -1\n")
@@ -2308,22 +2402,22 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "m2_nested_patterns_result"
     ("core module NestedPats exposing (main)\n\n" ++
-     "record Box = { tag : Int, inner : Maybe Int }\n\n" ++
-     "evalRes : Result Int Box -> Int\n" ++
+     "record Cell = { tag : Int, inner : Maybe Int }\n\n" ++
+     "evalRes : Result Int Cell -> Int\n" ++
      "evalRes r =\n" ++
      "  case r of\n" ++
      "    Err code -> -code\n" ++
-     "    Ok (Box { tag = 0, inner = Nothing }) -> 100\n" ++
-     "    Ok (Box { tag = 0, inner = Just v }) -> 200 + v\n" ++
-     "    Ok (Box { tag, inner = Just v }) -> tag * 10 + v\n" ++
-     "    Ok (Box { tag, inner = Nothing }) -> tag * 10\n\n" ++
+     "    Ok (Cell { tag = 0, inner = Nothing }) -> 100\n" ++
+     "    Ok (Cell { tag = 0, inner = Just v }) -> 200 + v\n" ++
+     "    Ok (Cell { tag, inner = Just v }) -> tag * 10 + v\n" ++
+     "    Ok (Cell { tag, inner = Nothing }) -> tag * 10\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  evalRes (Err 5)\n" ++
-     "    + evalRes (Ok (Box { tag = 0, inner = Nothing }))\n" ++
-     "    + evalRes (Ok (Box { tag = 0, inner = Just 7 }))\n" ++
-     "    + evalRes (Ok (Box { tag = 3, inner = Just 4 }))\n" ++
-     "    + evalRes (Ok (Box { tag = 2, inner = Nothing }))\n")
+     "    + evalRes (Ok (Cell { tag = 0, inner = Nothing }))\n" ++
+     "    + evalRes (Ok (Cell { tag = 0, inner = Just 7 }))\n" ++
+     "    + evalRes (Ok (Cell { tag = 3, inner = Just 4 }))\n" ++
+     "    + evalRes (Ok (Cell { tag = 2, inner = Nothing }))\n")
     (.ok (.int (-5 + 100 + 207 + 34 + 20)))
 
   runDifferentialCase tc "m2_polymorphic_eq"
@@ -2641,13 +2735,13 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "m5_b3_mutual_single_field_adt_no_unbox_cycle"
     ("core module MutualUnbox exposing (main)\n\n" ++
-     "data CycA = CycA CycB\n" ++
-     "data CycB = CycB CycA\n\n" ++
+     "data CycA = CycA (Box CycB)\n" ++
+     "data CycB = CycB (Box CycA)\n\n" ++
      "step : Maybe CycA -> Int\n" ++
      "step m =\n" ++
      "  case m of\n" ++
      "    Nothing -> 7\n" ++
-     "    Just (CycA (CycB _)) -> 99\n\n" ++
+     "    Just (CycA _) -> 99\n\n" ++
      "main : Int\n" ++
      "main = step Nothing\n")
     (.ok (.int 7))
@@ -2679,7 +2773,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
        "core module App\nexposing (main)\n" ++
        "import Colors\n\n" ++
        "data PairRef 'a = PairRef &'a String &'a String\n" ++
-       "record Box = { x : Int, y : Int }\n\n" ++
+       "record Coord = { x : Int, y : Int }\n\n" ++
        "isZero : Int -> Bool\n" ++
        "isZero n = n == 0\n\n" ++
        "sumPair : PairRef 'a -> Int\n" ++
@@ -2694,7 +2788,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
        "      b1 = not isZero 5\n" ++
        "      b2 = not not True\n" ++
        "      col = Colors.Blue\n" ++
-       "      bx = Box { x = 1, y = 2 }\n" ++
+       "      bx = Coord { x = 1, y = 2 }\n" ++
        "      bx2 = { bx | x = 10, }\n" ++
        "      arr = [case | b1 && b2 -> 10 | otherwise -> 0, idInt copy bx2.x]\n" ++
        "      cScore = case col of\n" ++
@@ -2726,13 +2820,13 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Stage 1 differential suite: global HM principal inference & explicit `Eq a =>` ===
   runDifferentialCase tc "stage1_global_hm_inference_core_and_exports"
     ("core module GlobalHm exposing (main, id, listLen, isEven)\n\n" ++
-     "data List a = Nil | Cons a (List a)\n\n" ++
+     "data List a = Nil | Cons a (Box (List a))\n\n" ++
      "main =\n" ++
      "  let n = id 10\n" ++
      "      b = id True\n" ++
      "      s = id \"hello\"\n" ++
-     "      xs = Cons 1 (Cons 2 (Cons 3 Nil))\n" ++
-     "      ys = Cons True (Cons False Nil)\n" ++
+     "      xs = Cons 1 (Box.new (Cons 2 (Box.new (Cons 3 (Box.new Nil)))))\n" ++
+     "      ys = Cons True (Box.new (Cons False (Box.new Nil)))\n" ++
      "      ev = isEven 6\n" ++
      "  in case b && ev of\n" ++
      "    True -> n + String.length &s + listLen xs + listLen ys\n" ++
@@ -2741,7 +2835,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "listLen xs =\n" ++
      "  case xs of\n" ++
      "    Nil -> 0\n" ++
-     "    Cons _ rest -> 1 + listLen rest\n\n" ++
+     "    Cons _ rest -> 1 + listLen (Box.unbox rest)\n\n" ++
      "isEven n decreases n =\n" ++
      "  case\n" ++
      "    | n <= 0 -> True\n" ++
@@ -3634,6 +3728,120 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     "pure module T6 exposing (main)\n\nmain : Int\nmain = Byte.toInt (Byte.lshr 1u8 8)\n"
     (.trap .invalidShift)
 
+  -- === Stage 5: Unboxed-by-default layout, explicit `Box a`, & bit-packed handles + FIFO + `CompactSlotMap` ===
+  runDifferentialCase tc "stage5_unboxed_aggregates_and_arrays"
+    ("pure module Stage5Unboxed exposing (main)\n\n" ++
+     "record Vertex = { pos : Vec3, uv : Vec2, color : UInt32 } deriving (Eq)\n" ++
+     "record Mesh = { name : String, verts : Array Vertex }\n" ++
+     "data Shape = Empty | Circle Float32 | Rect Float32 Float32 | Named String Vec2 deriving (Eq)\n\n" ++
+     "unwrapInt : Maybe Int -> Int\n" ++
+     "unwrapInt m = case m of\n" ++
+     "  Just n -> n\n" ++
+     "  Nothing -> -1000\n\n" ++
+     "shapeScore : &Shape -> Int\n" ++
+     "shapeScore s =\n" ++
+     "  case s of\n" ++
+     "    Empty -> 0\n" ++
+     "    Circle r -> unwrapInt (Float32.toInt r)\n" ++
+     "    Rect w h -> unwrapInt (Float32.toInt (w * h))\n" ++
+     "    Named label p -> String.length label + unwrapInt (Float32.toInt p.x)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let v0 = Vertex { pos = Vec3.new 1.0f32 2.0f32 3.0f32, uv = Vec2.new 0.5f32 0.25f32, color = 0xAAu32 }\n" ++
+     "      v1 = { copy v0 | color = 0xBBu32 }\n" ++
+     "      mesh = Mesh { name = \"quad\", verts = [v0, v1] }\n" ++
+     "      mesh2 = copy mesh\n" ++
+     "      okVert = copy (Array.get &mesh.verts 0) != copy (Array.get &mesh2.verts 1)\n" ++
+     "      shapes = [Empty, Circle 5.0f32, Rect 3.0f32 4.0f32, Named \"hi\" (Vec2.new 10.0f32 1.0f32)]\n" ++
+     "      shapes2 = copy shapes\n" ++
+     "      okShapes = shapes == shapes2\n" ++
+     "      opts = [Nothing, Just \"alpha\", Just \"beta\"]\n" ++
+     "      opts2 = Array.set opts 1 (Just \"gamma\")\n" ++
+     "      oLen = case Array.get &opts2 1 of\n" ++
+     "        Nothing -> 0\n" ++
+     "        Just s -> String.length s\n" ++
+     "      score = shapeScore (Array.get &shapes 1) + shapeScore (Array.get &shapes 2) +\n" ++
+     "              shapeScore (Array.get &shapes 3) + oLen + String.length &mesh2.name\n" ++
+     "  in case okVert && okShapes of\n" ++
+     "    True -> score\n" ++
+     "    False -> -1\n")
+    (.ok (.int (5 + 12 + 12 + 5 + 4)))
+
+  runDifferentialCase tc "stage5_box_recursive_eq_ord_borrow_and_linear"
+    ("core module Stage5Box exposing (main)\n\n" ++
+     "data Tree = Leaf Int | Node (Box Tree) (Box Tree) deriving (Eq, Ord)\n" ++
+     "linear data Tok = Tok Int\n\n" ++
+     "sumRef : &Tree -> Int\n" ++
+     "sumRef t =\n" ++
+     "  case t of\n" ++
+     "    Leaf n -> n\n" ++
+     "    Node l r -> sumRef (Box.get l) + sumRef (Box.get r)\n\n" ++
+     "sumOwned : Tree -> Int\n" ++
+     "sumOwned t =\n" ++
+     "  case t of\n" ++
+     "    Leaf n -> n\n" ++
+     "    Node l r -> sumOwned (Box.unbox l) + sumOwned (Box.unbox r)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let t1 = Node (Box.new (Leaf 10)) (Box.new (Node (Box.new (Leaf 20)) (Box.new (Leaf 30))))\n" ++
+     "      t2 = copy t1\n" ++
+     "      t3 = Node (Box.new (Leaf 10)) (Box.new (Node (Box.new (Leaf 20)) (Box.new (Leaf 31))))\n" ++
+     "      okEq = (t1 == t2) && (t1 != t3)\n" ++
+     "      okCmp = (Tree.compare &t1 &t2 == EQ) && (Tree.compare &t1 &t3 == LT)\n" ++
+     "      r1 = sumRef &t1\n" ++
+     "      r2 = sumOwned t1\n" ++
+     "      bTok = Box.new (Tok 7)\n" ++
+     "      Tok tk = Box.unbox bTok\n" ++
+     "  in case okEq && okCmp of\n" ++
+     "    True -> r1 + r2 + tk\n" ++
+     "    False -> -1\n")
+    (.ok (.int (60 + 60 + 7)))
+
+  runDifferentialCase tc "stage5_packed_handles_fifo_and_compact_slotmap"
+    ("pure module Stage5Handles exposing (main)\n\n" ++
+     "linear data LinRes = LinRes Int\n\n" ++
+     "isNoneStr : Maybe (&String) -> Bool\n" ++
+     "isNoneStr m = case m of\n" ++
+     "  Nothing -> True\n" ++
+     "  Just _ -> False\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  -- 1. FIFO freelist verification on SlotMap (remove id0 then id1; next insert MUST reuse id0 before id1!)\n" ++
+     "  let sm = SlotMap.new ()\n" ++
+     "      id0 = SlotMap.insert !sm \"zero\"\n" ++
+     "      id1 = SlotMap.insert !sm \"one\"\n" ++
+     "      r0 = SlotMap.remove !sm id0\n" ++
+     "      r1 = SlotMap.remove !sm id1\n" ++
+     "      ok1 = (r0 == Just \"zero\") && (r1 == Just \"one\")\n" ++
+     "      id2 = SlotMap.insert !sm \"reused0\"\n" ++
+     "      id3 = SlotMap.insert !sm \"reused1\"\n" ++
+     "      -- Because FIFO reused slot 0 before slot 1, id2 has idx=0 < id3 idx=1 => id2 < id3!\n" ++
+     "      ok2 = (SlotId.compare id2 id3 == LT) && isNoneStr (SlotMap.get &sm id0) && isNoneStr (SlotMap.get &sm id1)\n" ++
+     "      -- 2. Opt-in 8-byte CompactSlotMap & CompactSlotId (with String drop, FIFO, compare, Eq, clone)\n" ++
+     "      csm = CompactSlotMap.new ()\n" ++
+     "      cid0 = CompactSlotMap.insert !csm \"a\"\n" ++
+     "      cid1 = CompactSlotMap.insert !csm \"bb\"\n" ++
+     "      ok3 = (CompactSlotMap.len &csm == 2) && (cid0 != cid1) && (CompactSlotId.compare cid0 cid1 == LT)\n" ++
+     "      cr0 = CompactSlotMap.remove !csm cid0\n" ++
+     "      cr1 = CompactSlotMap.remove !csm cid1\n" ++
+     "      ok4 = (cr0 == Just \"a\") && (cr1 == Just \"bb\") && (CompactSlotMap.len &csm == 0)\n" ++
+     "      cid2 = CompactSlotMap.insert !csm \"ccc\"\n" ++
+     "      cid3 = CompactSlotMap.insert !csm \"dddd\"\n" ++
+     "      ok5 = (CompactSlotId.compare cid2 cid3 == LT) && isNoneStr (CompactSlotMap.get &csm cid0)\n" ++
+     "      csmCopy = copy csm\n" ++
+     "      gotCopy = case CompactSlotMap.get &csmCopy cid3 of\n" ++
+     "        Just s -> String.length s\n" ++
+     "        Nothing -> -100\n" ++
+     "      -- 3. Linear CompactSlotMap drain\n" ++
+     "      lsm = CompactSlotMap.new ()\n" ++
+     "      _lid1 = CompactSlotMap.insert !lsm (LinRes 10)\n" ++
+     "      _lid2 = CompactSlotMap.insert !lsm (LinRes 25)\n" ++
+     "      drained = CompactSlotMap.drain lsm 0 (\\acc (LinRes n) -> acc + n)\n" ++
+     "  in case ok1 && ok2 && ok3 && ok4 && ok5 of\n" ++
+     "    True -> gotCopy + drained + CompactSlotMap.len &csm + SlotMap.len &sm\n" ++
+     "    False -> -1\n")
+    (.ok (.int (4 + 35 + 2 + 2)))
+
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
   IO.FS.createDirAll "out"
@@ -4302,15 +4510,15 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "qed\n"
   assertVerifyOk "m4_verify_isar_cases_and_have" absXy absHol 1 2
 
-  -- 6. Automatic structural ADT recursion + LCF structural `induction` theorem!
+  -- 6. Automatic structural ADT recursion + LCF structural `induction` theorem (Stage 5: `Box` erases cleanly in HOL!)
   let natXy :=
     "core module NatProof exposing (MyNat(..), addNat)\n\n" ++
-    "data MyNat = Z | S MyNat\n\n" ++
+    "data MyNat = Z | S (Box MyNat)\n\n" ++
     "addNat : MyNat -> MyNat -> MyNat\n" ++
     "addNat a b =\n" ++
     "  case a of\n" ++
     "    Z -> b\n" ++
-    "    S k -> S (addNat k b)\n"
+    "    S k -> S (Box.new (addNat (Box.unbox k) b))\n"
   let natHol :=
     "proof NatProof\n\n" ++
     "theorem addNat_right_zero : forall (n : MyNat). addNat n Z = n\n" ++
@@ -4462,12 +4670,12 @@ private def testMilestone4VerificationSuite : IO Unit := do
 
   -- R15 (HOL-0-3): Constructor pattern binder shadowing MUST NOT capture outer `let` or outer `requires`!
   assertVerifyReject "m5_reject_ctor_pattern_shadow_let"
-    "core module ShadowCtor exposing (Box(..), boom)\n\ndata Box = Box Int\n\nboom : Box -> Int\nboom b =\n  let x = 5\n      y = x\n  in case b of\n       Box x -> (10 / x) + y - y\n"
+    "core module ShadowCtor exposing (Wrap(..), boom)\n\ndata Wrap = Wrap Int\n\nboom : Wrap -> Int\nboom b =\n  let x = 5\n      y = x\n  in case b of\n       Wrap x -> (10 / x) + y - y\n"
     "proof ShadowCtor\ndischarge_all by arith\n"
     "failed to discharge `boom_div_by_zero_1`"
   assertVerifyReject "m5_reject_ctor_pattern_shadow_param_requires"
-    "core module ShadowParam exposing (Box(..), boom)\n\ndata Box = Box Int\n\nboom : Int -> Box -> Int\nboom x b =\n  let y = x\n  in case b of\n       Box x -> (10 / x) + y - y\n"
-    "proof ShadowParam\nrequires boom (x : Int) (b : Box) : x > 0 /\\ x < 100\ndischarge_all by arith\n"
+    "core module ShadowParam exposing (Wrap(..), boom)\n\ndata Wrap = Wrap Int\n\nboom : Int -> Wrap -> Int\nboom x b =\n  let y = x\n  in case b of\n       Wrap x -> (10 / x) + y - y\n"
+    "proof ShadowParam\nrequires boom (x : Int) (b : Wrap) : x > 0 /\\ x < 100\ndischarge_all by arith\n"
     "failed to discharge `boom_div_by_zero_1`"
 
   -- R16 (HOL-0-4): First-class reference to a `requires`-guarded function MUST be rejected!
@@ -4529,36 +4737,36 @@ private def testMilestone4VerificationSuite : IO Unit := do
 
   -- R20: Capture-avoiding alpha-renaming when inner binder shadows outer param referenced by `let`
   let capturePureXy :=
-    "pure module CapAvoidPure exposing (Box(..), combine)\n\n" ++
-    "data Box = Box Int\n\n" ++
-    "combine : Int -> Box -> Int\n" ++
+    "pure module CapAvoidPure exposing (Wrap(..), combine)\n\n" ++
+    "data Wrap = Wrap Int\n\n" ++
+    "combine : Int -> Wrap -> Int\n" ++
     "combine x b =\n" ++
     "  let y = x\n" ++
     "  in case b of\n" ++
-    "       Box x -> x + y\n"
+    "       Wrap x -> x + y\n"
   assertVerifyOk "m5_verify_capture_avoiding_pure"
     capturePureXy
-    "proof CapAvoidPure\ntheorem combine_val : combine 10 (Box 3) = 13 by simp [combine]\n"
+    "proof CapAvoidPure\ntheorem combine_val : combine 10 (Wrap 3) = 13 by simp [combine]\n"
     0 1
   assertVerifyReject "m5_reject_capture_bug_value"
     capturePureXy
-    "proof CapAvoidPure\ntheorem bogus_cap : combine 10 (Box 3) = 6 by simp [combine]\n"
+    "proof CapAvoidPure\ntheorem bogus_cap : combine 10 (Wrap 3) = 6 by simp [combine]\n"
     "arith failed to discharge goal"
   let captureCoreXy :=
-    "core module CapAvoidCore exposing (Box(..), sameAsOuter)\n\n" ++
-    "data Box = Box Int\n\n" ++
-    "sameAsOuter : Int -> Box -> Bool\n" ++
+    "core module CapAvoidCore exposing (Wrap(..), sameAsOuter)\n\n" ++
+    "data Wrap = Wrap Int\n\n" ++
+    "sameAsOuter : Int -> Wrap -> Bool\n" ++
     "sameAsOuter x b =\n" ++
     "  let y = x\n" ++
     "  in case b of\n" ++
-    "       Box x -> x == y\n"
+    "       Wrap x -> x == y\n"
   assertVerifyOk "m5_verify_capture_avoiding_core"
     captureCoreXy
-    "proof CapAvoidCore\ntheorem diff_false : sameAsOuter 10 (Box 3) = False by simp [sameAsOuter]\ntheorem same_true : sameAsOuter 10 (Box 10) = True by simp [sameAsOuter]\n"
+    "proof CapAvoidCore\ntheorem diff_false : sameAsOuter 10 (Wrap 3) = False by simp [sameAsOuter]\ntheorem same_true : sameAsOuter 10 (Wrap 10) = True by simp [sameAsOuter]\n"
     0 2
   assertVerifyReject "m5_reject_capture_avoiding_core_bogus"
     captureCoreXy
-    "proof CapAvoidCore\ntheorem bogus_same : sameAsOuter 10 (Box 3) = True by simp [sameAsOuter]\n"
+    "proof CapAvoidCore\ntheorem bogus_same : sameAsOuter 10 (Wrap 3) = True by simp [sameAsOuter]\n"
     "arith failed to discharge goal"
 
   -- R21: Isar rejects duplicate `requires` and unbound free variables in `requires`
@@ -4770,7 +4978,7 @@ private def testMilestone4VerificationSuite : IO Unit := do
   -- R32 (Deep S1 C3-S1-1..10, SEAM-S1-2..3, C2-S1-7):
   -- C3-S1-1: uninhabited ADT induction rejected in HolKernel / Isar
   assertVerifyReject "s1_c3_1_reject_uninhabited_loop_induction"
-    "core module LoopMod exposing (Loop(..))\n\ndata Loop = Mk Loop\n"
+    "core module LoopMod exposing (Loop(..))\n\ndata Loop = Mk (Box Loop)\n"
     ("proof LoopMod\n" ++
      "theorem bogus : forall (x : Loop). False\n" ++
      "proof\n" ++
@@ -4945,6 +5153,41 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "discharge_all by arith\n")
     "badShift_invalid_shift_1"
 
+  -- Stage 5: Transparent `Box a` erasure (`Box.new`, `Box.unbox`, `Box.get`) in HOL export enables clean Isar-HOL structural induction!
+  assertVerifyOk "stage5_hol_box_recursive_induction_verified"
+    ("core module BoxNatHol exposing (MyNat(..), addNat, depthCap)\n\n" ++
+     "data MyNat = Z | S (Box MyNat)\n\n" ++
+     "addNat : MyNat -> MyNat -> MyNat\n" ++
+     "addNat a b =\n" ++
+     "  case a of\n" ++
+     "    Z -> b\n" ++
+     "    S p -> S (Box.new (addNat (Box.unbox p) b))\n\n" ++
+     "depthCap : &MyNat -> Int\n" ++
+     "depthCap n =\n" ++
+     "  case n of\n" ++
+     "    Z -> 0\n" ++
+     "    S p ->\n" ++
+     "      case Box.get p of\n" ++
+     "        Z -> 1\n" ++
+     "        S _ -> 2\n")
+    ("proof BoxNatHol\n" ++
+     "theorem add_zero_right : forall (n : MyNat). addNat n Z = n\n" ++
+     "proof\n" ++
+     "  induction n\n" ++
+     "    case Z =>\n" ++
+     "      unfold addNat\n" ++
+     "      show Z = Z by refl\n" ++
+     "    case S (p : MyNat) =>\n" ++
+     "      unfold addNat\n" ++
+     "      show S (addNat p Z) = S p by simp\n" ++
+     "qed\n" ++
+     "theorem depth_one : depthCap (S Z) = 1\n" ++
+     "proof\n" ++
+     "  unfold depthCap\n" ++
+     "  show 1 = 1 by refl\n" ++
+     "qed\n")
+    0 2
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -4955,5 +5198,5 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-4 tests passed (unit + zero-cost/in-place IR checks + 215 rejection + 74+ HOL/Isar verification & soundness regression + 90 differential + 10 native shell/FFI/concurrency + 3 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-5 tests passed (unit + zero-cost/unboxed/packed-handle IR checks + 222 rejection + 74+ HOL/Isar verification & soundness regression + 93 differential + 10 native shell/FFI/concurrency + 3 FFI trap x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

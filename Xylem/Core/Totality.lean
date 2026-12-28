@@ -197,6 +197,8 @@ private def lookupSubterm (v : String) : SubtermMap -> Option (String × Bool)
 private def unwrapBorrowVar : TExpr -> Option String
   | .localVar v _ _ => some v
   | .borrow inner _ _ => unwrapBorrowVar inner
+  | .call (.builtinRef .boxUnbox _ _ _) [inner] _ _ => unwrapBorrowVar inner
+  | .call (.builtinRef .boxGet _ _ _) [inner] _ _ => unwrapBorrowVar inner
   | _ => none
 
 private def collectTotPatNames (fuel : Nat) (p : TPat) : Except String (List String) :=

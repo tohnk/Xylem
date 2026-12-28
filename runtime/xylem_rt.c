@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -417,6 +418,13 @@ typedef struct XyArray {
     int64_t elem_size;
     uint8_t *data;
 } XyArray;
+
+/* ABI layout statically verified against inline `{ i64, i64, i64, ptr }` GEPs in `Xylem/Pure/LlvmEmit.lean`. */
+_Static_assert(offsetof(XyArray, len) == 0, "XyArray.len must be at offset 0");
+_Static_assert(offsetof(XyArray, cap) == 8, "XyArray.cap must be at offset 8");
+_Static_assert(offsetof(XyArray, elem_size) == 16, "XyArray.elem_size must be at offset 16");
+_Static_assert(offsetof(XyArray, data) == 24, "XyArray.data must be at offset 24");
+_Static_assert(sizeof(XyArray) == 32, "XyArray size must be 32 bytes");
 
 XyArray *xylem_arr_new(int64_t elem_size, int64_t init_cap) {
     if (elem_size <= 0) {
@@ -1407,60 +1415,204 @@ void xylem_gc_bfs_free(XyGcBfs *b) {
     xylem_free(b);
 }
 
-/* ========================== Stage 3: Scoped Fork-Join (`Par`) ========================== */
+/* ========================== Stage 3: Scoped Fork-Join (`Par`) Persistent Worker Pool ========================== */
 
-typedef struct XyParJoinArg {
-    void (*fn)(void *);
+#define XY_PAR_MAX_WORKERS 7 /* Up to 8 total lanes (caller thread + 7 persistent background workers) */
+
+typedef struct XyParWorkerJob {
+    int kind; /* 0 = idle, 1 = par_for chunk, 2 = par_join branch */
+    void (*for_fn)(void *, int64_t, int64_t);
+    void (*join_fn)(void *);
     void *ctx;
-} XyParJoinArg;
+    int64_t start;
+    int64_t end;
+} XyParWorkerJob;
 
-static void *xylem_par_join_trampoline(void *raw) {
-    XyParJoinArg *a = (XyParJoinArg *)raw;
-    a->fn(a->ctx);
+typedef struct XyParWorker {
+    pthread_t thread;
+    pthread_cond_t wake_cv;
+    uint64_t target_epoch;
+    XyParWorkerJob job;
+    bool started;
+} XyParWorker;
+
+typedef struct XyParPool {
+    pthread_mutex_t mu;
+    pthread_cond_t done_cv;
+    XyParWorker workers[XY_PAR_MAX_WORKERS];
+    int num_workers;
+    int active_workers;
+    bool shutdown;
+    _Atomic int busy;
+} XyParPool;
+
+static XyParPool g_par_pool;
+static pthread_once_t g_par_pool_once = PTHREAD_ONCE_INIT;
+static _Thread_local bool g_in_par_pool = false;
+
+static void *xylem_par_worker_main(void *raw) {
+    int wid = (int)(intptr_t)raw;
+    XyParWorker *w = &g_par_pool.workers[wid];
+    g_in_par_pool = true;
+    uint64_t seen_epoch = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_par_pool.mu);
+        while (!g_par_pool.shutdown && w->target_epoch == seen_epoch) {
+            pthread_cond_wait(&w->wake_cv, &g_par_pool.mu);
+        }
+        if (g_par_pool.shutdown) {
+            pthread_mutex_unlock(&g_par_pool.mu);
+            break;
+        }
+        seen_epoch = w->target_epoch;
+        XyParWorkerJob job = w->job;
+        pthread_mutex_unlock(&g_par_pool.mu);
+
+        if (job.kind == 1) {
+            job.for_fn(job.ctx, job.start, job.end);
+        } else if (job.kind == 2) {
+            job.join_fn(job.ctx);
+        }
+
+        pthread_mutex_lock(&g_par_pool.mu);
+        g_par_pool.active_workers -= 1;
+        if (g_par_pool.active_workers == 0) {
+            pthread_cond_signal(&g_par_pool.done_cv);
+        }
+        pthread_mutex_unlock(&g_par_pool.mu);
+    }
+    g_in_par_pool = false;
     return NULL;
 }
 
+static void xylem_par_pool_shutdown(void) {
+    pthread_mutex_lock(&g_par_pool.mu);
+    g_par_pool.shutdown = true;
+    for (int i = 0; i < g_par_pool.num_workers; i++) {
+        pthread_cond_signal(&g_par_pool.workers[i].wake_cv);
+    }
+    pthread_mutex_unlock(&g_par_pool.mu);
+    for (int i = 0; i < g_par_pool.num_workers; i++) {
+        if (g_par_pool.workers[i].started) {
+            pthread_join(g_par_pool.workers[i].thread, NULL);
+            g_par_pool.workers[i].started = false;
+        }
+        pthread_cond_destroy(&g_par_pool.workers[i].wake_cv);
+    }
+    pthread_cond_destroy(&g_par_pool.done_cv);
+    pthread_mutex_destroy(&g_par_pool.mu);
+}
+
+static void xylem_par_pool_init(void) {
+    memset(&g_par_pool, 0, sizeof(g_par_pool));
+    pthread_mutex_init(&g_par_pool.mu, NULL);
+    pthread_cond_init(&g_par_pool.done_cv, NULL);
+    atomic_store_explicit(&g_par_pool.busy, 0, memory_order_relaxed);
+
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int total_lanes = (ncpu > 1) ? (int)ncpu : 1;
+    if (total_lanes > XY_PAR_MAX_WORKERS + 1) {
+        total_lanes = XY_PAR_MAX_WORKERS + 1;
+    }
+    int want_workers = total_lanes - 1;
+    int created = 0;
+    for (int i = 0; i < want_workers; i++) {
+        XyParWorker *w = &g_par_pool.workers[i];
+        pthread_cond_init(&w->wake_cv, NULL);
+        w->target_epoch = 0;
+        w->started = false;
+        if (pthread_create(&w->thread, NULL, xylem_par_worker_main, (void *)(intptr_t)i) == 0) {
+            w->started = true;
+            created += 1;
+        } else {
+            pthread_cond_destroy(&w->wake_cv);
+            break;
+        }
+    }
+    g_par_pool.num_workers = created;
+    atexit(xylem_par_pool_shutdown);
+}
+
 void xylem_par_join_run(void (*fn1)(void *), void *ctx1, void (*fn2)(void *), void *ctx2) {
-    pthread_t th;
-    XyParJoinArg arg2 = { fn2, ctx2 };
-    if (pthread_create(&th, NULL, xylem_par_join_trampoline, &arg2) != 0) {
-        /* Fallback to sequential execution if thread creation fails */
+    if (g_in_par_pool) {
+        /* Nested Par inside a worker/active pool call: run deterministically inline (deadlock-free). */
         fn1(ctx1);
         fn2(ctx2);
         return;
     }
+    pthread_once(&g_par_pool_once, xylem_par_pool_init);
+    if (g_par_pool.num_workers <= 0 ||
+        atomic_exchange_explicit(&g_par_pool.busy, 1, memory_order_acq_rel) != 0) {
+        fn1(ctx1);
+        fn2(ctx2);
+        return;
+    }
+
+    g_in_par_pool = true;
+    pthread_mutex_lock(&g_par_pool.mu);
+    if (g_par_pool.shutdown) {
+        pthread_mutex_unlock(&g_par_pool.mu);
+        g_in_par_pool = false;
+        atomic_store_explicit(&g_par_pool.busy, 0, memory_order_release);
+        fn1(ctx1);
+        fn2(ctx2);
+        return;
+    }
+    XyParWorker *w = &g_par_pool.workers[0];
+    w->job.kind = 2;
+    w->job.for_fn = NULL;
+    w->job.join_fn = fn2;
+    w->job.ctx = ctx2;
+    w->job.start = 0;
+    w->job.end = 0;
+    g_par_pool.active_workers = 1;
+    w->target_epoch += 1;
+    pthread_cond_signal(&w->wake_cv);
+    pthread_mutex_unlock(&g_par_pool.mu);
+
     fn1(ctx1);
-    pthread_join(th, NULL);
-}
 
-typedef struct XyParChunkArg {
-    void (*fn)(void *, int64_t, int64_t);
-    void *ctx;
-    int64_t start;
-    int64_t end;
-} XyParChunkArg;
-
-static void *xylem_par_chunk_trampoline(void *raw) {
-    XyParChunkArg *a = (XyParChunkArg *)raw;
-    a->fn(a->ctx, a->start, a->end);
-    return NULL;
+    pthread_mutex_lock(&g_par_pool.mu);
+    while (g_par_pool.active_workers > 0) {
+        pthread_cond_wait(&g_par_pool.done_cv, &g_par_pool.mu);
+    }
+    pthread_mutex_unlock(&g_par_pool.mu);
+    g_in_par_pool = false;
+    atomic_store_explicit(&g_par_pool.busy, 0, memory_order_release);
 }
 
 void xylem_par_for(int64_t count, void (*fn)(void *, int64_t, int64_t), void *ctx) {
     if (count <= 0) {
         return;
     }
-    int64_t workers = (count < 4) ? count : 4;
-    if (workers <= 1) {
+    if (count == 1 || g_in_par_pool) {
         fn(ctx, 0, count);
         return;
     }
-    pthread_t threads[4];
-    XyParChunkArg args[4];
-    int64_t chunk = (count + workers - 1) / workers;
-    int64_t spawned = 0;
-    for (int64_t w = 1; w < workers; w++) {
-        int64_t s = w * chunk;
+    pthread_once(&g_par_pool_once, xylem_par_pool_init);
+    int max_lanes = g_par_pool.num_workers + 1;
+    if (max_lanes <= 1 ||
+        atomic_exchange_explicit(&g_par_pool.busy, 1, memory_order_acq_rel) != 0) {
+        fn(ctx, 0, count);
+        return;
+    }
+
+    int64_t lanes = (count < (int64_t)max_lanes) ? count : (int64_t)max_lanes;
+    int64_t chunk = (count + lanes - 1) / lanes;
+    int64_t e0 = (chunk < count) ? chunk : count;
+
+    g_in_par_pool = true;
+    pthread_mutex_lock(&g_par_pool.mu);
+    if (g_par_pool.shutdown) {
+        pthread_mutex_unlock(&g_par_pool.mu);
+        g_in_par_pool = false;
+        atomic_store_explicit(&g_par_pool.busy, 0, memory_order_release);
+        fn(ctx, 0, count);
+        return;
+    }
+    int dispatched = 0;
+    for (int64_t l = 1; l < lanes; l++) {
+        int64_t s = l * chunk;
         if (s >= count) {
             break;
         }
@@ -1468,21 +1620,33 @@ void xylem_par_for(int64_t count, void (*fn)(void *, int64_t, int64_t), void *ct
         if (e > count) {
             e = count;
         }
-        args[w].fn = fn;
-        args[w].ctx = ctx;
-        args[w].start = s;
-        args[w].end = e;
-        if (pthread_create(&threads[spawned], NULL, xylem_par_chunk_trampoline, &args[w]) == 0) {
-            spawned += 1;
-        } else {
-            fn(ctx, s, e);
-        }
+        XyParWorker *w = &g_par_pool.workers[dispatched];
+        w->job.kind = 1;
+        w->job.for_fn = fn;
+        w->job.join_fn = NULL;
+        w->job.ctx = ctx;
+        w->job.start = s;
+        w->job.end = e;
+        w->target_epoch += 1;
+        dispatched += 1;
     }
-    int64_t e0 = chunk < count ? chunk : count;
+    g_par_pool.active_workers = dispatched;
+    for (int i = 0; i < dispatched; i++) {
+        pthread_cond_signal(&g_par_pool.workers[i].wake_cv);
+    }
+    pthread_mutex_unlock(&g_par_pool.mu);
+
     fn(ctx, 0, e0);
-    for (int64_t i = 0; i < spawned; i++) {
-        pthread_join(threads[i], NULL);
+
+    if (dispatched > 0) {
+        pthread_mutex_lock(&g_par_pool.mu);
+        while (g_par_pool.active_workers > 0) {
+            pthread_cond_wait(&g_par_pool.done_cv, &g_par_pool.mu);
+        }
+        pthread_mutex_unlock(&g_par_pool.mu);
     }
+    g_in_par_pool = false;
+    atomic_store_explicit(&g_par_pool.busy, 0, memory_order_release);
 }
 
 /* ========================== Stage 3: Layer 3 Structured Concurrency (`Task.scope`) ========================== */

@@ -397,9 +397,13 @@ inductive CoreBinOp where
 inductive CorePrimOp where
   | arenaTryGet
   | slotMapGet
+  | slotMapSet
+  | slotMapUpdate
   | slotMapRemove
   | slotMapDrain
   | compactSlotMapGet
+  | compactSlotMapSet
+  | compactSlotMapUpdate
   | compactSlotMapRemove
   | compactSlotMapDrain
   | secMapSet

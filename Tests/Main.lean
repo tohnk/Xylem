@@ -765,6 +765,33 @@ private def testZeroCostRepresentations : IO Unit := do
      containsSubstr llS6FfiIr "call ptr @xylem_arr_data_ptr(" &&
      containsSubstr llS6FfiIr "declare ptr @xylem_empty_buf_ptr()")
 
+  -- Inline XyArray hot-loop IR check: Array.length / Array.get / Array.set / Array.replace / Par.map
+  -- emit direct `load`/`icmp uge`/`getelementptr inbounds` with zero `@xylem_arr_len`/`@xylem_arr_slot_ptr` calls!
+  let srcInlineArr :=
+    "core module InlineArrIr exposing (main)\n\n" ++
+    "main : Int\n" ++
+    "main =\n" ++
+    "  let xs = [10, 20, 30, 40]\n" ++
+    "      n = Array.length &xs\n" ++
+    "      v0 = copy (Array.get &xs 1)\n" ++
+    "      xs = Array.set xs 1 99\n" ++
+    "      (xs, old2) = Array.replace xs 2 77\n" ++
+    "      ys = Par.map &xs (\\x -> copy x + 1)\n" ++
+    "  in n + v0 + old2 + copy (Array.get &ys 1)\n"
+  let progInlineArr <-
+    match compileModulesToCore [("InlineArrIr.xy", srcInlineArr)] with
+    | .ok p => pure p
+    | .error e => throw <| IO.userError s!"FAIL [inline_arr_ir]: {e.message}"
+  let llInlineArr <-
+    match emitLlvmModule progInlineArr true with
+    | .ok s => pure s
+    | .error err => throw <| IO.userError s!"FAIL [inline_arr_ir]: emitLlvmModule failed: {err}"
+  expect "Inline XyArray access: Array.{length,get,set,replace} & Par.map emit zero runtime slot/len calls"
+    (containsSubstr llInlineArr "icmp uge i64" &&
+     containsSubstr llInlineArr "getelementptr inbounds { i64, i64, i64, ptr }" &&
+     !(containsSubstr llInlineArr "call i64 @xylem_arr_len(") &&
+     !(containsSubstr llInlineArr "call ptr @xylem_arr_slot_ptr("))
+
 private def testRejections : IO Unit := do
   -- === Milestone 1 rejections ===
   assertReject "tab_rejected"
@@ -2651,6 +2678,18 @@ private def testRejections : IO Unit := do
      "bad : Int -> Thing\n" ++
      "bad n = n\n")
     "Format.Sub.Thing"
+  assertReject "slotmap_set_rejects_linear_elem"
+    ("core module SmLinSet exposing (Tok(..), bad)\n\n" ++
+     "linear record Tok = { n : Int }\n" ++
+     "bad : SlotMap Tok -> SlotId Tok -> Tok -> (SlotMap Tok, Bool)\n" ++
+     "bad sm id t = SlotMap.set sm id t\n")
+    "linear"
+  assertReject "compact_slotmap_set_rejects_linear_elem"
+    ("core module CsmLinSet exposing (Tok(..), bad)\n\n" ++
+     "linear record Tok = { n : Int }\n" ++
+     "bad : CompactSlotMap Tok -> CompactSlotId Tok -> Tok -> (CompactSlotMap Tok, Bool)\n" ++
+     "bad sm id t = CompactSlotMap.set sm id t\n")
+    "linear"
 
 private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Milestone 1 differential suite (now also leak-checked!) ===
@@ -4786,6 +4825,80 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "    False -> 0\n")
     (.ok (.int 1))
 
+  -- In-place SlotMap & CompactSlotMap `set` / `update` differential tests (heap-owning records,
+  -- zero-clone in-place updates, stale/wrong-map handle rejection, & zero leaks under ASan+UBSan!)
+  runDifferentialCase tc "slotmap_set_and_update_affine_and_stale"
+    ("core module SlotMapMutTest exposing (Entity(..), main)\n\n" ++
+     "record Entity = { hp : Int, name : String, bag : Array Int }\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let sm = SlotMap.new ()\n" ++
+     "      other = SlotMap.new ()\n" ++
+     "      (other, foreignId) = SlotMap.insert other (Entity { hp = 1, name = \"x\", bag = [1] })\n" ++
+     "      (sm, id1) = SlotMap.insert sm (Entity { hp = 10, name = \"orc\", bag = [1, 2] })\n" ++
+     "      (sm, id2) = SlotMap.insert sm (Entity { hp = 20, name = \"elf\", bag = [5] })\n" ++
+     "      (sm, okSet1) = SlotMap.set sm id1 (Entity { hp = 50, name = \"boss\", bag = [10, 20] })\n" ++
+     "      (sm, okUpd1) = SlotMap.update sm id1 (\\e ->\n" ++
+     "        let Entity { hp, name, bag } = e\n" ++
+     "            bag2 = Array.push bag 30\n" ++
+     "            name2 = String.append name \"!\"\n" ++
+     "        in Entity { hp = hp + 7, name = name2, bag = bag2 })\n" ++
+     "      (sm, removed2) = SlotMap.remove sm id2\n" ++
+     "      _ = removed2\n" ++
+     "      (sm, staleSet) = SlotMap.set sm id2 (Entity { hp = 99, name = \"dropped\", bag = [9] })\n" ++
+     "      (sm, staleUpd) = SlotMap.update sm id2 (\\e ->\n" ++
+     "        let Entity { hp, name, bag } = e\n" ++
+     "        in Entity { hp = hp + 1, name = name, bag = bag })\n" ++
+     "      (sm, foreignSet) = SlotMap.set sm foreignId (Entity { hp = 0, name = \"bad\", bag = [] })\n" ++
+     "      (sm, foreignUpd) = SlotMap.update sm foreignId (\\e -> e)\n" ++
+     "      smScore = case SlotMap.get &sm id1 of\n" ++
+     "        Just e -> e.hp + String.length &e.name + Array.length &e.bag + copy (Array.get &e.bag 2)\n" ++
+     "        Nothing -> -1\n" ++
+     "      -- CompactSlotMap mirror\n" ++
+     "      csm = CompactSlotMap.new ()\n" ++
+     "      (csm, cid1) = CompactSlotMap.insert csm (Entity { hp = 3, name = \"a\", bag = [4] })\n" ++
+     "      (csm, cid2) = CompactSlotMap.insert csm (Entity { hp = 4, name = \"b\", bag = [] })\n" ++
+     "      (csm, cokSet) = CompactSlotMap.set csm cid1 (Entity { hp = 40, name = \"hero\", bag = [7] })\n" ++
+     "      (csm, cokUpd) = CompactSlotMap.update csm cid1 (\\e ->\n" ++
+     "        let Entity { hp, name, bag } = e\n" ++
+     "        in Entity { hp = hp + 2, name = String.append name \"s\", bag = Array.push bag 8 })\n" ++
+     "      (csm, crem) = CompactSlotMap.remove csm cid2\n" ++
+     "      _ = crem\n" ++
+     "      (csm, cstaleSet) = CompactSlotMap.set csm cid2 (Entity { hp = 0, name = \"drop2\", bag = [1] })\n" ++
+     "      (csm, cstaleUpd) = CompactSlotMap.update csm cid2 (\\e -> e)\n" ++
+     "      csmScore = case CompactSlotMap.get &csm cid1 of\n" ++
+     "        Just e -> e.hp + String.length &e.name + Array.length &e.bag + copy (Array.get &e.bag 1)\n" ++
+     "        Nothing -> -1\n" ++
+     "      allFlags = okSet1 && okUpd1 && not staleSet && not staleUpd && not foreignSet && not foreignUpd\n" ++
+     "              && cokSet && cokUpd && not cstaleSet && not cstaleUpd\n" ++
+     "              && (SlotMap.len &sm == 1) && (CompactSlotMap.len &csm == 1)\n" ++
+     "      _ = other\n" ++
+     "  in case allFlags of\n" ++
+     "    True -> smScore * 1000 + csmScore\n" ++
+     "    False -> -999\n")
+    (.ok (.int ((57 + 5 + 3 + 30) * 1000 + (42 + 5 + 2 + 8))))
+
+  -- Persistent Par worker pool: repeated dispatches + nested Par.map/Par.join (deadlock-free!)
+  runDifferentialCase tc "par_pool_nested_and_repeated_reuse"
+    ("core module ParPoolTest exposing (sumArr, main)\n\n" ++
+     "sumArr : &(Array Int) -> Int -> Int -> Int\n" ++
+     "sumArr xs i acc decreases Array.length xs - i =\n" ++
+     "  case i >= Array.length xs of\n" ++
+     "    True -> acc\n" ++
+     "    False -> sumArr xs (i + 1) (acc + copy (Array.get xs i))\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]\n" ++
+     "      ys = Par.map &xs (\\x ->\n" ++
+     "        let v = copy x\n" ++
+     "            (a, b) = Par.join (\\() -> v * 2) (\\() -> v * 3)\n" ++
+     "            inner = [a, b]\n" ++
+     "            mapped = Par.map &inner (\\k -> copy k + 1)\n" ++
+     "        in sumArr &mapped 0 0)\n" ++
+     "      zs = Par.map &ys (\\y -> copy y * 2)\n" ++
+     "  in sumArr &zs 0 0\n")
+    (.ok (.int (2 * (5 * 78 + 24))))
+
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
   IO.FS.createDirAll "out"
@@ -6153,6 +6266,36 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   runNativeCase tc "fuzz_reg_rt_dir_list_sorted_order"
     [("FuzzRegDirSort.xy", dirSortSrc)] []
     "006.txt,a05.txt,aa03.txt,b02.txt,c09.txt,d11.txt,k08.txt,m04.txt,p10.txt,q12.txt,z01.txt,zz07.txt\n"
+
+  -- Linear `SlotMap.update` & `CompactSlotMap.update` native test (-O3 + ASan/UBSan + zero leaks)
+  let linearUpdSrc :=
+    "shell module LinearSlotMapUpd exposing (Ticket(..), main)\n\n" ++
+    "linear record Ticket = { id : Int, tag : String }\n\n" ++
+    "bumpTicket : Ticket -> Ticket\n" ++
+    "bumpTicket t =\n" ++
+    "  let Ticket { id, tag } = t\n" ++
+    "  in Ticket { id = id + 100, tag = String.append tag \"+\" }\n\n" ++
+    "consumeTicket : Int -> Ticket -> Int\n" ++
+    "consumeTicket acc t =\n" ++
+    "  let Ticket { id, tag } = t\n" ++
+    "  in acc + id + String.length &tag\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let sm = SlotMap.new ()\n" ++
+    "      (sm, id1) = SlotMap.insert sm (Ticket { id = 7, tag = \"go\" })\n" ++
+    "      (sm, ok1) = SlotMap.update sm id1 bumpTicket\n" ++
+    "      total1 = SlotMap.drain sm 0 consumeTicket\n" ++
+    "      csm = CompactSlotMap.new ()\n" ++
+    "      (csm, cid1) = CompactSlotMap.insert csm (Ticket { id = 9, tag = \"ok\" })\n" ++
+    "      (csm, ok2) = CompactSlotMap.update csm cid1 bumpTicket\n" ++
+    "      total2 = CompactSlotMap.drain csm 0 consumeTicket\n" ++
+    "      c = Console.printInt c (case ok1 && ok2 of\n" ++
+    "            True -> total1 * 1000 + total2\n" ++
+    "            False -> -1)\n" ++
+    "  in c\n"
+  runNativeCase tc "slotmap_update_linear_elements"
+    [("LinearSlotMapUpd.xy", linearUpdSrc)] []
+    "110112\n"
 
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do

@@ -407,8 +407,8 @@ inductive BuiltinOp where
   | sliceLen | sliceGet | sliceTryGet | sliceSub | sliceTrySub | sliceToArray
   | boxNew | boxUnbox | boxGet
   | arenaNew | arenaAlloc | arenaGet | arenaTryGet | arenaLen | arenaIdIndex | arenaIdCompare
-  | slotMapNew | slotMapInsert | slotMapGet | slotMapRemove | slotMapLen | slotMapDrain | slotIdCompare
-  | compactSlotMapNew | compactSlotMapInsert | compactSlotMapGet | compactSlotMapRemove | compactSlotMapLen | compactSlotMapDrain | compactSlotIdCompare
+  | slotMapNew | slotMapInsert | slotMapGet | slotMapSet | slotMapUpdate | slotMapRemove | slotMapLen | slotMapDrain | slotIdCompare
+  | compactSlotMapNew | compactSlotMapInsert | compactSlotMapGet | compactSlotMapSet | compactSlotMapUpdate | compactSlotMapRemove | compactSlotMapLen | compactSlotMapDrain | compactSlotIdCompare
   | secMapNew | secMapSet | secMapGet | secMapRemove | secMapClear | secMapLen
   | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcIdCompare | gcArenaCompact
   | ordCompare | hashHash
@@ -1020,6 +1020,10 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
     some (.slotMapInsert, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slotMap (.tVar 0), .tVar 0] (.tuple [.slotMap (.tVar 0), .slotId (.tVar 0)]) })
   | "SlotMap", "get" =>
     some (.slotMapGet, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "a" (.slotMap (.tVar 0)), .slotId (.tVar 0)] (.con "Maybe" [] [.borrow "a" (.tVar 0)]) })
+  | "SlotMap", "set" =>
+    some (.slotMapSet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.slotMap (.tVar 0), .slotId (.tVar 0), .tVar 0] (.tuple [.slotMap (.tVar 0), .bool]) })
+  | "SlotMap", "update" =>
+    some (.slotMapUpdate, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slotMap (.tVar 0), .slotId (.tVar 0), .fn [.tVar 0] (.tVar 0)] (.tuple [.slotMap (.tVar 0), .bool]) })
   | "SlotMap", "remove" =>
     some (.slotMapRemove, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slotMap (.tVar 0), .slotId (.tVar 0)] (.tuple [.slotMap (.tVar 0), .con "Maybe" [] [.tVar 0]]) })
   | "SlotMap", "len" =>
@@ -1037,6 +1041,10 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
     some (.compactSlotMapInsert, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.compactSlotMap (.tVar 0), .tVar 0] (.tuple [.compactSlotMap (.tVar 0), .compactSlotId (.tVar 0)]) })
   | "CompactSlotMap", "get" =>
     some (.compactSlotMapGet, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "a" (.compactSlotMap (.tVar 0)), .compactSlotId (.tVar 0)] (.con "Maybe" [] [.borrow "a" (.tVar 0)]) })
+  | "CompactSlotMap", "set" =>
+    some (.compactSlotMapSet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.compactSlotMap (.tVar 0), .compactSlotId (.tVar 0), .tVar 0] (.tuple [.compactSlotMap (.tVar 0), .bool]) })
+  | "CompactSlotMap", "update" =>
+    some (.compactSlotMapUpdate, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.compactSlotMap (.tVar 0), .compactSlotId (.tVar 0), .fn [.tVar 0] (.tVar 0)] (.tuple [.compactSlotMap (.tVar 0), .bool]) })
   | "CompactSlotMap", "remove" =>
     some (.compactSlotMapRemove, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.compactSlotMap (.tVar 0), .compactSlotId (.tVar 0)] (.tuple [.compactSlotMap (.tVar 0), .con "Maybe" [] [.tVar 0]]) })
   | "CompactSlotMap", "len" =>

@@ -1588,6 +1588,41 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           | _ => .ok (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for SlotMap.get"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .slotMapSet =>
+    match argVals with
+    | [.slotMap uid slots freeList liveLen, .slotId idUid idx gen, newVal] =>
+      if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+        .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+      else
+        match slots[idx.toNat]? with
+        | some (slotGen, some _) =>
+          if slotGen == gen then
+            let slots' := slots.set idx.toNat (slotGen, some newVal)
+            .ok (.tuple [.slotMap uid slots' freeList liveLen, .bool true])
+          else
+            .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+        | _ =>
+          .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .slotMapUpdate =>
+    match argVals with
+    | [.slotMap uid slots freeList liveLen, .slotId idUid idx gen, fnVal] =>
+      if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+        .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+      else
+        match slots[idx.toNat]? with
+        | some (slotGen, some oldVal) =>
+          if slotGen == gen then
+            match evalCloStep prog step fnVal [oldVal] with
+            | .ok newVal =>
+              let slots' := slots.set idx.toNat (slotGen, some newVal)
+              .ok (.tuple [.slotMap uid slots' freeList liveLen, .bool true])
+            | other => other
+          else
+            .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+        | _ =>
+          .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .slotMapRemove =>
     match argVals with
     | [.slotMap uid slots freeList liveLen, .slotId idUid idx gen] =>
@@ -1633,6 +1668,41 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
             else .ok (.ctor maybeName 0 [])
           | _ => .ok (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for CompactSlotMap.get"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .compactSlotMapSet =>
+    match argVals with
+    | [.compactSlotMap uid slots freeList liveLen, .compactSlotId idUid idx gen, newVal] =>
+      if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+        .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+      else
+        match slots[idx.toNat]? with
+        | some (slotGen, some _) =>
+          if slotGen == gen then
+            let slots' := slots.set idx.toNat (slotGen, some newVal)
+            .ok (.tuple [.compactSlotMap uid slots' freeList liveLen, .bool true])
+          else
+            .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+        | _ =>
+          .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .compactSlotMapUpdate =>
+    match argVals with
+    | [.compactSlotMap uid slots freeList liveLen, .compactSlotId idUid idx gen, fnVal] =>
+      if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+        .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+      else
+        match slots[idx.toNat]? with
+        | some (slotGen, some oldVal) =>
+          if slotGen == gen then
+            match evalCloStep prog step fnVal [oldVal] with
+            | .ok newVal =>
+              let slots' := slots.set idx.toNat (slotGen, some newVal)
+              .ok (.tuple [.compactSlotMap uid slots' freeList liveLen, .bool true])
+            | other => other
+          else
+            .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+        | _ =>
+          .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSlotMapRemove =>
     match argVals with

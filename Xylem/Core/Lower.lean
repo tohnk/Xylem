@@ -2016,6 +2016,12 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .slotMapGet =>
     match args with | [sm, id] => return (.primCall .slotMapGet [sm, id] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for SlotMap.get" }
+  | .slotMapSet =>
+    match args with | [sm, id, v] => return (.primCall .slotMapSet [sm, id, v] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SlotMap.set" }
+  | .slotMapUpdate =>
+    match args with | [sm, id, fn] => return (.primCall .slotMapUpdate [sm, id, fn] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for SlotMap.update" }
   | .slotMapRemove =>
     match args with | [sm, id] => return (.primCall .slotMapRemove [sm, id] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for SlotMap.remove" }
@@ -2040,6 +2046,12 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .compactSlotMapGet =>
     match args with | [sm, id] => return (.primCall .compactSlotMapGet [sm, id] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.get" }
+  | .compactSlotMapSet =>
+    match args with | [sm, id, v] => return (.primCall .compactSlotMapSet [sm, id, v] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.set" }
+  | .compactSlotMapUpdate =>
+    match args with | [sm, id, fn] => return (.primCall .compactSlotMapUpdate [sm, id, fn] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.update" }
   | .compactSlotMapRemove =>
     match args with | [sm, id] => return (.primCall .compactSlotMapRemove [sm, id] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.remove" }

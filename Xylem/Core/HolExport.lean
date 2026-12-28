@@ -78,8 +78,8 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .sliceLen | .sliceTryGet | .sliceTrySub | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex | .arenaIdCompare
-  | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
-  | .compactSlotMapNew | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapRemove | .compactSlotMapLen | .compactSlotMapDrain | .compactSlotIdCompare
+  | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapSet | .slotMapUpdate | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
+  | .compactSlotMapNew | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapRemove | .compactSlotMapLen | .compactSlotMapDrain | .compactSlotIdCompare
   | .secMapNew | .secMapGet | .secMapRemove | .secMapClear | .secMapLen
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex | .gcIdCompare
   | .ordCompare | .hashHash
@@ -151,7 +151,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
   | .stringSlice | .stringTrySlice | .strSliceSub | .strSliceTrySub
-  | .slotMapDrain | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
+  | .slotMapSet | .slotMapUpdate | .slotMapDrain | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
   | .gcArenaCompact => 4
 
 def intWidthPrefix : IntWidth -> String
@@ -307,6 +307,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .slotMapNew => "SlotMap.new"
   | .slotMapInsert => "SlotMap.insert"
   | .slotMapGet => "SlotMap.get"
+  | .slotMapSet => "SlotMap.set"
+  | .slotMapUpdate => "SlotMap.update"
   | .slotMapRemove => "SlotMap.remove"
   | .slotMapLen => "SlotMap.len"
   | .slotMapDrain => "SlotMap.drain"
@@ -314,6 +316,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .compactSlotMapNew => "CompactSlotMap.new"
   | .compactSlotMapInsert => "CompactSlotMap.insert"
   | .compactSlotMapGet => "CompactSlotMap.get"
+  | .compactSlotMapSet => "CompactSlotMap.set"
+  | .compactSlotMapUpdate => "CompactSlotMap.update"
   | .compactSlotMapRemove => "CompactSlotMap.remove"
   | .compactSlotMapLen => "CompactSlotMap.len"
   | .compactSlotMapDrain => "CompactSlotMap.drain"

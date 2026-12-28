@@ -490,9 +490,35 @@ private def emitLoadField (structTy basePtr : String) (idx : Nat) (fieldTy : Str
   let st := emitLine s!"  {val} = load {fieldTy}, ptr {gep}" st
   (val, st)
 
+/-- Inline load of `XyArray.len` (offset 0, verified by `_Static_assert` in `runtime/xylem_rt.c`). -/
+private def emitArrLen (arrStr : String) (st : EmitState) : String × EmitState :=
+  let (r, st) := freshReg "alen" st
+  (r, emitLine s!"  {r} = load i64, ptr {arrStr}" st)
+
+/-- Inline load of `XyArray.data` (offset 24 / field 3, verified by `_Static_assert` in `runtime/xylem_rt.c`).
+    Only dereference the returned pointer when `len > 0` (i.e. `0 <= idx < len`). -/
+private def emitArrDataPtrRaw (arrStr : String) (st : EmitState) : String × EmitState :=
+  emitLoadField "{ i64, i64, i64, ptr }" arrStr 3 "ptr" st
+
 private def emitTrapBranch (trapStrGlobal : String) (st : EmitState) : EmitState :=
   let st := emitLine s!"  call void @xylem_trap(ptr {trapStrGlobal})" st
   emitLine "  unreachable" st
+
+/-- Inline bounds-checked `XyArray` element pointer (`icmp uge` catches both `idx < 0` and `idx >= len`
+    in one instruction since `0 <= len <= INT64_MAX`), enabling LLVM LICM, BCE, and auto-vectorization. -/
+private def emitInlineArrSlotPtr (arrStr idxStr elemLlvm : String) (st : EmitState) : String × EmitState :=
+  let (lenR, st) := emitArrLen arrStr st
+  let (oob, st) := freshReg "aoob" st
+  let (trapLbl, st) := freshLbl "arr_trap" st
+  let (okLbl, st) := freshLbl "arr_ok" st
+  let st := emitLine s!"  {oob} = icmp uge i64 {idxStr}, {lenR}" st
+  let st := emitLine s!"  br i1 {oob}, label %{trapLbl}, label %{okLbl}" st
+  let st := emitLabel trapLbl st
+  let st := emitTrapBranch "@.str.trap.oob" st
+  let st := emitLabel okLbl st
+  let (dataPtr, st) := emitArrDataPtrRaw arrStr st
+  let (slot, st) := freshReg "aslot" st
+  (slot, emitLine s!"  {slot} = getelementptr inbounds {elemLlvm}, ptr {dataPtr}, i64 {idxStr}" st)
 
 private def emitOverflowBin (intrinsic tyStr trapStr lhs rhs : String) (st : EmitState) :
     String × EmitState :=
@@ -1408,13 +1434,11 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
     emitResultPtrFromOutErr prog resName sPtr errVal true false st
   | .arrayLength =>
-    let (r, st) := freshReg "alen" st
-    .ok (r, emitLine s!"  {r} = call i64 @xylem_arr_len(ptr {aStr})" st)
+    .ok (emitArrLen aStr st)
   | .arrayAsSlice =>
     let (pR, st) := freshReg "asptr" st
-    let (lR, st) := freshReg "aslen" st
     let st := emitLine s!"  {pR} = call ptr @xylem_arr_data_ptr(ptr {aStr})" st
-    let st := emitLine s!"  {lR} = call i64 @xylem_arr_len(ptr {aStr})" st
+    let (lR, st) := emitArrLen aStr st
     .ok (emitMakePair "ptr" pR "i64" lR st)
   | .sliceLen | .strSliceLen =>
     let (r, st) := freshReg "slen" st
@@ -1438,6 +1462,7 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {sPtr} = extractvalue \{ ptr, i64 } {aStr}, 0" st
     let st := emitLine s!"  {sLen} = extractvalue \{ ptr, i64 } {aStr}, 1" st
     let st := emitLine s!"  {arr} = call ptr @xylem_arr_new_filled_zero(i64 {esz}, i64 {sLen})" st
+    let (dstData, st) := emitArrDataPtrRaw arr st
     let preBlk := st.currentBlock
     let st := emitLine s!"  br label %{loopLbl}" st
     let st := emitLabel loopLbl st
@@ -1452,7 +1477,7 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
         let (cln, s1) := freshReg "s2acln" st
         (cln, emitLine s!"  {cln} = call {elemLlvm} {llvmCloneName elemTy}({elemLlvm} {valR})" s1)
       else (valR, st)
-    let st := emitLine s!"  {dstSlot} = call ptr @xylem_arr_slot_ptr(ptr {arr}, i64 {iPhi})" st
+    let st := emitLine s!"  {dstSlot} = getelementptr inbounds {elemLlvm}, ptr {dstData}, i64 {iPhi}" st
     let st := emitLine s!"  store {elemLlvm} {storeVal}, ptr {dstSlot}" st
     let st := emitLine s!"  {nextI} = add nuw i64 {iPhi}, 1" st
     let st := emitLine s!"  br label %{loopLbl}" st
@@ -2569,9 +2594,8 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     .ok (r, emitLine s!"  {r} = call zeroext i8 @xylem_str_byte_at(ptr {lhs}, i64 {rhs})" st)
   | .arrayGet => do
     let elemLlvm <- llvmTyChecked prog resTy
-    let (slot, st) := freshReg "aslot" st
+    let (slot, st) := emitInlineArrSlotPtr lhs rhs elemLlvm st
     let (val, st) := freshReg "aget" st
-    let st := emitLine s!"  {slot} = call ptr @xylem_arr_slot_ptr(ptr {lhs}, i64 {rhs})" st
     let st := emitLine s!"  {val} = load {elemLlvm}, ptr {slot}" st
     .ok (val, st)
   | .arrayPush => do
@@ -2600,6 +2624,7 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let (esz, st) := emitSizeOf elemLlvm st
     let (arr, st) := freshReg "repa" st
     let st := emitLine s!"  {arr} = call ptr @xylem_arr_new_filled_zero(i64 {esz}, i64 {lhs})" st
+    let (dstData, st) := emitArrDataPtrRaw arr st
     let preBlk := st.currentBlock
     let (iPhi, st) := freshReg "repi" st
     let (cond, st) := freshReg "repc" st
@@ -2616,7 +2641,7 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
         let (cln, s1) := freshReg "repcln" st
         (cln, emitLine s!"  {cln} = call {elemLlvm} {llvmCloneName elemTy}({elemLlvm} {rhs})" s1)
       else (rhs, st)
-    let st := emitLine s!"  {dstSlot} = call ptr @xylem_arr_slot_ptr(ptr {arr}, i64 {iPhi})" st
+    let st := emitLine s!"  {dstSlot} = getelementptr inbounds {elemLlvm}, ptr {dstData}, i64 {iPhi}" st
     let st := emitLine s!"  store {elemLlvm} {elemVal}, ptr {dstSlot}" st
     let st := emitLine s!"  {nextI} = add nuw i64 {iPhi}, 1" st
     let st := emitLine s!"  br label %{loopLbl}" st
@@ -3004,6 +3029,92 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitLine s!"  {idx} = extractvalue \{ i64, i32, i32 } {idStr}, 2" st
     let st := emitLine s!"  {slot} = call ptr @xylem_slotmap_try_slot_ptr(ptr {smStr}, i64 {uid}, i32 {idx}, i32 {gen})" st
     emitMaybeFromNullableSlot prog mbName slot elemLlvm st
+  | .slotMapSet, [smAtom, idAtom, valAtom] => do
+    let elemTy <-
+      match retTy with
+      | .tuple [.slotMap e, .bool] => .ok e
+      | _ => .error "unexpected return type for SlotMap.set"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let smStr <- renderAtom vmap smAtom
+    let idStr <- renderAtom vmap idAtom
+    let valStr <- renderAtom vmap valAtom
+    let (uid, st) := freshReg "smsuid" st
+    let (gen, st) := freshReg "smsgen" st
+    let (idx, st) := freshReg "smsidx" st
+    let (slot, st) := freshReg "smsslot" st
+    let (isOk, st) := freshReg "smsok" st
+    let (liveLbl, st) := freshLbl "sms_live" st
+    let (staleLbl, st) := freshLbl "sms_stale" st
+    let (mergeLbl, st) := freshLbl "sms_merge" st
+    let st := emitLine s!"  {uid} = extractvalue \{ i64, i32, i32 } {idStr}, 0" st
+    let st := emitLine s!"  {gen} = extractvalue \{ i64, i32, i32 } {idStr}, 1" st
+    let st := emitLine s!"  {idx} = extractvalue \{ i64, i32, i32 } {idStr}, 2" st
+    let st := emitLine s!"  {slot} = call ptr @xylem_slotmap_try_slot_ptr(ptr {smStr}, i64 {uid}, i32 {idx}, i32 {gen})" st
+    let st := emitLine s!"  {isOk} = icmp ne ptr {slot}, null" st
+    let st := emitLine s!"  br i1 {isOk}, label %{liveLbl}, label %{staleLbl}" st
+    let st := emitLabel liveLbl st
+    let st :=
+      if tyOwnsHeap prog elemTy then
+        let (oldV, s1) := freshReg "smsold" st
+        let s2 := emitLine s!"  {oldV} = load {elemLlvm}, ptr {slot}" s1
+        emitLine s!"  call void {llvmDropName elemTy}({elemLlvm} {oldV})" s2
+      else st
+    let st := emitLine s!"  store {elemLlvm} {valStr}, ptr {slot}" st
+    let liveEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel staleLbl st
+    let st :=
+      if tyOwnsHeap prog elemTy then
+        emitLine s!"  call void {llvmDropName elemTy}({elemLlvm} {valStr})" st
+      else st
+    let staleEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (okPhi, st) := freshReg "smsres" st
+    let st := emitLine s!"  {okPhi} = phi i1 [ 1, %{liveEnd} ], [ 0, %{staleEnd} ]" st
+    .ok (emitMakePair "ptr" smStr "i1" okPhi st)
+  | .slotMapUpdate, [smAtom, idAtom, fnAtom] => do
+    let elemTy <-
+      match retTy with
+      | .tuple [.slotMap e, .bool] => .ok e
+      | _ => .error "unexpected return type for SlotMap.update"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let smStr <- renderAtom vmap smAtom
+    let idStr <- renderAtom vmap idAtom
+    let fnStr <- renderAtom vmap fnAtom
+    let (uid, st) := freshReg "smuuid" st
+    let (gen, st) := freshReg "smugen" st
+    let (idx, st) := freshReg "smuidx" st
+    let (slot, st) := freshReg "smuslot" st
+    let (isOk, st) := freshReg "smuok" st
+    let (liveLbl, st) := freshLbl "smu_live" st
+    let (staleLbl, st) := freshLbl "smu_stale" st
+    let (mergeLbl, st) := freshLbl "smu_merge" st
+    let st := emitLine s!"  {uid} = extractvalue \{ i64, i32, i32 } {idStr}, 0" st
+    let st := emitLine s!"  {gen} = extractvalue \{ i64, i32, i32 } {idStr}, 1" st
+    let st := emitLine s!"  {idx} = extractvalue \{ i64, i32, i32 } {idStr}, 2" st
+    let st := emitLine s!"  {slot} = call ptr @xylem_slotmap_try_slot_ptr(ptr {smStr}, i64 {uid}, i32 {idx}, i32 {gen})" st
+    let st := emitLine s!"  {isOk} = icmp ne ptr {slot}, null" st
+    let st := emitLine s!"  br i1 {isOk}, label %{liveLbl}, label %{staleLbl}" st
+    let st := emitLabel liveLbl st
+    let (oldV, st) := freshReg "smuold" st
+    let st := emitLine s!"  {oldV} = load {elemLlvm}, ptr {slot}" st
+    let (vtab, st) := emitLoadField "{ ptr, ptr }" fnStr 0 "ptr" st
+    let (env, st) := emitLoadField "{ ptr, ptr }" fnStr 1 "ptr" st
+    let (callp, st) := emitLoadField "{ ptr, ptr, ptr }" vtab 0 "ptr" st
+    let (newV, st) := freshReg "smunew" st
+    let st := emitLine s!"  {newV} = call {elemLlvm} {callp}(ptr {env}, {elemLlvm} {oldV})" st
+    let st := emitLine s!"  store {elemLlvm} {newV}, ptr {slot}" st
+    let liveEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel staleLbl st
+    let staleEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (okPhi, st) := freshReg "smures" st
+    let st := emitLine s!"  {okPhi} = phi i1 [ 1, %{liveEnd} ], [ 0, %{staleEnd} ]" st
+    let st := emitLine s!"  call void {llvmDropName fnAtom.ty}(ptr {fnStr})" st
+    .ok (emitMakePair "ptr" smStr "i1" okPhi st)
   | .slotMapRemove, [smAtom, idAtom] => do
     let (elemTy, mbName) <-
       match retTy with
@@ -3089,6 +3200,80 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let (slot, st) := freshReg "csmslot" st
     let st := emitLine s!"  {slot} = call ptr @xylem_cslotmap_try_slot_ptr(ptr {smStr}, i64 {idStr})" st
     emitMaybeFromNullableSlot prog mbName slot elemLlvm st
+  | .compactSlotMapSet, [smAtom, idAtom, valAtom] => do
+    let elemTy <-
+      match retTy with
+      | .tuple [.compactSlotMap e, .bool] => .ok e
+      | _ => .error "unexpected return type for CompactSlotMap.set"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let smStr <- renderAtom vmap smAtom
+    let idStr <- renderAtom vmap idAtom
+    let valStr <- renderAtom vmap valAtom
+    let (slot, st) := freshReg "csmslot" st
+    let (isOk, st) := freshReg "csmsok" st
+    let (liveLbl, st) := freshLbl "csms_live" st
+    let (staleLbl, st) := freshLbl "csms_stale" st
+    let (mergeLbl, st) := freshLbl "csms_merge" st
+    let st := emitLine s!"  {slot} = call ptr @xylem_cslotmap_try_slot_ptr(ptr {smStr}, i64 {idStr})" st
+    let st := emitLine s!"  {isOk} = icmp ne ptr {slot}, null" st
+    let st := emitLine s!"  br i1 {isOk}, label %{liveLbl}, label %{staleLbl}" st
+    let st := emitLabel liveLbl st
+    let st :=
+      if tyOwnsHeap prog elemTy then
+        let (oldV, s1) := freshReg "csmsold" st
+        let s2 := emitLine s!"  {oldV} = load {elemLlvm}, ptr {slot}" s1
+        emitLine s!"  call void {llvmDropName elemTy}({elemLlvm} {oldV})" s2
+      else st
+    let st := emitLine s!"  store {elemLlvm} {valStr}, ptr {slot}" st
+    let liveEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel staleLbl st
+    let st :=
+      if tyOwnsHeap prog elemTy then
+        emitLine s!"  call void {llvmDropName elemTy}({elemLlvm} {valStr})" st
+      else st
+    let staleEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (okPhi, st) := freshReg "csmsres" st
+    let st := emitLine s!"  {okPhi} = phi i1 [ 1, %{liveEnd} ], [ 0, %{staleEnd} ]" st
+    .ok (emitMakePair "ptr" smStr "i1" okPhi st)
+  | .compactSlotMapUpdate, [smAtom, idAtom, fnAtom] => do
+    let elemTy <-
+      match retTy with
+      | .tuple [.compactSlotMap e, .bool] => .ok e
+      | _ => .error "unexpected return type for CompactSlotMap.update"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let smStr <- renderAtom vmap smAtom
+    let idStr <- renderAtom vmap idAtom
+    let fnStr <- renderAtom vmap fnAtom
+    let (slot, st) := freshReg "csmuslot" st
+    let (isOk, st) := freshReg "csmuok" st
+    let (liveLbl, st) := freshLbl "csmu_live" st
+    let (staleLbl, st) := freshLbl "csmu_stale" st
+    let (mergeLbl, st) := freshLbl "csmu_merge" st
+    let st := emitLine s!"  {slot} = call ptr @xylem_cslotmap_try_slot_ptr(ptr {smStr}, i64 {idStr})" st
+    let st := emitLine s!"  {isOk} = icmp ne ptr {slot}, null" st
+    let st := emitLine s!"  br i1 {isOk}, label %{liveLbl}, label %{staleLbl}" st
+    let st := emitLabel liveLbl st
+    let (oldV, st) := freshReg "csmuold" st
+    let st := emitLine s!"  {oldV} = load {elemLlvm}, ptr {slot}" st
+    let (vtab, st) := emitLoadField "{ ptr, ptr }" fnStr 0 "ptr" st
+    let (env, st) := emitLoadField "{ ptr, ptr }" fnStr 1 "ptr" st
+    let (callp, st) := emitLoadField "{ ptr, ptr, ptr }" vtab 0 "ptr" st
+    let (newV, st) := freshReg "csmunew" st
+    let st := emitLine s!"  {newV} = call {elemLlvm} {callp}(ptr {env}, {elemLlvm} {oldV})" st
+    let st := emitLine s!"  store {elemLlvm} {newV}, ptr {slot}" st
+    let liveEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel staleLbl st
+    let staleEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (okPhi, st) := freshReg "csmures" st
+    let st := emitLine s!"  {okPhi} = phi i1 [ 1, %{liveEnd} ], [ 0, %{staleEnd} ]" st
+    let st := emitLine s!"  call void {llvmDropName fnAtom.ty}(ptr {fnStr})" st
+    .ok (emitMakePair "ptr" smStr "i1" okPhi st)
   | .compactSlotMapRemove, [smAtom, idAtom] => do
     let (elemTy, mbName) <-
       match retTy with
@@ -3468,12 +3653,11 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let outLlvm <- llvmTyChecked prog outElemTy
     let arrStr <- renderAtom vmap arrAtom
     let fStr <- renderAtom vmap fAtom
-    let (lenR, st) := freshReg "pmlen" st
+    let (lenR, st) := emitArrLen arrStr st
     let (osz, st) := emitSizeOf outLlvm st
     let (outArr, st) := freshReg "pmout" st
     let ctxTy := "{ ptr, ptr, ptr }"
     let (ctx, st) := emitEntryAlloca "pmctx" ctxTy st
-    let st := emitLine s!"  {lenR} = call i64 @xylem_arr_len(ptr {arrStr})" st
     let st := emitLine s!"  {outArr} = call ptr @xylem_arr_new_filled_zero(i64 {osz}, i64 {lenR})" st
     let st := emitStoreField ctxTy ctx 0 "ptr" arrStr st
     let st := emitStoreField ctxTy ctx 1 "ptr" outArr st
@@ -3547,9 +3731,8 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let arrStr <- renderAtom vmap arrAtom
     let idxStr <- renderAtom vmap idxAtom
     let valStr <- renderAtom vmap valAtom
-    let (slot, st) := freshReg "areps" st
+    let (slot, st) := emitInlineArrSlotPtr arrStr idxStr elemLlvm st
     let (oldV, st) := freshReg "arepo" st
-    let st := emitLine s!"  {slot} = call ptr @xylem_arr_slot_ptr(ptr {arrStr}, i64 {idxStr})" st
     let st := emitLine s!"  {oldV} = load {elemLlvm}, ptr {slot}" st
     let st := emitLine s!"  store {elemLlvm} {valStr}, ptr {slot}" st
     .ok (emitMakePair "ptr" arrStr elemLlvm oldV st)
@@ -3560,7 +3743,6 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let sStr <- renderAtom vmap startAtom
     let eStr <- renderAtom vmap endAtom
     let (basePtr, st) := freshReg "aslp" st
-    let (baseLen, st) := freshReg "asll" st
     let (ge0, st) := freshReg "asl0" st
     let (leE, st) := freshReg "asl1" st
     let (leL, st) := freshReg "asl2" st
@@ -3569,7 +3751,7 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let (trapLbl, st) := freshLbl "asl_trap" st
     let (okLbl, st) := freshLbl "asl_ok" st
     let st := emitLine s!"  {basePtr} = call ptr @xylem_arr_data_ptr(ptr {arrStr})" st
-    let st := emitLine s!"  {baseLen} = call i64 @xylem_arr_len(ptr {arrStr})" st
+    let (baseLen, st) := emitArrLen arrStr st
     let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
     let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
     let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
@@ -3589,7 +3771,6 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let sStr <- renderAtom vmap startAtom
     let eStr <- renderAtom vmap endAtom
     let (basePtr, st) := freshReg "atsp" st
-    let (baseLen, st) := freshReg "atsl" st
     let (ge0, st) := freshReg "ats0" st
     let (leE, st) := freshReg "ats1" st
     let (leL, st) := freshReg "ats2" st
@@ -3599,7 +3780,7 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let (nothLbl, st) := freshLbl "ats_noth" st
     let (mergeLbl, st) := freshLbl "ats_merge" st
     let st := emitLine s!"  {basePtr} = call ptr @xylem_arr_data_ptr(ptr {arrStr})" st
-    let st := emitLine s!"  {baseLen} = call i64 @xylem_arr_len(ptr {arrStr})" st
+    let (baseLen, st) := emitArrLen arrStr st
     let st := emitLine s!"  {ge0} = icmp sge i64 {sStr}, 0" st
     let st := emitLine s!"  {leE} = icmp sle i64 {sStr}, {eStr}" st
     let st := emitLine s!"  {leL} = icmp sle i64 {eStr}, {baseLen}" st
@@ -4147,8 +4328,7 @@ private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap
       let idxStr <- renderAtom vmap idx
       let valStr <- renderAtom vmap val
       let elemLlvm <- llvmTyChecked prog elemTy
-      let (slot, st) := freshReg "sslot" st
-      let st := emitLine s!"  {slot} = call ptr @xylem_arr_slot_ptr(ptr {arrStr}, i64 {idxStr})" st
+      let (slot, st) := emitInlineArrSlotPtr arrStr idxStr elemLlvm st
       let st :=
         if tyOwnsHeap prog elemTy then
           let (oldV, s1) := freshReg "oldel" st
@@ -4310,7 +4490,11 @@ private def collectExprMeta (fuel : Nat) (acc : MetaAcc) (e : CoreExpr) : Except
     | .unary .secMapClear _ (.secondaryMap _ valTy) => .ok (acc.addDrop valTy)
     | .unary .sliceToArray _ (.array elemTy) => .ok (acc.addClone elemTy)
     | .binary .arrayReplicate _ _ (.array elemTy) => .ok (acc.addClone elemTy |>.addDrop elemTy)
+    | .primCall .slotMapSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
+    | .primCall .slotMapUpdate [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
     | .primCall .slotMapDrain [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
+    | .primCall .compactSlotMapSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
+    | .primCall .compactSlotMapUpdate [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
     | .primCall .compactSlotMapDrain [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
     | .primCall .secMapSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
     | .primCall .gcArenaSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
@@ -4406,7 +4590,8 @@ private def emitDropHelper (prog : CoreProgram) (ty : Ty) : String :=
       let st1 :=
         if tyOwnsHeap prog elemTy then
           let elemLlvm := llvmTy prog elemTy
-          let (lenR, s) := freshReg "len" st0
+          let (lenR, s) := emitArrLen "%v" st0
+          let (dataR, s) := emitArrDataPtrRaw "%v" s
           let (loopLbl, s) := freshLbl "arr_drop_loop" s
           let (bodyLbl, s) := freshLbl "arr_drop_body" s
           let (doneLbl, s) := freshLbl "arr_drop_done" s
@@ -4415,17 +4600,16 @@ private def emitDropHelper (prog : CoreProgram) (ty : Ty) : String :=
           let (slotR, s) := freshReg "slot" s
           let (elR, s) := freshReg "el" s
           let (nextI, s) := freshReg "ni" s
-          let s := emitLine s!"  {lenR} = call i64 @xylem_arr_len(ptr %v)" s
           let s := emitLine s!"  br label %{loopLbl}" s
           let s := emitLabel loopLbl s
           let s := emitLine s!"  {iPhi} = phi i64 [ 0, %entry ], [ {nextI}, %{bodyLbl} ]" s
           let s := emitLine s!"  {condR} = icmp slt i64 {iPhi}, {lenR}" s
           let s := emitLine s!"  br i1 {condR}, label %{bodyLbl}, label %{doneLbl}" s
           let s := emitLabel bodyLbl s
-          let s := emitLine s!"  {slotR} = call ptr @xylem_arr_slot_ptr(ptr %v, i64 {iPhi})" s
+          let s := emitLine s!"  {slotR} = getelementptr inbounds {elemLlvm}, ptr {dataR}, i64 {iPhi}" s
           let s := emitLine s!"  {elR} = load {elemLlvm}, ptr {slotR}" s
           let s := emitLine s!"  call void {llvmDropName elemTy}({elemLlvm} {elR})" s
-          let s := emitLine s!"  {nextI} = add i64 {iPhi}, 1" s
+          let s := emitLine s!"  {nextI} = add nuw i64 {iPhi}, 1" s
           let s := emitLine s!"  br label %{loopLbl}" s
           emitLabel doneLbl s
         else st0
@@ -4720,18 +4904,22 @@ private def emitParMapChunk (prog : CoreProgram) (inTy outTy : Ty) : String :=
     , "  %envp = getelementptr inbounds { ptr, ptr }, ptr %clo, i32 0, i32 1"
     , "  %env = load ptr, ptr %envp"
     , "  %fn = load ptr, ptr %vtab"
+    , "  %inDataP = getelementptr inbounds { i64, i64, i64, ptr }, ptr %inArr, i32 0, i32 3"
+    , "  %inData = load ptr, ptr %inDataP"
+    , "  %outDataP = getelementptr inbounds { i64, i64, i64, ptr }, ptr %outArr, i32 0, i32 3"
+    , "  %outData = load ptr, ptr %outDataP"
     , "  br label %pm_loop"
     , "pm_loop:"
     , "  %i = phi i64 [ %start, %entry ], [ %ni, %pm_body ]"
     , "  %cond = icmp slt i64 %i, %end"
     , "  br i1 %cond, label %pm_body, label %pm_done"
     , "pm_body:"
-    , "  %inslot = call ptr @xylem_arr_slot_ptr(ptr %inArr, i64 %i)"
+    , s!"  %inslot = getelementptr inbounds {ilt}, ptr %inData, i64 %i"
     , s!"  %inval = load {ilt}, ptr %inslot"
     , s!"  %outval = call {olt} %fn(ptr %env, {ilt} %inval)"
-    , "  %outslot = call ptr @xylem_arr_slot_ptr(ptr %outArr, i64 %i)"
+    , s!"  %outslot = getelementptr inbounds {olt}, ptr %outData, i64 %i"
     , s!"  store {olt} %outval, ptr %outslot"
-    , "  %ni = add i64 %i, 1"
+    , "  %ni = add nuw i64 %i, 1"
     , "  br label %pm_loop"
     , "pm_done:"
     , "  ret void"
@@ -4787,9 +4975,12 @@ private def emitCloneHelper (prog : CoreProgram) (ty : Ty) : String :=
         (r, emitLine s!"  {r} = call ptr @xylem_arr_clone_raw(ptr %v)" s)
       else
         let elemLlvm := llvmTy prog elemTy
-        let (lenR, s) := freshReg "len" st0
+        let (lenR, s) := emitArrLen "%v" st0
+        let (srcData, s) := emitArrDataPtrRaw "%v" s
         let (esz, s) := emitSizeOf elemLlvm s
         let (dstR, s) := freshReg "dst" s
+        let s := emitLine s!"  {dstR} = call ptr @xylem_arr_new_filled_zero(i64 {esz}, i64 {lenR})" s
+        let (dstData, s) := emitArrDataPtrRaw dstR s
         let (loopLbl, s) := freshLbl "arr_cln_loop" s
         let (bodyLbl, s) := freshLbl "arr_cln_body" s
         let (doneLbl, s) := freshLbl "arr_cln_done" s
@@ -4800,20 +4991,18 @@ private def emitCloneHelper (prog : CoreProgram) (ty : Ty) : String :=
         let (clnR, s) := freshReg "cel" s
         let (dstSlot, s) := freshReg "dslot" s
         let (nextI, s) := freshReg "ni" s
-        let s := emitLine s!"  {lenR} = call i64 @xylem_arr_len(ptr %v)" s
-        let s := emitLine s!"  {dstR} = call ptr @xylem_arr_new(i64 {esz}, i64 {lenR})" s
         let s := emitLine s!"  br label %{loopLbl}" s
         let s := emitLabel loopLbl s
         let s := emitLine s!"  {iPhi} = phi i64 [ 0, %entry ], [ {nextI}, %{bodyLbl} ]" s
         let s := emitLine s!"  {condR} = icmp slt i64 {iPhi}, {lenR}" s
         let s := emitLine s!"  br i1 {condR}, label %{bodyLbl}, label %{doneLbl}" s
         let s := emitLabel bodyLbl s
-        let s := emitLine s!"  {srcSlot} = call ptr @xylem_arr_slot_ptr(ptr %v, i64 {iPhi})" s
+        let s := emitLine s!"  {srcSlot} = getelementptr inbounds {elemLlvm}, ptr {srcData}, i64 {iPhi}" s
         let s := emitLine s!"  {elR} = load {elemLlvm}, ptr {srcSlot}" s
         let s := emitLine s!"  {clnR} = call {elemLlvm} {llvmCloneName elemTy}({elemLlvm} {elR})" s
-        let s := emitLine s!"  {dstSlot} = call ptr @xylem_arr_push_slot(ptr {dstR})" s
+        let s := emitLine s!"  {dstSlot} = getelementptr inbounds {elemLlvm}, ptr {dstData}, i64 {iPhi}" s
         let s := emitLine s!"  store {elemLlvm} {clnR}, ptr {dstSlot}" s
-        let s := emitLine s!"  {nextI} = add i64 {iPhi}, 1" s
+        let s := emitLine s!"  {nextI} = add nuw i64 {iPhi}, 1" s
         let s := emitLine s!"  br label %{loopLbl}" s
         (dstR, emitLabel doneLbl s)
     | .arena elemTy | .gcArena elemTy =>

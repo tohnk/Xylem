@@ -715,9 +715,107 @@ private theorem evalPrimCall_sim (prog : CoreProgram) (b' : Nat)
     (h : evalPrimCall prog (evalExpr b' prog) op argVals retTy = res) :
     ∃ bOut, evalPrimCall (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) op argVals retTy = res := by
   cases op with
-  | vecNew _ | arenaTryGet | slotMapGet | slotMapRemove | compactSlotMapGet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn
+  | vecNew _ | arenaTryGet | slotMapGet | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapSet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn
   | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
     exact ⟨0, h⟩
+  | slotMapUpdate =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons smVal rest =>
+      cases smVal with
+      | slotMap uid slots freeList liveLen =>
+        cases rest with
+        | cons idVal rest2 =>
+          cases idVal with
+          | slotId idUid idx gen =>
+            cases rest2 with
+            | cons fnVal rest3 =>
+              cases rest3 with
+              | nil =>
+                simp only at h ⊢
+                by_cases hOob : (idUid != uid || decide (idx < 0) || decide (idx ≥ Int.ofNat slots.length)) = true
+                · simp only [hOob, ite_true] at h ⊢; exact ⟨0, h⟩
+                · simp only [hOob] at h ⊢
+                  cases hSlot : slots[idx.toNat]? with
+                  | none => simp only [hSlot] at h ⊢; exact ⟨0, h⟩
+                  | some entry =>
+                    rcases entry with ⟨slotGen, mOld⟩
+                    cases mOld with
+                    | none => simp only [hSlot] at h ⊢; exact ⟨0, h⟩
+                    | some oldVal =>
+                      simp only [hSlot] at h ⊢
+                      by_cases hGen : (slotGen == gen) = true
+                      · simp only [hGen, ite_true] at h ⊢
+                        cases hc : evalCloStep prog (evalExpr b' prog) fnVal [oldVal] with
+                        | outOfSteps => simp [hc] at h; exact absurd h.symm hNe
+                        | trap r =>
+                          simp only [hc] at h; subst h
+                          rcases hClo fnVal [oldVal] (.trap r) (by simp) hc with ⟨b1, hb1⟩
+                          exact ⟨b1, by rw [hb1]⟩
+                        | internalError m =>
+                          simp only [hc] at h; subst h
+                          rcases hClo fnVal [oldVal] (.internalError m) (by simp) hc with ⟨b1, hb1⟩
+                          exact ⟨b1, by rw [hb1]⟩
+                        | ok nv =>
+                          simp only [hc] at h; subst h
+                          rcases hClo fnVal [oldVal] (.ok nv) (by simp) hc with ⟨b1, hb1⟩
+                          exact ⟨b1, by rw [hb1]⟩
+                      · simp only [hGen] at h ⊢; exact ⟨0, h⟩
+              | cons _ _ => exact ⟨0, h⟩
+            | nil => exact ⟨0, h⟩
+          | _ => exact ⟨0, h⟩
+        | nil => exact ⟨0, h⟩
+      | _ => exact ⟨0, h⟩
+    | nil => exact ⟨0, h⟩
+  | compactSlotMapUpdate =>
+    unfold evalPrimCall at h ⊢
+    cases argVals with
+    | cons smVal rest =>
+      cases smVal with
+      | compactSlotMap uid slots freeList liveLen =>
+        cases rest with
+        | cons idVal rest2 =>
+          cases idVal with
+          | compactSlotId idUid idx gen =>
+            cases rest2 with
+            | cons fnVal rest3 =>
+              cases rest3 with
+              | nil =>
+                simp only at h ⊢
+                by_cases hOob : (idUid != uid || decide (idx < 0) || decide (idx ≥ Int.ofNat slots.length)) = true
+                · simp only [hOob, ite_true] at h ⊢; exact ⟨0, h⟩
+                · simp only [hOob] at h ⊢
+                  cases hSlot : slots[idx.toNat]? with
+                  | none => simp only [hSlot] at h ⊢; exact ⟨0, h⟩
+                  | some entry =>
+                    rcases entry with ⟨slotGen, mOld⟩
+                    cases mOld with
+                    | none => simp only [hSlot] at h ⊢; exact ⟨0, h⟩
+                    | some oldVal =>
+                      simp only [hSlot] at h ⊢
+                      by_cases hGen : (slotGen == gen) = true
+                      · simp only [hGen, ite_true] at h ⊢
+                        cases hc : evalCloStep prog (evalExpr b' prog) fnVal [oldVal] with
+                        | outOfSteps => simp [hc] at h; exact absurd h.symm hNe
+                        | trap r =>
+                          simp only [hc] at h; subst h
+                          rcases hClo fnVal [oldVal] (.trap r) (by simp) hc with ⟨b1, hb1⟩
+                          exact ⟨b1, by rw [hb1]⟩
+                        | internalError m =>
+                          simp only [hc] at h; subst h
+                          rcases hClo fnVal [oldVal] (.internalError m) (by simp) hc with ⟨b1, hb1⟩
+                          exact ⟨b1, by rw [hb1]⟩
+                        | ok nv =>
+                          simp only [hc] at h; subst h
+                          rcases hClo fnVal [oldVal] (.ok nv) (by simp) hc with ⟨b1, hb1⟩
+                          exact ⟨b1, by rw [hb1]⟩
+                      · simp only [hGen] at h ⊢; exact ⟨0, h⟩
+              | cons _ _ => exact ⟨0, h⟩
+            | nil => exact ⟨0, h⟩
+          | _ => exact ⟨0, h⟩
+        | nil => exact ⟨0, h⟩
+      | _ => exact ⟨0, h⟩
+    | nil => exact ⟨0, h⟩
   | slotMapDrain =>
     unfold evalPrimCall at h ⊢
     cases argVals with

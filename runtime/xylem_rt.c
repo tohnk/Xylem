@@ -5,6 +5,7 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -296,13 +297,38 @@ XyString *xylem_str_append(XyString *a, XyString *b) {
     return out;
 }
 
-XyString *xylem_str_from_int(int64_t n) {
-    char buf[32];
-    int written = snprintf(buf, sizeof(buf), "%" PRId64, n);
-    if (written < 0) {
-        xylem_trap("failed to format int");
+__attribute__((format(printf, 1, 2)))
+static XyString *xylem_str_format(const char *fmt, ...) {
+    char stack_buf[128];
+    va_list ap1;
+    va_start(ap1, fmt);
+    va_list ap2;
+    va_copy(ap2, ap1);
+    int n = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap1);
+    va_end(ap1);
+    if (n < 0) {
+        va_end(ap2);
+        xylem_trap("format error");
     }
-    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)written);
+    if ((size_t)n < sizeof(stack_buf)) {
+        va_end(ap2);
+        return xylem_str_from_lit((const uint8_t *)stack_buf, (int64_t)n);
+    }
+    int64_t need = xylem_checked_add_i64((int64_t)n, 1, "format buffer overflow");
+    char *heap_buf = (char *)xylem_alloc(need);
+    int n2 = vsnprintf(heap_buf, (size_t)need, fmt, ap2);
+    va_end(ap2);
+    if (n2 < 0 || n2 > n) {
+        xylem_free(heap_buf);
+        xylem_trap("format error");
+    }
+    XyString *s = xylem_str_from_lit((const uint8_t *)heap_buf, (int64_t)n2);
+    xylem_free(heap_buf);
+    return s;
+}
+
+XyString *xylem_str_from_int(int64_t n) {
+    return xylem_str_format("%" PRId64, n);
 }
 
 bool xylem_str_eq(const XyString *a, const XyString *b) {
@@ -2163,38 +2189,23 @@ XyString *xylem_debug_const(int64_t kind) {
 }
 
 XyString *xylem_debug_uint64(uint64_t v) {
-    char buf[32];
-    int n = snprintf(buf, sizeof(buf), "%" PRIu64, v);
-    if (n < 0) xylem_trap("format error");
-    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+    return xylem_str_format("%" PRIu64, v);
 }
 
 XyString *xylem_debug_float(double v) {
-    char buf[64];
-    int n = snprintf(buf, sizeof(buf), "%f", v);
-    if (n < 0) xylem_trap("format error");
-    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+    return xylem_str_format("%f", v);
 }
 
 XyString *xylem_debug_vec2(float x, float y) {
-    char buf[160];
-    int n = snprintf(buf, sizeof(buf), "Vec2(%f, %f)", (double)x, (double)y);
-    if (n < 0) xylem_trap("format error");
-    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+    return xylem_str_format("Vec2(%f, %f)", (double)x, (double)y);
 }
 
 XyString *xylem_debug_vec3(float x, float y, float z) {
-    char buf[224];
-    int n = snprintf(buf, sizeof(buf), "Vec3(%f, %f, %f)", (double)x, (double)y, (double)z);
-    if (n < 0) xylem_trap("format error");
-    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+    return xylem_str_format("Vec3(%f, %f, %f)", (double)x, (double)y, (double)z);
 }
 
 XyString *xylem_debug_vec4(float x, float y, float z, float w) {
-    char buf[288];
-    int n = snprintf(buf, sizeof(buf), "Vec4(%f, %f, %f, %f)", (double)x, (double)y, (double)z, (double)w);
-    if (n < 0) xylem_trap("format error");
-    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+    return xylem_str_format("Vec4(%f, %f, %f, %f)", (double)x, (double)y, (double)z, (double)w);
 }
 
 XyString *xylem_debug_char(uint32_t cp) {
@@ -2252,19 +2263,13 @@ XyString *xylem_debug_quote_str(const XyString *s) {
 }
 
 XyString *xylem_debug_handle2(int64_t kind, int64_t idx) {
-    char buf[64];
     const char *pfx = (kind == 0) ? "ArenaId" : "GcId";
-    int n = snprintf(buf, sizeof(buf), "%s(%" PRId64 ")", pfx, idx);
-    if (n < 0) xylem_trap("format error");
-    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+    return xylem_str_format("%s(%" PRId64 ")", pfx, idx);
 }
 
 XyString *xylem_debug_handle3(int64_t kind, int64_t idx, int64_t gen) {
-    char buf[80];
     const char *pfx = (kind == 0) ? "SlotId" : "CompactSlotId";
-    int n = snprintf(buf, sizeof(buf), "%s(%" PRId64 "@%" PRId64 ")", pfx, idx, gen);
-    if (n < 0) xylem_trap("format error");
-    return xylem_str_from_lit((const uint8_t *)buf, (int64_t)n);
+    return xylem_str_format("%s(%" PRId64 "@%" PRId64 ")", pfx, idx, gen);
 }
 
 /* ============================================================================
@@ -2471,7 +2476,8 @@ static void xylem_free_str_array_partial(XyArray *arr) {
 static int xylem_qsort_str_cmp(const void *a, const void *b) {
     const XyString *sa = *(const XyString *const *)a;
     const XyString *sb = *(const XyString *const *)b;
-    return xylem_str_cmp(sa, sb);
+    /* xylem_str_cmp returns Xylem Ordering tag (LT=0, EQ=1, GT=2); convert to C qsort (-1, 0, +1). */
+    return (int)xylem_str_cmp(sa, sb) - 1;
 }
 
 XyArray *xylem_dir_list(const XyString *path, int64_t *out_err) {

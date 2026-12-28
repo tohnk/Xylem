@@ -6064,6 +6064,96 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if !(<- System.FilePath.pathExists "out/snake_frame.qoi") then
     throw <| IO.userError "FAIL [snake_outputs]: expected out/snake_frame.qoi"
 
+  -- Discriminating runtime regression test 1 (surfaced by stateful libFuzzer + ASan on runtime/xylem_rt.c):
+  -- `xylem_debug_float` previously formatted `%f` into `char buf[64]` and passed the untruncated `snprintf`
+  -- return length `n` to `xylem_str_from_lit`, causing a stack-buffer-over-read for any finite `|v| >= 1e56`.
+  let bigFloatSrc :=
+    "shell module FuzzRegBigFloat exposing (main)\n\n" ++
+    "record BigF = { v : Float, q : Vec4 } deriving (Debug)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let s100 = String.fromFloat 1.0e100\n" ++
+    "      sMax = String.fromFloat (-1.7976931348623157e308)\n" ++
+    "      bf = BigF { v = 1.0e100, q = Vec4.new 3.4e38f32 (-3.4e38f32) 1.0f32 0.0f32 }\n" ++
+    "      dbg = BigF.debug &bf\n" ++
+    "      okLen = (String.length &s100 == 108) && (String.length &sMax == 317) && (String.length &dbg > 150)\n" ++
+    "      c = Console.printInt c (String.length &s100)\n" ++
+    "      c = Console.printInt c (String.length &sMax)\n" ++
+    "      c = Console.print c &(case okLen of\n" ++
+    "            True -> \"big_float_ok\"\n" ++
+    "            False -> \"big_float_bad\")\n" ++
+    "  in c\n"
+  runNativeCase tc "fuzz_reg_rt_debug_float_large_no_stack_overflow"
+    [("FuzzRegBigFloat.xy", bigFloatSrc)] []
+    "108\n317\nbig_float_ok\n"
+
+  -- Discriminating runtime regression test 2 (surfaced by stateful libFuzzer on runtime/xylem_rt.c):
+  -- `xylem_qsort_str_cmp` previously returned `xylem_str_cmp(sa, sb)` (Xylem Ordering tag 0/1/2) directly
+  -- to C `qsort` instead of `xylem_str_cmp(sa, sb) - 1` (-1/0/+1), breaking `Dir.list` alphabetical sort.
+  let dirSortSrc :=
+    "shell module FuzzRegDirSort exposing (main)\n\n" ++
+    "touchFile : &String -> &String -> Result IoError Unit\n" ++
+    "touchFile dir name =\n" ++
+    "  let p = String.append (copy dir) (String.append \"/\" (copy name))\n" ++
+    "      f = try File.openWrite &p\n" ++
+    "      defer File.close f\n" ++
+    "      _ = File.close f\n" ++
+    "  in Ok ()\n\n" ++
+    "rmFile : &String -> &String -> Result IoError Unit\n" ++
+    "rmFile dir name =\n" ++
+    "  let p = String.append (copy dir) (String.append \"/\" (copy name))\n" ++
+    "  in File.remove &p\n\n" ++
+    "joinLoop : &(Array String) -> Int -> String -> String\n" ++
+    "partial joinLoop xs idx acc =\n" ++
+    "  case idx >= Array.length xs of\n" ++
+    "    True -> acc\n" ++
+    "    False ->\n" ++
+    "      let item = copy (Array.get xs idx)\n" ++
+    "          next = case idx == 0 of\n" ++
+    "            True -> item\n" ++
+    "            False -> String.append acc (String.append \",\" item)\n" ++
+    "      in joinLoop xs (idx + 1) next\n\n" ++
+    "runSortTest : &String -> Result IoError String\n" ++
+    "runSortTest dir =\n" ++
+    "  let try Dir.createAll dir\n" ++
+    "      try touchFile dir &\"z01.txt\"\n" ++
+    "      try touchFile dir &\"b02.txt\"\n" ++
+    "      try touchFile dir &\"aa03.txt\"\n" ++
+    "      try touchFile dir &\"m04.txt\"\n" ++
+    "      try touchFile dir &\"a05.txt\"\n" ++
+    "      try touchFile dir &\"006.txt\"\n" ++
+    "      try touchFile dir &\"zz07.txt\"\n" ++
+    "      try touchFile dir &\"k08.txt\"\n" ++
+    "      try touchFile dir &\"c09.txt\"\n" ++
+    "      try touchFile dir &\"p10.txt\"\n" ++
+    "      try touchFile dir &\"d11.txt\"\n" ++
+    "      try touchFile dir &\"q12.txt\"\n" ++
+    "      entries = try Dir.list dir\n" ++
+    "      joined = joinLoop &entries 0 \"\"\n" ++
+    "      try rmFile dir &\"z01.txt\"\n" ++
+    "      try rmFile dir &\"b02.txt\"\n" ++
+    "      try rmFile dir &\"aa03.txt\"\n" ++
+    "      try rmFile dir &\"m04.txt\"\n" ++
+    "      try rmFile dir &\"a05.txt\"\n" ++
+    "      try rmFile dir &\"006.txt\"\n" ++
+    "      try rmFile dir &\"zz07.txt\"\n" ++
+    "      try rmFile dir &\"k08.txt\"\n" ++
+    "      try rmFile dir &\"c09.txt\"\n" ++
+    "      try rmFile dir &\"p10.txt\"\n" ++
+    "      try rmFile dir &\"d11.txt\"\n" ++
+    "      try rmFile dir &\"q12.txt\"\n" ++
+    "      try File.remove dir\n" ++
+    "  in Ok joined\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let res = case runSortTest &\"out/fuzz_reg_dir_sort_tmp\" of\n" ++
+    "        Ok s -> s\n" ++
+    "        Err e -> IoError.debug &e\n" ++
+    "  in Console.print c &res\n"
+  runNativeCase tc "fuzz_reg_rt_dir_list_sorted_order"
+    [("FuzzRegDirSort.xy", dirSortSrc)] []
+    "006.txt,a05.txt,aa03.txt,b02.txt,c09.txt,d11.txt,k08.txt,m04.txt,p10.txt,q12.txt,z01.txt,zz07.txt\n"
+
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
   match verifyModulesWithProof [(s!"{name}.xy", xySrc)] s!"{name}.hol" holSrc with

@@ -7253,6 +7253,45 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "theorem bogus : chooseMul (Leaf 1) 5 = 99 by simp [chooseMul, isLeaf]\n")
     "failed"
 
+  -- Discriminating regression test (surfaced by Campaign 4 HOL differential fuzzer):
+  -- Record field access (`p.x`) and single/nested record updates (`{ p | x = v }`, `{ w | inner.x = v }`)
+  -- previously exported uninterpreted constants (`Pt.x`, `Pt.set_x`) with no defining equations in HOL.
+  -- Lowering directly to `.matchCtor` + `.ctorApp` makes projection/update laws provable inside the LCF kernel!
+  let recHolXy :=
+    "core module RecHolLaw exposing (Pt(..), Wrap(..), bumpX, bumpNested, sumPt)\n\n" ++
+    "record Pt = { x : Int, y : Int } deriving (Eq)\n" ++
+    "record Wrap = { tag : Int, inner : Pt } deriving (Eq)\n\n" ++
+    "bumpX : Pt -> Int -> Pt\n" ++
+    "bumpX p v = { p | x = v }\n\n" ++
+    "bumpNested : Wrap -> Int -> Wrap\n" ++
+    "bumpNested w v = { w | inner.x = v }\n\n" ++
+    "sumPt : Pt -> Int\n" ++
+    "sumPt p =\n" ++
+    "  case p.x >= -1000 && p.x <= 1000 && p.y >= -1000 && p.y <= 1000 of\n" ++
+    "    True -> p.x + p.y\n" ++
+    "    False -> 0\n"
+  assertVerifyOk "fuzz_reg_hol_record_projection_and_update"
+    recHolXy
+    ("proof RecHolLaw\n" ++
+     "discharge_all by arith\n" ++
+     "theorem set_get_same : forall (a : Int). forall (b : Int). forall (v : Int). bumpX (Pt a b) v = Pt v b\n" ++
+     "proof\n" ++
+     "  fix a : Int\n" ++
+     "  fix b : Int\n" ++
+     "  fix v : Int\n" ++
+     "  unfold bumpX\n" ++
+     "  by simp\n" ++
+     "qed\n" ++
+     "theorem nested_set_get : bumpNested (Wrap 7 (Pt 1 2)) 9 = Wrap 7 (Pt 9 2) by simp [bumpNested]\n" ++
+     "theorem sum_after_bump : sumPt (bumpX (Pt 1 9) 5) = 14 by simp [sumPt, bumpX]\n")
+    1 4
+  assertVerifyReject "fuzz_reg_hol_record_projection_rejects_bogus"
+    recHolXy
+    ("proof RecHolLaw\n" ++
+     "discharge_all by arith\n" ++
+     "theorem bogus : sumPt (bumpX (Pt 1 9) 5) = 15 by simp [sumPt, bumpX]\n")
+    "failed"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations

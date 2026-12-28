@@ -623,6 +623,50 @@ private def extractTupleSubPats (s : Subst) (subPats : List TPat) :
     let hty <- inferTyToHol 64 s (tpatTy sp)
     .ok (sp, hty)
 
+private def instantiateRecordFieldsHol (tm : TModule) (recName : String) (recArgs : List InferTy) :
+    Except String (RecordInfo × List (String × HolTy)) := do
+  let rinfo <-
+    match findRecordByCanonOrDisplay tm recName with
+    | some r => .ok r
+    | none => .error s!"HOL export: unknown record `{stripCanonPrefix recName}`"
+  if recArgs.length != rinfo.typeParams.length then
+    .error s!"HOL export: record `{rinfo.displayName}` type-argument arity mismatch"
+  else do
+    let hRecArgs <- recArgs.mapM (inferTyToHol 64 tm.subst)
+    let tyMap := (rinfo.typeParams.map (fun id => s!"a{id}")).zip hRecArgs
+    let fields <- rinfo.fields.mapM fun (fname, fty) => do
+      let rawTy <- inferTyToHol 64 [] fty
+      let instTy <- substHolTyExport 64 tyMap rawTy
+      .ok (fname, instTy)
+    .ok (rinfo, fields)
+
+private def allocFreshFieldBinders (fields : List (String × HolTy)) (used : List String) :
+    List (String × HolTy) × List String :=
+  ((List.range fields.length).zip fields).foldl
+    (fun (acc : List (String × HolTy) × List String) (idx, (_, fty)) =>
+      let (bs, curUsed) := acc
+      let bn := freshBinder s!"_rf{idx}" curUsed
+      (bs ++ [(bn, fty)], bn :: curUsed))
+    ([], used)
+
+private def applyRecordUpdateStepsHol (tm : TModule) (acc : HolTerm) (accTy : HolTy)
+    (steps : List ResolvedFieldStep) (vH : HolTerm) (used : List String) : Except String HolTerm :=
+  match steps with
+  | [] => .ok vH
+  | step :: rest => do
+    let (rinfo, instFields) <- instantiateRecordFieldsHol tm step.recName step.recArgs
+    let (binders, nextUsed) := allocFreshFieldBinders instFields used
+    match binders[step.fieldIdx]? with
+    | none => .error s!"HOL export: field index {step.fieldIdx} out of bounds for record `{rinfo.displayName}`"
+    | some (selName, selTy) => do
+      let updatedField <- applyRecordUpdateStepsHol tm (.var selName selTy) selTy rest vH nextUsed
+      let ctorArgs :=
+        ((List.range binders.length).zip binders).map fun (idx, (bn, fty)) =>
+          if idx == step.fieldIdx then updatedField else .var bn fty
+      .ok (.matchCtor acc rinfo.displayName
+        [(rinfo.displayName, binders, .ctorApp rinfo.displayName rinfo.displayName ctorArgs accTy)]
+        accTy)
+
 private def extractRecordSubPats (tm : TModule) (tname : String) (recArgs : List InferTy)
     (fieldPats : List (String × Nat × TPat)) :
     Except String (RecordInfo × List (TPat × HolTy)) := do
@@ -983,30 +1027,39 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
       let hfs <- fields.mapM (fun (_, fe) => texprToHol fuel' tm env used fe)
       let hty <- inferTyToHol 64 tm.subst ty
       .ok (.ctorApp dn dn hfs hty)
-    | .fieldAccess target _ recName _ fieldName _ ty _ => do
+    | .fieldAccess target _ recName recArgs fieldName fieldIdx ty _ => do
       let tH <- texprToHol fuel' tm env used target
       let fty <- inferTyToHol 64 tm.subst ty
       let rty <-
         match holTermTy? 1024 tH with
         | some rt => .ok rt
         | none => .error s!"HOL export: ill-typed target for field `{stripCanonPrefix recName}.{fieldName}`"
-      let recDisp :=
-        if recName == "$Vec2" then "Vec2"
-        else if recName == "$Vec3" then "Vec3"
-        else if recName == "$Vec4" then "Vec4"
-        else stripCanonPrefix recName
-      .ok (.app (.const s!"{recDisp}.{fieldName}" (.arrow rty fty)) tH)
-    | .recordUpdate base recName _ updates ty _ => do
+      if recName == "$Vec2" || recName == "$Vec3" || recName == "$Vec4" then
+        let recDisp :=
+          if recName == "$Vec2" then "Vec2"
+          else if recName == "$Vec3" then "Vec3"
+          else "Vec4"
+        .ok (.app (.const s!"{recDisp}.{fieldName}" (.arrow rty fty)) tH)
+      else do
+        let (rinfo, instFields) <- instantiateRecordFieldsHol tm recName recArgs
+        let (binders, _) := allocFreshFieldBinders instFields (used ++ freeVarNames 1024 tH)
+        match binders[fieldIdx]? with
+        | none => .error s!"HOL export: field index {fieldIdx} out of bounds for record `{rinfo.displayName}`"
+        | some (selName, selTy) =>
+          if selTy != fty then
+            .error s!"HOL export: field `{rinfo.displayName}.{fieldName}` type mismatch in projection"
+          else
+            .ok (.matchCtor tH rinfo.displayName [(rinfo.displayName, binders, .var selName selTy)] selTy)
+    | .recordUpdate base _ _ updates ty _ => do
       let bH <- texprToHol fuel' tm env used base
       let rty <- inferTyToHol 64 tm.subst ty
       updates.foldlM (fun acc (steps, ve) => do
-        let vH <- texprToHol fuel' tm env used ve
-        let pathStr := String.intercalate "." (steps.map (·.fieldName))
-        let vty <-
-          match holTermTy? 1024 vH with
-          | some vt => .ok vt
-          | none => .error s!"HOL export: ill-typed update value for `{stripCanonPrefix recName}.{pathStr}`"
-        .ok (.app (.app (.const s!"{stripCanonPrefix recName}.set_{pathStr}" (.arrow rty (.arrow vty rty))) acc) vH)) bH
+        if steps.isEmpty then
+          .error "HOL export: empty field path in record update"
+        else do
+          let vH <- texprToHol fuel' tm env used ve
+          let usedAvoid := used ++ freeVarNames 1024 acc ++ freeVarNames 1024 vH
+          applyRecordUpdateStepsHol tm acc rty steps vH usedAvoid) bH
     | .lambda params body ty _ => do
       -- Capture-avoiding parameter translation via foldlM + wrapper list (structural recursion on fuel).
       let lamTy <- inferTyToHol 64 tm.subst ty

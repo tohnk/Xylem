@@ -1,0 +1,317 @@
+core module Std.Audio exposing
+  ( Wave(..)
+  , AudioErr(..)
+  , synthSine
+  , synthSquare
+  , synthBeepEnvelope
+  , mixInto
+  , encodeWav
+  , decodeWav
+  , test_audio_wav_and_mixer
+  )
+
+import Std.Math
+
+-- Interleaved Float32 PCM audio buffer (`[-1.0f32, 1.0f32]`).
+record Wave =
+  { sampleRate : Int
+  , channels : Int
+  , samples : Array Float32
+  } deriving (Eq, Debug)
+
+data AudioErr
+  = InvalidWavHeader
+  | UnsupportedWavFormat
+  | TruncatedWav
+  | InvalidWaveParams
+  deriving (Eq, Debug)
+
+byteOf : Int -> Byte
+byteOf n =
+  case Byte.fromInt (n % 256) of
+    Just b -> b
+    Nothing -> 0u8
+
+pushLe32 : Array Byte -> Int -> Array Byte
+pushLe32 buf v =
+  let buf = Array.push buf (byteOf (v % 256))
+      buf = Array.push buf (byteOf ((v / 256) % 256))
+      buf = Array.push buf (byteOf ((v / 65536) % 256))
+  in Array.push buf (byteOf ((v / 16777216) % 256))
+
+pushLe16 : Array Byte -> Int -> Array Byte
+pushLe16 buf v =
+  let buf = Array.push buf (byteOf (v % 256))
+  in Array.push buf (byteOf ((v / 256) % 256))
+
+byteAt : &Array Byte -> Int -> Int
+byteAt bs i = Byte.toInt (copy (Array.get bs i))
+
+readLe32U : &Array Byte -> Int -> Int
+readLe32U bs off =
+  byteAt bs off
+    + byteAt bs (off + 1) * 256
+    + byteAt bs (off + 2) * 65536
+    + byteAt bs (off + 3) * 16777216
+
+readLe16U : &Array Byte -> Int -> Int
+readLe16U bs off =
+  byteAt bs off + byteAt bs (off + 1) * 256
+
+readLe16S : &Array Byte -> Int -> Int
+readLe16S bs off =
+  let u = readLe16U bs off
+  in case u >= 32768 of
+    True -> u - 65536
+    False -> u
+
+fourccEq : &Array Byte -> Int -> Int -> Int -> Int -> Int -> Bool
+fourccEq bs off c0 c1 c2 c3 =
+  byteAt bs off == c0
+    && byteAt bs (off + 1) == c1
+    && byteAt bs (off + 2) == c2
+    && byteAt bs (off + 3) == c3
+
+-- === Procedural Synthesizers ===
+
+synthSineLoop : Int -> Float32 -> Float32 -> Int -> Int -> Array Float32 -> Array Float32
+synthSineLoop sr freq gain i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let t = Float32.div (Float32.fromInt i) (Float32.fromInt sr)
+          phase = Float32.mul (Math.tau ()) (Float32.mul freq t)
+          s = Float32.mul (Float32.sin phase) gain
+      in synthSineLoop sr freq gain (i + 1) (rem - 1) (Array.push acc s)
+
+synthSine : Int -> Float32 -> Float32 -> Float32 -> Wave
+synthSine sampleRate freqHz durationSec gain =
+  case sampleRate <= 0 || Float32.le durationSec 0.0f32 of
+    True -> Wave { sampleRate = 44100, channels = 1, samples = [] }
+    False ->
+      let count = case Float32.toInt (Float32.round (Float32.mul (Float32.fromInt sampleRate) durationSec)) of
+            Just n ->
+              case n < 0 of
+                True -> 0
+                False ->
+                  case n > 4410000 of
+                    True -> 4410000
+                    False -> n
+            Nothing -> 0
+          g = Math.clampF32 gain 0.0f32 1.0f32
+      in Wave { sampleRate = sampleRate, channels = 1, samples = synthSineLoop sampleRate freqHz g 0 count [] }
+
+synthSquareLoop : Int -> Float32 -> Float32 -> Int -> Int -> Array Float32 -> Array Float32
+synthSquareLoop sr freq gain i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let t = Float32.div (Float32.fromInt i) (Float32.fromInt sr)
+          phase = Float32.mul (Math.tau ()) (Float32.mul freq t)
+          s = case Float32.ge (Float32.sin phase) 0.0f32 of
+            True -> gain
+            False -> Float32.neg gain
+      in synthSquareLoop sr freq gain (i + 1) (rem - 1) (Array.push acc s)
+
+synthSquare : Int -> Float32 -> Float32 -> Float32 -> Wave
+synthSquare sampleRate freqHz durationSec gain =
+  case sampleRate <= 0 || Float32.le durationSec 0.0f32 of
+    True -> Wave { sampleRate = 44100, channels = 1, samples = [] }
+    False ->
+      let count = case Float32.toInt (Float32.round (Float32.mul (Float32.fromInt sampleRate) durationSec)) of
+            Just n ->
+              case n < 0 of
+                True -> 0
+                False ->
+                  case n > 4410000 of
+                    True -> 4410000
+                    False -> n
+            Nothing -> 0
+          g = Math.clampF32 gain 0.0f32 1.0f32
+      in Wave { sampleRate = sampleRate, channels = 1, samples = synthSquareLoop sampleRate freqHz g 0 count [] }
+
+-- Sine wave with smooth linear attack (first 10%) and decay (remaining 90%) envelope (click-free!).
+synthBeepLoop : Int -> Float32 -> Float32 -> Int -> Int -> Int -> Array Float32 -> Array Float32
+synthBeepLoop sr freq gain total i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let u = Float32.div (Float32.fromInt i) (Float32.fromInt total)
+          env = case Float32.lt u 0.1f32 of
+            True -> Float32.div u 0.1f32
+            False -> Float32.div (Float32.sub 1.0f32 u) 0.9f32
+          t = Float32.div (Float32.fromInt i) (Float32.fromInt sr)
+          phase = Float32.mul (Math.tau ()) (Float32.mul freq t)
+          s = Float32.mul (Float32.sin phase) (Float32.mul gain env)
+      in synthBeepLoop sr freq gain total (i + 1) (rem - 1) (Array.push acc s)
+
+synthBeepEnvelope : Int -> Float32 -> Float32 -> Float32 -> Wave
+synthBeepEnvelope sampleRate freqHz durationSec gain =
+  case sampleRate <= 0 || Float32.le durationSec 0.0f32 of
+    True -> Wave { sampleRate = 44100, channels = 1, samples = [] }
+    False ->
+      let count = case Float32.toInt (Float32.round (Float32.mul (Float32.fromInt sampleRate) durationSec)) of
+            Just n ->
+              case n < 1 of
+                True -> 0
+                False ->
+                  case n > 4410000 of
+                    True -> 4410000
+                    False -> n
+            Nothing -> 0
+          g = Math.clampF32 gain 0.0f32 1.0f32
+      in case count == 0 of
+        True -> Wave { sampleRate = sampleRate, channels = 1, samples = [] }
+        False -> Wave { sampleRate = sampleRate, channels = 1, samples = synthBeepLoop sampleRate freqHz g count 0 count [] }
+
+-- === Multi-Voice Software Mixer ===
+
+mixLoop : Array Float32 -> &Array Float32 -> Int -> Float32 -> Int -> Int -> Array Float32
+mixLoop dst voice offset gain i rem decreases rem =
+  case rem <= 0 of
+    True -> dst
+    False ->
+      let dstIdx = offset + i
+      in case dstIdx < 0 || dstIdx >= Array.length &dst of
+        True -> mixLoop dst voice offset gain (i + 1) (rem - 1)
+        False ->
+          let cur = copy (Array.get &dst dstIdx)
+              add = Float32.mul (copy (Array.get voice i)) gain
+              sum = Math.clampF32 (Float32.add cur add) (-1.0f32) 1.0f32
+              dst = Array.set dst dstIdx sum
+          in mixLoop dst voice offset gain (i + 1) (rem - 1)
+
+mixInto : Array Float32 -> &Array Float32 -> Int -> Float32 -> Array Float32
+mixInto dst voice offset gain =
+  mixLoop dst voice offset gain 0 (Array.length voice)
+
+-- === 16-Bit PCM WAV Codec ===
+
+encodePcm16Loop : &Array Float32 -> Int -> Int -> Array Byte -> Array Byte
+encodePcm16Loop samples i rem out decreases rem =
+  case rem <= 0 of
+    True -> out
+    False ->
+      let s = Math.clampF32 (copy (Array.get samples i)) (-1.0f32) 1.0f32
+          scaled = Float32.round (Float32.mul s 32767.0f32)
+          pcm = case Float32.toInt scaled of
+            Just n ->
+              case
+                | n < -32768 -> -32768
+                | n > 32767 -> 32767
+                | otherwise -> n
+            Nothing -> 0
+          out = pushLe16 out pcm
+      in encodePcm16Loop samples (i + 1) (rem - 1) out
+
+encodeWav : &Wave -> Result AudioErr (Array Byte)
+encodeWav w =
+  case w.sampleRate <= 0 || w.sampleRate > 384000 || (w.channels != 1 && w.channels != 2) of
+    True -> Err InvalidWaveParams
+    False ->
+      let nSamples = Array.length &w.samples
+          dataSize = nSamples * 2
+          byteRate = w.sampleRate * w.channels * 2
+          blockAlign = w.channels * 2
+          riffSize = 36 + dataSize
+          -- "RIFF"
+          out = [82u8, 73u8, 70u8, 70u8]
+          out = pushLe32 out riffSize
+          -- "WAVEfmt "
+          out = Array.push (Array.push (Array.push (Array.push out 87u8) 65u8) 86u8) 69u8
+          out = Array.push (Array.push (Array.push (Array.push out 102u8) 109u8) 116u8) 32u8
+          out = pushLe32 out 16 -- PCM fmt chunk size
+          out = pushLe16 out 1 -- AudioFormat = PCM
+          out = pushLe16 out w.channels
+          out = pushLe32 out w.sampleRate
+          out = pushLe32 out byteRate
+          out = pushLe16 out blockAlign
+          out = pushLe16 out 16 -- BitsPerSample
+          -- "data"
+          out = Array.push (Array.push (Array.push (Array.push out 100u8) 97u8) 116u8) 97u8
+          out = pushLe32 out dataSize
+      in Ok (encodePcm16Loop &w.samples 0 nSamples out)
+
+decodePcm16Loop : &Array Byte -> Int -> Int -> Array Float32 -> Array Float32
+decodePcm16Loop bs off rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let pcm = readLe16S bs off
+          f = Math.clampF32 (Float32.div (Float32.fromInt pcm) 32767.0f32) (-1.0f32) 1.0f32
+      in decodePcm16Loop bs (off + 2) (rem - 1) (Array.push acc f)
+
+scanWavChunks :
+  &Array Byte -> Int -> Int ->
+  Bool -> Int -> Int -> Int -> Int ->
+  Int -> Int ->
+  Result AudioErr (Int, Int, Int, Int)
+scanWavChunks bs pos rem gotFmt audioFmt ch sr bits dataOff dataSize decreases rem =
+  case rem <= 0 || pos + 8 > Array.length bs of
+    True ->
+      case gotFmt && dataOff >= 0 of
+        True ->
+          case audioFmt == 1 && bits == 16 && (ch == 1 || ch == 2) && sr > 0 of
+            True -> Ok (sr, ch, dataOff, dataSize)
+            False -> Err UnsupportedWavFormat
+        False -> Err TruncatedWav
+    False ->
+      let cSize = readLe32U bs (pos + 4)
+          payloadOff = pos + 8
+      in case payloadOff + cSize > Array.length bs of
+        True -> Err TruncatedWav
+        False ->
+          let pad = cSize % 2
+              nextPos = payloadOff + cSize + pad
+          in case
+            | fourccEq bs pos 102 109 116 32 -> -- "fmt "
+              case cSize < 16 of
+                True -> Err InvalidWavHeader
+                False ->
+                  let fmt = readLe16U bs payloadOff
+                      c = readLe16U bs (payloadOff + 2)
+                      rate = readLe32U bs (payloadOff + 4)
+                      bps = readLe16U bs (payloadOff + 14)
+                  in scanWavChunks bs nextPos (rem - 1) True fmt c rate bps dataOff dataSize
+            | fourccEq bs pos 100 97 116 97 -> -- "data"
+              scanWavChunks bs nextPos (rem - 1) gotFmt audioFmt ch sr bits payloadOff cSize
+            | otherwise ->
+              scanWavChunks bs nextPos (rem - 1) gotFmt audioFmt ch sr bits dataOff dataSize
+
+decodeWav : &Array Byte -> Result AudioErr Wave
+decodeWav bs =
+  let n = Array.length bs
+  in case n < 44 of
+    True -> Err TruncatedWav
+    False ->
+      case fourccEq bs 0 82 73 70 70 && fourccEq bs 8 87 65 86 69 of
+        False -> Err InvalidWavHeader
+        True ->
+          let (sr, ch, dataOff, dataSize) = try scanWavChunks bs 12 64 False 0 0 0 0 (-1) 0
+          in case dataSize % 2 != 0 of
+            True -> Err TruncatedWav
+            False ->
+              let samples = decodePcm16Loop bs dataOff (dataSize / 2) []
+              in Ok (Wave { sampleRate = sr, channels = ch, samples = samples })
+
+test_audio_wav_and_mixer : Unit -> Bool
+test_audio_wav_and_mixer () =
+  let tone = synthBeepEnvelope 8000 440.0f32 0.01f32 0.5f32
+      sq = synthSquare 8000 220.0f32 0.01f32 0.25f32
+      mixBuf = Array.replicate (Array.length &tone.samples) 0.0f32
+      mixBuf = mixInto mixBuf &tone.samples 0 1.0f32
+      mixBuf = mixInto mixBuf &sq.samples 0 0.5f32
+      mixed = Wave { sampleRate = 8000, channels = 1, samples = mixBuf }
+  in case encodeWav &mixed of
+    Err _ -> False
+    Ok wavBytes ->
+      case decodeWav &wavBytes of
+        Err _ -> False
+        Ok decoded ->
+          let okMeta = decoded.sampleRate == 8000 && decoded.channels == 1
+                && Array.length &decoded.samples == Array.length &mixed.samples
+                && Array.length &decoded.samples == 80
+              s0 = copy (Array.get &mixed.samples 10)
+              d0 = copy (Array.get &decoded.samples 10)
+              okErr = Float32.lt (Float32.abs (Float32.sub s0 d0)) 0.001f32
+          in okMeta && okErr

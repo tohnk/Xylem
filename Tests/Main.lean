@@ -4709,6 +4709,61 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     , ("CliStrTest.xy", stdStringMain) ]
     (.ok (.int 909))
 
+  -- === Block B pure Xylem standard libraries differential suite (Eval vs -O3 vs ASan+UBSan vs leak check) ===
+  let stdRandSrc <- IO.FS.readFile "std/Std/Rand.xy"
+  let stdMathSrc <- IO.FS.readFile "std/Std/Math.xy"
+  let stdArgsSrc <- IO.FS.readFile "std/Std/Args.xy"
+  let stdJsonSrc <- IO.FS.readFile "std/Std/Json.xy"
+  let stdImageSrc <- IO.FS.readFile "std/Std/Image.xy"
+  let stdAudioSrc <- IO.FS.readFile "std/Std/Audio.xy"
+  let blockBMain :=
+    "core module BlockBStdTest exposing (main)\n" ++
+    "import Std.Rand\n" ++
+    "import Std.Math\n" ++
+    "import Std.Args\n" ++
+    "import Std.Json\n" ++
+    "import Std.Image\n" ++
+    "import Std.Audio\n\n" ++
+    "main : Int\n" ++
+    "main =\n" ++
+    "  let okRand = Rand.test_rand_determinism ()\n" ++
+    "      okMath = Math.test_math_identities ()\n" ++
+    "      okArgs = Args.test_args_parser ()\n" ++
+    "      okJson = Json.test_json_roundtrip ()\n" ++
+    "      okImg  = Image.test_image_qoi_and_bmp_roundtrip ()\n" ++
+    "      okAud  = Audio.test_audio_wav_and_mixer ()\n" ++
+    "      -- Extra JSON unicode escape & empty container checks\n" ++
+    "      okJsonExtra = case Json.parse &\"{\\\"u\\\":\\\"\\\\u0041\\\",\\\"emptyArr\\\":[],\\\"emptyObj\\\":{}}\" of\n" ++
+    "        Ok v ->\n" ++
+    "          case Json.getField &v &\"u\" of\n" ++
+    "            Just uv ->\n" ++
+    "              case Json.asStr uv of\n" ++
+    "                Just s -> s == &\"A\"\n" ++
+    "                Nothing -> False\n" ++
+    "            Nothing -> False\n" ++
+    "        Err _ -> False\n" ++
+    "      -- Perspective + LookAt sanity\n" ++
+    "      proj = Math.mat4Perspective (Math.degToRad 60.0f32) 1.5f32 0.1f32 100.0f32\n" ++
+    "      view = Math.mat4LookAt (Vec3.new 0.0f32 0.0f32 5.0f32) (Vec3.new 0.0f32 0.0f32 0.0f32) (Vec3.new 0.0f32 1.0f32 0.0f32)\n" ++
+    "      vp = Math.mat4Mul &proj &view\n" ++
+    "      pt = Math.mat4TransformPoint &vp (Vec3.new 0.0f32 0.0f32 0.0f32)\n" ++
+    "      ok3d = Float32.lt (Float32.abs pt.x) 0.001f32 && Float32.lt (Float32.abs pt.y) 0.001f32\n" ++
+    "  in case okRand && okMath && okArgs && okJson && okImg && okAud && okJsonExtra && ok3d of\n" ++
+    "    True -> 1010\n" ++
+    "    False -> -1\n"
+  runDifferentialModules tc "block_b_pure_stdlib_all_six"
+    [ ("std/Std/Array.xy", stdArraySrc)
+    , ("std/Std/HashMap.xy", stdHashMapSrc)
+    , ("std/Std/String.xy", stdStringSrc)
+    , ("std/Std/Rand.xy", stdRandSrc)
+    , ("std/Std/Math.xy", stdMathSrc)
+    , ("std/Std/Args.xy", stdArgsSrc)
+    , ("std/Std/Json.xy", stdJsonSrc)
+    , ("std/Std/Image.xy", stdImageSrc)
+    , ("std/Std/Audio.xy", stdAudioSrc)
+    , ("BlockBStdTest.xy", blockBMain) ]
+    (.ok (.int 1010))
+
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
   IO.FS.createDirAll "out"

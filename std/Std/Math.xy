@@ -1,0 +1,441 @@
+core module Std.Math exposing
+  ( pi
+  , tau
+  , degToRad
+  , radToDeg
+  , absF32
+  , minF32
+  , maxF32
+  , clampF32
+  , lerpF32
+  , smoothstepF32
+  , vec2Normalize
+  , vec3Normalize
+  , Color(..)
+  , colorRgba
+  , colorToVec4
+  , colorLerp
+  , colorPackRgba8
+  , Rect(..)
+  , rectContains
+  , rectIntersects
+  , rectInset
+  , Quat(..)
+  , quatIdentity
+  , quatFromAxisAngle
+  , quatNormalize
+  , quatMul
+  , quatRotateVec3
+  , Mat4(..)
+  , mat4Identity
+  , mat4Translate
+  , mat4Scale
+  , mat4RotateX
+  , mat4RotateY
+  , mat4RotateZ
+  , mat4Ortho
+  , mat4Perspective
+  , mat4LookAt
+  , mat4MulVec4
+  , mat4Mul
+  , mat4TransformPoint
+  , mat4FromQuat
+  , test_math_identities
+  )
+
+pi : Unit -> Float32
+pi () = 3.1415927f32
+
+tau : Unit -> Float32
+tau () = 6.2831855f32
+
+degToRad : Float32 -> Float32
+degToRad deg = Float32.mul deg 0.017453292f32
+
+radToDeg : Float32 -> Float32
+radToDeg rad = Float32.mul rad 57.29578f32
+
+absF32 : Float32 -> Float32
+absF32 x = Float32.abs x
+
+minF32 : Float32 -> Float32 -> Float32
+minF32 a b = Float32.min a b
+
+maxF32 : Float32 -> Float32 -> Float32
+maxF32 a b = Float32.max a b
+
+clampF32 : Float32 -> Float32 -> Float32 -> Float32
+clampF32 x lo hi =
+  case Float32.lt x lo of
+    True -> lo
+    False ->
+      case Float32.gt x hi of
+        True -> hi
+        False -> x
+
+lerpF32 : Float32 -> Float32 -> Float32 -> Float32
+lerpF32 a b t = Float32.add a (Float32.mul (Float32.sub b a) t)
+
+smoothstepF32 : Float32 -> Float32 -> Float32 -> Float32
+smoothstepF32 edge0 edge1 x =
+  let denom = Float32.sub edge1 edge0
+  in case Float32.le (Float32.abs denom) 0.000001f32 of
+    True ->
+      case Float32.lt x edge0 of
+        True -> 0.0f32
+        False -> 1.0f32
+    False ->
+      let t = clampF32 (Float32.div (Float32.sub x edge0) denom) 0.0f32 1.0f32
+          t2 = Float32.mul t t
+          threeMinus2t = Float32.sub 3.0f32 (Float32.mul 2.0f32 t)
+      in Float32.mul t2 threeMinus2t
+
+vec2Normalize : Vec2 -> Vec2
+vec2Normalize v =
+  let len = Vec2.length v
+  in case Float32.le len 0.000001f32 of
+    True -> Vec2.new 0.0f32 0.0f32
+    False -> Vec2.scale v (Float32.div 1.0f32 len)
+
+vec3Normalize : Vec3 -> Vec3
+vec3Normalize v =
+  let len = Vec3.length v
+  in case Float32.le len 0.000001f32 of
+    True -> Vec3.new 0.0f32 0.0f32 0.0f32
+    False -> Vec3.scale v (Float32.div 1.0f32 len)
+
+-- Normalized RGBA color (`0.0f32 .. 1.0f32`).
+record Color =
+  { r : Float32
+  , g : Float32
+  , b : Float32
+  , a : Float32
+  } deriving (Eq, Debug)
+
+colorRgba : Float32 -> Float32 -> Float32 -> Float32 -> Color
+colorRgba r g b a = Color { r = r, g = g, b = b, a = a }
+
+colorToVec4 : &Color -> Vec4
+colorToVec4 c = Vec4.new c.r c.g c.b c.a
+
+colorLerp : &Color -> &Color -> Float32 -> Color
+colorLerp a b t =
+  Color
+    { r = lerpF32 a.r b.r t
+    , g = lerpF32 a.g b.g t
+    , b = lerpF32 a.b b.b t
+    , a = lerpF32 a.a b.a t
+    }
+
+f32ChannelToU32 : Float32 -> UInt32
+f32ChannelToU32 x =
+  let c = clampF32 x 0.0f32 1.0f32
+      scaled = Float32.round (Float32.mul c 255.0f32)
+      n = case Float32.toInt scaled of
+        Just k ->
+          case
+            | k < 0 -> 0
+            | k > 255 -> 255
+            | otherwise -> k
+        Nothing -> 0
+  in case UInt32.fromInt n of
+    Just u -> u
+    Nothing -> 0u32
+
+-- Pack RGBA color into little-endian RGBA8 `UInt32` (`0xAABBGGRR` matching Metal RGBA8Unorm).
+colorPackRgba8 : &Color -> UInt32
+colorPackRgba8 c =
+  let ru = f32ChannelToU32 c.r
+      gu = UInt32.shl (f32ChannelToU32 c.g) 8
+      bu = UInt32.shl (f32ChannelToU32 c.b) 16
+      au = UInt32.shl (f32ChannelToU32 c.a) 24
+  in UInt32.bitOr (UInt32.bitOr ru gu) (UInt32.bitOr bu au)
+
+-- Axis-aligned 2D rectangle (top-left origin).
+record Rect =
+  { x : Float32
+  , y : Float32
+  , w : Float32
+  , h : Float32
+  } deriving (Eq, Debug)
+
+rectContains : &Rect -> Float32 -> Float32 -> Bool
+rectContains r px py =
+  Float32.ge px r.x
+    && Float32.lt px (Float32.add r.x r.w)
+    && Float32.ge py r.y
+    && Float32.lt py (Float32.add r.y r.h)
+
+rectIntersects : &Rect -> &Rect -> Bool
+rectIntersects a b =
+  Float32.lt a.x (Float32.add b.x b.w)
+    && Float32.gt (Float32.add a.x a.w) b.x
+    && Float32.lt a.y (Float32.add b.y b.h)
+    && Float32.gt (Float32.add a.y a.h) b.y
+
+rectInset : &Rect -> Float32 -> Rect
+rectInset r pad =
+  let twoPad = Float32.mul pad 2.0f32
+  in Rect
+    { x = Float32.add r.x pad
+    , y = Float32.add r.y pad
+    , w = maxF32 0.0f32 (Float32.sub r.w twoPad)
+    , h = maxF32 0.0f32 (Float32.sub r.h twoPad)
+    }
+
+-- Unit quaternion `(x, y, z, w)` for 3D rotations.
+record Quat =
+  { x : Float32
+  , y : Float32
+  , z : Float32
+  , w : Float32
+  } deriving (Eq, Debug)
+
+quatIdentity : Unit -> Quat
+quatIdentity () = Quat { x = 0.0f32, y = 0.0f32, z = 0.0f32, w = 1.0f32 }
+
+quatNormalize : &Quat -> Quat
+quatNormalize q =
+  let len = Vec4.length (Vec4.new q.x q.y q.z q.w)
+  in case Float32.le len 0.000001f32 of
+    True -> quatIdentity ()
+    False ->
+      let inv = Float32.div 1.0f32 len
+      in Quat { x = Float32.mul q.x inv, y = Float32.mul q.y inv, z = Float32.mul q.z inv, w = Float32.mul q.w inv }
+
+quatFromAxisAngle : Vec3 -> Float32 -> Quat
+quatFromAxisAngle axis angleRad =
+  let n = vec3Normalize axis
+      half = Float32.mul angleRad 0.5f32
+      s = Float32.sin half
+      c = Float32.cos half
+  in Quat { x = Float32.mul n.x s, y = Float32.mul n.y s, z = Float32.mul n.z s, w = c }
+
+quatMul : &Quat -> &Quat -> Quat
+quatMul a b =
+  Quat
+    { x = Float32.sub (Float32.add (Float32.add (Float32.mul a.w b.x) (Float32.mul a.x b.w)) (Float32.mul a.y b.z)) (Float32.mul a.z b.y)
+    , y = Float32.add (Float32.add (Float32.sub (Float32.mul a.w b.y) (Float32.mul a.x b.z)) (Float32.mul a.y b.w)) (Float32.mul a.z b.x)
+    , z = Float32.add (Float32.sub (Float32.add (Float32.mul a.w b.z) (Float32.mul a.x b.y)) (Float32.mul a.y b.x)) (Float32.mul a.z b.w)
+    , w = Float32.sub (Float32.sub (Float32.sub (Float32.mul a.w b.w) (Float32.mul a.x b.x)) (Float32.mul a.y b.y)) (Float32.mul a.z b.z)
+    }
+
+quatRotateVec3 : &Quat -> Vec3 -> Vec3
+quatRotateVec3 q v =
+  let u = Vec3.new q.x q.y q.z
+      t = Vec3.scale (Vec3.cross u v) 2.0f32
+      v1 = v + Vec3.scale t q.w
+  in v1 + Vec3.cross u t
+
+-- Column-major 4x4 matrix (64 bytes flat SIMD, directly compatible with Metal `float4x4`).
+record Mat4 =
+  { c0 : Vec4
+  , c1 : Vec4
+  , c2 : Vec4
+  , c3 : Vec4
+  } deriving (Eq, Debug)
+
+mat4Identity : Unit -> Mat4
+mat4Identity () =
+  Mat4
+    { c0 = Vec4.new 1.0f32 0.0f32 0.0f32 0.0f32
+    , c1 = Vec4.new 0.0f32 1.0f32 0.0f32 0.0f32
+    , c2 = Vec4.new 0.0f32 0.0f32 1.0f32 0.0f32
+    , c3 = Vec4.new 0.0f32 0.0f32 0.0f32 1.0f32
+    }
+
+mat4Translate : Vec3 -> Mat4
+mat4Translate t =
+  Mat4
+    { c0 = Vec4.new 1.0f32 0.0f32 0.0f32 0.0f32
+    , c1 = Vec4.new 0.0f32 1.0f32 0.0f32 0.0f32
+    , c2 = Vec4.new 0.0f32 0.0f32 1.0f32 0.0f32
+    , c3 = Vec4.new t.x t.y t.z 1.0f32
+    }
+
+mat4Scale : Vec3 -> Mat4
+mat4Scale s =
+  Mat4
+    { c0 = Vec4.new s.x 0.0f32 0.0f32 0.0f32
+    , c1 = Vec4.new 0.0f32 s.y 0.0f32 0.0f32
+    , c2 = Vec4.new 0.0f32 0.0f32 s.z 0.0f32
+    , c3 = Vec4.new 0.0f32 0.0f32 0.0f32 1.0f32
+    }
+
+mat4RotateX : Float32 -> Mat4
+mat4RotateX rad =
+  let c = Float32.cos rad
+      s = Float32.sin rad
+  in Mat4
+    { c0 = Vec4.new 1.0f32 0.0f32 0.0f32 0.0f32
+    , c1 = Vec4.new 0.0f32 c s 0.0f32
+    , c2 = Vec4.new 0.0f32 (Float32.neg s) c 0.0f32
+    , c3 = Vec4.new 0.0f32 0.0f32 0.0f32 1.0f32
+    }
+
+mat4RotateY : Float32 -> Mat4
+mat4RotateY rad =
+  let c = Float32.cos rad
+      s = Float32.sin rad
+  in Mat4
+    { c0 = Vec4.new c 0.0f32 (Float32.neg s) 0.0f32
+    , c1 = Vec4.new 0.0f32 1.0f32 0.0f32 0.0f32
+    , c2 = Vec4.new s 0.0f32 c 0.0f32
+    , c3 = Vec4.new 0.0f32 0.0f32 0.0f32 1.0f32
+    }
+
+mat4RotateZ : Float32 -> Mat4
+mat4RotateZ rad =
+  let c = Float32.cos rad
+      s = Float32.sin rad
+  in Mat4
+    { c0 = Vec4.new c s 0.0f32 0.0f32
+    , c1 = Vec4.new (Float32.neg s) c 0.0f32 0.0f32
+    , c2 = Vec4.new 0.0f32 0.0f32 1.0f32 0.0f32
+    , c3 = Vec4.new 0.0f32 0.0f32 0.0f32 1.0f32
+    }
+
+-- Metal-convention `[0, 1]` NDC orthographic projection.
+mat4Ortho : Float32 -> Float32 -> Float32 -> Float32 -> Float32 -> Float32 -> Mat4
+mat4Ortho left right bottom top near far =
+  let rl = Float32.sub right left
+      tb = Float32.sub top bottom
+      fn = Float32.sub far near
+  in case Float32.le (Float32.abs rl) 0.000001f32
+       || Float32.le (Float32.abs tb) 0.000001f32
+       || Float32.le (Float32.abs fn) 0.000001f32 of
+    True -> mat4Identity ()
+    False ->
+      let sx = Float32.div 2.0f32 rl
+          sy = Float32.div 2.0f32 tb
+          sz = Float32.div 1.0f32 fn
+          tx = Float32.div (Float32.neg (Float32.add right left)) rl
+          ty = Float32.div (Float32.neg (Float32.add top bottom)) tb
+          tz = Float32.div (Float32.neg near) fn
+      in Mat4
+        { c0 = Vec4.new sx 0.0f32 0.0f32 0.0f32
+        , c1 = Vec4.new 0.0f32 sy 0.0f32 0.0f32
+        , c2 = Vec4.new 0.0f32 0.0f32 sz 0.0f32
+        , c3 = Vec4.new tx ty tz 1.0f32
+        }
+
+-- Right-handed perspective projection with Metal `[0, 1]` NDC depth range.
+mat4Perspective : Float32 -> Float32 -> Float32 -> Float32 -> Mat4
+mat4Perspective fovYRad aspect near far =
+  let half = Float32.mul fovYRad 0.5f32
+      t = Float32.tan half
+      nf = Float32.sub near far
+  in case Float32.le (Float32.abs t) 0.000001f32
+       || Float32.le (Float32.abs aspect) 0.000001f32
+       || Float32.le (Float32.abs nf) 0.000001f32 of
+    True -> mat4Identity ()
+    False ->
+      let f = Float32.div 1.0f32 t
+          sx = Float32.div f aspect
+          sz = Float32.div far nf
+          tz = Float32.div (Float32.mul far near) nf
+      in Mat4
+        { c0 = Vec4.new sx 0.0f32 0.0f32 0.0f32
+        , c1 = Vec4.new 0.0f32 f 0.0f32 0.0f32
+        , c2 = Vec4.new 0.0f32 0.0f32 sz (-1.0f32)
+        , c3 = Vec4.new 0.0f32 0.0f32 tz 0.0f32
+        }
+
+mat4LookAt : Vec3 -> Vec3 -> Vec3 -> Mat4
+mat4LookAt eye target up =
+  let f = vec3Normalize (target - eye)
+      s = vec3Normalize (Vec3.cross f up)
+      u = Vec3.cross s f
+      tx = Float32.neg (Vec3.dot s eye)
+      ty = Float32.neg (Vec3.dot u eye)
+      tz = Vec3.dot f eye
+  in Mat4
+    { c0 = Vec4.new s.x u.x (Float32.neg f.x) 0.0f32
+    , c1 = Vec4.new s.y u.y (Float32.neg f.y) 0.0f32
+    , c2 = Vec4.new s.z u.z (Float32.neg f.z) 0.0f32
+    , c3 = Vec4.new tx ty tz 1.0f32
+    }
+
+mat4MulVec4 : &Mat4 -> Vec4 -> Vec4
+mat4MulVec4 m v =
+  let a = Vec4.scale m.c0 v.x
+      b = Vec4.scale m.c1 v.y
+      c = Vec4.scale m.c2 v.z
+      d = Vec4.scale m.c3 v.w
+  in (a + b) + (c + d)
+
+mat4Mul : &Mat4 -> &Mat4 -> Mat4
+mat4Mul a b =
+  Mat4
+    { c0 = mat4MulVec4 a b.c0
+    , c1 = mat4MulVec4 a b.c1
+    , c2 = mat4MulVec4 a b.c2
+    , c3 = mat4MulVec4 a b.c3
+    }
+
+mat4TransformPoint : &Mat4 -> Vec3 -> Vec3
+mat4TransformPoint m p =
+  let r = mat4MulVec4 m (Vec4.new p.x p.y p.z 1.0f32)
+  in Vec3.new r.x r.y r.z
+
+mat4FromQuat : &Quat -> Mat4
+mat4FromQuat qIn =
+  let q = quatNormalize qIn
+      xx = Float32.mul q.x q.x
+      yy = Float32.mul q.y q.y
+      zz = Float32.mul q.z q.z
+      xy = Float32.mul q.x q.y
+      xz = Float32.mul q.x q.z
+      yz = Float32.mul q.y q.z
+      wx = Float32.mul q.w q.x
+      wy = Float32.mul q.w q.y
+      wz = Float32.mul q.w q.z
+  in Mat4
+    { c0 = Vec4.new (Float32.sub 1.0f32 (Float32.mul 2.0f32 (Float32.add yy zz)))
+                    (Float32.mul 2.0f32 (Float32.add xy wz))
+                    (Float32.mul 2.0f32 (Float32.sub xz wy))
+                    0.0f32
+    , c1 = Vec4.new (Float32.mul 2.0f32 (Float32.sub xy wz))
+                    (Float32.sub 1.0f32 (Float32.mul 2.0f32 (Float32.add xx zz)))
+                    (Float32.mul 2.0f32 (Float32.add yz wx))
+                    0.0f32
+    , c2 = Vec4.new (Float32.mul 2.0f32 (Float32.add xz wy))
+                    (Float32.mul 2.0f32 (Float32.sub yz wx))
+                    (Float32.sub 1.0f32 (Float32.mul 2.0f32 (Float32.add xx yy)))
+                    0.0f32
+    , c3 = Vec4.new 0.0f32 0.0f32 0.0f32 1.0f32
+    }
+
+approxEq : Float32 -> Float32 -> Bool
+approxEq a b = Float32.lt (Float32.abs (Float32.sub a b)) 0.001f32
+
+test_math_identities : Unit -> Bool
+test_math_identities () =
+  let id = mat4Identity ()
+      tr = mat4Translate (Vec3.new 3.0f32 4.0f32 5.0f32)
+      sc = mat4Scale (Vec3.new 2.0f32 2.0f32 2.0f32)
+      comb = mat4Mul &tr &sc
+      p = mat4TransformPoint &comb (Vec3.new 1.0f32 2.0f32 3.0f32)
+      pId = mat4TransformPoint &id (Vec3.new 7.0f32 8.0f32 9.0f32)
+      q90 = quatFromAxisAngle (Vec3.new 0.0f32 0.0f32 1.0f32) (Float32.mul (pi ()) 0.5f32)
+      rotX = quatRotateVec3 &q90 (Vec3.new 1.0f32 0.0f32 0.0f32)
+      mQ = mat4FromQuat &q90
+      rotXm = mat4TransformPoint &mQ (Vec3.new 1.0f32 0.0f32 0.0f32)
+      r1 = Rect { x = 10.0f32, y = 20.0f32, w = 50.0f32, h = 30.0f32 }
+      r2 = Rect { x = 40.0f32, y = 30.0f32, w = 50.0f32, h = 30.0f32 }
+      col = colorRgba 1.0f32 0.0f32 0.5f32 1.0f32
+      packed = colorPackRgba8 &col
+      ortho = mat4Ortho 0.0f32 800.0f32 600.0f32 0.0f32 (-1.0f32) 1.0f32
+      topLeft = mat4TransformPoint &ortho (Vec3.new 0.0f32 0.0f32 0.0f32)
+      botRight = mat4TransformPoint &ortho (Vec3.new 800.0f32 600.0f32 0.0f32)
+  in approxEq p.x 5.0f32 && approxEq p.y 8.0f32 && approxEq p.z 11.0f32
+    && approxEq pId.x 7.0f32 && approxEq pId.y 8.0f32 && approxEq pId.z 9.0f32
+    && approxEq rotX.x 0.0f32 && approxEq rotX.y 1.0f32 && approxEq rotX.z 0.0f32
+    && approxEq rotXm.x 0.0f32 && approxEq rotXm.y 1.0f32 && approxEq rotXm.z 0.0f32
+    && rectContains &r1 15.0f32 25.0f32 && not (rectContains &r1 60.0f32 25.0f32)
+    && rectIntersects &r1 &r2
+    && approxEq (lerpF32 10.0f32 20.0f32 0.25f32) 12.5f32
+    && approxEq (smoothstepF32 0.0f32 1.0f32 0.5f32) 0.5f32
+    && (packed == 0xFF8000FFu32)
+    && approxEq topLeft.x (-1.0f32) && approxEq topLeft.y 1.0f32
+    && approxEq botRight.x 1.0f32 && approxEq botRight.y (-1.0f32)

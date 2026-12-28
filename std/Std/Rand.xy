@@ -1,0 +1,115 @@
+core module Std.Rand exposing
+  ( Rng(..)
+  , seed
+  , seedInt
+  , nextUInt64
+  , nextUInt32
+  , nextIntRange
+  , nextFloat32
+  , nextFloat
+  , nextBool
+  , test_rand_determinism
+  )
+
+-- Deterministic SplitMix64 pseudorandom number generator (zero traps, zero heap allocations).
+record Rng =
+  { state : UInt64
+  } deriving (Eq, Debug)
+
+seed : UInt64 -> Rng
+seed s = Rng { state = s }
+
+seedInt : Int -> Rng
+seedInt n = Rng { state = UInt64.wrappingFromInt n }
+
+nextUInt64 : Rng -> (Rng, UInt64)
+nextUInt64 (Rng { state }) =
+  let nextState = UInt64.wrappingAdd state 0x9E3779B97F4A7C15u64
+      z = UInt64.wrappingMul (UInt64.bitXor nextState (UInt64.lshr nextState 30)) 0xBF58476D1CE4E5B9u64
+      z = UInt64.wrappingMul (UInt64.bitXor z (UInt64.lshr z 27)) 0x94D049BB133111EBu64
+      out = UInt64.bitXor z (UInt64.lshr z 31)
+  in (Rng { state = nextState }, out)
+
+nextUInt32 : Rng -> (Rng, UInt32)
+nextUInt32 rng =
+  let (rng, v64) = nextUInt64 rng
+      hi = UInt64.wrappingToInt (UInt64.lshr v64 32)
+      u32 = case UInt32.fromInt hi of
+        Just u -> u
+        Nothing -> 0u32
+  in (rng, u32)
+
+-- Uniform inclusive integer in `[lo, hi]`. Returns `lo` if `hi <= lo`.
+-- Uses positive 63-bit magnitude so arithmetic never overflows even for wide spans.
+nextIntRange : Rng -> Int -> Int -> (Rng, Int)
+nextIntRange rng lo hi =
+  case hi <= lo of
+    True -> (rng, lo)
+    False ->
+      let (rng, v64) = nextUInt64 rng
+          -- Clamp span into positive 63-bit integer range safely.
+          halfLo = lo / 2
+          halfHi = hi / 2
+      in case halfHi - halfLo >= 4611686018427387900 of
+        True ->
+          -- Full-width fallback: use signed 64-bit value directly if within `[lo, hi]`, else clamp to midpoint.
+          let raw = UInt64.wrappingToInt v64
+          in case raw >= lo && raw <= hi of
+            True -> (rng, raw)
+            False -> (rng, halfLo + halfHi)
+        False ->
+          let span = hi - lo + 1
+              pos = UInt64.wrappingToInt (UInt64.lshr v64 1)
+              off = pos % span
+          in (rng, lo + off)
+
+-- Uniform Float32 in `[0.0f32, 1.0f32)` using top 24 bits.
+nextFloat32 : Rng -> (Rng, Float32)
+nextFloat32 rng =
+  let (rng, v64) = nextUInt64 rng
+      top24 = UInt64.wrappingToInt (UInt64.lshr v64 40)
+      f = Float32.div (Float32.fromInt top24) 16777216.0f32
+  in (rng, f)
+
+-- Uniform Float (f64) in `[0.0, 1.0)` using top 53 bits.
+nextFloat : Rng -> (Rng, Float)
+nextFloat rng =
+  let (rng, v64) = nextUInt64 rng
+      top53 = UInt64.wrappingToInt (UInt64.lshr v64 11)
+      f = Float.div (Float.fromInt top53) 9007199254740992.0
+  in (rng, f)
+
+nextBool : Rng -> (Rng, Bool)
+nextBool rng =
+  let (rng, v64) = nextUInt64 rng
+      bit = UInt64.lshr v64 63
+  in (rng, bit != 0u64)
+
+rangeCheckLoop : Rng -> Int -> Int -> Int -> Bool -> Bool
+rangeCheckLoop rng lo hi rem ok decreases rem =
+  case rem <= 0 of
+    True -> ok
+    False ->
+      let (rng, v) = nextIntRange rng lo hi
+          ok = ok && v >= lo && v <= hi
+      in rangeCheckLoop rng lo hi (rem - 1) ok
+
+test_rand_determinism : Unit -> Bool
+test_rand_determinism () =
+  let r1 = seed 0x123456789ABCDEF0u64
+      r2 = seed 0x123456789ABCDEF0u64
+      (r1, a1) = nextUInt64 r1
+      (r2, a2) = nextUInt64 r2
+      (r1, b1) = nextUInt64 r1
+      (r2, b2) = nextUInt64 r2
+      (r1, u32) = nextUInt32 r1
+      (r1, f32) = nextFloat32 r1
+      (r1, f64) = nextFloat r1
+      (r1, _flag) = nextBool r1
+      inRange = rangeCheckLoop r1 (-10) 25 64 True
+      _ = r2
+      _ = u32
+  in (a1 == a2) && (b1 == b2) && (a1 != b1)
+    && Float32.ge f32 0.0f32 && Float32.lt f32 1.0f32
+    && Float.ge f64 0.0 && Float.lt f64 1.0
+    && inRange

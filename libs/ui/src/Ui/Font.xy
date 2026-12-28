@@ -1,0 +1,146 @@
+format module Ui.Font exposing
+  ( measureTextWidth
+  , pushText
+  , test_ui_font
+  )
+
+import Std.Math
+import Platform.Types
+
+-- Compact 5x7 pixel bitmap font encoded as 7 5-bit row bitmasks (MSB = left pixel, bit 4..0).
+-- Returns `(r0, r1, r2, r3, r4, r5, r6)` for uppercase ASCII, digits, and common HUD punctuation.
+glyphRows : Int -> (Int, Int, Int, Int, Int, Int, Int)
+glyphRows rawB =
+  let b = case rawB >= 97 && rawB <= 122 of
+        True -> rawB - 32 -- fold a-z -> A-Z
+        False -> rawB
+  in case b of
+    32 -> (0, 0, 0, 0, 0, 0, 0)           -- ' '
+    33 -> (4, 4, 4, 4, 4, 0, 4)           -- '!'
+    37 -> (25, 26, 2, 4, 8, 11, 19)       -- '%'
+    40 -> (2, 4, 8, 8, 8, 4, 2)           -- '('
+    41 -> (8, 4, 2, 2, 2, 4, 8)           -- ')'
+    43 -> (0, 4, 4, 31, 4, 4, 0)          -- '+'
+    45 -> (0, 0, 0, 31, 0, 0, 0)          -- '-'
+    46 -> (0, 0, 0, 0, 0, 12, 12)         -- '.'
+    47 -> (1, 2, 2, 4, 8, 8, 16)          -- '/'
+    48 -> (14, 17, 19, 21, 25, 17, 14)    -- '0'
+    49 -> (4, 12, 4, 4, 4, 4, 14)         -- '1'
+    50 -> (14, 17, 1, 2, 4, 8, 31)        -- '2'
+    51 -> (30, 1, 1, 14, 1, 1, 30)        -- '3'
+    52 -> (2, 6, 10, 18, 31, 2, 2)        -- '4'
+    53 -> (31, 16, 30, 1, 1, 17, 14)      -- '5'
+    54 -> (14, 16, 30, 17, 17, 17, 14)    -- '6'
+    55 -> (31, 1, 2, 4, 8, 8, 8)          -- '7'
+    56 -> (14, 17, 17, 14, 17, 17, 14)    -- '8'
+    57 -> (14, 17, 17, 15, 1, 1, 14)      -- '9'
+    58 -> (0, 12, 12, 0, 12, 12, 0)       -- ':'
+    61 -> (0, 0, 31, 0, 31, 0, 0)         -- '='
+    65 -> (14, 17, 17, 31, 17, 17, 17)    -- 'A'
+    66 -> (30, 17, 17, 30, 17, 17, 30)    -- 'B'
+    67 -> (14, 17, 16, 16, 16, 17, 14)    -- 'C'
+    68 -> (28, 18, 17, 17, 17, 18, 28)    -- 'D'
+    69 -> (31, 16, 16, 30, 16, 16, 31)    -- 'E'
+    70 -> (31, 16, 16, 30, 16, 16, 16)    -- 'F'
+    71 -> (14, 17, 16, 23, 17, 17, 15)    -- 'G'
+    72 -> (17, 17, 17, 31, 17, 17, 17)    -- 'H'
+    73 -> (14, 4, 4, 4, 4, 4, 14)         -- 'I'
+    74 -> (7, 2, 2, 2, 2, 18, 12)         -- 'J'
+    75 -> (17, 18, 20, 24, 20, 18, 17)    -- 'K'
+    76 -> (16, 16, 16, 16, 16, 16, 31)    -- 'L'
+    77 -> (17, 27, 21, 21, 17, 17, 17)    -- 'M'
+    78 -> (17, 25, 21, 19, 17, 17, 17)    -- 'N'
+    79 -> (14, 17, 17, 17, 17, 17, 14)    -- 'O'
+    80 -> (30, 17, 17, 30, 16, 16, 16)    -- 'P'
+    81 -> (14, 17, 17, 17, 21, 18, 13)    -- 'Q'
+    82 -> (30, 17, 17, 30, 20, 18, 17)    -- 'R'
+    83 -> (15, 16, 16, 14, 1, 1, 30)      -- 'S'
+    84 -> (31, 4, 4, 4, 4, 4, 4)          -- 'T'
+    85 -> (17, 17, 17, 17, 17, 17, 14)    -- 'U'
+    86 -> (17, 17, 17, 17, 17, 10, 4)     -- 'V'
+    87 -> (17, 17, 17, 21, 21, 27, 17)    -- 'W'
+    88 -> (17, 17, 10, 4, 10, 17, 17)     -- 'X'
+    89 -> (17, 17, 10, 4, 4, 4, 4)        -- 'Y'
+    90 -> (31, 1, 2, 4, 8, 16, 31)        -- 'Z'
+    95 -> (0, 0, 0, 0, 0, 0, 31)          -- '_'
+    _  -> (31, 17, 17, 17, 17, 17, 31)    -- fallback box
+
+rowAt : (Int, Int, Int, Int, Int, Int, Int) -> Int -> Int
+rowAt (r0, r1, r2, r3, r4, r5, r6) idx =
+  case idx of
+    0 -> r0
+    1 -> r1
+    2 -> r2
+    3 -> r3
+    4 -> r4
+    5 -> r5
+    _ -> r6
+
+bitSet5 : Int -> Int -> Bool
+bitSet5 mask col =
+  let div = case col of
+        0 -> 16
+        1 -> 8
+        2 -> 4
+        3 -> 2
+        _ -> 1
+  in (mask / div) % 2 == 1
+
+pushGlyphColLoop :
+  Array Types.Vertex -> Float32 -> Float32 -> Float32 -> &Math.Color -> Int -> Int -> Int -> Array Types.Vertex
+pushGlyphColLoop verts gx gy scale col rowMask c rem decreases rem =
+  case rem <= 0 of
+    True -> verts
+    False ->
+      let verts = case bitSet5 rowMask c of
+            False -> verts
+            True ->
+              let px = Float32.add gx (Float32.mul (Float32.fromInt c) scale)
+              in Types.pushQuad2d verts px gy scale scale col 0u32
+      in pushGlyphColLoop verts gx gy scale col rowMask (c + 1) (rem - 1)
+
+pushGlyphRowLoop :
+  Array Types.Vertex -> Float32 -> Float32 -> Float32 -> &Math.Color ->
+  (Int, Int, Int, Int, Int, Int, Int) -> Int -> Int -> Array Types.Vertex
+pushGlyphRowLoop verts gx gy scale col rows r rem decreases rem =
+  case rem <= 0 of
+    True -> verts
+    False ->
+      let py = Float32.add gy (Float32.mul (Float32.fromInt r) scale)
+          mask = rowAt (copy rows) r
+          verts = pushGlyphColLoop verts gx py scale col mask 0 5
+      in pushGlyphRowLoop verts gx gy scale col rows (r + 1) (rem - 1)
+
+pushTextLoop :
+  Array Types.Vertex -> Float32 -> Float32 -> Float32 -> &Math.Color ->
+  StrSlice -> Int -> Int -> Array Types.Vertex
+pushTextLoop verts x y scale col sv i rem decreases rem =
+  case rem <= 0 of
+    True -> verts
+    False ->
+      let b = Byte.toInt (StrSlice.byteAt sv i)
+          rows = glyphRows b
+          gx = Float32.add x (Float32.mul (Float32.fromInt (i * 6)) scale)
+          verts = pushGlyphRowLoop verts gx y scale col rows 0 7
+      in pushTextLoop verts x y scale col sv (i + 1) (rem - 1)
+
+measureTextWidth : &String -> Float32 -> Float32
+measureTextWidth s scale =
+  let n = String.length s
+  in case n <= 0 of
+    True -> 0.0f32
+    False -> Float32.mul (Float32.fromInt (n * 6 - 1)) scale
+
+pushText : Array Types.Vertex -> Float32 -> Float32 -> Float32 -> &Math.Color -> &String -> Array Types.Vertex
+pushText verts x y scale col text =
+  let sv = String.asSlice text
+  in pushTextLoop verts x y scale col sv 0 (StrSlice.len sv)
+
+test_ui_font : Unit -> Bool
+test_ui_font () =
+  let col = Math.colorRgba 1.0f32 1.0f32 1.0f32 1.0f32
+      vs = pushText [] 10.0f32 10.0f32 2.0f32 &col &"HI 42"
+      w = measureTextWidth &"HI 42" 2.0f32
+  in Array.length &vs > 60
+    && (Array.length &vs % 6 == 0)
+    && Float32.gt w 50.0f32

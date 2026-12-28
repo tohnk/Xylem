@@ -1,0 +1,233 @@
+format module Ui.Widgets exposing
+  ( UiInput(..)
+  , Theme(..)
+  , UiCtx(..)
+  , defaultTheme
+  , begin
+  , panel
+  , label
+  , button
+  , progressBar
+  , slider
+  , finish
+  , test_ui_widgets
+  )
+
+import Std.Math
+import Platform.Types
+import Ui.Font
+
+-- Pure, deterministic immediate-mode UI library emitting flat `Platform.Types.Vertex` quads.
+record UiInput =
+  { mouseX : Float32
+  , mouseY : Float32
+  , mouseDown : Bool
+  , mouseClicked : Bool
+  } deriving (Eq, Debug)
+
+record Theme =
+  { panelBg : Math.Color
+  , panelBorder : Math.Color
+  , titleBg : Math.Color
+  , textColor : Math.Color
+  , btnBg : Math.Color
+  , btnHover : Math.Color
+  , btnActive : Math.Color
+  , accent : Math.Color
+  , barBg : Math.Color
+  } deriving (Eq, Debug)
+
+record UiCtx =
+  { input : UiInput
+  , theme : Theme
+  , cursorX : Float32
+  , cursorY : Float32
+  , contentW : Float32
+  , spacing : Float32
+  , verts : Array Types.Vertex
+  }
+
+defaultTheme : Unit -> Theme
+defaultTheme () =
+  Theme
+    { panelBg = Math.colorRgba 0.11f32 0.13f32 0.18f32 0.92f32
+    , panelBorder = Math.colorRgba 0.30f32 0.38f32 0.52f32 1.0f32
+    , titleBg = Math.colorRgba 0.18f32 0.24f32 0.36f32 1.0f32
+    , textColor = Math.colorRgba 0.94f32 0.96f32 1.0f32 1.0f32
+    , btnBg = Math.colorRgba 0.22f32 0.32f32 0.48f32 1.0f32
+    , btnHover = Math.colorRgba 0.28f32 0.42f32 0.64f32 1.0f32
+    , btnActive = Math.colorRgba 0.16f32 0.56f32 0.78f32 1.0f32
+    , accent = Math.colorRgba 0.24f32 0.80f32 0.56f32 1.0f32
+    , barBg = Math.colorRgba 0.07f32 0.09f32 0.13f32 1.0f32
+    }
+
+begin : UiInput -> Theme -> Float32 -> Float32 -> Float32 -> UiCtx
+begin input theme x y width =
+  UiCtx
+    { input = input
+    , theme = theme
+    , cursorX = x
+    , cursorY = y
+    , contentW = width
+    , spacing = 8.0f32
+    , verts = []
+    }
+
+panel : UiCtx -> Float32 -> Float32 -> Float32 -> Float32 -> &String -> UiCtx
+panel (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) x y w h title =
+  let _ = cursorX
+      _ = cursorY
+      _ = contentW
+      border = 2.0f32
+      titleH = 26.0f32
+      verts = Types.pushQuad2d verts (Float32.sub x border) (Float32.sub y border)
+                (Float32.add w (Float32.mul border 2.0f32))
+                (Float32.add h (Float32.mul border 2.0f32)) &theme.panelBorder 0u32
+      verts = Types.pushQuad2d verts x y w h &theme.panelBg 0u32
+      verts = Types.pushQuad2d verts x y w titleH &theme.titleBg 0u32
+      verts = Font.pushText verts (Float32.add x 8.0f32) (Float32.add y 6.0f32) 2.0f32 &theme.textColor title
+      pad = 10.0f32
+  in UiCtx
+    { input = input
+    , theme = theme
+    , cursorX = Float32.add x pad
+    , cursorY = Float32.add (Float32.add y titleH) pad
+    , contentW = Math.maxF32 20.0f32 (Float32.sub w (Float32.mul pad 2.0f32))
+    , spacing = spacing
+    , verts = verts
+    }
+
+label : UiCtx -> &String -> Float32 -> UiCtx
+label (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text scale =
+  let verts = Font.pushText verts cursorX cursorY scale &theme.textColor text
+      lineH = Float32.add (Float32.mul 7.0f32 scale) spacing
+  in UiCtx
+    { input = input
+    , theme = theme
+    , cursorX = cursorX
+    , cursorY = Float32.add cursorY lineH
+    , contentW = contentW
+    , spacing = spacing
+    , verts = verts
+    }
+
+button : UiCtx -> &String -> Float32 -> (UiCtx, Bool)
+button (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text height =
+  let rect = Math.Rect { x = cursorX, y = cursorY, w = contentW, h = height }
+      hovered = Math.rectContains &rect input.mouseX input.mouseY
+      clicked = hovered && input.mouseClicked
+      pressed = hovered && input.mouseDown
+      bg = case pressed of
+        True -> copy theme.btnActive
+        False ->
+          case hovered of
+            True -> copy theme.btnHover
+            False -> copy theme.btnBg
+      verts = Types.pushQuad2d verts cursorX cursorY contentW height &bg 0u32
+      textScale = 2.0f32
+      tw = Font.measureTextWidth text textScale
+      tx = Float32.add cursorX (Math.maxF32 6.0f32 (Float32.mul (Float32.sub contentW tw) 0.5f32))
+      ty = Float32.add cursorY (Math.maxF32 4.0f32 (Float32.mul (Float32.sub height 14.0f32) 0.5f32))
+      verts = Font.pushText verts tx ty textScale &theme.textColor text
+      nextCtx = UiCtx
+        { input = input
+        , theme = theme
+        , cursorX = cursorX
+        , cursorY = Float32.add (Float32.add cursorY height) spacing
+        , contentW = contentW
+        , spacing = spacing
+        , verts = verts
+        }
+  in (nextCtx, clicked)
+
+progressBar : UiCtx -> &String -> Float32 -> Float32 -> UiCtx
+progressBar (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text ratio height =
+  let r = Math.clampF32 ratio 0.0f32 1.0f32
+      verts = Font.pushText verts cursorX cursorY 1.5f32 &theme.textColor text
+      barY = Float32.add cursorY 14.0f32
+      verts = Types.pushQuad2d verts cursorX barY contentW height &theme.barBg 0u32
+      fillW = Float32.mul contentW r
+      verts = case Float32.gt fillW 0.5f32 of
+        True -> Types.pushQuad2d verts cursorX barY fillW height &theme.accent 0u32
+        False -> verts
+  in UiCtx
+    { input = input
+    , theme = theme
+    , cursorX = cursorX
+    , cursorY = Float32.add (Float32.add barY height) spacing
+    , contentW = contentW
+    , spacing = spacing
+    , verts = verts
+    }
+
+slider : UiCtx -> &String -> Float32 -> Float32 -> Float32 -> Float32 -> (UiCtx, Float32)
+slider (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text val minVal maxVal height =
+  let span = Float32.sub maxVal minVal
+      clamped = Math.clampF32 val minVal maxVal
+      verts = Font.pushText verts cursorX cursorY 1.5f32 &theme.textColor text
+      trackY = Float32.add cursorY 14.0f32
+      rect = Math.Rect { x = cursorX, y = trackY, w = contentW, h = height }
+      hovered = Math.rectContains &rect input.mouseX input.mouseY
+      nextVal = case hovered && (input.mouseDown || input.mouseClicked) && Float32.gt contentW 1.0f32 of
+        False -> clamped
+        True ->
+          let t = Math.clampF32 (Float32.div (Float32.sub input.mouseX cursorX) contentW) 0.0f32 1.0f32
+          in Math.lerpF32 minVal maxVal t
+      ratio = case Float32.le (Float32.abs span) 0.000001f32 of
+        True -> 0.0f32
+        False -> Math.clampF32 (Float32.div (Float32.sub nextVal minVal) span) 0.0f32 1.0f32
+      verts = Types.pushQuad2d verts cursorX trackY contentW height &theme.barBg 0u32
+      fillW = Float32.mul contentW ratio
+      verts = case Float32.gt fillW 0.5f32 of
+        True -> Types.pushQuad2d verts cursorX trackY fillW height &theme.btnActive 0u32
+        False -> verts
+      knobW = 8.0f32
+      knobX = Float32.sub (Float32.add cursorX fillW) (Float32.mul knobW 0.5f32)
+      verts = Types.pushQuad2d verts knobX (Float32.sub trackY 2.0f32) knobW (Float32.add height 4.0f32) &theme.textColor 0u32
+      nextCtx = UiCtx
+        { input = input
+        , theme = theme
+        , cursorX = cursorX
+        , cursorY = Float32.add (Float32.add trackY height) spacing
+        , contentW = contentW
+        , spacing = spacing
+        , verts = verts
+        }
+  in (nextCtx, nextVal)
+
+finish : UiCtx -> Array Types.Vertex
+finish (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) =
+  let _ = input
+      _ = theme
+      _ = cursorX
+      _ = cursorY
+      _ = contentW
+      _ = spacing
+  in verts
+
+test_ui_widgets : Unit -> Bool
+test_ui_widgets () =
+  -- Panel at (10, 10, 200, 180): content starts at x=20, y=46, w=180.
+  -- Label at scale 2.0 takes 14 + 8 = 22 -> button at y=68..96.
+  let inp = UiInput { mouseX = 60.0f32, mouseY = 78.0f32, mouseDown = True, mouseClicked = True }
+      ctx = begin inp (defaultTheme ()) 10.0f32 10.0f32 200.0f32
+      ctx = panel ctx 10.0f32 10.0f32 200.0f32 180.0f32 &"HUD"
+      ctx = label ctx &"SCORE:10" 2.0f32
+      (ctx, clicked1) = button ctx &"BOOST" 28.0f32
+      ctx = progressBar ctx &"HP" 0.75f32 12.0f32
+      (ctx, slVal) = slider ctx &"SPD" 5.0f32 1.0f32 10.0f32 12.0f32
+      verts = finish ctx
+      -- Also test slider drag hit:
+      inp2 = UiInput { mouseX = 110.0f32, mouseY = 175.0f32, mouseDown = True, mouseClicked = False }
+      ctx2 = begin inp2 (defaultTheme ()) 10.0f32 10.0f32 200.0f32
+      ctx2 = panel ctx2 10.0f32 10.0f32 200.0f32 200.0f32 &"HUD"
+      ctx2 = label ctx2 &"SCORE:10" 2.0f32
+      (ctx2, clicked2) = button ctx2 &"BOOST" 28.0f32
+      ctx2 = progressBar ctx2 &"HP" 0.75f32 12.0f32
+      (ctx2, slVal2) = slider ctx2 &"SPD" 5.0f32 0.0f32 10.0f32 12.0f32
+      _ = finish ctx2
+  in clicked1 && not clicked2
+    && Float32.lt (Float32.abs (Float32.sub slVal 5.0f32)) 0.01f32
+    && Float32.gt slVal2 4.5f32 && Float32.lt slVal2 5.5f32
+    && Array.length &verts > 120
+    && (Array.length &verts % 6 == 0)

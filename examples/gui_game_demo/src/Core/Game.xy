@@ -1,0 +1,163 @@
+core module Core.Game exposing
+  ( GameState(..)
+  , initialState
+  , clampCoord
+  , clampHealth
+  , stepMove
+  , collectCoin
+  , applyHazard
+  , scoreBonus
+  , safeScoreBonus
+  , triggerBoost
+  , setSpeed
+  , test_game_rules
+  )
+
+-- Layer 1 formally verified game rules (`no_traps_in_core = true`, proved in `Core/Game.hol`).
+record GameState =
+  { score : Int
+  , health : Int
+  , maxHealth : Int
+  , combo : Int
+  , playerX : Int
+  , playerY : Int
+  , speed : Int
+  , tick : Int
+  } deriving (Eq, Debug)
+
+initialState : Unit -> GameState
+initialState () =
+  GameState
+    { score = 0
+    , health = 100
+    , maxHealth = 100
+    , combo = 1
+    , playerX = 160
+    , playerY = 120
+    , speed = 4
+    , tick = 0
+    }
+
+clampCoord : Int -> Int -> Int -> Int
+clampCoord v lo hi =
+  case hi < lo of
+    True -> lo
+    False ->
+      case
+        | v < lo -> lo
+        | v > hi -> hi
+        | otherwise -> v
+
+clampHealth : Int -> Int -> Int
+clampHealth hp maxHp =
+  case maxHp <= 0 of
+    True -> 0
+    False ->
+      case
+        | hp < 0 -> 0
+        | hp > maxHp -> maxHp
+        | otherwise -> hp
+
+-- Precondition-guarded scoring helper (enforced by HOL `requires` in `Core/Game.hol`).
+scoreBonus : Int -> Int -> Int
+scoreBonus base combo = (base * combo) / 2
+
+-- Precondition-free entry point callable from Layer 2 `format` / Layer 3 `shell`.
+safeScoreBonus : Int -> Int -> Int
+safeScoreBonus base combo =
+  case base >= 0 && base <= 10000 && combo >= 1 && combo <= 16 of
+    True -> scoreBonus base combo
+    False -> 0
+
+stepMove : GameState -> Int -> Int -> GameState
+stepMove (GameState { score, health, maxHealth, combo, playerX, playerY, speed, tick }) dx dy =
+  let spd = clampCoord speed 1 12
+      cx = clampCoord playerX 20 300
+      cy = clampCoord playerY 20 220
+      sdx = clampCoord dx (-1) 1
+      sdy = clampCoord dy (-1) 1
+      nx = clampCoord (cx + sdx * spd) 20 300
+      ny = clampCoord (cy + sdy * spd) 20 220
+      nextTick = case tick >= 0 && tick < 1000000000 of
+        True -> tick + 1
+        False -> 0
+  in GameState
+    { score = score
+    , health = health
+    , maxHealth = maxHealth
+    , combo = combo
+    , playerX = nx
+    , playerY = ny
+    , speed = spd
+    , tick = nextTick
+    }
+
+collectCoin : GameState -> Int -> GameState
+collectCoin (GameState { score, health, maxHealth, combo, playerX, playerY, speed, tick }) basePts =
+  let c = clampCoord combo 1 16
+      bonus = clampCoord (safeScoreBonus basePts c) 0 100000
+      curScore = clampCoord score 0 100000000
+      nextScore = curScore + bonus
+      nextCombo = case c < 16 of
+        True -> c + 1
+        False -> 16
+  in GameState
+    { score = nextScore
+    , health = health
+    , maxHealth = maxHealth
+    , combo = nextCombo
+    , playerX = playerX
+    , playerY = playerY
+    , speed = speed
+    , tick = tick
+    }
+
+applyHazard : GameState -> Int -> GameState
+applyHazard (GameState { score, health, maxHealth, combo, playerX, playerY, speed, tick }) dmg =
+  let _ = combo
+      mHp = clampCoord maxHealth 1 1000
+      cHp = clampHealth health mHp
+      d = clampCoord dmg 0 1000
+      nextHp = clampHealth (cHp - d) mHp
+  in GameState
+    { score = score
+    , health = nextHp
+    , maxHealth = mHp
+    , combo = 1
+    , playerX = playerX
+    , playerY = playerY
+    , speed = speed
+    , tick = tick
+    }
+
+triggerBoost : GameState -> GameState
+triggerBoost st = collectCoin st 50
+
+setSpeed : GameState -> Int -> GameState
+setSpeed (GameState { score, health, maxHealth, combo, playerX, playerY, speed, tick }) newSpd =
+  let _ = speed
+  in GameState
+    { score = score
+    , health = health
+    , maxHealth = maxHealth
+    , combo = combo
+    , playerX = playerX
+    , playerY = playerY
+    , speed = clampCoord newSpd 1 12
+    , tick = tick
+    }
+
+test_game_rules : Unit -> Bool
+test_game_rules () =
+  let st = initialState ()
+      st = stepMove st 1 0
+      st = collectCoin st 20
+      st = triggerBoost st
+      st = applyHazard st 15
+      st = setSpeed st 8
+  in st.playerX == 164
+    && st.score == 60
+    && st.health == 85
+    && st.combo == 1
+    && st.speed == 8
+    && st.tick == 1

@@ -1,0 +1,126 @@
+core module Core.Query exposing
+  ( JsonStats(..)
+  , computeStats
+  , formatStats
+  , queryPath
+  , test_query_stats_and_path
+  )
+
+import Std.Json
+import Std.String
+
+record JsonStats =
+  { nodes : Int
+  , objects : Int
+  , arrays : Int
+  , strings : Int
+  , numbers : Int
+  , bools : Int
+  , nulls : Int
+  } deriving (Eq, Debug)
+
+emptyStats : Unit -> JsonStats
+emptyStats () =
+  JsonStats { nodes = 0, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 0, nulls = 0 }
+
+addStats : JsonStats -> JsonStats -> JsonStats
+addStats a b =
+  JsonStats
+    { nodes = a.nodes + b.nodes
+    , objects = a.objects + b.objects
+    , arrays = a.arrays + b.arrays
+    , strings = a.strings + b.strings
+    , numbers = a.numbers + b.numbers
+    , bools = a.bools + b.bools
+    , nulls = a.nulls + b.nulls
+    }
+
+statsValue : &Json.JsonValue -> Int -> JsonStats
+statsValue v rem decreases rem =
+  case rem <= 0 of
+    True -> emptyStats ()
+    False ->
+      case v of
+        Json.JsonNull -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 0, nulls = 1 }
+        Json.JsonBool _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 1, nulls = 0 }
+        Json.JsonNum _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 1, bools = 0, nulls = 0 }
+        Json.JsonStr _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 1, numbers = 0, bools = 0, nulls = 0 }
+        Json.JsonArr xs ->
+          let base = JsonStats { nodes = 1, objects = 0, arrays = 1, strings = 0, numbers = 0, bools = 0, nulls = 0 }
+          in statsArrLoop xs 0 (Array.length xs) base (rem - 1)
+        Json.JsonObj kvs ->
+          let base = JsonStats { nodes = 1, objects = 1, arrays = 0, strings = 0, numbers = 0, bools = 0, nulls = 0 }
+          in statsObjLoop kvs 0 (Array.length kvs) base (rem - 1)
+
+statsArrLoop : &Array Json.JsonValue -> Int -> Int -> JsonStats -> Int -> JsonStats
+statsArrLoop xs i n acc rem decreases rem =
+  case rem <= 0 || i >= n of
+    True -> acc
+    False ->
+      let sub = statsValue (Array.get xs i) (rem - 1)
+      in statsArrLoop xs (i + 1) n (addStats acc sub) (rem - 1)
+
+statsObjLoop : &Array (String, Json.JsonValue) -> Int -> Int -> JsonStats -> Int -> JsonStats
+statsObjLoop kvs i n acc rem decreases rem =
+  case rem <= 0 || i >= n of
+    True -> acc
+    False ->
+      let (_k, v) = Array.get kvs i
+          sub = statsValue v (rem - 1)
+      in statsObjLoop kvs (i + 1) n (addStats acc sub) (rem - 1)
+
+computeStats : &Json.JsonValue -> JsonStats
+computeStats v = statsValue v 100000
+
+formatStats : &JsonStats -> String
+formatStats st =
+  let parts =
+        [ String.append "nodes=" (String.fromInt st.nodes)
+        , String.append "objects=" (String.fromInt st.objects)
+        , String.append "arrays=" (String.fromInt st.arrays)
+        , String.append "strings=" (String.fromInt st.strings)
+        , String.append "numbers=" (String.fromInt st.numbers)
+        , String.append "bools=" (String.fromInt st.bools)
+        , String.append "nulls=" (String.fromInt st.nulls)
+        ]
+  in String.join &parts &" "
+
+-- Query a dotted object path like `"server.port"` or `"meta.tags"`.
+querySegments : &'a Json.JsonValue -> &Array (StrSlice 'b) -> Int -> Int -> Maybe (&'a Json.JsonValue)
+querySegments cur segs i rem decreases rem =
+  case rem <= 0 of
+    True -> Just cur
+    False ->
+      let key = StrSlice.toString (copy (Array.get segs i))
+      in case Json.getField cur &key of
+        Nothing -> Nothing
+        Just next -> querySegments next segs (i + 1) (rem - 1)
+
+queryPath : &'a Json.JsonValue -> &String -> Maybe (&'a Json.JsonValue)
+queryPath root path =
+  let sv = String.asSlice path
+  in case StrSlice.len sv == 0 of
+    True -> Just root
+    False ->
+      let segs = StrSlice.split sv '.'
+      in querySegments root &segs 0 (Array.length &segs)
+
+test_query_stats_and_path : Unit -> Bool
+test_query_stats_and_path () =
+  let raw = "{\"server\":{\"host\":\"localhost\",\"port\":8080},\"tls\":true,\"tags\":[\"a\",\"b\"]}"
+  in case Json.parse &raw of
+    Err _ -> False
+    Ok doc ->
+      let st = computeStats &doc
+          okSt = st.nodes == 8 && st.objects == 2 && st.arrays == 1
+              && st.strings == 3 && st.numbers == 1 && st.bools == 1 && st.nulls == 0
+          okHost = case queryPath &doc &"server.host" of
+            Just v ->
+              case Json.asStr v of
+                Just s -> s == &"localhost"
+                Nothing -> False
+            Nothing -> False
+          okMiss = case queryPath &doc &"server.missing" of
+            Nothing -> True
+            Just _ -> False
+      in okSt && okHost && okMiss

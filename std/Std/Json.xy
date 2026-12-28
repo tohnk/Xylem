@@ -1,5 +1,6 @@
 core module Std.Json exposing
   ( JsonErr(..)
+  , formatErr
   , JsonValue(..)
   , parse
   , stringify
@@ -20,6 +21,9 @@ data JsonErr
   | TrailingTokens Int
   | DepthLimit Int
   deriving (Eq, Debug)
+
+formatErr : &JsonErr -> String
+formatErr e = JsonErr.debug e
 
 data JsonValue
   = JsonNull

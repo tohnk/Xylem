@@ -1,0 +1,92 @@
+format module Format.Scene exposing
+  ( SceneFrame(..)
+  , buildFrame
+  , synthCoinChime
+  , test_scene_build
+  )
+
+import Std.Math
+import Std.Rand
+import Std.Audio
+import Platform.Types
+import Ui.Widgets
+import Core.Game
+
+record SceneFrame =
+  { verts : Array Types.Vertex
+  , boostClicked : Bool
+  , nextSpeed : Int
+  }
+
+pushGridLoop : Array Types.Vertex -> Int -> Int -> Int -> &Math.Color -> Array Types.Vertex
+pushGridLoop verts colIdx total cellSz col decreases total =
+  case total <= 0 of
+    True -> verts
+    False ->
+      let x = Float32.fromInt (colIdx * cellSz)
+          verts = Types.pushQuad2d verts x 0.0f32 1.0f32 240.0f32 col 0u32
+      in pushGridLoop verts (colIdx + 1) (total - 1) cellSz col
+
+pushStarsLoop : Array Types.Vertex -> Rand.Rng -> Int -> &Math.Color -> Array Types.Vertex
+pushStarsLoop verts rng rem col decreases rem =
+  case rem <= 0 of
+    True -> verts
+    False ->
+      let (rng, sx) = Rand.nextIntRange rng 140 308
+          (rng, sy) = Rand.nextIntRange rng 12 224
+          verts = Types.pushQuad2d verts (Float32.fromInt sx) (Float32.fromInt sy) 4.0f32 4.0f32 col 0u32
+      in pushStarsLoop verts rng (rem - 1) col
+
+-- Build 2D arena geometry + interactive immediate-mode HUD in pure Xylem (zero C/FFI!).
+buildFrame : &Game.GameState -> Widgets.UiInput -> SceneFrame
+buildFrame st uiIn =
+  let gridCol = Math.colorRgba 0.14f32 0.18f32 0.28f32 1.0f32
+      starCol = Math.colorRgba 0.95f32 0.85f32 0.25f32 1.0f32
+      arenaBg = Math.colorRgba 0.09f32 0.12f32 0.20f32 1.0f32
+      playerCol = Math.colorRgba 0.22f32 0.86f32 0.62f32 1.0f32
+      shadowCol = Math.colorRgba 0.03f32 0.05f32 0.09f32 0.75f32
+      verts = Types.pushQuad2d [] 132.0f32 8.0f32 180.0f32 224.0f32 &arenaBg 0u32
+      verts = pushGridLoop verts 5 6 32 &gridCol
+      rng = Rand.seedInt (1337 + st.tick)
+      verts = pushStarsLoop verts rng 6 &starCol
+      px = Float32.fromInt st.playerX
+      py = Float32.fromInt st.playerY
+      verts = Types.pushQuad2d verts (Float32.sub px 8.0f32) (Float32.sub py 6.0f32) 20.0f32 20.0f32 &shadowCol 0u32
+      verts = Types.pushQuad2d verts (Float32.sub px 10.0f32) (Float32.sub py 10.0f32) 20.0f32 20.0f32 &playerCol 0u32
+      -- Build immediate-mode UI panel on the left side: `(8, 8, 116, 224)`
+      ctx = Widgets.begin uiIn (Widgets.defaultTheme ()) 8.0f32 8.0f32 116.0f32
+      ctx = Widgets.panel ctx 8.0f32 8.0f32 116.0f32 224.0f32 &"ARENA"
+      scoreLbl = String.append "PTS:" (String.fromInt st.score)
+      ctx = Widgets.label ctx &scoreLbl 2.0f32
+      hpRatio = case st.maxHealth > 0 of
+        True -> Float32.div (Float32.fromInt st.health) (Float32.fromInt st.maxHealth)
+        False -> 0.0f32
+      ctx = Widgets.progressBar ctx &"HP" hpRatio 10.0f32
+      (ctx, boostClicked) = Widgets.button ctx &"BOOST" 26.0f32
+      (ctx, sliderSpd) = Widgets.slider ctx &"SPD" (Float32.fromInt st.speed) 1.0f32 12.0f32 10.0f32
+      uiVerts = Widgets.finish ctx
+      allVerts = Array.append verts uiVerts
+      nextSpd = case Float32.toInt (Float32.round sliderSpd) of
+        Just n -> n
+        Nothing -> st.speed
+  in SceneFrame { verts = allVerts, boostClicked = boostClicked, nextSpeed = nextSpd }
+
+synthCoinChime : Unit -> Audio.Wave
+synthCoinChime () =
+  let hi = Audio.synthBeepEnvelope 22050 880.0f32 0.06f32 0.35f32
+      lo = Audio.synthBeepEnvelope 22050 660.0f32 0.06f32 0.25f32
+      buf = Array.replicate (Array.length &hi.samples) 0.0f32
+      buf = Audio.mixInto buf &hi.samples 0 1.0f32
+      buf = Audio.mixInto buf &lo.samples 0 0.8f32
+  in Audio.Wave { sampleRate = 22050, channels = 1, samples = buf }
+
+test_scene_build : Unit -> Bool
+test_scene_build () =
+  let st = Game.initialState ()
+      -- Button sits at x=18..114, y=98..124 inside panel `(8, 8, 116, 224)`
+      inp = Widgets.UiInput { mouseX = 60.0f32, mouseY = 108.0f32, mouseDown = True, mouseClicked = True }
+      frame = buildFrame &st inp
+      chime = synthCoinChime ()
+  in frame.boostClicked
+    && Array.length &frame.verts > 200
+    && Array.length &chime.samples > 1000

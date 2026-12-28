@@ -1,0 +1,198 @@
+shell module Main exposing (main)
+
+import Std.Args
+import Std.Math
+import Std.Image
+import Std.Audio
+import Platform.Types
+import Platform.Window
+import Platform.Gfx
+import Platform.Audio as PlatAudio
+import Ui.Widgets
+import Core.Game
+import Format.Scene
+
+writeBytesFile : &String -> &Array Byte -> Result IoError Unit
+writeBytesFile path bytes =
+  let f = try File.openWrite path
+      defer File.close f
+      try File.writeBytes !f bytes
+  in Ok ()
+
+headlessTicksLoop : Game.GameState -> Int -> (Game.GameState, Array Types.Vertex)
+headlessTicksLoop st rem decreases rem =
+  case rem <= 0 of
+    True ->
+      let inp = Widgets.UiInput { mouseX = 0.0f32, mouseY = 0.0f32, mouseDown = False, mouseClicked = False }
+          frame = Scene.buildFrame &st inp
+      in (st, frame.verts)
+    False ->
+      -- Click the "BOOST" button on tick 2 (`x=60, y=108`) to prove interactive HUD -> Core.Game loop!
+      let clickBoost = rem == 4
+          inp = Widgets.UiInput
+            { mouseX = 60.0f32
+            , mouseY = 108.0f32
+            , mouseDown = clickBoost
+            , mouseClicked = clickBoost
+            }
+          st = Game.stepMove st 1 1
+          frame = Scene.buildFrame &st inp
+          st = case frame.boostClicked of
+            True -> Game.triggerBoost st
+            False -> st
+          st = case rem == 2 of
+            True -> Game.applyHazard st 15
+            False -> st
+      in headlessTicksLoop st (rem - 1)
+
+runHeadless : Console -> (Console, Int)
+runHeadless c =
+  let st0 = Game.initialState ()
+      (stFinal, verts) = headlessTicksLoop st0 6
+      bg = Math.colorRgba 0.05f32 0.07f32 0.12f32 1.0f32
+      mvp = Math.mat4Ortho 0.0f32 320.0f32 240.0f32 0.0f32 (-1.0f32) 1.0f32
+  in case Gfx.headlessRender 320 240 &bg &verts &mvp of
+    Err err ->
+      let c = Console.eprint c &(String.append "headless render failed: " (Types.formatError &err))
+      in (c, 1)
+    Ok (img, backend) ->
+      -- Verify rendered frame has non-background player + HUD pixels, encode to QOI, and roundtrip-decode!
+      let (pr, pg, pb, _pa) = Image.getPixel &img stFinal.playerX stFinal.playerY
+          okPlayerPx = Byte.toInt pg > 140 && Byte.toInt pg > Byte.toInt pr && Byte.toInt pb > 80
+          qoiRes = Image.encodeQoi &img
+          chime = Scene.synthCoinChime ()
+          wavRes = Audio.encodeWav &chime
+      in case qoiRes of
+        Err _ -> (Console.eprint c &"qoi encode failed", 1)
+        Ok qoiBytes ->
+          case wavRes of
+            Err _ -> (Console.eprint c &"wav encode failed", 1)
+            Ok wavBytes ->
+              let okQoiRt = case Image.decodeQoi &qoiBytes of
+                    Ok img2 -> img == img2
+                    Err _ -> False
+                  okWavRt = case Audio.decodeWav &wavBytes of
+                    Ok w2 -> w2.sampleRate == chime.sampleRate && Array.length &w2.samples == Array.length &chime.samples
+                    Err _ -> False
+                  _ = writeBytesFile &"out/gui_game_frame.qoi" &qoiBytes
+                  _ = writeBytesFile &"out/gui_game_sfx.wav" &wavBytes
+                  bTag = case backend of
+                    Gfx.MetalGpu -> "metal"
+                    Gfx.CpuFallback -> "cpu"
+              in case okPlayerPx && okQoiRt && okWavRt && stFinal.score == 25 && stFinal.health == 85 of
+                False ->
+                  let c = Console.eprint c &"headless verification failed"
+                  in (c, 1)
+                True ->
+                  let msg = String.append "gui_demo_ok:backend="
+                              (String.append bTag
+                                (String.append ":score="
+                                  (String.append (String.fromInt stFinal.score)
+                                    (String.append ":hp="
+                                      (String.append (String.fromInt stFinal.health)
+                                        (String.append ":verts=" (String.fromInt (Array.length &verts))))))))
+                      c = Console.print c &msg
+                  in (c, 0)
+
+applyEventsLoop :
+  &Array Types.Event -> Int -> Int ->
+  Int -> Int -> Float32 -> Float32 -> Bool -> Bool -> Bool ->
+  (Int, Int, Float32, Float32, Bool, Bool, Bool)
+applyEventsLoop evs i rem dx dy mx my mDown mClick quit decreases rem =
+  case rem <= 0 of
+    True -> (dx, dy, mx, my, mDown, mClick, quit)
+    False ->
+      case Array.get evs i of
+        Types.CloseRequested -> applyEventsLoop evs (i + 1) (rem - 1) dx dy mx my mDown mClick True
+        Types.KeyDown Types.KeyEscape -> applyEventsLoop evs (i + 1) (rem - 1) dx dy mx my mDown mClick True
+        Types.KeyDown Types.KeyArrowLeft -> applyEventsLoop evs (i + 1) (rem - 1) (-1) dy mx my mDown mClick quit
+        Types.KeyDown Types.KeyA -> applyEventsLoop evs (i + 1) (rem - 1) (-1) dy mx my mDown mClick quit
+        Types.KeyDown Types.KeyArrowRight -> applyEventsLoop evs (i + 1) (rem - 1) 1 dy mx my mDown mClick quit
+        Types.KeyDown Types.KeyD -> applyEventsLoop evs (i + 1) (rem - 1) 1 dy mx my mDown mClick quit
+        Types.KeyDown Types.KeyArrowUp -> applyEventsLoop evs (i + 1) (rem - 1) dx (-1) mx my mDown mClick quit
+        Types.KeyDown Types.KeyW -> applyEventsLoop evs (i + 1) (rem - 1) dx (-1) mx my mDown mClick quit
+        Types.KeyDown Types.KeyArrowDown -> applyEventsLoop evs (i + 1) (rem - 1) dx 1 mx my mDown mClick quit
+        Types.KeyDown Types.KeyS -> applyEventsLoop evs (i + 1) (rem - 1) dx 1 mx my mDown mClick quit
+        Types.MouseMove x y -> applyEventsLoop evs (i + 1) (rem - 1) dx dy x y mDown mClick quit
+        Types.MouseDown _ x y -> applyEventsLoop evs (i + 1) (rem - 1) dx dy x y True True quit
+        Types.MouseUp _ x y -> applyEventsLoop evs (i + 1) (rem - 1) dx dy x y False mClick quit
+        _ -> applyEventsLoop evs (i + 1) (rem - 1) dx dy mx my mDown mClick quit
+
+interactiveLoop :
+  &Window.Window -> &PlatAudio.AudioStream -> &Audio.Wave ->
+  Game.GameState -> Float32 -> Float32 -> Bool -> Unit
+partial interactiveLoop win audio chime st mx my mDown =
+  case Window.shouldClose win of
+    True -> ()
+    False ->
+      let tStart = Time.monotonicNs ()
+          evs = Window.pollEvents win
+          (dx, dy, mx, my, mDown, mClick, quit) =
+            applyEventsLoop &evs 0 (Array.length &evs) 0 0 mx my mDown False False
+      in case quit of
+        True -> ()
+        False ->
+          let w = Window.width win
+              h = Window.height win
+              scaleX = case w > 0 of
+                True -> Float32.div 320.0f32 (Float32.fromInt w)
+                False -> 1.0f32
+              scaleY = case h > 0 of
+                True -> Float32.div 240.0f32 (Float32.fromInt h)
+                False -> 1.0f32
+              uiIn = Widgets.UiInput
+                { mouseX = Float32.mul mx scaleX
+                , mouseY = Float32.mul my scaleY
+                , mouseDown = mDown
+                , mouseClicked = mClick
+                }
+              st = Game.stepMove st dx dy
+              frame = Scene.buildFrame &st uiIn
+              st = Game.setSpeed st frame.nextSpeed
+              st = case frame.boostClicked of
+                False -> st
+                True ->
+                  let _ = PlatAudio.push audio &chime.samples
+                  in Game.triggerBoost st
+              bg = Math.colorRgba 0.05f32 0.07f32 0.12f32 1.0f32
+              mvp = Math.mat4Ortho 0.0f32 320.0f32 240.0f32 0.0f32 (-1.0f32) 1.0f32
+              _ = case Gfx.beginFrame win &bg of
+                Err _ -> ()
+                Ok () ->
+                  let _ = Gfx.drawVertices win &frame.verts &mvp 0
+                      _ = Gfx.endFrame win
+                  in ()
+              elapsedMs = (Time.monotonicNs () - tStart) / 1000000
+              () = case elapsedMs < 16 of
+                True -> Time.sleepMs (16 - elapsedMs)
+                False -> ()
+          in interactiveLoop win audio chime st mx my mDown
+
+runInteractive : Console -> (Console, Int)
+runInteractive c =
+  case Window.open &"Xylem Arena (100% Xylem + Metal)" 640 480 of
+    Err err ->
+      let c = Console.eprint c &(String.append "window open failed: " (Types.formatError &err))
+      in (c, 1)
+    Ok win ->
+      let defer Window.close win
+      in case PlatAudio.open 22050 1 of
+        Err err ->
+          let c = Console.eprint c &(String.append "audio open failed: " (Types.formatError &err))
+          in (c, 1)
+        Ok audio ->
+          let defer PlatAudio.close audio
+              chime = Scene.synthCoinChime ()
+              () = interactiveLoop &win &audio &chime (Game.initialState ()) 0.0f32 0.0f32 False
+          in (c, 0)
+
+main : Console -> (Console, Int)
+main c =
+  let headless = case Process.args () of
+        Err _ -> False
+        Ok argv ->
+          let parsed = Args.parse &argv
+          in Args.hasFlag &parsed &"--headless"
+  in case headless of
+    True -> runHeadless c
+    False -> runInteractive c

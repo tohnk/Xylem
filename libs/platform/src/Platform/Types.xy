@@ -1,10 +1,11 @@
-core module Platform.Types exposing
+format module Platform.Types exposing
   ( Vertex(..)
   , vertex2d
   , vertex3d
   , pushQuad2d
   , Event(..)
   , PlatError(..)
+  , formatError
   , KeyCode(..)
   , keyCodeFromMac
   , test_platform_types
@@ -102,6 +103,9 @@ data PlatError
   | AudioOpenFailed Int
   | InvalidHandle
   deriving (Eq, Debug)
+
+formatError : &PlatError -> String
+formatError e = PlatError.debug e
 
 test_platform_types : Unit -> Bool
 test_platform_types () =

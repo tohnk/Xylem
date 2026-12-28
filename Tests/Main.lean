@@ -5957,6 +5957,84 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if blockCRun.exitCode != 0 || (blockCRun.stdout != "block_c_ok:metal\n" && blockCRun.stdout != "block_c_ok:cpu\n") then
     throw <| IO.userError s!"FAIL [block_c_platform_run]: exit={blockCRun.exitCode} stdout=`{blockCRun.stdout}` stderr=`{blockCRun.stderr}`"
 
+  -- Block D end-to-end tests:
+  -- 1. Pure Xylem immediate-mode UI library (`libs/ui`, diamond dep on `libs/platform`, zero C code)
+  let uiTest <- IO.Process.output
+    { cmd := xylemBin.toString
+    , args := #["test", "libs/ui/src/Ui/Font.xy", "libs/ui/src/Ui/Widgets.xy"] }
+  if uiTest.exitCode != 0
+      || !containsSubstr uiTest.stdout "PASS Ui.Font.test_ui_font"
+      || !containsSubstr uiTest.stdout "PASS Ui.Widgets.test_ui_widgets" then
+    throw <| IO.userError s!"FAIL [block_d_ui_test]: exit={uiTest.exitCode} stdout=`{uiTest.stdout}` stderr=`{uiTest.stderr}`"
+
+  -- 2. Demo 1: Standalone pure Xylem CLI utility (`examples/json_cli`)
+  let jsonCliUnit <- IO.Process.output
+    { cmd := xylemBin.toString
+    , args := #["test", "examples/json_cli/src/Core/Query.xy"] }
+  if jsonCliUnit.exitCode != 0 || !containsSubstr jsonCliUnit.stdout "PASS Core.Query.test_query_stats_and_path" then
+    throw <| IO.userError s!"FAIL [block_d_json_cli_test]: exit={jsonCliUnit.exitCode} stdout=`{jsonCliUnit.stdout}` stderr=`{jsonCliUnit.stderr}`"
+  let jsonCliBin : System.FilePath := "out/test_json_cli_bin"
+  let jsonCliBuild <- IO.Process.output
+    { cmd := xylemBin.toString
+    , args := #["build", "examples/json_cli/src/Main.xy", "-o", jsonCliBin.toString] }
+  if jsonCliBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [block_d_json_cli_build]: exit={jsonCliBuild.exitCode}\nstderr: {jsonCliBuild.stderr}"
+  let jsonDir : System.FilePath := "out/test_json_cli_fixtures"
+  IO.FS.createDirAll jsonDir
+  IO.FS.writeFile (jsonDir / "good.json") "{\"server\":{\"host\":\"xylem.dev\",\"port\":443},\"features\":[\"core\",\"metal\"],\"ok\":true}\n"
+  IO.FS.writeFile (jsonDir / "broken.json") "{bad json\n"
+  let jcStats <- IO.Process.output
+    { cmd := jsonCliBin.toString, args := #["stats", (jsonDir / "good.json").toString], env := leakEnv }
+  if jcStats.exitCode != 0 || jcStats.stdout != "nodes=8 objects=2 arrays=1 strings=3 numbers=1 bools=1 nulls=0\n" then
+    throw <| IO.userError s!"FAIL [block_d_json_cli_stats]: exit={jcStats.exitCode} stdout=`{jcStats.stdout}` stderr=`{jcStats.stderr}`"
+  let jcQueryEq <- IO.Process.output
+    { cmd := jsonCliBin.toString, args := #["query", (jsonDir / "good.json").toString, "--key=server.host"], env := leakEnv }
+  if jcQueryEq.exitCode != 0 || jcQueryEq.stdout != "\"xylem.dev\"\n" then
+    throw <| IO.userError s!"FAIL [block_d_json_cli_query_eq]: exit={jcQueryEq.exitCode} stdout=`{jcQueryEq.stdout}` stderr=`{jcQueryEq.stderr}`"
+  let jcQuerySp <- IO.Process.output
+    { cmd := jsonCliBin.toString, args := #["query", (jsonDir / "good.json").toString, "--key", "server.port"], env := leakEnv }
+  if jcQuerySp.exitCode != 0 || jcQuerySp.stdout != "443.000000\n" then
+    throw <| IO.userError s!"FAIL [block_d_json_cli_query_sp]: exit={jcQuerySp.exitCode} stdout=`{jcQuerySp.stdout}` stderr=`{jcQuerySp.stderr}`"
+  let jcMissing <- IO.Process.output
+    { cmd := jsonCliBin.toString, args := #["query", (jsonDir / "good.json").toString, "--key=server.nope"], env := leakEnv }
+  if jcMissing.exitCode != 1 || !containsSubstr jcMissing.stderr "key not found: server.nope" then
+    throw <| IO.userError s!"FAIL [block_d_json_cli_missing]: exit={jcMissing.exitCode} stdout=`{jcMissing.stdout}` stderr=`{jcMissing.stderr}`"
+  let jcScan <- IO.Process.output
+    { cmd := jsonCliBin.toString, args := #["scan", jsonDir.toString], env := leakEnv }
+  if jcScan.exitCode != 1 || jcScan.stdout != "valid=1 invalid=1\n" then
+    throw <| IO.userError s!"FAIL [block_d_json_cli_scan]: exit={jcScan.exitCode} stdout=`{jcScan.stdout}` stderr=`{jcScan.stderr}`"
+  let jcUsage <- IO.Process.output { cmd := jsonCliBin.toString, args := #[], env := leakEnv }
+  if jcUsage.exitCode != 2 || !containsSubstr jcUsage.stderr "usage: json_cli" then
+    throw <| IO.userError s!"FAIL [block_d_json_cli_usage]: exit={jcUsage.exitCode} stderr=`{jcUsage.stderr}`"
+
+  -- 3. Demo 2: 100% Pure Xylem verified GUI + Game app (`examples/gui_game_demo`, zero per-app C/FFI!)
+  let guiVerify <- IO.Process.output
+    { cmd := xylemBin.toString
+    , args := #["verify", "examples/gui_game_demo/src/Main.xy"] }
+  if guiVerify.exitCode != 0 || !containsSubstr guiVerify.stdout "verified: Core.Game (core, 11/11 obligations, 15 theorem(s))" then
+    throw <| IO.userError s!"FAIL [block_d_gui_verify]: exit={guiVerify.exitCode} stdout=`{guiVerify.stdout}` stderr=`{guiVerify.stderr}`"
+  let guiUnit <- IO.Process.output
+    { cmd := xylemBin.toString
+    , args := #["test", "examples/gui_game_demo/src/Core/Game.xy", "examples/gui_game_demo/src/Format/Scene.xy"] }
+  if guiUnit.exitCode != 0
+      || !containsSubstr guiUnit.stdout "PASS Core.Game.test_game_rules"
+      || !containsSubstr guiUnit.stdout "PASS Format.Scene.test_scene_build" then
+    throw <| IO.userError s!"FAIL [block_d_gui_test]: exit={guiUnit.exitCode} stdout=`{guiUnit.stdout}` stderr=`{guiUnit.stderr}`"
+  let guiBin : System.FilePath := "out/test_gui_game_demo_bin"
+  let guiBuild <- IO.Process.output
+    { cmd := xylemBin.toString
+    , args := #["build", "examples/gui_game_demo/src/Main.xy", "-o", guiBin.toString] }
+  if guiBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [block_d_gui_build]: exit={guiBuild.exitCode}\nstderr: {guiBuild.stderr}"
+  let guiRun <- IO.Process.output
+    { cmd := guiBin.toString, args := #["--headless"], env := leakEnv }
+  if guiRun.exitCode != 0
+      || (!containsSubstr guiRun.stdout "gui_demo_ok:backend=metal:score=25:hp=85:verts="
+          && !containsSubstr guiRun.stdout "gui_demo_ok:backend=cpu:score=25:hp=85:verts=") then
+    throw <| IO.userError s!"FAIL [block_d_gui_headless_run]: exit={guiRun.exitCode} stdout=`{guiRun.stdout}` stderr=`{guiRun.stderr}`"
+  if !(<- System.FilePath.pathExists "out/gui_game_frame.qoi") || !(<- System.FilePath.pathExists "out/gui_game_sfx.wav") then
+    throw <| IO.userError "FAIL [block_d_gui_outputs]: expected out/gui_game_frame.qoi and out/gui_game_sfx.wav"
+
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
   match verifyModulesWithProof [(s!"{name}.xy", xySrc)] s!"{name}.hol" holSrc with

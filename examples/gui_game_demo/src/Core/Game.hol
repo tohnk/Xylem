@@ -1,0 +1,32 @@
+proof Core.Game
+
+requires scoreBonus (base : Int) (combo : Int) : base >= 0 /\ base <= 10000 /\ combo >= 1 /\ combo <= 16
+
+discharge_all by simp [clampCoord, clampHealth]
+
+theorem clampHealth_nonneg : forall (hp : Int). forall (maxHp : Int). clampHealth hp maxHp >= 0
+proof
+  fix hp : Int
+  fix maxHp : Int
+  unfold clampHealth
+  by arith
+qed
+
+theorem safeScoreBonus_zero_combo : forall (b : Int). safeScoreBonus b 0 = 0
+proof
+  fix b : Int
+  unfold safeScoreBonus
+  by arith
+qed
+
+theorem clampCoord_bounded : forall (v : Int). forall (lo : Int). forall (hi : Int). lo <= hi -> (lo <= clampCoord v lo hi /\ clampCoord v lo hi <= hi)
+proof
+  fix v : Int
+  fix lo : Int
+  fix hi : Int
+  assume h : lo <= hi
+  unfold clampCoord
+  by arith
+qed
+
+theorem safeScoreBonus_exact : safeScoreBonus 50 2 = 50 by simp [safeScoreBonus, scoreBonus]

@@ -3,6 +3,7 @@ import Xylem.Core.Manifest
 import Xylem.Pure.Diag
 import Xylem.Pure.LlvmEmit
 import Xylem.Shell.Toolchain
+import Xylem.Shell.Hammer
 
 namespace Xylem.Shell
 
@@ -301,26 +302,32 @@ private structure ParsedArgs where
   outPath? : Option String
   proofPath? : Option String
   filter? : Option String := none
+  timeoutSec? : Option Nat := none
 
 private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
   let rec goAll (accXy : List String) (accC : List System.FilePath) (outP : Option String)
-      (proofP : Option String) (filtP : Option String) : List String -> Except String ParsedArgs
-    | [] => .ok { xyFiles := accXy, cShims := accC, outPath? := outP, proofPath? := proofP, filter? := filtP }
-    | "-o" :: p :: tail => goAll accXy accC (some p) proofP filtP tail
+      (proofP : Option String) (filtP : Option String) (toP : Option Nat) : List String -> Except String ParsedArgs
+    | [] => .ok { xyFiles := accXy, cShims := accC, outPath? := outP, proofPath? := proofP, filter? := filtP, timeoutSec? := toP }
+    | "-o" :: p :: tail => goAll accXy accC (some p) proofP filtP toP tail
     | "-o" :: [] => .error "missing argument after `-o`"
-    | "--c-shim" :: p :: tail => goAll accXy (accC ++ [(p : System.FilePath)]) outP proofP filtP tail
+    | "--c-shim" :: p :: tail => goAll accXy (accC ++ [(p : System.FilePath)]) outP proofP filtP toP tail
     | "--c-shim" :: [] => .error "missing argument after `--c-shim`"
-    | "--proof" :: p :: tail => goAll accXy accC outP (some p) filtP tail
+    | "--proof" :: p :: tail => goAll accXy accC outP (some p) filtP toP tail
     | "--proof" :: [] => .error "missing argument after `--proof`"
-    | "--filter" :: p :: tail => goAll accXy accC outP proofP (some p) tail
+    | "--filter" :: p :: tail => goAll accXy accC outP proofP (some p) toP tail
     | "--filter" :: [] => .error "missing argument after `--filter`"
+    | "--timeout" :: nStr :: tail =>
+      match nStr.toNat? with
+      | some n => if n > 0 then goAll accXy accC outP proofP filtP (some n) tail else .error "`--timeout` must be a positive integer"
+      | none => .error s!"invalid `--timeout` value `{nStr}`"
+    | "--timeout" :: [] => .error "missing argument after `--timeout`"
     | item :: tail =>
       if item.startsWith "-" then .error s!"unknown flag `{item}`"
-      else goAll (accXy ++ [item]) accC outP proofP filtP tail
-  goAll [] [] none none none rest
+      else goAll (accXy ++ [item]) accC outP proofP filtP toP tail
+  goAll [] [] none none none none rest
 
 private def validateFlags (cmd : String) (allowOut allowCShim allowProof allowFilter : Bool)
-    (p : ParsedArgs) : Except String ParsedArgs := do
+    (p : ParsedArgs) (allowTimeout : Bool := false) : Except String ParsedArgs := do
   if !allowOut && p.outPath?.isSome then
     throw s!"flag `-o` is not supported by `{cmd}`"
   if !allowCShim && !p.cShims.isEmpty then
@@ -329,6 +336,8 @@ private def validateFlags (cmd : String) (allowOut allowCShim allowProof allowFi
     throw s!"flag `--proof` is not supported by `{cmd}`"
   if !allowFilter && p.filter?.isSome then
     throw s!"flag `--filter` is not supported by `{cmd}`"
+  if !allowTimeout && p.timeoutSec?.isSome then
+    throw s!"flag `--timeout` is not supported by `{cmd}`"
   .ok p
 
 private def runExportHol (filePaths : List String) : IO UInt32 := do
@@ -376,6 +385,57 @@ private def runVerify (parsed : ParsedArgs) : IO UInt32 := do
         for rep in reps do
           IO.println s!"verified: {rep.moduleName} ({rep.layer.name}, {rep.obligationsProved}/{rep.obligationsTotal} obligations, {rep.theoremsProved.length} theorem(s))"
         return 0
+
+private def runHammer (parsed : ParsedArgs) : IO UInt32 := do
+  match <- loadSourceFiles parsed.xyFiles with
+  | .error msg =>
+    IO.eprintln msg
+    return 1
+  | .ok (sources, projCfg) =>
+    let noTrapsInCore := projCfg.noTrapsInCore
+    let timeoutSec := parsed.timeoutSec?.getD 3
+    let proofs <-
+      match parsed.proofPath? with
+      | some proofPath =>
+        if !(<- System.FilePath.pathExists proofPath) then
+          IO.eprintln s!"error: proof file not found: {proofPath}"
+          return 1
+        let proofSrc <- IO.FS.readFile proofPath
+        let firstXy := (sources.head?.map Prod.fst).getD ""
+        pure [(firstXy, proofPath, proofSrc)]
+      | none => discoverSiblingProofs sources
+    match collectProjectHammerTargets sources proofs noTrapsInCore parsed.xyFiles with
+    | .error msg =>
+      IO.eprintln msg
+      return 1
+    | .ok targets =>
+      if targets.isEmpty then
+        IO.println "hammer: no `by hammer` goals or undischarged obligations found"
+        return 0
+      let solvers <- discoverHammerSolvers
+      let solverNames :=
+        if solvers.isEmpty then "none (offline kernel only)"
+        else String.intercalate ", " (solvers.map (·.name))
+      IO.println s!"hammer: {targets.length} target(s), solvers: [{solverNames}], timeout: {timeoutSec}s"
+      let mut allProved := true
+      for target in targets do
+        match <- hammerTarget target solvers timeoutSec with
+        | .proved solver tac _ =>
+          IO.println s!"[{solver}] {target.file}:{target.line} ({target.name}): Try this: by {tac}"
+        | .counterexample solver binds rawModel =>
+          allProved := false
+          let bindStr :=
+            if binds.isEmpty then rawModel
+            else String.intercalate ", " (binds.map fun (k, v) => s!"{k} = {v}")
+          IO.eprintln s!"[{solver}] {target.file}:{target.line} ({target.name}): Counterexample found (goal is FALSE): {bindStr}"
+        | .unreconstructed solver usedDefs usedThms reason =>
+          allProved := false
+          let prems := usedDefs ++ usedThms
+          IO.eprintln s!"[{solver}] {target.file}:{target.line} ({target.name}): solver reported unsat (premises: {prems}), NOT certified by HolKernel: {reason}"
+        | .failed reason =>
+          allProved := false
+          IO.eprintln s!"[hammer] {target.file}:{target.line} ({target.name}): {reason}"
+      return if allProved then 0 else 1
 
 private def runCheck (filePaths : List String) : IO UInt32 := do
   match <- loadAndCompileFiles filePaths with
@@ -723,6 +783,10 @@ def main (args : List String) : IO UInt32 := do
     match parseCliFlags rest >>= validateFlags "verify" false false true false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => runVerify p
+  | "hammer" :: rest =>
+    match parseCliFlags rest >>= fun p => validateFlags "hammer" false false true false p true with
+    | .error err => IO.eprintln s!"error: {err}"; return 1
+    | .ok p => runHammer p
   | "export-hol" :: rest =>
     match parseCliFlags rest >>= validateFlags "export-hol" false false false false with
     | .error err => IO.eprintln s!"error: {err}"; return 1

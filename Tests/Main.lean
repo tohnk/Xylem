@@ -6,7 +6,10 @@ import Xylem.Core.Compile
 import Xylem.Pure.Diag
 import Xylem.Pure.LlvmSmoke
 import Xylem.Pure.LlvmEmit
+import Xylem.Pure.SmtExport
+import Xylem.Pure.TptpExport
 import Xylem.Shell.Toolchain
+import Xylem.Shell.Hammer
 
 open Xylem.Core
 open Xylem.Pure
@@ -7525,15 +7528,269 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "theorem bogus : sumPt (bumpX (Pt 1 9) 5) = 15 by simp [sumPt, bumpX]\n")
     "failed"
 
+private def testProofKernelAndHammerSuite : IO Unit := do
+  -- 1. Primitive kernel rules: `disjElim`, `existsElim`, `funExt`, `propExt`, `typeInst`, `intInduction`,
+  --    `ctorDistinct`, `ctorInjective` — positive AND adversarial negative checks!
+  let xVar := HolTerm.var "x" .int
+  let yVar := HolTerm.var "y" .int
+  let aVar := HolTerm.var "a" (.tvar "a")
+  -- 1a. `Thm.typeInst`: prove `forall (x : a). x = x` and instantiate `a := Int`
+  let polyIdOk :=
+    match Thm.refl aVar >>= Thm.forallIntro "a" (.tvar "a") >>= Thm.typeInst [("a", .int)] with
+    | .ok th => th.hyps.isEmpty && alphaEq 256 th.concl (.forall "a" .int (.eq (.var "a" .int) (.var "a" .int)))
+    | .error _ => false
+  expect "kernel_typeInst_poly_refl" polyIdOk
+  expect "kernel_typeInst_rejects_dup"
+    (match Thm.typeInst [("a", .int), ("a", .bool)] Thm.truthIntro with | .error _ => true | .ok _ => false)
+
+  -- 1b. `Thm.funExt` (positive + negative)
+  let fFn := HolTerm.var "f" (.arrow .int .int)
+  let gFn := HolTerm.var "g" (.arrow .int .int)
+  let extPrem := HolTerm.forall "x" .int (.eq (.app fFn xVar) (.app gFn xVar))
+  let funExtOk :=
+    match Thm.assume extPrem >>= Thm.funExt with
+    | .ok th => alphaEq 256 th.concl (.eq fFn gFn)
+    | .error _ => false
+  expect "kernel_funExt_positive" funExtOk
+  let badFunExtPrem :=
+    HolTerm.forall "x" .int
+      (.eq (.app (.app (.var "h" (.arrow .int (.arrow .int .int))) xVar) xVar)
+           (.app (.app (.var "k" (.arrow .int (.arrow .int .int))) xVar) xVar))
+  expect "kernel_funExt_rejects_free_var_in_fn"
+    (match Thm.assume badFunExtPrem >>= Thm.funExt with | .error _ => true | .ok _ => false)
+
+  -- 1c. `Thm.propExt` (positive + negative)
+  let pBool := HolTerm.var "P" .bool
+  let qBool := HolTerm.var "Q" .bool
+  let propExtOk :=
+    match Thm.assume (.imp pBool qBool), Thm.assume (.imp qBool pBool) with
+    | .ok th1, .ok th2 =>
+      match Thm.propExt th1 th2 with
+      | .ok thEq => alphaEq 256 thEq.concl (.eq pBool qBool)
+      | .error _ => false
+    | _, _ => false
+  expect "kernel_propExt_positive" propExtOk
+  expect "kernel_propExt_rejects_mismatch"
+    (match Thm.assume (.imp pBool qBool), Thm.assume (.imp pBool qBool) with
+     | .ok th1, .ok th2 =>
+       match Thm.propExt th1 th2 with | .error _ => true | .ok _ => false
+     | _, _ => false)
+
+  -- 1d. `Thm.existsElim` rejects eigenvariable escape into conclusion
+  let exZero := HolTerm.exists "x" .int (.eq xVar (.intLit 0))
+  expect "kernel_existsElim_rejects_escape"
+    (match Thm.assume exZero, Thm.assume (.eq yVar (.intLit 0)) with
+     | .ok thEx, .ok thBody =>
+       match Thm.existsElim "y" .int thEx thBody with | .error _ => true | .ok _ => false
+     | _, _ => false)
+
+  -- 1e. `Thm.ctorDistinct` + `Thm.ctorInjective`
+  let shapeThy : HolTheory :=
+    { adts :=
+        [ { name := "Shape", typeParams := []
+          , ctors := [{ name := "Circle", fieldTys := [.int] }, { name := "Rect", fieldTys := [.int, .int] }] } ]
+    , defs := [] }
+  let c1 := HolTerm.ctorApp "Shape" "Circle" [xVar] (.adt "Shape" [])
+  let c2 := HolTerm.ctorApp "Shape" "Circle" [yVar] (.adt "Shape" [])
+  let r1 := HolTerm.ctorApp "Shape" "Rect" [xVar, yVar] (.adt "Shape" [])
+  expect "kernel_ctorDistinct_positive"
+    (match Thm.ctorDistinct shapeThy c1 r1 with
+     | .ok th => th.hyps.isEmpty && alphaEq 256 th.concl (.not (.eq c1 r1))
+     | .error _ => false)
+  expect "kernel_ctorDistinct_rejects_same"
+    (match Thm.ctorDistinct shapeThy c1 c2 with | .error _ => true | .ok _ => false)
+  expect "kernel_ctorInjective_positive"
+    (match Thm.assume (.eq c1 c2) >>= fun th => Thm.ctorInjective shapeThy th 0 with
+     | .ok th => alphaEq 256 th.concl (.eq xVar yVar)
+     | .error _ => false)
+  expect "kernel_ctorInjective_rejects_oob"
+    (match Thm.assume (.eq c1 c2) >>= fun th => Thm.ctorInjective shapeThy th 1 with
+     | .error _ => true | .ok _ => false)
+
+  -- 2. End-to-end Isar proofs exercising EVERY new rule, step, tactic, and core `Array` axiom!
+  let richXy :=
+    "core module RichProofs exposing (Color(..), Pair(..), double, quad, addOne, sumDown)\n\n" ++
+    "data Color = Red | Blue\n" ++
+    "data Pair = Pair Int Int\n\n" ++
+    "double : Int -> Int\n" ++
+    "double x = x + x\n\n" ++
+    "quad : Int -> Int\n" ++
+    "quad x = double (double x)\n\n" ++
+    "addOne : Int -> Int\n" ++
+    "addOne x = x + 1\n\n" ++
+    "sumDown : Int -> Int\n" ++
+    "sumDown n decreases n =\n" ++
+    "  case n <= 0 of\n" ++
+    "    True -> 0\n" ++
+    "    False -> n + sumDown (n - 1)\n"
+
+  let richHol :=
+    "proof RichProofs\n" ++
+    "requires sumDown (n : Int) : 0 <= n\n" ++
+    "discharge_all by arith\n\n" ++
+    -- 2a. `simp [lemma]` using a previously proved theorem + `rewrite` step/tactic
+    "theorem double_spec : forall (x : Int). double x = 2 * x by simp [double]\n" ++
+    "theorem quad_via_lemma : forall (x : Int). quad x = 4 * x by simp [quad, double_spec]\n" ++
+    "theorem quad_via_rewrite : forall (x : Int). quad x = 4 * x\n" ++
+    "proof\n" ++
+    "  fix x : Int\n" ++
+    "  unfold quad\n" ++
+    "  rewrite [double_spec]\n" ++
+    "  by arith\n" ++
+    "qed\n\n" ++
+    -- 2b. `cases_or` (`Thm.disjElim`) + `obtain` (`Thm.existsElim`) + `blast`
+    "theorem disj_comm_isar : forall (p : Bool) (q : Bool). (p \\/ q) -> (q \\/ p)\n" ++
+    "proof\n" ++
+    "  fix p : Bool\n" ++
+    "  fix q : Bool\n" ++
+    "  assume h : p \\/ q\n" ++
+    "  cases_or h\n" ++
+    "    case Left hp =>\n" ++
+    "      by blast\n" ++
+    "    case Right hq =>\n" ++
+    "      by blast\n" ++
+    "qed\n\n" ++
+    "theorem exists_weaken_isar : (exists (x : Int). x > 5) -> (exists (y : Int). y > 0)\n" ++
+    "proof\n" ++
+    "  assume hex : exists (x : Int). x > 5\n" ++
+    "  obtain (w : Int) where hw : w > 5 from hex\n" ++
+    "  by blast\n" ++
+    "qed\n\n" ++
+    "theorem blast_classical_lem : forall (p : Bool). p \\/ ~p by blast\n" ++
+    "theorem blast_exists_auto : (exists (x : Int). x = 42) -> (exists (y : Int). y > 0) by blast\n\n" ++
+    -- 2c. `ctorDistinct` & `ctorInjective` via `by grind`
+    "theorem ctor_distinct_grind : Red = Blue -> False by grind\n" ++
+    "theorem ctor_inj_grind : forall (a : Int) (b : Int) (c : Int) (d : Int). Pair a b = Pair c d -> a = c /\\ b = d by grind\n\n" ++
+    -- 2d. `induct_int` (strong integer induction) proving `sumDown n >= 0` for all `n >= 0`!
+    "theorem sumDown_nonneg : forall (n : Int). 0 <= n -> sumDown n >= 0\n" ++
+    "proof\n" ++
+    "  induct_int n >= 0 with ih =>\n" ++
+    "    cases n <= 0\n" ++
+    "      case True =>\n" ++
+    "        by grind [sumDown]\n" ++
+    "      case False =>\n" ++
+    "        have hprev : sumDown (n - 1) >= 0 by grind\n" ++
+    "        by grind [sumDown]\n" ++
+    "qed\n\n" ++
+    -- 2e. Core `Array` axioms proved cleanly by `by grind`!
+    "theorem arr_len_set : forall (a : Array Int) (i : Int) (v : Int). 0 <= i /\\ i < Array.length a -> Array.length (Array.set a i v) = Array.length a by grind\n" ++
+    "theorem arr_get_set_same : forall (a : Array Int) (i : Int) (v : Int). 0 <= i /\\ i < Array.length a -> Array.get (Array.set a i v) i = v by grind\n" ++
+    "theorem arr_get_set_other : forall (a : Array Int) (i : Int) (j : Int) (v : Int). 0 <= i /\\ i < Array.length a /\\ 0 <= j /\\ j < Array.length a /\\ j != i -> Array.get (Array.set a i v) j = Array.get a j by grind\n" ++
+    "theorem arr_push_laws : forall (a : Array Int) (v : Int). Array.length (Array.push a v) = Array.length a + 1 /\\ Array.get (Array.push a v) (Array.length a) = v by grind\n" ++
+    "theorem arr_replicate_laws : forall (n : Int) (j : Int) (v : Int). 0 <= n /\\ 0 <= j /\\ j < n -> Array.length (Array.replicate n v) = n /\\ Array.get (Array.replicate n v) j = v by grind\n" ++
+    "theorem arr_swap_involution : forall (a : Array Int) (i : Int) (j : Int) (k : Int). 0 <= i /\\ i < Array.length a /\\ 0 <= j /\\ j < Array.length a /\\ 0 <= k /\\ k < Array.length a -> Array.get (Array.swap (Array.swap a i j) i j) k = Array.get a k by grind\n"
+
+  match verifyModulesWithProof [("RichProofs.xy", richXy)] "RichProofs.hol" richHol false with
+  | .ok rep =>
+    expect "rich_proofs_16_theorems_ok" (rep.theoremsProved.length >= 16)
+  | .error msg =>
+    throw <| IO.userError s!"FAIL rich_proofs_end_to_end: {msg}"
+
+  -- 2f. Negative Isar checks: out-of-bounds array axiom, `by hammer` placeholder, false `induct_int` MUST fail!
+  let oobArrHol :=
+    "proof RichProofs\n" ++
+    "theorem oob_set : forall (a : Array Int) (i : Int) (v : Int). Array.get (Array.set a i v) i = v by grind\n"
+  expect "reject_oob_array_get_set_without_bounds"
+    (match verifyModulesWithProof [("RichProofs.xy", richXy)] "RichProofs.hol" oobArrHol false with
+     | .error _ => true | .ok _ => false)
+
+  let unreplacedHammerHol :=
+    "proof RichProofs\n" ++
+    "theorem placeholder : forall (x : Int). double x = 2 * x by hammer\n"
+  expect "reject_by_hammer_in_xylem_verify"
+    (match verifyModulesWithProof [("RichProofs.xy", richXy)] "RichProofs.hol" unreplacedHammerHol false with
+     | .error msg => containsSubstr msg "by hammer"
+     | .ok _ => false)
+
+  -- 3. Layer 2 Pure SmtExport, TptpExport, and MePo premise selector tests
+  let hammerHol :=
+    "proof RichProofs\n" ++
+    "theorem double_spec : forall (x : Int). double x = 2 * x by simp [double]\n" ++
+    "theorem quad_hammer : forall (x : Int). quad x = 4 * x by hammer\n" ++
+    "theorem false_hammer : forall (x : Int). x > 0 -> x > 10 by hammer\n"
+  let targets <-
+    match collectProjectHammerTargets [("RichProofs.xy", richXy)]
+        [("RichProofs.xy", "RichProofs.hol", hammerHol)] false ["RichProofs.xy"] with
+    | .ok ts => pure ts
+    | .error msg => throw <| IO.userError s!"FAIL collectProjectHammerTargets: {msg}"
+  let (quadTarget, falseTarget) <-
+    match targets with
+    | [t1, t2] => pure (t1, t2)
+    | _ => throw <| IO.userError s!"FAIL hammer_targets_extracted_2: got {targets.length} target(s)"
+
+  let smtQ := encodeGoalToSmtLib2 quadTarget.theory quadTarget.provedThms quadTarget.hyps quadTarget.goal false
+  expect "smt_export_contains_named_defs" (containsSubstr smtQ.script ":named def_")
+  expect "smt_export_selects_quad" (smtQ.selectedDefs.contains "quad")
+  expect "smt_export_selects_double" (smtQ.selectedDefs.contains "double")
+  let parsedCore := parseSmtOutput smtQ.premiseMap "unsat\n(def_0 __goal_neg)\n"
+  expect "smt_parse_unsat_core"
+    (match parsedCore with | .unsat ds _ => !ds.isEmpty | _ => false)
+
+  let tptpQ := encodeGoalToTptp quadTarget.theory quadTarget.provedThms quadTarget.hyps quadTarget.goal
+  expect "tptp_export_contains_conjecture" (containsSubstr tptpQ.script "conjecture,")
+  let parsedTptp := parseTptpOutput tptpQ.premiseMap "% SZS status Theorem for query\nfile('q.p', def_0)\n"
+  expect "tptp_parse_szs_theorem"
+    (match parsedTptp with | .unsat ds _ => !ds.isEmpty | _ => false)
+
+  -- 4. ADVERSARIAL ZERO-TCB LYING-SOLVER TESTS:
+  -- Even if an external solver lies and claims `unsat` with arbitrary premises on FALSE goals,
+  -- `reconstructFromPremiseNames` MUST ALWAYS reject because `HolKernel` refuses to mint a false `Thm`!
+  let lyingTargetZeroEqOne : HammerTarget :=
+    { name := "lying_0_eq_1", kind := "theorem", file := "<adv>", line := 1
+    , theory := quadTarget.theory, hyps := [], provedThms := quadTarget.provedThms
+    , goal := HolTerm.eq (.intLit 0) (.intLit 1) }
+  expect "adversarial_lying_solver_rejected_0_eq_1"
+    (match reconstructFromPremiseNames lyingTargetZeroEqOne ["double", "quad", "addOne"] ["double_spec"] with
+     | .error _ => true | .ok _ => false)
+  expect "adversarial_lying_solver_rejected_false_ineq"
+    (match reconstructFromPremiseNames falseTarget ["double", "quad", "__fake_axiom"] ["double_spec", "__bogus_thm"] with
+     | .error _ => true | .ok _ => false)
+  let lyingDouble3x : HammerTarget :=
+    { name := "lying_double_3x", kind := "theorem", file := "<adv>", line := 1
+    , theory := quadTarget.theory, hyps := [], provedThms := quadTarget.provedThms
+    , goal := HolTerm.forall "x" .int (.eq (.app (.const "double" (.arrow .int .int)) xVar) (.mul (.intLit 3) xVar)) }
+  expect "adversarial_lying_solver_rejected_double_3x"
+    (match reconstructFromPremiseNames lyingDouble3x ["double", "quad"] ["double_spec"] with
+     | .error _ => true | .ok _ => false)
+
+  -- 5. LIVE MULTI-SOLVER SLEDGEHAMMER TEST (uses installed `z3` / `cvc5` on host!)
+  let solvers <- discoverHammerSolvers
+  expect "hammer_discovers_local_solvers" (!solvers.isEmpty)
+  let quadRes <- hammerTarget quadTarget solvers 5 "out/test_hammer"
+  match quadRes with
+  | .proved solverName tacStr th =>
+    expect "live_hammer_quad_certified_thm"
+      (th.hyps.isEmpty && alphaEq 1024 th.concl quadTarget.goal && !solverName.isEmpty)
+    -- Re-verify the synthesized offline tactic string through `verifyModulesWithProof`!
+    let offlineHol :=
+      "proof RichProofs\n" ++
+      "discharge_all by arith\n" ++
+      "theorem double_spec : forall (x : Int). double x = 2 * x by simp [double]\n" ++
+      s!"theorem quad_hammer : forall (x : Int). quad x = 4 * x by {tacStr}\n"
+    match verifyModulesWithProof [("RichProofs.xy", richXy)] "RichProofs.hol" offlineHol false with
+    | .ok _ => pure ()
+    | .error err =>
+      throw <| IO.userError s!"FAIL live_hammer_synthesized_tactic `{tacStr}` failed offline verify: {err}"
+  | other =>
+    throw <| IO.userError s!"FAIL live_hammer_quad expected .proved, got {repr other}"
+
+  let falseRes <- hammerTarget falseTarget solvers 5 "out/test_hammer"
+  match falseRes with
+  | .counterexample _ binds _ =>
+    expect "live_hammer_counterexample_has_x_binding" (binds.any (fun (k, _) => k == "x"))
+  | other =>
+    throw <| IO.userError s!"FAIL live_hammer_false expected .counterexample, got {repr other}"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
   testRejections
   testMilestone4VerificationSuite
+  testProofKernelAndHammerSuite
   let tc <- match <- discoverToolchain with
     | .ok tc => pure tc
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
-  IO.println "All Milestone 4+5 + Stages 1-8 + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 94+ HOL/Isar/modular verification & soundness regression + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 110+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

@@ -22,6 +22,9 @@ import Xylem.Core.Compile
 import Xylem.Pure.Diag
 import Xylem.Pure.LlvmSmoke
 import Xylem.Pure.LlvmEmit
+import Xylem.Pure.SmtExport
+import Xylem.Pure.TptpExport
 import Xylem.Shell.Toolchain
+import Xylem.Shell.Hammer
 import Xylem.Shell.Cli
 import Xylem.Ffi.Stub

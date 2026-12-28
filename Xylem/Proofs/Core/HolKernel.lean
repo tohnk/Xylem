@@ -1131,4 +1131,241 @@ theorem holTermTyInChecked_rejects_dup_adt_ctors_with_fake_arm :
     ∃ msg, holTermTyInChecked 64 (some thy) badMatch = .error msg := by
   exact ⟨_, rfl⟩
 
+/-! ### 6. Soundness & Fidelity Proofs for Extended HOL Kernel Rules and Core `Array` Axioms -/
+
+private theorem mem_unionHyps {a b : List HolTerm} {h : HolTerm}
+    (hm : h ∈ unionHyps a b) : h ∈ a ∨ h ∈ b := by
+  unfold unionHyps at hm
+  induction b generalizing a with
+  | nil => exact Or.inl hm
+  | cons x xs ih =>
+    simp only [List.foldl_cons] at hm
+    rcases ih hm with hAcc | hXs
+    · split at hAcc
+      · exact Or.inl hAcc
+      · rcases List.mem_append.mp hAcc with hA | hEq
+        · exact Or.inl hA
+        · exact Or.inr (by rw [List.mem_singleton.mp hEq]; exact List.mem_cons_self)
+    · exact Or.inr (List.mem_cons_of_mem x hXs)
+
+/-- `Thm.disjElim` discharges `p` from `thL.hyps`, discharges `q` from `thR.hyps`, and
+    preserves `thL.concl` when `thOr.concl = .or p q`. -/
+theorem Thm.disjElim_discharges {p q : HolTerm} {thOr thL thR thOut : Thm}
+    (hOr : thOr.concl = .or p q)
+    (hOk : Thm.disjElim thOr thL thR = .ok thOut) :
+    thOut.concl = thL.concl ∧
+    (∀ h ∈ thOut.hyps,
+      h ∈ thOr.hyps ∨
+      (h ∈ thL.hyps ∧ alphaEq 1024 h p = false) ∨
+      (h ∈ thR.hyps ∧ alphaEq 1024 h q = false)) := by
+  unfold Thm.disjElim at hOk
+  rw [hOr] at hOk
+  simp only [bind, Except.bind] at hOk
+  split at hOk
+  · cases hOk
+  · split at hOk
+    · cases hOk
+    · split at hOk
+      · cases hOk
+      · simp only [Except.ok.injEq] at hOk
+        subst hOk
+        refine ⟨rfl, ?_⟩
+        intro h hMem
+        rcases mem_unionHyps hMem with h1 | h2
+        · exact Or.inl h1
+        · rcases mem_unionHyps h2 with hL | hR
+          · unfold removeHyp at hL
+            have hf := List.mem_filter.mp hL
+            exact Or.inr (Or.inl ⟨hf.1, by simpa using hf.2⟩)
+          · unfold removeHyp at hR
+            have hf := List.mem_filter.mp hR
+            exact Or.inr (Or.inr ⟨hf.1, by simpa using hf.2⟩)
+
+/-- **Discriminating Soundness Proof:** `Thm.existsElim` REJECTS eigenvariable escape into the
+    conclusion (`v ∈ FV(G)`), blocking the classic unsound deduction `∃ x. x = 0 ⊢ v = 0`. -/
+theorem Thm.existsElim_rejects_escape :
+    let exF : HolTerm := .exists "x" .int (.eq (.var "x" .int) (.intLit 0))
+    let bodyF : HolTerm := .eq (.var "v" .int) (.intLit 0)
+    match Thm.assume exF, Thm.assume bodyF with
+    | .ok thEx, .ok thBody =>
+      ∃ msg, Thm.existsElim "v" .int thEx thBody = .error msg
+    | _, _ => False := by
+  exact ⟨_, rfl⟩
+
+/-- **Discriminating Soundness Proof:** `Thm.funExt` REJECTS `∀ x. (f x) x = (g x) x` where
+    bound variable `x` occurs free in the applied function position. -/
+theorem Thm.funExt_rejects_free_var :
+    let fTy : HolTy := .arrow .int (.arrow .int .int)
+    let x := HolTerm.var "x" .int
+    let fx := HolTerm.app (.var "f" fTy) x
+    let gx := HolTerm.app (.var "g" fTy) x
+    let badGoal := HolTerm.forall "x" .int (.eq (.app fx x) (.app gx x))
+    match Thm.assume badGoal with
+    | .ok th => ∃ msg, Thm.funExt th = .error msg
+    | .error _ => False := by
+  exact ⟨_, rfl⟩
+
+/-- `Thm.propExt` produces `P = Q` from matching bidirectional implications `P -> Q` and `Q -> P`. -/
+theorem Thm.propExt_concl {p1 q1 q2 p2 : HolTerm} {thFwd thBwd thOut : Thm}
+    (h1 : thFwd.concl = .imp p1 q1) (h2 : thBwd.concl = .imp q2 p2)
+    (hOk : Thm.propExt thFwd thBwd = .ok thOut) :
+    thOut.concl = .eq p1 q1 := by
+  unfold Thm.propExt at hOk
+  rw [h1, h2] at hOk
+  simp only [bind, Except.bind] at hOk
+  split at hOk
+  · cases hOk
+  · split at hOk
+    · cases hOk
+    · split at hOk
+      · cases hOk
+      · split at hOk
+        · cases hOk
+        · split at hOk
+          · cases hOk
+          · simp only [Except.ok.injEq] at hOk
+            subst hOk
+            rfl
+
+/-- Fail-closed depth-0 guarantee for `substTermTyChecked` and duplicate-tvar rejection in `Thm.typeInst`. -/
+theorem substTermTyChecked_zero_fails_closed (env : List (String × HolTy)) (t : HolTerm) :
+    ∃ msg, substTermTyChecked 0 env t = .error msg :=
+  ⟨_, rfl⟩
+
+theorem Thm.typeInst_rejects_dup_tvar :
+    ∃ msg, Thm.typeInst [("a", .int), ("a", .bool)] Thm.truthIntro = .error msg :=
+  ⟨_, rfl⟩
+
+/-- **Discriminating Soundness Proof:** `Thm.intInduction` REJECTS an induction variable occurring
+    free in the `base` bound (`induct_int n >= n`) and REJECTS undischarged extra hypotheses. -/
+theorem Thm.intInduction_rejects_var_in_base :
+    ∃ msg, Thm.intInduction "n" (.var "n" .int) (.boolLit true) [] Thm.truthIntro = .error msg :=
+  ⟨_, rfl⟩
+
+theorem Thm.intInduction_rejects_undischarged_hyp :
+    match Thm.assume (.eq (.var "n" .int) (.intLit 7)) with
+    | .ok thBad =>
+      ∃ msg, Thm.intInduction "n" (.intLit 0) (.eq (.var "n" .int) (.intLit 7)) [] thBad = .error msg
+    | .error _ => False := by
+  exact ⟨_, rfl⟩
+
+/-- **Discriminating Soundness Proof:** `Thm.ctorDistinct` rejects identical constructors. -/
+theorem Thm.ctorDistinct_rejects_same_ctor :
+    let colorDef : HolAdtDef :=
+      { name := "Color", typeParams := []
+      , ctors := [{ name := "Red", fieldTys := [] }, { name := "Blue", fieldTys := [] }] }
+    let thy : HolTheory := { adts := [colorDef], defs := [] }
+    let red := HolTerm.ctorApp "Color" "Red" [] (.adt "Color" [])
+    ∃ msg, Thm.ctorDistinct thy red red = .error msg :=
+  ⟨_, rfl⟩
+
+private theorem evalArrayGet_inBounds {es : List Val} {i : Int}
+    (hLo : 0 ≤ i) (hHi : i < (es.length : Int)) :
+    evalBinary .arrayGet (.array es) (.int i) = .ok (es[i.toNat]'(by omega)) := by
+  have hNat : i.toNat < es.length := by omega
+  have hCond : (decide (i < 0) || decide (i ≥ Int.ofNat es.length)) = false := by
+    change (decide (i < 0) || decide (i ≥ (es.length : Int))) = false
+    have h1 : ¬(i < 0) := by omega
+    have h2 : ¬(i ≥ (es.length : Int)) := by omega
+    simp [h1, h2]
+  simp only [evalBinary, hCond, Bool.false_eq_true, ↓reduceIte]
+  rw [List.getElem?_eq_getElem hNat]
+
+/-- **Array Axiom Fidelity (`Thm.arrLenSet` / `Thm.arrGetSet` ↔ `Xylem.Core.Eval`):**
+    Updating a valid index preserves array length and reads back `v` at `j = idx` and the
+    original element at `j ≠ idx`. -/
+theorem arrSet_matches_eval {es : List Val} {idx j : Int} {v : Val}
+    (hIdxLo : 0 ≤ idx) (hIdxHi : idx < (es.length : Int))
+    (hJLo : 0 ≤ j) (hJHi : j < (es.length : Int)) :
+    (es.set idx.toNat v).length = es.length ∧
+    evalBinary .arrayGet (.array (es.set idx.toNat v)) (.int j) =
+      if j = idx then .ok v else evalBinary .arrayGet (.array es) (.int j) := by
+  have hLen : (es.set idx.toNat v).length = es.length := List.length_set
+  refine ⟨hLen, ?_⟩
+  have hJHiSet : j < ((es.set idx.toNat v).length : Int) := by rw [hLen]; exact hJHi
+  rw [evalArrayGet_inBounds hJLo hJHiSet, evalArrayGet_inBounds hJLo hJHi]
+  by_cases hEq : j = idx
+  · subst hEq
+    simp only [↓reduceIte, List.getElem_set_self]
+  · have hNeNat : idx.toNat ≠ j.toNat := by omega
+    simp only [hEq, ↓reduceIte, List.getElem_set_ne hNeNat]
+
+/-- **Array Axiom Fidelity (`Thm.arrLenPush` / `Thm.arrGetPush` ↔ `Xylem.Core.Eval`):**
+    Appending `v` increases length by 1 and reads back `v` at `j = len` and `es[j]` for `j < len`. -/
+theorem arrPush_matches_eval {es : List Val} {j : Int} {v : Val}
+    (hJLo : 0 ≤ j) (hJHi : j < (es.length : Int) + 1) :
+    (es ++ [v]).length = es.length + 1 ∧
+    evalBinary .arrayGet (.array (es ++ [v])) (.int j) =
+      if j = (es.length : Int) then .ok v else evalBinary .arrayGet (.array es) (.int j) := by
+  have hLen : (es ++ [v]).length = es.length + 1 := by simp
+  refine ⟨hLen, ?_⟩
+  have hJHiPush : j < ((es ++ [v]).length : Int) := by rw [hLen]; omega
+  rw [evalArrayGet_inBounds hJLo hJHiPush]
+  by_cases hEq : j = (es.length : Int)
+  · subst hEq
+    have hToNat : ((es.length : Int)).toNat = es.length := by omega
+    simp [hToNat]
+  · have hJHiOld : j < (es.length : Int) := by omega
+    have hJNat : j.toNat < es.length := by omega
+    rw [evalArrayGet_inBounds hJLo hJHiOld]
+    simp only [hEq, ↓reduceIte, List.getElem_append_left hJNat]
+
+/-- **Array Axiom Fidelity (`Thm.arrLenReplicate` / `Thm.arrGetReplicate` ↔ `Xylem.Core.Eval`):** -/
+theorem arrReplicate_matches_eval {n j : Int} {v : Val}
+    (hNLo : 0 ≤ n) (hJLo : 0 ≤ j) (hJHi : j < n) :
+    (List.replicate n.toNat v).length = n.toNat ∧
+    evalBinary .arrayGet (.array (List.replicate n.toNat v)) (.int j) = .ok v := by
+  have hLen : (List.replicate n.toNat v).length = n.toNat := List.length_replicate
+  refine ⟨hLen, ?_⟩
+  have hJHiRep : j < ((List.replicate n.toNat v).length : Int) := by rw [hLen]; omega
+  rw [evalArrayGet_inBounds hJLo hJHiRep]
+  simp [List.getElem_replicate]
+
+/-- **Array Axiom Fidelity (`Thm.arrLenSwap` / `Thm.arrGetSwap` ↔ `Xylem.Core.Eval`):**
+    Swapping valid indices `i` and `j` preserves length and matches `Thm.arrGetSwap`'s exact
+    nested `if k = i then a[j] else if k = j then a[i] else a[k]` law. -/
+theorem arrSwap_matches_eval {es : List Val} {i j k : Int}
+    (hILo : 0 ≤ i) (hIHi : i < (es.length : Int))
+    (hJLo : 0 ≤ j) (hJHi : j < (es.length : Int))
+    (hKLo : 0 ≤ k) (hKHi : k < (es.length : Int)) :
+    let iN : Nat := i.toNat
+    let jN : Nat := j.toNat
+    have hi : iN < es.length := by omega
+    have hj : jN < es.length := by omega
+    let swapped := (es.set iN (es[jN]'hj)).set jN (es[iN]'hi)
+    swapped.length = es.length ∧
+    evalBinary .arrayGet (.array swapped) (.int k) =
+      if k = i then evalBinary .arrayGet (.array es) (.int j)
+      else if k = j then evalBinary .arrayGet (.array es) (.int i)
+      else evalBinary .arrayGet (.array es) (.int k) := by
+  intro iN jN hi hj swapped
+  have hLen : swapped.length = es.length := by simp [swapped]
+  refine ⟨hLen, ?_⟩
+  have hKHiSw : k < (swapped.length : Int) := by rw [hLen]; exact hKHi
+  rw [evalArrayGet_inBounds hKLo hKHiSw, evalArrayGet_inBounds hJLo hJHi,
+      evalArrayGet_inBounds hILo hIHi, evalArrayGet_inBounds hKLo hKHi]
+  by_cases hki : k = i
+  · subst hki
+    simp only [↓reduceIte]
+    by_cases hij : iN = jN
+    · have hkEqJ : k.toNat = jN := hij
+      simp only [swapped, hkEqJ, List.getElem_set_self]
+      congr 1
+      simp [hij, jN]
+    · have hNe : jN ≠ k.toNat := fun h => hij h.symm
+      have hkEqI : k.toNat = iN := rfl
+      simp only [swapped, List.getElem_set_ne hNe]
+      simp only [hkEqI, List.getElem_set_self]
+      rfl
+  · by_cases hkj : k = j
+    · subst hkj
+      simp only [hki, ↓reduceIte]
+      have hkEqJ : k.toNat = jN := rfl
+      simp only [swapped, hkEqJ, List.getElem_set_self]
+      rfl
+    · simp only [hki, hkj, ↓reduceIte]
+      have hNeJ : jN ≠ k.toNat := by omega
+      have hNeI : iN ≠ k.toNat := by omega
+      simp only [swapped, List.getElem_set_ne hNeJ, List.getElem_set_ne hNeI]
+
 end Xylem.Core

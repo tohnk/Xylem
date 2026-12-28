@@ -253,4 +253,47 @@ def verifyProjectModules (sources : List (String × String))
       ([], [])
   return reports
 
+/-- Collect every `by hammer` placeholder and undischarged `core` obligation across a project's
+    topological DAG, threading verified upstream interfaces bottom-up for Layer 3 `xylem hammer`. -/
+def collectProjectHammerTargets (sources : List (String × String))
+    (proofs : List (String × String × String))
+    (noTrapsInCore : Bool := false)
+    (explicitFiles : List String := []) :
+    Except String (List HammerTarget) := do
+  let orderedTMods <-
+    match typeCheckModules sources with
+    | .ok tms => .ok tms
+    | .error e =>
+      .error s!"{e.file}:{e.span.startPos.line}:{e.span.startPos.col}: error: {e.message}"
+  let (targets, _) <-
+    orderedTMods.foldlM
+      (fun (acc : List HammerTarget × List VerifiedInterface) tm => do
+        let (accT, ifaces) := acc
+        let matchedProof? :=
+          match proofs.find? (fun (xyFp, _, _) => xyFp == tm.file) with
+          | some (_, pf, psrc) => some (pf, psrc)
+          | none =>
+            proofs.findSome? fun (_, pf, psrc) =>
+              match extractProofHeaderName psrc with
+              | some hdr => if hdr == tm.name then some (pf, psrc) else none
+              | none => none
+        let isAutoStd :=
+          tm.name.startsWith "Std." && matchedProof?.isNone && !explicitFiles.contains tm.file
+        let modNoTraps := if isAutoStd then false else noTrapsInCore
+        let (pf?, psrc?) :=
+          match matchedProof? with
+          | some (pf, ps) => (some pf, some ps)
+          | none => (none, none)
+        let modTargets <-
+          match collectHammerTargets tm pf? psrc? modNoTraps ifaces with
+          | .ok ts => .ok ts
+          | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
+        let nextIfaces :=
+          match verifyModuleWithInterface tm pf? psrc? modNoTraps ifaces noTrapsInCore modNoTraps with
+          | .ok (_, iface) => ifaces ++ [iface]
+          | .error _ => ifaces
+        .ok (accT ++ modTargets, nextIfaces))
+      ([], [])
+  return targets
+
 end Xylem.Core

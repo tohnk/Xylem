@@ -33,6 +33,7 @@ def helpText : String :=
     , "Commands:"
     , "  check <file1.xy> [file2.xy ...]                      Parse, 4-layer check, typecheck, ownership, totality, and lower"
     , "  verify [file1.xy ...] [--proof <mod.hol>]            Verify Layer 1 core / Layer 2 format obligations & theorems in LCF HOL"
+    , "  hammer [file1.xy ...] [--proof <mod.hol>] [--timeout N] Run multi-solver Sledgehammer + LCF reconstruction on `by hammer` goals"
     , "  export-hol <file1.xy> [file2.xy ...]                 Export HOL theory and automatic trap/termination VCs"
     , "  eval <file1.xy> [file2.xy ...]                       Run Core IR reference interpreter on `main`"
     , "  emit-ll <file1.xy> [...] [-o out.ll]                 Emit and verify LLVM IR (.ll)"

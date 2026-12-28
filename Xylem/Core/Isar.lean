@@ -14,9 +14,12 @@ SPEC.md Section 7).
   * `obligation <vcName> : by <tactic> | proof ... qed`
   * `discharge_all by <tactic>`
   * `theorem <name> : <Formula> (by <tactic> | proof ... qed)`
-  * Structured Isar steps: `fix`, `assume`, `have`, `unfold`, `cases` (`case True =>`, `case False =>`),
-    `induction` (`case Ctor (x : T) ... =>`), `show ... by/proof`.
-  * Tactics: `arith`, `simp [f1, ...]`, `auto [f1, ...]`, `exact h`, `assumption`, `refl`.
+  * Structured Isar steps: `fix`, `assume`, `have`, `unfold`, `rewrite`, `obtain`,
+    `cases` (`case True =>`, `case False =>`), `cases_or` (`case Left =>`, `case Right =>`),
+    `induction` (`case Ctor (x : T) ... =>`), `induct_int` (`induct_int n >= base with ih =>`),
+    `show ... by/proof`.
+  * Tactics: `arith`, `simp [f1, ...]`, `auto [f1, ...]`, `rewrite [h1, ...]`,
+    `grind [f1, ...]`, `blast [f1, ...]`, `exact h`, `assumption`, `refl`, `hammer` (offline synthesis).
 -/
 
 structure VerifyError where
@@ -252,8 +255,12 @@ inductive IsarTactic where
   | refl
   | assumption
   | exact (name : String)
-  | simp (unfolds : List String)
-  | auto (unfolds : List String)
+  | simp (names : List String)
+  | auto (names : List String)
+  | rewrite (names : List String)
+  | grind (names : List String)
+  | blast (names : List String)
+  | hammer
   deriving Repr
 
 mutual
@@ -267,8 +274,13 @@ mutual
     | assume (hypName : String) (prop : HolTerm) (line : Nat)
     | haveStep (hypName : String) (prop : HolTerm) (proof : IsarProof) (line : Nat)
     | unfold (fnNames : List String) (line : Nat)
+    | rewriteStep (names : List String) (line : Nat)
+    | obtainStep (varName : String) (ty : HolTy) (hypName : String) (prop : HolTerm) (fromName : String) (line : Nat)
     | cases (cond : HolTerm) (onTrue : List IsarStep) (onFalse : List IsarStep) (line : Nat)
+    | casesOrStep (hypName : String) (leftName : String) (leftSteps : List IsarStep)
+        (rightName : String) (rightSteps : List IsarStep) (line : Nat)
     | induction (varName : String) (branches : List (String × List (String × HolTy) × List IsarStep)) (line : Nat)
+    | intInductionStep (varName : String) (base : HolTerm) (ihName : String) (bodySteps : List IsarStep) (line : Nat)
     | showStep (goal : HolTerm) (proof : IsarProof) (line : Nat)
     | finishBy (tac : IsarTactic) (line : Nat)
     deriving Repr
@@ -327,9 +339,9 @@ private def peekKw (kw : String) (st : IPState) : Bool :=
   | _ => false
 
 private def isIsarKeyword (s : String) : Bool :=
-  ["proof", "qed", "by", "fix", "assume", "have", "unfold", "cases", "case",
-   "induction", "show", "theorem", "obligation", "requires", "discharge_all",
-   "then", "else", "forall", "exists", "if"].contains s
+  ["proof", "qed", "by", "fix", "assume", "have", "unfold", "rewrite", "obtain",
+   "cases", "cases_or", "case", "induction", "induct_int", "show", "theorem",
+   "obligation", "requires", "discharge_all", "then", "else", "forall", "exists", "if"].contains s
 
 private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy × IPState) :=
   match fuel with
@@ -491,9 +503,9 @@ private def isTermStart (st : IPState) : Bool :=
   match st.peek.kind with
   | .intLit _ | .floatLit _ _ | .strLit _ | .charLit _ | .lParen => true
   | .ident s =>
-    !(["proof", "qed", "by", "fix", "assume", "have", "unfold", "cases", "case",
-       "induction", "show", "theorem", "obligation", "requires", "discharge_all",
-       "then", "else"].contains s)
+    !(["proof", "qed", "by", "fix", "assume", "have", "unfold", "rewrite", "obtain",
+       "cases", "cases_or", "case", "induction", "induct_int", "show", "theorem",
+       "obligation", "requires", "discharge_all", "then", "else", "from", "with"].contains s)
   | _ => false
 
 /-- Parse a `HolTerm` expression using `thy` and active typed variable environment `varEnv`. -/
@@ -575,7 +587,7 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
                      "Float.neg", "Float.abs", "Float.sqrt", "Float.fromInt",
                      "String.length", "String.byteAt", "String.append", "String.fromInt",
                      "String.compare", "String.fromUtf8",
-                     "Array.length", "Array.get", "Array.set", "Array.push", "Array.swap", "Array.append",
+                     "Array.length", "Array.get", "Array.set", "Array.push", "Array.replicate", "Array.swap", "Array.append",
                      "Arena.alloc", "Arena.get", "Arena.len"]
                   if builtinHeads.contains name then
                     .ok (.const name (.tvar "_builtin"), s.advance)
@@ -670,6 +682,11 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
           | some (.array ety) =>
             return (.app (.app (.const "Array.push" (.arrow (.array ety) (.arrow ety (.array ety)))) a) v, s2)
           | _ => .error { file := s.file, line := s.peek.line, message := "`Array.push` expects an Array argument" }
+        | .const "Array.replicate" (.tvar "_builtin"), [n, v] =>
+          match holTermTy? 1024 v with
+          | some ety =>
+            return (HolTerm.arrReplicate ety n v, s2)
+          | none => .error { file := s.file, line := s.peek.line, message := "`Array.replicate` could not infer element type" }
         | .const "Array.swap" (.tvar "_builtin"), [a, i, j] =>
           match holTermTy? 1024 a with
           | some (.array ety) =>
@@ -814,6 +831,7 @@ private def parseTactic (st : IPState) : Except VerifyError (IsarTactic × IPSta
   | .ident "arith" => .ok (.arith, st.advance)
   | .ident "refl" => .ok (.refl, st.advance)
   | .ident "assumption" => .ok (.assumption, st.advance)
+  | .ident "hammer" => .ok (.hammer, st.advance)
   | .ident "exact" => do
     let (n, s1) <- expectIdent "hypothesis/theorem name after `exact`" st.advance
     return (.exact n, s1)
@@ -823,7 +841,16 @@ private def parseTactic (st : IPState) : Except VerifyError (IsarTactic × IPSta
   | .ident "auto" => do
     let (ns, s1) <- parseBracketIdents st.advance
     return (.auto ns, s1)
-  | _ => .error { file := st.file, line := t.line, message := "expected tactic (`arith`, `simp`, `auto`, `exact`, `assumption`, `refl`)" }
+  | .ident "rewrite" => do
+    let (ns, s1) <- parseBracketIdents st.advance
+    return (.rewrite ns, s1)
+  | .ident "grind" => do
+    let (ns, s1) <- parseBracketIdents st.advance
+    return (.grind ns, s1)
+  | .ident "blast" => do
+    let (ns, s1) <- parseBracketIdents st.advance
+    return (.blast ns, s1)
+  | _ => .error { file := st.file, line := t.line, message := "expected tactic (`arith`, `simp`, `auto`, `rewrite`, `grind`, `blast`, `exact`, `assumption`, `refl`, `hammer`)" }
 
 mutual
   private def parseIsarProof (fuel : Nat) (thy : HolTheory) (varEnv : List (String × HolTy))
@@ -874,7 +901,7 @@ mutual
           | nf' + 1 =>
             match cur.peek.kind with
             | .ident s =>
-              if ["fix", "assume", "have", "unfold", "cases", "case", "induction", "show", "by", "qed"].contains s then
+              if ["fix", "assume", "have", "unfold", "rewrite", "obtain", "cases", "cases_or", "case", "induction", "induct_int", "show", "by", "qed"].contains s then
                 .ok (ns.reverse, cur)
               else
                 let next := if cur.advance.peek.kind == .comma then cur.advance.advance else cur.advance
@@ -882,6 +909,46 @@ mutual
             | _ => .ok (ns.reverse, cur)
         let (ns, s1) <- readNames 16 st.advance []
         parseIsarSteps fuel' thy varEnv s1 (.unfold ns ln :: acc)
+      else if peekKw "rewrite" st then do
+        let (ns, s1) <- parseBracketIdents st.advance
+        parseIsarSteps fuel' thy varEnv s1 (.rewriteStep ns ln :: acc)
+      else if peekKw "obtain" st then do
+        let (_, s1) <- expectKind .lParen "`(` after `obtain`" st.advance
+        let (vn, s2) <- expectIdent "witness variable name after `obtain (`" s1
+        let (_, s3) <- expectKind .colon "`:`" s2
+        let (vt, s4) <- parseHolTy 32 s3
+        let (_, s5) <- expectKind .rParen "`)`" s4
+        let (_, s6) <- expectKw "where" s5
+        let (hn, s7) <- expectIdent "hypothesis name after `where`" s6
+        let (_, s8) <- expectKind .colon "`:`" s7
+        let nextEnv := (vn, vt) :: varEnv
+        let (prop, s9) <- parseHolTerm 64 thy nextEnv s8
+        let (_, s10) <- expectKw "from" s9
+        let (fromN, s11) <- expectIdent "existential hypothesis/theorem name after `from`" s10
+        parseIsarSteps fuel' thy nextEnv s11 (.obtainStep vn vt hn prop fromN ln :: acc)
+      else if peekKw "cases_or" st then do
+        let (hn, s1) <- expectIdent "disjunction hypothesis/theorem name after `cases_or`" st.advance
+        let (_, s2) <- expectKw "case" s1
+        let (_, s3) <- expectKw "Left" s2
+        let (lName, s4) <- expectIdent "left branch hypothesis name" s3
+        let (_, s5) <- expectKind .fatArrow "`=>`" s4
+        let (lSteps, s6) <- parseIsarSteps fuel' thy varEnv s5 []
+        let (_, s7) <- expectKw "case" s6
+        let (_, s8) <- expectKw "Right" s7
+        let (rName, s9) <- expectIdent "right branch hypothesis name" s8
+        let (_, s10) <- expectKind .fatArrow "`=>`" s9
+        let (rSteps, s11) <- parseIsarSteps fuel' thy varEnv s10 []
+        parseIsarSteps fuel' thy varEnv s11 (.casesOrStep hn lName lSteps rName rSteps ln :: acc)
+      else if peekKw "induct_int" st then do
+        let (vn, s1) <- expectIdent "integer variable name after `induct_int`" st.advance
+        let (_, s2) <- expectKind .ge "`>=`" s1
+        let (baseTerm, s3) <- parseHolTerm 64 thy varEnv s2
+        let (ihName, s4) <-
+          if peekKw "with" s3 then expectIdent "induction hypothesis name after `with`" s3.advance
+          else .ok ("ih", s3)
+        let (_, s5) <- expectKind .fatArrow "`=>`" s4
+        let (bSteps, s6) <- parseIsarSteps fuel' thy ((vn, .int) :: varEnv) s5 []
+        parseIsarSteps fuel' thy varEnv s6 (.intInductionStep vn baseTerm ihName bSteps ln :: acc)
       else if peekKw "cases" st then do
         let (cond, s1) <- parseHolTerm 64 thy varEnv st.advance
         let (_, s2) <- expectKw "case" s1
@@ -1040,6 +1107,28 @@ private def tryInstantiateThm (fuel : Nat) (th : Thm) (goal : HolTerm) : Option 
         | none => none
       | _ => none
 
+private def partitionPremises (file : String) (line : Nat) (thy : HolTheory)
+    (namedHyps : List (String × HolTerm)) (provedThms : List (String × Thm))
+    (names : List String) (requireFound : Bool := false) : Except VerifyError (List String × List Thm) :=
+  names.foldlM (fun (acc : List String × List Thm) n =>
+    let (defs, thms) := acc
+    match thy.findDef n with
+    | some _ => .ok (defs ++ [n], thms)
+    | none =>
+      match namedHyps.find? (fun (k, _) => k == n) with
+      | some (_, h) =>
+        match Thm.assume h with
+        | .ok th => .ok (defs, thms ++ [th])
+        | .error msg => .error { file := file, line := line, message := msg }
+      | none =>
+        match provedThms.find? (fun (k, _) => k == n) with
+        | some (_, th) => .ok (defs, thms ++ [th])
+        | none =>
+          if requireFound then
+            .error { file := file, line := line, message := s!"unknown definition, hypothesis, or theorem `{n}`" }
+          else
+            .ok (defs ++ [n], thms)) ([], [])
+
 private def runTactic (file : String) (line : Nat) (thy : HolTheory)
     (namedHyps : List (String × HolTerm)) (provedThms : List (String × Thm))
     (tac : IsarTactic) (goal : HolTerm) : Except VerifyError Thm :=
@@ -1070,8 +1159,23 @@ private def runTactic (file : String) (line : Nat) (thy : HolTheory)
         | none => .error { file := file, line := line, message := s!"`exact {name}` failed: theorem `{th.concl.render}` does not match `{goal.render}`" }
       | none => .error { file := file, line := line, message := s!"unknown hypothesis or theorem `{name}`" }
   | .arith => liftK (tacticArith hyps goal)
-  | .simp unfolds => liftK (tacticSimp thy unfolds hyps goal)
-  | .auto unfolds => liftK (tacticAuto thy unfolds hyps goal)
+  | .simp names => do
+    let (defs, thms) <- partitionPremises file line thy namedHyps provedThms names
+    liftK (tacticSimpWithThms thy defs thms hyps goal)
+  | .auto names => do
+    let (defs, thms) <- partitionPremises file line thy namedHyps provedThms names
+    liftK (tacticAutoWithThms thy defs thms hyps goal)
+  | .rewrite names => do
+    let (_, thms) <- partitionPremises file line thy namedHyps provedThms names true
+    liftK (tacticRewrite thy thms hyps goal)
+  | .grind names => do
+    let (defs, thms) <- partitionPremises file line thy namedHyps provedThms names
+    liftK (tacticGrind thy defs thms hyps goal)
+  | .blast names => do
+    let (defs, thms) <- partitionPremises file line thy namedHyps provedThms names
+    liftK (tacticBlast thy defs thms hyps goal)
+  | .hammer =>
+    .error { file := file, line := line, message := "unreplaced `by hammer` placeholder — run `xylem hammer <file>` to synthesize an offline LCF tactic proof" }
 
 mutual
   private def checkIsarProof (fuel : Nat) (file : String) (thy : HolTheory)
@@ -1134,6 +1238,83 @@ mutual
           let thRest <- checkIsarSteps fuel' file ln thy namedHyps provedThms rest g2
           let thRaw <- liftK ln (Thm.eqMp thBack thRest)
           liftK ln (dischargeExtraHyps (namedHyps.map Prod.snd) thRaw)
+        | .rewriteStep names ln => do
+          let (_, thms) <- partitionPremises file ln thy namedHyps provedThms names true
+          let (g2, thFwd) <- liftK ln (rewriteGoalStep thy thms (namedHyps.map Prod.snd) goal)
+          let thBack <- liftK ln (Thm.sym thFwd)
+          let thRest <- checkIsarSteps fuel' file ln thy namedHyps provedThms rest g2
+          let thRaw <- liftK ln (Thm.eqMp thBack thRest)
+          liftK ln (dischargeExtraHyps (namedHyps.map Prod.snd) thRaw)
+        | .obtainStep vName vTy hName prop fromName ln => do
+          let thEx <-
+            match namedHyps.find? (fun (k, _) => k == fromName) with
+            | some (_, h) => liftK ln (Thm.assume h)
+            | none =>
+              match provedThms.find? (fun (k, _) => k == fromName) with
+              | some (_, th) => .ok th
+              | none => .error { file := file, line := ln, message := s!"`obtain ... from {fromName}`: unknown hypothesis or theorem `{fromName}`" }
+          match thEx.concl with
+          | .exists origV origTy body =>
+            if origTy != vTy then
+              .error { file := file, line := ln, message := s!"`obtain ({vName} : {vTy.render})`: expected witness type `{origTy.render}`" }
+            else do
+              let expectedProp <- liftK ln (substTermChecked 1024 origV (.var vName vTy) body)
+              if !alphaEq 1024 expectedProp prop then
+                .error { file := file, line := ln, message := s!"`obtain` witness property `{prop.render}` does not match `{expectedProp.render}`" }
+              else do
+                let thRest <- checkIsarSteps fuel' file ln thy (namedHyps ++ [(hName, expectedProp)]) provedThms rest goal
+                liftK ln (Thm.existsElim vName vTy thEx thRest)
+          | _ =>
+            .error { file := file, line := ln, message := s!"`obtain ... from {fromName}` expects an existential formula, got `{thEx.concl.render}`" }
+        | .casesOrStep hName leftName leftSteps rightName rightSteps ln =>
+          if !rest.isEmpty then
+            .error { file := file, line := ln, message := "unreachable steps after terminal `cases_or`" }
+          else do
+            let thOr <-
+              match namedHyps.find? (fun (k, _) => k == hName) with
+              | some (_, h) => liftK ln (Thm.assume h)
+              | none =>
+                match provedThms.find? (fun (k, _) => k == hName) with
+                | some (_, th) => .ok th
+                | none => .error { file := file, line := ln, message := s!"`cases_or {hName}`: unknown hypothesis or theorem `{hName}`" }
+            match thOr.concl with
+            | .or p q => do
+              let thL <- checkIsarSteps fuel' file ln thy (namedHyps ++ [(leftName, p)]) provedThms leftSteps goal
+              let thR <- checkIsarSteps fuel' file ln thy (namedHyps ++ [(rightName, q)]) provedThms rightSteps goal
+              liftK ln (Thm.disjElim thOr thL thR)
+            | _ =>
+              .error { file := file, line := ln, message := s!"`cases_or {hName}` expects a disjunction `P \\/ Q`, got `{thOr.concl.render}`" }
+        | .intInductionStep vName baseTerm ihName bSteps ln =>
+          if !rest.isEmpty then
+            .error { file := file, line := ln, message := "unreachable steps after terminal `induct_int`" }
+          else
+            match goal with
+            | .forall origV .int (.imp (.le baseG (.var vG .int)) body) =>
+              if vG != origV || !alphaEq 1024 baseTerm baseG then
+                .error { file := file, line := ln, message := s!"`induct_int {vName} >= {baseTerm.render}` expects goal `forall (n : Int). {baseTerm.render} <= n -> ...`, got `{goal.render}`" }
+              else do
+                let body' <-
+                  if origV == vName then .ok body
+                  else do
+                    let bfvs <- liftK ln (freeVarNamesChecked 1024 body)
+                    if bfvs.contains vName then
+                      .error { file := file, line := ln, message := s!"`induct_int {vName}` clashes with existing free variable `{vName}` in goal" }
+                    else liftK ln (substTermChecked 1024 origV (.var vName .int) body)
+                let outerHyps := namedHyps.map Prod.snd
+                let baseFvs <- liftK ln (freeVarNamesChecked 1024 baseTerm)
+                let outerFvs <- outerHyps.foldlM (fun acc h => do .ok (acc ++ (<- liftK ln (freeVarNamesChecked 1024 h)))) []
+                let gFvs <- liftK ln (freeVarNamesChecked 1024 body')
+                let kName := freshAvoid "k" (vName :: baseFvs ++ outerFvs ++ gFvs)
+                let bodyK <- liftK ln (substTermChecked 1024 vName (.var kName .int) body')
+                let hypGe := HolTerm.le baseTerm (.var vName .int)
+                let strongIh :=
+                  HolTerm.forall kName .int
+                    (.imp (.and (.le baseTerm (.var kName .int)) (.lt (.var kName .int) (.var vName .int))) bodyK)
+                let stepHyps := namedHyps ++ [(s!"_ge_{vName}", hypGe), (ihName, strongIh)]
+                let thStep <- checkIsarSteps fuel' file ln thy stepHyps provedThms bSteps body'
+                liftK ln (Thm.intInduction vName baseTerm body' outerHyps thStep)
+            | _ =>
+              .error { file := file, line := ln, message := s!"`induct_int {vName} >= {baseTerm.render}` expects goal `forall ({vName} : Int). {baseTerm.render} <= {vName} -> ...`, got `{goal.render}`" }
         | .cases cond onT onF ln =>
           if !rest.isEmpty then
             .error { file := file, line := ln, message := "unreachable steps after terminal `cases`" }
@@ -1585,5 +1766,224 @@ def verifyModuleWithProof (tm : TModule) (proofFile : String) (proofSrc : String
     Except VerifyError VerifiedModuleReport := do
   let (rep, _) <- verifyModuleWithInterface tm (some proofFile) (some proofSrc) noTrapsInCore [] true
   return rep
+
+/-! ### 5. Pure Hammer Target Extractor (extracts `by hammer` goals & undischarged VCs for Layer 3) -/
+
+structure HammerTarget where
+  name : String
+  kind : String -- "theorem" | "obligation" | "subgoal"
+  file : String
+  line : Nat
+  theory : HolTheory
+  hyps : List (String × HolTerm)
+  provedThms : List (String × Thm)
+  goal : HolTerm
+  deriving Repr
+
+mutual
+  private def collectProofHammerTargets (fuel : Nat) (file : String) (baseName : String) (kind : String)
+      (thy : HolTheory) (namedHyps : List (String × HolTerm)) (provedThms : List (String × Thm))
+      (pr : IsarProof) (goal : HolTerm) : List HammerTarget :=
+    match fuel with
+    | 0 => []
+    | fuel' + 1 =>
+      match pr with
+      | .byTactic .hammer ln =>
+        [{ name := baseName, kind := kind, file := file, line := ln
+         , theory := thy, hyps := namedHyps, provedThms := provedThms, goal := goal }]
+      | .byTactic _ _ => []
+      | .block steps _ =>
+        collectStepHammerTargets fuel' file baseName kind thy namedHyps provedThms steps goal
+
+  private def collectStepHammerTargets (fuel : Nat) (file : String) (baseName : String) (kind : String)
+      (thy : HolTheory) (namedHyps : List (String × HolTerm)) (provedThms : List (String × Thm))
+      (steps : List IsarStep) (goal : HolTerm) : List HammerTarget :=
+    match fuel with
+    | 0 => []
+    | fuel' + 1 =>
+      match steps with
+      | [] => []
+      | step :: rest =>
+        match step with
+        | .fix vName vTy _ =>
+          match goal with
+          | .forall origV origTy body =>
+            if origTy != vTy then []
+            else
+              let instBody :=
+                if origV == vName then body
+                else match substTermChecked 1024 origV (.var vName vTy) body with | .ok b => b | .error _ => body
+              collectStepHammerTargets fuel' file baseName kind thy namedHyps provedThms rest instBody
+          | _ => []
+        | .assume hName prop _ =>
+          match goal with
+          | .imp ant con =>
+            if alphaEq 1024 ant prop then
+              collectStepHammerTargets fuel' file baseName kind thy (namedHyps ++ [(hName, ant)]) provedThms rest con
+            else []
+          | _ => []
+        | .haveStep hName prop subPr _ =>
+          let fromHave := collectProofHammerTargets fuel' file s!"{baseName}.{hName}" "subgoal" thy namedHyps provedThms subPr prop
+          fromHave ++ collectStepHammerTargets fuel' file baseName kind thy (namedHyps ++ [(hName, prop)]) provedThms rest goal
+        | .unfold fnNames _ =>
+          let gNext :=
+            match unfoldTermWithProof 32 thy fnNames goal >>= fun (g1, _) => reduceTermWithProof 32 thy g1 with
+            | .ok (g2, _) => g2
+            | .error _ => goal
+          collectStepHammerTargets fuel' file baseName kind thy namedHyps provedThms rest gNext
+        | .rewriteStep names _ =>
+          let gNext :=
+            match partitionPremises file 1 thy namedHyps provedThms names with
+            | .ok (_, thms) =>
+              match rewriteGoalStep thy thms (namedHyps.map Prod.snd) goal with
+              | .ok (g2, _) => g2
+              | .error _ => goal
+            | .error _ => goal
+          collectStepHammerTargets fuel' file baseName kind thy namedHyps provedThms rest gNext
+        | .obtainStep _ _ hName prop _ _ =>
+          collectStepHammerTargets fuel' file baseName kind thy (namedHyps ++ [(hName, prop)]) provedThms rest goal
+        | .cases cond onT onF _ =>
+          collectStepHammerTargets fuel' file s!"{baseName}.True" "subgoal" thy (namedHyps ++ [("_caseT", cond)]) provedThms onT goal
+          ++ collectStepHammerTargets fuel' file s!"{baseName}.False" "subgoal" thy (namedHyps ++ [("_caseF", .not cond)]) provedThms onF goal
+        | .casesOrStep hName lName lSteps rName rSteps _ =>
+          let orForm? : Option HolTerm :=
+            match namedHyps.find? (fun (p : String × HolTerm) => p.1 == hName) with
+            | some (_, h) => some h
+            | none =>
+              match provedThms.find? (fun (p : String × Thm) => p.1 == hName) with
+              | some (_, th) => some th.concl
+              | none => none
+          match orForm? with
+          | some (.or p q) =>
+            collectStepHammerTargets fuel' file s!"{baseName}.Left" "subgoal" thy (namedHyps ++ [(lName, p)]) provedThms lSteps goal
+            ++ collectStepHammerTargets fuel' file s!"{baseName}.Right" "subgoal" thy (namedHyps ++ [(rName, q)]) provedThms rSteps goal
+          | _ => []
+        | .induction vName branches _ =>
+          match goal with
+          | .forall origV (.adt adtName adtArgs) body =>
+            let adtTy := HolTy.adt adtName adtArgs
+            let body' :=
+              if origV == vName then body
+              else match substTermChecked 1024 origV (.var vName adtTy) body with | .ok b => b | .error _ => body
+            branches.flatMap fun (cname, cParams, bSteps) =>
+              let ctorTerm := HolTerm.ctorApp adtName cname (cParams.map (fun (n, t) => .var n t)) adtTy
+              let brGoal := match substTermChecked 1024 vName ctorTerm body' with | .ok g => g | .error _ => body'
+              let indHyps := cParams.filterMap fun (pn, pt) =>
+                if pt == adtTy then
+                  match substTermChecked 1024 vName (.var pn pt) body' with
+                  | .ok ih => some (s!"ih_{pn}", ih)
+                  | .error _ => none
+                else none
+              collectStepHammerTargets fuel' file s!"{baseName}.{cname}" "subgoal" thy (namedHyps ++ indHyps) provedThms bSteps brGoal
+          | _ => []
+        | .intInductionStep vName baseTerm ihName bSteps _ =>
+          match goal with
+          | .forall origV .int (.imp (.le _ _) body) =>
+            let body' :=
+              if origV == vName then body
+              else match substTermChecked 1024 origV (.var vName .int) body with | .ok b => b | .error _ => body
+            let hypGe := HolTerm.le baseTerm (.var vName .int)
+            let kName := freshAvoid "k" [vName]
+            let bodyK := match substTermChecked 1024 vName (.var kName .int) body' with | .ok b => b | .error _ => body'
+            let strongIh :=
+              HolTerm.forall kName .int
+                (.imp (.and (.le baseTerm (.var kName .int)) (.lt (.var kName .int) (.var vName .int))) bodyK)
+            collectStepHammerTargets fuel' file s!"{baseName}.step" "subgoal" thy
+              (namedHyps ++ [(s!"_ge_{vName}", hypGe), (ihName, strongIh)]) provedThms bSteps body'
+          | _ => []
+        | .showStep target pr _ =>
+          collectProofHammerTargets fuel' file baseName kind thy namedHyps provedThms pr target
+        | .finishBy .hammer ln =>
+          [{ name := baseName, kind := kind, file := file, line := ln
+           , theory := thy, hyps := namedHyps, provedThms := provedThms, goal := goal }]
+        | .finishBy _ _ => []
+end
+
+/-- Extract every `by hammer` placeholder (and any undischarged Layer 1 `core` obligation when
+    `noTrapsInCore = true`) along with its exact LCF `HolTheory`, hypotheses, and previously proved
+    theorems so Layer 3 `xylem hammer` can run external solvers and replay premises through `HolKernel`. -/
+def collectHammerTargets (tm : TModule) (proofFile? : Option String) (proofSrc? : Option String)
+    (noTrapsInCore : Bool := false) (upstreamIfaces : List VerifiedInterface := []) :
+    Except VerifyError (List HammerTarget) := do
+  if tm.layer == .shell || tm.layer == .ffi then return []
+  let upstreamPreconds := upstreamIfaces.flatMap (·.preconds)
+  let upstreamVerifiedFns := upstreamIfaces.flatMap (·.exportedFns)
+  let upstreamDefs := upstreamIfaces.flatMap (·.exposedDefs)
+  let upstreamOpaqueStubs := upstreamIfaces.flatMap (·.opaqueSigStubs)
+  let upstreamThms := upstreamIfaces.flatMap (·.theorems)
+  let proofFile := proofFile?.getD tm.file
+  let optsBase : HolExportOpts :=
+    { emitTrapVcs := noTrapsInCore
+    , emitDecreasesVcs := noTrapsInCore || proofSrc?.isSome
+    , upstreamPreconds := upstreamPreconds
+    , upstreamVerifiedFns := upstreamVerifiedFns }
+  let baseExport <-
+    match exportModuleToHolWithOpts tm [] optsBase with
+    | .ok exp => .ok exp
+    | .error msg => .error { file := tm.file, line := 1, message := msg }
+  let parseThy : HolTheory :=
+    { baseExport.theory with defs := baseExport.theory.defs ++ upstreamDefs ++ upstreamOpaqueStubs }
+  let isar <-
+    match proofSrc? with
+    | some pSrc => parseIsarFile proofFile parseThy pSrc
+    | none => pure { moduleName := tm.name, decls := [] : IsarFile }
+  let preconds : List FnPrecond :=
+    isar.decls.filterMap fun d =>
+      match d with
+      | .requiresDecl fnName params prop _ => some { fnName := fnName, params := params, prop := prop }
+      | _ => none
+  let fullExport <-
+    match exportModuleToHolWithOpts tm preconds optsBase with
+    | .ok exp => .ok exp
+    | .error msg => .error { file := tm.file, line := 1, message := msg }
+  let thy : HolTheory := { fullExport.theory with defs := fullExport.theory.defs ++ upstreamDefs }
+  let (targets, doneVCs, doneThms) :=
+    isar.decls.foldl
+      (fun (st : List HammerTarget × List String × List (String × Thm)) d =>
+        let (accT, dVCs, dThms) := st
+        let availThms := dThms ++ upstreamThms
+        match d with
+        | .requiresDecl _ _ _ _ => st
+        | .obligationDecl vcName pr _ =>
+          match fullExport.obligations.find? (fun vc => vc.name == vcName) with
+          | none => st
+          | some vc =>
+            let hts := collectProofHammerTargets 64 proofFile vcName "obligation" thy [] availThms pr vc.goal
+            if !hts.isEmpty then (accT ++ hts, dVCs ++ [vcName], dThms)
+            else
+              match checkIsarProof 128 proofFile thy [] availThms pr vc.goal with
+              | .ok th => (accT, dVCs ++ [vcName], dThms ++ [(vcName, th)])
+              | .error _ => (accT, dVCs, dThms)
+        | .dischargeAllDecl .hammer ln =>
+          let rem := fullExport.obligations.filter (fun vc => !dVCs.contains vc.name)
+          let hts := rem.map fun vc =>
+            { name := vc.name, kind := "obligation", file := proofFile, line := ln
+            , theory := thy, hyps := [], provedThms := availThms, goal := vc.goal }
+          (accT ++ hts, dVCs ++ rem.map (·.name), dThms)
+        | .dischargeAllDecl tac ln =>
+          fullExport.obligations.foldl (fun (aT, dv, dt) vc =>
+            if dv.contains vc.name then (aT, dv, dt)
+            else
+              match runTactic proofFile ln thy [] (dt ++ upstreamThms) tac vc.goal with
+              | .ok th => (aT, dv ++ [vc.name], dt ++ [(vc.name, th)])
+              | .error _ => (aT, dv, dt)) st
+        | .theoremDecl tname goal pr _ =>
+          let hts := collectProofHammerTargets 64 proofFile tname "theorem" thy [] availThms pr goal
+          if !hts.isEmpty then (accT ++ hts, dVCs, dThms)
+          else
+            match checkIsarProof 128 proofFile thy [] availThms pr goal with
+            | .ok th => (accT, dVCs, dThms ++ [(tname, th)])
+            | .error _ => (accT, dVCs, dThms))
+      ([], [], [])
+  -- Also collect any remaining undischarged obligations if `noTrapsInCore` is enabled
+  let missingVCs :=
+    if tm.layer == .core && noTrapsInCore then
+      fullExport.obligations.filterMap fun vc =>
+        if doneVCs.contains vc.name then none
+        else
+          some { name := vc.name, kind := "obligation", file := tm.file, line := vc.span.startPos.line
+               , theory := thy, hyps := [], provedThms := doneThms ++ upstreamThms, goal := vc.goal }
+    else []
+  return targets ++ missingVCs
 
 end Xylem.Core

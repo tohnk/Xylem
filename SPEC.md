@@ -406,7 +406,7 @@ The Xylem compiler dogfoods its own 4-layer + separate-proof-file architecture i
   - **Stage 5 (Implemented — Unboxed-by-Default Layout, `Box a`, & Bit-Packed Handles):**
     - Unboxed inline layout for all `tuple`s, `record`s, and non-recursive `data` types (flat primitive records directly C-layout compatible); explicit `Box a` for recursive heap types.
     - Bit-packed 8B `ArenaId`/`GcId` (`32/32`), 16B `SlotId` (`u64/u32/u32`), opt-in 8B `CompactSlotMap`/`CompactSlotId` (`16/24/24`), FIFO freelist, and deterministic slot retirement on generation overflow.
-  - **Stage 6 (Locked — Pending Implementation: Zero-Copy Slices, Higher-Ranked `forall 'a.`, & Decoupled FFI Views):**
+  - **Stage 6 (Implemented — Zero-Copy Slices, Higher-Ranked `forall 'a.`, & Decoupled FFI Views):**
     - Built-in `Copy` `Slice 'a a` and `StrSlice 'a` (`{ ptr, len }`, inclusive `start` / exclusive `end`, explicit conversions, `try*` + trapping/`core`-VC variants).
     - Higher-ranked `forall 'a.` on function types + uniform lifetime elision on `Slice`/`StrSlice`.
     - Symmetric decoupled 2-field C struct (`{ ptr, len }`) FFI views for read-only `&Array T`/`Slice`/`StrSlice` and zero-copy owned affine `Array T` fill (with non-null empty dummy ptr and float finiteness validation).

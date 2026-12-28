@@ -1,0 +1,58 @@
+ffi module Ffi.Platform exposing
+  ( RawVertex(..)
+  , RawEvent(..)
+  , windowOpen
+  , windowClose
+  , windowPollEvents
+  , windowShouldClose
+  , windowWidth
+  , windowHeight
+  , gfxBeginFrame
+  , gfxDrawVertices
+  , gfxEndFrame
+  , gfxUploadTexture
+  , gfxFreeTexture
+  , gfxPresentPixels
+  , gfxHeadlessRender
+  , audioOpen
+  , audioPush
+  , audioQueued
+  , audioClose
+  )
+
+-- 48-byte flat C/Metal-compatible vertex matching `XyPlatVertex` in `platform_macos.m`.
+record RawVertex =
+  { pos : Vec4
+  , color : Vec4
+  , uv : Vec2
+  , texId : UInt32
+  , pad : UInt32
+  }
+
+-- 16-byte flat C-compatible event matching `XyPlatRawEvent` in `platform_macos.m`.
+record RawEvent =
+  { kind : Int32
+  , code : Int32
+  , x : Float32
+  , y : Float32
+  }
+
+foreign windowOpen "xy_plat_window_open" : StrSlice -> Int -> Int -> Int
+foreign windowClose "xy_plat_window_close" : Int -> Unit
+foreign windowPollEvents "xy_plat_window_poll_events" : Int -> Array RawEvent -> (Array RawEvent, Int)
+foreign windowShouldClose "xy_plat_window_should_close" : Int -> Bool
+foreign windowWidth "xy_plat_window_width" : Int -> Int
+foreign windowHeight "xy_plat_window_height" : Int -> Int
+
+foreign gfxBeginFrame "xy_plat_gfx_begin_frame" : Int -> Float32 -> Float32 -> Float32 -> Float32 -> Int
+foreign gfxDrawVertices "xy_plat_gfx_draw_vertices" : Int -> &Array RawVertex -> &Array Vec4 -> Int -> Int
+foreign gfxEndFrame "xy_plat_gfx_end_frame" : Int -> Int
+foreign gfxUploadTexture "xy_plat_gfx_upload_texture" : Int -> Int -> Int -> &Array Byte -> Int
+foreign gfxFreeTexture "xy_plat_gfx_free_texture" : Int -> Int -> Unit
+foreign gfxPresentPixels "xy_plat_gfx_present_pixels" : Int -> Int -> Int -> &Array UInt32 -> Int
+foreign gfxHeadlessRender "xy_plat_headless_render" : Int -> Int -> Float32 -> Float32 -> Float32 -> Float32 -> &Array RawVertex -> &Array Vec4 -> Array Byte -> (Array Byte, Int)
+
+foreign audioOpen "xy_plat_audio_open" : Int -> Int -> Int
+foreign audioPush "xy_plat_audio_push" : Int -> &Array Float32 -> Int
+foreign audioQueued "xy_plat_audio_queued" : Int -> Int
+foreign audioClose "xy_plat_audio_close" : Int -> Unit

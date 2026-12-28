@@ -5867,6 +5867,74 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if blockATest.exitCode != 0 || !containsSubstr blockATest.stdout "PASS DepLib.Pure.test_double" then
     throw <| IO.userError s!"FAIL [block_a_dep_test]: exit={blockATest.exitCode} stdout=`{blockATest.stdout}` stderr=`{blockATest.stderr}`"
 
+  -- Block C end-to-end test: reusable `libs/platform` package (Cocoa + Metal + CoreAudio frameworks,
+  -- zero per-app C code, real Metal GPU offscreen render + QOI roundtrip + `Platform.Window`/`Platform.Audio` link check).
+  let platTestRoot : System.FilePath := "out/block_c_plat_test"
+  IO.FS.createDirAll (platTestRoot / "src")
+  IO.FS.writeFile (platTestRoot / "xylem.toml")
+    ("[package]\nname = \"block_c_plat_test\"\nentry = \"src/Main.xy\"\n\n" ++
+     "[dependencies]\nplatform = \"../../libs/platform\"\n")
+  IO.FS.writeFile (platTestRoot / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import Std.Math\n" ++
+     "import Std.Image\n" ++
+     "import Platform.Types\n" ++
+     "import Platform.Window\n" ++
+     "import Platform.Gfx\n" ++
+     "import Platform.Audio\n\n" ++
+     "-- Exercise linear Window & AudioStream API types in unreachable branch so all symbols link & typecheck cleanly\n" ++
+     "checkLinearApis : Bool -> Bool\n" ++
+     "checkLinearApis runLive =\n" ++
+     "  case runLive of\n" ++
+     "    False -> True\n" ++
+     "    True ->\n" ++
+     "      let okW = case Window.open &\"noop\" 64 64 of\n" ++
+     "            Err _ -> False\n" ++
+     "            Ok win ->\n" ++
+     "              let defer Window.close win\n" ++
+     "                  _ = Window.pollEvents &win\n" ++
+     "              in Window.width &win > 0\n" ++
+     "          okA = case Audio.open 44100 1 of\n" ++
+     "            Err _ -> False\n" ++
+     "            Ok st ->\n" ++
+     "              let defer Audio.close st\n" ++
+     "                  _ = Audio.queuedSamples &st\n" ++
+     "              in True\n" ++
+     "      in okW && okA\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let bg = Math.colorRgba 0.05f32 0.1f32 0.25f32 1.0f32\n" ++
+     "      fg = Math.colorRgba 0.95f32 0.2f32 0.1f32 1.0f32\n" ++
+     "      verts = Types.pushQuad2d [] 16.0f32 16.0f32 32.0f32 32.0f32 &fg 0u32\n" ++
+     "      mvp = Math.mat4Ortho 0.0f32 64.0f32 64.0f32 0.0f32 (-1.0f32) 1.0f32\n" ++
+     "      okApi = checkLinearApis False && Types.test_platform_types ()\n" ++
+     "  in case Gfx.headlessRender 64 64 &bg &verts &mvp of\n" ++
+     "    Err _ -> Console.print c &\"plat_render_err\"\n" ++
+     "    Ok (img, backend) ->\n" ++
+     "      let (rBg, _gBg, bBg, _aBg) = Image.getPixel &img 2 2\n" ++
+     "          (rFg, gFg, bFg, _aFg) = Image.getPixel &img 32 32\n" ++
+     "          okPx = (Byte.toInt rFg > 200) && (Byte.toInt gFg < 80) && (Byte.toInt bFg < 60)\n" ++
+     "              && (Byte.toInt bBg > Byte.toInt rBg)\n" ++
+     "          okQoi = case Image.encodeQoi &img of\n" ++
+     "            Err _ -> False\n" ++
+     "            Ok qoi ->\n" ++
+     "              case Image.decodeQoi &qoi of\n" ++
+     "                Ok img2 -> img == img2\n" ++
+     "                Err _ -> False\n" ++
+     "          tag = case backend of\n" ++
+     "            Gfx.MetalGpu -> \"metal\"\n" ++
+     "            Gfx.CpuFallback -> \"cpu\"\n" ++
+     "      in case okApi && okPx && okQoi of\n" ++
+     "        True -> Console.print c &(String.append \"block_c_ok:\" tag)\n" ++
+     "        False -> Console.print c &\"block_c_bad\"\n")
+  let blockCBin : System.FilePath := "out/block_c_plat_test_bin"
+  let blockCBuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (platTestRoot / "src" / "Main.xy").toString, "-o", blockCBin.toString] }
+  if blockCBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [block_c_platform_build]: exit={blockCBuild.exitCode}\nstderr: {blockCBuild.stderr}"
+  let blockCRun <- IO.Process.output { cmd := blockCBin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if blockCRun.exitCode != 0 || (blockCRun.stdout != "block_c_ok:metal\n" && blockCRun.stdout != "block_c_ok:cpu\n") then
+    throw <| IO.userError s!"FAIL [block_c_platform_run]: exit={blockCRun.exitCode} stdout=`{blockCRun.stdout}` stderr=`{blockCRun.stderr}`"
+
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
   match verifyModulesWithProof [(s!"{name}.xy", xySrc)] s!"{name}.hol" holSrc with

@@ -1,0 +1,113 @@
+core module Platform.Types exposing
+  ( Vertex(..)
+  , vertex2d
+  , vertex3d
+  , pushQuad2d
+  , Event(..)
+  , PlatError(..)
+  , KeyCode(..)
+  , keyCodeFromMac
+  , test_platform_types
+  )
+
+import Std.Math
+
+-- Layer 1 pure vertex representation shared cleanly across `core`, `format`, `libs/ui`, and `Platform.Gfx`.
+record Vertex =
+  { pos : Vec4
+  , color : Vec4
+  , uv : Vec2
+  , texId : UInt32
+  } deriving (Eq, Debug)
+
+vertex2d : Float32 -> Float32 -> &Math.Color -> Float32 -> Float32 -> UInt32 -> Vertex
+vertex2d x y col u v texId =
+  Vertex
+    { pos = Vec4.new x y 0.0f32 1.0f32
+    , color = Math.colorToVec4 col
+    , uv = Vec2.new u v
+    , texId = texId
+    }
+
+vertex3d : Vec3 -> &Math.Color -> Vec2 -> UInt32 -> Vertex
+vertex3d p col uv texId =
+  Vertex
+    { pos = Vec4.new p.x p.y p.z 1.0f32
+    , color = Math.colorToVec4 col
+    , uv = uv
+    , texId = texId
+    }
+
+-- Append a 2-triangle (6-vertex) screen-space quad for rectangle `(x, y, w, h)`.
+pushQuad2d : Array Vertex -> Float32 -> Float32 -> Float32 -> Float32 -> &Math.Color -> UInt32 -> Array Vertex
+pushQuad2d verts x y w h col texId =
+  let x1 = Float32.add x w
+      y1 = Float32.add y h
+      v00 = vertex2d x y col 0.0f32 0.0f32 texId
+      v10 = vertex2d x1 y col 1.0f32 0.0f32 texId
+      v11 = vertex2d x1 y1 col 1.0f32 1.0f32 texId
+      v01 = vertex2d x y1 col 0.0f32 1.0f32 texId
+      verts = Array.push verts (copy v00)
+      verts = Array.push verts v10
+      verts = Array.push verts (copy v11)
+      verts = Array.push verts v00
+      verts = Array.push verts v11
+  in Array.push verts v01
+
+data KeyCode
+  = KeyEscape
+  | KeySpace
+  | KeyEnter
+  | KeyArrowLeft
+  | KeyArrowRight
+  | KeyArrowUp
+  | KeyArrowDown
+  | KeyW
+  | KeyA
+  | KeyS
+  | KeyD
+  | KeyOther Int
+  deriving (Eq, Debug)
+
+-- Standard macOS virtual keycodes (HIToolbox Events.h).
+keyCodeFromMac : Int -> KeyCode
+keyCodeFromMac code =
+  case code of
+    53 -> KeyEscape
+    49 -> KeySpace
+    36 -> KeyEnter
+    123 -> KeyArrowLeft
+    124 -> KeyArrowRight
+    126 -> KeyArrowUp
+    125 -> KeyArrowDown
+    13 -> KeyW
+    0 -> KeyA
+    1 -> KeyS
+    2 -> KeyD
+    other -> KeyOther other
+
+data Event
+  = CloseRequested
+  | Resize Int Int
+  | KeyDown KeyCode
+  | KeyUp KeyCode
+  | MouseMove Float32 Float32
+  | MouseDown Int Float32 Float32
+  | MouseUp Int Float32 Float32
+  deriving (Eq, Debug)
+
+data PlatError
+  = WindowOpenFailed Int
+  | GfxFailed Int
+  | AudioOpenFailed Int
+  | InvalidHandle
+  deriving (Eq, Debug)
+
+test_platform_types : Unit -> Bool
+test_platform_types () =
+  let c = Math.colorRgba 0.2f32 0.8f32 0.4f32 1.0f32
+      vs = pushQuad2d [] 10.0f32 20.0f32 100.0f32 50.0f32 &c 0u32
+  in Array.length &vs == 6
+    && (keyCodeFromMac 53 == KeyEscape)
+    && (keyCodeFromMac 49 == KeySpace)
+    && (keyCodeFromMac 123 == KeyArrowLeft)

@@ -1,0 +1,8 @@
+[package]
+name = "xylem_platform"
+version = "0.1.0"
+
+[package.macos]
+c_shims = ["c/platform_macos.m"]
+c_flags = ["-fobjc-arc"]
+link_flags = ["-framework", "Cocoa", "-framework", "Metal", "-framework", "QuartzCore", "-framework", "AudioToolbox"]

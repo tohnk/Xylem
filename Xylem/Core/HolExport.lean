@@ -2275,48 +2275,51 @@ def exportModuleToHol (tm : TModule) (preconds : List FnPrecond := []) :
     Except String HolModuleExport :=
   exportModuleToHolWithOpts tm preconds {}
 
+/-- Fail-closed expression walk checking whether `e` calls or references any `requires`-guarded
+    upstream `core` function (returns a boundary violation at fuel 0 rather than failing open). -/
+def findRequiresBoundaryViolationExpr (fnSpan : Span)
+    (upstreamPreconds : List (String × FnPrecond)) : Nat -> TExpr -> Option (String × Span)
+  | 0, _ => some ("<expression depth exceeded while checking requires boundary>", fnSpan)
+  | fuel' + 1, e =>
+    let go := findRequiresBoundaryViolationExpr fnSpan upstreamPreconds fuel'
+    match e with
+    | .topRef fnName _ _ sp =>
+      match upstreamPreconds.find? (fun (cn, _) => cn == fnName) with
+      | some (_, pc) => some (pc.fnName, sp)
+      | none => none
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
+      args.findSome? go
+    | .recordLit _ _ fs _ _ => fs.findSome? (fun (_, v) => go v)
+    | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ =>
+      go t
+    | .recordUpdate b _ _ us _ _ =>
+      (go b).orElse fun _ => us.findSome? (fun (_, v) => go v)
+    | .lambda _ body _ _ => go body
+    | .call callee args _ _ =>
+      (go callee).orElse fun _ => args.findSome? go
+    | .binary _ l r _ _ _ =>
+      (go l).orElse fun _ => go r
+    | .letIn bs body _ _ =>
+      (bs.findSome? (fun b => go b.rhs)).orElse fun _ => go body
+    | .caseOf s _ _ arms _ _ =>
+      (go s).orElse fun _ =>
+        arms.findSome? fun a =>
+          match a.body with
+          | some b => go b
+          | none => a.guards.findSome? fun g =>
+              (g.cond.bind go).orElse fun _ => go g.body
+    | .caseGuards gs _ _ =>
+      gs.findSome? fun g =>
+        (g.cond.bind go).orElse fun _ => go g.body
+    | _ => none
+
 /-- Strict `requires` boundary check for unverified Layer 2 (`format`) and Layer 3 (`shell`) modules:
     returns the first forbidden call or first-class reference to an upstream `requires`-guarded
     `core` function (SPEC.md Section 7). -/
 def findRequiresBoundaryViolation (tm : TModule) (upstreamPreconds : List (String × FnPrecond)) :
     Option (String × Span) :=
   if upstreamPreconds.isEmpty then none
-  else
-    let rec walk (fuel : Nat) (e : TExpr) : Option (String × Span) :=
-      match fuel with
-      | 0 => none
-      | fuel' + 1 =>
-        match e with
-        | .topRef fnName _ _ sp =>
-          match upstreamPreconds.find? (fun (cn, _) => cn == fnName) with
-          | some (_, pc) => some (pc.fnName, sp)
-          | none => none
-        | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
-          args.findSome? (walk fuel')
-        | .recordLit _ _ fs _ _ => fs.findSome? (fun (_, v) => walk fuel' v)
-        | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ =>
-          walk fuel' t
-        | .recordUpdate b _ _ us _ _ =>
-          (walk fuel' b).orElse fun _ => us.findSome? (fun (_, v) => walk fuel' v)
-        | .lambda _ body _ _ => walk fuel' body
-        | .call callee args _ _ =>
-          (walk fuel' callee).orElse fun _ => args.findSome? (walk fuel')
-        | .binary _ l r _ _ _ =>
-          (walk fuel' l).orElse fun _ => walk fuel' r
-        | .letIn bs body _ _ =>
-          (bs.findSome? (fun b => walk fuel' b.rhs)).orElse fun _ => walk fuel' body
-        | .caseOf s _ _ arms _ _ =>
-          (walk fuel' s).orElse fun _ =>
-            arms.findSome? fun a =>
-              match a.body with
-              | some b => walk fuel' b
-              | none => a.guards.findSome? fun g =>
-                  (g.cond.bind (walk fuel')).orElse fun _ => walk fuel' g.body
-        | .caseGuards gs _ _ =>
-          gs.findSome? fun g =>
-            (g.cond.bind (walk fuel')).orElse fun _ => walk fuel' g.body
-        | _ => none
-    tm.functions.findSome? (fun f => walk 512 f.body)
+  else tm.functions.findSome? (fun f => findRequiresBoundaryViolationExpr f.span upstreamPreconds 512 f.body)
 
 /-- Pretty-print a `HolModuleExport` for inspection (`xylem export-hol`). -/
 def HolModuleExport.render (exp : HolModuleExport) : String :=

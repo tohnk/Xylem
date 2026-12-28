@@ -2207,13 +2207,14 @@ def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFac
           -- Check `Float.isFinite` rules (`Float.fromInt` requires provable `inI64`!)
           let floatContradicted := facts.negAtoms.any fun na =>
             match na with
-            | .app (.const "Float.isFinite" _) arg =>
+            | .app (.const "Float.isFinite" (.arrow .float .bool)) arg =>
               match arg with
               | .floatLit _ fv => !(fv.isNaN || fv.isInf)
-              | .app (.const "Float.fromInt" _) iArg => argProvablyInI64 les1 iArg
-              | .app (.const "Float.neg" _) inner | .app (.const "Float.abs" _) inner =>
+              | .app (.const "Float.fromInt" (.arrow .int .float)) iArg => argProvablyInI64 les1 iArg
+              | .app (.const "Float.neg" (.arrow .float .float)) inner
+              | .app (.const "Float.abs" (.arrow .float .float)) inner =>
                 facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner))
-              | .app (.const "Float.sqrt" _) inner =>
+              | .app (.const "Float.sqrt" (.arrow .float .float)) inner =>
                 facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
                 facts.posAtoms.any (fun p =>
                   alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)

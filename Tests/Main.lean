@@ -7607,6 +7607,52 @@ private def testProofKernelAndHammerSuite : IO Unit := do
     (match Thm.assume (.eq c1 c2) >>= fun th => Thm.ctorInjective shapeThy th 1 with
      | .error _ => true | .ok _ => false)
 
+  -- 1f. Discriminating TCB soundness regressions (caught by Group 1 Lean 4 proofs!)
+  let bogusIsFin :=
+    HolTerm.app (.const "Float.isFinite" (.arrow .int .bool))
+      (.app (.const "Float.fromInt" (.arrow .int .int)) (.intLit 1))
+  expect "kernel_arithDecide_rejects_mistyped_float_const"
+    (match holTermWellTyped none bogusIsFin, Thm.arithDecide [] bogusIsFin with
+     | .ok .bool, .error _ => true
+     | _, _ => false)
+  let zeroSpan : Span := Span.point { offset := 0, line := 1, col := 1 }
+  let rec wrapNeg (n : Nat) (t : HolTerm) : HolTerm :=
+    match n with | 0 => t | n' + 1 => .neg (wrapNeg n' t)
+  let deepHidden := wrapNeg 1025 (.ctorApp "Secret" "MkSecret" [] (.adt "Secret" []))
+  let opaqueMod : TModule :=
+    { file := "Opaque.xy", layer := .core, name := "Opaque"
+    , exports := [{ name := "leak", kind := .value, span := zeroSpan }]
+    , adts :=
+        [{ name := "Opaque$Secret", displayName := "Secret", isLinear := false
+         , lifetimeParams := [], typeParams := []
+         , ctors := [{ name := "MkSecret", tag := 0, typeName := "Opaque$Secret", lifetimeParams := [], typeParams := [], fieldTys := [] }]
+         , hasEq := false, hasOrd := false, isBuiltin := false }]
+    , records := []
+    , functions :=
+        [{ name := "Opaque$leak", displayName := "leak", quantVars := [], linearVars := [], eqVars := []
+         , params := [], retTy := .int, body := .intLit 0 zeroSpan, span := zeroSpan }]
+    , foreigns := [], subst := [] }
+  let opaqueThy : HolTheory :=
+    { adts := [], defs := [{ name := "leak", params := [], retTy := .int, body := deepHidden }] }
+  expect "isar_buildVerifiedInterface_blocks_depth_1025_hidden_ctor"
+    (match buildVerifiedInterface opaqueMod opaqueThy [] [] with
+     | .ok iface => iface.exposedDefs.isEmpty && iface.opaqueSigStubs.length == 1
+     | .error _ => false)
+  let rec wrapTExprNeg (n : Nat) (e : TExpr) : TExpr :=
+    match n with | 0 => e | n' + 1 => .unary .neg (wrapTExprNeg n' e) .int zeroSpan
+  let deepReqCall :=
+    wrapTExprNeg 513 (.topRef "Core$guarded" [] .int zeroSpan)
+  let fmtMod : TModule :=
+    { file := "Fmt.xy", layer := .format, name := "Fmt", exports := [], adts := [], records := []
+    , functions :=
+        [{ name := "Fmt$caller", displayName := "caller", quantVars := [], linearVars := [], eqVars := []
+         , params := [], retTy := .int, body := deepReqCall, span := zeroSpan }]
+    , foreigns := [], subst := [] }
+  let dummyPrecond : List (String × FnPrecond) :=
+    [("Core$guarded", { fnName := "Core.guarded", params := [("x", .int)], prop := .le (.intLit 0) (.var "x" .int) })]
+  expect "holExport_findRequiresBoundaryViolation_blocks_depth_513_expr"
+    (findRequiresBoundaryViolation fmtMod dummyPrecond |>.isSome)
+
   -- 2. End-to-end Isar proofs exercising EVERY new rule, step, tactic, and core `Array` axiom!
   let richXy :=
     "core module RichProofs exposing (Color(..), Pair(..), double, quad, addOne, sumDown)\n\n" ++

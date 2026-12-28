@@ -1390,39 +1390,39 @@ structure VerifiedInterface where
   theorems : List (String × Thm)              -- `(Mod.thmName, qualifiedThm)`
   deriving Repr
 
-def collectTermSymbols (fuel : Nat) (t : HolTerm) : List String × List String :=
-  -- Returns `(constNames, ctorNames)`
+/-- Fail-closed check for whether `t` references any private function in `privateFnNames`
+    or hidden constructor in `hiddenCtors` (returns `true` at fuel 0 so depth-exceeded terms
+    can never leak private internals across module boundaries). -/
+def termLeaksPrivateChecked (fuel : Nat) (privateFnNames hiddenCtors : List String)
+    (t : HolTerm) : Bool :=
   match fuel with
-  | 0 => ([], [])
+  | 0 => true
   | fuel' + 1 =>
     match t with
-    | .const n _ => ([n], [])
+    | .const n _ => privateFnNames.contains n
     | .app f a =>
-      let (cf, kf) := collectTermSymbols fuel' f
-      let (ca, ka) := collectTermSymbols fuel' a
-      (cf ++ ca, kf ++ ka)
-    | .lam _ _ b | .forall _ _ b | .exists _ _ b | .not b | .neg b => collectTermSymbols fuel' b
+      termLeaksPrivateChecked fuel' privateFnNames hiddenCtors f
+      || termLeaksPrivateChecked fuel' privateFnNames hiddenCtors a
+    | .lam _ _ b | .forall _ _ b | .exists _ _ b | .not b | .neg b =>
+      termLeaksPrivateChecked fuel' privateFnNames hiddenCtors b
     | .eq l r | .and l r | .or l r | .imp l r
     | .add l r | .sub l r | .mul l r | .ediv l r | .emod l r
     | .lt l r | .le l r =>
-      let (cl, kl) := collectTermSymbols fuel' l
-      let (cr, kr) := collectTermSymbols fuel' r
-      (cl ++ cr, kl ++ kr)
+      termLeaksPrivateChecked fuel' privateFnNames hiddenCtors l
+      || termLeaksPrivateChecked fuel' privateFnNames hiddenCtors r
     | .ite c t1 t2 =>
-      let (cc, kc) := collectTermSymbols fuel' c
-      let (c1, k1) := collectTermSymbols fuel' t1
-      let (c2, k2) := collectTermSymbols fuel' t2
-      (cc ++ c1 ++ c2, kc ++ k1 ++ k2)
+      termLeaksPrivateChecked fuel' privateFnNames hiddenCtors c
+      || termLeaksPrivateChecked fuel' privateFnNames hiddenCtors t1
+      || termLeaksPrivateChecked fuel' privateFnNames hiddenCtors t2
     | .ctorApp _ cn es _ =>
-      es.foldl (fun (cs, ks) e =>
-        let (ce, ke) := collectTermSymbols fuel' e
-        (cs ++ ce, ks ++ ke)) ([], [cn])
+      hiddenCtors.contains cn
+      || es.any (termLeaksPrivateChecked fuel' privateFnNames hiddenCtors ·)
     | .matchCtor s _ brs _ =>
-      let (cs0, ks0) := collectTermSymbols fuel' s
-      brs.foldl (fun (cs, ks) (cn, _, b) =>
-        let (cb, kb) := collectTermSymbols fuel' b
-        (cs ++ cb, ks ++ [cn] ++ kb)) (cs0, ks0)
-    | .var _ _ | .intLit _ | .boolLit _ | .charLit _ | .strLit _ | .floatLit _ _ => ([], [])
+      termLeaksPrivateChecked fuel' privateFnNames hiddenCtors s
+      || brs.any (fun (cn, _, b) =>
+          hiddenCtors.contains cn
+          || termLeaksPrivateChecked fuel' privateFnNames hiddenCtors b)
+    | .var _ _ | .intLit _ | .boolLit _ | .charLit _ | .strLit _ | .floatLit _ _ => false
 
 /-- Build a `VerifiedInterface` for a verified module `tm`, respecting opaque exports and private
     functions so downstream proofs can unfold transparent exported defs, invoke exported theorems,
@@ -1451,8 +1451,7 @@ def buildVerifiedInterface (tm : TModule) (thy : HolTheory)
     tm.functions.filterMap fun f =>
       if exportedValNames.contains f.displayName then some f.name else none
   let leaksPrivate (t : HolTerm) : Bool :=
-    let (cs, ks) := collectTermSymbols 1024 t
-    cs.any (privateFnNames.contains ·) || ks.any (hiddenCtors.contains ·)
+    termLeaksPrivateChecked 1024 privateFnNames hiddenCtors t
   let (exposedDefs, opaqueSigStubs) <-
     tm.functions.foldlM
       (fun (acc : List HolFnDef × List HolFnDef) f =>

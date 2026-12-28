@@ -1,0 +1,198 @@
+shell module Main exposing (main)
+
+import Std.Args
+import Std.Math
+import Std.Image
+import Std.Audio
+import Platform.Types
+import Platform.Window
+import Platform.Gfx
+import Platform.Audio as PlatAudio
+import Ui.Widgets
+import Core.Rules
+import Format.Game
+import Format.Render
+
+writeBytesFile : &String -> &Array Byte -> Result IoError Unit
+writeBytesFile path bytes =
+  let f = try File.openWrite path
+      defer File.close f
+      try File.writeBytes !f bytes
+  in Ok ()
+
+runHeadless : Console -> (Console, Int)
+runHeadless c =
+  -- Deterministic scripted game: place apple right ahead of snake, eat it, turn up, render 640x480 on Metal GPU!
+  let st0 = Game.newGame 99 0
+      st = { st0 | food = Game.Cell { x = 11, y = 8 } }
+      (st, ev1) = Game.stepSnake st
+      st = Game.queueTurn st Rules.DirUp
+      (st, ev2) = Game.stepSnake st
+      inp = Widgets.UiInput { mouseX = 0.0f32, mouseY = 0.0f32, mouseDown = False, mouseClicked = False }
+      fr = Render.buildFrame &st inp
+      bg = Math.colorRgba 0.05f32 0.07f32 0.11f32 1.0f32
+      mvp = Math.mat4Ortho 0.0f32 640.0f32 480.0f32 0.0f32 (-1.0f32) 1.0f32
+  in case Gfx.headlessRender 640 480 &bg &fr.verts &mvp of
+    Err err ->
+      let c = Console.eprint c &(String.append "snake render error: " (Types.formatError &err))
+      in (c, 1)
+    Ok (img, backend) ->
+      -- Snake head is at grid cell `(11, 7)` -> pixel center `(16 + 11*24 + 12, 48 + 7*24 + 12) = (292, 228)`
+      let (hr, hg, _hb, _ha) = Image.getPixel &img 292 228
+          okHeadPx = Byte.toInt hg > 150 && Byte.toInt hg > Byte.toInt hr
+          eat = Render.synthEatSfx ()
+          okSfx = case Audio.encodeWav &eat of
+            Ok bs -> Array.length &bs > 4000
+            Err _ -> False
+          okQoi = case Image.encodeQoi &img of
+            Err _ -> False
+            Ok qoiBytes ->
+              let _ = writeBytesFile &"out/snake_frame.qoi" &qoiBytes
+              in case Image.decodeQoi &qoiBytes of
+                Ok img2 -> img == img2
+                Err _ -> False
+          bTag = case backend of
+            Gfx.MetalGpu -> "metal"
+            Gfx.CpuFallback -> "cpu"
+      in case ev1 == Game.EvAte && ev2 == Game.EvNone && st.score == 10 && Array.length &st.body == 4
+              && okHeadPx && okQoi && okSfx of
+        False -> (Console.eprint c &"snake headless verification failed", 1)
+        True ->
+          let msg = String.append "snake_ok:backend="
+                      (String.append bTag
+                        (String.append ":score="
+                          (String.append (String.fromInt st.score)
+                            (String.append ":len="
+                              (String.append (String.fromInt (Array.length &st.body))
+                                (String.append ":verts=" (String.fromInt (Array.length &fr.verts))))))))
+          in (Console.print c &msg, 0)
+
+applyEventsLoop :
+  &Array Types.Event -> Int -> Int ->
+  Game.SnakeState -> Float32 -> Float32 -> Bool -> Bool -> Bool -> Bool ->
+  (Game.SnakeState, Float32, Float32, Bool, Bool, Bool, Bool)
+applyEventsLoop evs i rem st mx my mDown mClick wantReset quit decreases rem =
+  case rem <= 0 of
+    True -> (st, mx, my, mDown, mClick, wantReset, quit)
+    False ->
+      case Array.get evs i of
+        Types.CloseRequested -> applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick wantReset True
+        Types.KeyDown Types.KeyEscape -> applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick wantReset True
+        Types.KeyDown Types.KeyArrowUp -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirUp) mx my mDown mClick wantReset quit
+        Types.KeyDown Types.KeyW -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirUp) mx my mDown mClick wantReset quit
+        Types.KeyDown Types.KeyArrowDown -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirDown) mx my mDown mClick wantReset quit
+        Types.KeyDown Types.KeyS -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirDown) mx my mDown mClick wantReset quit
+        Types.KeyDown Types.KeyArrowLeft -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirLeft) mx my mDown mClick wantReset quit
+        Types.KeyDown Types.KeyA -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirLeft) mx my mDown mClick wantReset quit
+        Types.KeyDown Types.KeyArrowRight -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirRight) mx my mDown mClick wantReset quit
+        Types.KeyDown Types.KeyD -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirRight) mx my mDown mClick wantReset quit
+        Types.KeyDown Types.KeySpace -> applyEventsLoop evs (i + 1) (rem - 1) (Game.togglePause st) mx my mDown mClick wantReset quit
+        Types.KeyDown Types.KeyEnter ->
+          let wantReset = case st.status of
+                Rules.GameOver -> True
+                _ -> wantReset
+          in applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick wantReset quit
+        Types.KeyDown (Types.KeyOther 15) -> -- macOS 'R' key
+          applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick True quit
+        Types.MouseMove x y -> applyEventsLoop evs (i + 1) (rem - 1) st x y mDown mClick wantReset quit
+        Types.MouseDown _ x y -> applyEventsLoop evs (i + 1) (rem - 1) st x y True True wantReset quit
+        Types.MouseUp _ x y -> applyEventsLoop evs (i + 1) (rem - 1) st x y False mClick wantReset quit
+        _ -> applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick wantReset quit
+
+playLoop :
+  &Window.Window -> &PlatAudio.AudioStream -> &Audio.Wave -> &Audio.Wave ->
+  Game.SnakeState -> Int -> Int -> Float32 -> Float32 -> Bool -> Unit
+partial playLoop win audio eatSfx crashSfx st lastTickNs accumMs mx my mDown =
+  case Window.shouldClose win of
+    True -> ()
+    False ->
+      let nowNs = Time.monotonicNs ()
+          dtMs = (nowNs - lastTickNs) / 1000000
+          dtClamped = case dtMs < 0 of
+            True -> 0
+            False ->
+              case dtMs > 100 of
+                True -> 100
+                False -> dtMs
+          evs = Window.pollEvents win
+          (st, mx, my, mDown, mClick, keyReset, quit) =
+            applyEventsLoop &evs 0 (Array.length &evs) st mx my mDown False False False
+      in case quit of
+        True -> ()
+        False ->
+          let w = Window.width win
+              h = Window.height win
+              scaleX = case w > 0 of
+                True -> Float32.div 640.0f32 (Float32.fromInt w)
+                False -> 1.0f32
+              scaleY = case h > 0 of
+                True -> Float32.div 480.0f32 (Float32.fromInt h)
+                False -> 1.0f32
+              uiIn = Widgets.UiInput
+                { mouseX = Float32.mul mx scaleX
+                , mouseY = Float32.mul my scaleY
+                , mouseDown = mDown
+                , mouseClicked = mClick
+                }
+              fr = Render.buildFrame &st uiIn
+              wantReset = keyReset || fr.resetClicked
+              st = case wantReset of
+                True -> Game.newGame (nowNs % 1000000) st.bestScore
+                False ->
+                  case fr.pauseClicked of
+                    True -> Game.togglePause st
+                    False -> st
+              interval = Rules.tickIntervalMs st.score
+              nextAccum = case wantReset of
+                True -> 0
+                False -> accumMs + dtClamped
+              (st, nextAccum) = case nextAccum >= interval of
+                False -> (st, nextAccum)
+                True ->
+                  let (st2, tickEv) = Game.stepSnake st
+                      _ = case tickEv of
+                        Game.EvAte -> PlatAudio.push audio &eatSfx.samples
+                        Game.EvDied -> PlatAudio.push audio &crashSfx.samples
+                        Game.EvNone -> 0
+                  in (st2, nextAccum - interval)
+              bg = Math.colorRgba 0.05f32 0.07f32 0.11f32 1.0f32
+              mvp = Math.mat4Ortho 0.0f32 640.0f32 480.0f32 0.0f32 (-1.0f32) 1.0f32
+              _ = case Gfx.beginFrame win &bg of
+                Err _ -> ()
+                Ok () ->
+                  let _ = Gfx.drawVertices win &fr.verts &mvp 0
+                      _ = Gfx.endFrame win
+                  in ()
+              frameMs = (Time.monotonicNs () - nowNs) / 1000000
+              () = case frameMs < 16 of
+                True -> Time.sleepMs (16 - frameMs)
+                False -> ()
+          in playLoop win audio eatSfx crashSfx st nowNs nextAccum mx my mDown
+
+runInteractive : Console -> (Console, Int)
+runInteractive c =
+  case Window.open &"Xylem Snake (100% Pure Xylem + Metal)" 640 480 of
+    Err err -> (Console.eprint c &(String.append "window open failed: " (Types.formatError &err)), 1)
+    Ok win ->
+      let defer Window.close win
+      in case PlatAudio.open 22050 1 of
+        Err err -> (Console.eprint c &(String.append "audio open failed: " (Types.formatError &err)), 1)
+        Ok audio ->
+          let defer PlatAudio.close audio
+              eatSfx = Render.synthEatSfx ()
+              crashSfx = Render.synthCrashSfx ()
+              t0 = Time.monotonicNs ()
+              st0 = Game.newGame (t0 % 1000000) 0
+              () = playLoop &win &audio &eatSfx &crashSfx st0 t0 0 0.0f32 0.0f32 False
+          in (c, 0)
+
+main : Console -> (Console, Int)
+main c =
+  let headless = case Process.args () of
+        Err _ -> False
+        Ok argv ->
+          let parsed = Args.parse &argv
+          in Args.hasFlag &parsed &"--headless"
+  in case headless of
+    True -> runHeadless c
+    False -> runInteractive c

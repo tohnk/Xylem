@@ -6035,6 +6035,35 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if !(<- System.FilePath.pathExists "out/gui_game_frame.qoi") || !(<- System.FilePath.pathExists "out/gui_game_sfx.wav") then
     throw <| IO.userError "FAIL [block_d_gui_outputs]: expected out/gui_game_frame.qoi and out/gui_game_sfx.wav"
 
+  -- 4. Demo 3: Classic Snake game (`examples/snake`, 100% pure Xylem, zero C code, `no_traps_in_core = true`!)
+  let snakeVerify <- IO.Process.output
+    { cmd := xylemBin.toString
+    , args := #["verify", "examples/snake/src/Main.xy"] }
+  if snakeVerify.exitCode != 0 || !containsSubstr snakeVerify.stdout "verified: Core.Rules (core, 8/8 obligations, 13 theorem(s))" then
+    throw <| IO.userError s!"FAIL [snake_verify]: exit={snakeVerify.exitCode} stdout=`{snakeVerify.stdout}` stderr=`{snakeVerify.stderr}`"
+  let snakeUnit <- IO.Process.output
+    { cmd := xylemBin.toString
+    , args := #["test", "examples/snake/src/Core/Rules.xy", "examples/snake/src/Format/Game.xy", "examples/snake/src/Format/Render.xy"] }
+  if snakeUnit.exitCode != 0
+      || !containsSubstr snakeUnit.stdout "PASS Core.Rules.test_snake_rules"
+      || !containsSubstr snakeUnit.stdout "PASS Format.Game.test_snake_gameplay"
+      || !containsSubstr snakeUnit.stdout "PASS Format.Render.test_snake_render" then
+    throw <| IO.userError s!"FAIL [snake_test]: exit={snakeUnit.exitCode} stdout=`{snakeUnit.stdout}` stderr=`{snakeUnit.stderr}`"
+  let snakeBin : System.FilePath := "out/snake"
+  let snakeBuild <- IO.Process.output
+    { cmd := xylemBin.toString
+    , args := #["build", "examples/snake/src/Main.xy", "-o", snakeBin.toString] }
+  if snakeBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [snake_build]: exit={snakeBuild.exitCode}\nstderr: {snakeBuild.stderr}"
+  let snakeRun <- IO.Process.output
+    { cmd := snakeBin.toString, args := #["--headless"], env := leakEnv }
+  if snakeRun.exitCode != 0
+      || (!containsSubstr snakeRun.stdout "snake_ok:backend=metal:score=10:len=4:verts="
+          && !containsSubstr snakeRun.stdout "snake_ok:backend=cpu:score=10:len=4:verts=") then
+    throw <| IO.userError s!"FAIL [snake_headless_run]: exit={snakeRun.exitCode} stdout=`{snakeRun.stdout}` stderr=`{snakeRun.stderr}`"
+  if !(<- System.FilePath.pathExists "out/snake_frame.qoi") then
+    throw <| IO.userError "FAIL [snake_outputs]: expected out/snake_frame.qoi"
+
 private def assertVerifyOk (name : String) (xySrc : String) (holSrc : String)
     (minObligations : Nat) (minTheorems : Nat) : IO Unit := do
   match verifyModulesWithProof [(s!"{name}.xy", xySrc)] s!"{name}.hol" holSrc with

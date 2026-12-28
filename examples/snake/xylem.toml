@@ -1,0 +1,11 @@
+[package]
+name = "snake"
+version = "0.1.0"
+entry = "src/Main.xy"
+
+[dependencies]
+platform = "../../libs/platform"
+ui = "../../libs/ui"
+
+[verify]
+no_traps_in_core = true

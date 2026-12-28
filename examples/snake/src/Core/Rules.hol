@@ -1,0 +1,32 @@
+proof Core.Rules
+
+discharge_all by simp [clampScore]
+
+theorem turnDir_blocks_left_right : turnDir DirLeft DirRight = DirLeft by simp [turnDir, isOpposite]
+
+theorem turnDir_blocks_up_down : turnDir DirUp DirDown = DirUp by simp [turnDir, isOpposite]
+
+theorem stepScore_nonneg : forall (s : Int). stepScore s >= 0
+proof
+  fix s : Int
+  unfold stepScore
+  unfold clampScore
+  by arith
+qed
+
+theorem maxScore_ge_both : forall (a : Int). forall (b : Int). maxScore a b >= clampScore a /\ maxScore a b >= clampScore b
+proof
+  fix a : Int
+  fix b : Int
+  unfold maxScore
+  unfold clampScore
+  by arith
+qed
+
+theorem tickIntervalMs_bounded : forall (s : Int). 65 <= tickIntervalMs s /\ tickIntervalMs s <= 140
+proof
+  fix s : Int
+  unfold tickIntervalMs
+  unfold tickIntervalForApples
+  by arith
+qed

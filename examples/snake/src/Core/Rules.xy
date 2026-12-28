@@ -1,0 +1,131 @@
+core module Core.Rules exposing
+  ( Dir(..)
+  , Status(..)
+  , gridWidth
+  , gridHeight
+  , isOpposite
+  , turnDir
+  , inBounds
+  , nextHeadX
+  , nextHeadY
+  , clampScore
+  , stepScore
+  , maxScore
+  , tickIntervalForApples
+  , tickIntervalMs
+  , test_snake_rules
+  )
+
+-- Layer 1 formally verified Snake rules (`no_traps_in_core = true`, proved in `Core/Rules.hol`).
+data Dir
+  = DirUp
+  | DirDown
+  | DirLeft
+  | DirRight
+  deriving (Eq, Debug)
+
+data Status
+  = Playing
+  | Paused
+  | GameOver
+  deriving (Eq, Debug)
+
+gridWidth : Unit -> Int
+gridWidth () = 20
+
+gridHeight : Unit -> Int
+gridHeight () = 16
+
+isOpposite : Dir -> Dir -> Bool
+isOpposite a b =
+  case a of
+    DirUp ->
+      case b of
+        DirDown -> True
+        _ -> False
+    DirDown ->
+      case b of
+        DirUp -> True
+        _ -> False
+    DirLeft ->
+      case b of
+        DirRight -> True
+        _ -> False
+    DirRight ->
+      case b of
+        DirLeft -> True
+        _ -> False
+
+-- Ignore instant 180-degree self-reversal turns.
+turnDir : Dir -> Dir -> Dir
+turnDir cur req =
+  case isOpposite cur req of
+    True -> cur
+    False -> req
+
+inBounds : Int -> Int -> Bool
+inBounds x y = x >= 0 && x < 20 && y >= 0 && y < 16
+
+nextHeadX : Int -> Dir -> Int
+nextHeadX x dir =
+  case x < -100 || x > 100 of
+    True -> -1
+    False ->
+      case dir of
+        DirLeft -> x - 1
+        DirRight -> x + 1
+        _ -> x
+
+nextHeadY : Int -> Dir -> Int
+nextHeadY y dir =
+  case y < -100 || y > 100 of
+    True -> -1
+    False ->
+      case dir of
+        DirUp -> y - 1
+        DirDown -> y + 1
+        _ -> y
+
+clampScore : Int -> Int
+clampScore s =
+  case
+    | s < 0 -> 0
+    | s > 1000000 -> 1000000
+    | otherwise -> s
+
+stepScore : Int -> Int
+stepScore s = clampScore (clampScore s + 10)
+
+maxScore : Int -> Int -> Int
+maxScore a b =
+  let ca = clampScore a
+      cb = clampScore b
+  in case ca >= cb of
+    True -> ca
+    False -> cb
+
+-- Arcade speed ramp: starts at 140ms/tick and speeds up by 5ms per apple down to a 65ms floor.
+tickIntervalForApples : Int -> Int
+tickIntervalForApples apples =
+  case
+    | apples <= 0 -> 140
+    | apples >= 15 -> 65
+    | otherwise -> 140 - apples * 5
+
+tickIntervalMs : Int -> Int
+tickIntervalMs score = tickIntervalForApples (clampScore score / 10)
+
+test_snake_rules : Unit -> Bool
+test_snake_rules () =
+  turnDir DirRight DirLeft == DirRight
+    && turnDir DirRight DirUp == DirUp
+    && inBounds 0 0
+    && inBounds 19 15
+    && not (inBounds 20 5)
+    && not (inBounds (-1) 5)
+    && nextHeadX 5 DirRight == 6
+    && nextHeadY 5 DirUp == 4
+    && stepScore 0 == 10
+    && maxScore 30 50 == 50
+    && tickIntervalMs 0 == 140
+    && tickIntervalMs 200 == 65

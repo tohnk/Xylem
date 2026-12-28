@@ -1,0 +1,271 @@
+format module Format.Game exposing
+  ( Cell(..)
+  , TickEvent(..)
+  , SnakeState(..)
+  , newGame
+  , queueTurn
+  , togglePause
+  , stepSnake
+  , test_snake_gameplay
+  )
+
+import Std.Rand
+import Core.Rules
+
+record Cell =
+  { x : Int
+  , y : Int
+  } deriving (Eq, Debug)
+
+data TickEvent
+  = EvNone
+  | EvAte
+  | EvDied
+  deriving (Eq, Debug)
+
+record SnakeState =
+  { body : Array Cell
+  , dir : Rules.Dir
+  , queuedDir : Rules.Dir
+  , food : Cell
+  , score : Int
+  , bestScore : Int
+  , status : Rules.Status
+  , tickCount : Int
+  , rng : Rand.Rng
+  } deriving (Eq, Debug)
+
+bodyContainsLoop : &Array Cell -> Int -> Int -> Int -> Int -> Bool
+bodyContainsLoop body x y i rem decreases rem =
+  case rem <= 0 of
+    True -> False
+    False ->
+      let c = Array.get body i
+      in case c.x == x && c.y == y of
+        True -> True
+        False -> bodyContainsLoop body x y (i + 1) (rem - 1)
+
+bodyContains : &Array Cell -> Int -> Int -> Int -> Bool
+bodyContains body x y checkLen =
+  let n = Array.length body
+      lim = case checkLen < n of
+        True -> checkLen
+        False -> n
+  in bodyContainsLoop body x y 0 lim
+
+-- Scan linearly from random cell index `(0..319)` to guarantee food always spawns on an empty tile.
+findFreeCellLoop : &Array Cell -> Int -> Int -> Cell
+findFreeCellLoop body idx rem decreases rem =
+  let w = Rules.gridWidth ()
+      total = w * Rules.gridHeight ()
+      wrapped = idx % total
+      cx = wrapped % w
+      cy = wrapped / w
+  in case rem <= 0 of
+    True -> Cell { x = cx, y = cy }
+    False ->
+      case bodyContains body cx cy (Array.length body) of
+        False -> Cell { x = cx, y = cy }
+        True -> findFreeCellLoop body (wrapped + 1) (rem - 1)
+
+spawnFood : &Array Cell -> Rand.Rng -> (Cell, Rand.Rng)
+spawnFood body rng =
+  let total = Rules.gridWidth () * Rules.gridHeight ()
+      (rng, startIdx) = Rand.nextIntRange rng 0 (total - 1)
+      cell = findFreeCellLoop body startIdx total
+  in (cell, rng)
+
+newGame : Int -> Int -> SnakeState
+newGame seedVal bestScore =
+  let body =
+        [ Cell { x = 10, y = 8 }
+        , Cell { x = 9, y = 8 }
+        , Cell { x = 8, y = 8 }
+        ]
+      rng0 = Rand.seedInt seedVal
+      (food, rng1) = spawnFood &body rng0
+  in SnakeState
+    { body = body
+    , dir = Rules.DirRight
+    , queuedDir = Rules.DirRight
+    , food = food
+    , score = 0
+    , bestScore = Rules.clampScore bestScore
+    , status = Rules.Playing
+    , tickCount = 0
+    , rng = rng1
+    }
+
+queueTurn : SnakeState -> Rules.Dir -> SnakeState
+queueTurn (SnakeState { body, dir, queuedDir, food, score, bestScore, status, tickCount, rng }) req =
+  let _ = queuedDir
+      nextQ = Rules.turnDir dir req
+  in SnakeState
+    { body = body
+    , dir = dir
+    , queuedDir = nextQ
+    , food = food
+    , score = score
+    , bestScore = bestScore
+    , status = status
+    , tickCount = tickCount
+    , rng = rng
+    }
+
+togglePause : SnakeState -> SnakeState
+togglePause (SnakeState { body, dir, queuedDir, food, score, bestScore, status, tickCount, rng }) =
+  let nextStatus = case status of
+        Rules.Playing -> Rules.Paused
+        Rules.Paused -> Rules.Playing
+        Rules.GameOver -> Rules.GameOver
+  in SnakeState
+    { body = body
+    , dir = dir
+    , queuedDir = queuedDir
+    , food = food
+    , score = score
+    , bestScore = bestScore
+    , status = nextStatus
+    , tickCount = tickCount
+    , rng = rng
+    }
+
+-- Prepend new head cell and keep `keepCount` segments from the old body.
+advanceBodyLoop : &Array Cell -> Int -> Int -> Array Cell -> Array Cell
+advanceBodyLoop old i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let seg = copy (Array.get old i)
+      in advanceBodyLoop old (i + 1) (rem - 1) (Array.push acc seg)
+
+advanceBody : &Array Cell -> Cell -> Bool -> Array Cell
+advanceBody old newHead grow =
+  let n = Array.length old
+      keep = case grow of
+        True -> n
+        False ->
+          case n > 0 of
+            True -> n - 1
+            False -> 0
+  in advanceBodyLoop old 0 keep [newHead]
+
+stepSnake : SnakeState -> (SnakeState, TickEvent)
+stepSnake (SnakeState { body, dir, queuedDir, food, score, bestScore, status, tickCount, rng }) =
+  case status of
+    Rules.Paused ->
+      (SnakeState { body, dir, queuedDir, food, score, bestScore, status, tickCount, rng }, EvNone)
+    Rules.GameOver ->
+      (SnakeState { body, dir, queuedDir, food, score, bestScore, status, tickCount, rng }, EvNone)
+    Rules.Playing ->
+      let nextDir = Rules.turnDir dir queuedDir
+          head = case Array.length &body > 0 of
+            True -> copy (Array.get &body 0)
+            False -> Cell { x = 10, y = 8 }
+          nx = Rules.nextHeadX head.x nextDir
+          ny = Rules.nextHeadY head.y nextDir
+      in case Rules.inBounds nx ny of
+        False ->
+          (SnakeState
+            { body = body
+            , dir = nextDir
+            , queuedDir = nextDir
+            , food = food
+            , score = score
+            , bestScore = bestScore
+            , status = Rules.GameOver
+            , tickCount = tickCount + 1
+            , rng = rng
+            }, EvDied)
+        True ->
+          let ate = nx == food.x && ny == food.y
+              n = Array.length &body
+              -- Authentic Snake rule: if not growing, the tail vacates its square this tick.
+              collideLen = case ate of
+                True -> n
+                False ->
+                  case n > 0 of
+                    True -> n - 1
+                    False -> 0
+          in case bodyContains &body nx ny collideLen of
+            True ->
+              (SnakeState
+                { body = body
+                , dir = nextDir
+                , queuedDir = nextDir
+                , food = food
+                , score = score
+                , bestScore = bestScore
+                , status = Rules.GameOver
+                , tickCount = tickCount + 1
+                , rng = rng
+                }, EvDied)
+            False ->
+              let nextBody = advanceBody &body (Cell { x = nx, y = ny }) ate
+              in case ate of
+                False ->
+                  (SnakeState
+                    { body = nextBody
+                    , dir = nextDir
+                    , queuedDir = nextDir
+                    , food = food
+                    , score = score
+                    , bestScore = bestScore
+                    , status = Rules.Playing
+                    , tickCount = tickCount + 1
+                    , rng = rng
+                    }, EvNone)
+                True ->
+                  let nextScore = Rules.stepScore score
+                      nextBest = Rules.maxScore bestScore nextScore
+                      (nextFood, nextRng) = spawnFood &nextBody rng
+                      totalCells = Rules.gridWidth () * Rules.gridHeight ()
+                      nextStatus = case Array.length &nextBody >= totalCells of
+                        True -> Rules.GameOver
+                        False -> Rules.Playing
+                  in (SnakeState
+                    { body = nextBody
+                    , dir = nextDir
+                    , queuedDir = nextDir
+                    , food = nextFood
+                    , score = nextScore
+                    , bestScore = nextBest
+                    , status = nextStatus
+                    , tickCount = tickCount + 1
+                    , rng = nextRng
+                    }, EvAte)
+
+test_snake_gameplay : Unit -> Bool
+test_snake_gameplay () =
+  let st0 = newGame 42 0
+      -- Place food right in front of head at `(11, 8)` to test eating + growth deterministically.
+      st = { st0 | food = Cell { x = 11, y = 8 } }
+      -- Attempt forbidden 180-degree reversal left -> ignored, still moves right and eats food!
+      st = queueTurn st Rules.DirLeft
+      (st, ev1) = stepSnake st
+      okEat = ev1 == EvAte && st.score == 10 && st.bestScore == 10 && Array.length &st.body == 4
+      -- Turn up and take one step.
+      st = queueTurn st Rules.DirUp
+      (st, ev2) = stepSnake st
+      head2 = copy (Array.get &st.body 0)
+      okTurn = ev2 == EvNone && head2 == Cell { x = 11, y = 7 } && Array.length &st.body == 4
+      -- Pause prevents stepping.
+      tBefore = st.tickCount
+      stP = togglePause st
+      (stP, evP) = stepSnake stP
+      okPause = stP.status == Rules.Paused && evP == EvNone && stP.tickCount == tBefore
+      -- Wall collision triggers GameOver.
+      wallSt = SnakeState
+        { body = [Cell { x = 19, y = 5 }, Cell { x = 18, y = 5 }]
+        , dir = Rules.DirRight
+        , queuedDir = Rules.DirRight
+        , food = Cell { x = 0, y = 0 }
+        , score = 20
+        , bestScore = 20
+        , status = Rules.Playing
+        , tickCount = 5
+        , rng = Rand.seedInt 7
+        }
+      (wallDead, evDead) = stepSnake wallSt
+      okWall = evDead == EvDied && wallDead.status == Rules.GameOver
+  in okEat && okTurn && okPause && okWall

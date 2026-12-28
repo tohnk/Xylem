@@ -26,56 +26,57 @@ structure ProgramCtx where
   functions : List (TFn × Subst)
   foreigns : List CoreForeignFn
 
-/-- Provably injective type mangler for monomorphization (length-prefixed nominal names prevent
-    any collision between user type `Arr_Int_E` and `Array Int`, or `Foo__Int` and `Foo Int`). -/
-def mangleTy : Ty -> String :=
-  let rec go (fuel : Nat) (t : Ty) : String :=
-    match fuel with
-    | 0 => "X"
-    | fuel' + 1 =>
-      match t with
-      | .int => "Int"
-      | .int32 => "Int32"
-      | .uint32 => "UInt32"
-      | .uint64 => "UInt64"
-      | .byte => "Byte"
-      | .float => "Float"
-      | .float32 => "Float32"
-      | .vec2 => "Vec2"
-      | .vec3 => "Vec3"
-      | .vec4 => "Vec4"
-      | .bool => "Bool"
-      | .char => "Char"
-      | .string => "String"
-      | .unit => "Unit"
-      | .console => "Console"
-      | .file => "File"
-      | .array e => "Arr_" ++ go fuel' e ++ "_E"
-      | .slice e => "Slc_" ++ go fuel' e ++ "_E"
-      | .strSlice => "StrSlc"
-      | .box e => "Box_" ++ go fuel' e ++ "_E"
-      | .arena e => "Arn_" ++ go fuel' e ++ "_E"
-      | .arenaId e => "Aid_" ++ go fuel' e ++ "_E"
-      | .slotMap e => "Smp_" ++ go fuel' e ++ "_E"
-      | .slotId e => "Sid_" ++ go fuel' e ++ "_E"
-      | .compactSlotMap e => "Csmp_" ++ go fuel' e ++ "_E"
-      | .compactSlotId e => "Csid_" ++ go fuel' e ++ "_E"
-      | .secondaryMap k v => "Sec_" ++ go fuel' k ++ "_" ++ go fuel' v ++ "_E"
-      | .gcArena e => "Gca_" ++ go fuel' e ++ "_E"
-      | .gcId e => "Gid_" ++ go fuel' e ++ "_E"
-      | .scope => "Scope"
-      | .sender e => "Snd_" ++ go fuel' e ++ "_E"
-      | .receiver e => "Rcv_" ++ go fuel' e ++ "_E"
-      | .reply e => "Rpl_" ++ go fuel' e ++ "_E"
-      | .awaiter e => "Awt_" ++ go fuel' e ++ "_E"
-      | .reqSender q r => "Rqs_" ++ go fuel' q ++ "_" ++ go fuel' r ++ "_E"
-      | .reqReceiver q r => "Rqr_" ++ go fuel' q ++ "_" ++ go fuel' r ++ "_E"
-      | .borrow inner => "Ref_" ++ go fuel' inner
-      | .tuple es => "Tup" ++ toString es.length ++ "_" ++ String.intercalate "_" (es.map (go fuel')) ++ "_E"
-      | .adt n => "A" ++ toString n.length ++ "_" ++ n
-      | .record n => "R" ++ toString n.length ++ "_" ++ n
-      | .fn ps r => "Fn" ++ toString ps.length ++ "_" ++ String.intercalate "_" (ps.map (go fuel')) ++ "_R_" ++ go fuel' r ++ "_E"
-  go 48
+/-! Provably injective structural type mangler for monomorphization (zero fuel truncation;
+    length-prefixed nominal names prevent any collision between user type `Arr_Int_E` and `Array Int`,
+    or `Foo__Int` and `Foo Int`, at arbitrary nesting depth). -/
+mutual
+  def mangleTyList : List Ty -> List String
+    | [] => []
+    | t :: ts => mangleTy t :: mangleTyList ts
+
+  def mangleTy : Ty -> String
+    | .int => "Int"
+    | .int32 => "Int32"
+    | .uint32 => "UInt32"
+    | .uint64 => "UInt64"
+    | .byte => "Byte"
+    | .float => "Float"
+    | .float32 => "Float32"
+    | .vec2 => "Vec2"
+    | .vec3 => "Vec3"
+    | .vec4 => "Vec4"
+    | .bool => "Bool"
+    | .char => "Char"
+    | .string => "String"
+    | .unit => "Unit"
+    | .console => "Console"
+    | .file => "File"
+    | .array e => "Arr_" ++ mangleTy e ++ "_E"
+    | .slice e => "Slc_" ++ mangleTy e ++ "_E"
+    | .strSlice => "StrSlc"
+    | .box e => "Box_" ++ mangleTy e ++ "_E"
+    | .arena e => "Arn_" ++ mangleTy e ++ "_E"
+    | .arenaId e => "Aid_" ++ mangleTy e ++ "_E"
+    | .slotMap e => "Smp_" ++ mangleTy e ++ "_E"
+    | .slotId e => "Sid_" ++ mangleTy e ++ "_E"
+    | .compactSlotMap e => "Csmp_" ++ mangleTy e ++ "_E"
+    | .compactSlotId e => "Csid_" ++ mangleTy e ++ "_E"
+    | .secondaryMap k v => "Sec_" ++ mangleTy k ++ "_" ++ mangleTy v ++ "_E"
+    | .gcArena e => "Gca_" ++ mangleTy e ++ "_E"
+    | .gcId e => "Gid_" ++ mangleTy e ++ "_E"
+    | .scope => "Scope"
+    | .sender e => "Snd_" ++ mangleTy e ++ "_E"
+    | .receiver e => "Rcv_" ++ mangleTy e ++ "_E"
+    | .reply e => "Rpl_" ++ mangleTy e ++ "_E"
+    | .awaiter e => "Awt_" ++ mangleTy e ++ "_E"
+    | .reqSender q r => "Rqs_" ++ mangleTy q ++ "_" ++ mangleTy r ++ "_E"
+    | .reqReceiver q r => "Rqr_" ++ mangleTy q ++ "_" ++ mangleTy r ++ "_E"
+    | .borrow inner => "Ref_" ++ mangleTy inner
+    | .tuple es => "Tup" ++ toString es.length ++ "_" ++ String.intercalate "_" (mangleTyList es) ++ "_E"
+    | .adt n => "A" ++ toString n.length ++ "_" ++ n
+    | .record n => "R" ++ toString n.length ++ "_" ++ n
+    | .fn ps r => "Fn" ++ toString ps.length ++ "_" ++ String.intercalate "_" (mangleTyList ps) ++ "_R_" ++ mangleTy r ++ "_E"
+end
 
 /-- Provably injective generic instantiation mangler: uses `$$` (which NEVER appears in `qualifyName`
     output, as `qualifyName` has at most one `$`!) so `f__Int` and `f a` instantiated at `Int`
@@ -2821,7 +2822,7 @@ mutual
       let rec lowerPlaceBorrowed (pf : Nat) (pe : TExpr) (curSt : MonoState) :
           Except LowerError ((Atom × (CoreExpr -> CoreExpr)) × MonoState) := do
         match pf with
-        | 0 => toAtom pe curSt
+        | 0 => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "borrow place nesting depth limit exceeded" }
         | pf' + 1 =>
           match pe with
           | .localVar name _ sp =>

@@ -253,6 +253,30 @@ private def testUnitCore : IO Unit := do
        | _ => false
      | _ => false)
 
+  -- Group 2 lowering soundness regressions:
+  -- 1. `mangleTy` must NEVER truncate/collide on nested types of depth >= 48 (resolveConcreteTy allows 64!)
+  let rec nestTyArray (n : Nat) (t : Ty) : Ty :=
+    match n with | 0 => t | k + 1 => .array (nestTyArray k t)
+  expect "G2-1 mangleTy does not collide on depth-48 nested types"
+    (mangleTy (nestTyArray 48 .int) != mangleTy (nestTyArray 48 .string) &&
+     mangleInst "id" [nestTyArray 48 .int] != mangleInst "id" [nestTyArray 48 .string])
+
+  -- 2. `lowerPlaceBorrowed` must fail closed (never silently fall back to owned `toAtom`) on depth > 64
+  let rec nestTBorrow (n : Nat) (e : TExpr) : TExpr :=
+    match n with | 0 => e | k + 1 => .borrow (nestTBorrow k e) (.borrow "a" .string) dummySpan
+  let emptyPctx : ProgramCtx :=
+    { entryLayer := .core, entryModuleName := "Test", entryExports := []
+    , adts := [], records := [], functions := [], foreigns := [] }
+  let emptyMono : MonoState :=
+    { nextTemp := 0, nextClosure := 0, adts := [], records := [], functions := [], closures := []
+    , doneFns := [], activeFns := [], doneTypes := [], activeTypes := [], doneEqs := [], doneCmps := [] }
+  let deepCopyExpr : TExpr :=
+    .copyExpr (nestTBorrow 64 (.localVar "x" .string dummySpan)) true .string dummySpan
+  expect "G2-2 lowerPlaceBorrowed fails closed on depth-64 nested borrow chain"
+    (match lowerExpr 128 emptyPctx [] [] [("x", "u_x_0", .string)] deepCopyExpr emptyMono with
+     | .error err => containsSubstr err.message "borrow place nesting depth limit exceeded"
+     | .ok _ => false)
+
 private def assertReject (name : String) (src : String) (expectedSubstr : String) : IO Unit := do
   match compileToCore src with
   | .ok _ =>

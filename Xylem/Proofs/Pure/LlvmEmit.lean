@@ -233,4 +233,89 @@ theorem llvmFnName_injective (n1 n2 : String)
   simp only [String.toList_append, List.append_cancel_left_eq] at hList
   exact encodeLlvmIdent_injective n1 n2 (String.ext_iff.mpr hList)
 
+private theorem takeWhile_ne_dot_append {a b : List Char}
+    (hNoDot : ∀ c ∈ a, c ≠ '.') :
+    List.takeWhile (fun c => c != '.') (a ++ '.' :: b) = a := by
+  induction a with
+  | nil => rfl
+  | cons x xs ih =>
+    have hx : (x != '.') = true := by
+      have hne := hNoDot x (List.mem_cons_self ..)
+      simp [hne]
+    have hxs : ∀ c ∈ xs, c ≠ '.' := fun c hc => hNoDot c (List.mem_cons_of_mem x hc)
+    simp only [List.cons_append, List.takeWhile, hx, ih hxs]
+
+private theorem digitChar_ne_dot : ∀ n : Nat, Nat.digitChar n ≠ '.'
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 => by decide
+  | _ + 16 => by simp [Nat.digitChar]
+
+private theorem toDigitsCore_ne_dot (fuel n : Nat) (acc : List Char)
+    (hAcc : ∀ c ∈ acc, c ≠ '.') :
+    ∀ c ∈ Nat.toDigitsCore 10 fuel n acc, c ≠ '.' := by
+  induction fuel generalizing n acc with
+  | zero => exact hAcc
+  | succ f ih =>
+    simp only [Nat.toDigitsCore]
+    split
+    · intro c hc
+      rcases List.mem_cons.mp hc with rfl | hmem
+      · exact digitChar_ne_dot _
+      · exact hAcc c hmem
+    · exact ih _ _ (fun c hc => by
+        rcases List.mem_cons.mp hc with rfl | hmem
+        · exact digitChar_ne_dot _
+        · exact hAcc c hmem)
+
+private theorem nat_toString_no_dot (n : Nat) : ∀ c ∈ (toString n).toList, c ≠ '.' := by
+  have h : toString n = String.ofList (Nat.toDigitsCore 10 (n + 1) n []) := rfl
+  rw [h, String.toList_ofList]
+  exact toDigitsCore_ne_dot (n + 1) n [] (fun _ hc => nomatch hc)
+
+/-- Delimited SSA register names (`%<pfx>.<id>`) preserve the trailing decimal ID suffix across
+    arbitrary prefixes (ruling out digit-suffix collisions like `%tag32`+`101` vs `%tag`+`32101`
+    or `%ord1`+`6` vs `%ord`+`16`). -/
+theorem formatFreshReg_eq_implies_id_str_eq (p1 p2 : String) (n1 n2 : Nat)
+    (hEq : formatFreshReg p1 n1 = formatFreshReg p2 n2) :
+    toString n1 = toString n2 := by
+  unfold formatFreshReg at hEq
+  have hRev : ((("%" ++ p1 ++ "." ++ toString n1).toList).reverse) =
+              ((("%" ++ p2 ++ "." ++ toString n2).toList).reverse) :=
+    congrArg (fun s => s.toList.reverse) hEq
+  simp only [String.toList_append, List.reverse_append] at hRev
+  have hDot : ".".toList.reverse = ['.'] := rfl
+  rw [hDot] at hRev
+  have h1 : ∀ c ∈ (toString n1).toList.reverse, c ≠ '.' := fun c hc =>
+    nat_toString_no_dot n1 c (List.mem_reverse.mp hc)
+  have h2 : ∀ c ∈ (toString n2).toList.reverse, c ≠ '.' := fun c hc =>
+    nat_toString_no_dot n2 c (List.mem_reverse.mp hc)
+  have hTake := congrArg (List.takeWhile (fun c => c != '.')) hRev
+  simp only [List.cons_append, List.nil_append] at hTake
+  rw [takeWhile_ne_dot_append h1, takeWhile_ne_dot_append h2] at hTake
+  exact String.ext_iff.mpr (List.reverse_inj.mp hTake)
+
+/-- Same collision-freedom guarantee for basic block labels (`<pfx>.<id>`). -/
+theorem formatFreshLbl_eq_implies_id_str_eq (p1 p2 : String) (n1 n2 : Nat)
+    (hEq : formatFreshLbl p1 n1 = formatFreshLbl p2 n2) :
+    toString n1 = toString n2 := by
+  unfold formatFreshLbl at hEq
+  have hRev : (((p1 ++ "." ++ toString n1).toList).reverse) =
+              (((p2 ++ "." ++ toString n2).toList).reverse) :=
+    congrArg (fun s => s.toList.reverse) hEq
+  simp only [String.toList_append, List.reverse_append] at hRev
+  have hDot : ".".toList.reverse = ['.'] := rfl
+  rw [hDot] at hRev
+  have h1 : ∀ c ∈ (toString n1).toList.reverse, c ≠ '.' := fun c hc =>
+    nat_toString_no_dot n1 c (List.mem_reverse.mp hc)
+  have h2 : ∀ c ∈ (toString n2).toList.reverse, c ≠ '.' := fun c hc =>
+    nat_toString_no_dot n2 c (List.mem_reverse.mp hc)
+  have hTake := congrArg (List.takeWhile (fun c => c != '.')) hRev
+  simp only [List.cons_append, List.nil_append] at hTake
+  rw [takeWhile_ne_dot_append h1, takeWhile_ne_dot_append h2] at hTake
+  exact String.ext_iff.mpr (List.reverse_inj.mp hTake)
+
+theorem formatFreshReg_concrete_no_collision :
+    formatFreshReg "tag32" 101 ≠ formatFreshReg "tag" 32101 ∧
+    formatFreshReg "ord1" 6 ≠ formatFreshReg "ord" 16 := by
+  exact ⟨by decide, by decide⟩
+
 end Xylem.Pure

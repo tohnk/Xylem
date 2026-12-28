@@ -419,8 +419,14 @@ private def emitLine (line : String) (st : EmitState) : EmitState :=
 private def emitLabel (lbl : String) (st : EmitState) : EmitState :=
   { st with currentBlock := lbl, lines := s!"{lbl}:" :: st.lines }
 
+def formatFreshReg (pfx : String) (id : Nat) : String :=
+  "%" ++ pfx ++ "." ++ toString id
+
+def formatFreshLbl (pfx : String) (id : Nat) : String :=
+  pfx ++ "." ++ toString id
+
 private def freshReg (pfx : String) (st : EmitState) : String × EmitState :=
-  (s!"%{pfx}{st.nextId}", { st with nextId := st.nextId + 1 })
+  (formatFreshReg pfx st.nextId, { st with nextId := st.nextId + 1 })
 
 private def emitEntryAlloca (pfx llvmT : String) (st : EmitState) : String × EmitState :=
   let (r, st1) := freshReg pfx st
@@ -430,7 +436,7 @@ private def finishFunctionLines (header : String) (st : EmitState) : String :=
   String.intercalate "\n" ([header, "entry:"] ++ st.entryAllocas.reverse ++ st.lines.reverse ++ ["}"])
 
 private def freshLbl (pfx : String) (st : EmitState) : String × EmitState :=
-  (s!"{pfx}_{st.nextId}", { st with nextId := st.nextId + 1 })
+  (formatFreshLbl pfx st.nextId, { st with nextId := st.nextId + 1 })
 
 private abbrev VarMap := List (String × String)
 private abbrev StrTable := List (String × String × Nat) -- `(str, globalName, byteLen)`

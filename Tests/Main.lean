@@ -4764,6 +4764,28 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     , ("BlockBStdTest.xy", blockBMain) ]
     (.ok (.int 1010))
 
+  -- Discriminating regression test: `freshReg` digit-suffix prefix collision (`%ord1`+`6` vs `%ord`+`16`,
+  -- `%tag32`+`101` vs `%tag`+`32101`) previously failed `opt -passes=verify` with `multiple definition of local value`!
+  runDifferentialCase tc "llvm_reg_fresh_ssa_no_prefix_collision"
+    ("core module SsaCollisionRepro exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let c0 = Int.compare &1 &2\n" ++
+     "      c1 = Int.compare &2 &3\n" ++
+     "      x = 1 + 2\n" ++
+     "      c2 = Int.compare &x &4\n" ++
+     "      c3 = Int.compare &4 &5\n" ++
+     "      c4 = Int.compare &5 &6\n" ++
+     "      c5 = Int.compare &6 &7\n" ++
+     "      c6 = Int.compare &7 &8\n" ++
+     "      c7 = Int.compare &8 &9\n" ++
+     "      c8 = Int.compare &9 &10\n" ++
+     "      c9 = Int.compare &10 &11\n" ++
+     "  in case c0 == c1 && c2 == c3 && c4 == c5 && c6 == c7 && c8 == c9 of\n" ++
+     "    True -> 1\n" ++
+     "    False -> 0\n")
+    (.ok (.int 1))
+
 private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 1. Layer 3 `shell` linear IO (`Console` + `File` write/close/readAll/close + 0 alloc & 0 FD leaks!)
   IO.FS.createDirAll "out"

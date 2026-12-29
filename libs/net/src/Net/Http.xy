@@ -4,6 +4,9 @@ shell module Net.Http exposing
   , HttpStream
   , openStream
   , openStreamWithCa
+  , openStreamCancel
+  , openStreamWithCaCancel
+  , waitHeaders
   , readChunk
   , status
   , responseHeaders
@@ -59,8 +62,42 @@ addHeadersLoop handleId hdrs i rem decreases rem =
         True -> Err (HttpInvalidRequest "invalid HTTP header name or value")
         False -> addHeadersLoop handleId hdrs (i + 1) (rem - 1)
 
-openStreamWithCa : &String -> &String -> &Array (String, String) -> &Array Byte -> &String -> Int -> Result HttpError HttpStream
-openStreamWithCa method url headers body caBundlePath connectTimeoutMs =
+waitHeadersLoop : Int -> &CancelToken -> Bool -> Int -> Result HttpError Int
+partial waitHeadersLoop handleId tok hasDeadline deadlineMs =
+  case Cancel.isCancelled tok of
+    True -> Err HttpCancelled
+    False ->
+      let waitSlice = case hasDeadline of
+            False -> 50
+            True ->
+              let rem = deadlineMs - Time.monotonicMs ()
+              in case
+                | rem <= 0 -> 0
+                | rem < 50 -> rem
+                | otherwise -> 50
+      in case hasDeadline && waitSlice <= 0 of
+        True -> Err HttpTimedOut
+        False ->
+          let rc = Net.streamWaitHeaders handleId waitSlice
+          in case
+            | rc == 0 -> Ok (Net.streamStatus handleId)
+            | rc == -1 -> waitHeadersLoop handleId tok hasDeadline deadlineMs
+            | otherwise ->
+              let code = -(rc + 10)
+                  msg = readErrorMsg handleId
+              in Err (HttpTransportError code msg)
+
+-- Wait cancellably for HTTP response status & headers to arrive, returning the HTTP status code.
+waitHeaders : &HttpStream -> &CancelToken -> Int -> Result HttpError Int
+waitHeaders st tok timeoutMs =
+  let hasDeadline = timeoutMs >= 0
+      deadlineMs = case hasDeadline of
+        True -> Time.monotonicMs () + timeoutMs
+        False -> 0
+  in waitHeadersLoop st.id tok hasDeadline deadlineMs
+
+openStreamRawWithCa : &String -> &String -> &Array (String, String) -> &Array Byte -> &String -> Int -> Result HttpError HttpStream
+openStreamRawWithCa method url headers body caBundlePath connectTimeoutMs =
   let hid = Net.streamNew (String.asSlice method) (String.asSlice url) connectTimeoutMs
   in case hid <= 0 of
     True -> Err (HttpInvalidRequest "invalid HTTP method/URL or too many active streams")
@@ -93,6 +130,32 @@ openStreamWithCa method url headers body caBundlePath connectTimeoutMs =
                           _ = Net.streamClose hid
                       in Err (HttpTransportError (-src - 10) msg)
                     False -> Ok (HttpStream { id = hid })
+
+openStreamWithCaCancel : &String -> &String -> &Array (String, String) -> &Array Byte -> &String -> &CancelToken -> Int -> Result HttpError HttpStream
+openStreamWithCaCancel method url headers body caBundlePath tok timeoutMs =
+  let connectMs = case timeoutMs > 0 of
+        True -> timeoutMs
+        False -> 30000
+      st = try openStreamRawWithCa method url headers body caBundlePath connectMs
+      waitMs = case timeoutMs > 0 of
+        True -> timeoutMs
+        False -> -1
+  in case waitHeaders &st tok waitMs of
+    Ok _ -> Ok st
+    Err e ->
+      let () = close st
+      in Err e
+
+openStreamCancel : &String -> &String -> &Array (String, String) -> &Array Byte -> &CancelToken -> Int -> Result HttpError HttpStream
+openStreamCancel method url headers body tok timeoutMs =
+  openStreamWithCaCancel method url headers body &"" tok timeoutMs
+
+openStreamWithCa : &String -> &String -> &Array (String, String) -> &Array Byte -> &String -> Int -> Result HttpError HttpStream
+openStreamWithCa method url headers body caBundlePath connectTimeoutMs =
+  let (trig, tok) = Cancel.new ()
+      defer Cancel.closeTrigger trig
+      defer Cancel.closeToken tok
+  in openStreamWithCaCancel method url headers body caBundlePath &tok connectTimeoutMs
 
 openStream : &String -> &String -> &Array (String, String) -> &Array Byte -> Int -> Result HttpError HttpStream
 openStream method url headers body connectTimeoutMs =
@@ -194,15 +257,11 @@ requestWithCa method url headers body caBundlePath tok timeoutMs =
       deadlineMs = case hasDeadline of
         True -> Time.monotonicMs () + timeoutMs
         False -> 0
-      connectMs = case hasDeadline of
-        True -> timeoutMs
-        False -> 30000
-      st = try openStreamWithCa method url headers body caBundlePath connectMs
+      st = try openStreamWithCaCancel method url headers body caBundlePath tok timeoutMs
       defer close st
       respBody = try collectBodyLoop &st tok hasDeadline deadlineMs []
       code = status &st
       respHdrs = responseHeaders &st
-      _ = close st
   in Ok (HttpResponse { status = code, headers = respHdrs, body = respBody })
 
 request : &String -> &String -> &Array (String, String) -> &Array Byte -> &CancelToken -> Int -> Result HttpError HttpResponse

@@ -94,7 +94,7 @@ def compileModulesToCore (sources : List (String × String)) : Except CompileErr
   let rawProg <-
     match lowerModules orderedTMods with
     | .ok p => pure p
-    | .error e => throw { file := "<lowering>", span := e.span, message := e.message }
+    | .error e => throw { file := e.file, span := e.span, message := e.message }
 
   -- 5. Fail-closed deterministic affine drop insertion + early / pre-tail-call drop hoisting
   match insertProgramDropsChecked rawProg with

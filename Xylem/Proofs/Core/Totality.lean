@@ -318,6 +318,10 @@ theorem decreases_check_implies_wf_descent (val : String -> Int) (conds : List L
 def evalTExprInt? (val : String -> Int) : TExpr -> Option Int
   | .intLit n _ => some n
   | .localVar v _ _ => some (val v)
+  | .call (.builtinRef op _ _ _) [arg] _ _ =>
+    match lenBuiltinTag? op, unwrapLocalVar? arg with
+    | some tag, some v => some (val s!"@len:{tag}:{v}")
+    | _, _ => none
   | .unary .neg arg _ _ => (evalTExprInt? val arg).map (- ·)
   | .binary .add l r _ _ _ =>
     match evalTExprInt? val l, evalTExprInt? val r with
@@ -389,6 +393,15 @@ theorem texprToLin?_sound (fuel : Nat) (val : String -> Int) (e : TExpr) (lin : 
     · rename_i v ty sp
       simp only [Option.some.injEq] at h; subst h
       simp [evalTExprInt?, evalLinExpr, LinExpr.ofVar, evalLinCoeffs]
+    · rename_i op b1 b2 b3 arg ct sp
+      cases htag : lenBuiltinTag? op with
+      | none => simp [htag] at h
+      | some tag =>
+        cases hv : unwrapLocalVar? arg with
+        | none => simp [htag, hv] at h
+        | some v =>
+          simp only [htag, hv, Option.some.injEq] at h; subst h
+          simp [evalTExprInt?, htag, hv, evalLinExpr, LinExpr.ofVar, evalLinCoeffs]
     · rename_i arg ty sp
       cases ha : texprToLin? fuel' arg with
       | none => simp [ha] at h

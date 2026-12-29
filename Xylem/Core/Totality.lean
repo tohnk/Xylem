@@ -57,7 +57,29 @@ def LinExpr.scale (k : Int) (a : LinExpr) : LinExpr :=
   if k == 0 then LinExpr.zero
   else { const := k * a.const, coeffs := a.coeffs.map (fun (v, c) => (v, k * c)) }
 
-/-- Parse a `TExpr` into a normalized `LinExpr` if it is a linear integer combination. -/
+/-- Extract the underlying variable name from a synthetic length atom (`@len:<op>:<var>`)
+    so shadowing and alias invalidation treat `@len:<op>:v` identically to `v`. -/
+def linAtomBaseVar (atom : String) : String :=
+  if atom.startsWith "@len:" then
+    match atom.splitOn ":" with
+    | ["@len", _, v] => v
+    | _ => atom
+  else atom
+
+def lenBuiltinTag? : BuiltinOp -> Option String
+  | .arrayLength => some "Array.length"
+  | .stringLength => some "String.length"
+  | .strSliceLen => some "StrSlice.len"
+  | .sliceLen => some "Slice.len"
+  | _ => none
+
+def unwrapLocalVar? : TExpr -> Option String
+  | .localVar v _ _ => some v
+  | .borrow (.localVar v _ _) _ _ => some v
+  | _ => none
+
+/-- Parse a `TExpr` into a normalized `LinExpr` if it is a linear integer combination
+    (including invariant length atoms `Array.length xs`, `String.length s`, `StrSlice.len sv`, `Slice.len sl`). -/
 def texprToLin? (fuel : Nat) (e : TExpr) : Option LinExpr :=
   match fuel with
   | 0 => none
@@ -65,6 +87,10 @@ def texprToLin? (fuel : Nat) (e : TExpr) : Option LinExpr :=
     match e with
     | .intLit n _ => some (LinExpr.ofInt n)
     | .localVar v _ _ => some (LinExpr.ofVar v)
+    | .call (.builtinRef op _ _ _) [arg] _ _ =>
+      match lenBuiltinTag? op, unwrapLocalVar? arg with
+      | some tag, some v => some (LinExpr.ofVar s!"@len:{tag}:{v}")
+      | _, _ => none
     | .unary .neg arg _ _ =>
       match texprToLin? fuel' arg with
       | some l => some l.neg
@@ -104,7 +130,7 @@ inductive LinCond where
   deriving Repr, BEq
 
 def linExprMentionsAny (names : List String) (e : LinExpr) : Bool :=
-  e.coeffs.any (fun (v, _) => names.contains v)
+  e.coeffs.any (fun (v, _) => names.contains v || names.contains (linAtomBaseVar v))
 
 def linCondMentionsAny (names : List String) : LinCond -> Bool
   | .leZero e | .neqZero e => linExprMentionsAny names e
@@ -488,7 +514,7 @@ private def hasStructuralWitness (f : TFn) (calls : List CallSite) : Bool :=
 /-- Verify a single recursive call under explicit `decreases` measures `callerDec` and `calleeDec`.
     Note: `callerDec` always refers to `caller`'s original unshadowed parameters (NEVER rewritten
     by inner shadowed `cs.aliases`!). -/
-private def checkDecreasesCall (file : String) (caller : TFn) (callee : TFn)
+private def checkDecreasesCall (file : String) (layer : Layer) (caller : TFn) (callee : TFn)
     (callerDec calleeDec : TExpr) (cs : CallSite) (strictLowerBound : Bool) :
     Except TotalityError Unit := do
   if cs.isHigherOrderRef then
@@ -497,19 +523,29 @@ private def checkDecreasesCall (file : String) (caller : TFn) (callee : TFn)
   match texprToLin? 32 callerDec, texprToLin? 32 calleeDec with
   | some mCurr, some mCalleeRaw =>
     -- Build parameter substitution `calleeParam_i := arg_i` (resolved through caller aliases,
-    -- rejecting any shadowed arg variable whose alias was lost!).
-    let paramBindings := (extractParamNames callee.params).filterMap fun (idx, pname) =>
+    -- rejecting any shadowed arg variable whose alias was lost!), plus invariant `@len:<op>:<pname>`
+    -- bindings when an unshadowed collection/string/slice variable is passed unchanged.
+    let lenTags := ["Array.length", "String.length", "StrSlice.len", "Slice.len"]
+    let paramBindings := (extractParamNames callee.params).flatMap fun (idx, pname) =>
       match cs.args[idx]? with
       | some argE =>
-        match texprToLin? 32 argE with
-        | some rawA =>
-          match substLinExpr cs.aliases rawA with
-          | some resolvedA =>
-            if linExprMentionsAny cs.shadowed resolvedA then none
-            else some (pname, resolvedA)
-          | none => none
-        | none => none
-      | none => none
+        let baseBind :=
+          match texprToLin? 32 argE with
+          | some rawA =>
+            match substLinExpr cs.aliases rawA with
+            | some resolvedA =>
+              if linExprMentionsAny cs.shadowed resolvedA then []
+              else [(pname, resolvedA)]
+            | none => []
+          | none => []
+        let lenBinds :=
+          match unwrapLocalVar? argE with
+          | some av =>
+            if cs.shadowed.contains av then []
+            else lenTags.map (fun tag => (s!"@len:{tag}:{pname}", LinExpr.ofVar s!"@len:{tag}:{av}"))
+          | none => []
+        baseBind ++ lenBinds
+      | none => []
     -- Check for integer division by constant `>= 2` when `decreases x` (ONLY if `fp` is NOT shadowed!)
     let isDivDecrease : Bool :=
       match calleeDec, callerDec with
@@ -561,8 +597,13 @@ private def checkDecreasesCall (file : String) (caller : TFn) (callee : TFn)
       else return ()
   | _, _ =>
     if strictLowerBound then
+      let hint :=
+        if layer == .shell then
+          "in `shell` modules (mark `partial` for unbounded loops, or use a linear measure)"
+        else
+          "in `format` modules (or move to `core` with an explicit HOL proof)"
       throw { file := file, span := cs.span
-            , message := s!"`decreases` expression in `{caller.displayName}` must be a linear integer measure in `format` modules (or move to `core` with an explicit HOL proof)" }
+            , message := s!"`decreases` expression in `{caller.displayName}` must be a linear integer measure {hint}" }
     else return ()
 
 /-- Verify totality for every non-`partial` function in a `TModule`. -/
@@ -626,7 +667,7 @@ def checkModuleTotality (tm : TModule) : Except TotalityError Unit := do
                       throw { file := tm.file, span := callee.span
                             , message := s!"mutually recursive function `{callee.displayName}` (called from `{f.displayName}`) also requires an explicit `decreases <expr>` clause" }
                     | some calleeDec =>
-                      checkDecreasesCall tm.file f callee callerDec calleeDec cs strictLowerBound
+                      checkDecreasesCall tm.file tm.layer f callee callerDec calleeDec cs strictLowerBound
                       checkCalls csRest
               checkCalls sccCalls
       checkAll rest

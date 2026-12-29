@@ -561,6 +561,23 @@ def paramTypeHypsFor (ps : List (String × HolTy)) : List HolTerm :=
     | .byte => some (HolTerm.inByte (.var pn .byte))
     | _ => none
 
+/-- Entry-parameter length bounds (`0 <= len <= i64Max`) for runtime-existing `Array`/`String`
+    function & lambda parameters ONLY (NOT applied to `case` destructuring so unbounded mathematical
+    `Array.push` axioms stay 100% consistent and cannot derive `False` when `Array.length xs = i64Max`). -/
+def entryParamTypeHypsFor (ps : List (String × HolTy)) : List HolTerm :=
+  ps.flatMap fun (pn, pt) =>
+    match pt with
+    | .int => [HolTerm.inI64 (.var pn .int)]
+    | .float => [HolTerm.isFinite (.var pn .float)]
+    | .byte => [HolTerm.inByte (.var pn .byte)]
+    | .array ety =>
+      let lenT := HolTerm.arrLen ety (.var pn (.array ety))
+      [HolTerm.and (.le (.intLit 0) lenT) (.le lenT (.intLit i64Max))]
+    | .string =>
+      let lenT := HolTerm.app (.const "String.length" (.arrow .string .int)) (.var pn .string)
+      [HolTerm.and (.le (.intLit 0) lenT) (.le lenT (.intLit i64Max))]
+    | _ => []
+
 /-- Resolve the HOL constant name for a function `canonName`:
     - Local functions in `tm.functions` use their dot-free `f.displayName`.
     - Imported functions preserve their injective module qualification (`$ → .`, e.g. `ModA.foo`),
@@ -1654,19 +1671,19 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
             | .var vn _ _ =>
               let hn := freshBinder vn used
               let nextEnv := (vn, .var hn hty) :: dropShadowed [vn] curEnv
-              .ok (nextEnv, curAll ++ [(hn, hty)], curExtra ++ [(hn, hty)], curHyps ++ paramTypeHypsFor [(hn, hty)])
+              .ok (nextEnv, curAll ++ [(hn, hty)], curExtra ++ [(hn, hty)], curHyps ++ entryParamTypeHypsFor [(hn, hty)])
             | .wild _ _ | .unitLit _ =>
               .ok (curEnv, curAll, curExtra, curHyps)
             | .tuple subPats _ _ => do
               let entries <- extractTupleSubPats tm.subst subPats
               let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
               let allNew := hps ++ nestedExtra
-              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ paramTypeHypsFor hps ++ nestedHyps)
+              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ entryParamTypeHypsFor hps ++ nestedHyps)
             | .record tname rargs fieldPats _ _ _ => do
               let (_, entries) <- extractRecordSubPats tm tname rargs fieldPats
               let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
               let allNew := hps ++ nestedExtra
-              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ paramTypeHypsFor hps ++ nestedHyps)
+              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ entryParamTypeHypsFor hps ++ nestedHyps)
             | _ => .error "HOL VC generation: unsupported lambda parameter pattern")
           (env, allBinders, extraBinders, pathHyps)
       collectExprVCsAux opts fuel' tm caller callerDecH preconds lEnv lAll lExtra lHyps body
@@ -2290,26 +2307,26 @@ def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
                 match p with
                 | .var vn _ _ =>
                   .ok (paramsAcc ++ [(vn, hty)], extraAcc, dropShadowed [vn] curEnv,
-                    hypsAcc ++ paramTypeHypsFor [(vn, hty)],
+                    hypsAcc ++ entryParamTypeHypsFor [(vn, hty)],
                     if curUsed.contains vn then curUsed else vn :: curUsed)
                 | .wild _ _ | .unitLit _ =>
                   let pn := freshBinder s!"_p{idx}" curUsed
                   .ok (paramsAcc ++ [(pn, hty)], extraAcc, dropShadowed [pn] curEnv,
-                    hypsAcc ++ paramTypeHypsFor [(pn, hty)], pn :: curUsed)
+                    hypsAcc ++ entryParamTypeHypsFor [(pn, hty)], pn :: curUsed)
                 | .tuple subPats _ _ => do
                   let entries <- extractTupleSubPats tm.subst subPats
                   let pn := freshBinder s!"_p{idx}" curUsed
                   let (hps, nestedExtra, nestedHyps, nextEnv, nextUsed) <- bindIrrefSubPatsVC 32 tm entries curEnv (pn :: curUsed)
                   let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) hty)
                   .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps ++ nestedExtra, nextEnv,
-                    hypsAcc ++ paramTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp] ++ nestedHyps, nextUsed)
+                    hypsAcc ++ entryParamTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp] ++ nestedHyps, nextUsed)
                 | .record tname rargs fieldPats _ _ _ => do
                   let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
                   let pn := freshBinder s!"_p{idx}" curUsed
                   let (hps, nestedExtra, nestedHyps, nextEnv, nextUsed) <- bindIrrefSubPatsVC 32 tm entries curEnv (pn :: curUsed)
                   let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) hty)
                   .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps ++ nestedExtra, nextEnv,
-                    hypsAcc ++ paramTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp] ++ nestedHyps, nextUsed)
+                    hypsAcc ++ entryParamTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp] ++ nestedHyps, nextUsed)
                 | _ => .error s!"HOL VC generation: unsupported parameter pattern in `{f.displayName}`")
               ([], [], [], [], initUsed)
           if hasDupStrings (hParams.map Prod.fst) then

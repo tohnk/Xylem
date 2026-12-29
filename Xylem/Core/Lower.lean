@@ -13,9 +13,15 @@ Whole-program monomorphization, lifetime erasure, closure conversion, nested pat
 -/
 
 structure LowerError where
+  file : String := "<lowering>"
   span : Span
   message : String
   deriving Repr, BEq
+
+private def withLowerFile {α : Type} (file : String) (r : Except LowerError α) : Except LowerError α :=
+  match r with
+  | .ok v => .ok v
+  | .error e => .error (if e.file == "<lowering>" then { e with file := file } else e)
 
 structure ProgramCtx where
   entryLayer : Layer
@@ -24,6 +30,7 @@ structure ProgramCtx where
   adts : List AdtInfo
   records : List RecordInfo
   functions : List (TFn × Subst)
+  fnFiles : List (String × String) := []
   foreigns : List CoreForeignFn
 
 /-! Provably injective structural type mangler for monomorphization (zero fuel truncation;
@@ -2954,50 +2961,52 @@ mutual
         match findTFn pctx fnName with
         | some pair => pure pair
         | none => throw { span := sp, message := s!"internal error: unknown function `{fnName}`" }
-      if tf.quantVars.length != concreteArgs.length then
-        throw { span := sp, message := s!"internal error: type-argument count mismatch specializing `{fnName}`" }
-      let tyMap := tf.quantVars.zip concreteArgs
-      for ev in tf.eqVars do
-        if let some (_, ct) := tyMap.find? (fun (k, _) => k == ev) then
-          checkConcreteEq pctx sp ct st
+      let fnFile := (pctx.fnFiles.find? (fun (n, _) => n == fnName)).map Prod.snd |>.getD "<lowering>"
+      withLowerFile fnFile do
+        if tf.quantVars.length != concreteArgs.length then
+          throw { span := sp, message := s!"internal error: type-argument count mismatch specializing `{fnName}`" }
+        let tyMap := tf.quantVars.zip concreteArgs
+        for ev in tf.eqVars do
+          if let some (_, ct) := tyMap.find? (fun (k, _) => k == ev) then
+            checkConcreteEq pctx sp ct st
 
-      let mut curSt : MonoState :=
-        { st with
-          doneFns := monoName :: st.doneFns
-          activeFns := (fnName, concreteArgs) :: st.activeFns
-        }
-      let mut coreParams : List (String × Ty) := []
-      let mut env : RenameEnv := []
-      let mut paramWrap : CoreExpr -> CoreExpr := id
-      for (ppat, pty) in tf.params do
-        let (cpty, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap tf.span pty curSt
-        let (pname, s2) :=
+        let mut curSt : MonoState :=
+          { st with
+            doneFns := monoName :: st.doneFns
+            activeFns := (fnName, concreteArgs) :: st.activeFns
+          }
+        let mut coreParams : List (String × Ty) := []
+        let mut env : RenameEnv := []
+        let mut paramWrap : CoreExpr -> CoreExpr := id
+        for (ppat, pty) in tf.params do
+          let (cpty, s1) <- resolveConcreteTy 64 pctx fnSubst tyMap tf.span pty curSt
+          let (pname, s2) :=
+            match ppat with
+            | .var orig _ _ => freshUserName orig s1
+            | _ => freshName "_arg" s1
+          coreParams := coreParams ++ [(pname, cpty)]
           match ppat with
-          | .var orig _ _ => freshUserName orig s1
-          | _ => freshName "_arg" s1
-        coreParams := coreParams ++ [(pname, cpty)]
-        match ppat with
-        | .var orig _ _ =>
-          env := (orig, pname, cpty) :: env
-          curSt := s2
-        | _ =>
-          let (w, nextEnv, s3) <-
-            bindIrrefutablePat 64 pctx fnSubst tyMap cpty.isBorrow ppat (.var pname cpty) env s2
-          let prevW := paramWrap
-          paramWrap := fun k => prevW (w k)
-          env := nextEnv
-          curSt := s3
-      let (cRetTy, sRet) <- resolveConcreteTy 64 pctx fnSubst tyMap tf.span tf.retTy curSt
-      curSt := sRet
-      let (rawBody, sBody) <- lowerExpr fuel' pctx fnSubst tyMap env tf.body curSt
-      let coreFn : CoreFn :=
-        { name := monoName, params := coreParams, retTy := cRetTy, body := paramWrap rawBody }
-      let finalSt :=
-        { sBody with
-          functions := sBody.functions ++ [coreFn]
-          activeFns := sBody.activeFns.filter (fun (n, a) => !(n == fnName && a == concreteArgs))
-        }
-      return (monoName, finalSt)
+          | .var orig _ _ =>
+            env := (orig, pname, cpty) :: env
+            curSt := s2
+          | _ =>
+            let (w, nextEnv, s3) <-
+              bindIrrefutablePat 64 pctx fnSubst tyMap cpty.isBorrow ppat (.var pname cpty) env s2
+            let prevW := paramWrap
+            paramWrap := fun k => prevW (w k)
+            env := nextEnv
+            curSt := s3
+        let (cRetTy, sRet) <- resolveConcreteTy 64 pctx fnSubst tyMap tf.span tf.retTy curSt
+        curSt := sRet
+        let (rawBody, sBody) <- lowerExpr fuel' pctx fnSubst tyMap env tf.body curSt
+        let coreFn : CoreFn :=
+          { name := monoName, params := coreParams, retTy := cRetTy, body := paramWrap rawBody }
+        let finalSt :=
+          { sBody with
+            functions := sBody.functions ++ [coreFn]
+            activeFns := sBody.activeFns.filter (fun (n, a) => !(n == fnName && a == concreteArgs))
+          }
+        return (monoName, finalSt)
 
   /-- Apply a single nested record-update path `(steps, newValAtom)` to uniquely owned `baseAtom`
       using zero-check in-place mutation (`recordSetInPlace`), dropping any replaced heap-owning leaf value! -/
@@ -3647,6 +3656,7 @@ def lowerModules (tmods : List TModule) : Except LowerError CoreProgram := do
   let mut allAdts : List AdtInfo := []
   let mut allRecords : List RecordInfo := []
   let mut allFns : List (TFn × Subst) := []
+  let mut allFnFiles : List (String × String) := []
   for tm in tmods do
     for a in tm.adts do
       if !allAdts.any (fun x => x.name == a.name) then
@@ -3656,6 +3666,7 @@ def lowerModules (tmods : List TModule) : Except LowerError CoreProgram := do
         allRecords := allRecords ++ [r]
     for f in tm.functions do
       allFns := allFns ++ [(f, tm.subst)]
+      allFnFiles := allFnFiles ++ [(f.name, tm.file)]
 
   let initSt : MonoState :=
     { nextTemp := 0, nextClosure := 0, adts := [], records := []
@@ -3669,6 +3680,7 @@ def lowerModules (tmods : List TModule) : Except LowerError CoreProgram := do
     , adts := allAdts
     , records := allRecords
     , functions := allFns
+    , fnFiles := allFnFiles
     , foreigns := []
     }
 
@@ -3679,17 +3691,17 @@ def lowerModules (tmods : List TModule) : Except LowerError CoreProgram := do
     for fd in tm.foreigns do
       let mut pts : List Ty := []
       for pt in fd.paramTys do
-        let (ct, s1) <- resolveConcreteTy 64 baseCtx tm.subst [] fd.span pt st
+        let (ct, s1) <- withLowerFile tm.file (resolveConcreteTy 64 baseCtx tm.subst [] fd.span pt st)
         pts := pts ++ [ct]
         st := s1
-      let (rt, s2) <- resolveConcreteTy 64 baseCtx tm.subst [] fd.span fd.retTy st
+      let (rt, s2) <- withLowerFile tm.file (resolveConcreteTy 64 baseCtx tm.subst [] fd.span fd.retTy st)
       st := s2
       match coreForeigns.find? (fun cf => cf.cSymbol == fd.cSymbol) with
       | none =>
         coreForeigns := coreForeigns ++ [{ cSymbol := fd.cSymbol, paramTys := pts, retTy := rt }]
       | some existing =>
         if existing.paramTys != pts || existing.retTy != rt then
-          throw { span := fd.span, message := s!"conflicting `foreign` signatures for C symbol `{fd.cSymbol}`" }
+          throw { file := tm.file, span := fd.span, message := s!"conflicting `foreign` signatures for C symbol `{fd.cSymbol}`" }
 
   let pctx : ProgramCtx := { baseCtx with foreigns := coreForeigns }
 
@@ -3697,7 +3709,7 @@ def lowerModules (tmods : List TModule) : Except LowerError CoreProgram := do
   match findTFn pctx "main" with
   | some (mf, _) =>
     if !mf.quantVars.isEmpty then
-      throw { span := mf.span, message := "`main` cannot be polymorphic" }
+      throw { file := entry.file, span := mf.span, message := "`main` cannot be polymorphic" }
     let (_, st1) <- specializeFn 512 pctx "main" [] mf.span st
     st := st1
   | none =>

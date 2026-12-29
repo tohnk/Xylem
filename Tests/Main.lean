@@ -7076,11 +7076,13 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
      "      streamUrl = String.append (copy baseUrl) \"/stream\"\n" ++
      "      st = try Http.openStream &\"GET\" &streamUrl &[] &[] 5000\n" ++
      "      defer Http.close st\n" ++
+     "      stCodeBefore = Http.status &st\n" ++
+     "      stHdrsBefore = Http.responseHeaders &st\n" ++
      "      chunks = try readStreamChunks &st &tok []\n" ++
      "      stCode = Http.status &st\n" ++
      "      _ = Http.close st\n" ++
      "      joined = String.join &chunks &\"\"\n" ++
-     "      okStream = (stCode == 200) && (Array.length &chunks >= 2) && (joined == \"chunk1\\nchunk2\\nchunk3\\n\")\n" ++
+     "      okStream = (stCodeBefore == 200) && (Array.length &stHdrsBefore > 0) && (stCode == 200) && (Array.length &chunks >= 2) && (joined == \"chunk1\\nchunk2\\nchunk3\\n\")\n" ++
      "      slowUrl = String.append (copy baseUrl) \"/slow\"\n" ++
      "      t0 = Time.monotonicMs ()\n" ++
      "      slowRes = Http.get &slowUrl &tok 150\n" ++
@@ -10521,6 +10523,165 @@ private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
   if tRun.exitCode == 0 || !containsSubstr (tRun.stdout ++ tRun.stderr) "invalid handle" then
     throw <| IO.userError s!"FAIL [stage9_batch3_csec_stale_trap_run]: expected trap on stale CompactSlotId set, got exit={tRun.exitCode} stderr=`{tRun.stderr}`"
 
+def testRound2BugFixesSuite : IO Unit := do
+  -- 1. Bug 2: `entryParamTypeHypsFor` provides `0 <= Array.length xs <= i64Max` for entry params
+  --    so `i < Array.length xs` proves `i + 1 <= i64Max` WITHOUT needing `|| i >= Int.max`,
+  --    while NOT leaking onto `case` bindings (so `Array.push` on `Array.length xs == Int.max` stays consistent!).
+  let arrLoopXy :=
+    "core module ArrLoopOk exposing (sumIdx)\n\n" ++
+    "sumIdx : &Array Int -> Int -> Int -> Int -> Int\n" ++
+    "sumIdx xs i rem acc decreases rem =\n" ++
+    "  case rem <= 0 || i < 0 || i >= Array.length xs of\n" ++
+    "    True -> acc\n" ++
+    "    False ->\n" ++
+    "      let v = copy (Array.get xs i)\n" ++
+    "          nextAcc = case v >= 0 && v <= 1000 && acc >= 0 && acc <= 1000000 of\n" ++
+    "            True -> acc + v\n" ++
+    "            False -> acc\n" ++
+    "      in sumIdx xs (i + 1) (rem - 1) nextAcc\n"
+  let arrLoopHol := "proof ArrLoopOk\ndischarge_all by arith\n"
+  match verifyModulesWithProof [("ArrLoopOk.xy", arrLoopXy)] "ArrLoopOk.hol" arrLoopHol true with
+  | .error e => throw <| IO.userError s!"FAIL [r2_bug2_arr_len_i64max]: {e}"
+  | .ok rep =>
+    if rep.obligationsTotal == 0 then
+      throw <| IO.userError "FAIL [r2_bug2_arr_len_i64max]: expected non-zero trap VCs"
+
+  -- Soundness check: `Array.push` when `Array.length xs == Int.max` MUST NOT prove `False` to discharge `1 / 0`!
+  let arrPushSoundXy :=
+    "core module ArrPushSound exposing (bad)\n\n" ++
+    "bad : Array Int -> Int\n" ++
+    "bad xs =\n" ++
+    "  case Array.length &xs == Int.max of\n" ++
+    "    False -> 0\n" ++
+    "    True ->\n" ++
+    "      case Just (Array.push xs 1) of\n" ++
+    "        Just ys -> Array.length &ys + (1 / 0)\n" ++
+    "        Nothing -> 0\n"
+  let arrPushSoundHol := "proof ArrPushSound\ndischarge_all by grind\n"
+  match verifyModulesWithProof [("ArrPushSound.xy", arrPushSoundXy)] "ArrPushSound.hol" arrPushSoundHol true with
+  | .ok _ => throw <| IO.userError "FAIL [r2_bug2_push_soundness]: inconsistent Array.push bound discharged 1 / 0!"
+  | .error _ => pure ()
+
+  -- 2. Bugs 3 & 4: multi-`forall` `exact` AND qualified cross-module `.hol` type (`Core.R2A.Account`)
+  let r2AXy :=
+    "core module Core.R2A exposing (Account, mkAcc, splitEvenly)\n\n" ++
+    "record Account = { balance : Int }\n\n" ++
+    "mkAcc : Int -> Account\nmkAcc b = Account { balance = b }\n\n" ++
+    "splitEvenly : &Account -> Int -> Int\n" ++
+    "splitEvenly acc parts =\n" ++
+    "  let b = case acc.balance < 0 of\n" ++
+    "        True -> 0\n" ++
+    "        False -> acc.balance\n" ++
+    "  in b / parts\n"
+  let r2AHol :=
+    "proof Core.R2A\n" ++
+    "requires splitEvenly (acc : Account) (parts : Int) : parts > 0\n" ++
+    "discharge_all by arith\n" ++
+    "theorem splitEvenly_nonneg : forall (acc : Account). forall (parts : Int). parts > 0 -> splitEvenly acc parts >= 0\n" ++
+    "proof\n" ++
+    "  fix acc : Account\n" ++
+    "  fix parts : Int\n" ++
+    "  assume hp : parts > 0\n" ++
+    "  unfold splitEvenly\n" ++
+    "  by arith\n" ++
+    "qed\n"
+  let r2BXy :=
+    "core module Core.R2B exposing (share)\n" ++
+    "import Core.R2A\n\n" ++
+    "share : &R2A.Account -> Int -> Maybe Int\n" ++
+    "share acc n =\n" ++
+    "  case n > 0 of\n" ++
+    "    True -> Just (R2A.splitEvenly acc n)\n" ++
+    "    False -> Nothing\n"
+  let r2BHol :=
+    "proof Core.R2B\n" ++
+    "discharge_all by arith\n" ++
+    "theorem share_nonneg : forall (acc : Core.R2A.Account). forall (n : Int). n > 0 -> Core.R2A.splitEvenly acc n >= 0\n" ++
+    "proof\n" ++
+    "  fix acc : Core.R2A.Account\n" ++
+    "  fix n : Int\n" ++
+    "  by exact Core.R2A.splitEvenly_nonneg\n" ++
+    "qed\n"
+  match verifyProjectModules
+      [("Core/R2A.xy", r2AXy), ("Core/R2B.xy", r2BXy)]
+      [("Core/R2A.xy", "Core/R2A.hol", r2AHol), ("Core/R2B.xy", "Core/R2B.hol", r2BHol)]
+      true with
+  | .error e => throw <| IO.userError s!"FAIL [r2_bug3_bug4_exact_qual_ty]: {e}"
+  | .ok reps =>
+    if reps.length != 2 then
+      throw <| IO.userError s!"FAIL [r2_bug3_bug4_exact_qual_ty]: expected 2 reports, got {reps.length}"
+
+  -- 3. Bug 5: `Totality.lean` `decreases Array.length xs - i` / `String.length s - i` in `format` & `shell`,
+  --    rejection when mutated, and accurate `shell` error message for non-linear measure.
+  let fmtLenSrc :=
+    "format module FmtLenOk exposing (sumArr, countBytes)\n\n" ++
+    "sumArr : &Array Int -> Int -> Int -> Int\n" ++
+    "sumArr xs i acc decreases Array.length xs - i =\n" ++
+    "  case i >= Array.length xs of\n" ++
+    "    True -> acc\n" ++
+    "    False -> sumArr xs (i + 1) (acc + copy (Array.get xs i))\n\n" ++
+    "countBytes : &String -> Int -> Int -> Int\n" ++
+    "countBytes s i acc decreases String.length s - i =\n" ++
+    "  case i >= String.length s of\n" ++
+    "    True -> acc\n" ++
+    "    False -> countBytes s (i + 1) (acc + 1)\n"
+  match compileModulesToCore [("FmtLenOk.xy", fmtLenSrc)] with
+  | .error e => throw <| IO.userError s!"FAIL [r2_bug5_len_measure_ok]: {e.message}"
+  | .ok _ => pure ()
+
+  let fmtMutSrc :=
+    "format module FmtLenMut exposing (badGrow)\n\n" ++
+    "badGrow : Array Int -> Int -> Int\n" ++
+    "badGrow xs i decreases Array.length &xs - i =\n" ++
+    "  case i >= Array.length &xs of\n" ++
+    "    True -> i\n" ++
+    "    False -> badGrow (Array.push xs 1) (i + 1)\n"
+  match compileModulesToCore [("FmtLenMut.xy", fmtMutSrc)] with
+  | .ok _ => throw <| IO.userError "FAIL [r2_bug5_len_mut_reject]: mutating array must be rejected!"
+  | .error _ => pure ()
+
+  let shellNonLinSrc :=
+    "shell module ShellNonLin exposing (main)\n\n" ++
+    "f : Int -> Int\n" ++
+    "f n decreases n * n =\n" ++
+    "  case n <= 0 of\n" ++
+    "    True -> 0\n" ++
+    "    False -> f (n - 1)\n\n" ++
+    "main : Console -> Console\nmain c = Console.printInt c (f 3)\n"
+  match compileModulesToCore [("ShellNonLin.xy", shellNonLinSrc)] with
+  | .ok _ => throw <| IO.userError "FAIL [r2_bug5_shell_msg]: expected non-linear measure error"
+  | .error e =>
+    if !containsSubstr e.message "in `shell` modules" then
+      throw <| IO.userError s!"FAIL [r2_bug5_shell_msg]: expected `in \\`shell\\` modules`, got: {e.message}"
+
+  -- 4. Bug 6a: `LowerError` preserves real source filename (not `<lowering>`)
+  let badHelperSrc :=
+    "core module BadHelper exposing (ambig)\n\n" ++
+    "ambig : Int -> Int\n" ++
+    "ambig x =\n" ++
+    "  let _ = Nothing\n" ++
+    "  in x\n"
+  let mainHelperSrc :=
+    "shell module Main exposing (main)\n" ++
+    "import BadHelper\n\n" ++
+    "main : Console -> Console\nmain c = Console.printInt c (BadHelper.ambig 1)\n"
+  match compileModulesToCore [("src/BadHelper.xy", badHelperSrc), ("src/Main.xy", mainHelperSrc)] with
+  | .ok _ => throw <| IO.userError "FAIL [r2_bug6_lower_file]: expected unresolved type var error"
+  | .error e =>
+    if e.file != "src/BadHelper.xy" then
+      throw <| IO.userError s!"FAIL [r2_bug6_lower_file]: expected file `src/BadHelper.xy`, got `{e.file}` ({e.message})"
+
+  -- 5. Bug 6b: `xylem test` output no longer emits raw `--- summary ---` integer lines
+  let xylemBin : System.FilePath := ".lake/build/bin/xylem"
+  let r2TestDir : System.FilePath := "out/r2_test_fmt"
+  IO.FS.createDirAll (r2TestDir / "src")
+  IO.FS.writeFile (r2TestDir / "xylem.toml") "[package]\nname = \"r2_test_fmt\"\nentry = \"src/Core.xy\"\n"
+  IO.FS.writeFile (r2TestDir / "src" / "Core.xy")
+    "core module Core exposing (test_one)\n\ntest_one : Unit -> Bool\ntest_one () = 1 + 1 == 2\n"
+  let tOut <- IO.Process.output { cmd := xylemBin.toString, args := #["test", (r2TestDir / "src" / "Core.xy").toString] }
+  if tOut.exitCode != 0 || containsSubstr tOut.stdout "--- summary ---" || !containsSubstr tOut.stdout "test result: 1 passed, 0 failed" then
+    throw <| IO.userError s!"FAIL [r2_bug6_test_output]: exit={tOut.exitCode} stdout=`{tOut.stdout}` stderr=`{tOut.stderr}`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -10538,5 +10699,6 @@ def main : IO UInt32 := do
   testStage9Batch1GapsSuite tc
   testStage9Batch2HolGapsSuite
   testStage9Batch3GapsSuite tc
+  testRound2BugFixesSuite
   IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 275+ rejection + 115+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

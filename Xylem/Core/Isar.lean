@@ -343,6 +343,14 @@ private def isIsarKeyword (s : String) : Bool :=
    "cases", "cases_or", "case", "induction", "induct_int", "show", "theorem",
    "obligation", "requires", "discharge_all", "then", "else", "forall", "exists", "if"].contains s
 
+/-- Normalize a module-qualified `.hol` type name (e.g. `Core.Wallet.Account` → `Account`)
+    to match the unique short display name emitted by `HolExport` (`stripCanonPrefix`). -/
+private def normalizeHolAdtName (name : String) : String :=
+  match (name.splitOn ".").getLast? with
+  | some last =>
+    if !last.isEmpty && last.front.isUpper then last else name
+  | none => name
+
 private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy × IPState) :=
   match fuel with
   | 0 => .error { file := st.file, line := st.peek.line, message := "type parser fuel exhausted" }
@@ -414,12 +422,14 @@ private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy �
                     match argN with
                     | "Int" => HolTy.int | "Bool" => .bool | "Byte" => .byte
                     | "Float" => .float | "String" => .string | "Char" => .char | "Unit" => .unit
-                    | _ => if argN.front.isUpper then .adt argN [] else .tvar argN
+                    | _ =>
+                      let norm := normalizeHolAdtName argN
+                      if norm.front.isUpper then .adt norm [] else .tvar argN
                   collectArgs af' cur.advance (aTy :: acc)
               | _ => .ok (acc.reverse, cur)
           do
             let (args, s1) <- collectArgs 8 s.advance []
-            return (.adt name args, s1)
+            return (.adt (normalizeHolAdtName name) args, s1)
         else
           .ok (.tvar name, s.advance)
       | _ => .error { file := s.file, line := s.peek.line, message := "expected HOL type" }
@@ -1170,6 +1180,15 @@ private def findVarInst (fuel : Nat) (v : String) (pat target : HolTerm) : Optio
       | _ => none
     | _ => none
 
+/-- Strip leading universal quantifiers from a pattern term so `findVarInst` can match
+    multi-quantifier theorems (`forall a. forall b. ...`) against an unquantified `goal`,
+    returning `none` if the searched variable `v` is shadowed by an inner quantifier. -/
+private def stripOuterForallsForVar (v : String) : Nat -> HolTerm -> Option HolTerm
+  | 0, t => some t
+  | fuel' + 1, .forall v' _ body =>
+    if v' == v then none else stripOuterForallsForVar v fuel' body
+  | _, t => some t
+
 private def tryInstantiateThm (fuel : Nat) (th : Thm) (goal : HolTerm) : Option Thm :=
   match fuel with
   | 0 => none
@@ -1178,7 +1197,12 @@ private def tryInstantiateThm (fuel : Nat) (th : Thm) (goal : HolTerm) : Option 
     else
       match th.concl with
       | .forall v _ body =>
-        match findVarInst 256 v body goal with
+        let matchedArg :=
+          (findVarInst 256 v body goal).orElse fun _ =>
+            match stripOuterForallsForVar v 16 body with
+            | some matrix => findVarInst 256 v matrix goal
+            | none => none
+        match matchedArg with
         | some arg =>
           match Thm.forallElim arg th with
           | .ok th' => tryInstantiateThm fuel' th' goal

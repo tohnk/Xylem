@@ -731,10 +731,7 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
         , s!"      passed = passed + 1"
         ]
   bodyLines := bodyLines ++
-    [ "      c = Console.print c &\"--- summary ---\""
-    , "      c = Console.printInt c passed"
-    , "      c = Console.printInt c failed"
-    , "      () = assert (failed == 0)"
+    [ "      () = assert (passed >= 0 && failed == 0)"
     , "  in c"
     ]
   let runnerSrc :=

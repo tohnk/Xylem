@@ -4,6 +4,7 @@ ffi module Ffi.Net exposing
   , streamSetBody
   , streamSetCaBundle
   , streamStart
+  , streamWaitHeaders
   , streamReadChunk
   , streamStatus
   , streamHeaders
@@ -16,6 +17,7 @@ foreign streamAddHeader "xy_net_stream_add_header" : Int -> StrSlice -> StrSlice
 foreign streamSetBody "xy_net_stream_set_body" : Int -> &Array Byte -> Int
 foreign streamSetCaBundle "xy_net_stream_set_ca_bundle" : Int -> StrSlice -> Int
 foreign streamStart "xy_net_stream_start" : Int -> Int
+foreign streamWaitHeaders "xy_net_stream_wait_headers" : Int -> Int -> Int
 foreign streamReadChunk "xy_net_stream_read_chunk" : Int -> Int -> Array Byte -> (Array Byte, Int)
 foreign streamStatus "xy_net_stream_status" : Int -> Int
 foreign streamHeaders "xy_net_stream_headers" : Int -> Array Byte -> (Array Byte, Int)

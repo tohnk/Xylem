@@ -49,8 +49,10 @@ typedef struct {
     size_t hdr_len;
     size_t hdr_cap;
     bool started;
+    bool headers_done;
     bool done;
     bool oom;
+    long cur_hdr_status;
     long status_code;
     CURLcode final_code;
     char err_msg[CURL_ERROR_SIZE];
@@ -85,6 +87,7 @@ static bool xy_net_has_ctl_or_nul(const uint8_t *p, int64_t len, bool reject_crl
 
 static size_t xy_net_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     XyNetStream *s = (XyNetStream *)userdata;
+    s->headers_done = true;
     if (size == 0 || nmemb == 0) return 0;
     if (nmemb > SIZE_MAX / size) {
         s->oom = true;
@@ -127,17 +130,35 @@ static size_t xy_net_header_cb(char *buffer, size_t size, size_t nitems, void *u
     if (nitems > SIZE_MAX / size) return 0;
     size_t n = size * nitems;
 
-    /* Reset accumulated headers on each new HTTP status line (e.g. after 3xx redirect). */
+    /* Reset accumulated headers on each new HTTP status line (e.g. after 1xx/3xx). */
     if (n >= 5 && memcmp(buffer, "HTTP/", 5) == 0) {
         s->hdr_len = 0;
+        s->cur_hdr_status = 0;
+        size_t i = 5;
+        while (i < n && buffer[i] != ' ' && buffer[i] != '\t') i++;
+        while (i < n && (buffer[i] == ' ' || buffer[i] == '\t')) i++;
+        long code = 0;
+        int digits = 0;
+        while (i < n && buffer[i] >= '0' && buffer[i] <= '9' && digits < 3) {
+            code = code * 10 + (buffer[i] - '0');
+            digits++;
+            i++;
+        }
+        if (digits == 3) {
+            s->cur_hdr_status = code;
+        }
         return n;
     }
-    /* Strip trailing CR/LF and skip empty separator lines. */
+    /* Strip trailing CR/LF; empty separator line marks end of a response header block. */
     size_t clean = n;
     while (clean > 0 && (buffer[clean - 1] == '\r' || buffer[clean - 1] == '\n')) {
         clean--;
     }
     if (clean == 0) {
+        if (s->cur_hdr_status >= 200) {
+            s->status_code = s->cur_hdr_status;
+            s->headers_done = true;
+        }
         return n;
     }
     if (s->hdr_len + clean + 1 > XY_NET_MAX_HDR_BYTES) {
@@ -365,6 +386,69 @@ static void xy_net_drain_info(XyNetStream *s) {
             s->done = true;
         }
     }
+}
+
+/* Returns:
+ *     0 : HTTP response status & headers have arrived (or transfer finished cleanly)
+ *    -1 : poll slice elapsed with headers not yet complete (check CancelToken/deadline and retry)
+ *    -2 : invalid or unstarted handle
+ *  <= -10 : libcurl transport error (`-(10 + CURLcode)`).
+ */
+int64_t xy_net_stream_wait_headers(int64_t handle, int64_t wait_ms) {
+    XyNetStream *s = xy_net_get_stream(handle);
+    if (!s) return -2;
+
+    pthread_mutex_lock(&s->mu);
+    if (!s->started) {
+        pthread_mutex_unlock(&s->mu);
+        return -2;
+    }
+    int64_t slice_ms = (wait_ms < 0) ? 50 : wait_ms;
+    int64_t deadline = xy_net_now_ms() + slice_ms;
+
+    while (!s->headers_done && !s->done) {
+        int still_running = 0;
+        CURLMcode mc = curl_multi_perform(s->multi, &still_running);
+        if (mc != CURLM_OK) {
+            snprintf(s->err_msg, sizeof(s->err_msg), "%s", curl_multi_strerror(mc));
+            s->done = true;
+            s->final_code = CURLE_RECV_ERROR;
+            break;
+        }
+        xy_net_drain_info(s);
+        if (s->headers_done || s->done) {
+            break;
+        }
+        int64_t rem = deadline - xy_net_now_ms();
+        if (rem <= 0) {
+            pthread_mutex_unlock(&s->mu);
+            return -1;
+        }
+        int poll_ms = (rem > 50) ? 50 : (int)rem;
+        int numfds = 0;
+        mc = curl_multi_poll(s->multi, NULL, 0, poll_ms, &numfds);
+        if (mc != CURLM_OK) {
+            snprintf(s->err_msg, sizeof(s->err_msg), "%s", curl_multi_strerror(mc));
+            s->done = true;
+            s->final_code = CURLE_RECV_ERROR;
+            break;
+        }
+    }
+
+    if (s->status_code == 0) {
+        (void)curl_easy_getinfo(s->easy, CURLINFO_RESPONSE_CODE, &s->status_code);
+    }
+    if (s->done && s->final_code != CURLE_OK) {
+        CURLcode fc = s->final_code;
+        pthread_mutex_unlock(&s->mu);
+        return -(10 + (int64_t)fc);
+    }
+    if (s->headers_done || s->done) {
+        pthread_mutex_unlock(&s->mu);
+        return 0;
+    }
+    pthread_mutex_unlock(&s->mu);
+    return -1;
 }
 
 /* Returns:

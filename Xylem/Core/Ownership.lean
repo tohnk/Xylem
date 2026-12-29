@@ -1479,9 +1479,9 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
                 throw { file := ctx.file, span := sp, message := s!"closures may not capture linear value `{vname}` (pass it as a lambda parameter instead)" }
               | .affine =>
                 if ctx.inTrapCatchPure then
-                  throw { file := ctx.file, span := sp, message := s!"`Trap.catchPure` callback cannot capture owned affine value `{vname}` by move (borrow `&{vname}` or pass it via `env`)" }
+                  throw { file := ctx.file, span := sp, message := s!"`Trap.catchPure` callback cannot capture owned affine value `{vname}` by move (bind `let {vname}Ref = &{vname}` outside the lambda, or pass it via `env`)" }
                 if slot.isCapturedReadOnly then
-                  throw { file := ctx.file, span := sp, message := s!"nested closure cannot move outer captured variable `{vname}` (use `copy {vname}` or `&{vname}`)" }
+                  throw { file := ctx.file, span := sp, message := s!"nested closure cannot move outer captured variable `{vname}` (bind `let {vname}Ref = &{vname}` outside the inner lambda or use `copy {vname}`)" }
                 checkNotBorrowed ctx.file sp slot curEnv liveAfter inExprBorrows
                 curEnv := markMoved vname sp curEnv
                 capOrigins := unionOrigins capOrigins slot.origins

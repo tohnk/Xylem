@@ -201,6 +201,7 @@ inductive CoreUnOp where
   | stringFromFloat
   | floatParse
   | stringFromUtf8
+  | stringFromUtf8Lossy
   | arrayLength
   | boxNew
   | boxUnbox
@@ -456,6 +457,7 @@ inductive CorePrimOp where
   | fileIsDir
   | fileStat
   | fileSeek
+  | fileTryLock
   | envAll
   | trapCatchPure
   | vecNew (dim : Nat)

@@ -5074,6 +5074,34 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     , ("Block3StdTest.xy", block3StdMain) ]
     (.ok (.int 1111))
 
+  -- Differential parity test for WHATWG maximal-subpart `String.fromUtf8Lossy` (Lean Eval == native C)!
+  runDifferentialCase tc "stage9_string_from_utf8_lossy_whatwg"
+    ("core module Utf8LossyTest exposing (main)\n\n" ++
+     "fffdStr : Unit -> String\n" ++
+     "fffdStr () =\n" ++
+     "  case String.fromUtf8 [0xEFu8, 0xBFu8, 0xBDu8] of\n" ++
+     "    Ok s -> s\n" ++
+     "    Err _ -> \"\"\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let r = fffdStr ()\n" ++
+     "      s1 = String.fromUtf8Lossy &[104u8, 105u8, 0xFFu8, 33u8]\n" ++
+     "      s2 = String.fromUtf8Lossy &[0xE2u8, 0x82u8, 65u8]\n" ++
+     "      s3 = String.fromUtf8Lossy &[0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0xF0u8, 0x9Fu8, 0x98u8, 66u8]\n" ++
+     "      s4 = String.fromUtf8Lossy &[0xEDu8, 0xA0u8, 0x80u8]\n" ++
+     "      s5 = String.fromUtf8Lossy &[0xC0u8, 0xAFu8]\n" ++
+     "      s6 = String.fromUtf8Lossy &[]\n" ++
+     "      s7 = String.fromUtf8Lossy &[111u8, 107u8]\n" ++
+     "      exp1 = String.append (String.append \"hi\" (copy &r)) \"!\"\n" ++
+     "      exp2 = String.append (copy &r) \"A\"\n" ++
+     "      exp3 = String.append (String.append \"😀\" (copy &r)) \"B\"\n" ++
+     "      exp4 = String.append (String.append (copy &r) (copy &r)) (copy &r)\n" ++
+     "      exp5 = String.append (copy &r) (copy &r)\n" ++
+     "  in case (s1 == exp1) && (s2 == exp2) && (s3 == exp3) && (s4 == exp4) && (s5 == exp5) && (s6 == \"\") && (s7 == \"ok\") of\n" ++
+     "    True -> 1212\n" ++
+     "    False -> -1\n")
+    (.ok (.int 1212))
+
   -- Discriminating regression test: `freshReg` digit-suffix prefix collision (`%ord1`+`6` vs `%ord`+`16`,
   -- `%tag32`+`101` vs `%tag`+`32101`) previously failed `opt -passes=verify` with `multiple definition of local value`!
   runDifferentialCase tc "llvm_reg_fresh_ssa_no_prefix_collision"
@@ -9155,6 +9183,42 @@ private def testStage9OpusFixesSuite : IO Unit := do
   let parRun <- IO.Process.output { cmd := "python3", args := #["-c", parPy, (repoRoot / xylemBin).toString, (repoRoot / "out").toString] }
   if parRun.exitCode != 0 || parRun.stdout != "par_build_ok\n" then
     throw <| IO.userError s!"FAIL [stage9_parallel_builds]: exit={parRun.exitCode} stdout=`{parRun.stdout}` stderr=`{parRun.stderr}`"
+
+  -- 3. Non-blocking `File.tryLock` fails immediately (`Ok False`) when locked on another open file description!
+  let lockSrcPath : System.FilePath := "out/stage9_trylock_test.xy"
+  let lockBinPath : System.FilePath := "out/stage9_trylock_bin"
+  IO.FS.writeFile lockSrcPath
+    ("shell module TryLockTest exposing (main)\n\n" ++
+     "runLock : Unit -> Result IoError Bool\n" ++
+     "runLock () =\n" ++
+     "  let p = \"out/stage9_trylock_file.dat\"\n" ++
+     "      f1 = try File.openWrite &p\n" ++
+     "      defer File.close f1\n" ++
+     "      got1 = try File.tryLock !f1\n" ++
+     "      f2 = try File.openRead &p\n" ++
+     "      defer File.close f2\n" ++
+     "      t0 = Time.monotonicMs ()\n" ++
+     "      got2Blocked = try File.tryLock !f2\n" ++
+     "      dt = Time.monotonicMs () - t0\n" ++
+     "      () = try File.unlock !f1\n" ++
+     "      got2After = try File.tryLock !f2\n" ++
+     "      () = try File.unlock !f2\n" ++
+     "      () = try File.close f2\n" ++
+     "      () = try File.close f1\n" ++
+     "      () = try File.remove &p\n" ++
+     "  in Ok (got1 && (not got2Blocked) && (dt < 500) && got2After)\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  case runLock () of\n" ++
+     "    Ok True -> Console.print c &\"trylock_ok\"\n" ++
+     "    Ok False -> Console.print c &\"trylock_false\"\n" ++
+     "    Err e -> Console.print c &(IoError.debug &e)\n")
+  let lockBuild <- IO.Process.output { cmd := (repoRoot / xylemBin).toString, args := #["build", lockSrcPath.toString, "-o", lockBinPath.toString] }
+  if lockBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_trylock_build]: exit={lockBuild.exitCode}\nstderr: {lockBuild.stderr}"
+  let lockRun <- IO.Process.output { cmd := lockBinPath.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if lockRun.exitCode != 0 || lockRun.stdout != "trylock_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_trylock_run]: exit={lockRun.exitCode} stdout=`{lockRun.stdout}` stderr=`{lockRun.stderr}`"
 
 def main : IO UInt32 := do
   testUnitCore

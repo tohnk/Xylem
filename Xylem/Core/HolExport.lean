@@ -71,7 +71,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .byteFromInt | .byteToInt | .byteCompare
   | .charFromInt | .charToInt | .charCompare
   | .intCompare | .boolCompare | .unitCompare
-  | .stringLength | .stringAppend | .stringFromInt | .stringFromFloat | .floatParse | .stringCompare | .stringFromUtf8
+  | .stringLength | .stringAppend | .stringFromInt | .stringFromFloat | .floatParse | .stringCompare | .stringFromUtf8 | .stringFromUtf8Lossy
   | .stringAsSlice | .stringTrySlice
   | .strSliceLen | .strSliceTrySub | .strSliceToString | .strSliceTrim | .strSliceSplit | .strSliceCompare
   | .arrayLength | .arrayPush | .arrayPop | .arrayAppend | .arrayAsSlice | .arrayTrySlice
@@ -86,7 +86,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .parJoin | .parMap
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
+  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
   | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
@@ -112,7 +112,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .floatMathUn _ _
   | .vecLength _
   | .byteFromInt | .byteToInt | .charFromInt | .charToInt
-  | .stringLength | .stringFromInt | .stringFromFloat | .floatParse | .stringFromUtf8 | .stringAsSlice
+  | .stringLength | .stringFromInt | .stringFromFloat | .floatParse | .stringFromUtf8 | .stringFromUtf8Lossy | .stringAsSlice
   | .strSliceLen | .strSliceToString | .strSliceTrim
   | .arrayLength | .arrayPop | .arrayAsSlice | .sliceLen | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
@@ -121,7 +121,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaNew | .gcArenaLen | .gcIdIndex | .hashHash
   | .consoleReadLine
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .fileIsDir | .fileStat | .dirList | .dirCreateAll | .dirCwd
+  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .dirList | .dirCreateAll | .dirCwd
   | .processArgs | .processCloseStdin | .processKill | .processClose | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
@@ -274,6 +274,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .floatParse => "Float.parse"
   | .stringCompare => "String.compare"
   | .stringFromUtf8 => "String.fromUtf8"
+  | .stringFromUtf8Lossy => "String.fromUtf8Lossy"
   | .stringAsSlice => "String.asSlice"
   | .stringSlice => "String.slice"
   | .stringTrySlice => "String.trySlice"
@@ -373,6 +374,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .fileReadChunk => "File.readChunk"
   | .fileChmod => "File.chmod"
   | .fileLock => "File.lock"
+  | .fileTryLock => "File.tryLock"
   | .fileUnlock => "File.unlock"
   | .fileIsDir => "File.isDir"
   | .fileStat => "File.stat"

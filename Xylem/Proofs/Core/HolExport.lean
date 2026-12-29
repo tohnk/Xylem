@@ -380,6 +380,7 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .stringFromFloat => some .stringFromFloat
   | .floatParse => some .floatParse
   | .stringFromUtf8 => some .stringFromUtf8
+  | .stringFromUtf8Lossy => some .stringFromUtf8Lossy
   | .stringAsSlice => some .stringAsSlice
   | .strSliceLen => some .strSliceLen
   | .strSliceToString => some .strSliceToString
@@ -520,6 +521,7 @@ def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
   | .fileIsDir => some .fileIsDir
   | .fileStat => some .fileStat
   | .fileSeek => some .fileSeek
+  | .fileTryLock => some .fileTryLock
   | .envAll => some .envAll
   | .trapCatchPure => some .trapCatchPure
   | .arrayPop => some .arrayPop
@@ -581,6 +583,7 @@ theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
   | fileIsDir => exact ⟨.fileIsDir, rfl⟩
   | fileStat => exact ⟨.fileStat, rfl⟩
   | fileSeek => exact ⟨.fileSeek, rfl⟩
+  | fileTryLock => exact ⟨.fileTryLock, rfl⟩
   | envAll => exact ⟨.envAll, rfl⟩
   | trapCatchPure => exact ⟨.trapCatchPure, rfl⟩
   | arrayPop => exact ⟨.arrayPop, rfl⟩

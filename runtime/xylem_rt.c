@@ -856,6 +856,85 @@ XyString *xylem_str_from_utf8_arr(XyArray *arr, int64_t *out_err_idx) {
     return s;
 }
 
+static bool xylem_buf_append(uint8_t **buf, int64_t *len, int64_t *cap, const uint8_t *src, size_t n);
+
+/* WHATWG / Unicode Standard maximal-subpart lossy UTF-8 decoder (borrows `arr`, replaces invalid bytes with U+FFFD). */
+XyString *xylem_str_from_utf8_lossy(const XyArray *arr) {
+    const uint8_t *p = (const uint8_t *)arr->data;
+    int64_t n = arr->len;
+    if (n <= 0) {
+        return xylem_str_from_lit((const uint8_t *)"", 0);
+    }
+    /* Fast path: if already valid UTF-8, copy directly in one pass! */
+    if (xylem_utf8_validate(p, n) < 0) {
+        return xylem_str_from_lit(p, n);
+    }
+    uint8_t *out = NULL;
+    int64_t olen = 0, ocap = 0;
+    static const uint8_t k_fffd[3] = { 0xEF, 0xBF, 0xBD };
+    int64_t i = 0;
+    while (i < n) {
+        uint8_t b0 = p[i];
+        if (b0 < 0x80) {
+            xylem_buf_append(&out, &olen, &ocap, &b0, 1);
+            i += 1;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 < n && (p[i + 1] & 0xC0) == 0x80) {
+                xylem_buf_append(&out, &olen, &ocap, p + i, 2);
+                i += 2;
+            } else {
+                xylem_buf_append(&out, &olen, &ocap, k_fffd, 3);
+                i += 1;
+            }
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            bool valid_b1 = (i + 1 < n) && (
+                (b0 == 0xE0 && p[i + 1] >= 0xA0 && p[i + 1] <= 0xBF) ||
+                (b0 == 0xED && p[i + 1] >= 0x80 && p[i + 1] <= 0x9F) ||
+                (b0 != 0xE0 && b0 != 0xED && (p[i + 1] & 0xC0) == 0x80));
+            if (valid_b1) {
+                if (i + 2 < n && (p[i + 2] & 0xC0) == 0x80) {
+                    xylem_buf_append(&out, &olen, &ocap, p + i, 3);
+                    i += 3;
+                } else {
+                    xylem_buf_append(&out, &olen, &ocap, k_fffd, 3);
+                    i += 2;
+                }
+            } else {
+                xylem_buf_append(&out, &olen, &ocap, k_fffd, 3);
+                i += 1;
+            }
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            bool valid_b1 = (i + 1 < n) && (
+                (b0 == 0xF0 && p[i + 1] >= 0x90 && p[i + 1] <= 0xBF) ||
+                (b0 == 0xF4 && p[i + 1] >= 0x80 && p[i + 1] <= 0x8F) ||
+                (b0 >= 0xF1 && b0 <= 0xF3 && (p[i + 1] & 0xC0) == 0x80));
+            if (valid_b1) {
+                if (i + 2 < n && (p[i + 2] & 0xC0) == 0x80) {
+                    if (i + 3 < n && (p[i + 3] & 0xC0) == 0x80) {
+                        xylem_buf_append(&out, &olen, &ocap, p + i, 4);
+                        i += 4;
+                    } else {
+                        xylem_buf_append(&out, &olen, &ocap, k_fffd, 3);
+                        i += 3;
+                    }
+                } else {
+                    xylem_buf_append(&out, &olen, &ocap, k_fffd, 3);
+                    i += 2;
+                }
+            } else {
+                xylem_buf_append(&out, &olen, &ocap, k_fffd, 3);
+                i += 1;
+            }
+        } else {
+            xylem_buf_append(&out, &olen, &ocap, k_fffd, 3);
+            i += 1;
+        }
+    }
+    XyString *s = xylem_str_from_lit(out ? out : (const uint8_t *)"", olen);
+    xylem_free(out);
+    return s;
+}
+
 /* ========================== Slab-Backed Arena (Stage 5: 8B Packed 32/32 Handles) ========================== */
 
 #define XY_ARENA_SLAB_ELEMS 64
@@ -5274,6 +5353,22 @@ int64_t xylem_file_lock(void *fp_raw) {
         if (errno == EINTR) continue;
         return (errno > 0) ? (int64_t)errno : 1;
     }
+    return 0;
+}
+
+int64_t xylem_file_try_lock(void *fp_raw, uint8_t *out_locked) {
+    FILE *fp = (FILE *)fp_raw;
+    *out_locked = 0;
+    errno = 0;
+    while (flock(fileno(fp), LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EINTR) continue;
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+            *out_locked = 0;
+            return 0;
+        }
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    *out_locked = 1;
     return 0;
 }
 

@@ -1475,6 +1475,9 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {sPtr} = call ptr @xylem_str_from_utf8_arr(ptr {aStr}, ptr {errSlot})" st
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
     emitResultPtrFromOutErr prog resName sPtr errVal true false st
+  | .stringFromUtf8Lossy =>
+    let (sPtr, st) := freshReg "u8lstr" st
+    .ok (sPtr, emitLine s!"  {sPtr} = call ptr @xylem_str_from_utf8_lossy(ptr {aStr})" st)
   | .arrayLength =>
     .ok (emitArrLen aStr st)
   | .arrayAsSlice =>
@@ -4377,6 +4380,36 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let (phiR, st) := freshReg "fskphi" st
     let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
     .ok (emitMakePair "ptr" fStr resLlvm phiR st)
+  | .fileTryLock, [fAtom] => do
+    let resName <- match retTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.tryLock"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let fStr <- renderAtom vmap fAtom
+    let (lkSlot, st) := emitEntryAlloca "ftlk" "i8" st
+    let (errCode, st) := freshReg "ftlkrc" st
+    let (isOk, st) := freshReg "ftlkok" st
+    let (okLbl, st) := freshLbl "ftlk_ok" st
+    let (errLbl, st) := freshLbl "ftlk_err" st
+    let (mergeLbl, st) := freshLbl "ftlk_merge" st
+    let st := emitLine s!"  {errCode} = call i64 @xylem_file_try_lock(ptr {fStr}, ptr {lkSlot})" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errCode}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (lkB, st) := freshReg "ftlkb" st
+    let (lk1, st) := freshReg "ftlk1" st
+    let st := emitLine s!"  {lkB} = load i8, ptr {lkSlot}" st
+    let st := emitLine s!"  {lk1} = icmp ne i8 {lkB}, 0" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [("i1", lk1)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCode st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "ftlkphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (emitMakePair "ptr" fStr resLlvm phiR st)
   | .envAll, [_] => do
     let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Env.all"
     let (errSlot, st) := emitEntryAlloca "envae" "i64" st
@@ -6353,6 +6386,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare i32 @xylem_str_cmp(ptr, ptr)"
        , "declare zeroext i8 @xylem_str_byte_at(ptr, i64)"
        , "declare ptr @xylem_str_from_utf8_arr(ptr, ptr)"
+       , "declare ptr @xylem_str_from_utf8_lossy(ptr)"
        , "declare ptr @xylem_arr_new(i64, i64)"
        , "declare ptr @xylem_arr_new_filled_zero(i64, i64)"
        , "declare i64 @xylem_arr_len(ptr)"
@@ -6489,6 +6523,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_file_read_chunk(ptr, i64, ptr)"
        , "declare i64 @xylem_file_chmod(ptr, i64)"
        , "declare i64 @xylem_file_lock(ptr)"
+       , "declare i64 @xylem_file_try_lock(ptr, ptr)"
        , "declare i64 @xylem_file_unlock(ptr)"
        , "declare zeroext i1 @xylem_trap_catch_pure(ptr, ptr, ptr, ptr, ptr)"
        , "declare i64 @xylem_crash_snap_open(ptr, ptr)"

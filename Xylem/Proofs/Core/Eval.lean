@@ -371,7 +371,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
   | vecNew _ | arenaTryGet | slotMapGet | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapSet | compactSlotMapRemove
-  | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | dirCwd | fileIsDir | fileStat | fileSeek | envAll | trapCatchPure
+  | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | dirCwd | fileIsDir | fileStat | fileSeek | fileTryLock | envAll | trapCatchPure
   | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub
   | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
     unfold evalPrimCall at h ⊢
@@ -1528,6 +1528,8 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .stringFromUtf8 =>
     (∃ e, stripBorrows argTy = .array e ∧ stripBorrows e = .byte) ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [.int] ∧ AdtHasCtor prog mn 1 [.string]
+  | .stringFromUtf8Lossy =>
+    (∃ e, stripBorrows argTy = .array e ∧ stripBorrows e = .byte) ∧ stripBorrows resTy = .string
   | .arrayLength => (∃ e, stripBorrows argTy = .array e) ∧ stripBorrows resTy = .int
   | .arrayAsSlice => ∃ e, stripBorrows argTy = .array e ∧ stripBorrows resTy = .slice e
   | .sliceLen => (∃ e, stripBorrows argTy = .slice e) ∧ stripBorrows resTy = .int
@@ -1910,6 +1912,22 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
         | ok idx64 =>
           exact valHasTy_ctor_of_adtHasCtor h0 (.cons (.int idx64 (checkedI64_ok_eq hc).2) .nil)
         | trap _ => trivial
+  | stringFromUtf8Lossy =>
+    rcases hOp with ⟨⟨e, hA, hE⟩, hR⟩; rw [hA] at hv; cases hv with
+    | array es _ hElems =>
+      have hBytes : ∃ bs, evalUnary.toBytesL es = some bs := by
+        induction es with
+        | nil => exact ⟨[], rfl⟩
+        | cons x xs ih =>
+          have hx := hElems x (List.Mem.head _)
+          rw [hE] at hx
+          cases hx with
+          | byte b _ =>
+            rcases ih (fun y hy => hElems y (List.Mem.tail _ hy)) with ⟨bs, hbs⟩
+            exact ⟨b :: bs, by simp [evalUnary.toBytesL, hbs]⟩
+      rcases hBytes with ⟨bs, hbs⟩
+      simp only [evalUnary, hbs, resultHasTy_ok]
+      unfold ValHasTy; rw [hR]; exact .string _
   | arrayLength =>
     rcases hOp with ⟨⟨e, hA⟩, hR⟩; rw [hA] at hv; cases hv with
     | array es _ _ => exact resultHasTy_liftCheckedI64 hR
@@ -3015,7 +3033,7 @@ def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (r
       stripBorrows t1 = .array e ∧
       stripBorrows t2 = .fn [p] r ∧ stripBorrows p = stripBorrows e ∧
       stripBorrows retTy = .array eOut ∧ stripBorrows eOut = stripBorrows r
-  | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout | .consoleReadLineCancel | .processRunCancel | .processRunBytes | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose | .dirCwd | .fileIsDir | .fileStat | .fileSeek | .envAll | .trapCatchPure => False
+  | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout | .consoleReadLineCancel | .processRunCancel | .processRunBytes | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose | .dirCwd | .fileIsDir | .fileStat | .fileSeek | .fileTryLock | .envAll | .trapCatchPure => False
   | .arrayPop =>
     ∃ e t1 tArr mn tOut, argTys = [t1] ∧
       stripBorrows t1 = .array e ∧
@@ -4180,7 +4198,7 @@ theorem evalPrimCall_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr 
         unfold ValHasTy at hRes ⊢; simp only [stripBorrows] at hRes; rw [hR]; exact hRes
       | trap _ | outOfSteps => simp [evalPrimCall, hEv]
       | internalError _ => simp [hEv] at hRes
-  | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | dirCwd | fileIsDir | fileStat | fileSeek | envAll | trapCatchPure => exact False.elim hOp
+  | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | dirCwd | fileIsDir | fileStat | fileSeek | fileTryLock | envAll | trapCatchPure => exact False.elim hOp
   | arrayPop =>
     rcases hOp with ⟨e, t1, tArr, mn, tOut, rfl, h1, rfl, hArr, hC0, hC1, hOut⟩
     rcases listValHasTy_inv1 hArgs with ⟨v1, rfl, hv1⟩

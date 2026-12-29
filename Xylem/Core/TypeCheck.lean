@@ -399,7 +399,7 @@ inductive BuiltinOp where
   | intQuot | intRem | intCompare
   | boolCompare | unitCompare
   -- Milestone 3 String / Array / Arena / Linear IO
-  | stringLength | stringAppend | stringFromInt | stringFromFloat | floatParse | stringCompare | stringByteAt | stringFromUtf8
+  | stringLength | stringAppend | stringFromInt | stringFromFloat | floatParse | stringCompare | stringByteAt | stringFromUtf8 | stringFromUtf8Lossy
   | stringAsSlice | stringSlice | stringTrySlice
   | strSliceLen | strSliceByteAt | strSliceSub | strSliceTrySub | strSliceToString | strSliceTrim | strSliceSplit | strSliceCompare
   | arrayLength | arrayGet | arraySet | arrayPush | arrayPop | arrayReplace | arraySwap | arrayAppend | arrayReplicate
@@ -415,7 +415,7 @@ inductive BuiltinOp where
   | parJoin | parMap
   | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine | consoleReadLineCancel
   | fileOpenWrite | fileOpenAppend | fileOpenRead | fileWrite | fileWriteBytes | fileReadAll | fileReadBytes | fileClose
-  | fileExists | fileRemove | fileRename | fileSync | fileSize | fileReadChunk | fileChmod | fileLock | fileUnlock | fileIsDir | fileStat | fileSeek | dirList | dirCreateAll | dirCwd
+  | fileExists | fileRemove | fileRename | fileSync | fileSize | fileReadChunk | fileChmod | fileLock | fileTryLock | fileUnlock | fileIsDir | fileStat | fileSeek | dirList | dirCreateAll | dirCwd
   | processArgs | processRun | processRunCancel | processRunBytes
   | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose
   | envGet | envAll | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
@@ -431,7 +431,7 @@ inductive BuiltinOp where
 def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
+  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
   | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
@@ -1027,6 +1027,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "String", "compare" => some (.stringCompare, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" .string] ordTy))
   | "String", "byteAt" => some (.stringByteAt, mono (.fn [.borrow "_elid0" .string, .int] .byte))
   | "String", "fromUtf8" => some (.stringFromUtf8, mono (.fn [.array .byte] resIntStr))
+  | "String", "fromUtf8Lossy" => some (.stringFromUtf8Lossy, mono (.fn [.borrow "_elid0" (.array .byte)] .string))
   | "String", "asSlice" => some (.stringAsSlice, mono (.fn [.borrow "a" .string] (.strSlice "a")))
   | "String", "slice" => some (.stringSlice, mono (.fn [.borrow "a" .string, .int, .int] (.strSlice "a")))
   | "String", "trySlice" => some (.stringTrySlice, mono (.fn [.borrow "a" .string, .int, .int] (.con "Maybe" [] [.strSlice "a"])))
@@ -1215,6 +1216,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "File", "readChunk" => some (.fileReadChunk, mono (.fn [.file, .int] (.tuple [.file, resIoBytes])))
   | "File", "chmod" => some (.fileChmod, mono (.fn [.borrow "_elid0" .string, .int] resIoUnit))
   | "File", "lock" => some (.fileLock, mono (.fn [.file] (.tuple [.file, resIoUnit])))
+  | "File", "tryLock" => some (.fileTryLock, mono (.fn [.file] (.tuple [.file, .con "Result" [] [ioErrTy, .bool]])))
   | "File", "unlock" => some (.fileUnlock, mono (.fn [.file] (.tuple [.file, resIoUnit])))
   | "File", "isDir" => some (.fileIsDir, mono (.fn [.borrow "_elid0" .string] .bool))
   | "File", "stat" => some (.fileStat, mono (.fn [.borrow "_elid0" .string] (.con "Result" [] [ioErrTy, .con "FileStat" [] []])))

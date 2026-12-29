@@ -369,6 +369,69 @@ private def compareByteLists : List UInt8 -> List UInt8 -> Int
     else if a > b then 1
     else compareByteLists as bs
 
+def decodeUtf8Lossy (bytes : List Nat) : String :=
+  let fffd : Char := Char.ofNat 0xFFFD
+  let isCont (b : Nat) : Bool := b >= 0x80 && b <= 0xBF
+  let rec go (fuel : Nat) (rem : List Nat) (acc : List Char) : String :=
+    match fuel with
+    | 0 => String.ofList acc.reverse
+    | fuel' + 1 =>
+      match rem with
+      | [] => String.ofList acc.reverse
+      | b0 :: r1 =>
+        if b0 < 0x80 then
+          go fuel' r1 (Char.ofNat b0 :: acc)
+        else if b0 >= 0xC2 && b0 <= 0xDF then
+          match r1 with
+          | b1 :: r2 =>
+            if isCont b1 then
+              let cp := ((b0 &&& 0x1F) <<< 6) ||| (b1 &&& 0x3F)
+              go fuel' r2 (Char.ofNat cp :: acc)
+            else go fuel' r1 (fffd :: acc)
+          | [] => go fuel' [] (fffd :: acc)
+        else if b0 >= 0xE0 && b0 <= 0xEF then
+          match r1 with
+          | b1 :: r2 =>
+            let ok1 :=
+              (b0 == 0xE0 && b1 >= 0xA0 && b1 <= 0xBF) ||
+              (b0 == 0xED && b1 >= 0x80 && b1 <= 0x9F) ||
+              (b0 != 0xE0 && b0 != 0xED && isCont b1)
+            if ok1 then
+              match r2 with
+              | b2 :: r3 =>
+                if isCont b2 then
+                  let cp := ((b0 &&& 0x0F) <<< 12) ||| ((b1 &&& 0x3F) <<< 6) ||| (b2 &&& 0x3F)
+                  go fuel' r3 (Char.ofNat cp :: acc)
+                else go fuel' r2 (fffd :: acc)
+              | [] => go fuel' [] (fffd :: acc)
+            else go fuel' r1 (fffd :: acc)
+          | [] => go fuel' [] (fffd :: acc)
+        else if b0 >= 0xF0 && b0 <= 0xF4 then
+          match r1 with
+          | b1 :: r2 =>
+            let ok1 :=
+              (b0 == 0xF0 && b1 >= 0x90 && b1 <= 0xBF) ||
+              (b0 == 0xF4 && b1 >= 0x80 && b1 <= 0x8F) ||
+              (b0 >= 0xF1 && b0 <= 0xF3 && isCont b1)
+            if ok1 then
+              match r2 with
+              | b2 :: r3 =>
+                if isCont b2 then
+                  match r3 with
+                  | b3 :: r4 =>
+                    if isCont b3 then
+                      let cp := ((b0 &&& 0x07) <<< 18) ||| ((b1 &&& 0x3F) <<< 12) ||| ((b2 &&& 0x3F) <<< 6) ||| (b3 &&& 0x3F)
+                      go fuel' r4 (Char.ofNat cp :: acc)
+                    else go fuel' r3 (fffd :: acc)
+                  | [] => go fuel' [] (fffd :: acc)
+                else go fuel' r2 (fffd :: acc)
+              | [] => go fuel' [] (fffd :: acc)
+            else go fuel' r1 (fffd :: acc)
+          | [] => go fuel' [] (fffd :: acc)
+        else
+          go fuel' r1 (fffd :: acc)
+  go (bytes.length + 1) bytes []
+
 def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
   match op with
   | .neg =>
@@ -693,6 +756,20 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
           | .ok idx64 => .ok (.ctor resName 0 [.int idx64])
           | .trap trap => .trap trap
     | _ => .internalError "type error in Core IR stringFromUtf8"
+  | .stringFromUtf8Lossy =>
+    match v with
+    | .array elems =>
+      let rec toBytesL : List Val -> Option (List Nat)
+        | [] => some []
+        | .byte b :: rest =>
+          match toBytesL rest with
+          | some bs => some (b :: bs)
+          | none => none
+        | _ => none
+      match toBytesL elems with
+      | none => .internalError "non-Byte element in Core IR stringFromUtf8Lossy"
+      | some bs => .ok (.string (decodeUtf8Lossy bs))
+    | _ => .internalError "type error in Core IR stringFromUtf8Lossy"
   | .arrayLength =>
     match v with
     | .array es => liftIntResult (checkedI64 (Int.ofNat es.length))
@@ -1960,7 +2037,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
   | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout
   | .consoleReadLineCancel | .processRunCancel | .processRunBytes | .processSpawn
   | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr
-  | .processKill | .processWaitCancel | .processClose | .dirCwd | .fileIsDir | .fileStat | .fileSeek | .envAll | .trapCatchPure =>
+  | .processKill | .processWaitCancel | .processClose | .dirCwd | .fileIsDir | .fileStat | .fileSeek | .fileTryLock | .envAll | .trapCatchPure =>
     .internalError "Layer 3 concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
   | .arrayPop =>
     match argVals, retTy with

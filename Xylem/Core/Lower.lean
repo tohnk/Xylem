@@ -1879,6 +1879,9 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.int, .string]) curSt false
     match args with | [a] => return (.unary .stringFromUtf8 a resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for String.fromUtf8" }
+  | .stringFromUtf8Lossy =>
+    match args with | [a] => return (.unary .stringFromUtf8Lossy a .string, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.fromUtf8Lossy" }
   | .stringAsSlice =>
     match args with | [s] => return (.unary .stringAsSlice s .strSlice, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for String.asSlice" }
@@ -2244,6 +2247,10 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .int]) curSt false
     match args with | [f, off] => return (.primCall .fileSeek [f, off] (.tuple [.file, resTy]), s')
                     | _ => throw { span := sp, message := "arity mismatch for File.seek" }
+  | .fileTryLock =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .bool]) curSt false
+    match args with | [f] => return (.primCall .fileTryLock [f] (.tuple [.file, resTy]), s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.tryLock" }
   | .processArgs =>
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .string]) curSt false
     match args with | [u] => return (.unary .processArgs u resTy, s')

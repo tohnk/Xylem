@@ -1,0 +1,253 @@
+shell module Sqlite.Db exposing
+  ( SqlError(..)
+  , SqlValue(..)
+  , StepResult(..)
+  , Db
+  , Stmt
+  , open
+  , openReadOnly
+  , openMemory
+  , close
+  , exec
+  , begin
+  , commit
+  , rollback
+  , lastInsertRowId
+  , changes
+  , prepare
+  , finalize
+  , reset
+  , bindNull
+  , bindInt
+  , bindFloat
+  , bindText
+  , bindBlob
+  , bind
+  , bindAll
+  , step
+  , columnCount
+  , columnName
+  , columnInt
+  , columnFloat
+  , columnText
+  , columnBlob
+  , columnValue
+  , readRow
+  , errorToString
+  )
+
+import Ffi.Sqlite
+
+data SqlError
+  = SqlErr Int String
+  | SqlInvalidUtf8 Int
+  deriving (Eq, Debug)
+
+data SqlValue
+  = SqlNull
+  | SqlInt Int
+  | SqlFloat Float
+  | SqlText String
+  | SqlBlob (Array Byte)
+  deriving (Eq, Debug)
+
+data StepResult
+  = StepRow
+  | StepDone
+  deriving (Eq, Debug)
+
+-- Opaque linear SQLite database connection handle (must be closed via `Db.close` / `defer Db.close db`).
+linear record Db =
+  { id : Int
+  }
+
+-- Opaque linear prepared statement handle (must be finalized via `Db.finalize` / `defer Db.finalize st`).
+linear record Stmt =
+  { id : Int
+  , dbId : Int
+  }
+
+readErrMsg : Int -> String
+readErrMsg dbId =
+  let buf = Array.replicate 512 0u8
+      (filled, n) = Sqlite.sqlLastError dbId buf
+  in case n <= 0 of
+    True -> "sqlite error"
+    False ->
+      let trimmed = Slice.toArray (Array.slice &filled 0 n)
+      in case String.fromUtf8 trimmed of
+        Ok s -> s
+        Err _ -> "sqlite error"
+
+openWithFlags : &String -> Int -> Result SqlError Db
+openWithFlags path flags =
+  let h = Sqlite.sqlOpen (String.asSlice path) flags
+  in case h <= 0 of
+    True -> Err (SqlErr (-h) (readErrMsg 0))
+    False -> Ok (Db { id = h })
+
+open : &String -> Result SqlError Db
+open path = openWithFlags path 0
+
+openReadOnly : &String -> Result SqlError Db
+openReadOnly path = openWithFlags path 1
+
+openMemory : Unit -> Result SqlError Db
+openMemory () = openWithFlags &":memory:" 0
+
+close : Db -> Unit
+close (Db { id }) = Sqlite.sqlClose id
+
+exec : &Db -> &String -> Result SqlError Unit
+exec db sql =
+  let rc = Sqlite.sqlExec db.id (String.asSlice sql)
+  in case rc == 0 of
+    True -> Ok ()
+    False -> Err (SqlErr rc (readErrMsg db.id))
+
+begin : &Db -> Result SqlError Unit
+begin db = exec db &"BEGIN IMMEDIATE;"
+
+commit : &Db -> Result SqlError Unit
+commit db = exec db &"COMMIT;"
+
+rollback : &Db -> Result SqlError Unit
+rollback db = exec db &"ROLLBACK;"
+
+lastInsertRowId : &Db -> Int
+lastInsertRowId db = Sqlite.sqlLastInsertRowId db.id
+
+changes : &Db -> Int
+changes db = Sqlite.sqlChanges db.id
+
+prepare : &Db -> &String -> Result SqlError Stmt
+prepare db sql =
+  let h = Sqlite.sqlPrepare db.id (String.asSlice sql)
+  in case h <= 0 of
+    True -> Err (SqlErr (-h) (readErrMsg db.id))
+    False -> Ok (Stmt { id = h, dbId = db.id })
+
+finalize : Stmt -> Unit
+finalize (Stmt { id, dbId = _ }) = Sqlite.sqlStmtFinalize id
+
+reset : &Stmt -> Result SqlError Unit
+reset st =
+  let rc = Sqlite.sqlStmtReset st.id
+  in case rc == 0 of
+    True -> Ok ()
+    False -> Err (SqlErr rc (readErrMsg st.dbId))
+
+checkBindRc : &Stmt -> Int -> Result SqlError Unit
+checkBindRc st rc =
+  case rc == 0 of
+    True -> Ok ()
+    False -> Err (SqlErr rc (readErrMsg st.dbId))
+
+bindNull : &Stmt -> Int -> Result SqlError Unit
+bindNull st idx = checkBindRc st (Sqlite.sqlBindNull st.id idx)
+
+bindInt : &Stmt -> Int -> Int -> Result SqlError Unit
+bindInt st idx v = checkBindRc st (Sqlite.sqlBindInt st.id idx v)
+
+bindFloat : &Stmt -> Int -> Float -> Result SqlError Unit
+bindFloat st idx v = checkBindRc st (Sqlite.sqlBindFloat st.id idx v)
+
+bindText : &Stmt -> Int -> &String -> Result SqlError Unit
+bindText st idx s = checkBindRc st (Sqlite.sqlBindText st.id idx (String.asSlice s))
+
+bindBlob : &Stmt -> Int -> &Array Byte -> Result SqlError Unit
+bindBlob st idx bs = checkBindRc st (Sqlite.sqlBindBlob st.id idx bs)
+
+bind : &Stmt -> Int -> &SqlValue -> Result SqlError Unit
+bind st idx val =
+  case val of
+    SqlNull -> bindNull st idx
+    SqlInt n -> bindInt st idx (copy n)
+    SqlFloat f -> bindFloat st idx (copy f)
+    SqlText s -> bindText st idx s
+    SqlBlob bs -> bindBlob st idx bs
+
+bindAllLoop : &Stmt -> &Array SqlValue -> Int -> Int -> Result SqlError Unit
+bindAllLoop st vals i rem decreases rem =
+  case rem <= 0 of
+    True -> Ok ()
+    False ->
+      let () = try bind st (i + 1) (Array.get vals i)
+      in bindAllLoop st vals (i + 1) (rem - 1)
+
+bindAll : &Stmt -> &Array SqlValue -> Result SqlError Unit
+bindAll st vals = bindAllLoop st vals 0 (Array.length vals)
+
+step : &Stmt -> Result SqlError StepResult
+step st =
+  let rc = Sqlite.sqlStep st.id
+  in case
+    | rc == 1 -> Ok StepRow
+    | rc == 0 -> Ok StepDone
+    | otherwise -> Err (SqlErr (-rc) (readErrMsg st.dbId))
+
+columnCount : &Stmt -> Int
+columnCount st = Sqlite.sqlColCount st.id
+
+columnName : &Stmt -> Int -> String
+columnName st col =
+  let buf = Array.replicate 256 0u8
+      (filled, n) = Sqlite.sqlColName st.id col buf
+  in case n <= 0 of
+    True -> ""
+    False ->
+      let trimmed = Slice.toArray (Array.slice &filled 0 n)
+      in case String.fromUtf8 trimmed of
+        Ok s -> s
+        Err _ -> ""
+
+columnInt : &Stmt -> Int -> Int
+columnInt st col = Sqlite.sqlColInt st.id col
+
+columnFloat : &Stmt -> Int -> Float
+columnFloat st col = Sqlite.sqlColFloat st.id col
+
+columnBlob : &Stmt -> Int -> Array Byte
+columnBlob st col =
+  let n = Sqlite.sqlColBytesLen st.id col
+  in case n <= 0 of
+    True -> []
+    False ->
+      let buf = Array.replicate n 0u8
+          (filled, got) = Sqlite.sqlColBytes st.id col buf
+      in case got <= 0 of
+        True -> []
+        False -> Slice.toArray (Array.slice &filled 0 got)
+
+columnText : &Stmt -> Int -> Result SqlError String
+columnText st col =
+  let bs = columnBlob st col
+  in case String.fromUtf8 bs of
+    Ok s -> Ok s
+    Err pos -> Err (SqlInvalidUtf8 pos)
+
+columnValue : &Stmt -> Int -> Result SqlError SqlValue
+columnValue st col =
+  let ty = Sqlite.sqlColType st.id col
+  in case ty of
+    1 -> Ok (SqlInt (columnInt st col))
+    2 -> Ok (SqlFloat (columnFloat st col))
+    3 ->
+      let s = try columnText st col
+      in Ok (SqlText s)
+    4 -> Ok (SqlBlob (columnBlob st col))
+    _ -> Ok SqlNull
+
+readRowLoop : &Stmt -> Int -> Int -> Array SqlValue -> Result SqlError (Array SqlValue)
+readRowLoop st col rem acc decreases rem =
+  case rem <= 0 of
+    True -> Ok acc
+    False ->
+      let v = try columnValue st col
+      in readRowLoop st (col + 1) (rem - 1) (Array.push acc v)
+
+readRow : &Stmt -> Result SqlError (Array SqlValue)
+readRow st = readRowLoop st 0 (columnCount st) []
+
+errorToString : &SqlError -> String
+errorToString e = SqlError.debug e

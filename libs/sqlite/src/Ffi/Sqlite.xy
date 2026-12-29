@@ -1,0 +1,47 @@
+ffi module Ffi.Sqlite exposing
+  ( sqlOpen
+  , sqlClose
+  , sqlLastError
+  , sqlExec
+  , sqlLastInsertRowId
+  , sqlChanges
+  , sqlPrepare
+  , sqlStmtFinalize
+  , sqlStmtReset
+  , sqlBindNull
+  , sqlBindInt
+  , sqlBindFloat
+  , sqlBindText
+  , sqlBindBlob
+  , sqlStep
+  , sqlColCount
+  , sqlColType
+  , sqlColName
+  , sqlColInt
+  , sqlColFloat
+  , sqlColBytesLen
+  , sqlColBytes
+  )
+
+foreign sqlOpen "xy_sql_open" : StrSlice -> Int -> Int
+foreign sqlClose "xy_sql_close" : Int -> Unit
+foreign sqlLastError "xy_sql_last_error" : Int -> Array Byte -> (Array Byte, Int)
+foreign sqlExec "xy_sql_exec" : Int -> StrSlice -> Int
+foreign sqlLastInsertRowId "xy_sql_last_insert_rowid" : Int -> Int
+foreign sqlChanges "xy_sql_changes" : Int -> Int
+foreign sqlPrepare "xy_sql_prepare" : Int -> StrSlice -> Int
+foreign sqlStmtFinalize "xy_sql_stmt_finalize" : Int -> Unit
+foreign sqlStmtReset "xy_sql_stmt_reset" : Int -> Int
+foreign sqlBindNull "xy_sql_bind_null" : Int -> Int -> Int
+foreign sqlBindInt "xy_sql_bind_int" : Int -> Int -> Int -> Int
+foreign sqlBindFloat "xy_sql_bind_float" : Int -> Int -> Float -> Int
+foreign sqlBindText "xy_sql_bind_text" : Int -> Int -> StrSlice -> Int
+foreign sqlBindBlob "xy_sql_bind_blob" : Int -> Int -> &Array Byte -> Int
+foreign sqlStep "xy_sql_step" : Int -> Int
+foreign sqlColCount "xy_sql_col_count" : Int -> Int
+foreign sqlColType "xy_sql_col_type" : Int -> Int -> Int
+foreign sqlColName "xy_sql_col_name" : Int -> Int -> Array Byte -> (Array Byte, Int)
+foreign sqlColInt "xy_sql_col_int" : Int -> Int -> Int
+foreign sqlColFloat "xy_sql_col_float" : Int -> Int -> Float
+foreign sqlColBytesLen "xy_sql_col_bytes_len" : Int -> Int -> Int
+foreign sqlColBytes "xy_sql_col_bytes" : Int -> Int -> Array Byte -> (Array Byte, Int)

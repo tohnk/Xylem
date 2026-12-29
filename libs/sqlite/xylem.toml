@@ -1,0 +1,5 @@
+[package]
+name = "xylem_sqlite"
+version = "0.1.0"
+c_shims = ["c/sqlite_shim.c"]
+link_flags = ["-lsqlite3"]

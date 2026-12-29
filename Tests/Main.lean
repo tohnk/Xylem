@@ -8961,6 +8961,105 @@ private def testProofKernelAndHammerSuite : IO Unit := do
   | other =>
     throw <| IO.userError s!"FAIL live_hammer_false expected .counterexample, got {repr other}"
 
+private def testStage9SqliteSuite : IO Unit := do
+  let xylemBin : System.FilePath := ".lake/build/bin/xylem"
+  let sqlTestRoot : System.FilePath := "out/stage9_sqlite_test"
+  IO.FS.createDirAll (sqlTestRoot / "src")
+  IO.FS.writeFile (sqlTestRoot / "xylem.toml")
+    ("[package]\nname = \"stage9_sqlite_test\"\nentry = \"src/Main.xy\"\n\n" ++
+     "[dependencies]\nsqlite = \"../../libs/sqlite\"\n")
+  IO.FS.writeFile (sqlTestRoot / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import Sqlite.Db\n\n" ++
+     "collectRows : &Db.Stmt -> Array (Array Db.SqlValue) -> Result Db.SqlError (Array (Array Db.SqlValue))\n" ++
+     "partial collectRows st acc =\n" ++
+     "  let stRes = try Db.step st\n" ++
+     "  in case stRes of\n" ++
+     "    Db.StepDone -> Ok acc\n" ++
+     "    Db.StepRow ->\n" ++
+     "      let row = try Db.readRow st\n" ++
+     "      in collectRows st (Array.push acc row)\n\n" ++
+     "runSqliteChecks : &String -> Result Db.SqlError Bool\n" ++
+     "runSqliteChecks dbPath =\n" ++
+     "  let db = try Db.open dbPath\n" ++
+     "      defer Db.close db\n" ++
+     "      () = try Db.exec &db &\"CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER, f REAL, s TEXT UNIQUE, b BLOB);\"\n" ++
+     "      ins = try Db.prepare &db &\"INSERT INTO items (n, f, s, b) VALUES (?, ?, ?, ?);\"\n" ++
+     "      defer Db.finalize ins\n" ++
+     "      () = try Db.bindAll &ins &[Db.SqlInt Int.max, Db.SqlFloat 3.25, Db.SqlText \"'; DROP TABLE items; -- 😀\", Db.SqlBlob [0u8, 255u8, 1u8]]\n" ++
+     "      _ = try Db.step &ins\n" ++
+     "      id1 = Db.lastInsertRowId &db\n" ++
+     "      ch1 = Db.changes &db\n" ++
+     "      () = try Db.reset &ins\n" ++
+     "      () = try Db.bindAll &ins &[Db.SqlInt (-9223372036854775807), Db.SqlNull, Db.SqlText \"\", Db.SqlBlob []]\n" ++
+     "      _ = try Db.step &ins\n" ++
+     "      id2 = Db.lastInsertRowId &db\n" ++
+     "      () = try Db.reset &ins\n" ++
+     "      () = try Db.bindAll &ins &[Db.SqlInt 1, Db.SqlFloat 0.0, Db.SqlText \"\", Db.SqlNull]\n" ++
+     "      okConstraint = case Db.step &ins of\n" ++
+     "        Err (Db.SqlErr code _) -> code != 0\n" ++
+     "        _ -> False\n" ++
+     "      _ = Db.finalize ins\n" ++
+     "      () = try Db.begin &db\n" ++
+     "      () = try Db.exec &db &\"INSERT INTO items (n, f, s, b) VALUES (999, 1.0, 'rolled_back', NULL);\"\n" ++
+     "      () = try Db.rollback &db\n" ++
+     "      () = try Db.begin &db\n" ++
+     "      () = try Db.exec &db &\"INSERT INTO items (n, f, s, b) VALUES (42, 0.5, 'committed', NULL);\"\n" ++
+     "      () = try Db.commit &db\n" ++
+     "      _ = Db.close db\n" ++
+     "      rdb = try Db.openReadOnly dbPath\n" ++
+     "      defer Db.close rdb\n" ++
+     "      q = try Db.prepare &rdb &\"SELECT id, n, f, s, b FROM items ORDER BY id ASC;\"\n" ++
+     "      defer Db.finalize q\n" ++
+     "      okCols = (Db.columnCount &q == 5)\n" ++
+     "            && (Db.columnName &q 0 == \"id\")\n" ++
+     "            && (Db.columnName &q 3 == \"s\")\n" ++
+     "            && (Db.columnName &q 4 == \"b\")\n" ++
+     "      rows = try collectRows &q []\n" ++
+     "      _ = Db.finalize q\n" ++
+     "      okBadSql = case Db.prepare &rdb &\"SELECT FROM SYNTAX ERROR\" of\n" ++
+     "        Err (Db.SqlErr _ _) -> True\n" ++
+     "        Err (Db.SqlInvalidUtf8 _) -> False\n" ++
+     "        Ok badSt ->\n" ++
+     "          let _ = Db.finalize badSt\n" ++
+     "          in False\n" ++
+     "      _ = Db.close rdb\n" ++
+     "      okRows = (Array.length &rows == 3)\n" ++
+     "            && (copy (Array.get &rows 0) == [Db.SqlInt 1, Db.SqlInt Int.max, Db.SqlFloat 3.25, Db.SqlText \"'; DROP TABLE items; -- 😀\", Db.SqlBlob [0u8, 255u8, 1u8]])\n" ++
+     "            && (copy (Array.get &rows 1) == [Db.SqlInt 2, Db.SqlInt (-9223372036854775807), Db.SqlNull, Db.SqlText \"\", Db.SqlBlob []])\n" ++
+     "            && (copy (Array.get &rows 2) == [Db.SqlInt 3, Db.SqlInt 42, Db.SqlFloat 0.5, Db.SqlText \"committed\", Db.SqlNull])\n" ++
+     "      mdb = try Db.openMemory ()\n" ++
+     "      defer Db.close mdb\n" ++
+     "      ms = try Db.prepare &mdb &\"SELECT 21 * 2;\"\n" ++
+     "      defer Db.finalize ms\n" ++
+     "      stepM = try Db.step &ms\n" ++
+     "      vM = Db.columnInt &ms 0\n" ++
+     "      _ = Db.finalize ms\n" ++
+     "      _ = Db.close mdb\n" ++
+     "      okMem = (stepM == Db.StepRow) && (vM == 42)\n" ++
+     "  in Ok ((id1 == 1) && (ch1 == 1) && (id2 == 2) && okConstraint && okCols && okBadSql && okRows && okMem)\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let p = \"out/stage9_sqlite_test.db\"\n" ++
+     "      _ = File.remove &p\n" ++
+     "      _ = File.remove &\"out/stage9_sqlite_test.db-wal\"\n" ++
+     "      _ = File.remove &\"out/stage9_sqlite_test.db-shm\"\n" ++
+     "      res = runSqliteChecks &p\n" ++
+     "      _ = File.remove &p\n" ++
+     "      _ = File.remove &\"out/stage9_sqlite_test.db-wal\"\n" ++
+     "      _ = File.remove &\"out/stage9_sqlite_test.db-shm\"\n" ++
+     "  in case res of\n" ++
+     "    Ok True -> Console.print c &\"libs_sqlite_ok\"\n" ++
+     "    Ok False -> Console.print c &\"libs_sqlite_false\"\n" ++
+     "    Err e -> Console.print c &(Db.errorToString &e)\n")
+  let sqlTestBin : System.FilePath := "out/stage9_sqlite_bin"
+  let sqlBuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (sqlTestRoot / "src" / "Main.xy").toString, "-o", sqlTestBin.toString] }
+  if sqlBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_sqlite_build]: exit={sqlBuild.exitCode}\nstderr: {sqlBuild.stderr}"
+  let sqlRun <- IO.Process.output { cmd := sqlTestBin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if sqlRun.exitCode != 0 || sqlRun.stdout != "libs_sqlite_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_sqlite_run]: exit={sqlRun.exitCode} stdout=`{sqlRun.stdout}` stderr=`{sqlRun.stderr}`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -8972,5 +9071,6 @@ def main : IO UInt32 := do
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
+  testStage9SqliteSuite
   IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 110+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

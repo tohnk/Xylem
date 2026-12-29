@@ -390,8 +390,10 @@ inductive CoreBinOp where
   | fileWriteBytes
   | processRun
   | chanSend
+  | chanRecvTimeout
   | oneshotSend
   | reqChanCall
+  | reqChanAcceptTimeout
   deriving Repr, BEq, DecidableEq
 
 inductive CorePrimOp where
@@ -416,6 +418,8 @@ inductive CorePrimOp where
   | parMap
   | taskScope
   | taskSpawn
+  | chanSelect2
+  | chanSelect2Timeout
   | vecNew (dim : Nat)
   | arrayPop
   | arrayReplace

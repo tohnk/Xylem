@@ -1715,6 +1715,70 @@ void xylem_scope_join_and_free(XyScope *sc) {
 
 /* ========================== Stage 3: Layer 3 Split Linear Channel ========================== */
 
+static int64_t xy_monotonic_ns_raw(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static void xy_cond_init_monotonic(pthread_cond_t *cv) {
+#if !defined(__APPLE__)
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr) == 0) {
+        (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        int rc = pthread_cond_init(cv, &attr);
+        pthread_condattr_destroy(&attr);
+        if (rc == 0) {
+            return;
+        }
+    }
+#endif
+    pthread_cond_init(cv, NULL);
+}
+
+static int64_t xy_deadline_ns_from_ms(int64_t timeout_ms) {
+    if (timeout_ms <= 0) {
+        return 0;
+    }
+    /* Clamp to ~100 years in ms to prevent ns multiplication/addition overflow. */
+    const int64_t max_ms = 3153600000000LL;
+    int64_t clamped = (timeout_ms > max_ms) ? max_ms : timeout_ms;
+    int64_t now = xy_monotonic_ns_raw();
+    int64_t delta = clamped * 1000000LL;
+    if (now > INT64_MAX - delta) {
+        return INT64_MAX;
+    }
+    return now + delta;
+}
+
+/* Waits on `cv` (with `mu` held) until signaled or `deadline_ns` passes.
+ * Returns true if timed out, false if woken before deadline. */
+static bool xy_cond_timedwait_until(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t deadline_ns) {
+    int64_t now = xy_monotonic_ns_raw();
+    int64_t rem = deadline_ns - now;
+    if (rem <= 0) {
+        return true;
+    }
+#if defined(__APPLE__)
+    struct timespec rel;
+    rel.tv_sec = (time_t)(rem / 1000000000LL);
+    rel.tv_nsec = (long)(rem % 1000000000LL);
+    int rc = pthread_cond_timedwait_relative_np(cv, mu, &rel);
+#else
+    struct timespec abs_ts;
+    abs_ts.tv_sec = (time_t)(deadline_ns / 1000000000LL);
+    abs_ts.tv_nsec = (long)(deadline_ns % 1000000000LL);
+    int rc = pthread_cond_timedwait(cv, mu, &abs_ts);
+#endif
+    return (rc == ETIMEDOUT) || (xy_monotonic_ns_raw() >= deadline_ns);
+}
+
+typedef struct XySelectWaiter {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool woken;
+} XySelectWaiter;
+
 typedef struct XyChanNode {
     struct XyChanNode *next;
     uint8_t data[];
@@ -1727,9 +1791,21 @@ typedef struct XyChannel {
     void (*drop_elem)(void *);
     int64_t sender_count;
     bool receiver_open;
+    XySelectWaiter *select_waiter;
     XyChanNode *head;
     XyChanNode *tail;
 } XyChannel;
+
+/* Must be called with `ch->mu` held. Strict lock order: `ch->mu` -> `waiter->mu`. */
+static void xy_chan_notify_select_locked(XyChannel *ch) {
+    XySelectWaiter *w = ch->select_waiter;
+    if (w != NULL) {
+        pthread_mutex_lock(&w->mu);
+        w->woken = true;
+        pthread_cond_signal(&w->cv);
+        pthread_mutex_unlock(&w->mu);
+    }
+}
 
 static void xylem_chan_destroy(XyChannel *ch) {
     XyChanNode *cur = ch->head;
@@ -1753,11 +1829,12 @@ XyChannel *xylem_chan_new(int64_t elem_size, void (*drop_elem)(void *)) {
     }
     XyChannel *ch = (XyChannel *)xylem_alloc((int64_t)sizeof(XyChannel));
     pthread_mutex_init(&ch->mu, NULL);
-    pthread_cond_init(&ch->cv, NULL);
+    xy_cond_init_monotonic(&ch->cv);
     ch->elem_size = elem_size;
     ch->drop_elem = drop_elem;
     ch->sender_count = 1;
     ch->receiver_open = true;
+    ch->select_waiter = NULL;
     ch->head = NULL;
     ch->tail = NULL;
     atomic_fetch_add_explicit(&g_live_sync_objs, 1, memory_order_relaxed);
@@ -1792,6 +1869,7 @@ bool xylem_chan_send(XyChannel *ch, void *elem_ptr) {
     }
     ch->tail = node;
     pthread_cond_signal(&ch->cv);
+    xy_chan_notify_select_locked(ch);
     pthread_mutex_unlock(&ch->mu);
     return true;
 }
@@ -1801,6 +1879,9 @@ void xylem_chan_close_sender(XyChannel *ch) {
     ch->sender_count -= 1;
     bool destroy = (ch->sender_count == 0 && !ch->receiver_open);
     pthread_cond_broadcast(&ch->cv);
+    if (ch->sender_count == 0) {
+        xy_chan_notify_select_locked(ch);
+    }
     pthread_mutex_unlock(&ch->mu);
     if (destroy) {
         xylem_chan_destroy(ch);
@@ -1827,21 +1908,175 @@ bool xylem_chan_recv(XyChannel *ch, void *out_elem) {
     return true;
 }
 
-bool xylem_chan_try_recv(XyChannel *ch, void *out_elem) {
+/* Returns TryRecv tag: 0 = TryOk, 1 = TryEmpty, 2 = TryClosed. */
+int32_t xylem_chan_try_recv(XyChannel *ch, void *out_elem) {
     pthread_mutex_lock(&ch->mu);
-    if (ch->head == NULL) {
+    if (ch->head != NULL) {
+        XyChanNode *node = ch->head;
+        ch->head = node->next;
+        if (ch->head == NULL) {
+            ch->tail = NULL;
+        }
+        memcpy(out_elem, node->data, (size_t)ch->elem_size);
+        xylem_free(node);
         pthread_mutex_unlock(&ch->mu);
-        return false;
+        return 0;
     }
-    XyChanNode *node = ch->head;
-    ch->head = node->next;
-    if (ch->head == NULL) {
-        ch->tail = NULL;
-    }
-    memcpy(out_elem, node->data, (size_t)ch->elem_size);
-    xylem_free(node);
+    int32_t status = (ch->sender_count == 0) ? 2 : 1;
     pthread_mutex_unlock(&ch->mu);
-    return true;
+    return status;
+}
+
+/* Returns RecvTimeout tag: 0 = RecvOk, 1 = RecvTimedOut, 2 = RecvClosed. */
+int32_t xylem_chan_recv_timeout(XyChannel *ch, int64_t timeout_ms, void *out_elem) {
+    int64_t deadline_ns = xy_deadline_ns_from_ms(timeout_ms);
+    pthread_mutex_lock(&ch->mu);
+    if (timeout_ms > 0) {
+        while (ch->head == NULL && ch->sender_count > 0) {
+            if (xy_cond_timedwait_until(&ch->cv, &ch->mu, deadline_ns)) {
+                break;
+            }
+        }
+    }
+    if (ch->head != NULL) {
+        XyChanNode *node = ch->head;
+        ch->head = node->next;
+        if (ch->head == NULL) {
+            ch->tail = NULL;
+        }
+        memcpy(out_elem, node->data, (size_t)ch->elem_size);
+        xylem_free(node);
+        pthread_mutex_unlock(&ch->mu);
+        return 0;
+    }
+    int32_t status = (ch->sender_count == 0) ? 2 : 1;
+    pthread_mutex_unlock(&ch->mu);
+    return status;
+}
+
+static _Atomic uint64_t g_select_turn = 0;
+
+/* Poll both linear MPSC channels fairly.
+ * Returns Select2 tag (0..4) if immediately resolvable, or -1 if both are open and empty. */
+static int32_t xy_chan_select2_poll(XyChannel *chA, XyChannel *chB, void *out_a, void *out_b) {
+    bool a_first = (atomic_fetch_add_explicit(&g_select_turn, 1, memory_order_relaxed) & 1ULL) == 0;
+    int32_t stA = 1;
+    int32_t stB = 1;
+    if (a_first) {
+        stA = xylem_chan_try_recv(chA, out_a);
+        if (stA == 0) return 0; /* SelectFirst */
+        stB = xylem_chan_try_recv(chB, out_b);
+        if (stB == 0) return 1; /* SelectSecond */
+    } else {
+        stB = xylem_chan_try_recv(chB, out_b);
+        if (stB == 0) return 1; /* SelectSecond */
+        stA = xylem_chan_try_recv(chA, out_a);
+        if (stA == 0) return 0; /* SelectFirst */
+    }
+    if (stA == 2 && stB == 2) return 4; /* SelectBothClosed */
+    if (stA == 2) return 2;             /* SelectFirstClosed */
+    if (stB == 2) return 3;             /* SelectSecondClosed */
+    return -1;                          /* Both open and empty */
+}
+
+/* Returns Select2 tag:
+ * 0 = SelectFirst, 1 = SelectSecond, 2 = SelectFirstClosed,
+ * 3 = SelectSecondClosed, 4 = SelectBothClosed, 5 = SelectTimedOut. */
+int32_t xylem_chan_select2(
+    XyChannel *chA, XyChannel *chB, bool has_timeout, int64_t timeout_ms, void *out_a, void *out_b) {
+    if (chA == chB) {
+        xylem_trap("Channel.select2 on identical channel");
+    }
+    int32_t fast = xy_chan_select2_poll(chA, chB, out_a, out_b);
+    if (fast >= 0) {
+        return fast;
+    }
+    if (has_timeout && timeout_ms <= 0) {
+        return 5; /* SelectTimedOut */
+    }
+    int64_t deadline_ns = has_timeout ? xy_deadline_ns_from_ms(timeout_ms) : 0;
+
+    XySelectWaiter waiter;
+    pthread_mutex_init(&waiter.mu, NULL);
+    xy_cond_init_monotonic(&waiter.cv);
+    waiter.woken = false;
+
+    int32_t result = 5;
+    for (;;) {
+        pthread_mutex_lock(&waiter.mu);
+        waiter.woken = false;
+        pthread_mutex_unlock(&waiter.mu);
+
+        bool need_sleep = true;
+        bool regA = false;
+        bool regB = false;
+
+        pthread_mutex_lock(&chA->mu);
+        if (chA->head != NULL || chA->sender_count == 0) {
+            need_sleep = false;
+        } else {
+            chA->select_waiter = &waiter;
+            regA = true;
+        }
+        pthread_mutex_unlock(&chA->mu);
+
+        if (need_sleep) {
+            pthread_mutex_lock(&chB->mu);
+            if (chB->head != NULL || chB->sender_count == 0) {
+                need_sleep = false;
+            } else {
+                chB->select_waiter = &waiter;
+                regB = true;
+            }
+            pthread_mutex_unlock(&chB->mu);
+        }
+
+        bool timed_out = false;
+        if (need_sleep) {
+            pthread_mutex_lock(&waiter.mu);
+            while (!waiter.woken) {
+                if (has_timeout) {
+                    if (xy_cond_timedwait_until(&waiter.cv, &waiter.mu, deadline_ns)) {
+                        timed_out = true;
+                        break;
+                    }
+                } else {
+                    pthread_cond_wait(&waiter.cv, &waiter.mu);
+                }
+            }
+            pthread_mutex_unlock(&waiter.mu);
+        }
+
+        /* Unregister under each channel's mutex BEFORE touching/destroying `waiter` on stack. */
+        if (regA) {
+            pthread_mutex_lock(&chA->mu);
+            if (chA->select_waiter == &waiter) {
+                chA->select_waiter = NULL;
+            }
+            pthread_mutex_unlock(&chA->mu);
+        }
+        if (regB) {
+            pthread_mutex_lock(&chB->mu);
+            if (chB->select_waiter == &waiter) {
+                chB->select_waiter = NULL;
+            }
+            pthread_mutex_unlock(&chB->mu);
+        }
+
+        int32_t polled = xy_chan_select2_poll(chA, chB, out_a, out_b);
+        if (polled >= 0) {
+            result = polled;
+            break;
+        }
+        if (timed_out) {
+            result = 5; /* SelectTimedOut */
+            break;
+        }
+    }
+
+    pthread_cond_destroy(&waiter.cv);
+    pthread_mutex_destroy(&waiter.mu);
+    return result;
 }
 
 void xylem_chan_close_receiver(XyChannel *ch) {
@@ -2007,7 +2242,7 @@ XyReqChannel *xylem_reqchan_new(int64_t req_size, int64_t resp_size, void (*drop
     }
     XyReqChannel *rc = (XyReqChannel *)xylem_alloc((int64_t)sizeof(XyReqChannel));
     pthread_mutex_init(&rc->mu, NULL);
-    pthread_cond_init(&rc->cv, NULL);
+    xy_cond_init_monotonic(&rc->cv);
     rc->req_size = req_size;
     rc->resp_size = resp_size;
     rc->drop_req = drop_req;
@@ -2083,6 +2318,34 @@ bool xylem_reqchan_accept(XyReqChannel *rc, void *out_req, void **out_reply) {
     xylem_free(node);
     pthread_mutex_unlock(&rc->mu);
     return true;
+}
+
+/* Returns RecvTimeout tag: 0 = RecvOk, 1 = RecvTimedOut, 2 = RecvClosed. */
+int32_t xylem_reqchan_accept_timeout(XyReqChannel *rc, int64_t timeout_ms, void *out_req, void **out_reply) {
+    int64_t deadline_ns = xy_deadline_ns_from_ms(timeout_ms);
+    pthread_mutex_lock(&rc->mu);
+    if (timeout_ms > 0) {
+        while (rc->head == NULL && rc->sender_count > 0) {
+            if (xy_cond_timedwait_until(&rc->cv, &rc->mu, deadline_ns)) {
+                break;
+            }
+        }
+    }
+    if (rc->head != NULL) {
+        XyReqNode *node = rc->head;
+        rc->head = node->next;
+        if (rc->head == NULL) {
+            rc->tail = NULL;
+        }
+        memcpy(out_req, node->req_data, (size_t)rc->req_size);
+        *out_reply = (void *)node->reply;
+        xylem_free(node);
+        pthread_mutex_unlock(&rc->mu);
+        return 0;
+    }
+    int32_t status = (rc->sender_count == 0) ? 2 : 1;
+    pthread_mutex_unlock(&rc->mu);
+    return status;
 }
 
 void xylem_reqchan_close_receiver(XyReqChannel *rc) {

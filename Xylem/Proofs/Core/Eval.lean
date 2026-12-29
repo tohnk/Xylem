@@ -371,7 +371,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
   | vecNew _ | arenaTryGet | slotMapGet | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapSet | compactSlotMapRemove
-  | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn
+  | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskSpawn | chanSelect2 | chanSelect2Timeout
   | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub
   | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
     unfold evalPrimCall at h ⊢
@@ -2177,7 +2177,7 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
     ∃ e1 e2, stripBorrows lhsTy = .gcArena e1 ∧ stripBorrows rhsTy = .gcId e2 ∧ stripBorrows resTy = stripBorrows e1
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
   | .fileWrite | .fileWriteBytes | .processRun
-  | .chanSend | .oneshotSend | .reqChanCall => False
+  | .chanSend | .chanRecvTimeout | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout => False
 
 theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val}
     {lhsTy rhsTy resTy : Ty}
@@ -2836,7 +2836,7 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
             exact hElems v (List.mem_of_getElem? hget)
   | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt
   | fileWrite | fileWriteBytes | processRun
-  | chanSend | oneshotSend | reqChanCall => exact False.elim hOp
+  | chanSend | chanRecvTimeout | oneshotSend | reqChanCall | reqChanAcceptTimeout => exact False.elim hOp
 
 /-- Tag refinement context tracking proven ADT tags from `ctorTag` + `caseInt` branches. -/
 structure TagCtx where
@@ -3009,7 +3009,7 @@ def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (r
       stripBorrows t1 = .array e ∧
       stripBorrows t2 = .fn [p] r ∧ stripBorrows p = stripBorrows e ∧
       stripBorrows retTy = .array eOut ∧ stripBorrows eOut = stripBorrows r
-  | .taskScope | .taskSpawn => False
+  | .taskScope | .taskSpawn | .chanSelect2 | .chanSelect2Timeout => False
   | .arrayPop =>
     ∃ e t1 tArr mn tOut, argTys = [t1] ∧
       stripBorrows t1 = .array e ∧
@@ -4174,7 +4174,7 @@ theorem evalPrimCall_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr 
         unfold ValHasTy at hRes ⊢; simp only [stripBorrows] at hRes; rw [hR]; exact hRes
       | trap _ | outOfSteps => simp [evalPrimCall, hEv]
       | internalError _ => simp [hEv] at hRes
-  | taskScope | taskSpawn => exact False.elim hOp
+  | taskScope | taskSpawn | chanSelect2 | chanSelect2Timeout => exact False.elim hOp
   | arrayPop =>
     rcases hOp with ⟨e, t1, tArr, mn, tOut, rfl, h1, rfl, hArr, hC0, hC1, hOut⟩
     rcases listValHasTy_inv1 hArgs with ⟨v1, rfl, hv1⟩

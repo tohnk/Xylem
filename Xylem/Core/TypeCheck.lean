@@ -418,9 +418,9 @@ inductive BuiltinOp where
   | fileExists | fileRemove | dirList | dirCreateAll
   | processArgs | processRun | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
   | taskScope | taskSpawn
-  | chanNew | chanCloneSender | chanSend | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
+  | chanNew | chanCloneSender | chanSend | chanCloseSender | chanRecv | chanTryRecv | chanRecvTimeout | chanSelect2 | chanSelect2Timeout | chanCloseReceiver
   | oneshotNew | oneshotSend | oneshotRecv
-  | reqChanNew | reqChanCloneSender | reqChanCall | reqChanCloseSender | reqChanAccept | reqChanCloseReceiver
+  | reqChanNew | reqChanCloneSender | reqChanCall | reqChanCloseSender | reqChanAccept | reqChanAcceptTimeout | reqChanCloseReceiver
   deriving Repr, BEq, DecidableEq
 
 def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
@@ -429,9 +429,9 @@ def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
   | .fileExists | .fileRemove | .dirList | .dirCreateAll
   | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope | .taskSpawn
-  | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
+  | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanRecvTimeout | .chanSelect2 | .chanSelect2Timeout | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
-  | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => true
+  | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanAcceptTimeout | .reqChanCloseReceiver => true
   | _ => false
 
 structure ResolvedFieldStep where
@@ -722,7 +722,40 @@ def preludeTypeEnv : TypeEnv :=
       ]
     , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
     }
-  { adts := [ordering, maybe, result, ioError], records := [] }
+  let tryRecv : AdtInfo :=
+    { name := "TryRecv", displayName := "TryRecv", isLinear := false
+    , lifetimeParams := [], typeParams := [0]
+    , ctors :=
+      [ { name := "TryOk", tag := 0, typeName := "TryRecv", lifetimeParams := [], typeParams := [0], fieldTys := [.tVar 0] }
+      , { name := "TryEmpty", tag := 1, typeName := "TryRecv", lifetimeParams := [], typeParams := [0], fieldTys := [] }
+      , { name := "TryClosed", tag := 2, typeName := "TryRecv", lifetimeParams := [], typeParams := [0], fieldTys := [] }
+      ]
+    , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
+    }
+  let recvTimeout : AdtInfo :=
+    { name := "RecvTimeout", displayName := "RecvTimeout", isLinear := false
+    , lifetimeParams := [], typeParams := [0]
+    , ctors :=
+      [ { name := "RecvOk", tag := 0, typeName := "RecvTimeout", lifetimeParams := [], typeParams := [0], fieldTys := [.tVar 0] }
+      , { name := "RecvTimedOut", tag := 1, typeName := "RecvTimeout", lifetimeParams := [], typeParams := [0], fieldTys := [] }
+      , { name := "RecvClosed", tag := 2, typeName := "RecvTimeout", lifetimeParams := [], typeParams := [0], fieldTys := [] }
+      ]
+    , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
+    }
+  let select2 : AdtInfo :=
+    { name := "Select2", displayName := "Select2", isLinear := false
+    , lifetimeParams := [], typeParams := [0, 1]
+    , ctors :=
+      [ { name := "SelectFirst", tag := 0, typeName := "Select2", lifetimeParams := [], typeParams := [0, 1], fieldTys := [.tVar 0] }
+      , { name := "SelectSecond", tag := 1, typeName := "Select2", lifetimeParams := [], typeParams := [0, 1], fieldTys := [.tVar 1] }
+      , { name := "SelectFirstClosed", tag := 2, typeName := "Select2", lifetimeParams := [], typeParams := [0, 1], fieldTys := [] }
+      , { name := "SelectSecondClosed", tag := 3, typeName := "Select2", lifetimeParams := [], typeParams := [0, 1], fieldTys := [] }
+      , { name := "SelectBothClosed", tag := 4, typeName := "Select2", lifetimeParams := [], typeParams := [0, 1], fieldTys := [] }
+      , { name := "SelectTimedOut", tag := 5, typeName := "Select2", lifetimeParams := [], typeParams := [0, 1], fieldTys := [] }
+      ]
+    , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
+    }
+  { adts := [ordering, maybe, result, ioError, tryRecv, recvTimeout, select2], records := [] }
 
 private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
   let ordTy := InferTy.con "Ordering" [] []
@@ -1153,7 +1186,18 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
                      , ty := .fn [.receiver (.tVar 0)] (.tuple [.receiver (.tVar 0), .con "Maybe" [] [.tVar 0]]) })
   | "Channel", "tryRecv" =>
     some (.chanTryRecv, { quantVars := [0], linearVars := [], eqVars := []
-                        , ty := .fn [.receiver (.tVar 0)] (.tuple [.receiver (.tVar 0), .con "Maybe" [] [.tVar 0]]) })
+                        , ty := .fn [.receiver (.tVar 0)] (.tuple [.receiver (.tVar 0), .con "TryRecv" [] [.tVar 0]]) })
+  | "Channel", "recvTimeout" =>
+    some (.chanRecvTimeout, { quantVars := [0], linearVars := [], eqVars := []
+                            , ty := .fn [.receiver (.tVar 0), .int] (.tuple [.receiver (.tVar 0), .con "RecvTimeout" [] [.tVar 0]]) })
+  | "Channel", "select2" =>
+    some (.chanSelect2, { quantVars := [0, 1], linearVars := [], eqVars := []
+                        , ty := .fn [.receiver (.tVar 0), .receiver (.tVar 1)]
+                                    (.tuple [.receiver (.tVar 0), .receiver (.tVar 1), .con "Select2" [] [.tVar 0, .tVar 1]]) })
+  | "Channel", "select2Timeout" =>
+    some (.chanSelect2Timeout, { quantVars := [0, 1], linearVars := [], eqVars := []
+                               , ty := .fn [.receiver (.tVar 0), .receiver (.tVar 1), .int]
+                                           (.tuple [.receiver (.tVar 0), .receiver (.tVar 1), .con "Select2" [] [.tVar 0, .tVar 1]]) })
   | "Channel", "closeReceiver" =>
     some (.chanCloseReceiver, { quantVars := [0], linearVars := [], eqVars := []
                               , ty := .fn [.receiver (.tVar 0)] .unit })
@@ -1184,6 +1228,11 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
                           , ty := .fn [.reqReceiver (.tVar 0) (.tVar 1)]
                                       (.tuple [.reqReceiver (.tVar 0) (.tVar 1)
                                              , .con "Maybe" [] [.tuple [.tVar 0, .reply (.tVar 1)]]]) })
+  | "ReqChannel", "acceptTimeout" =>
+    some (.reqChanAcceptTimeout, { quantVars := [0, 1], linearVars := [], eqVars := []
+                                 , ty := .fn [.reqReceiver (.tVar 0) (.tVar 1), .int]
+                                             (.tuple [.reqReceiver (.tVar 0) (.tVar 1)
+                                                    , .con "RecvTimeout" [] [.tuple [.tVar 0, .reply (.tVar 1)]]]) })
   | "ReqChannel", "closeReceiver" =>
     some (.reqChanCloseReceiver, { quantVars := [0, 1], linearVars := [], eqVars := []
                                  , ty := .fn [.reqReceiver (.tVar 0) (.tVar 1)] .unit })
@@ -2422,7 +2471,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
               match ctx.typeLookupWithOrigin modName with
               | some res => some res
               | none =>
-                if ["Ordering", "Maybe", "Result", "IoError"].contains modName then some (modName, none) else none
+                if ["Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"].contains modName then some (modName, none) else none
             match canonAndOrig? with
             | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
             | some (canonT, orig?) =>
@@ -3691,7 +3740,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Par", "Task", "Channel", "Oneshot", "ReqChannel",
      "Unit", "Console", "File", "Dir", "Process", "Env", "Time", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result", "IoError"]
+     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut seenExposedOpenCtors : List String := []
   for imp in m.imports do
     let isStdExtension :=
@@ -3788,7 +3837,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result", "IoError"]
+     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut localTypeMap : List (String × String) := []
   let mut tenv : TypeEnv := { adts := preludeTypeEnv.adts ++ importedAdts, records := importedRecs }
 

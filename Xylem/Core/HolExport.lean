@@ -89,9 +89,9 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .fileExists | .fileRemove | .dirList | .dirCreateAll
   | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope | .taskSpawn
-  | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
+  | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanRecvTimeout | .chanSelect2 | .chanSelect2Timeout | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
-  | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => false
+  | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanAcceptTimeout | .reqChanCloseReceiver => false
 
 /-- Exhaustive expected argument arity for every `BuiltinOp`. -/
 def BuiltinOp.arity : BuiltinOp -> Nat
@@ -147,11 +147,11 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .ordCompare
   | .parJoin | .parMap
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .processRun
-  | .chanSend | .oneshotSend | .reqChanCall => 2
+  | .chanSend | .chanRecvTimeout | .chanSelect2 | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout => 2
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
   | .stringSlice | .stringTrySlice | .strSliceSub | .strSliceTrySub
-  | .slotMapSet | .slotMapUpdate | .slotMapDrain | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn => 3
+  | .slotMapSet | .slotMapUpdate | .slotMapDrain | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn | .chanSelect2Timeout => 3
   | .gcArenaCompact => 4
 
 def intWidthPrefix : IntWidth -> String
@@ -374,6 +374,9 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .chanCloseSender => "Channel.closeSender"
   | .chanRecv => "Channel.recv"
   | .chanTryRecv => "Channel.tryRecv"
+  | .chanRecvTimeout => "Channel.recvTimeout"
+  | .chanSelect2 => "Channel.select2"
+  | .chanSelect2Timeout => "Channel.select2Timeout"
   | .chanCloseReceiver => "Channel.closeReceiver"
   | .oneshotNew => "Oneshot.new"
   | .oneshotSend => "Oneshot.send"
@@ -383,6 +386,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .reqChanCall => "ReqChannel.call"
   | .reqChanCloseSender => "ReqChannel.closeSender"
   | .reqChanAccept => "ReqChannel.accept"
+  | .reqChanAcceptTimeout => "ReqChannel.acceptTimeout"
   | .reqChanCloseReceiver => "ReqChannel.closeReceiver"
 
 /-- Fail-closed type-parameter substitution in `HolExport` (`C3-S1-7`). -/

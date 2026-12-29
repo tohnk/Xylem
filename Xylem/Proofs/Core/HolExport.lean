@@ -502,6 +502,8 @@ def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
   | .parMap => some .parMap
   | .taskScope => some .taskScope
   | .taskSpawn => some .taskSpawn
+  | .chanSelect2 => some .chanSelect2
+  | .chanSelect2Timeout => some .chanSelect2Timeout
   | .arrayPop => some .arrayPop
   | .arrayReplace => some .arrayReplace
   | .arraySlice => some .arraySlice
@@ -543,6 +545,8 @@ theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
   | parMap => exact ⟨.parMap, rfl⟩
   | taskScope => exact ⟨.taskScope, rfl⟩
   | taskSpawn => exact ⟨.taskSpawn, rfl⟩
+  | chanSelect2 => exact ⟨.chanSelect2, rfl⟩
+  | chanSelect2Timeout => exact ⟨.chanSelect2Timeout, rfl⟩
   | arrayPop => exact ⟨.arrayPop, rfl⟩
   | arrayReplace => exact ⟨.arrayReplace, rfl⟩
   | arraySlice => exact ⟨.arraySlice, rfl⟩

@@ -1546,7 +1546,7 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     | _, _ => .internalError "type error in gcArenaGet"
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
   | .fileWrite | .fileWriteBytes | .processRun
-  | .chanSend | .oneshotSend | .reqChanCall =>
+  | .chanSend | .chanRecvTimeout | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout =>
     .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
 def evalAtoms (env : ValEnv) (atoms : List Atom) (acc : List Val) :
@@ -1954,7 +1954,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
     | [.array elems, fVal] =>
       evalParMapLoop prog step fVal elems []
     | _ => .internalError "type/arity mismatch in Core IR primCall"
-  | .taskScope | .taskSpawn =>
+  | .taskScope | .taskSpawn | .chanSelect2 | .chanSelect2Timeout =>
     .internalError "Layer 3 concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
   | .arrayPop =>
     match argVals, retTy with

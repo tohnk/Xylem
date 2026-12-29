@@ -2122,6 +2122,51 @@ private def testRejections : IO Unit := do
      "      _ = Channel.closeReceiver rx\n" ++
      "  in c\n")
     "closures may not capture linear value `tx`"
+  assertReject "stage3_chan_recv_timeout_forbidden_in_core"
+    ("core module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      (rx, _r) = Channel.recvTimeout rx 10\n" ++
+     "      _ = Channel.closeSender tx\n" ++
+     "      _ = Channel.closeReceiver rx\n" ++
+     "  in 0\n")
+    "only permitted in a `shell` module"
+  assertReject "stage3_chan_select2_forbidden_in_format"
+    ("format module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (tx1, rx1) = Channel.new ()\n" ++
+     "      (tx2, rx2) = Channel.new ()\n" ++
+     "      (rx1, rx2, _s) = Channel.select2 rx1 rx2\n" ++
+     "      _ = Channel.closeSender tx1\n" ++
+     "      _ = Channel.closeSender tx2\n" ++
+     "      _ = Channel.closeReceiver rx1\n" ++
+     "      _ = Channel.closeReceiver rx2\n" ++
+     "  in 0\n")
+    "only permitted in a `shell` module"
+  assertReject "stage3_chan_select2_same_receiver_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, rx) = Channel.new ()\n" ++
+     "      (tx, _ok) = Channel.send tx 1\n" ++
+     "      (rx1, rx2, _s) = Channel.select2 rx rx\n" ++
+     "      _ = Channel.closeSender tx\n" ++
+     "      _ = Channel.closeReceiver rx1\n" ++
+     "      _ = Channel.closeReceiver rx2\n" ++
+     "  in c\n")
+    "use of moved value `rx`"
+  assertReject "stage3_reqchan_accept_timeout_linear_reply_undischarged"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (tx, rx) = ReqChannel.new ()\n" ++
+     "      (rx, res) = ReqChannel.acceptTimeout rx 5\n" ++
+     "      _ = case res of\n" ++
+     "        RecvOk (_req, _rep) -> 1\n" ++
+     "        RecvTimedOut -> 0\n" ++
+     "        RecvClosed -> 0\n" ++
+     "      _ = ReqChannel.closeSender tx\n" ++
+     "      _ = ReqChannel.closeReceiver rx\n" ++
+     "  in c\n")
+    "linear"
   -- Stage 2 (linear SlotMap + SlotMap.drain) rejections
   assertReject "stage2_linear_slotmap_undischarged_rejected"
     ("shell module M exposing (main)\n\n" ++
@@ -5202,18 +5247,23 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "            (rx, cnt, tot) = drainChan rx 0 0\n" ++
     "        in (sc, (rx, cnt, tot)))\n" ++
     "      _ = Channel.closeReceiver rx\n" ++
-    "      -- Also test unread heap-String drain on closeReceiver AND send-to-closed-receiver!\n" ++
+    "      -- Also test unread heap-String drain on closeReceiver AND 3-way TryRecv + send-to-closed-receiver!\n" ++
     "      (dtx, drx) = Channel.new ()\n" ++
+    "      (drx, emptyBefore) = Channel.tryRecv drx\n" ++
+    "      okEmptyBefore = case emptyBefore of\n" ++
+    "        TryEmpty -> True\n" ++
+    "        _ -> False\n" ++
     "      (dtx, ok1) = Channel.send dtx \"unread_dropped_by_close_receiver\"\n" ++
     "      (drx, peek0) = Channel.tryRecv drx\n" ++
     "      peekLen = case peek0 of\n" ++
-    "        Just s -> String.length &s\n" ++
-    "        Nothing -> 0\n" ++
+    "        TryOk s -> String.length &s\n" ++
+    "        TryEmpty -> 0\n" ++
+    "        TryClosed -> -1\n" ++
     "      (dtx, ok2) = Channel.send dtx \"still_unread_when_closed\"\n" ++
     "      _ = Channel.closeReceiver drx\n" ++
     "      (dtx, okAfterClose) = Channel.send dtx \"dropped_when_receiver_already_closed\"\n" ++
     "      _ = Channel.closeSender dtx\n" ++
-    "      flagsOk = ok1 && ok2 && not okAfterClose && (String.length &shared == 7)\n" ++
+    "      flagsOk = okEmptyBefore && ok1 && ok2 && not okAfterClose && (String.length &shared == 7)\n" ++
     "  in case flagsOk of\n" ++
     "    True ->\n" ++
     "      let c = Console.printInt c cnt\n" ++
@@ -5224,6 +5274,184 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   runNativeCase tc "stage3_shell_scope_channel_mpsc_and_borrows"
     [("Stage3Chan.xy", stage3ChanSrc)] []
     "4\n40\n32\n"
+
+  -- 5b. Channel 3-way `tryRecv`, `recvTimeout`, `select2`, `select2Timeout`, and `ReqChannel.acceptTimeout`!
+  let chanTimeoutSelectSrc :=
+    "shell module ChanTimeoutSelect exposing (main)\n\n" ++
+    "sendIntsLoop : Sender Int -> Int -> Int -> Unit\n" ++
+    "partial sendIntsLoop tx i n =\n" ++
+    "  case i >= n of\n" ++
+    "    True -> Channel.closeSender tx\n" ++
+    "    False ->\n" ++
+    "      let (tx, _ok) = Channel.send tx (i + 1)\n" ++
+    "      in sendIntsLoop tx (i + 1) n\n\n" ++
+    "sendStrsLoop : Sender String -> Int -> Int -> Unit\n" ++
+    "partial sendStrsLoop tx i n =\n" ++
+    "  case i >= n of\n" ++
+    "    True -> Channel.closeSender tx\n" ++
+    "    False ->\n" ++
+    "      let (tx, _ok) = Channel.send tx \"xy\"\n" ++
+    "      in sendStrsLoop tx (i + 1) n\n\n" ++
+    "drainInts : Receiver Int -> Int -> (Receiver Int, Int)\n" ++
+    "partial drainInts rx acc =\n" ++
+    "  let (rx, m) = Channel.recv rx\n" ++
+    "  in case m of\n" ++
+    "    Nothing -> (rx, acc)\n" ++
+    "    Just x -> drainInts rx (acc + x)\n\n" ++
+    "drainStrs : Receiver String -> Int -> (Receiver String, Int)\n" ++
+    "partial drainStrs rx acc =\n" ++
+    "  let (rx, m) = Channel.recv rx\n" ++
+    "  in case m of\n" ++
+    "    Nothing -> (rx, acc)\n" ++
+    "    Just s -> drainStrs rx (acc + String.length &s)\n\n" ++
+    "selectDrain : Receiver Int -> Receiver String -> Int -> Int -> (Receiver Int, Receiver String, Int, Int)\n" ++
+    "partial selectDrain rxA rxB sumA lenB =\n" ++
+    "  let (rxA, rxB, sel) = Channel.select2 rxA rxB\n" ++
+    "  in case sel of\n" ++
+    "    SelectFirst x -> selectDrain rxA rxB (sumA + x) lenB\n" ++
+    "    SelectSecond s -> selectDrain rxA rxB sumA (lenB + String.length &s)\n" ++
+    "    SelectFirstClosed ->\n" ++
+    "      let (rxB, lenB2) = drainStrs rxB lenB\n" ++
+    "      in (rxA, rxB, sumA, lenB2)\n" ++
+    "    SelectSecondClosed ->\n" ++
+    "      let (rxA, sumA2) = drainInts rxA sumA\n" ++
+    "      in (rxA, rxB, sumA2, lenB)\n" ++
+    "    SelectBothClosed -> (rxA, rxB, sumA, lenB)\n" ++
+    "    SelectTimedOut -> (rxA, rxB, -999, -999)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  -- Part A: 3-way TryRecv (TryEmpty -> TryOk -> TryEmpty -> TryClosed)\n" ++
+    "  let (tTx, tRx) = Channel.new ()\n" ++
+    "      (tRx, r0) = Channel.tryRecv tRx\n" ++
+    "      (tTx, _) = Channel.send tTx \"hello_try\"\n" ++
+    "      (tRx, r1) = Channel.tryRecv tRx\n" ++
+    "      (tRx, r2) = Channel.tryRecv tRx\n" ++
+    "      _ = Channel.closeSender tTx\n" ++
+    "      (tRx, r3) = Channel.tryRecv tRx\n" ++
+    "      _ = Channel.closeReceiver tRx\n" ++
+    "      okR0 = case r0 of\n" ++
+    "        TryEmpty -> True\n" ++
+    "        _ -> False\n" ++
+    "      okR1 = case r1 of\n" ++
+    "        TryOk s -> s == \"hello_try\"\n" ++
+    "        _ -> False\n" ++
+    "      okR2 = case r2 of\n" ++
+    "        TryEmpty -> True\n" ++
+    "        _ -> False\n" ++
+    "      okR3 = case r3 of\n" ++
+    "        TryClosed -> True\n" ++
+    "        _ -> False\n" ++
+    "      okTry = okR0 && okR1 && okR2 && okR3\n" ++
+    "      -- Part B: recvTimeout (0ms poll, real timeout, wake before timeout, wake on close)\n" ++
+    "      okRecvTo = Task.scope (\\sc ->\n" ++
+    "        let (tx, rx) = Channel.new ()\n" ++
+    "            (rx, rt0) = Channel.recvTimeout rx 0\n" ++
+    "            tStart = Time.monotonicMs ()\n" ++
+    "            (rx, rt1) = Channel.recvTimeout rx 20\n" ++
+    "            elapsed = Time.monotonicMs () - tStart\n" ++
+    "            sc = Task.spawn sc tx (\\stx ->\n" ++
+    "              let _ = Time.sleepMs 20\n" ++
+    "                  (stx, _) = Channel.send stx \"woke_ok\"\n" ++
+    "                  _ = Time.sleepMs 20\n" ++
+    "              in Channel.closeSender stx)\n" ++
+    "            (rx, rt2) = Channel.recvTimeout rx 1000\n" ++
+    "            (rx, rt3) = Channel.recvTimeout rx 1000\n" ++
+    "            _ = Channel.closeReceiver rx\n" ++
+    "            ok0 = case rt0 of\n" ++
+    "              RecvTimedOut -> True\n" ++
+    "              _ -> False\n" ++
+    "            ok1 = case rt1 of\n" ++
+    "              RecvTimedOut -> True\n" ++
+    "              _ -> False\n" ++
+    "            ok2 = case rt2 of\n" ++
+    "              RecvOk s -> s == \"woke_ok\"\n" ++
+    "              _ -> False\n" ++
+    "            ok3 = case rt3 of\n" ++
+    "              RecvClosed -> True\n" ++
+    "              _ -> False\n" ++
+    "        in (sc, ok0 && ok1 && (elapsed >= 10) && ok2 && ok3))\n" ++
+    "      -- Part C: select2Timeout, close-to-cancel, buffered-beats-closed, SelectBothClosed\n" ++
+    "      okSelectCancel = Task.scope (\\sc ->\n" ++
+    "        let (cancelTx, cancelRx) = Channel.new ()\n" ++
+    "            (dataTx, dataRx) = Channel.new ()\n" ++
+    "            (cancelRx, dataRx, sTo) = Channel.select2Timeout cancelRx dataRx 15\n" ++
+    "            sc = Task.spawn sc cancelTx (\\ctx ->\n" ++
+    "              let _ = Time.sleepMs 20\n" ++
+    "              in Channel.closeSender ctx)\n" ++
+    "            (cancelRx, dataRx, sCancel) = Channel.select2Timeout cancelRx dataRx 1000\n" ++
+    "            (dataTx, _) = Channel.send dataTx \"buffered_wins\"\n" ++
+    "            (cancelRx, dataRx, sBuf) = Channel.select2 cancelRx dataRx\n" ++
+    "            _ = Channel.closeSender dataTx\n" ++
+    "            (cancelRx, dataRx, sBoth) = Channel.select2 cancelRx dataRx\n" ++
+    "            _ = Channel.closeReceiver cancelRx\n" ++
+    "            _ = Channel.closeReceiver dataRx\n" ++
+    "            okTo = case sTo of\n" ++
+    "              SelectFirst () -> False\n" ++
+    "              SelectTimedOut -> True\n" ++
+    "              _ -> False\n" ++
+    "            okCan = case sCancel of\n" ++
+    "              SelectFirstClosed -> True\n" ++
+    "              _ -> False\n" ++
+    "            okBuf = case sBuf of\n" ++
+    "              SelectSecond s -> s == \"buffered_wins\"\n" ++
+    "              _ -> False\n" ++
+    "            okBoth = case sBoth of\n" ++
+    "              SelectBothClosed -> True\n" ++
+    "              _ -> False\n" ++
+    "        in (sc, okTo && okCan && okBuf && okBoth))\n" ++
+    "      -- Part D: Concurrent stress select2 across 200 Ints (sum=20100) + 200 Strings (len=400)\n" ++
+    "      (stressSumA, stressLenB) = Task.scope (\\sc ->\n" ++
+    "        let (txA, rxA) = Channel.new ()\n" ++
+    "            (txB, rxB) = Channel.new ()\n" ++
+    "            sc = Task.spawn sc txA (\\t -> sendIntsLoop t 0 200)\n" ++
+    "            sc = Task.spawn sc txB (\\t -> sendStrsLoop t 0 200)\n" ++
+    "            (rxA, rxB, sA, lB) = selectDrain rxA rxB 0 0\n" ++
+    "            _ = Channel.closeReceiver rxA\n" ++
+    "            _ = Channel.closeReceiver rxB\n" ++
+    "        in (sc, (sA, lB)))\n" ++
+    "      -- Part E: ReqChannel.acceptTimeout (TimedOut -> RecvOk with linear Reply -> RecvClosed)\n" ++
+    "      okReqTo = Task.scope (\\sc ->\n" ++
+    "        let (rtx, rrx) = ReqChannel.new ()\n" ++
+    "            (rrx, a0) = ReqChannel.acceptTimeout rrx 15\n" ++
+    "            (outRep, outAw) = Oneshot.new ()\n" ++
+    "            sc = Task.spawn sc (rtx, outRep) (\\p ->\n" ++
+    "              let (tx, rep) = p\n" ++
+    "                  _ = Time.sleepMs 20\n" ++
+    "                  (tx, ans) = ReqChannel.call tx \"ping\"\n" ++
+    "                  _ = ReqChannel.closeSender tx\n" ++
+    "                  v = case ans of\n" ++
+    "                    Just n -> n\n" ++
+    "                    Nothing -> -1\n" ++
+    "              in Oneshot.send rep v)\n" ++
+    "            (rrx, a1) = ReqChannel.acceptTimeout rrx 1000\n" ++
+    "            ok1 = case a1 of\n" ++
+    "              RecvOk (reqStr, rep) ->\n" ++
+    "                let _ = Oneshot.send rep (String.length &reqStr * 100 + 7)\n" ++
+    "                in reqStr == \"ping\"\n" ++
+    "              RecvTimedOut -> False\n" ++
+    "              RecvClosed -> False\n" ++
+    "            (rrx, a2) = ReqChannel.acceptTimeout rrx 1000\n" ++
+    "            _ = ReqChannel.closeReceiver rrx\n" ++
+    "            clientAns = Oneshot.recv outAw\n" ++
+    "            ok0 = case a0 of\n" ++
+    "              RecvOk (_req, rep) ->\n" ++
+    "                let _ = Oneshot.send rep (-1)\n" ++
+    "                in False\n" ++
+    "              RecvTimedOut -> True\n" ++
+    "              RecvClosed -> False\n" ++
+    "            ok2 = case a2 of\n" ++
+    "              RecvOk (_req, rep) ->\n" ++
+    "                let _ = Oneshot.send rep (-1)\n" ++
+    "                in False\n" ++
+    "              RecvTimedOut -> False\n" ++
+    "              RecvClosed -> True\n" ++
+    "        in (sc, ok0 && ok1 && ok2 && (clientAns == 407)))\n" ++
+    "  in case okTry && okRecvTo && okSelectCancel && okReqTo && (stressSumA == 20100) && (stressLenB == 400) of\n" ++
+    "    True -> Console.print c &\"chan_timeout_select_ok\"\n" ++
+    "    False -> Console.print c &\"chan_timeout_select_bad\"\n"
+  runNativeCase tc "stage3_channel_timeout_select2_and_req_accept_timeout"
+    [("ChanTimeoutSelect.xy", chanTimeoutSelectSrc)] []
+    "chan_timeout_select_ok\n"
 
   -- 6. Stage 3 Layer 3 Linear `Oneshot` + Typed `ReqChannel` Single-Owner Actor Service + Safe Shutdown!
   let stage3ActorSrc :=

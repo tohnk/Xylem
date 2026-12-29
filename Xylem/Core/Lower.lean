@@ -2245,6 +2245,15 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .chanTryRecv =>
     match args with | [r] => return (.unary .chanTryRecv r retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Channel.tryRecv" }
+  | .chanRecvTimeout =>
+    match args with | [r, ms] => return (.binary .chanRecvTimeout r ms retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.recvTimeout" }
+  | .chanSelect2 =>
+    match args with | [r1, r2] => return (.primCall .chanSelect2 [r1, r2] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.select2" }
+  | .chanSelect2Timeout =>
+    match args with | [r1, r2, ms] => return (.primCall .chanSelect2Timeout [r1, r2, ms] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Channel.select2Timeout" }
   | .chanCloseReceiver =>
     match args with | [r] => return (.unary .chanCloseReceiver r .unit, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Channel.closeReceiver" }
@@ -2272,6 +2281,9 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .reqChanAccept =>
     match args with | [r] => return (.unary .reqChanAccept r retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for ReqChannel.accept" }
+  | .reqChanAcceptTimeout =>
+    match args with | [r, ms] => return (.binary .reqChanAcceptTimeout r ms retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for ReqChannel.acceptTimeout" }
   | .reqChanCloseReceiver =>
     match args with | [r] => return (.unary .reqChanCloseReceiver r .unit, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for ReqChannel.closeReceiver" }

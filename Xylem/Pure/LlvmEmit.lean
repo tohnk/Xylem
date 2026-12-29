@@ -830,6 +830,45 @@ private def emitMakePair (ty0 val0 ty1 val1 : String) (st : EmitState) : String 
   let st4 := emitLine s!"  {r1} = insertvalue {structTy} {r0}, {ty1} {val1}, 1" st3
   (r1, st4)
 
+private def emitMakeTriple (ty0 val0 ty1 val1 ty2 val2 : String) (st : EmitState) : String × EmitState :=
+  let structTy := llvmStructTy [ty0, ty1, ty2]
+  let (r0, st1) := freshReg "trip0" st
+  let (r1, st2) := freshReg "trip1" st1
+  let (r2, st3) := freshReg "trip2" st2
+  let st4 := emitLine s!"  {r0} = insertvalue {structTy} undef, {ty0} {val0}, 0" st3
+  let st5 := emitLine s!"  {r1} = insertvalue {structTy} {r0}, {ty1} {val1}, 1" st4
+  let st6 := emitLine s!"  {r2} = insertvalue {structTy} {r1}, {ty2} {val2}, 2" st5
+  (r2, st6)
+
+/-- Build a 3-constructor status ADT (`TryRecv a` or `RecvTimeout a`) from an `i32` status tag:
+    `0` -> tag 0 (`TryOk`/`RecvOk`) loading payload from `outSlot`, `1` -> tag 1, `2` -> tag 2. -/
+private def emitStatus3FromSlot (prog : CoreProgram) (adtName statusReg outSlot elemLlvm : String)
+    (st : EmitState) : Except String (String × EmitState) := do
+  let adtLlvm <- llvmTyChecked prog (.adt adtName)
+  let (okLbl, st) := freshLbl "s3_ok" st
+  let (midLbl, st) := freshLbl "s3_mid" st
+  let (clsLbl, st) := freshLbl "s3_cls" st
+  let (mergeLbl, st) := freshLbl "s3_merge" st
+  let st := emitLine s!"  switch i32 {statusReg}, label %{clsLbl} [ i32 0, label %{okLbl}  i32 1, label %{midLbl} ]" st
+  let st := emitLabel okLbl st
+  let (valR, st) := freshReg "s3v" st
+  let st := emitLine s!"  {valR} = load {elemLlvm}, ptr {outSlot}" st
+  let (v0, st) <- emitMakeCtor prog adtName 0 [(elemLlvm, valR)] st
+  let okEnd := st.currentBlock
+  let st := emitLine s!"  br label %{mergeLbl}" st
+  let st := emitLabel midLbl st
+  let (v1, st) <- emitMakeCtor prog adtName 1 [] st
+  let midEnd := st.currentBlock
+  let st := emitLine s!"  br label %{mergeLbl}" st
+  let st := emitLabel clsLbl st
+  let (v2, st) <- emitMakeCtor prog adtName 2 [] st
+  let clsEnd := st.currentBlock
+  let st := emitLine s!"  br label %{mergeLbl}" st
+  let st := emitLabel mergeLbl st
+  let (phiR, st) := freshReg "s3phi" st
+  let st := emitLine s!"  {phiR} = phi {adtLlvm} [ {v0}, %{okEnd} ], [ {v1}, %{midEnd} ], [ {v2}, %{clsEnd} ]" st
+  .ok (phiR, st)
+
 private def emitMakeSlotId (uid gen idx : String) (st : EmitState) : String × EmitState :=
   let (r0, st) := freshReg "sid0" st
   let (r1, st) := freshReg "sid1" st
@@ -1859,17 +1898,17 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (mbVal, st) <- emitMaybeFromBoolSlot prog mbName okReg outSlot elemLlvm st
     .ok (emitMakePair "ptr" aStr mbLlvm mbVal st)
   | .chanTryRecv => do
-    let (elemTy, mbName) <-
+    let (elemTy, trName) <-
       match resTy with
       | .tuple [.receiver e, .adt n] => .ok (e, n)
       | _ => .error "unexpected return type for Channel.tryRecv"
     let elemLlvm <- llvmTyChecked prog elemTy
-    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let trLlvm <- llvmTyChecked prog (.adt trName)
     let (outSlot, st) := emitEntryAlloca "ctslot" elemLlvm st
-    let (okReg, st) := freshReg "ctok" st
-    let st := emitLine s!"  {okReg} = call zeroext i1 @xylem_chan_try_recv(ptr {aStr}, ptr {outSlot})" st
-    let (mbVal, st) <- emitMaybeFromBoolSlot prog mbName okReg outSlot elemLlvm st
-    .ok (emitMakePair "ptr" aStr mbLlvm mbVal st)
+    let (stReg, st) := freshReg "ctst" st
+    let st := emitLine s!"  {stReg} = call i32 @xylem_chan_try_recv(ptr {aStr}, ptr {outSlot})" st
+    let (trVal, st) <- emitStatus3FromSlot prog trName stReg outSlot elemLlvm st
+    .ok (emitMakePair "ptr" aStr trLlvm trVal st)
   | .chanCloseReceiver =>
     .ok ("0", emitLine s!"  call void @xylem_chan_close_receiver(ptr {aStr})" st)
   | .oneshotNew => do
@@ -2790,6 +2829,18 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let st := emitLine s!"  store {elemLlvm} {rhs}, ptr {inSlot}" st
     let st := emitLine s!"  {okReg} = call zeroext i1 @xylem_chan_send(ptr {lhs}, ptr {inSlot})" st
     .ok (emitMakePair "ptr" lhs "i1" okReg st)
+  | .chanRecvTimeout => do
+    let (elemTy, rtName) <-
+      match resTy with
+      | .tuple [.receiver e, .adt n] => .ok (e, n)
+      | _ => .error "unexpected return type for Channel.recvTimeout"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let rtLlvm <- llvmTyChecked prog (.adt rtName)
+    let (outSlot, st) := emitEntryAlloca "crtslot" elemLlvm st
+    let (stReg, st) := freshReg "crtst" st
+    let st := emitLine s!"  {stReg} = call i32 @xylem_chan_recv_timeout(ptr {lhs}, i64 {rhs}, ptr {outSlot})" st
+    let (rtVal, st) <- emitStatus3FromSlot prog rtName stReg outSlot elemLlvm st
+    .ok (emitMakePair "ptr" lhs rtLlvm rtVal st)
   | .oneshotSend => do
     let elemLlvm <- llvmTyChecked prog rhsTy
     let (inSlot, st) := emitEntryAlloca "ossslot" elemLlvm st
@@ -2811,6 +2862,44 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let st := emitLine s!"  {okReg} = call zeroext i1 @xylem_reqchan_call(ptr {lhs}, ptr {reqSlot}, ptr {respSlot})" st
     let (mbVal, st) <- emitMaybeFromBoolSlot prog mbName okReg respSlot respLlvm st
     .ok (emitMakePair "ptr" lhs mbLlvm mbVal st)
+  | .reqChanAcceptTimeout => do
+    let (reqTy, rtName) <-
+      match resTy with
+      | .tuple [.reqReceiver q _, .adt n] => .ok (q, n)
+      | _ => .error "unexpected return type for ReqChannel.acceptTimeout"
+    let reqLlvm <- llvmTyChecked prog reqTy
+    let rtLlvm <- llvmTyChecked prog (.adt rtName)
+    let pairTy := llvmStructTy [reqLlvm, "ptr"]
+    let (reqSlot, st) := emitEntryAlloca "rqtslot" reqLlvm st
+    let (repSlot, st) := emitEntryAlloca "rptslot" "ptr" st
+    let (stReg, st) := freshReg "ratst" st
+    let (okLbl, st) := freshLbl "rat_ok" st
+    let (toLbl, st) := freshLbl "rat_to" st
+    let (clsLbl, st) := freshLbl "rat_cls" st
+    let (mergeLbl, st) := freshLbl "rat_merge" st
+    let st := emitLine s!"  {stReg} = call i32 @xylem_reqchan_accept_timeout(ptr {lhs}, i64 {rhs}, ptr {reqSlot}, ptr {repSlot})" st
+    let st := emitLine s!"  switch i32 {stReg}, label %{clsLbl} [ i32 0, label %{okLbl}  i32 1, label %{toLbl} ]" st
+    let st := emitLabel okLbl st
+    let (reqVal, st) := freshReg "rqtv" st
+    let (repPtr, st) := freshReg "rptp" st
+    let st := emitLine s!"  {reqVal} = load {reqLlvm}, ptr {reqSlot}" st
+    let st := emitLine s!"  {repPtr} = load ptr, ptr {repSlot}" st
+    let (pairVal, st) := emitMakePair reqLlvm reqVal "ptr" repPtr st
+    let (v0, st) <- emitMakeCtor prog rtName 0 [(pairTy, pairVal)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel toLbl st
+    let (v1, st) <- emitMakeCtor prog rtName 1 [] st
+    let toEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel clsLbl st
+    let (v2, st) <- emitMakeCtor prog rtName 2 [] st
+    let clsEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "ratphi" st
+    let st := emitLine s!"  {phiR} = phi {rtLlvm} [ {v0}, %{okEnd} ], [ {v1}, %{toEnd} ], [ {v2}, %{clsEnd} ]" st
+    .ok (emitMakePair "ptr" lhs rtLlvm phiR st)
   | .consolePrint =>
     let st := emitLine s!"  call void @xylem_console_print(ptr {rhs})" st
     .ok (lhs, st)
@@ -3695,6 +3784,67 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitStoreField ctxTy ctx 1 pLlvm payloadStr st
     let st := emitLine s!"  call void @xylem_scope_spawn(ptr {scStr}, ptr {llvmTaskSpawnRunnerName payloadAtom.ty fnAtom.ty}, ptr {ctx})" st
     .ok (scStr, st)
+  | .chanSelect2, [r1Atom, r2Atom]
+  | .chanSelect2Timeout, [r1Atom, r2Atom, _] => do
+    let (tyA, tyB, selName) <-
+      match retTy with
+      | .tuple [.receiver a, .receiver b, .adt n] => .ok (a, b, n)
+      | _ => .error "unexpected return type for Channel.select2"
+    let aLlvm <- llvmTyChecked prog tyA
+    let bLlvm <- llvmTyChecked prog tyB
+    let selLlvm <- llvmTyChecked prog (.adt selName)
+    let r1Str <- renderAtom vmap r1Atom
+    let r2Str <- renderAtom vmap r2Atom
+    let (hasTo, msStr) <-
+      match op, args with
+      | .chanSelect2Timeout, [_, _, msAtom] => do
+        let ms <- renderAtom vmap msAtom
+        .ok ("true", ms)
+      | _, _ => .ok ("false", "0")
+    let (slotA, st) := emitEntryAlloca "s2a" aLlvm st
+    let (slotB, st) := emitEntryAlloca "s2b" bLlvm st
+    let (stReg, st) := freshReg "s2st" st
+    let (fLbl, st) := freshLbl "s2_first" st
+    let (sLbl, st) := freshLbl "s2_second" st
+    let (fcLbl, st) := freshLbl "s2_fcls" st
+    let (scLbl, st) := freshLbl "s2_scls" st
+    let (bcLbl, st) := freshLbl "s2_bcls" st
+    let (toLbl, st) := freshLbl "s2_to" st
+    let (mergeLbl, st) := freshLbl "s2_merge" st
+    let st := emitLine s!"  {stReg} = call i32 @xylem_chan_select2(ptr {r1Str}, ptr {r2Str}, i1 zeroext {hasTo}, i64 {msStr}, ptr {slotA}, ptr {slotB})" st
+    let st := emitLine s!"  switch i32 {stReg}, label %{toLbl} [ i32 0, label %{fLbl}  i32 1, label %{sLbl}  i32 2, label %{fcLbl}  i32 3, label %{scLbl}  i32 4, label %{bcLbl} ]" st
+    let st := emitLabel fLbl st
+    let (valA, st) := freshReg "s2va" st
+    let st := emitLine s!"  {valA} = load {aLlvm}, ptr {slotA}" st
+    let (v0, st) <- emitMakeCtor prog selName 0 [(aLlvm, valA)] st
+    let fEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel sLbl st
+    let (valB, st) := freshReg "s2vb" st
+    let st := emitLine s!"  {valB} = load {bLlvm}, ptr {slotB}" st
+    let (v1, st) <- emitMakeCtor prog selName 1 [(bLlvm, valB)] st
+    let sEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel fcLbl st
+    let (v2, st) <- emitMakeCtor prog selName 2 [] st
+    let fcEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel scLbl st
+    let (v3, st) <- emitMakeCtor prog selName 3 [] st
+    let scEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel bcLbl st
+    let (v4, st) <- emitMakeCtor prog selName 4 [] st
+    let bcEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel toLbl st
+    let (v5, st) <- emitMakeCtor prog selName 5 [] st
+    let toEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "s2phi" st
+    let st := emitLine s!"  {phiR} = phi {selLlvm} [ {v0}, %{fEnd} ], [ {v1}, %{sEnd} ], [ {v2}, %{fcEnd} ], [ {v3}, %{scEnd} ], [ {v4}, %{bcEnd} ], [ {v5}, %{toEnd} ]" st
+    .ok (emitMakeTriple "ptr" r1Str "ptr" r2Str selLlvm phiR st)
   | .arrayPop, [arrAtom] => do
     let (elemTy, mbName) <-
       match retTy with
@@ -5689,7 +5839,9 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare zeroext i1 @xylem_chan_send(ptr, ptr)"
        , "declare void @xylem_chan_close_sender(ptr)"
        , "declare zeroext i1 @xylem_chan_recv(ptr, ptr)"
-       , "declare zeroext i1 @xylem_chan_try_recv(ptr, ptr)"
+       , "declare i32 @xylem_chan_try_recv(ptr, ptr)"
+       , "declare i32 @xylem_chan_recv_timeout(ptr, i64, ptr)"
+       , "declare i32 @xylem_chan_select2(ptr, ptr, i1 zeroext, i64, ptr, ptr)"
        , "declare void @xylem_chan_close_receiver(ptr)"
        , "declare ptr @xylem_oneshot_new(i64)"
        , "declare void @xylem_oneshot_send(ptr, ptr)"
@@ -5699,6 +5851,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare zeroext i1 @xylem_reqchan_call(ptr, ptr, ptr)"
        , "declare void @xylem_reqchan_close_sender(ptr)"
        , "declare zeroext i1 @xylem_reqchan_accept(ptr, ptr, ptr)"
+       , "declare i32 @xylem_reqchan_accept_timeout(ptr, i64, ptr, ptr)"
        , "declare void @xylem_reqchan_close_receiver(ptr)"
        , "declare void @xylem_init_args(i32, ptr)"
        , "declare zeroext i1 @xylem_float_parse(ptr, i64, ptr)"

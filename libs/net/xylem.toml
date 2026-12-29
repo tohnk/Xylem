@@ -1,0 +1,5 @@
+[package]
+name = "xylem_net"
+version = "0.1.0"
+c_shims = ["c/net_curl.c"]
+link_flags = ["-lcurl"]

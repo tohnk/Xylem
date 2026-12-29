@@ -6877,6 +6877,166 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if blockCRun.exitCode != 0 || (blockCRun.stdout != "block_c_ok:metal\n" && blockCRun.stdout != "block_c_ok:cpu\n") then
     throw <| IO.userError s!"FAIL [block_c_platform_run]: exit={blockCRun.exitCode} stdout=`{blockCRun.stdout}` stderr=`{blockCRun.stderr}`"
 
+  -- Stage 9 Block 4 end-to-end test: reusable `libs/net` streaming HTTP/HTTPS client backed by system `libcurl`
+  -- (zero compiler changes, zero per-app C code, progressive chunked streaming, POST + headers, timeout,
+  -- mid-stream `CancelToken` cancellation, CRLF header injection rejection, and `XYLEM_CHECK_LEAKS=1`).
+  let netTestRoot : System.FilePath := "out/block4_net_test"
+  IO.FS.createDirAll (netTestRoot / "src")
+  IO.FS.writeFile (netTestRoot / "xylem.toml")
+    ("[package]\nname = \"block4_net_test\"\nentry = \"src/Main.xy\"\n\n" ++
+     "[dependencies]\nnet = \"../../libs/net\"\n")
+  IO.FS.writeFile (netTestRoot / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import Std.String\n" ++
+     "import Net.Http\n\n" ++
+     "findHeader : &Array (String, String) -> &String -> Int -> Int -> Maybe String\n" ++
+     "findHeader hs key i rem decreases rem =\n" ++
+     "  case rem <= 0 of\n" ++
+     "    True -> Nothing\n" ++
+     "    False ->\n" ++
+     "      let (k, v) = copy (Array.get hs i)\n" ++
+     "      in case String.toLower &k == String.toLower key of\n" ++
+     "        True -> Just v\n" ++
+     "        False -> findHeader hs key (i + 1) (rem - 1)\n\n" ++
+     "readStreamChunks : &Http.HttpStream -> &CancelToken -> Array String -> Result Http.HttpError (Array String)\n" ++
+     "partial readStreamChunks st tok acc =\n" ++
+     "  let ch = try Http.readChunk st 4096 tok 5000\n" ++
+     "  in case Array.length &ch == 0 of\n" ++
+     "    True -> Ok acc\n" ++
+     "    False ->\n" ++
+     "      let s = case String.fromUtf8 ch of\n" ++
+     "            Ok txt -> txt\n" ++
+     "            Err _ -> \"\"\n" ++
+     "      in readStreamChunks st tok (Array.push acc s)\n\n" ++
+     "runNetTest : &String -> Result Http.HttpError Bool\n" ++
+     "runNetTest baseUrl =\n" ++
+     "  let (trig, tok) = Cancel.new ()\n" ++
+     "      defer Cancel.closeTrigger trig\n" ++
+     "      defer Cancel.closeToken tok\n" ++
+     "      postUrl = String.append (copy baseUrl) \"/echo\"\n" ++
+     "      reqHdrs = [(\"X-Xylem-Key\", \"secret42\"), (\"Content-Type\", \"text/plain\")]\n" ++
+     "      reqBody = [104u8, 105u8, 95u8, 110u8, 101u8, 116u8]\n" ++
+     "      Http.HttpResponse { status = rStatus, headers = rHeaders, body = rBody } =\n" ++
+     "        try Http.request &\"POST\" &postUrl &reqHdrs &reqBody &tok 5000\n" ++
+     "      bodyTxt = case String.fromUtf8 rBody of\n" ++
+     "        Ok s -> s\n" ++
+     "        Err _ -> \"\"\n" ++
+     "      okPost = (rStatus == 201)\n" ++
+     "            && (bodyTxt == \"key=secret42|body=hi_net\")\n" ++
+     "            && (findHeader &rHeaders &\"X-Reply-Tag\" 0 (Array.length &rHeaders) == Just \"xylem-ok\")\n" ++
+     "      streamUrl = String.append (copy baseUrl) \"/stream\"\n" ++
+     "      st = try Http.openStream &\"GET\" &streamUrl &[] &[] 5000\n" ++
+     "      defer Http.close st\n" ++
+     "      chunks = try readStreamChunks &st &tok []\n" ++
+     "      stCode = Http.status &st\n" ++
+     "      _ = Http.close st\n" ++
+     "      joined = String.join &chunks &\"\"\n" ++
+     "      okStream = (stCode == 200) && (Array.length &chunks >= 2) && (joined == \"chunk1\\nchunk2\\nchunk3\\n\")\n" ++
+     "      slowUrl = String.append (copy baseUrl) \"/slow\"\n" ++
+     "      t0 = Time.monotonicMs ()\n" ++
+     "      slowRes = Http.get &slowUrl &tok 150\n" ++
+     "      dtSlow = Time.monotonicMs () - t0\n" ++
+     "      okTimeout = (dtSlow < 1000) && (case slowRes of\n" ++
+     "        Err Http.HttpTimedOut -> True\n" ++
+     "        _ -> False)\n" ++
+     "      (trigC, tokC) = Cancel.new ()\n" ++
+     "      t1 = Time.monotonicMs ()\n" ++
+     "      cancelOk = Task.scopeWith (trigC, tokC) (\\sc (tr, tk) ->\n" ++
+     "        let sc = Task.spawn sc tr (\\myTr ->\n" ++
+     "              let _ = Time.sleepMs 80\n" ++
+     "                  _ = Cancel.trigger myTr\n" ++
+     "              in ())\n" ++
+     "            resC = Http.get &slowUrl &tk 5000\n" ++
+     "            _ = Cancel.closeToken tk\n" ++
+     "            ok = case resC of\n" ++
+     "              Err Http.HttpCancelled -> True\n" ++
+     "              _ -> False\n" ++
+     "        in (sc, ok))\n" ++
+     "      dtCancel = Time.monotonicMs () - t1\n" ++
+     "      okCancel = cancelOk && (dtCancel < 1000)\n" ++
+     "      -- Header CRLF injection rejected cleanly without leaking handle\n" ++
+     "      badHdrs = [(\"X-Bad\", \"val\\r\\nInjected: 1\")]\n" ++
+     "      okInjectRej = case Http.request &\"GET\" &postUrl &badHdrs &[] &tok 2000 of\n" ++
+     "        Err (Http.HttpInvalidRequest _) -> True\n" ++
+     "        _ -> False\n" ++
+     "      _ = Cancel.closeToken tok\n" ++
+     "      _ = Cancel.closeTrigger trig\n" ++
+     "  in Ok (okPost && okStream && okTimeout && okCancel && okInjectRej)\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  case Process.args () of\n" ++
+     "    Err _ -> Console.print c &\"args_err\"\n" ++
+     "    Ok argv ->\n" ++
+     "      case Array.length &argv < 2 of\n" ++
+     "        True -> Console.print c &\"missing_url\"\n" ++
+     "        False ->\n" ++
+     "          let url = copy (Array.get &argv 1)\n" ++
+     "          in case runNetTest &url of\n" ++
+     "            Ok True -> Console.print c &\"libs_net_ok\"\n" ++
+     "            Ok False -> Console.print c &\"libs_net_false\"\n" ++
+     "            Err e -> Console.print c &(Http.errorToString &e)\n")
+  let netTestBin : System.FilePath := "out/block4_net_test_bin"
+  let netBuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (netTestRoot / "src" / "Main.xy").toString, "-o", netTestBin.toString] }
+  if netBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_block4_net_build]: exit={netBuild.exitCode}\nstderr: {netBuild.stderr}"
+  let netHarnessPy : String :=
+    "import http.server, socketserver, threading, time, subprocess, os, sys\n" ++
+    "class H(http.server.BaseHTTPRequestHandler):\n" ++
+    "    protocol_version = 'HTTP/1.1'\n" ++
+    "    def log_message(self, fmt, *args): pass\n" ++
+    "    def do_POST(self):\n" ++
+    "        n = int(self.headers.get('Content-Length', '0'))\n" ++
+    "        body = self.rfile.read(n).decode('utf-8', errors='replace')\n" ++
+    "        key = self.headers.get('X-Xylem-Key', '')\n" ++
+    "        out = f'key={key}|body={body}'.encode('utf-8')\n" ++
+    "        self.send_response(201)\n" ++
+    "        self.send_header('X-Reply-Tag', 'xylem-ok')\n" ++
+    "        self.send_header('Content-Length', str(len(out)))\n" ++
+    "        self.end_headers()\n" ++
+    "        self.wfile.write(out)\n" ++
+    "    def do_GET(self):\n" ++
+    "        if self.path == '/stream':\n" ++
+    "            self.send_response(200)\n" ++
+    "            self.send_header('Transfer-Encoding', 'chunked')\n" ++
+    "            self.send_header('Content-Type', 'text/plain')\n" ++
+    "            self.end_headers()\n" ++
+    "            for part in [b'chunk1\\n', b'chunk2\\n', b'chunk3\\n']:\n" ++
+    "                self.wfile.write(f'{len(part):x}\\r\\n'.encode() + part + b'\\r\\n')\n" ++
+    "                self.wfile.flush()\n" ++
+    "                time.sleep(0.05)\n" ++
+    "            self.wfile.write(b'0\\r\\n\\r\\n')\n" ++
+    "            self.wfile.flush()\n" ++
+    "        elif self.path == '/slow':\n" ++
+    "            self.send_response(200)\n" ++
+    "            self.send_header('Transfer-Encoding', 'chunked')\n" ++
+    "            self.end_headers()\n" ++
+    "            try:\n" ++
+    "                self.wfile.write(b'5\\r\\nstart\\r\\n')\n" ++
+    "                self.wfile.flush()\n" ++
+    "                time.sleep(2.0)\n" ++
+    "                self.wfile.write(b'0\\r\\n\\r\\n')\n" ++
+    "                self.wfile.flush()\n" ++
+    "            except BrokenPipeError:\n" ++
+    "                pass\n" ++
+    "        else:\n" ++
+    "            self.send_response(404)\n" ++
+    "            self.send_header('Content-Length', '0')\n" ++
+    "            self.end_headers()\n" ++
+    "class S(socketserver.ThreadingMixIn, http.server.HTTPServer):\n" ++
+    "    daemon_threads = True\n" ++
+    "srv = S(('127.0.0.1', 0), H)\n" ++
+    "port = srv.server_address[1]\n" ++
+    "threading.Thread(target=srv.serve_forever, daemon=True).start()\n" ++
+    "try:\n" ++
+    "    env = dict(os.environ); env['XYLEM_CHECK_LEAKS'] = '1'\n" ++
+    "    r = subprocess.run([sys.argv[1], f'http://127.0.0.1:{port}'], capture_output=True, text=True, env=env, timeout=15)\n" ++
+    "    sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)\n" ++
+    "finally:\n" ++
+    "    srv.shutdown(); srv.server_close()\n"
+  let netRun <- IO.Process.output { cmd := "python3", args := #["-c", netHarnessPy, netTestBin.toString] }
+  if netRun.exitCode != 0 || netRun.stdout != "libs_net_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_block4_net_run]: exit={netRun.exitCode} stdout=`{netRun.stdout}` stderr=`{netRun.stderr}`"
+
   -- Block D end-to-end tests:
   -- 1. Pure Xylem immediate-mode UI library (`libs/ui`, diamond dep on `libs/platform`, zero C code)
   let uiTest <- IO.Process.output

@@ -1,0 +1,199 @@
+shell module Net.Http exposing
+  ( HttpError(..)
+  , HttpResponse(..)
+  , HttpStream
+  , openStream
+  , readChunk
+  , status
+  , responseHeaders
+  , close
+  , request
+  , get
+  , errorToString
+  )
+
+import Ffi.Net
+import Std.String
+
+data HttpError
+  = HttpInvalidRequest String
+  | HttpCancelled
+  | HttpTimedOut
+  | HttpTransportError Int String
+  deriving (Eq, Debug)
+
+record HttpResponse =
+  { status : Int
+  , headers : Array (String, String)
+  , body : Array Byte
+  } deriving (Eq, Debug)
+
+-- Opaque linear streaming HTTP/HTTPS handle: must be closed exactly once (e.g. `defer Http.close st`).
+linear record HttpStream =
+  { id : Int
+  }
+
+readErrorMsg : Int -> String
+readErrorMsg handleId =
+  let buf = Array.replicate 512 0u8
+      (filled, n) = Net.streamErrorMsg handleId buf
+  in case n <= 0 of
+    True -> "http transport error"
+    False ->
+      let trimmed = Slice.toArray (Array.slice &filled 0 n)
+      in case String.fromUtf8 trimmed of
+        Ok s -> s
+        Err _ -> "http transport error"
+
+addHeadersLoop : Int -> &Array (String, String) -> Int -> Int -> Result HttpError Unit
+addHeadersLoop handleId hdrs i rem decreases rem =
+  case rem <= 0 of
+    True -> Ok ()
+    False ->
+      let pairRef = Array.get hdrs i
+          (k, v) = copy pairRef
+          rc = Net.streamAddHeader handleId (String.asSlice &k) (String.asSlice &v)
+      in case rc != 0 of
+        True -> Err (HttpInvalidRequest "invalid HTTP header name or value")
+        False -> addHeadersLoop handleId hdrs (i + 1) (rem - 1)
+
+openStream : &String -> &String -> &Array (String, String) -> &Array Byte -> Int -> Result HttpError HttpStream
+openStream method url headers body connectTimeoutMs =
+  let hid = Net.streamNew (String.asSlice method) (String.asSlice url) connectTimeoutMs
+  in case hid <= 0 of
+    True -> Err (HttpInvalidRequest "invalid HTTP method/URL or too many active streams")
+    False ->
+      case addHeadersLoop hid headers 0 (Array.length headers) of
+        Err e ->
+          let _ = Net.streamClose hid
+          in Err e
+        Ok () ->
+          let brc = case Array.length body > 0 of
+                True -> Net.streamSetBody hid body
+                False -> 0
+          in case brc != 0 of
+            True ->
+              let _ = Net.streamClose hid
+              in Err (HttpInvalidRequest "failed to attach request body")
+            False ->
+              let src = Net.streamStart hid
+              in case src != 0 of
+                True ->
+                  let msg = readErrorMsg hid
+                      _ = Net.streamClose hid
+                  in Err (HttpTransportError (-src - 10) msg)
+                False -> Ok (HttpStream { id = hid })
+
+readChunkLoop : Int -> Int -> &CancelToken -> Bool -> Int -> Result HttpError (Array Byte)
+partial readChunkLoop handleId maxBytes tok hasDeadline deadlineMs =
+  case Cancel.isCancelled tok of
+    True -> Err HttpCancelled
+    False ->
+      let waitSlice = case hasDeadline of
+            False -> 50
+            True ->
+              let rem = deadlineMs - Time.monotonicMs ()
+              in case
+                | rem <= 0 -> 0
+                | rem < 50 -> rem
+                | otherwise -> 50
+      in case hasDeadline && waitSlice <= 0 of
+        True -> Err HttpTimedOut
+        False ->
+          let buf = Array.replicate maxBytes 0u8
+              (filled, n) = Net.streamReadChunk handleId waitSlice buf
+          in case
+            | n > 0 -> Ok (Slice.toArray (Array.slice &filled 0 n))
+            | n == 0 -> Ok []
+            | n == -1 -> readChunkLoop handleId maxBytes tok hasDeadline deadlineMs
+            | otherwise ->
+              let code = -(n + 10)
+                  msg = readErrorMsg handleId
+              in Err (HttpTransportError code msg)
+
+-- Read next response chunk (up to `maxBytes` bytes). Returns empty `Array Byte` on clean EOF.
+-- Checks `CancelToken` and `timeoutMs` (`< 0` = no timeout) continuously without blocking indefinitely.
+readChunk : &HttpStream -> Int -> &CancelToken -> Int -> Result HttpError (Array Byte)
+readChunk st maxBytes tok timeoutMs =
+  case maxBytes <= 0 of
+    True -> Ok []
+    False ->
+      let hasDeadline = timeoutMs >= 0
+          deadlineMs = case hasDeadline of
+            True -> Time.monotonicMs () + timeoutMs
+            False -> 0
+      in readChunkLoop st.id maxBytes tok hasDeadline deadlineMs
+
+status : &HttpStream -> Int
+status st = Net.streamStatus st.id
+
+parseHeaderLines : &Array (StrSlice 'a) -> Int -> Int -> Array (String, String) -> Array (String, String)
+parseHeaderLines ls i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let line = copy (Array.get ls i)
+      in case String.indexOfSlice line (String.asSlice &":") of
+        Nothing -> parseHeaderLines ls (i + 1) (rem - 1) acc
+        Just colonIdx ->
+          let name = StrSlice.toString (StrSlice.trim (StrSlice.sub line 0 colonIdx))
+              val = StrSlice.toString (StrSlice.trim (StrSlice.sub line (colonIdx + 1) (StrSlice.len line)))
+          in parseHeaderLines ls (i + 1) (rem - 1) (Array.push acc (name, val))
+
+responseHeaders : &HttpStream -> Array (String, String)
+responseHeaders st =
+  let buf = Array.replicate 65536 0u8
+      (filled, n) = Net.streamHeaders st.id buf
+  in case n <= 0 of
+    True -> []
+    False ->
+      let raw = Slice.toArray (Array.slice &filled 0 n)
+      in case String.fromUtf8 raw of
+        Err _ -> []
+        Ok text ->
+          let ls = String.lines &text
+          in parseHeaderLines &ls 0 (Array.length &ls) []
+
+close : HttpStream -> Unit
+close (HttpStream { id }) = Net.streamClose id
+
+collectBodyLoop : &HttpStream -> &CancelToken -> Bool -> Int -> Array Byte -> Result HttpError (Array Byte)
+partial collectBodyLoop st tok hasDeadline deadlineMs acc =
+  let remMs = case hasDeadline of
+        False -> -1
+        True ->
+          let r = deadlineMs - Time.monotonicMs ()
+          in case r <= 0 of
+            True -> 0
+            False -> r
+  in case hasDeadline && remMs <= 0 of
+    True -> Err HttpTimedOut
+    False ->
+      let chunk = try readChunk st 16384 tok remMs
+      in case Array.length &chunk == 0 of
+        True -> Ok acc
+        False -> collectBodyLoop st tok hasDeadline deadlineMs (Array.append acc chunk)
+
+request : &String -> &String -> &Array (String, String) -> &Array Byte -> &CancelToken -> Int -> Result HttpError HttpResponse
+request method url headers body tok timeoutMs =
+  let hasDeadline = timeoutMs >= 0
+      deadlineMs = case hasDeadline of
+        True -> Time.monotonicMs () + timeoutMs
+        False -> 0
+      connectMs = case hasDeadline of
+        True -> timeoutMs
+        False -> 30000
+      st = try openStream method url headers body connectMs
+      defer close st
+      respBody = try collectBodyLoop &st tok hasDeadline deadlineMs []
+      code = status &st
+      respHdrs = responseHeaders &st
+      _ = close st
+  in Ok (HttpResponse { status = code, headers = respHdrs, body = respBody })
+
+get : &String -> &CancelToken -> Int -> Result HttpError HttpResponse
+get url tok timeoutMs =
+  request &"GET" url &[] &[] tok timeoutMs
+
+errorToString : &HttpError -> String
+errorToString e = HttpError.debug e

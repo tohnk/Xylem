@@ -3653,6 +3653,104 @@ int64_t xylem_dir_create_all(const XyString *path) {
     return 0;
 }
 
+XyString *xylem_dir_cwd(int64_t *out_err) {
+    *out_err = 0;
+    size_t cap = 1024;
+    for (;;) {
+        char *buf = (char *)xylem_alloc((int64_t)cap);
+        errno = 0;
+        if (getcwd(buf, cap) != NULL) {
+            int64_t len = (int64_t)strlen(buf);
+            int64_t bad = xylem_utf8_validate((const uint8_t *)buf, len);
+            if (bad >= 0) {
+                xylem_free(buf);
+                *out_err = (bad == INT64_MAX) ? INT64_MIN : -(bad + 1);
+                return NULL;
+            }
+            XyString *s = xylem_str_from_lit((const uint8_t *)buf, len);
+            xylem_free(buf);
+            return s;
+        }
+        int e = errno;
+        xylem_free(buf);
+        if (e == ERANGE && cap < (1024u * 1024u)) {
+            cap *= 2;
+            continue;
+        }
+        *out_err = (e > 0) ? (int64_t)e : 1;
+        return NULL;
+    }
+}
+
+bool xylem_file_is_dir(const XyString *path) {
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        return false;
+    }
+    struct stat st;
+    if (stat((const char *)path->data, &st) != 0) {
+        return false;
+    }
+    return S_ISDIR(st.st_mode) != 0;
+}
+
+int64_t xylem_file_stat(
+    const XyString *path,
+    uint8_t *out_is_file,
+    uint8_t *out_is_dir,
+    uint8_t *out_is_symlink,
+    int64_t *out_size,
+    int64_t *out_mtime_ms) {
+    *out_is_file = 0;
+    *out_is_dir = 0;
+    *out_is_symlink = 0;
+    *out_size = 0;
+    *out_mtime_ms = 0;
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        return (int64_t)EINVAL;
+    }
+    struct stat lst;
+    errno = 0;
+    if (lstat((const char *)path->data, &lst) != 0) {
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    bool is_sym = (S_ISLNK(lst.st_mode) != 0);
+    struct stat eff = lst;
+    if (is_sym) {
+        struct stat tst;
+        if (stat((const char *)path->data, &tst) == 0) {
+            eff = tst;
+        }
+    }
+    *out_is_file = (S_ISREG(eff.st_mode) != 0) ? 1 : 0;
+    *out_is_dir = (S_ISDIR(eff.st_mode) != 0) ? 1 : 0;
+    *out_is_symlink = is_sym ? 1 : 0;
+    *out_size = (int64_t)eff.st_size;
+#if defined(__APPLE__)
+    *out_mtime_ms = (int64_t)eff.st_mtimespec.tv_sec * 1000LL + (int64_t)(eff.st_mtimespec.tv_nsec / 1000000LL);
+#else
+    *out_mtime_ms = (int64_t)eff.st_mtim.tv_sec * 1000LL + (int64_t)(eff.st_mtim.tv_nsec / 1000000LL);
+#endif
+    return 0;
+}
+
+int64_t xylem_file_seek(void *fp_raw, int64_t offset, int64_t *out_pos) {
+    *out_pos = 0;
+    if (offset < 0) {
+        return (int64_t)EINVAL;
+    }
+    FILE *fp = (FILE *)fp_raw;
+    errno = 0;
+    if (fseeko(fp, (off_t)offset, SEEK_SET) != 0) {
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    off_t cur = ftello(fp);
+    if (cur < 0) {
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    *out_pos = (int64_t)cur;
+    return 0;
+}
+
 XyArray *xylem_process_args(int64_t *out_err) {
     int64_t count = (g_xylem_argc > 0 && g_xylem_argv != NULL) ? (int64_t)g_xylem_argc : 0;
     XyArray *arr = xylem_arr_new((int64_t)sizeof(XyString *), count);
@@ -3695,6 +3793,42 @@ XyString *xylem_env_get(const XyString *key, uint8_t *out_found, int64_t *out_er
     *out_found = 1;
     *out_err = 0;
     return xylem_str_from_lit((const uint8_t *)val, vlen);
+}
+
+XyArray *xylem_env_all(int64_t *out_err) {
+    *out_err = 0;
+    char **env = xy_get_environ();
+    int64_t count = 0;
+    if (env != NULL) {
+        while (env[count] != NULL) count++;
+    }
+    typedef struct { XyString *k; XyString *v; } XyMutStrPair;
+    XyArray *arr = xylem_arr_new((int64_t)sizeof(XyMutStrPair), count);
+    for (int64_t i = 0; i < count; i++) {
+        const char *entry = env[i];
+        const char *eq = strchr(entry, '=');
+        const char *kptr = entry;
+        int64_t klen = eq ? (int64_t)(eq - entry) : (int64_t)strlen(entry);
+        const char *vptr = eq ? (eq + 1) : "";
+        int64_t vlen = (int64_t)strlen(vptr);
+        int64_t bad_k = xylem_utf8_validate((const uint8_t *)kptr, klen);
+        int64_t bad_v = (bad_k < 0) ? xylem_utf8_validate((const uint8_t *)vptr, vlen) : -1;
+        if (bad_k >= 0 || bad_v >= 0) {
+            int64_t bad = (bad_k >= 0) ? bad_k : bad_v;
+            XyMutStrPair *ps = (XyMutStrPair *)arr->data;
+            for (int64_t j = 0; j < arr->len; j++) {
+                xylem_str_free(ps[j].k);
+                xylem_str_free(ps[j].v);
+            }
+            xylem_arr_free(arr);
+            *out_err = (bad == INT64_MAX) ? INT64_MIN : -(bad + 1);
+            return NULL;
+        }
+        XyMutStrPair *slot = (XyMutStrPair *)xylem_arr_push_slot(arr);
+        slot->k = xylem_str_from_lit((const uint8_t *)kptr, klen);
+        slot->v = xylem_str_from_lit((const uint8_t *)vptr, vlen);
+    }
+    return arr;
 }
 
 static bool xylem_buf_append(uint8_t **buf, int64_t *len, int64_t *cap, const uint8_t *src, size_t n) {

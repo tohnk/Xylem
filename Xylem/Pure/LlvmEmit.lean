@@ -4279,6 +4279,112 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitLine s!"  {rawCh} = extractvalue \{ i64 } {chStr}, 0" st
     let st := emitLine s!"  {codeVal} = call i64 @xylem_process_close(i64 {rawCh})" st
     .ok (codeVal, st)
+  | .dirCwd, [_] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Dir.cwd"
+    let (errSlot, st) := emitEntryAlloca "dcwde" "i64" st
+    let (sPtr, st) := freshReg "dcwds" st
+    let (errVal, st) := freshReg "dcwdev" st
+    let st := emitLine s!"  {sPtr} = call ptr @xylem_dir_cwd(ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrNonNull prog resName sPtr errVal true st
+  | .fileIsDir, [pAtom] => do
+    let pStr <- renderAtom vmap pAtom
+    let (r, st) := freshReg "fisdir" st
+    .ok (r, emitLine s!"  {r} = call zeroext i1 @xylem_file_is_dir(ptr {pStr})" st)
+  | .fileStat, [pAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for File.stat"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let pStr <- renderAtom vmap pAtom
+    let statLlvm := llvmStructTy ["i1", "i1", "i1", "i64", "i64"]
+    let (fSlot, st) := emitEntryAlloca "fstf" "i8" st
+    let (dSlot, st) := emitEntryAlloca "fstd" "i8" st
+    let (lSlot, st) := emitEntryAlloca "fstl" "i8" st
+    let (szSlot, st) := emitEntryAlloca "fstsz" "i64" st
+    let (mtSlot, st) := emitEntryAlloca "fstmt" "i64" st
+    let (errCode, st) := freshReg "fstrc" st
+    let (isOk, st) := freshReg "fstok" st
+    let (okLbl, st) := freshLbl "fst_ok" st
+    let (errLbl, st) := freshLbl "fst_err" st
+    let (mergeLbl, st) := freshLbl "fst_merge" st
+    let st := emitLine s!"  {errCode} = call i64 @xylem_file_stat(ptr {pStr}, ptr {fSlot}, ptr {dSlot}, ptr {lSlot}, ptr {szSlot}, ptr {mtSlot})" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errCode}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (fb, st) := freshReg "fstfb" st
+    let (db, st) := freshReg "fstdb" st
+    let (lb, st) := freshReg "fstlb" st
+    let (f1, st) := freshReg "fstf1" st
+    let (d1, st) := freshReg "fstd1" st
+    let (l1, st) := freshReg "fstl1" st
+    let (szv, st) := freshReg "fstszv" st
+    let (mtv, st) := freshReg "fstmtv" st
+    let (s1, st) := freshReg "fsts1" st
+    let (s2, st) := freshReg "fsts2" st
+    let (s3, st) := freshReg "fsts3" st
+    let (s4, st) := freshReg "fsts4" st
+    let (s5, st) := freshReg "fsts5" st
+    let st := emitLine s!"  {fb} = load i8, ptr {fSlot}" st
+    let st := emitLine s!"  {db} = load i8, ptr {dSlot}" st
+    let st := emitLine s!"  {lb} = load i8, ptr {lSlot}" st
+    let st := emitLine s!"  {f1} = icmp ne i8 {fb}, 0" st
+    let st := emitLine s!"  {d1} = icmp ne i8 {db}, 0" st
+    let st := emitLine s!"  {l1} = icmp ne i8 {lb}, 0" st
+    let st := emitLine s!"  {szv} = load i64, ptr {szSlot}" st
+    let st := emitLine s!"  {mtv} = load i64, ptr {mtSlot}" st
+    let st := emitLine s!"  {s1} = insertvalue {statLlvm} undef, i1 {f1}, 0" st
+    let st := emitLine s!"  {s2} = insertvalue {statLlvm} {s1}, i1 {d1}, 1" st
+    let st := emitLine s!"  {s3} = insertvalue {statLlvm} {s2}, i1 {l1}, 2" st
+    let st := emitLine s!"  {s4} = insertvalue {statLlvm} {s3}, i64 {szv}, 3" st
+    let st := emitLine s!"  {s5} = insertvalue {statLlvm} {s4}, i64 {mtv}, 4" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [(statLlvm, s5)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCode st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "fstphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
+  | .fileSeek, [fAtom, offAtom] => do
+    let resName <- match retTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.seek"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let fStr <- renderAtom vmap fAtom
+    let offStr <- renderAtom vmap offAtom
+    let (posSlot, st) := emitEntryAlloca "fskpos" "i64" st
+    let (errCode, st) := freshReg "fskrc" st
+    let (isOk, st) := freshReg "fskok" st
+    let (okLbl, st) := freshLbl "fsk_ok" st
+    let (errLbl, st) := freshLbl "fsk_err" st
+    let (mergeLbl, st) := freshLbl "fsk_merge" st
+    let st := emitLine s!"  {errCode} = call i64 @xylem_file_seek(ptr {fStr}, i64 {offStr}, ptr {posSlot})" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errCode}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (posVal, st) := freshReg "fskv" st
+    let st := emitLine s!"  {posVal} = load i64, ptr {posSlot}" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [("i64", posVal)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCode st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "fskphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (emitMakePair "ptr" fStr resLlvm phiR st)
+  | .envAll, [_] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Env.all"
+    let (errSlot, st) := emitEntryAlloca "envae" "i64" st
+    let (arrPtr, st) := freshReg "envaa" st
+    let (errVal, st) := freshReg "envaev" st
+    let st := emitLine s!"  {arrPtr} = call ptr @xylem_env_all(ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrNonNull prog resName arrPtr errVal true st
   | .trapCatchPure, [envAtom, fnAtom] => do
     let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Trap.catchPure"
     let okTy <- match fnAtom.ty.unborrow with | .fn _ r => .ok r | _ => .error "unexpected callback type for Trap.catchPure"
@@ -6394,6 +6500,11 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_os_random_bytes(i64, ptr)"
        , "declare ptr @xylem_dir_list(ptr, ptr)"
        , "declare i64 @xylem_dir_create_all(ptr)"
+       , "declare ptr @xylem_dir_cwd(ptr)"
+       , "declare zeroext i1 @xylem_file_is_dir(ptr)"
+       , "declare i64 @xylem_file_stat(ptr, ptr, ptr, ptr, ptr, ptr)"
+       , "declare i64 @xylem_file_seek(ptr, i64, ptr)"
+       , "declare ptr @xylem_env_all(ptr)"
        , "declare ptr @xylem_process_args(ptr)"
        , "declare i64 @xylem_process_run(ptr, ptr, ptr, ptr, ptr)"
        , "declare i64 @xylem_process_run_cancel(ptr, ptr, i64, i64, ptr, ptr, ptr)"

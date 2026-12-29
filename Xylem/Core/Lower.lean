@@ -2228,6 +2228,22 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
     match args with | [p] => return (.unary .dirCreateAll p resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Dir.createAll" }
+  | .dirCwd =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .string]) curSt false
+    match args with | [u] => return (.primCall .dirCwd [u] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Dir.cwd" }
+  | .fileIsDir =>
+    match args with | [p] => return (.primCall .fileIsDir [p] .bool, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for File.isDir" }
+  | .fileStat =>
+    let (_, s1) <- resolveConcreteTy 64 pctx [] [] sp (.con "FileStat" [] []) curSt false
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .con "FileStat" [] []]) s1 false
+    match args with | [p] => return (.primCall .fileStat [p] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.stat" }
+  | .fileSeek =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .int]) curSt false
+    match args with | [f, off] => return (.primCall .fileSeek [f, off] (.tuple [.file, resTy]), s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.seek" }
   | .processArgs =>
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .string]) curSt false
     match args with | [u] => return (.unary .processArgs u resTy, s')
@@ -2279,6 +2295,10 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .con "Maybe" [] [.string]]) s1 false
     match args with | [k] => return (.unary .envGet k resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Env.get" }
+  | .envAll =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array (.tuple [.string, .string])]) curSt false
+    match args with | [u] => return (.primCall .envAll [u] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Env.all" }
   | .timeNowMs =>
     match args with | [u] => return (.unary .timeNowMs u .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Time.nowMs" }

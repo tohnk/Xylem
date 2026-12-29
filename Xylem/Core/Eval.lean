@@ -1960,7 +1960,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
   | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout
   | .consoleReadLineCancel | .processRunCancel | .processRunBytes | .processSpawn
   | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr
-  | .processKill | .processWaitCancel | .processClose | .trapCatchPure =>
+  | .processKill | .processWaitCancel | .processClose | .dirCwd | .fileIsDir | .fileStat | .fileSeek | .envAll | .trapCatchPure =>
     .internalError "Layer 3 concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
   | .arrayPop =>
     match argVals, retTy with

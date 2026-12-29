@@ -516,6 +516,11 @@ def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
   | .processKill => some .processKill
   | .processWaitCancel => some .processWaitCancel
   | .processClose => some .processClose
+  | .dirCwd => some .dirCwd
+  | .fileIsDir => some .fileIsDir
+  | .fileStat => some .fileStat
+  | .fileSeek => some .fileSeek
+  | .envAll => some .envAll
   | .trapCatchPure => some .trapCatchPure
   | .arrayPop => some .arrayPop
   | .arrayReplace => some .arrayReplace
@@ -572,6 +577,11 @@ theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
   | processKill => exact ⟨.processKill, rfl⟩
   | processWaitCancel => exact ⟨.processWaitCancel, rfl⟩
   | processClose => exact ⟨.processClose, rfl⟩
+  | dirCwd => exact ⟨.dirCwd, rfl⟩
+  | fileIsDir => exact ⟨.fileIsDir, rfl⟩
+  | fileStat => exact ⟨.fileStat, rfl⟩
+  | fileSeek => exact ⟨.fileSeek, rfl⟩
+  | envAll => exact ⟨.envAll, rfl⟩
   | trapCatchPure => exact ⟨.trapCatchPure, rfl⟩
   | arrayPop => exact ⟨.arrayPop, rfl⟩
   | arrayReplace => exact ⟨.arrayReplace, rfl⟩

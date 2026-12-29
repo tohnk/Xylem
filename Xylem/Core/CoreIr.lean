@@ -452,6 +452,11 @@ inductive CorePrimOp where
   | processKill
   | processWaitCancel
   | processClose
+  | dirCwd
+  | fileIsDir
+  | fileStat
+  | fileSeek
+  | envAll
   | trapCatchPure
   | vecNew (dim : Nat)
   | arrayPop

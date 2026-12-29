@@ -86,10 +86,10 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .parJoin | .parMap
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileUnlock | .dirList | .dirCreateAll
+  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
-  | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
+  | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope | .taskScopeWith | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanRecvTimeout | .chanSelect2 | .chanSelect2Timeout | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
@@ -121,8 +121,8 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaNew | .gcArenaLen | .gcIdIndex | .hashHash
   | .consoleReadLine
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll
-  | .processArgs | .processCloseStdin | .processKill | .processClose | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
+  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .fileIsDir | .fileStat | .dirList | .dirCreateAll | .dirCwd
+  | .processArgs | .processCloseStdin | .processKill | .processClose | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
@@ -154,7 +154,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet | .gcIdCompare
   | .ordCompare
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun | .processWriteStdin
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .fileSeek | .crashSnapCommit | .processRun | .processWriteStdin
   | .chanSend | .chanRecvTimeout | .chanSelect2 | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout | .taskScopeWith | .trapCatchPure => 2
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
@@ -374,8 +374,12 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .fileChmod => "File.chmod"
   | .fileLock => "File.lock"
   | .fileUnlock => "File.unlock"
+  | .fileIsDir => "File.isDir"
+  | .fileStat => "File.stat"
+  | .fileSeek => "File.seek"
   | .dirList => "Dir.list"
   | .dirCreateAll => "Dir.createAll"
+  | .dirCwd => "Dir.cwd"
   | .processArgs => "Process.args"
   | .processRun => "Process.run"
   | .processRunCancel => "Process.runCancel"
@@ -389,6 +393,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .processWaitCancel => "Process.waitCancel"
   | .processClose => "Process.close"
   | .envGet => "Env.get"
+  | .envAll => "Env.all"
   | .timeNowMs => "Time.nowMs"
   | .timeMonotonicMs => "Time.monotonicMs"
   | .timeMonotonicNs => "Time.monotonicNs"

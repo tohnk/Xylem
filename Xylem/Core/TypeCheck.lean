@@ -415,10 +415,10 @@ inductive BuiltinOp where
   | parJoin | parMap
   | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine | consoleReadLineCancel
   | fileOpenWrite | fileOpenAppend | fileOpenRead | fileWrite | fileWriteBytes | fileReadAll | fileReadBytes | fileClose
-  | fileExists | fileRemove | fileRename | fileSync | fileSize | fileReadChunk | fileChmod | fileLock | fileUnlock | dirList | dirCreateAll
+  | fileExists | fileRemove | fileRename | fileSync | fileSize | fileReadChunk | fileChmod | fileLock | fileUnlock | fileIsDir | fileStat | fileSeek | dirList | dirCreateAll | dirCwd
   | processArgs | processRun | processRunCancel | processRunBytes
   | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose
-  | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
+  | envGet | envAll | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
   | taskScope | taskScopeWith | taskSpawn
   | chanNew | chanCloneSender | chanSend | chanCloseSender | chanRecv | chanTryRecv | chanRecvTimeout | chanSelect2 | chanSelect2Timeout | chanCloseReceiver
   | oneshotNew | oneshotSend | oneshotRecv
@@ -431,10 +431,10 @@ inductive BuiltinOp where
 def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileUnlock | .dirList | .dirCreateAll
+  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
-  | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
+  | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope | .taskScopeWith | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanRecvTimeout | .chanSelect2 | .chanSelect2Timeout | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
@@ -802,7 +802,13 @@ def preludeTypeEnv : TypeEnv :=
       [ { name := "$Child", tag := 0, typeName := "Child", lifetimeParams := [], typeParams := [], fieldTys := [.uint64] } ]
     , hasEq := false, hasOrd := false, hasHash := false, hasDebug := false, isBuiltin := true, isOpaqueExternal := true
     }
-  { adts := [ordering, maybe, result, ioError, tryRecv, recvTimeout, select2, cancelTrigger, cancelToken, trapError, crashSnapshot, childAdt], records := [] }
+  let fileStatRec : RecordInfo :=
+    { name := "FileStat", displayName := "FileStat", isLinear := false
+    , lifetimeParams := [], typeParams := []
+    , fields := [("isFile", .bool), ("isDir", .bool), ("isSymlink", .bool), ("size", .int), ("mtimeMs", .int)]
+    , hasEq := true, hasOrd := false, hasHash := false, hasDebug := true
+    }
+  { adts := [ordering, maybe, result, ioError, tryRecv, recvTimeout, select2, cancelTrigger, cancelToken, trapError, crashSnapshot, childAdt], records := [fileStatRec] }
 
 private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
   let ordTy := InferTy.con "Ordering" [] []
@@ -1210,8 +1216,12 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "File", "chmod" => some (.fileChmod, mono (.fn [.borrow "_elid0" .string, .int] resIoUnit))
   | "File", "lock" => some (.fileLock, mono (.fn [.file] (.tuple [.file, resIoUnit])))
   | "File", "unlock" => some (.fileUnlock, mono (.fn [.file] (.tuple [.file, resIoUnit])))
+  | "File", "isDir" => some (.fileIsDir, mono (.fn [.borrow "_elid0" .string] .bool))
+  | "File", "stat" => some (.fileStat, mono (.fn [.borrow "_elid0" .string] (.con "Result" [] [ioErrTy, .con "FileStat" [] []])))
+  | "File", "seek" => some (.fileSeek, mono (.fn [.file, .int] (.tuple [.file, .con "Result" [] [ioErrTy, .int]])))
   | "Dir", "list" => some (.dirList, mono (.fn [.borrow "_elid0" .string] resIoStrs))
   | "Dir", "createAll" => some (.dirCreateAll, mono (.fn [.borrow "_elid0" .string] resIoUnit))
+  | "Dir", "cwd" => some (.dirCwd, mono (.fn [.unit] resIoStr))
   | "Process", "args" => some (.processArgs, mono (.fn [.unit] resIoStrs))
   | "Process", "run" => some (.processRun, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" (.array .string)] resIoProc))
   | "Process", "runCancel" =>
@@ -1239,6 +1249,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Process", "close" =>
     some (.processClose, mono (.fn [.con "Child" [] []] .int))
   | "Env", "get" => some (.envGet, mono (.fn [.borrow "_elid0" .string] resIoMaybeStr))
+  | "Env", "all" => some (.envAll, mono (.fn [.unit] (.con "Result" [] [ioErrTy, .array (.tuple [.string, .string])])))
   | "Time", "nowMs" => some (.timeNowMs, mono (.fn [.unit] .int))
   | "Time", "monotonicMs" => some (.timeMonotonicMs, mono (.fn [.unit] .int))
   | "Time", "monotonicNs" => some (.timeMonotonicNs, mono (.fn [.unit] .int))
@@ -2580,7 +2591,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
               match ctx.typeLookupWithOrigin modName with
               | some res => some res
               | none =>
-                if ["Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2", "TrapError"].contains modName then some (modName, none) else none
+                if ["Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2", "TrapError", "FileStat"].contains modName then some (modName, none) else none
             match canonAndOrig? with
             | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
             | some (canonT, orig?) =>
@@ -3946,9 +3957,9 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "TrapError", "CrashSnapshot", "Child", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
+     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "TrapError", "CrashSnapshot", "Child", "FileStat", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut localTypeMap : List (String × String) := []
-  let mut tenv : TypeEnv := { adts := preludeTypeEnv.adts ++ importedAdts, records := importedRecs }
+  let mut tenv : TypeEnv := { adts := preludeTypeEnv.adts ++ importedAdts, records := preludeTypeEnv.records ++ importedRecs }
 
   for dd in dataDecls do
     if builtinTypeNames.contains dd.name then
@@ -4061,7 +4072,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       isOpaqueExternal := false
     }]
 
-  tenv := { adts := preludeTypeEnv.adts ++ importedAdts ++ localAdts, records := importedRecs ++ localRecords }
+  tenv := { adts := preludeTypeEnv.adts ++ importedAdts ++ localAdts, records := preludeTypeEnv.records ++ importedRecs ++ localRecords }
 
   -- 5. Validate strict positivity (direct, indirect via parameterized ADTs/records, & mutual),
   --    `linear` field containment, & `deriving (Eq, Ord)` on local types.
@@ -4500,7 +4511,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
             let isOpen := imp.iface.exports.any (fun ex => ex.kind == .openType && ex.name == r.displayName)
             some ({ r with isOpaqueExternal := !isOpen }, some (imp.modName, none))
     | none =>
-      match localRecords.find? (fun r => r.displayName == rname) with
+      match (preludeTypeEnv.records ++ localRecords).find? (fun r => r.displayName == rname) with
       | some r => some (r, none)
       | none =>
         match exposedOpenRecs.find? (fun (r, _, _) => r.displayName == rname) with

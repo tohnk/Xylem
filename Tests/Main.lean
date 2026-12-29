@@ -2274,6 +2274,12 @@ private def testRejections : IO Unit := do
      "  let _ = Process.spawn &\"true\" &[] &\"\" &[]\n" ++
      "  in 0\n")
     "only permitted in a `shell` module"
+  assertReject "stage9_dir_cwd_forbidden_in_core"
+    ("core module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let _ = Dir.cwd ()\n" ++
+     "  in 0\n")
+    "only permitted in a `shell` module"
   -- Stage 2 (linear SlotMap + SlotMap.drain) rejections
   assertReject "stage2_linear_slotmap_undischarged_rejected"
     ("shell module M exposing (main)\n\n" ++
@@ -6170,6 +6176,72 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   runNativeCase tc "stage9_process_run_bytes_and_two_way_spawn"
     [("std/Std/String.xy", stdStrSrcB2), ("ProcBlock2.xy", procBlock2Src)] []
     "proc_block2_ok\n"
+
+  -- 8f. Stage 9 OS conveniences: `Dir.cwd`, `File.isDir`, `File.stat` (file/dir/symlink + `FileStat.debug`),
+  --     `File.seek` (forward/backward/negative EINVAL), and `Env.all`.
+  let osExtraSrc :=
+    "shell module OsExtra exposing (main)\n" ++
+    "import Std.String\n\n" ++
+    "hasEnvKey : &Array (String, String) -> &String -> Int -> Int -> Bool\n" ++
+    "hasEnvKey pairs key i rem decreases rem =\n" ++
+    "  case rem <= 0 of\n" ++
+    "    True -> False\n" ++
+    "    False ->\n" ++
+    "      let (k, _v) = copy (Array.get pairs i)\n" ++
+    "      in case k == copy key of\n" ++
+    "        True -> True\n" ++
+    "        False -> hasEnvKey pairs key (i + 1) (rem - 1)\n\n" ++
+    "runChecks : Unit -> Result IoError Bool\n" ++
+    "runChecks () =\n" ++
+    "  let cwd = try Dir.cwd ()\n" ++
+    "      okCwd = String.length &cwd > 0 && File.isDir &cwd && not (File.isDir &\"/nonexistent_xy_dir_999\")\n" ++
+    "      p = \"out/stage9_os_seek.dat\"\n" ++
+    "      sym = \"out/stage9_os_link.dat\"\n" ++
+    "      fw = try File.openWrite &p\n" ++
+    "      defer File.close fw\n" ++
+    "      () = try File.write !fw &\"0123456789\"\n" ++
+    "      () = try File.close fw\n" ++
+    "      _ = Process.run &\"ln\" &[\"-sf\", \"stage9_os_seek.dat\", copy &sym]\n" ++
+    "      stF = try File.stat &p\n" ++
+    "      stD = try File.stat &\"out\"\n" ++
+    "      stL = try File.stat &sym\n" ++
+    "      okStat = stF.isFile && (not stF.isDir) && (not stF.isSymlink) && (stF.size == 10) && (stF.mtimeMs > 1000000000000)\n" ++
+    "            && (not stD.isFile) && stD.isDir && (not stD.isSymlink)\n" ++
+    "            && stL.isFile && stL.isSymlink && (stL.size == 10)\n" ++
+    "            && (String.contains &(FileStat.debug &stF) &\"size = 10\")\n" ++
+    "            && (not (File.isDir &p))\n" ++
+    "      fr = try File.openRead &p\n" ++
+    "      defer File.close fr\n" ++
+    "      pos1 = try File.seek !fr 6\n" ++
+    "      tail = try File.readChunk !fr 10\n" ++
+    "      pos2 = try File.seek !fr 2\n" ++
+    "      mid = try File.readChunk !fr 3\n" ++
+    "      badSeekRes = File.seek !fr (-1)\n" ++
+    "      badSeek = case badSeekRes of\n" ++
+    "        Err (OsError _) -> True\n" ++
+    "        _ -> False\n" ++
+    "      () = try File.close fr\n" ++
+    "      () = try File.remove &sym\n" ++
+    "      () = try File.remove &p\n" ++
+    "      okTail = case String.fromUtf8 tail of\n" ++
+    "        Ok s -> s == \"6789\"\n" ++
+    "        Err _ -> False\n" ++
+    "      okMid = case String.fromUtf8 mid of\n" ++
+    "        Ok s -> s == \"234\"\n" ++
+    "        Err _ -> False\n" ++
+    "      okSeek = (pos1 == 6) && (pos2 == 2) && badSeek && okTail && okMid\n" ++
+    "      envPairs = try Env.all ()\n" ++
+    "      okEnv = Array.length &envPairs > 0 && hasEnvKey &envPairs &\"PATH\" 0 (Array.length &envPairs)\n" ++
+    "  in Ok (okCwd && okStat && okSeek && okEnv)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  case runChecks () of\n" ++
+    "    Ok True -> Console.print c &\"os_extra_ok\"\n" ++
+    "    Ok False -> Console.print c &\"os_extra_false\"\n" ++
+    "    Err e -> Console.print c &(IoError.debug &e)\n"
+  runNativeCase tc "stage9_os_cwd_stat_seek_env_all"
+    [("std/Std/String.xy", stdStrSrcB2), ("OsExtra.xy", osExtraSrc)] []
+    "os_extra_ok\n"
 
   -- 9. Layer 4 FFI with Int32, UInt32, UInt64, Float32 + Float32 NaN boundary trap!
   let fixedFfiShimPath : System.FilePath := "out/v1_fixed_ffi_shim.c"

@@ -7443,14 +7443,14 @@ private theorem pushSingleDrop_letVal_other (prog : CoreProgram) (drpName d : St
     (hNotDiv : exprDiverges (.letVal v vty rhs body) = false)
     (hNotDrop : ¬∃ target targetTy, vty = .unit ∧ rhs = .dropVal target targetTy) :
     pushSingleDrop prog drpName d dty tainted (.letVal v vty rhs body) =
-      (if !exprUsesAny tainted rhs && !exprUsesAny tainted body then
+      (if !exprUsesAny tainted rhs && !exprUsesAny tainted body && !exprBindsAny tainted (.letVal v vty rhs body) then
         some (.letVal drpName .unit (.dropVal (.var d dty) dty) (.letVal v vty rhs body))
-      else if v == d || v == drpName then none
+      else if tainted.contains v || v == drpName then none
       else if exprUsesAny tainted rhs && exprHasBorrowSink prog rhs then none
       else
         let tainted' :=
-          if exprUsesAny tainted rhs && tyMayCarryBorrow prog vty then v :: tainted
-          else tainted.filter (· != v)
+          if (exprUsesAny tainted rhs || exprBindsAny tainted rhs) && tyMayCarryBorrow prog vty then v :: tainted
+          else tainted
         match pushSingleDrop prog drpName d dty tainted' body with
         | some body' => some (.letVal v vty rhs body')
         | none => none) := by
@@ -7479,10 +7479,12 @@ theorem pushSingleDrop_ty (prog : CoreProgram) (drpName d : String) (dty : Ty)
         split at h
         · cases h
         · split at h
-          · rename_i body' hRec
-            injection h with hEq; subst hEq
-            exact pushSingleDrop_ty prog drpName d dty (tainted.filter (· != v)) body body' hRec
           · cases h
+          · split at h
+            · rename_i body' hRec
+              injection h with hEq; subst hEq
+              exact pushSingleDrop_ty prog drpName d dty tainted body body' hRec
+            · cases h
       · rw [pushSingleDrop_letVal_other prog drpName d dty tainted v vty rhs body hDiv hDL] at h
         split at h
         · injection h with hEq; subst hEq; rfl
@@ -7491,8 +7493,8 @@ theorem pushSingleDrop_ty (prog : CoreProgram) (drpName d : String) (dty : Ty)
           · split at h
             · cases h
             · cases hRec : pushSingleDrop prog drpName d dty
-                (if exprUsesAny tainted rhs && tyMayCarryBorrow prog vty then v :: tainted
-                 else tainted.filter (· != v)) body with
+                (if (exprUsesAny tainted rhs || exprBindsAny tainted rhs) && tyMayCarryBorrow prog vty then v :: tainted
+                 else tainted) body with
               | some body' =>
                 dsimp only at h
                 rw [hRec] at h
@@ -7550,9 +7552,10 @@ theorem pushSingleDrop_ty (prog : CoreProgram) (drpName d : String) (dty : Ty)
       split at h <;> (injection h with hEq; subst hEq; rfl)
 termination_by sizeOf e
 
-theorem hoistDropList_ty (prog : CoreProgram) (rhs : CoreExpr) (drops : List (String × String × Ty)) :
-    (hoistDropList prog rhs drops).1.ty = rhs.ty := by
-  induction drops generalizing rhs with
+theorem hoistDropList_ty (prog : CoreProgram) (env : AliasEnv) (noHoist : List String)
+    (rhs : CoreExpr) (drops : List (String × String × Ty)) :
+    (hoistDropList prog env noHoist rhs drops).1.ty = rhs.ty := by
+  induction drops generalizing noHoist rhs with
   | nil => rfl
   | cons tr rest ih =>
     rcases tr with ⟨drpName, d, dty⟩
@@ -7561,10 +7564,10 @@ theorem hoistDropList_ty (prog : CoreProgram) (rhs : CoreExpr) (drops : List (St
     split
     · rename_i rhs' hMatch
       split at hMatch
-      · have hTy := pushSingleDrop_ty prog drpName d dty [d] rhs rhs' hMatch
-        rw [ih rhs', hTy]
+      · have hTy := pushSingleDrop_ty prog drpName d dty (initialTainted env d) rhs rhs' hMatch
+        rw [ih noHoist rhs', hTy]
       · cases hMatch
-    · exact ih rhs
+    · exact ih _ rhs
 
 theorem rebuildDropTail_ty (retName : String) (retTy : Ty) (drops : List (String × String × Ty)) :
     (rebuildDropTail retName retTy drops).ty = retTy := by
@@ -7609,34 +7612,48 @@ theorem extractDropTail_ty (retName : String) (retTy : Ty) (body : CoreExpr)
   | _ => simp [extractDropTail] at h
 termination_by sizeOf body
 
-/-- **Unconditional Type Preservation of `hoistEarlyDropsExpr`:**
-    Early / pre-tail-call drop hoisting preserves `CoreExpr.ty` on every expression. -/
-theorem hoistEarlyDropsExpr_ty (prog : CoreProgram) (e : CoreExpr) :
-    (hoistEarlyDropsExpr prog e).ty = e.ty := by
+/-- **Unconditional Type Preservation of `hoistEarlyDropsExprWith`:** -/
+theorem hoistEarlyDropsExprWith_ty (prog : CoreProgram) (env : AliasEnv) (noHoist : List String)
+    (e : CoreExpr) :
+    (hoistEarlyDropsExprWith prog env noHoist e).ty = e.ty := by
   cases e with
   | letVal name ty rhs body =>
-    unfold hoistEarlyDropsExpr
+    unfold hoistEarlyDropsExprWith
     dsimp only
-    have hBodyTy : (hoistEarlyDropsExpr prog body).ty = body.ty := hoistEarlyDropsExpr_ty prog body
-    cases hExt : extractDropTail name ty (hoistEarlyDropsExpr prog body) with
+    have hBodyTy :
+        (hoistEarlyDropsExprWith prog
+          (if tyMayCarryBorrow prog ty then
+            (name, exprOrigins env (hoistEarlyDropsExprWith prog env noHoist rhs)) :: env.filter (fun p => p.1 != name)
+          else env)
+          (if exprHasBorrowSink prog (hoistEarlyDropsExprWith prog env noHoist rhs) then
+            exprOrigins env (hoistEarlyDropsExprWith prog env noHoist rhs) ++ noHoist
+          else noHoist) body).ty = body.ty :=
+      hoistEarlyDropsExprWith_ty prog _ _ body
+    cases hExt : extractDropTail name ty
+        (hoistEarlyDropsExprWith prog
+          (if tyMayCarryBorrow prog ty then
+            (name, exprOrigins env (hoistEarlyDropsExprWith prog env noHoist rhs)) :: env.filter (fun p => p.1 != name)
+          else env)
+          (if exprHasBorrowSink prog (hoistEarlyDropsExprWith prog env noHoist rhs) then
+            exprOrigins env (hoistEarlyDropsExprWith prog env noHoist rhs) ++ noHoist
+          else noHoist) body) with
     | none =>
       simpa [CoreExpr.ty] using hBodyTy
     | some drops =>
-      have hTailTy : (hoistEarlyDropsExpr prog body).ty = ty :=
-        extractDropTail_ty name ty _ drops hExt
+      have hTailTy := extractDropTail_ty name ty _ drops hExt
       dsimp only
       split
       · simpa [CoreExpr.ty] using hBodyTy
       · rename_i hNotSkip
         simp only [Bool.or_eq_true, not_or] at hNotSkip
-        have hBeq : ((hoistEarlyDropsExpr prog rhs).ty == ty) = true := by
-          cases hB : ((hoistEarlyDropsExpr prog rhs).ty == ty)
-          · exfalso; apply hNotSkip.2; simp [bne, hB]
+        have hBeq : ((hoistEarlyDropsExprWith prog env noHoist rhs).ty == ty) = true := by
+          cases hB : ((hoistEarlyDropsExprWith prog env noHoist rhs).ty == ty)
+          · exfalso; apply hNotSkip.1.2; simp [bne, hB]
           · rfl
-        have hRhsEq : (hoistEarlyDropsExpr prog rhs).ty = ty := ty_eq_of_beq _ _ hBeq
+        have hRhsEq : (hoistEarlyDropsExprWith prog env noHoist rhs).ty = ty := ty_eq_of_beq _ _ hBeq
         split
         · simp only [CoreExpr.ty]
-          rw [hoistDropList_ty prog _ drops, hRhsEq, ← hTailTy, hBodyTy]
+          rw [hoistDropList_ty prog env noHoist _ drops, hRhsEq, ← hTailTy, hBodyTy]
         · simp only [CoreExpr.ty]
           rw [rebuildDropTail_ty, ← hTailTy, hBodyTy]
   | caseBool _ _ _ _ => rfl
@@ -7647,6 +7664,12 @@ theorem hoistEarlyDropsExpr_ty (prog : CoreProgram) (e : CoreExpr) :
   | ctorTag _ _ | ctorProj _ _ _ _ _ | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _
   | borrowVal _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _ | trap _ _ => rfl
 termination_by sizeOf e
+
+/-- **Unconditional Type Preservation of `hoistEarlyDropsExpr`:**
+    Early / pre-tail-call drop hoisting preserves `CoreExpr.ty` on every expression. -/
+theorem hoistEarlyDropsExpr_ty (prog : CoreProgram) (e : CoreExpr) :
+    (hoistEarlyDropsExpr prog e).ty = e.ty :=
+  hoistEarlyDropsExprWith_ty prog [] [] e
 
 /-! #### 8b. Syntactic Divergence Soundness (`exprDiverges`) -/
 
@@ -7676,14 +7699,12 @@ theorem exprDiverges_never_ok (e : CoreExpr) (hDiv : exprDiverges e = true) :
     cases e with
     | trap _ _ => simp [evalExpr] at hEval
     | letVal name ty rhs body =>
-      simp only [exprDiverges, Bool.or_eq_true] at hDiv
+      simp only [exprDiverges] at hDiv
       simp only [evalExpr] at hEval
       cases hR : evalExpr b' prog env rhs with
       | ok vr =>
         simp only [hR] at hEval
-        rcases hDiv with hRDiv | hBDiv
-        · exact ih rhs hRDiv prog env vr hR
-        · exact ih body hBDiv prog ((name, vr) :: env) v hEval
+        exact ih body hDiv prog ((name, vr) :: env) v hEval
       | trap _ | outOfSteps | internalError _ =>
         simp [hR] at hEval
     | caseBool s t f resTy =>
@@ -8133,11 +8154,13 @@ theorem evalExpr_pushSingleDrop_preserves (prog prog2 : CoreProgram) (drpName d 
           · rename_i hNotEq
             simp only [Bool.or_eq_true, beq_iff_eq, not_or] at hNotEq
             split at hPush
-            · rename_i body' hRec
-              injection hPush with hEq; subst hEq
-              exact stepLetBody v .unit (.dropVal target targetTy) body (tainted.filter (· != v)) body'
-                hNotEq.2 hUnused hEval hRec
             · cases hPush
+            · split at hPush
+              · rename_i body' hRec
+                injection hPush with hEq; subst hEq
+                exact stepLetBody v .unit (.dropVal target targetTy) body tainted body'
+                  hNotEq.2 hUnused hEval hRec
+              · cases hPush
         · rw [pushSingleDrop_letVal_other prog drpName d dty tainted v vty rhs body hDiv hDL] at hPush
           split at hPush
           · injection hPush with hEq; subst hEq
@@ -8149,8 +8172,8 @@ theorem evalExpr_pushSingleDrop_preserves (prog prog2 : CoreProgram) (drpName d 
               split at hPush
               · cases hPush
               · cases hRec : pushSingleDrop prog drpName d dty
-                  (if exprUsesAny tainted rhs && tyMayCarryBorrow prog vty then v :: tainted
-                   else tainted.filter (· != v)) body with
+                  (if (exprUsesAny tainted rhs || exprBindsAny tainted rhs) && tyMayCarryBorrow prog vty then v :: tainted
+                   else tainted) body with
                 | some body' =>
                   dsimp only at hPush
                   rw [hRec] at hPush
@@ -8265,11 +8288,12 @@ theorem evalExpr_pushSingleDrop_preserves (prog prog2 : CoreProgram) (drpName d 
         · injection hPush with hEq; subst hEq
           exact ⟨b' + 3, evalExpr_prependDrop_preserves prog2 drpName d dty (b' + 1) env _ res hUnused hNe hEval⟩
 
-theorem evalExpr_hoistDropList_preserves (prog prog2 : CoreProgram) (drops : List (String × String × Ty))
+theorem evalExpr_hoistDropList_preserves (prog prog2 : CoreProgram)
+    (aEnv : AliasEnv) (noHoist : List String) (drops : List (String × String × Ty))
     (rhs : CoreExpr) (b : Nat) (env : ValEnv) (res : EvalResult)
     (hNe : res ≠ .outOfSteps) (hEval : evalExpr b prog2 env rhs = res) :
-    ∃ b', evalExpr b' prog2 env (hoistDropList prog rhs drops).1 = res := by
-  induction drops generalizing rhs b with
+    ∃ b', evalExpr b' prog2 env (hoistDropList prog aEnv noHoist rhs drops).1 = res := by
+  induction drops generalizing noHoist rhs b with
   | nil => exact ⟨b, hEval⟩
   | cons tr rest ih =>
     rcases tr with ⟨drpName, d, dty⟩
@@ -8281,12 +8305,12 @@ theorem evalExpr_hoistDropList_preserves (prog prog2 : CoreProgram) (drops : Lis
       · rename_i hCanHoist
         simp only [Bool.and_eq_true, Bool.not_eq_true'] at hCanHoist
         have hUnused : exprUsesAny [drpName] rhs = false :=
-          exprUsesAny_left_false hCanHoist.1.2
-        rcases evalExpr_pushSingleDrop_preserves prog prog2 drpName d dty b [d] env rhs rhs' res
+          exprUsesAny_left_false hCanHoist.1.1.2
+        rcases evalExpr_pushSingleDrop_preserves prog prog2 drpName d dty b (initialTainted aEnv d) env rhs rhs' res
           hMatch hUnused hNe hEval with ⟨b1, hb1⟩
-        exact ih rhs' b1 hb1
+        exact ih noHoist rhs' b1 hb1
       · cases hMatch
-    · exact ih rhs b hEval
+    · exact ih _ rhs b hEval
 
 private theorem extractDropTail_drpNames_ne (retName : String) (retTy : Ty) (body : CoreExpr)
     (drops : List (String × String × Ty))
@@ -8319,7 +8343,7 @@ private theorem extractDropTail_drpNames_ne (retName : String) (retTy : Ty) (bod
               subst h
               intro tr hm
               rcases List.mem_cons.mp hm with rfl | hInMore
-              · exact hCond.1.2
+              · exact hCond.1.1.2
               · exact extractDropTail_drpNames_ne retName retTy rest more hExt tr hInMore
           · cases h
         | _ => simp [extractDropTail] at h
@@ -8328,10 +8352,10 @@ private theorem extractDropTail_drpNames_ne (retName : String) (retTy : Ty) (bod
   | _ => simp [extractDropTail] at h
 termination_by sizeOf body
 
-private theorem hoistDropList_rem_sub (prog : CoreProgram) (rhs : CoreExpr)
-    (drops : List (String × String × Ty)) :
-    ∀ tr ∈ (hoistDropList prog rhs drops).2, tr ∈ drops := by
-  induction drops generalizing rhs with
+private theorem hoistDropList_rem_sub (prog : CoreProgram) (aEnv : AliasEnv) (noHoist : List String)
+    (rhs : CoreExpr) (drops : List (String × String × Ty)) :
+    ∀ tr ∈ (hoistDropList prog aEnv noHoist rhs drops).2, tr ∈ drops := by
+  induction drops generalizing noHoist rhs with
   | nil => intro _ hm; cases hm
   | cons tr rest ih =>
     rcases tr with ⟨drpName, d, dty⟩
@@ -8340,11 +8364,11 @@ private theorem hoistDropList_rem_sub (prog : CoreProgram) (rhs : CoreExpr)
     split
     · rename_i rhs' _
       intro x hx
-      exact List.Mem.tail _ (ih rhs' x hx)
+      exact List.Mem.tail _ (ih noHoist rhs' x hx)
     · intro x hx
       rcases List.mem_cons.mp hx with rfl | hInRest
       · exact List.Mem.head _
-      · exact List.Mem.tail _ (ih rhs x hInRest)
+      · exact List.Mem.tail _ (ih _ rhs x hInRest)
 
 private theorem evalExpr_extractDropTail_eq (prog2 : CoreProgram) (retName : String) (retTy : Ty)
     (body : CoreExpr) (drops : List (String × String × Ty))
@@ -8395,7 +8419,7 @@ private theorem evalExpr_extractDropTail_eq (prog2 : CoreProgram) (retName : Str
                   have hStep : evalExpr (b'' + 1) prog2 ((drpName, .unit) :: env) rest = res := by
                     simpa [evalExpr] using hEval
                   have hLk2 : lookupVal retName ((drpName, .unit) :: env) = some v := by
-                    simp [lookupVal, beq_false_of_ne hCond.1.2, hLk]
+                    simp [lookupVal, beq_false_of_ne hCond.1.1.2, hLk]
                   exact evalExpr_extractDropTail_eq prog2 retName retTy rest more hExtR
                     (b'' + 1) ((drpName, .unit) :: env) v res hLk2 hNe hStep
           · cases hExt
@@ -8458,34 +8482,35 @@ theorem lookupClo_hoistEarlyDropsProgram (prog : CoreProgram) (name : String) :
     · rfl
     · exact ih
 
-private theorem findIntBranch_hoistEarlyDropsBranches (prog : CoreProgram) (n : Int)
-    (brs : List (Int × CoreExpr)) :
-    findIntBranch n (hoistEarlyDropsBranches prog brs) =
-      (findIntBranch n brs).map (hoistEarlyDropsExpr prog) := by
+private theorem findIntBranch_hoistEarlyDropsBranchesWith (prog : CoreProgram)
+    (aEnv : AliasEnv) (noHoist : List String) (n : Int) (brs : List (Int × CoreExpr)) :
+    findIntBranch n (hoistEarlyDropsBranchesWith prog aEnv noHoist brs) =
+      (findIntBranch n brs).map (hoistEarlyDropsExprWith prog aEnv noHoist) := by
   induction brs with
   | nil => rfl
   | cons kv rest ih =>
     rcases kv with ⟨k, b⟩
-    simp only [hoistEarlyDropsBranches, findIntBranch]
+    simp only [hoistEarlyDropsBranchesWith, findIntBranch]
     split
     · rfl
     · exact ih
 
-/-- Generalized CompCert-style simulation covering both transformed user expressions (`transform = true`)
-    and untouched compiler-generated function bodies (`transform = false`). -/
+/-- Generalized CompCert-style simulation covering both transformed user expressions (`transform = true`,
+    with arbitrary top-down `(aEnv, noHoist)`) and untouched compiler-generated bodies (`transform = false`). -/
 private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (budget : Nat) :
-    ∀ (transform : Bool) (e : CoreExpr) (env : ValEnv) (res : EvalResult),
+    ∀ (transform : Bool) (aEnv : AliasEnv) (noHoist : List String)
+      (e : CoreExpr) (env : ValEnv) (res : EvalResult),
       res ≠ .outOfSteps →
       evalExpr budget prog env e = res →
       ∃ b', evalExpr b' (hoistEarlyDropsProgram prog) env
-        (if transform then hoistEarlyDropsExpr prog e else e) = res := by
+        (if transform then hoistEarlyDropsExprWith prog aEnv noHoist e else e) = res := by
   induction budget with
   | zero =>
-    intro _ _ _ _ hNe hEval
+    intro _ _ _ _ _ _ hNe hEval
     simp [evalExpr] at hEval
     exact absurd hEval.symm hNe
   | succ b' ih =>
-    intro transform e env res hNe hEval
+    intro transform aEnv noHoist e env res hNe hEval
     cases e with
     | atom _ | stringLit _ | unary _ _ _ | binary _ _ _ _ | callForeign _ _ _
     | makeClosure _ _ _ | makeTuple _ _ | tupleProj _ _ _ | makeRecord _ _ _
@@ -8493,9 +8518,9 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
     | ctorTag _ _ | ctorProj _ _ _ _ _ | makeArray _ _ | arraySet _ _ _ _ | arraySwap _ _ _ _
     | borrowVal _ _ | takeOwned _ _ | cloneVal _ _ | dropVal _ _ | freeShallow _ | trap _ _ =>
       cases transform <;>
-        exact ⟨1, by simpa [hoistEarlyDropsExpr, evalExpr, hoistEarlyDropsProgram] using hEval⟩
+        exact ⟨1, by simpa [hoistEarlyDropsExprWith, evalExpr, hoistEarlyDropsProgram] using hEval⟩
     | callDirect fnName args retTy =>
-      have hT : (if transform then hoistEarlyDropsExpr prog (.callDirect fnName args retTy)
+      have hT : (if transform then hoistEarlyDropsExprWith prog aEnv noHoist (.callDirect fnName args retTy)
                  else .callDirect fnName args retTy) = .callDirect fnName args retTy := by
         cases transform <;> rfl
       rw [hT]
@@ -8521,19 +8546,19 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
             let callEnv := (fn.params.map Prod.fst).zip argVals
             cases hGen : fn.isCompilerGenerated with
             | true =>
-              rcases ih false fn.body callEnv res hNe hEval with ⟨bBody, hBody⟩
+              rcases ih false [] [] fn.body callEnv res hNe hEval with ⟨bBody, hBody⟩
               exact ⟨bBody + 1, by
                 simp only [evalExpr, lookupFn_hoistEarlyDropsProgram, hfn, Option.map_some, har, hat,
                            hoistEarlyDropsFn, hGen, ↓reduceIte]
                 simpa using hBody⟩
             | false =>
-              rcases ih true fn.body callEnv res hNe hEval with ⟨bBody, hBody⟩
+              rcases ih true [] [] fn.body callEnv res hNe hEval with ⟨bBody, hBody⟩
               exact ⟨bBody + 1, by
                 simp only [evalExpr, lookupFn_hoistEarlyDropsProgram, hfn, Option.map_some, har, hat,
-                           hoistEarlyDropsFn, hGen, Bool.false_eq_true, ↓reduceIte]
+                           hoistEarlyDropsFn, hoistEarlyDropsExpr, hGen, Bool.false_eq_true, ↓reduceIte]
                 simpa using hBody⟩
     | callClosure cal args retTy =>
-      have hT : (if transform then hoistEarlyDropsExpr prog (.callClosure cal args retTy)
+      have hT : (if transform then hoistEarlyDropsExprWith prog aEnv noHoist (.callClosure cal args retTy)
                  else .callClosure cal args retTy) = .callClosure cal args retTy := by
         cases transform <;> rfl
       rw [hT]
@@ -8570,16 +8595,16 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
                 | ok argVals =>
                   simp only [hat] at hEval
                   let callEnv := (clo.params.map Prod.fst).zip argVals ++ (clo.captures.map Prod.fst).zip capVals
-                  rcases ih true clo.body callEnv res hNe hEval with ⟨bBody, hBody⟩
+                  rcases ih true [] [] clo.body callEnv res hNe hEval with ⟨bBody, hBody⟩
                   exact ⟨bBody + 1, by
                     simp only [evalExpr, hcal, lookupClo_hoistEarlyDropsProgram, hclo, Option.map_some, hP, hC, hcap, har, hat]
-                    simpa [hoistEarlyDropsClo] using hBody⟩
+                    simpa [hoistEarlyDropsClo, hoistEarlyDropsExpr] using hBody⟩
         | gcRemapFn _ _ _ =>
           exact ⟨1, by simp only [evalExpr, hcal]; exact hEval⟩
         | _ =>
           exact ⟨1, by simp only [evalExpr, hcal]; exact hEval⟩
     | primCall op args retTy =>
-      have hT : (if transform then hoistEarlyDropsExpr prog (.primCall op args retTy)
+      have hT : (if transform then hoistEarlyDropsExprWith prog aEnv noHoist (.primCall op args retTy)
                  else .primCall op args retTy) = .primCall op args retTy := by
         cases transform <;> rfl
       rw [hT]
@@ -8611,10 +8636,10 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
                 exact ⟨0, by simp only [lookupClo_hoistEarlyDropsProgram, hclo, Option.map_some, hP, hC, hAr, ↓reduceIte]; exact hStep⟩
               · simp only [hAr, Bool.false_eq_true, ↓reduceIte] at hStep
                 let callEnv := (clo.params.map Prod.fst).zip cArgs ++ (clo.captures.map Prod.fst).zip capVals
-                rcases ih true clo.body callEnv res' hNe' hStep with ⟨bBody, hBody⟩
+                rcases ih true [] [] clo.body callEnv res' hNe' hStep with ⟨bBody, hBody⟩
                 exact ⟨bBody, by
                   simp only [lookupClo_hoistEarlyDropsProgram, hclo, Option.map_some, hP, hC, hAr, Bool.false_eq_true, ↓reduceIte]
-                  simpa [hoistEarlyDropsClo] using hBody⟩
+                  simpa [hoistEarlyDropsClo, hoistEarlyDropsExpr] using hBody⟩
           | gcRemapFn _ _ _ => exact ⟨0, hStep⟩
           | _ => exact ⟨0, hStep⟩
         rcases evalPrimCall_sim prog (hoistEarlyDropsProgram prog) b' hCloSim op argVals retTy hNe hEval with ⟨bOut, hbOut⟩
@@ -8628,18 +8653,18 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
           cases bv with
           | true =>
             simp only [hs] at hEval
-            rcases ih transform t env res hNe hEval with ⟨bt, hbt⟩
-            cases transform <;> exact ⟨bt + 1, by simpa [hoistEarlyDropsExpr, evalExpr, hs] using hbt⟩
+            rcases ih transform aEnv noHoist t env res hNe hEval with ⟨bt, hbt⟩
+            cases transform <;> exact ⟨bt + 1, by simpa [hoistEarlyDropsExprWith, evalExpr, hs] using hbt⟩
           | false =>
             simp only [hs] at hEval
-            rcases ih transform f env res hNe hEval with ⟨bf, hbf⟩
-            cases transform <;> exact ⟨bf + 1, by simpa [hoistEarlyDropsExpr, evalExpr, hs] using hbf⟩
+            rcases ih transform aEnv noHoist f env res hNe hEval with ⟨bf, hbf⟩
+            cases transform <;> exact ⟨bf + 1, by simpa [hoistEarlyDropsExprWith, evalExpr, hs] using hbf⟩
         | _ =>
           simp only [hs] at hEval
-          cases transform <;> exact ⟨1, by simp only [↓reduceIte, Bool.false_eq_true, hoistEarlyDropsExpr, evalExpr, hs]; exact hEval⟩
+          cases transform <;> exact ⟨1, by simp only [↓reduceIte, Bool.false_eq_true, hoistEarlyDropsExprWith, evalExpr, hs]; exact hEval⟩
       | trap _ | outOfSteps | internalError _ =>
         simp only [hs] at hEval
-        cases transform <;> exact ⟨1, by simp only [↓reduceIte, Bool.false_eq_true, hoistEarlyDropsExpr, evalExpr, hs]; exact hEval⟩
+        cases transform <;> exact ⟨1, by simp only [↓reduceIte, Bool.false_eq_true, hoistEarlyDropsExprWith, evalExpr, hs]; exact hEval⟩
     | caseInt s brs defBr resTy =>
       simp only [evalExpr] at hEval
       cases hs : evalAtom env s with
@@ -8650,28 +8675,28 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
           cases hf : findIntBranch n brs with
           | some br =>
             simp only [hf] at hEval
-            rcases ih transform br env res hNe hEval with ⟨bBr, hbBr⟩
+            rcases ih transform aEnv noHoist br env res hNe hEval with ⟨bBr, hbBr⟩
             cases transform with
             | false =>
               exact ⟨bBr + 1, by simpa [evalExpr, hs, hf] using hbBr⟩
             | true =>
               exact ⟨bBr + 1, by
-                simpa [hoistEarlyDropsExpr, evalExpr, hs, findIntBranch_hoistEarlyDropsBranches, hf] using hbBr⟩
+                simpa [hoistEarlyDropsExprWith, evalExpr, hs, findIntBranch_hoistEarlyDropsBranchesWith, hf] using hbBr⟩
           | none =>
             simp only [hf] at hEval
-            rcases ih transform defBr env res hNe hEval with ⟨bD, hbD⟩
+            rcases ih transform aEnv noHoist defBr env res hNe hEval with ⟨bD, hbD⟩
             cases transform with
             | false =>
               exact ⟨bD + 1, by simpa [evalExpr, hs, hf] using hbD⟩
             | true =>
               exact ⟨bD + 1, by
-                simpa [hoistEarlyDropsExpr, evalExpr, hs, findIntBranch_hoistEarlyDropsBranches, hf] using hbD⟩
+                simpa [hoistEarlyDropsExprWith, evalExpr, hs, findIntBranch_hoistEarlyDropsBranchesWith, hf] using hbD⟩
         | _ =>
           simp only [hs] at hEval
-          cases transform <;> exact ⟨1, by simp only [↓reduceIte, Bool.false_eq_true, hoistEarlyDropsExpr, evalExpr, hs]; exact hEval⟩
+          cases transform <;> exact ⟨1, by simp only [↓reduceIte, Bool.false_eq_true, hoistEarlyDropsExprWith, evalExpr, hs]; exact hEval⟩
       | trap _ | outOfSteps | internalError _ =>
         simp only [hs] at hEval
-        cases transform <;> exact ⟨1, by simp only [↓reduceIte, Bool.false_eq_true, hoistEarlyDropsExpr, evalExpr, hs]; exact hEval⟩
+        cases transform <;> exact ⟨1, by simp only [↓reduceIte, Bool.false_eq_true, hoistEarlyDropsExprWith, evalExpr, hs]; exact hEval⟩
     | letVal name ty rhs body =>
       simp only [evalExpr] at hEval
       cases transform with
@@ -8681,18 +8706,18 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
         | outOfSteps => simp [hR] at hEval; exact absurd hEval.symm hNe
         | trap m =>
           simp only [hR] at hEval; subst hEval
-          rcases ih false rhs env (.trap m) (by simp) hR with ⟨bR', hR'⟩
+          rcases ih false aEnv noHoist rhs env (.trap m) (by simp) hR with ⟨bR', hR'⟩
           simp only [Bool.false_eq_true, ↓reduceIte] at hR'
           exact ⟨bR' + 1, by simp [evalExpr, hR']⟩
         | internalError m =>
           simp only [hR] at hEval; subst hEval
-          rcases ih false rhs env (.internalError m) (by simp) hR with ⟨bR', hR'⟩
+          rcases ih false aEnv noHoist rhs env (.internalError m) (by simp) hR with ⟨bR', hR'⟩
           simp only [Bool.false_eq_true, ↓reduceIte] at hR'
           exact ⟨bR' + 1, by simp [evalExpr, hR']⟩
         | ok vr =>
           simp only [hR] at hEval
-          rcases ih false rhs env (.ok vr) (by simp) hR with ⟨bR', hR'⟩
-          rcases ih false body ((name, vr) :: env) res hNe hEval with ⟨bB', hB'⟩
+          rcases ih false aEnv noHoist rhs env (.ok vr) (by simp) hR with ⟨bR', hR'⟩
+          rcases ih false aEnv noHoist body ((name, vr) :: env) res hNe hEval with ⟨bB', hB'⟩
           simp only [Bool.false_eq_true, ↓reduceIte] at hR' hB'
           refine ⟨max bR' bB' + 1, ?_⟩
           simp only [evalExpr]
@@ -8700,47 +8725,50 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
           exact evalExpr_budget_monotone (Nat.le_max_right bR' bB') hNe hB'
       | true =>
         simp only [↓reduceIte]
+        let rhs' := hoistEarlyDropsExprWith prog aEnv noHoist rhs
+        let noHoistBody := if exprHasBorrowSink prog rhs' then exprOrigins aEnv rhs' ++ noHoist else noHoist
+        let envBody := if tyMayCarryBorrow prog ty then (name, exprOrigins aEnv rhs') :: aEnv.filter (fun p => p.1 != name) else aEnv
         cases hR : evalExpr b' prog env rhs with
         | outOfSteps => simp [hR] at hEval; exact absurd hEval.symm hNe
         | trap m =>
           simp only [hR] at hEval; subst hEval
-          rcases ih true rhs env (.trap m) (by simp) hR with ⟨bR', hR'⟩
+          rcases ih true aEnv noHoist rhs env (.trap m) (by simp) hR with ⟨bR', hR'⟩
           simp only [↓reduceIte] at hR'
-          simp only [hoistEarlyDropsExpr]
-          cases hExt : extractDropTail name ty (hoistEarlyDropsExpr prog body) with
+          simp only [hoistEarlyDropsExprWith]
+          cases hExt : extractDropTail name ty (hoistEarlyDropsExprWith prog envBody noHoistBody body) with
           | none => exact ⟨bR' + 1, by simp [evalExpr, hR']⟩
           | some drops =>
             dsimp only
             split
             · exact ⟨bR' + 1, by simp [evalExpr, hR']⟩
-            · rcases evalExpr_hoistDropList_preserves prog (hoistEarlyDropsProgram prog) drops
-                (hoistEarlyDropsExpr prog rhs) bR' env (.trap m) (by simp) hR' with ⟨bH, hH⟩
+            · rcases evalExpr_hoistDropList_preserves prog (hoistEarlyDropsProgram prog) aEnv noHoist drops
+                (hoistEarlyDropsExprWith prog aEnv noHoist rhs) bR' env (.trap m) (by simp) hR' with ⟨bH, hH⟩
               split
               · exact ⟨bH, hH⟩
               · exact ⟨bH + 1, by simp [evalExpr, hH]⟩
         | internalError m =>
           simp only [hR] at hEval; subst hEval
-          rcases ih true rhs env (.internalError m) (by simp) hR with ⟨bR', hR'⟩
+          rcases ih true aEnv noHoist rhs env (.internalError m) (by simp) hR with ⟨bR', hR'⟩
           simp only [↓reduceIte] at hR'
-          simp only [hoistEarlyDropsExpr]
-          cases hExt : extractDropTail name ty (hoistEarlyDropsExpr prog body) with
+          simp only [hoistEarlyDropsExprWith]
+          cases hExt : extractDropTail name ty (hoistEarlyDropsExprWith prog envBody noHoistBody body) with
           | none => exact ⟨bR' + 1, by simp [evalExpr, hR']⟩
           | some drops =>
             dsimp only
             split
             · exact ⟨bR' + 1, by simp [evalExpr, hR']⟩
-            · rcases evalExpr_hoistDropList_preserves prog (hoistEarlyDropsProgram prog) drops
-                (hoistEarlyDropsExpr prog rhs) bR' env (.internalError m) (by simp) hR' with ⟨bH, hH⟩
+            · rcases evalExpr_hoistDropList_preserves prog (hoistEarlyDropsProgram prog) aEnv noHoist drops
+                (hoistEarlyDropsExprWith prog aEnv noHoist rhs) bR' env (.internalError m) (by simp) hR' with ⟨bH, hH⟩
               split
               · exact ⟨bH, hH⟩
               · exact ⟨bH + 1, by simp [evalExpr, hH]⟩
         | ok vr =>
           simp only [hR] at hEval
-          rcases ih true rhs env (.ok vr) (by simp) hR with ⟨bR', hR'⟩
-          rcases ih true body ((name, vr) :: env) res hNe hEval with ⟨bB', hB'⟩
+          rcases ih true aEnv noHoist rhs env (.ok vr) (by simp) hR with ⟨bR', hR'⟩
+          rcases ih true envBody noHoistBody body ((name, vr) :: env) res hNe hEval with ⟨bB', hB'⟩
           simp only [↓reduceIte] at hR' hB'
-          simp only [hoistEarlyDropsExpr]
-          cases hExt : extractDropTail name ty (hoistEarlyDropsExpr prog body) with
+          simp only [hoistEarlyDropsExprWith]
+          cases hExt : extractDropTail name ty (hoistEarlyDropsExprWith prog envBody noHoistBody body) with
           | none =>
             refine ⟨max bR' bB' + 1, ?_⟩
             simp only [evalExpr]
@@ -8749,7 +8777,7 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
           | some drops =>
             have hResEq : res = .ok vr :=
               evalExpr_extractDropTail_eq (hoistEarlyDropsProgram prog) name ty
-                (hoistEarlyDropsExpr prog body) drops hExt bB' ((name, vr) :: env) vr res
+                (hoistEarlyDropsExprWith prog envBody noHoistBody body) drops hExt bB' ((name, vr) :: env) vr res
                 (by simp [lookupVal]) hNe hB'
             subst hResEq
             dsimp only
@@ -8758,14 +8786,14 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
               simp only [evalExpr]
               rw [evalExpr_budget_monotone (Nat.le_max_left bR' bB') (by simp) hR']
               exact evalExpr_budget_monotone (Nat.le_max_right bR' bB') (by simp) hB'
-            · rcases evalExpr_hoistDropList_preserves prog (hoistEarlyDropsProgram prog) drops
-                (hoistEarlyDropsExpr prog rhs) bR' env (.ok vr) (by simp) hR' with ⟨bH, hH⟩
+            · rcases evalExpr_hoistDropList_preserves prog (hoistEarlyDropsProgram prog) aEnv noHoist drops
+                rhs' bR' env (.ok vr) (by simp) hR' with ⟨bH, hH⟩
               split
               · exact ⟨bH, hH⟩
               · have hNeAll := extractDropTail_drpNames_ne name ty _ drops hExt
-                have hNeRem : ∀ tr ∈ (hoistDropList prog (hoistEarlyDropsExpr prog rhs) drops).2, tr.1 ≠ name :=
-                  fun tr htr => hNeAll tr (hoistDropList_rem_sub prog _ drops tr htr)
-                let remDrops := (hoistDropList prog (hoistEarlyDropsExpr prog rhs) drops).2
+                have hNeRem : ∀ tr ∈ (hoistDropList prog aEnv noHoist rhs' drops).2, tr.1 ≠ name :=
+                  fun tr htr => hNeAll tr (hoistDropList_rem_sub prog aEnv noHoist _ drops tr htr)
+                let remDrops := (hoistDropList prog aEnv noHoist rhs' drops).2
                 have hTail := evalExpr_rebuildDropTail (hoistEarlyDropsProgram prog) name ty remDrops hNeRem
                   ((name, vr) :: env) vr (by simp [lookupVal])
                 refine ⟨max bH (remDrops.length + 2) + 1, ?_⟩
@@ -8780,7 +8808,7 @@ theorem hoistEarlyDropsProgram_preserves_eval (prog : CoreProgram) (budget : Nat
     (e : CoreExpr) (env : ValEnv) (res : EvalResult)
     (hNe : res ≠ .outOfSteps) (hEval : evalExpr budget prog env e = res) :
     ∃ b', evalExpr b' (hoistEarlyDropsProgram prog) env (hoistEarlyDropsExpr prog e) = res :=
-  hoistEarlyDropsProgram_preserves_eval_aux prog budget true e env res hNe hEval
+  hoistEarlyDropsProgram_preserves_eval_aux prog budget true [] [] e env res hNe hEval
 
 /-- **Unconditional End-to-End `evalMain` Preservation for `hoistEarlyDropsProgram`:** -/
 theorem hoistEarlyDropsProgram_preserves_evalMain (prog : CoreProgram)
@@ -8805,11 +8833,11 @@ theorem hoistEarlyDropsProgram_preserves_evalMain (prog : CoreProgram)
     · simp only [hEmpty] at hMain ⊢
       cases hGen : mainFn.isCompilerGenerated with
       | true =>
-        rcases hoistEarlyDropsProgram_preserves_eval_aux prog budget false mainFn.body [] res hNe hMain with ⟨b', hb'⟩
+        rcases hoistEarlyDropsProgram_preserves_eval_aux prog budget false [] [] mainFn.body [] res hNe hMain with ⟨b', hb'⟩
         exact ⟨b', by simpa [hoistEarlyDropsFn, hGen] using hb'⟩
       | false =>
-        rcases hoistEarlyDropsProgram_preserves_eval_aux prog budget true mainFn.body [] res hNe hMain with ⟨b', hb'⟩
-        exact ⟨b', by simpa [hoistEarlyDropsFn, hGen] using hb'⟩
+        rcases hoistEarlyDropsProgram_preserves_eval_aux prog budget true [] [] mainFn.body [] res hNe hMain with ⟨b', hb'⟩
+        exact ⟨b', by simpa [hoistEarlyDropsFn, hoistEarlyDropsExpr, hGen] using hb'⟩
 
 /-- **End-to-End Composed Drop Pipeline Theorem (`compileModulesToCore` Stage 5):**
     Directly connects `insertProgramDropsChecked rawProg = .ok p` followed by
@@ -8857,65 +8885,8 @@ theorem hoistEarlyDrops_restores_tail_call_witness :
         (.letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
           (.letVal "k" .int (.callDirect "len" [.var "r" (.borrow .string)] .int)
             (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string)
-              (.callDirect "loop" [.var "k" .int] .int)))) := by
-  intro prog loopFn afterInsert afterHoist
-  have hIns : afterInsert =
-      { name := "loop", params := [("n", .int)], retTy := .int
-      , body :=
-          .letVal "s" .string (.stringLit "iter")
-            (.letVal "_ret_0" .int
-              (.letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
-                (.letVal "k" .int (.callDirect "len" [.var "r" (.borrow .string)] .int)
-                  (.callDirect "loop" [.var "k" .int] .int)))
-              (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string)
-                (.atom (.var "_ret_0" .int)))) } := rfl
-  constructor
-  · rw [hIns]
-  · change (hoistEarlyDropsFn prog afterInsert).body = _
-    rw [hIns]
-    let inner : CoreExpr :=
-      .letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
-        (.letVal "k" .int (.callDirect "len" [.var "r" (.borrow .string)] .int)
-          (.callDirect "loop" [.var "k" .int] .int))
-    let expectedInner : CoreExpr :=
-      .letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
-        (.letVal "k" .int (.callDirect "len" [.var "r" (.borrow .string)] .int)
-          (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string)
-            (.callDirect "loop" [.var "k" .int] .int)))
-    have hCB1 : tyMayCarryBorrow prog (.borrow .string) = true := rfl
-    have hCB2 : tyMayCarryBorrow prog .int = false := rfl
-    have hCh1 : tyMayContainChannelOrFn prog (.borrow .string) = false := rfl
-    have hInner : hoistEarlyDropsExpr prog inner = inner := by
-      simp [inner, hoistEarlyDropsExpr, extractDropTail]
-    have hTail : hoistEarlyDropsExpr prog
-        (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int))) =
-        .letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int)) := by
-      simp [hoistEarlyDropsExpr, extractDropTail]
-    have hCan : canDropEarly prog "s" ["s"] inner = true := by
-      simp [inner, canDropEarly, exprDiverges, exprUsesAny, atomUsesAny, exprHasBorrowSink,
-            Atom.ty, hCB1, hCB2, hCh1]
-    have hPush : pushSingleDrop prog "_drp_1" "s" .string ["s"] inner = some expectedInner := by
-      simp [inner, expectedInner, pushSingleDrop, exprDiverges, exprUsesAny, atomUsesAny,
-            exprHasBorrowSink, Atom.ty, hCB1, hCB2, hCh1]
-    have hLr : s!"{"_drp_1"}_r" = "_drp_1_r" := rfl
-    have hTy : inner.ty = .int := rfl
-    have hList : hoistDropList prog inner [("_drp_1", "s", .string)] = (expectedInner, []) := by
-      simp [hoistDropList, inner, hCan, hPush, hLr, exprUsesAny, atomUsesAny]
-    change hoistEarlyDropsExpr prog
-        (.letVal "s" .string (.stringLit "iter")
-          (.letVal "_ret_0" .int inner
-            (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int))))) =
-      .letVal "s" .string (.stringLit "iter") expectedInner
-    rw [hoistEarlyDropsExpr]
-    dsimp only
-    have hMid : hoistEarlyDropsExpr prog
-        (.letVal "_ret_0" .int inner
-          (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int)))) =
-        expectedInner := by
-      rw [hoistEarlyDropsExpr]
-      simp [hInner, hTail, extractDropTail, isDrpPrefix, hList, hTy, bne, BEq.beq, Ty.beq]
-    rw [hMid]
-    simp [hoistEarlyDropsExpr, extractDropTail, expectedInner]
+              (.callDirect "loop" [.var "k" .int] .int)))) :=
+  ⟨rfl, rfl⟩
 
 /-- **Negative Safety Witness 1 (Live Borrow Across Call — Zero UAF):**
     When a call directly consumes a borrow `&s`, `hoistEarlyDropsFn` MUST keep `dropVal s`
@@ -8932,22 +8903,8 @@ theorem hoistEarlyDrops_preserves_live_borrow_across_call_witness :
               (.callDirect "useRef" [.var "r" (.borrow .string)] .int)) }
     let afterInsert := insertFnDrops prog fn
     let afterHoist := hoistEarlyDropsFn prog afterInsert
-    afterHoist.body = afterInsert.body := by
-  intro prog fn afterInsert afterHoist
-  have hIns : afterInsert =
-      { name := "useAfter", params := [], retTy := .int
-      , body :=
-          .letVal "s" .string (.stringLit "alive")
-            (.letVal "_ret_0" .int
-              (.letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
-                (.callDirect "useRef" [.var "r" (.borrow .string)] .int))
-              (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string)
-                (.atom (.var "_ret_0" .int)))) } := rfl
-  change (hoistEarlyDropsFn prog afterInsert).body = afterInsert.body
-  rw [hIns]
-  simp [hoistEarlyDropsFn, hoistEarlyDropsExpr, extractDropTail, isDrpPrefix, hoistDropList,
-        exprUsesAny, atomUsesAny, canDropEarly, exprDiverges, exprHasBorrowSink,
-        tyMayCarryBorrow, tyMayCarryBorrow.go, rebuildDropTail, CoreExpr.ty, BEq.beq, Ty.beq]
+    afterHoist.body = afterInsert.body :=
+  rfl
 
 /-- **Negative Safety Witness 2 (Diverging Trap Branch — Zero Double-Free):**
     When a diverging `caseBool` branch moves `s` into `consume(s)` and then executes `.trap`,
@@ -8981,76 +8938,8 @@ theorem hoistEarlyDrops_skips_diverging_trap_branch_witness :
             (.letVal "k" .int (.callDirect "len" [.var "r" (.borrow .string)] .int)
               (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string)
                 (.callDirect "branchLoop" [.boolLit false] .int))))
-          .int) := by
-  intro prog fn afterHoist
-  let brT : CoreExpr :=
-    .letVal "_u" .unit (.callDirect "consume" [.var "s" .string] .unit)
-      (.letVal "_y" .int (.callDirect "other" [] .int) (.trap .divByZero .int))
-  let brF : CoreExpr :=
-    .letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
-      (.letVal "k" .int (.callDirect "len" [.var "r" (.borrow .string)] .int)
-        (.callDirect "branchLoop" [.boolLit false] .int))
-  let brFExpected : CoreExpr :=
-    .letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
-      (.letVal "k" .int (.callDirect "len" [.var "r" (.borrow .string)] .int)
-        (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string)
-          (.callDirect "branchLoop" [.boolLit false] .int)))
-  let inner : CoreExpr := .caseBool (.var "cond" .bool) brT brF .int
-  let expectedInner : CoreExpr := .caseBool (.var "cond" .bool) brT brFExpected .int
-  have hIns : insertFnDrops prog fn =
-      { name := "branchLoop", params := [("cond", .bool)], retTy := .int
-      , body := .letVal "s" .string (.stringLit "once")
-          (.letVal "_ret_0" .int inner
-            (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string)
-              (.atom (.var "_ret_0" .int)))) } := rfl
-  have hCB1 : tyMayCarryBorrow prog (.borrow .string) = true := rfl
-  have hCB2 : tyMayCarryBorrow prog .int = false := rfl
-  have hCh1 : tyMayContainChannelOrFn prog (.borrow .string) = false := rfl
-  have hInner : hoistEarlyDropsExpr prog inner = inner := by
-    simp [inner, brT, brF, hoistEarlyDropsExpr, extractDropTail]
-  have hTail : hoistEarlyDropsExpr prog
-      (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int))) =
-      .letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int)) := by
-    simp [hoistEarlyDropsExpr, extractDropTail]
-  have hDivT : exprDiverges brT = true := by simp [brT, exprDiverges]
-  have hDivF : exprDiverges brF = false := by simp [brF, exprDiverges]
-  have hCan : canDropEarly prog "s" ["s"] inner = true := by
-    simp [inner, brT, brF, canDropEarly, exprDiverges, exprUsesAny, atomUsesAny,
-          exprHasBorrowSink, Atom.ty, hCB1, hCB2, hCh1]
-  have hPushT : pushSingleDrop prog "_drp_1" "s" .string ["s"] brT = some brT := by
-    unfold pushSingleDrop
-    rw [hDivT]; rfl
-  have hPushF : pushSingleDrop prog "_drp_1" "s" .string ["s"] brF = some brFExpected := by
-    simp [brF, brFExpected, pushSingleDrop, exprDiverges, exprUsesAny, atomUsesAny,
-          exprHasBorrowSink, Atom.ty, hCB1, hCB2, hCh1]
-  have hUseT : exprUsesAny ["s"] brT = true := by
-    simp [brT, exprUsesAny, atomUsesAny]
-  have hPush : pushSingleDrop prog "_drp_1" "s" .string ["s"] inner = some expectedInner := by
-    rw [pushSingleDrop]
-    simp [expectedInner, exprDiverges, hDivT, hDivF, hUseT, atomUsesAny,
-          bind, Option.bind, hPushT, hPushF]
-  have hLr : s!"{"_drp_1"}_r" = "_drp_1_r" := rfl
-  have hTy : inner.ty = .int := rfl
-  have hList : hoistDropList prog inner [("_drp_1", "s", .string)] = (expectedInner, []) := by
-    simp [hoistDropList, inner, brT, brF, hCan, hPush, hLr, exprUsesAny, atomUsesAny]
-  change (hoistEarlyDropsFn prog (insertFnDrops prog fn)).body =
-    .letVal "s" .string (.stringLit "once") expectedInner
-  rw [hIns]
-  change hoistEarlyDropsExpr prog
-      (.letVal "s" .string (.stringLit "once")
-        (.letVal "_ret_0" .int inner
-          (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int))))) =
-    .letVal "s" .string (.stringLit "once") expectedInner
-  rw [hoistEarlyDropsExpr]
-  dsimp only
-  have hMid : hoistEarlyDropsExpr prog
-      (.letVal "_ret_0" .int inner
-        (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int)))) =
-      expectedInner := by
-    rw [hoistEarlyDropsExpr]
-    simp [hInner, hTail, extractDropTail, isDrpPrefix, hList, hTy, bne, BEq.beq, Ty.beq]
-  rw [hMid]
-  simp [hoistEarlyDropsExpr, extractDropTail, expectedInner]
+          .int) :=
+  rfl
 
 /-- **Negative Safety Witness 3 (Invariant Channel Borrow Sink — Zero UAF):**
     When a borrow `&s` is sent into a `Reply (&String)` channel handle via a call returning `.unit`,
@@ -9071,40 +8960,8 @@ theorem hoistEarlyDrops_blocks_channel_borrow_sink_witness :
                 (.callDirect "useAwaiter" [.var "aw" (.awaiter (.borrow .string))] .int))) }
     let afterInsert := insertFnDrops prog fn
     let afterHoist := hoistEarlyDropsFn prog afterInsert
-    afterHoist.body = afterInsert.body := by
-  intro prog fn afterInsert afterHoist
-  let inner : CoreExpr :=
-    .letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
-      (.letVal "_u" .unit (.callDirect "Oneshot.send" [.var "rep" (.reply (.borrow .string)), .var "r" (.borrow .string)] .unit)
-        (.callDirect "useAwaiter" [.var "aw" (.awaiter (.borrow .string))] .int))
-  let tail : CoreExpr :=
-    .letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int))
-  have hIns : afterInsert =
-      { name := "sendAndRecv"
-      , params := [("rep", .reply (.borrow .string)), ("aw", .awaiter (.borrow .string))]
-      , retTy := .int
-      , body := .letVal "s" .string (.stringLit "chan") (.letVal "_ret_0" .int inner tail) } := rfl
-  have hCB : tyMayCarryBorrow prog (.borrow .string) = true := rfl
-  have hSink : tyMayContainChannelOrFn prog (.reply (.borrow .string)) = true := rfl
-  have hInner : hoistEarlyDropsExpr prog inner = inner := by
-    simp [inner, hoistEarlyDropsExpr, extractDropTail]
-  have hTail : hoistEarlyDropsExpr prog tail = tail := by
-    simp [tail, hoistEarlyDropsExpr, extractDropTail]
-  have hCan : canDropEarly prog "s" ["s"] inner = false := by
-    simp [inner, canDropEarly, exprDiverges, exprUsesAny, atomUsesAny, exprHasBorrowSink, Atom.ty, hCB, hSink]
-  have hList : hoistDropList prog inner [("_drp_1", "s", .string)] = (inner, [("_drp_1", "s", .string)]) := by
-    simp [hoistDropList, inner, hCan, exprUsesAny, atomUsesAny]
-  change (hoistEarlyDropsFn prog afterInsert).body = afterInsert.body
-  rw [hIns]
-  change hoistEarlyDropsExpr prog (.letVal "s" .string (.stringLit "chan") (.letVal "_ret_0" .int inner tail)) =
-    .letVal "s" .string (.stringLit "chan") (.letVal "_ret_0" .int inner tail)
-  rw [hoistEarlyDropsExpr]
-  dsimp only
-  have hMid : hoistEarlyDropsExpr prog (.letVal "_ret_0" .int inner tail) = .letVal "_ret_0" .int inner tail := by
-    rw [hoistEarlyDropsExpr]
-    simp [hInner, hTail, extractDropTail, isDrpPrefix, hList, rebuildDropTail, BEq.beq, Ty.beq, tail]
-  rw [hMid]
-  simp [hoistEarlyDropsExpr, extractDropTail]
+    afterHoist.body = afterInsert.body :=
+  rfl
 
 /-- **Negative Safety Witness 4 (Built-in `.binary .oneshotSend` Borrow Sink — Zero UAF):**
     `Oneshot.send` lowers to `.binary .oneshotSend` (not `.callDirect`), so `exprHasBorrowSink`
@@ -9126,40 +8983,69 @@ theorem hoistEarlyDrops_blocks_binary_oneshot_send_witness :
                   (.unary .stringLength (.var "got" (.borrow .string)) .int)))) }
     let afterInsert := insertFnDrops prog fn
     let afterHoist := hoistEarlyDropsFn prog afterInsert
-    afterHoist.body = afterInsert.body := by
-  intro prog fn afterInsert afterHoist
-  let inner : CoreExpr :=
-    .letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
-      (.letVal "_u" .unit (.binary .oneshotSend (.var "rep" (.reply (.borrow .string))) (.var "r" (.borrow .string)) .unit)
-        (.letVal "got" (.borrow .string) (.unary .oneshotRecv (.var "aw" (.awaiter (.borrow .string))) (.borrow .string))
-          (.unary .stringLength (.var "got" (.borrow .string)) .int)))
-  let tail : CoreExpr :=
-    .letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string) (.atom (.var "_ret_0" .int))
-  have hIns : afterInsert =
-      { name := "sendAndRecvBin"
-      , params := [("rep", .reply (.borrow .string)), ("aw", .awaiter (.borrow .string))]
+    afterHoist.body = afterInsert.body :=
+  rfl
+
+/-- **Negative Safety Witness 5 (Outer Lexical Borrow + NLL Branch Move — Zero UAF):**
+    When `r = &s` is bound OUTSIDE a `caseBool` where `False` moves `s` and `True` uses `r`
+    (`insertDropsExpr` puts `dropVal s` at the exit of `True`), top-down `AliasEnv` tracks
+    `r ↦ ["s"]`, so `hoistEarlyDropsFn` MUST NOT hoist `dropVal s` before `String.length r`
+    (directly witnessing the fix for ASan-reproduced `UAF1`). -/
+theorem hoistEarlyDrops_blocks_outer_lexical_borrow_branch_uaf_witness :
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "OuterBorrowBranchWitness", exports := []
+      , adts := [], records := [], foreigns := [], functions := [], closures := [] }
+    let fn : CoreFn :=
+      { name := "branchOuterBorrow"
+      , params := [("cond", .bool)]
       , retTy := .int
-      , body := .letVal "s" .string (.stringLit "chan") (.letVal "_ret_0" .int inner tail) } := rfl
-  have hCB : tyMayCarryBorrow prog (.borrow .string) = true := rfl
-  have hInner : hoistEarlyDropsExpr prog inner = inner := by
-    simp [inner, hoistEarlyDropsExpr, extractDropTail]
-  have hTail : hoistEarlyDropsExpr prog tail = tail := by
-    simp [tail, hoistEarlyDropsExpr, extractDropTail]
-  have hOp : (CoreBinOp.oneshotSend == CoreBinOp.oneshotSend) = true := rfl
-  have hCan : canDropEarly prog "s" ["s"] inner = false := by
-    simp [inner, canDropEarly, exprDiverges, exprUsesAny, atomUsesAny, exprHasBorrowSink, hCB, hOp]
-  have hList : hoistDropList prog inner [("_drp_1", "s", .string)] = (inner, [("_drp_1", "s", .string)]) := by
-    simp [hoistDropList, inner, hCan, exprUsesAny, atomUsesAny]
-  change (hoistEarlyDropsFn prog afterInsert).body = afterInsert.body
-  rw [hIns]
-  change hoistEarlyDropsExpr prog (.letVal "s" .string (.stringLit "chan") (.letVal "_ret_0" .int inner tail)) =
-    .letVal "s" .string (.stringLit "chan") (.letVal "_ret_0" .int inner tail)
-  rw [hoistEarlyDropsExpr]
-  dsimp only
-  have hMid : hoistEarlyDropsExpr prog (.letVal "_ret_0" .int inner tail) = .letVal "_ret_0" .int inner tail := by
-    rw [hoistEarlyDropsExpr]
-    simp [hInner, hTail, extractDropTail, isDrpPrefix, hList, rebuildDropTail, BEq.beq, Ty.beq, tail]
-  rw [hMid]
-  simp [hoistEarlyDropsExpr, extractDropTail]
+      , body :=
+          .letVal "s" .string (.stringLit "outer")
+            (.letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
+              (.caseBool (.var "cond" .bool)
+                (.letVal "k" .int (.unary .stringLength (.var "r" (.borrow .string)) .int)
+                  (.binary .add (.var "k" .int) (.intLit 1) .int))
+                (.callDirect "consume" [.var "s" .string] .int)
+                .int)) }
+    let afterInsert := insertFnDrops prog fn
+    let afterHoist := hoistEarlyDropsFn prog afterInsert
+    afterHoist.body =
+      .letVal "s" .string (.stringLit "outer")
+        (.letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
+          (.caseBool (.var "cond" .bool)
+            (.letVal "k" .int (.unary .stringLength (.var "r" (.borrow .string)) .int)
+              (.letVal "_drp_1" .unit (.dropVal (.var "s" .string) .string)
+                (.binary .add (.var "k" .int) (.intLit 1) .int)))
+            (.callDirect "consume" [.var "s" .string] .int)
+            .int)) :=
+  rfl
+
+/-- **Negative Safety Witness 6 (Outer `Oneshot.send` Borrow Sink + NLL Branch Move — Zero UAF):**
+    When `Oneshot.send rep (&s)` executes OUTSIDE a `caseBool` where `False` receives and moves `s`
+    and `True` receives `&s` (`insertDropsExpr` puts `dropVal s` at the exit of `True`), top-down
+    `noHoist` marks `"s"` escaped, so `hoistEarlyDropsFn` keeps `dropVal s` strictly AFTER
+    `Oneshot.recv aw` and `String.length got` (directly witnessing the fix for ASan-reproduced `UAF2`). -/
+theorem hoistEarlyDrops_blocks_outer_oneshot_sink_branch_uaf_witness :
+    let prog : CoreProgram :=
+      { layer := .core, moduleName := "OuterOneshotBranchWitness", exports := []
+      , adts := [], records := [], foreigns := [], functions := [], closures := [] }
+    let fn : CoreFn :=
+      { name := "branchOuterOneshot"
+      , params := [("cond", .bool), ("rep", .reply (.borrow .string)), ("aw", .awaiter (.borrow .string))]
+      , retTy := .int
+      , body :=
+          .letVal "s" .string (.stringLit "chan_outer")
+            (.letVal "r" (.borrow .string) (.borrowVal (.var "s" .string) (.borrow .string))
+              (.letVal "_u" .unit (.binary .oneshotSend (.var "rep" (.reply (.borrow .string))) (.var "r" (.borrow .string)) .unit)
+                (.caseBool (.var "cond" .bool)
+                  (.letVal "got" (.borrow .string) (.unary .oneshotRecv (.var "aw" (.awaiter (.borrow .string))) (.borrow .string))
+                    (.unary .stringLength (.var "got" (.borrow .string)) .int))
+                  (.letVal "_g" (.borrow .string) (.unary .oneshotRecv (.var "aw" (.awaiter (.borrow .string))) (.borrow .string))
+                    (.callDirect "consume" [.var "s" .string] .int))
+                  .int))) }
+    let afterInsert := insertFnDrops prog fn
+    let afterHoist := hoistEarlyDropsFn prog afterInsert
+    afterHoist.body = afterInsert.body :=
+  rfl
 
 end Xylem.Core

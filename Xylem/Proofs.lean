@@ -12,6 +12,7 @@ import Xylem.Proofs.Core.Ownership
 import Xylem.Proofs.Core.Eval
 import Xylem.Proofs.Core.Lower
 import Xylem.Proofs.Core.DropReuse
+import Xylem.Proofs.Core.HoistDropsHeapSafety
 import Xylem.Proofs.Core.HolKernel
 import Xylem.Proofs.Core.HolExport
 import Xylem.Proofs.Core.Isar

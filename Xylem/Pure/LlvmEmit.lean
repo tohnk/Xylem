@@ -4814,11 +4814,17 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     .ok (phiR, emitLine s!"  {phiR} = phi {mbLlvm} [ {jVal}, %{justEnd} ], [ {nVal}, %{nothEnd} ]" st)
   | _, _ => .error "arity/type mismatch in Core IR primCall LLVM emission"
 
-private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap : VarMap)
-    (isTail : Bool) (expr : CoreExpr) (st : EmitState) : Except String (String × EmitState) :=
-  match fuel with
-  | 0 => .error "LLVM emission recursion depth limit exceeded"
-  | fuel' + 1 =>
+private structure TailCtx where
+  retLlvm : String
+  callerParamLlvmTys : List String
+
+private def finishLeaf (tailCtx? : Option TailCtx) (val : String) (st : EmitState) : String × EmitState :=
+  match tailCtx? with
+  | none => (val, st)
+  | some tc => ("", emitLine s!"  ret {tc.retLlvm} {val}" st)
+
+private def emitLeafExpr (prog : CoreProgram) (strTbl : StrTable) (vmap : VarMap)
+    (expr : CoreExpr) (st : EmitState) : Except String (String × EmitState) :=
     match expr with
     | .atom a => do
       let s <- renderAtom vmap a
@@ -4834,16 +4840,6 @@ private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap
       let lStr <- renderAtom vmap lhs
       let rStr <- renderAtom vmap rhs
       emitBinOp prog op lStr rStr lhs.ty rhs.ty resTy st
-    | .callDirect fnName args retTy => do
-      let retLlvm <- llvmTyChecked prog retTy
-      let argStrs <- args.mapM fun a => do
-        let aty <- llvmTyChecked prog a.ty
-        let av <- renderAtom vmap a
-        .ok s!"{aty} {av}"
-      let (r, st) := freshReg "call" st
-      let tailPrefix := if isTail then "tail " else ""
-      let callLine := s!"  {r} = {tailPrefix}call {retLlvm} {llvmFnName fnName}({String.intercalate ", " argStrs})"
-      .ok (r, emitLine callLine st)
     | .callForeign cSymbol args retTy => do
       let _ <- llvmTyChecked prog retTy
       let isZeroArgUnit :=
@@ -4957,22 +4953,6 @@ private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap
       let st3 := emitStoreField cloStructTy cloMem 0 "ptr" (llvmVtabName cloFnName) st2
       let st4 := emitStoreField cloStructTy cloMem 1 "ptr" envPtr st3
       .ok (cloMem, st4)
-    | .callClosure callee args retTy => do
-      let retLlvm <- llvmTyChecked prog retTy
-      let cloPtr <- renderAtom vmap callee
-      let cloStructTy := "{ ptr, ptr }"
-      let vtabStructTy := "{ ptr, ptr, ptr }"
-      let (vtabPtr, st1) := emitLoadField cloStructTy cloPtr 0 "ptr" st
-      let (envPtr, st2) := emitLoadField cloStructTy cloPtr 1 "ptr" st1
-      let (fnPtr, st3) := emitLoadField vtabStructTy vtabPtr 0 "ptr" st2
-      let renderedArgs <- args.mapM fun a => do
-        let aty <- llvmTyChecked prog a.ty
-        let av <- renderAtom vmap a
-        .ok s!"{aty} {av}"
-      let argStrs := ("ptr " ++ envPtr) :: renderedArgs
-      let (r, st4) := freshReg "icall" st3
-      let callLine := s!"  {r} = call {retLlvm} {fnPtr}({String.intercalate ", " argStrs})"
-      .ok (r, emitLine callLine st4)
     | .makeTuple elems _ => do
       let elemPairs <- elems.mapM fun a => do
         let aty <- llvmTyChecked prog a.ty
@@ -5128,73 +5108,158 @@ private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap
     | .freeShallow _ =>
       -- Stage 5: All tuples, records, and non-recursive ADTs are unboxed inline by value (no outer box to free!).
       .ok ("0", st)
+    | _ => .error "unexpected control-flow or call CoreExpr in emitLeafExpr"
+
+private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap : VarMap)
+    (tailCtx? : Option TailCtx) (expr : CoreExpr) (st : EmitState) : Except String (String × EmitState) :=
+  match fuel with
+  | 0 => .error "LLVM emission recursion depth limit exceeded"
+  | fuel' + 1 =>
+    match expr with
+    | .callDirect fnName args retTy => do
+      let retLlvm <- llvmTyChecked prog retTy
+      let argPairs <- args.mapM fun a => do
+        let aty <- llvmTyChecked prog a.ty
+        let av <- renderAtom vmap a
+        .ok (aty, s!"{aty} {av}")
+      let argLlvmTys := argPairs.map Prod.fst
+      let argStrs := argPairs.map Prod.snd
+      let (r, st) := freshReg "call" st
+      let tailPrefix :=
+        match tailCtx? with
+        | none => ""
+        | some tc =>
+          if retLlvm == tc.retLlvm && argLlvmTys == tc.callerParamLlvmTys then "musttail "
+          else "tail "
+      let callLine := s!"  {r} = {tailPrefix}call {retLlvm} {llvmFnName fnName}({String.intercalate ", " argStrs})"
+      let st1 := emitLine callLine st
+      .ok (finishLeaf tailCtx? r st1)
+    | .callClosure callee args retTy => do
+      let retLlvm <- llvmTyChecked prog retTy
+      let cloPtr <- renderAtom vmap callee
+      let cloStructTy := "{ ptr, ptr }"
+      let vtabStructTy := "{ ptr, ptr, ptr }"
+      let (vtabPtr, st1) := emitLoadField cloStructTy cloPtr 0 "ptr" st
+      let (envPtr, st2) := emitLoadField cloStructTy cloPtr 1 "ptr" st1
+      let (fnPtr, st3) := emitLoadField vtabStructTy vtabPtr 0 "ptr" st2
+      let argPairs <- args.mapM fun a => do
+        let aty <- llvmTyChecked prog a.ty
+        let av <- renderAtom vmap a
+        .ok (aty, s!"{aty} {av}")
+      let argLlvmTys := "ptr" :: argPairs.map Prod.fst
+      let argStrs := ("ptr " ++ envPtr) :: argPairs.map Prod.snd
+      let (r, st4) := freshReg "icall" st3
+      let tailPrefix :=
+        match tailCtx? with
+        | none => ""
+        | some tc =>
+          if retLlvm == tc.retLlvm && argLlvmTys == tc.callerParamLlvmTys then "musttail "
+          else "tail "
+      let callLine := s!"  {r} = {tailPrefix}call {retLlvm} {fnPtr}({String.intercalate ", " argStrs})"
+      let st5 := emitLine callLine st4
+      .ok (finishLeaf tailCtx? r st5)
     | .letVal name _ rhs body => do
-      let (rhsReg, st1) <- emitExpr fuel' prog strTbl vmap false rhs st
-      emitExpr fuel' prog strTbl ((name, rhsReg) :: vmap) isTail body st1
+      let (rhsReg, st1) <- emitExpr fuel' prog strTbl vmap none rhs st
+      emitExpr fuel' prog strTbl ((name, rhsReg) :: vmap) tailCtx? body st1
     | .caseBool scrut onTrue onFalse resTy => do
       let resLlvm <- llvmTyChecked prog resTy
       let scrutStr <- renderAtom vmap scrut
       let (thenLbl, st) := freshLbl "then" st
       let (elseLbl, st) := freshLbl "else" st
-      let (mergeLbl, st) := freshLbl "merge" st
-      let st := emitLine s!"  br i1 {scrutStr}, label %{thenLbl}, label %{elseLbl}" st
-      let st := emitLabel thenLbl st
-      let (thenVal, st) <- emitExpr fuel' prog strTbl vmap false onTrue st
-      let thenEnd := st.currentBlock
-      let st := emitLine s!"  br label %{mergeLbl}" st
-      let st := emitLabel elseLbl st
-      let (elseVal, st) <- emitExpr fuel' prog strTbl vmap false onFalse st
-      let elseEnd := st.currentBlock
-      let st := emitLine s!"  br label %{mergeLbl}" st
-      let st := emitLabel mergeLbl st
-      let (phiReg, st) := freshReg "phi" st
-      let st := emitLine s!"  {phiReg} = phi {resLlvm} [ {thenVal}, %{thenEnd} ], [ {elseVal}, %{elseEnd} ]" st
-      .ok (phiReg, st)
+      match tailCtx? with
+      | some _ =>
+        let st := emitLine s!"  br i1 {scrutStr}, label %{thenLbl}, label %{elseLbl}" st
+        let st := emitLabel thenLbl st
+        let (_, st) <- emitExpr fuel' prog strTbl vmap tailCtx? onTrue st
+        let st := emitLabel elseLbl st
+        let (_, st) <- emitExpr fuel' prog strTbl vmap tailCtx? onFalse st
+        .ok ("", st)
+      | none =>
+        let (mergeLbl, st) := freshLbl "merge" st
+        let st := emitLine s!"  br i1 {scrutStr}, label %{thenLbl}, label %{elseLbl}" st
+        let st := emitLabel thenLbl st
+        let (thenVal, st) <- emitExpr fuel' prog strTbl vmap none onTrue st
+        let thenEnd := st.currentBlock
+        let st := emitLine s!"  br label %{mergeLbl}" st
+        let st := emitLabel elseLbl st
+        let (elseVal, st) <- emitExpr fuel' prog strTbl vmap none onFalse st
+        let elseEnd := st.currentBlock
+        let st := emitLine s!"  br label %{mergeLbl}" st
+        let st := emitLabel mergeLbl st
+        let (phiReg, st) := freshReg "phi" st
+        let st := emitLine s!"  {phiReg} = phi {resLlvm} [ {thenVal}, %{thenEnd} ], [ {elseVal}, %{elseEnd} ]" st
+        .ok (phiReg, st)
     | .caseInt scrut branches defaultBranch resTy => do
       let uniqueBranches := dedupIntBranches branches
       match uniqueBranches with
-      | [] => emitExpr fuel' prog strTbl vmap isTail defaultBranch st
+      | [] => emitExpr fuel' prog strTbl vmap tailCtx? defaultBranch st
       | _ =>
         let resLlvm <- llvmTyChecked prog resTy
         let scrutStr <- renderAtom vmap scrut
         let (defLbl, st0) := freshLbl "sw_def" st
-        let (mergeLbl, st1) := freshLbl "sw_merge" st0
-        let mut st := st1
-        let mut labeledBranches : List (Int × String × CoreExpr) := []
-        for (k, brExpr) in uniqueBranches do
-          let (lbl, st') := freshLbl "sw_arm" st
-          st := st'
-          labeledBranches := labeledBranches ++ [(k, lbl, brExpr)]
-        let casesStr := String.intercalate " "
-          (labeledBranches.map (fun (k, lbl, _) => s!"i64 {k}, label %{lbl}"))
-        st := emitLine s!"  switch i64 {scrutStr}, label %{defLbl} [ {casesStr} ]" st
-        let mut phiEntries : List (String × String) := []
-        for (_, lbl, brExpr) in labeledBranches do
-          st := emitLabel lbl st
-          let (bVal, st') <- emitExpr fuel' prog strTbl vmap false brExpr st
-          let endBlk := st'.currentBlock
+        match tailCtx? with
+        | some _ =>
+          let mut st := st0
+          let mut labeledBranches : List (Int × String × CoreExpr) := []
+          for (k, brExpr) in uniqueBranches do
+            let (lbl, st') := freshLbl "sw_arm" st
+            st := st'
+            labeledBranches := labeledBranches ++ [(k, lbl, brExpr)]
+          let casesStr := String.intercalate " "
+            (labeledBranches.map (fun (k, lbl, _) => s!"i64 {k}, label %{lbl}"))
+          st := emitLine s!"  switch i64 {scrutStr}, label %{defLbl} [ {casesStr} ]" st
+          for (_, lbl, brExpr) in labeledBranches do
+            st := emitLabel lbl st
+            let (_, st') <- emitExpr fuel' prog strTbl vmap tailCtx? brExpr st
+            st := st'
+          st := emitLabel defLbl st
+          let (_, st') <- emitExpr fuel' prog strTbl vmap tailCtx? defaultBranch st
+          .ok ("", st')
+        | none =>
+          let (mergeLbl, st1) := freshLbl "sw_merge" st0
+          let mut st := st1
+          let mut labeledBranches : List (Int × String × CoreExpr) := []
+          for (k, brExpr) in uniqueBranches do
+            let (lbl, st') := freshLbl "sw_arm" st
+            st := st'
+            labeledBranches := labeledBranches ++ [(k, lbl, brExpr)]
+          let casesStr := String.intercalate " "
+            (labeledBranches.map (fun (k, lbl, _) => s!"i64 {k}, label %{lbl}"))
+          st := emitLine s!"  switch i64 {scrutStr}, label %{defLbl} [ {casesStr} ]" st
+          let mut phiEntries : List (String × String) := []
+          for (_, lbl, brExpr) in labeledBranches do
+            st := emitLabel lbl st
+            let (bVal, st') <- emitExpr fuel' prog strTbl vmap none brExpr st
+            let endBlk := st'.currentBlock
+            st := emitLine s!"  br label %{mergeLbl}" st'
+            phiEntries := phiEntries ++ [(bVal, endBlk)]
+          st := emitLabel defLbl st
+          let (defVal, st') <- emitExpr fuel' prog strTbl vmap none defaultBranch st
+          let defEnd := st'.currentBlock
           st := emitLine s!"  br label %{mergeLbl}" st'
-          phiEntries := phiEntries ++ [(bVal, endBlk)]
-        st := emitLabel defLbl st
-        let (defVal, st') <- emitExpr fuel' prog strTbl vmap false defaultBranch st
-        let defEnd := st'.currentBlock
-        st := emitLine s!"  br label %{mergeLbl}" st'
-        phiEntries := phiEntries ++ [(defVal, defEnd)]
-        st := emitLabel mergeLbl st
-        let (phiReg, st') := freshReg "phi" st
-        let phiStr := String.intercalate ", "
-          (phiEntries.map (fun (v, blk) => s!"[ {v}, %{blk} ]"))
-        st := emitLine s!"  {phiReg} = phi {resLlvm} {phiStr}" st'
-        .ok (phiReg, st)
+          phiEntries := phiEntries ++ [(defVal, defEnd)]
+          st := emitLabel mergeLbl st
+          let (phiReg, st') := freshReg "phi" st
+          let phiStr := String.intercalate ", "
+            (phiEntries.map (fun (v, blk) => s!"[ {v}, %{blk} ]"))
+          st := emitLine s!"  {phiReg} = phi {resLlvm} {phiStr}" st'
+          .ok (phiReg, st)
     | .trap reason resTy => do
       let resLlvm <- llvmTyChecked prog resTy
-      let (trapLbl, st1) := freshLbl "trap_unreach" st
-      let (contLbl, st2) := freshLbl "after_trap" st1
-      let st3 := emitLine s!"  br label %{trapLbl}" st2
-      let st4 := emitLabel trapLbl st3
-      let st5 := emitTrapBranch (trapGlobalFor reason) st4
-      let st6 := emitLabel contLbl st5
-      .ok (dummyValFor resLlvm, st6)
+      match tailCtx? with
+      | some _ =>
+        .ok ("", emitTrapBranch (trapGlobalFor reason) st)
+      | none =>
+        let (trapLbl, st1) := freshLbl "trap_unreach" st
+        let (contLbl, st2) := freshLbl "after_trap" st1
+        let st3 := emitLine s!"  br label %{trapLbl}" st2
+        let st4 := emitLabel trapLbl st3
+        let st5 := emitTrapBranch (trapGlobalFor reason) st4
+        let st6 := emitLabel contLbl st5
+        .ok (dummyValFor resLlvm, st6)
+    | other => do
+      let (val, st1) <- emitLeafExpr prog strTbl vmap other st
+      .ok (finishLeaf tailCtx? val st1)
 
 /-! Collect string literals, drop/clone types, and Stage 2/3 trampolines exhaustively across `CoreProgram`. -/
 private structure MetaAcc where
@@ -6115,27 +6180,31 @@ private def emitClosureSupport (prog : CoreProgram) (clo : CoreClosureFn) : Stri
   String.intercalate "\n\n" [dropBlock, cloneBlock, vtabLine]
 
 private def emitFunction (prog : CoreProgram) (strTbl : StrTable) (fn : CoreFn) : Except String String := do
-  let _ <- llvmTyChecked prog fn.retTy
+  let retLlvm <- llvmTyChecked prog fn.retTy
+  let mut callerParamLlvmTys : List String := []
   for (_, t) in fn.params do
-    let _ <- llvmTyChecked prog t
+    let lt <- llvmTyChecked prog t
+    callerParamLlvmTys := callerParamLlvmTys ++ [lt]
   let paramDefs := fn.params.map (fun (n, t) => s!"{llvmParamAttr prog t} {llvmParamName n}")
   let initMap : VarMap := fn.params.map (fun (n, _) => (n, llvmParamName n))
-  let header := s!"define {llvmTy prog fn.retTy} {llvmFnName fn.name}({String.intercalate ", " paramDefs}) \{"
+  let header := s!"define {retLlvm} {llvmFnName fn.name}({String.intercalate ", " paramDefs}) \{"
   let st0 : EmitState := { nextId := 0, currentBlock := "entry", lines := [] }
-  let (retVal, st1) <- emitExpr (llvmExprDepth fn.body + 1) prog strTbl initMap true fn.body st0
-  let st2 := emitLine s!"  ret {llvmTy prog fn.retTy} {retVal}" st1
-  .ok (finishFunctionLines header st2)
+  let tailCtx : TailCtx := { retLlvm := retLlvm, callerParamLlvmTys := callerParamLlvmTys }
+  let (_, st1) <- emitExpr (llvmExprDepth fn.body + 1) prog strTbl initMap (some tailCtx) fn.body st0
+  .ok (finishFunctionLines header st1)
 
 private def emitClosureFunction (prog : CoreProgram) (strTbl : StrTable) (clo : CoreClosureFn) :
     Except String String := do
-  let _ <- llvmTyChecked prog clo.retTy
+  let retLlvm <- llvmTyChecked prog clo.retTy
+  let mut callerParamLlvmTys : List String := ["ptr"]
   for (_, t) in clo.params do
-    let _ <- llvmTyChecked prog t
+    let lt <- llvmTyChecked prog t
+    callerParamLlvmTys := callerParamLlvmTys ++ [lt]
   for (_, t) in clo.captures do
     let _ <- llvmTyChecked prog t
   let paramDefs :=
     "ptr %env_ptr" :: clo.params.map (fun (n, t) => s!"{llvmParamAttr prog t} {llvmParamName n}")
-  let header := s!"define {llvmTy prog clo.retTy} {llvmCloFnName clo.name}({String.intercalate ", " paramDefs}) \{"
+  let header := s!"define {retLlvm} {llvmCloFnName clo.name}({String.intercalate ", " paramDefs}) \{"
   let st0 : EmitState := { nextId := 0, currentBlock := "entry", lines := [] }
   let (capMap, st1) :=
     if clo.captures.isEmpty then
@@ -6153,9 +6222,9 @@ private def emitClosureFunction (prog : CoreProgram) (strTbl : StrTable) (clo : 
           idx := idx + 1
         return (cmap, s)
   let initMap : VarMap := clo.params.map (fun (n, _) => (n, llvmParamName n)) ++ capMap
-  let (retVal, st2) <- emitExpr (llvmExprDepth clo.body + 1) prog strTbl initMap true clo.body st1
-  let st3 := emitLine s!"  ret {llvmTy prog clo.retTy} {retVal}" st2
-  .ok (finishFunctionLines header st3)
+  let tailCtx : TailCtx := { retLlvm := retLlvm, callerParamLlvmTys := callerParamLlvmTys }
+  let (_, st2) <- emitExpr (llvmExprDepth clo.body + 1) prog strTbl initMap (some tailCtx) clo.body st1
+  .ok (finishFunctionLines header st2)
 
 private def emitMainWrapper (mainFn : CoreFn) : Except String String := do
   let bodyLines : List String <-

@@ -9287,6 +9287,30 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
      "      _ = Oneshot.send rep &s\n" ++
      "      r = Oneshot.recv aw\n" ++
      "  in String.length r\n\n" ++
+     "consumeOwned : String -> Int\n" ++
+     "consumeOwned s = String.length &s\n\n" ++
+     "branchOuterBorrow : Bool -> Int\n" ++
+     "branchOuterBorrow cond =\n" ++
+     "  let s = String.append \"hello_\" \"world_uaf_test\"\n" ++
+     "      r = &s\n" ++
+     "  in case cond of\n" ++
+     "    True ->\n" ++
+     "      let k = String.length r\n" ++
+     "      in k + 1\n" ++
+     "    False ->\n" ++
+     "      consumeOwned s\n\n" ++
+     "branchOuterOneshot : Bool -> Int\n" ++
+     "branchOuterOneshot cond =\n" ++
+     "  let (rep, aw) = Oneshot.new ()\n" ++
+     "      s = String.append \"chan_\" \"uaf_test\"\n" ++
+     "      _ = Oneshot.send rep &s\n" ++
+     "  in case cond of\n" ++
+     "    True ->\n" ++
+     "      let got = Oneshot.recv aw\n" ++
+     "      in String.length got\n" ++
+     "    False ->\n" ++
+     "      let _ = Oneshot.recv aw\n" ++
+     "      in consumeOwned s\n\n" ++
      "runTrapBranchTest : Unit -> Bool\n" ++
      "runTrapBranchTest () =\n" ++
      "  let trapped = case Trap.catchPure &1 (\\_ -> TcoCore.branchTrapAfterMove True 1) of\n" ++
@@ -9302,6 +9326,10 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
      "      r3 = borrowAcrossRec 10 &root\n" ++
      "      r4 = oneshotBorrowTest ()\n" ++
      "      r5 = runTrapBranchTest ()\n" ++
+     "      uaf1a = branchOuterBorrow True\n" ++
+     "      uaf1b = branchOuterBorrow False\n" ++
+     "      uaf2a = branchOuterOneshot True\n" ++
+     "      uaf2b = branchOuterOneshot False\n" ++
      "      big5 = Array.replicate 5242880 65u8\n" ++
      "      h5 = Sha256.hashBytesHex &big5\n" ++
      "      (wRep, wAw) = Oneshot.new ()\n" ++
@@ -9317,7 +9345,7 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
      "      ok2 = r2 == 2100007\n" ++
      "      ok3 = r3 == 87\n" ++
      "      ok4 = r4 == 14\n" ++
-     "      ok5 = r5\n" ++
+     "      ok5 = r5 && (uaf1a == 21) && (uaf1b == 20) && (uaf2a == 13) && (uaf2b == 13)\n" ++
      "      ok6 = (h5 == \"dbbe5517996826bd5861ac22b745d21d11219055d89243ca1aea0ad31f552b12\")\n" ++
      "      ok7 = (wr == 4200000) && (h1 == \"5ae9782017a68037004b2bf806c77d324db4d915ed3725d84eb3121b2ad16061\")\n" ++
      "  in case ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 of\n" ++
@@ -9327,8 +9355,8 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
   if tcoEmit.exitCode != 0 then
     throw <| IO.userError s!"FAIL [stage9_tco_emit_ll]: exit={tcoEmit.exitCode}\nstderr: {tcoEmit.stderr}"
   let tcoIr <- IO.FS.readFile tcoLlPath
-  let findFnIr (fnSym : String) : String :=
-    let parts := tcoIr.splitOn "\ndefine "
+  let findFnIr (ir : String) (fnSym : String) : String :=
+    let parts := ir.splitOn "\ndefine "
     match parts.find? (fun p => (((p.splitOn "\n").headD "").splitOn fnSym).length > 1) with
     | some blk => blk
     | none => ""
@@ -9337,36 +9365,36 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
     | [_] => none
     | before :: _ => some before.length
     | [] => none
-  let loopIr := findFnIr "@xy_fn_Main_M_loopWithBorrowedLocals("
-  match idxOf loopIr "@xy_drop_String(", idxOf loopIr "call i64 @xy_fn_Main_M_loopWithBorrowedLocals(" with
+  let loopIr := findFnIr tcoIr "@xy_fn_Main_M_loopWithBorrowedLocals("
+  match idxOf loopIr "@xy_drop_String(", idxOf loopIr "musttail call i64 @xy_fn_Main_M_loopWithBorrowedLocals(" with
   | some dIdx, some cIdx =>
     if !(dIdx < cIdx) then
-      throw <| IO.userError "FAIL [stage9_tco_ir]: expected `@xy_drop_String` strictly BEFORE recursive call in `loopWithBorrowedLocals`"
+      throw <| IO.userError "FAIL [stage9_tco_ir]: expected `@xy_drop_String` strictly BEFORE musttail recursive call in `loopWithBorrowedLocals`"
   | _, _ =>
-    throw <| IO.userError "FAIL [stage9_tco_ir]: missing drop or recursive call in `loopWithBorrowedLocals`"
-  let baseIr := findFnIr "@xy_fn_Main_M_loopBaseUsesBorrow("
-  match idxOf baseIr "@xy_drop_String(", idxOf baseIr "call i64 @xy_fn_Main_M_loopBaseUsesBorrow(" with
+    throw <| IO.userError "FAIL [stage9_tco_ir]: missing drop or musttail recursive call in `loopWithBorrowedLocals`"
+  let baseIr := findFnIr tcoIr "@xy_fn_Main_M_loopBaseUsesBorrow("
+  match idxOf baseIr "@xy_drop_String(", idxOf baseIr "musttail call i64 @xy_fn_Main_M_loopBaseUsesBorrow(" with
   | some dIdx, some cIdx =>
     if !(dIdx < cIdx) then
-      throw <| IO.userError "FAIL [stage9_tco_ir]: expected `@xy_drop_String` strictly BEFORE recursive call in `loopBaseUsesBorrow`"
+      throw <| IO.userError "FAIL [stage9_tco_ir]: expected `@xy_drop_String` strictly BEFORE musttail recursive call in `loopBaseUsesBorrow`"
   | _, _ =>
-    throw <| IO.userError "FAIL [stage9_tco_ir]: missing drop or recursive call in `loopBaseUsesBorrow`"
-  let osIr := findFnIr "@xy_fn_Main_M_oneshotBorrowTest("
+    throw <| IO.userError "FAIL [stage9_tco_ir]: missing drop or musttail recursive call in `loopBaseUsesBorrow`"
+  let osIr := findFnIr tcoIr "@xy_fn_Main_M_oneshotBorrowTest("
   match idxOf osIr "@xylem_oneshot_recv(", idxOf osIr "@xy_drop_String(" with
   | some rIdx, some dIdx =>
     if !(rIdx < dIdx) then
       throw <| IO.userError "FAIL [stage9_tco_ir]: expected `@xylem_oneshot_recv` strictly BEFORE `@xy_drop_String` in `oneshotBorrowTest`"
   | _, _ =>
     throw <| IO.userError "FAIL [stage9_tco_ir]: missing oneshot_recv or drop in `oneshotBorrowTest`"
-  let shaIr := findFnIr "@xy_fn_Std__dSha256_M_blocksLoop("
-  let shaRecNeedle := "call { i32, i32, i32, i32, i32, i32, i32, i32 } @xy_fn_Std__dSha256_M_blocksLoop("
+  let shaIr := findFnIr tcoIr "@xy_fn_Std__dSha256_M_blocksLoop("
+  let shaRecNeedle := "musttail call { i32, i32, i32, i32, i32, i32, i32, i32 } @xy_fn_Std__dSha256_M_blocksLoop("
   match idxOf shaIr shaRecNeedle with
   | some _ =>
     let afterRec := (shaIr.splitOn shaRecNeedle).getD 1 ""
     if (afterRec.splitOn "@xy_drop_").length > 1 then
-      throw <| IO.userError "FAIL [stage9_tco_ir]: unexpected `@xy_drop_` after recursive call in `Sha256.blocksLoop`"
+      throw <| IO.userError "FAIL [stage9_tco_ir]: unexpected `@xy_drop_` after musttail recursive call in `Sha256.blocksLoop`"
   | none =>
-    throw <| IO.userError "FAIL [stage9_tco_ir]: missing recursive call in `Sha256.blocksLoop`"
+    throw <| IO.userError "FAIL [stage9_tco_ir]: missing musttail recursive call in `Sha256.blocksLoop`"
   let tcoBuild <- IO.Process.output { cmd := (repoRoot / xylemBin).toString, args := #["build", "src/Main.xy", "-o", tcoO2Bin.toString], cwd := some tcoProj }
   if tcoBuild.exitCode != 0 then
     throw <| IO.userError s!"FAIL [stage9_tco_build_o2]: exit={tcoBuild.exitCode}\nstderr: {tcoBuild.stderr}"
@@ -9379,6 +9407,239 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
   let tcoAsanRun <- IO.Process.output { cmd := tcoAsanBin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
   if tcoAsanRun.exitCode != 0 || tcoAsanRun.stdout != "tco_sha256_stress_ok\n" then
     throw <| IO.userError s!"FAIL [stage9_tco_run_asan]: exit={tcoAsanRun.exitCode} stdout=`{tcoAsanRun.stdout}` stderr=`{tcoAsanRun.stderr}`"
+  -- 7. Guaranteed `musttail` TCO through `caseBool`/`caseInt` branches for stack-slot runtime loops:
+  --    1,000,000 iterations each for `Channel.send`, `Channel.recv`, `File.write`, `File.readChunk`,
+  --    `Process.readStdout`, `ReqChannel.call`, `ReqChannel.accept` on BOTH main thread AND a
+  --    512 KB `Task.spawn` worker, plus `Console.readLine` 1,000,000 iterations on main thread
+  --    (`Console` is strictly linear / main-thread-only). Verified for literal `musttail call` in IR
+  --    and executed under `-O2`, `-O0`, AND `ASan+UBSan`, all with `XYLEM_CHECK_LEAKS=1`!
+  let ioTcoProj : System.FilePath := "out/stage9_io_tco_1m"
+  IO.FS.createDirAll (ioTcoProj / "src")
+  IO.FS.writeFile (ioTcoProj / "xylem.toml")
+    "[package]\nname = \"stage9_io_tco_1m\"\nentry = \"src/Main.xy\"\n"
+  let mut xBytes : ByteArray := "x".toUTF8
+  for _ in [:20] do
+    xBytes := xBytes ++ xBytes
+  let bytesPath := repoRoot / ioTcoProj / "bytes.bin"
+  IO.FS.writeBinFile bytesPath (xBytes.extract 0 1000000)
+  let mut lineBytes : ByteArray := "a\n".toUTF8
+  for _ in [:20] do
+    lineBytes := lineBytes ++ lineBytes
+  let linesPath := repoRoot / ioTcoProj / "lines.txt"
+  IO.FS.writeBinFile linesPath (lineBytes.extract 0 2000000)
+  let ioSrcPath := ioTcoProj / "src" / "Main.xy"
+  let ioLlPath := repoRoot / "out/stage9_io_tco_1m.ll"
+  let ioO2Bin := repoRoot / "out/stage9_io_tco_1m_o2"
+  let ioO0Bin := repoRoot / "out/stage9_io_tco_1m_o0"
+  let ioAsanBin := repoRoot / "out/stage9_io_tco_1m_asan"
+  IO.FS.writeFile ioSrcPath
+    ("shell module Main exposing (main)\n\n" ++
+     "sendLoop : Sender Int -> Int -> Sender Int\n" ++
+     "sendLoop tx n decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> tx\n" ++
+     "    False ->\n" ++
+     "      let (tx1, ok) = Channel.send tx n\n" ++
+     "      in case ok of\n" ++
+     "        True -> sendLoop tx1 (n - 1)\n" ++
+     "        False -> tx1\n\n" ++
+     "recvLoop : Receiver Int -> Int -> Int -> (Receiver Int, Int)\n" ++
+     "recvLoop rx n acc decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> (rx, acc)\n" ++
+     "    False ->\n" ++
+     "      let (rx1, m) = Channel.recv rx\n" ++
+     "      in case m of\n" ++
+     "        Just v -> recvLoop rx1 (n - 1) (acc + v)\n" ++
+     "        Nothing -> (rx1, acc)\n\n" ++
+     "fileWriteLoop : File -> &String -> Int -> Result IoError File\n" ++
+     "fileWriteLoop f s n decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> Ok f\n" ++
+     "    False ->\n" ++
+     "      let (f1, r) = File.write f s\n" ++
+     "      in case r of\n" ++
+     "        Ok () -> fileWriteLoop f1 s (n - 1)\n" ++
+     "        Err e ->\n" ++
+     "          let _ = File.close f1\n" ++
+     "          in Err e\n\n" ++
+     "fileReadLoop : File -> Int -> Int -> Result IoError (File, Int)\n" ++
+     "fileReadLoop f n acc decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> Ok (f, acc)\n" ++
+     "    False ->\n" ++
+     "      let r = File.readChunk !f 1\n" ++
+     "      in case r of\n" ++
+     "        Ok buf -> fileReadLoop f (n - 1) (acc + Array.length &buf)\n" ++
+     "        Err e ->\n" ++
+     "          let _ = File.close f\n" ++
+     "          in Err e\n\n" ++
+     "consoleReadLoop : Console -> Int -> Int -> (Console, Int)\n" ++
+     "consoleReadLoop c n acc decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> (c, acc)\n" ++
+     "    False ->\n" ++
+     "      let r = Console.readLine !c\n" ++
+     "      in case r of\n" ++
+     "        Ok s -> consoleReadLoop c (n - 1) (acc + String.length &s)\n" ++
+     "        Err _ -> (c, acc)\n\n" ++
+     "procReadLoop : &Child -> &CancelToken -> Int -> Int -> Result IoError Int\n" ++
+     "procReadLoop ch tok n acc decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> Ok acc\n" ++
+     "    False ->\n" ++
+     "      let r = Process.readStdout ch 1 tok 5000\n" ++
+     "      in case r of\n" ++
+     "        Ok buf ->\n" ++
+     "          let k = Array.length &buf\n" ++
+     "          in case k == 0 of\n" ++
+     "            True -> Ok acc\n" ++
+     "            False -> procReadLoop ch tok (n - 1) (acc + k)\n" ++
+     "        Err e -> Err e\n\n" ++
+     "reqCallLoop : ReqSender Int Int -> Int -> Int -> (ReqSender Int Int, Int)\n" ++
+     "reqCallLoop tx n acc decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> (tx, acc)\n" ++
+     "    False ->\n" ++
+     "      let (tx1, m) = ReqChannel.call tx 1\n" ++
+     "      in case m of\n" ++
+     "        Just v -> reqCallLoop tx1 (n - 1) (acc + v)\n" ++
+     "        Nothing -> (tx1, acc)\n\n" ++
+     "reqAcceptLoop : ReqReceiver Int Int -> Int -> ReqReceiver Int Int\n" ++
+     "reqAcceptLoop rx n decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> rx\n" ++
+     "    False ->\n" ++
+     "      let (rx1, m) = ReqChannel.accept rx\n" ++
+     "      in case m of\n" ++
+     "        Just (v, rep) ->\n" ++
+     "          let _ = Oneshot.send rep (v + 1)\n" ++
+     "          in reqAcceptLoop rx1 (n - 1)\n" ++
+     "        Nothing -> rx1\n\n" ++
+     "runFileBench : Int -> Result IoError Int\n" ++
+     "runFileBench n =\n" ++
+     "  let wPath = \"/dev/null\"\n" ++
+     "      fw = try File.openWrite &wPath\n" ++
+     "      msg = \"x\"\n" ++
+     "      fw2 = try fileWriteLoop fw &msg n\n" ++
+     "      () = try File.close fw2\n" ++
+     "      rPath = \"/dev/zero\"\n" ++
+     "      fr = try File.openRead &rPath\n" ++
+     "      (fr2, total) = try fileReadLoop fr n 0\n" ++
+     "      () = try File.close fr2\n" ++
+     "  in Ok total\n\n" ++
+     "runProcBench : Int -> Result IoError Int\n" ++
+     "runProcBench n =\n" ++
+     "  let (trig, tok) = Cancel.new ()\n" ++
+     "      defer Cancel.closeTrigger trig\n" ++
+     "      defer Cancel.closeToken tok\n" ++
+     s!"      ch = try Process.spawn &\"cat\" &[\"{bytesPath.toString}\"] &\"\" &[]\n" ++
+     "      defer Process.close ch\n" ++
+     "      tot = try procReadLoop &ch &tok n 0\n" ++
+     "      _ = Process.kill &ch\n" ++
+     "      _ = Process.waitCancel &ch &tok 2000\n" ++
+     "  in Ok tot\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let n = 1000000\n" ++
+     "      (tx1, rx1) = Channel.new ()\n" ++
+     "      (r1Rep, r1Aw) = Oneshot.new ()\n" ++
+     "      _ = Task.scopeWith (tx1, rx1, r1Rep) (\\sc (txA, rxA, repA) ->\n" ++
+     "        let sc1 = Task.spawn sc (rxA, repA) (\\(rxW, repW) ->\n" ++
+     "              let (rxW2, sumW) = recvLoop rxW n 0\n" ++
+     "                  _ = Channel.closeReceiver rxW2\n" ++
+     "              in Oneshot.send repW sumW)\n" ++
+     "            txA2 = sendLoop txA n\n" ++
+     "            _ = Channel.closeSender txA2\n" ++
+     "        in (sc1, ()))\n" ++
+     "      sumChan1 = Oneshot.recv r1Aw\n" ++
+     "      (tx2, rx2) = Channel.new ()\n" ++
+     "      sumChan2 = Task.scopeWith (tx2, rx2) (\\sc (txB, rxB) ->\n" ++
+     "        let sc1 = Task.spawn sc txB (\\txW ->\n" ++
+     "              let txW2 = sendLoop txW n\n" ++
+     "              in Channel.closeSender txW2)\n" ++
+     "            (rxB2, sumM) = recvLoop rxB n 0\n" ++
+     "            _ = Channel.closeReceiver rxB2\n" ++
+     "        in (sc1, sumM))\n" ++
+     "      fMain = case runFileBench n of\n" ++
+     "        Ok v -> v\n" ++
+     "        Err _ -> -1\n" ++
+     "      (fRep, fAw) = Oneshot.new ()\n" ++
+     "      _ = Task.scopeWith fRep (\\sc rep0 ->\n" ++
+     "        let sc1 = Task.spawn sc rep0 (\\rep ->\n" ++
+     "              let fv = case runFileBench n of\n" ++
+     "                    Ok v -> v\n" ++
+     "                    Err _ -> -1\n" ++
+     "              in Oneshot.send rep fv)\n" ++
+     "        in (sc1, ()))\n" ++
+     "      fWork = Oneshot.recv fAw\n" ++
+     "      (c1, crMain) = consoleReadLoop c n 0\n" ++
+     "      pMain = case runProcBench n of\n" ++
+     "        Ok v -> v\n" ++
+     "        Err _ -> -1\n" ++
+     "      (pRep, pAw) = Oneshot.new ()\n" ++
+     "      _ = Task.scopeWith pRep (\\sc rep0 ->\n" ++
+     "        let sc1 = Task.spawn sc rep0 (\\rep ->\n" ++
+     "              let pv = case runProcBench n of\n" ++
+     "                    Ok v -> v\n" ++
+     "                    Err _ -> -1\n" ++
+     "              in Oneshot.send rep pv)\n" ++
+     "        in (sc1, ()))\n" ++
+     "      pWork = Oneshot.recv pAw\n" ++
+     "      (qtx1, qrx1) = ReqChannel.new ()\n" ++
+     "      reqSum1 = Task.scopeWith (qtx1, qrx1) (\\sc (txA, rxA) ->\n" ++
+     "        let sc1 = Task.spawn sc rxA (\\rxW ->\n" ++
+     "              let rxW2 = reqAcceptLoop rxW n\n" ++
+     "              in ReqChannel.closeReceiver rxW2)\n" ++
+     "            (txA2, s1) = reqCallLoop txA n 0\n" ++
+     "            _ = ReqChannel.closeSender txA2\n" ++
+     "        in (sc1, s1))\n" ++
+     "      (qtx2, qrx2) = ReqChannel.new ()\n" ++
+     "      (qRep, qAw) = Oneshot.new ()\n" ++
+     "      _ = Task.scopeWith (qtx2, qrx2, qRep) (\\sc (txB, rxB, repB) ->\n" ++
+     "        let sc1 = Task.spawn sc (txB, repB) (\\(txW, rep) ->\n" ++
+     "              let (txW2, s2) = reqCallLoop txW n 0\n" ++
+     "                  _ = ReqChannel.closeSender txW2\n" ++
+     "              in Oneshot.send rep s2)\n" ++
+     "            rxB2 = reqAcceptLoop rxB n\n" ++
+     "            _ = ReqChannel.closeReceiver rxB2\n" ++
+     "        in (sc1, ()))\n" ++
+     "      reqSum2 = Oneshot.recv qAw\n" ++
+     "      ok = (sumChan1 == 500000500000) && (sumChan2 == 500000500000)\n" ++
+     "        && (fMain == n) && (fWork == n)\n" ++
+     "        && (crMain == n)\n" ++
+     "        && (pMain == n) && (pWork == n)\n" ++
+     "        && (reqSum1 == 2 * n) && (reqSum2 == 2 * n)\n" ++
+     "  in case ok of\n" ++
+     "    True -> Console.print c1 &\"io_tco_1m_ok\"\n" ++
+     "    False -> Console.print c1 &\"io_tco_1m_bad\"\n")
+  let ioEmit <- IO.Process.output { cmd := (repoRoot / xylemBin).toString, args := #["emit-ll", "src/Main.xy", "-o", ioLlPath.toString], cwd := some ioTcoProj }
+  if ioEmit.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_io_tco_emit_ll]: exit={ioEmit.exitCode}\nstderr: {ioEmit.stderr}"
+  let ioIr <- IO.FS.readFile ioLlPath
+  for fnName in ["sendLoop", "recvLoop", "fileWriteLoop", "fileReadLoop", "consoleReadLoop", "procReadLoop", "reqCallLoop", "reqAcceptLoop"] do
+    let fnSym := s!"@xy_fn_Main_M_{fnName}("
+    let blk := findFnIr ioIr fnSym
+    if (blk.splitOn "musttail call ").length <= 1 then
+      throw <| IO.userError s!"FAIL [stage9_io_tco_ir]: expected `musttail call` in `{fnName}`"
+  let ioBuild <- IO.Process.output { cmd := (repoRoot / xylemBin).toString, args := #["build", "src/Main.xy", "-o", ioO2Bin.toString], cwd := some ioTcoProj }
+  if ioBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_io_tco_build_o2]: exit={ioBuild.exitCode}\nstderr: {ioBuild.stderr}"
+  let ioO2Run <- IO.Process.output { cmd := "sh", args := #["-c", s!"\"{ioO2Bin.toString}\" < \"{linesPath.toString}\""], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if ioO2Run.exitCode != 0 || ioO2Run.stdout != "io_tco_1m_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_io_tco_run_o2]: exit={ioO2Run.exitCode} stdout=`{ioO2Run.stdout}` stderr=`{ioO2Run.stderr}`"
+  match <- compileLlvmIr tc ioLlPath [("runtime/xylem_rt.c" : System.FilePath)] ioO0Bin #["-O0"] with
+  | .error err => throw <| IO.userError s!"FAIL [stage9_io_tco_build_o0]: {err}"
+  | .ok () => pure ()
+  let ioO0Run <- IO.Process.output { cmd := "sh", args := #["-c", s!"\"{ioO0Bin.toString}\" < \"{linesPath.toString}\""], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if ioO0Run.exitCode != 0 || ioO0Run.stdout != "io_tco_1m_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_io_tco_run_o0]: exit={ioO0Run.exitCode} stdout=`{ioO0Run.stdout}` stderr=`{ioO0Run.stderr}`"
+  match <- compileLlvmIr tc ioLlPath [("runtime/xylem_rt.c" : System.FilePath)] ioAsanBin #["-O2", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] with
+  | .error err => throw <| IO.userError s!"FAIL [stage9_io_tco_build_asan]: {err}"
+  | .ok () => pure ()
+  let ioAsanRun <- IO.Process.output { cmd := "sh", args := #["-c", s!"\"{ioAsanBin.toString}\" < \"{linesPath.toString}\""], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if ioAsanRun.exitCode != 0 || ioAsanRun.stdout != "io_tco_1m_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_io_tco_run_asan]: exit={ioAsanRun.exitCode} stdout=`{ioAsanRun.stdout}` stderr=`{ioAsanRun.stderr}`"
 
 def main : IO UInt32 := do
   testUnitCore

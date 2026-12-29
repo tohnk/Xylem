@@ -1584,7 +1584,7 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .hashStrSlice => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .uint64
   | .debugScalar => stripBorrows resTy = .string
   | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileReadText | .fileReadFileBytes | .fileClose
-  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll
+  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll | .dirRemoveAll
   | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
@@ -2151,7 +2151,7 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | debugScalar =>
     cases v <;> (try cases ‹Bool›) <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hOp]; exact .string _)
   | consoleReadLine | fileOpenWrite | fileOpenAppend | fileOpenRead | fileReadAll | fileReadBytes | fileReadText | fileReadFileBytes | fileClose
-  | fileExists | fileRemove | fileSync | fileSize | fileLock | fileUnlock | dirList | dirCreateAll
+  | fileExists | fileRemove | fileSync | fileSize | fileLock | fileUnlock | dirList | dirCreateAll | dirRemoveAll
   | processArgs | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
   | chanNew | chanCloneSender | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
   | oneshotNew | oneshotRecv

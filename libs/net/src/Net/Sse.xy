@@ -97,11 +97,9 @@ drainLinesLoop st rem out decreases rem =
               lineBytes = Slice.toArray (Array.slice &pending 0 lineEnd)
               restBytes = Slice.toArray (Array.slice &pending (nlIdx + 1) plen)
               nextBase = SseParser { pending = restBytes, curEvent = curEvent, curData = curData, lastId = lastId }
-          in case String.fromUtf8 lineBytes of
-            Err _ -> drainLinesLoop nextBase (rem - 1) out
-            Ok lineStr ->
-              let (st2, out2) = processLine nextBase &lineStr out
-              in drainLinesLoop st2 (rem - 1) out2
+              lineStr = String.fromUtf8Lossy &lineBytes
+              (st2, out2) = processLine nextBase &lineStr out
+          in drainLinesLoop st2 (rem - 1) out2
 
 feedBytes : SseParser -> &Array Byte -> (SseParser, Array SseEvent)
 feedBytes (SseParser { pending, curEvent, curData, lastId }) chunk =
@@ -110,16 +108,9 @@ feedBytes (SseParser { pending, curEvent, curData, lastId }) chunk =
       st = SseParser { pending = merged, curEvent = curEvent, curData = curData, lastId = lastId }
   in drainLinesLoop st (n + 1) []
 
-strBytesLoop : StrSlice -> Int -> Int -> Array Byte -> Array Byte
-strBytesLoop sv i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False -> strBytesLoop sv (i + 1) (rem - 1) (Array.push acc (StrSlice.byteAt sv i))
-
 feedChunk : SseParser -> &String -> (SseParser, Array SseEvent)
 feedChunk st chunk =
-  let sv = String.asSlice chunk
-      bs = strBytesLoop sv 0 (StrSlice.len sv) []
+  let bs = String.toBytes chunk
   in feedBytes st &bs
 
 finish : SseParser -> Array SseEvent
@@ -136,9 +127,8 @@ finish st =
                   False -> plen
                 lineBytes = Slice.toArray (Array.slice &pending 0 lineEnd)
                 cleared = SseParser { pending = [], curEvent = curEvent, curData = curData, lastId = lastId }
-            in case String.fromUtf8 lineBytes of
-              Ok lineStr -> processLine cleared &lineStr []
-              Err _ -> (cleared, [])
+                lineStr = String.fromUtf8Lossy &lineBytes
+            in processLine cleared &lineStr []
       (_st2, out2) = processLine st1 &"" out1
   in out2
 

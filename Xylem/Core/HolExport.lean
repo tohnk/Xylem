@@ -88,7 +88,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
   | .fileReadText | .fileWriteText | .fileReadFileBytes | .fileWriteFileBytes
-  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
+  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirRemoveAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
   | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
@@ -123,7 +123,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaNew | .gcArenaLen | .gcIdIndex | .hashHash
   | .consoleReadLine
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileReadText | .fileReadFileBytes | .fileClose
-  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .dirList | .dirCreateAll | .dirCwd
+  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .dirList | .dirCreateAll | .dirRemoveAll | .dirCwd
   | .processArgs | .processCloseStdin | .processKill | .processClose | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
@@ -410,6 +410,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .fileSeek => "File.seek"
   | .dirList => "Dir.list"
   | .dirCreateAll => "Dir.createAll"
+  | .dirRemoveAll => "Dir.removeAll"
   | .dirCwd => "Dir.cwd"
   | .processArgs => "Process.args"
   | .processRun => "Process.run"

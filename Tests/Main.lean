@@ -10682,6 +10682,70 @@ def testRound2BugFixesSuite : IO Unit := do
   if tOut.exitCode != 0 || containsSubstr tOut.stdout "--- summary ---" || !containsSubstr tOut.stdout "test result: 1 passed, 0 failed" then
     throw <| IO.userError s!"FAIL [r2_bug6_test_output]: exit={tOut.exitCode} stdout=`{tOut.stdout}` stderr=`{tOut.stderr}`"
 
+def testRound2StdlibSuite (tc : Toolchain) : IO Unit := do
+  let xylemBin : System.FilePath := ".lake/build/bin/xylem"
+  let dir : System.FilePath := "out/r2_stdlib_test"
+  IO.FS.createDirAll (dir / "src")
+  IO.FS.writeFile (dir / "xylem.toml") "[package]\nname = \"r2_stdlib\"\nentry = \"src/Main.xy\"\n"
+  IO.FS.writeFile (dir / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n\n" ++
+     "import Std.Path\n" ++
+     "import Std.String\n\n" ++
+     "runTest : Unit -> Result IoError Bool\n" ++
+     "runTest () =\n" ++
+     "  let okPath = Path.test_path_ops ()\n" ++
+     "      okStr = String.test_string_helpers ()\n" ++
+     "      root = \"out/r2_stdlib_test/tree\"\n" ++
+     "      sub = Path.join &root &\"a/b/c\"\n" ++
+     "      () = try Dir.createAll &sub\n" ++
+     "      f1 = Path.join &sub &\"leaf.txt\"\n" ++
+     "      () = try File.writeText &f1 &\"hello\"\n" ++
+     "      () = try Dir.removeAll &root\n" ++
+     "      okRemoved = not (File.exists &root) && not (File.exists &f1)\n" ++
+     "      -- Refuses deleting \"/\" and returns Err on nonexistent path\n" ++
+     "      okRootRefused = case Dir.removeAll &\"/\" of\n" ++
+     "        Err _ -> True\n" ++
+     "        Ok () -> False\n" ++
+     "      okMissingErr = case Dir.removeAll &root of\n" ++
+     "        Err NotFound -> True\n" ++
+     "        _ -> False\n" ++
+     "      -- Symlink safety: Dir.removeAll unlinks symlink without touching external target\n" ++
+     "      extDir = \"out/r2_stdlib_test/ext_target\"\n" ++
+     "      extFile = Path.join &extDir &\"keep.txt\"\n" ++
+     "      linkDir = \"out/r2_stdlib_test/link_holder\"\n" ++
+     "      () = try Dir.createAll &extDir\n" ++
+     "      () = try File.writeText &extFile &\"safe\"\n" ++
+     "      () = try Dir.createAll &linkDir\n" ++
+     "      linkPath = Path.join &linkDir &\"sym\"\n" ++
+     "      (rc, _, _) = try Process.run &\"/bin/ln\" &[\"-s\", \"../ext_target\", copy &linkPath]\n" ++
+     "      () = try Dir.removeAll &linkDir\n" ++
+     "      okSymSafe = (rc == 0) && not (File.exists &linkDir) && File.exists &extFile\n" ++
+     "      () = try Dir.removeAll &extDir\n" ++
+     "  in Ok (okPath && okStr && okRemoved && okRootRefused && okMissingErr && okSymSafe)\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  case runTest () of\n" ++
+     "    Ok True -> Console.print c &\"r2_stdlib_ok\"\n" ++
+     "    _ -> Console.print c &\"r2_stdlib_bad\"\n")
+  let binO2 := dir / "r2_std_o2"
+  let llPath := dir / "r2_std.ll"
+  let binAsan := dir / "r2_std_asan"
+  let bld <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (dir / "src" / "Main.xy").toString, "-o", binO2.toString] }
+  if bld.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [r2_stdlib_build]: {bld.stderr}"
+  let rO2 <- IO.Process.output { cmd := binO2.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if rO2.exitCode != 0 || rO2.stdout != "r2_stdlib_ok\n" then
+    throw <| IO.userError s!"FAIL [r2_stdlib_o2]: exit={rO2.exitCode} stdout=`{rO2.stdout}` stderr=`{rO2.stderr}`"
+  let em <- IO.Process.output { cmd := xylemBin.toString, args := #["emit-ll", (dir / "src" / "Main.xy").toString, "-o", llPath.toString] }
+  if em.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [r2_stdlib_emit]: {em.stderr}"
+  match <- compileLlvmIr tc llPath [("runtime/xylem_rt.c" : System.FilePath)] binAsan #["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] with
+  | .error err => throw <| IO.userError s!"FAIL [r2_stdlib_asan_build]: {err}"
+  | .ok () => pure ()
+  let rAsan <- IO.Process.output { cmd := binAsan.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1"), ("ASAN_OPTIONS", some "detect_leaks=0")] }
+  if rAsan.exitCode != 0 || rAsan.stdout != "r2_stdlib_ok\n" then
+    throw <| IO.userError s!"FAIL [r2_stdlib_asan]: exit={rAsan.exitCode} stdout=`{rAsan.stdout}` stderr=`{rAsan.stderr}`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -10700,5 +10764,6 @@ def main : IO UInt32 := do
   testStage9Batch2HolGapsSuite
   testStage9Batch3GapsSuite tc
   testRound2BugFixesSuite
+  testRound2StdlibSuite tc
   IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 275+ rejection + 115+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

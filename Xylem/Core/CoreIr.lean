@@ -277,6 +277,7 @@ inductive CoreUnOp where
   | fileUnlock
   | dirList
   | dirCreateAll
+  | dirRemoveAll
   | processArgs
   | envGet
   | timeNowMs

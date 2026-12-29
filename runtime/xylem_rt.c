@@ -3839,6 +3839,86 @@ int64_t xylem_dir_create_all(const XyString *path) {
     return 0;
 }
 
+static int64_t xylem_remove_all_rec(const char *cpath, int depth) {
+    if (depth > 512) {
+        return (int64_t)ELOOP;
+    }
+    struct stat st;
+    errno = 0;
+    if (lstat(cpath, &st) != 0) {
+        int e = errno;
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        errno = 0;
+        if (unlink(cpath) != 0) {
+            int e = errno;
+            return (e > 0) ? (int64_t)e : 1;
+        }
+        return 0;
+    }
+    errno = 0;
+    DIR *d = opendir(cpath);
+    if (!d) {
+        int e = errno;
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    size_t base_len = strlen(cpath);
+    int64_t first_err = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+        size_t name_len = strlen(ent->d_name);
+        size_t need = base_len + 1 + name_len + 1;
+        char *child = (char *)xylem_alloc((int64_t)need);
+        memcpy(child, cpath, base_len);
+        size_t pos = base_len;
+        if (pos == 0 || child[pos - 1] != '/') {
+            child[pos++] = '/';
+        }
+        memcpy(child + pos, ent->d_name, name_len);
+        child[pos + name_len] = '\0';
+        int64_t rc = xylem_remove_all_rec(child, depth + 1);
+        xylem_free(child);
+        if (rc != 0 && first_err == 0) {
+            first_err = rc;
+            break;
+        }
+    }
+    closedir(d);
+    if (first_err != 0) {
+        return first_err;
+    }
+    errno = 0;
+    if (rmdir(cpath) != 0) {
+        int e = errno;
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    return 0;
+}
+
+int64_t xylem_dir_remove_all(const XyString *path) {
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        return (int64_t)EINVAL;
+    }
+    char *buf = (char *)xylem_alloc(xylem_checked_add_i64(path->len, 1, "dir path overflow"));
+    memcpy(buf, path->data, (size_t)path->len);
+    buf[path->len] = '\0';
+    int64_t len = path->len;
+    while (len > 1 && buf[len - 1] == '/') {
+        buf[--len] = '\0';
+    }
+    if (strcmp(buf, "/") == 0) {
+        xylem_free(buf);
+        return (int64_t)EINVAL;
+    }
+    int64_t rc = xylem_remove_all_rec(buf, 0);
+    xylem_free(buf);
+    return rc;
+}
+
 XyString *xylem_dir_cwd(int64_t *out_err) {
     *out_err = 0;
     size_t cap = 1024;

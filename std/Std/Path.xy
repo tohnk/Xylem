@@ -1,0 +1,221 @@
+core module Std.Path exposing
+  ( isAbsolute
+  , join
+  , joinAll
+  , parent
+  , dirname
+  , fileName
+  , basename
+  , extension
+  , stem
+  , withExtension
+  , normalize
+  , test_path_ops
+  )
+
+import Std.String
+
+-- Pure lexical POSIX path manipulation (`/` separator, zero traps, zero OS calls).
+
+isAbsolute : &String -> Bool
+isAbsolute p = String.startsWith p &"/"
+
+stripTrailingSlashesLoop : StrSlice 'a -> Int -> Int -> Int
+stripTrailingSlashesLoop sv endIdx rem decreases rem =
+  case rem <= 0 || endIdx <= 1 of
+    True -> endIdx
+    False ->
+      case StrSlice.byteAt sv (endIdx - 1) == 47u8 of -- '/'
+        True -> stripTrailingSlashesLoop sv (endIdx - 1) (rem - 1)
+        False -> endIdx
+
+trimmedEnd : StrSlice 'a -> StrSlice 'a
+trimmedEnd sv =
+  let n = StrSlice.len sv
+  in case n <= 1 of
+    True -> sv
+    False ->
+      let e = stripTrailingSlashesLoop sv n n
+      in StrSlice.sub sv 0 e
+
+join : &String -> &String -> String
+join base child =
+  case
+    | String.length child == 0 -> copy base
+    | isAbsolute child -> copy child
+    | String.length base == 0 -> copy child
+    | otherwise ->
+      let bsv = String.asSlice base
+          bt = trimmedEnd bsv
+          bStr = StrSlice.toString bt
+      in case bStr == "/" of
+        True -> String.append "/" (copy child)
+        False -> String.append (String.append bStr "/") (copy child)
+
+joinAllLoop : &Array String -> Int -> Int -> String -> String
+joinAllLoop parts i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let seg = Array.get parts i
+          nextAcc = case i == 0 of
+            True -> copy seg
+            False -> join &acc seg
+      in joinAllLoop parts (i + 1) (rem - 1) nextAcc
+
+joinAll : &Array String -> String
+joinAll parts = joinAllLoop parts 0 (Array.length parts) ""
+
+parent : &String -> String
+parent p =
+  let sv = trimmedEnd (String.asSlice p)
+      n = StrSlice.len sv
+  in case n == 0 of
+    True -> ""
+    False ->
+      case n == 1 && StrSlice.byteAt sv 0 == 47u8 of
+        True -> "/"
+        False ->
+          case String.lastIndexOfSlice sv (String.asSlice &"/") of
+            Nothing -> ""
+            Just 0 -> "/"
+            Just slashIdx ->
+              let prefix = trimmedEnd (StrSlice.sub sv 0 slashIdx)
+              in StrSlice.toString prefix
+
+dirname : &String -> String
+dirname p = parent p
+
+fileName : &String -> String
+fileName p =
+  let sv = trimmedEnd (String.asSlice p)
+      n = StrSlice.len sv
+  in case n == 0 || (n == 1 && StrSlice.byteAt sv 0 == 47u8) of
+    True -> ""
+    False ->
+      case String.lastIndexOfSlice sv (String.asSlice &"/") of
+        Nothing -> StrSlice.toString sv
+        Just slashIdx -> StrSlice.toString (StrSlice.sub sv (slashIdx + 1) n)
+
+basename : &String -> String
+basename p = fileName p
+
+-- Returns trailing extension including leading `.` (e.g. `".csv"`), or `""` if none
+-- or if the only dot is the leading dot of a hidden file like `".bashrc"`.
+extension : &String -> String
+extension p =
+  let fname = fileName p
+      fsv = String.asSlice &fname
+      n = StrSlice.len fsv
+  in case String.lastIndexOfSlice fsv (String.asSlice &".") of
+    Nothing -> ""
+    Just dotIdx ->
+      case dotIdx <= 0 || dotIdx == n - 1 of
+        True -> ""
+        False -> StrSlice.toString (StrSlice.sub fsv dotIdx n)
+
+stem : &String -> String
+stem p =
+  let fname = fileName p
+      ext = extension p
+      fnLen = String.length &fname
+      extLen = String.length &ext
+  in case extLen == 0 of
+    True -> fname
+    False -> StrSlice.toString (StrSlice.sub (String.asSlice &fname) 0 (fnLen - extLen))
+
+withExtension : &String -> &String -> String
+withExtension p newExt =
+  let fname = fileName p
+  in case String.length &fname == 0 of
+    True -> copy p
+    False ->
+      let par = parent p
+          st = stem p
+          extNorm = case String.length newExt == 0 of
+            True -> ""
+            False ->
+              case String.startsWith newExt &"." of
+                True -> copy newExt
+                False -> String.append "." (copy newExt)
+          newName = String.append st extNorm
+      in case String.length &par == 0 of
+        True -> newName
+        False -> join &par &newName
+
+normLoop : &Array (StrSlice 'a) -> Int -> Int -> Bool -> Array String -> Array String
+normLoop segs i rem abs stack decreases rem =
+  case rem <= 0 of
+    True -> stack
+    False ->
+      let seg = copy (Array.get segs i)
+          segStr = StrSlice.toString seg
+      in case
+        | segStr == "" || segStr == "." ->
+          normLoop segs (i + 1) (rem - 1) abs stack
+        | segStr == ".." ->
+          let slen = Array.length &stack
+          in case slen > 0 of
+            True ->
+              let top = Array.get &stack (slen - 1)
+              in case top == &".." of
+                True -> normLoop segs (i + 1) (rem - 1) abs (Array.push stack "..")
+                False ->
+                  let (stack2, _) = Array.pop stack
+                  in normLoop segs (i + 1) (rem - 1) abs stack2
+            False ->
+              case abs of
+                True -> normLoop segs (i + 1) (rem - 1) abs stack
+                False -> normLoop segs (i + 1) (rem - 1) abs (Array.push stack "..")
+        | otherwise ->
+          normLoop segs (i + 1) (rem - 1) abs (Array.push stack segStr)
+
+normalize : &String -> String
+normalize p =
+  let abs = isAbsolute p
+      sv = String.asSlice p
+      segs = StrSlice.split sv '/'
+      stack = normLoop &segs 0 (Array.length &segs) abs []
+      joined = String.join &stack &"/"
+  in case abs of
+    True ->
+      case String.length &joined == 0 of
+        True -> "/"
+        False -> String.append "/" joined
+    False ->
+      case String.length &joined == 0 of
+        True -> "."
+        False -> joined
+
+test_path_ops : Unit -> Bool
+test_path_ops () =
+  let okJoin = join &"/usr/local" &"bin" == "/usr/local/bin"
+        && join &"/usr/local/" &"bin" == "/usr/local/bin"
+        && join &"/" &"etc" == "/etc"
+        && join &"a/b" &"/abs" == "/abs"
+        && join &"" &"rel" == "rel"
+        && joinAll &["a", "b/", "c.txt"] == "a/b/c.txt"
+      okParent = parent &"/a/b/c.txt" == "/a/b"
+        && parent &"/a/b/" == "/a"
+        && parent &"/a" == "/"
+        && parent &"/" == "/"
+        && parent &"file.txt" == ""
+      okName = fileName &"/a/b/c.txt" == "c.txt"
+        && fileName &"/a/b/" == "b"
+        && fileName &"/" == ""
+        && basename &"plain.xy" == "plain.xy"
+      okExt = extension &"/a.b/data.csv" == ".csv"
+        && extension &"/a/foo.tar.gz" == ".gz"
+        && extension &"/a/.bashrc" == ""
+        && extension &"/a/noext" == ""
+        && stem &"/a/data.csv" == "data"
+        && stem &"/a/.bashrc" == ".bashrc"
+        && withExtension &"/a/data.csv" &"json" == "/a/data.json"
+        && withExtension &"/a/data.csv" &"" == "/a/data"
+      okNorm = normalize &"/a/b/../c/./d//" == "/a/c/d"
+        && normalize &"/../../a" == "/a"
+        && normalize &"a/b/../../.." == ".."
+        && normalize &"./a/./b/" == "a/b"
+        && normalize &"" == "."
+        && normalize &"///" == "/"
+  in okJoin && okParent && okName && okExt && okNorm

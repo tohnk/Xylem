@@ -422,7 +422,7 @@ inductive BuiltinOp where
   | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine | consoleReadLineCancel
   | fileOpenWrite | fileOpenAppend | fileOpenRead | fileWrite | fileWriteBytes | fileReadAll | fileReadBytes | fileClose
   | fileReadText | fileWriteText | fileReadFileBytes | fileWriteFileBytes
-  | fileExists | fileRemove | fileRename | fileSync | fileSize | fileReadChunk | fileChmod | fileLock | fileTryLock | fileUnlock | fileIsDir | fileStat | fileSeek | dirList | dirCreateAll | dirCwd
+  | fileExists | fileRemove | fileRename | fileSync | fileSize | fileReadChunk | fileChmod | fileLock | fileTryLock | fileUnlock | fileIsDir | fileStat | fileSeek | dirList | dirCreateAll | dirRemoveAll | dirCwd
   | processArgs | processRun | processRunCancel | processRunBytes
   | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose
   | envGet | envAll | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
@@ -439,7 +439,7 @@ def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
   | .fileReadText | .fileWriteText | .fileReadFileBytes | .fileWriteFileBytes
-  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
+  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirRemoveAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
   | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
@@ -1274,6 +1274,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "File", "seek" => some (.fileSeek, mono (.fn [.file, .int] (.tuple [.file, .con "Result" [] [ioErrTy, .int]])))
   | "Dir", "list" => some (.dirList, mono (.fn [.borrow "_elid0" .string] resIoStrs))
   | "Dir", "createAll" => some (.dirCreateAll, mono (.fn [.borrow "_elid0" .string] resIoUnit))
+  | "Dir", "removeAll" => some (.dirRemoveAll, mono (.fn [.borrow "_elid0" .string] resIoUnit))
   | "Dir", "cwd" => some (.dirCwd, mono (.fn [.unit] resIoStr))
   | "Process", "args" => some (.processArgs, mono (.fn [.unit] resIoStrs))
   | "Process", "run" => some (.processRun, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" (.array .string)] resIoProc))

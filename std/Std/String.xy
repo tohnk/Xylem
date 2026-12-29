@@ -3,16 +3,21 @@ core module Std.String exposing
   , endsWithSlice
   , containsSlice
   , indexOfSlice
+  , lastIndexOfSlice
   , stripPrefixSlice
   , stripSuffixSlice
   , startsWith
   , endsWith
   , contains
   , indexOf
+  , lastIndexOf
   , find
   , replace
   , toLower
   , toUpper
+  , trim
+  , split
+  , splitOwned
   , stripPrefix
   , stripSuffix
   , join
@@ -21,6 +26,9 @@ core module Std.String exposing
   , repeat
   , parseIntSlice
   , parseInt
+  , parseFloatSlice
+  , parseFloat
+  , test_string_helpers
   )
 
 -- Exact byte-slice prefix comparison (valid UTF-8 guaranteed when matching a valid `StrSlice`).
@@ -304,3 +312,64 @@ parseIntSlice sv =
 
 parseInt : &String -> Maybe Int
 parseInt s = parseIntSlice (String.asSlice s)
+
+lastIndexOfSliceLoop : StrSlice -> StrSlice -> Int -> Int -> Int -> Maybe Int
+lastIndexOfSliceLoop hay needle pos rem nlen decreases rem =
+  case rem <= 0 || pos < 0 of
+    True -> Nothing
+    False ->
+      case bytesMatchAt hay needle pos 0 nlen of
+        True -> Just pos
+        False -> lastIndexOfSliceLoop hay needle (pos - 1) (rem - 1) nlen
+
+lastIndexOfSlice : StrSlice -> StrSlice -> Maybe Int
+lastIndexOfSlice hay needle =
+  let hlen = StrSlice.len hay
+      nlen = StrSlice.len needle
+  in case nlen == 0 of
+    True -> Just hlen
+    False ->
+      case nlen > hlen of
+        True -> Nothing
+        False ->
+          let startPos = hlen - nlen
+          in lastIndexOfSliceLoop hay needle startPos (startPos + 1) nlen
+
+lastIndexOf : &String -> &String -> Maybe Int
+lastIndexOf hay needle = lastIndexOfSlice (String.asSlice hay) (String.asSlice needle)
+
+trim : &String -> String
+trim s = StrSlice.toString (StrSlice.trim (String.asSlice s))
+
+split : &'a String -> Char -> Array (StrSlice 'a)
+split s ch = StrSlice.split (String.asSlice s) ch
+
+slicesToOwnedLoop : &Array (StrSlice 'a) -> Int -> Int -> Array String -> Array String
+slicesToOwnedLoop xs i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let s = StrSlice.toString (copy (Array.get xs i))
+      in slicesToOwnedLoop xs (i + 1) (rem - 1) (Array.push acc s)
+
+splitOwned : &String -> Char -> Array String
+splitOwned s ch =
+  let parts = StrSlice.split (String.asSlice s) ch
+  in slicesToOwnedLoop &parts 0 (Array.length &parts) []
+
+parseFloatSlice : StrSlice -> Maybe Float
+parseFloatSlice sv = Float.parse sv
+
+parseFloat : &String -> Maybe Float
+parseFloat s = Float.parse (String.asSlice s)
+
+test_string_helpers : Unit -> Bool
+test_string_helpers () =
+  let okLast = lastIndexOf &"a/b/c.tar.gz" &"/" == Just 3
+        && lastIndexOf &"a/b/c.tar.gz" &"." == Just 9
+        && lastIndexOf &"hello" &"z" == Nothing
+        && lastIndexOf &"abc" &"" == Just 3
+      okTrim = trim &"  hello \t\n" == "hello" && trim &"" == ""
+      okSplit = splitOwned &"a,b,,c" ',' == ["a", "b", "", "c"]
+      okFloat = parseFloat &"3.5" == Just 3.5 && parseFloat &"-0.25" == Just (-0.25) && parseFloat &"nope" == Nothing
+  in okLast && okTrim && okSplit && okFloat

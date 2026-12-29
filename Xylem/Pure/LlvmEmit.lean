@@ -2295,6 +2295,11 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (errVal, st) := freshReg "dcerr" st
     let st := emitLine s!"  {errVal} = call i64 @xylem_dir_create_all(ptr {aStr})" st
     emitResultUnitFromErr prog resName errVal true st
+  | .dirRemoveAll => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Dir.removeAll"
+    let (errVal, st) := freshReg "drerr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_dir_remove_all(ptr {aStr})" st
+    emitResultUnitFromErr prog resName errVal true st
   | .processArgs => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.args"
     let (errSlot, st) := emitEntryAlloca "paerrp" "i64" st
@@ -6863,6 +6868,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_os_random_bytes(i64, ptr)"
        , "declare ptr @xylem_dir_list(ptr, ptr)"
        , "declare i64 @xylem_dir_create_all(ptr)"
+       , "declare i64 @xylem_dir_remove_all(ptr)"
        , "declare ptr @xylem_dir_cwd(ptr)"
        , "declare zeroext i1 @xylem_file_is_dir(ptr)"
        , "declare i64 @xylem_file_stat(ptr, ptr, ptr, ptr, ptr, ptr)"

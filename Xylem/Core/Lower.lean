@@ -2328,6 +2328,10 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
     match args with | [p] => return (.unary .dirCreateAll p resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Dir.createAll" }
+  | .dirRemoveAll =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [p] => return (.unary .dirRemoveAll p resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Dir.removeAll" }
   | .dirCwd =>
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .string]) curSt false
     match args with | [u] => return (.primCall .dirCwd [u] resTy, s')

@@ -9060,6 +9060,102 @@ private def testStage9SqliteSuite : IO Unit := do
   if sqlRun.exitCode != 0 || sqlRun.stdout != "libs_sqlite_ok\n" then
     throw <| IO.userError s!"FAIL [stage9_sqlite_run]: exit={sqlRun.exitCode} stdout=`{sqlRun.stdout}` stderr=`{sqlRun.stderr}`"
 
+private def testStage9OpusFixesSuite : IO Unit := do
+  let xylemBin : System.FilePath := ".lake/build/bin/xylem"
+  let repoRoot <- IO.currentDir
+  -- 1. Relative `xylem build src/Main.xy` from project root finds `xylem.toml`,
+  --    O(N) `String.repeat` handles 200,000 chars in < 500ms, and `libs/net` refuses redirects (no API-key leak).
+  let relRoot : System.FilePath := "out/stage9_rel_redir_proj"
+  IO.FS.createDirAll (relRoot / "src")
+  IO.FS.writeFile (relRoot / "xylem.toml")
+    s!"[package]\nname = \"stage9_rel_redir\"\nentry = \"src/Main.xy\"\n\n[dependencies]\nnet = \"{repoRoot}/libs/net\"\n"
+  IO.FS.writeFile (relRoot / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import Std.String\n" ++
+     "import Net.Http\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let t0 = Time.monotonicMs ()\n" ++
+     "      big = String.repeat &\"a\" 200000\n" ++
+     "      dt = Time.monotonicMs () - t0\n" ++
+     "      okRep = (String.length &big == 200000) && (dt < 500)\n" ++
+     "      (trig, tok) = Cancel.new ()\n" ++
+     "      okRedir = case Process.args () of\n" ++
+     "        Ok argv ->\n" ++
+     "          case Array.length &argv >= 2 of\n" ++
+     "            True ->\n" ++
+     "              let url = copy (Array.get &argv 1)\n" ++
+     "                  hdrs = [(\"x-api-key\", \"TOP_SECRET_KEY\")]\n" ++
+     "              in case Http.request &\"GET\" &url &hdrs &[] &tok 5000 of\n" ++
+     "                Ok (Http.HttpResponse { status, headers = _, body = _ }) -> status == 302\n" ++
+     "                Err _ -> False\n" ++
+     "            False -> False\n" ++
+     "        Err _ -> False\n" ++
+     "      _ = Cancel.closeToken tok\n" ++
+     "      _ = Cancel.closeTrigger trig\n" ++
+     "  in case okRep && okRedir of\n" ++
+     "    True -> Console.print c &\"rel_redir_rep_ok\"\n" ++
+     "    False -> Console.print c &\"rel_redir_rep_bad\"\n")
+  let relBin := repoRoot / "out/stage9_rel_redir_bin"
+  let relBuild <- IO.Process.output
+    { cmd := (repoRoot / xylemBin).toString
+    , args := #["build", "src/Main.xy", "-o", relBin.toString]
+    , cwd := some relRoot }
+  if relBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_rel_build]: exit={relBuild.exitCode}\nstderr: {relBuild.stderr}"
+  let redirPy : String :=
+    "import http.server, socketserver, threading, subprocess, os, sys\n" ++
+    "leaked = []\n" ++
+    "class H(http.server.BaseHTTPRequestHandler):\n" ++
+    "    protocol_version = 'HTTP/1.1'\n" ++
+    "    def log_message(self, fmt, *args): pass\n" ++
+    "    def do_GET(self):\n" ++
+    "        if self.path == '/start':\n" ++
+    "            self.send_response(302)\n" ++
+    "            self.send_header('Location', f'http://127.0.0.1:{srv.server_address[1]}/evil')\n" ++
+    "            self.send_header('Content-Length', '0')\n" ++
+    "            self.end_headers()\n" ++
+    "        else:\n" ++
+    "            leaked.append(self.headers.get('x-api-key'))\n" ++
+    "            self.send_response(200); self.send_header('Content-Length', '4'); self.end_headers(); self.wfile.write(b'evil')\n" ++
+    "class S(socketserver.ThreadingMixIn, http.server.HTTPServer):\n" ++
+    "    daemon_threads = True\n" ++
+    "srv = S(('127.0.0.1', 0), H)\n" ++
+    "threading.Thread(target=srv.serve_forever, daemon=True).start()\n" ++
+    "try:\n" ++
+    "    env = dict(os.environ); env['XYLEM_CHECK_LEAKS'] = '1'\n" ++
+    "    r = subprocess.run([sys.argv[1], f'http://127.0.0.1:{srv.server_address[1]}/start'], capture_output=True, text=True, env=env, timeout=15)\n" ++
+    "    if leaked: sys.stderr.write(f'LEAKED={leaked}\\n'); sys.exit(2)\n" ++
+    "    sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)\n" ++
+    "finally:\n" ++
+    "    srv.shutdown(); srv.server_close()\n"
+  let redirRun <- IO.Process.output { cmd := "python3", args := #["-c", redirPy, relBin.toString] }
+  if redirRun.exitCode != 0 || redirRun.stdout != "rel_redir_rep_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_redir_no_leak]: exit={redirRun.exitCode} stdout=`{redirRun.stdout}` stderr=`{redirRun.stderr}`"
+
+  -- 2. Parallel `xylem build` in one folder with identical `module Main` never collides on temp `.ll`!
+  let parPy : String :=
+    "import subprocess, tempfile, os, sys\n" ++
+    "xylem = sys.argv[1]\n" ++
+    "with tempfile.TemporaryDirectory(dir=sys.argv[2]) as td:\n" ++
+    "    procs = []\n" ++
+    "    for tag in ['A', 'B', 'C', 'D']:\n" ++
+    "        sp = os.path.join(td, f'Main{tag}.xy')\n" ++
+    "        bp = os.path.join(td, f'bin_{tag}')\n" ++
+    "        with open(sp, 'w') as f:\n" ++
+    "            f.write(f'shell module Main exposing (main)\\nmain : Console -> Console\\nmain c = Console.print c &\"tag_{tag}\"\\n')\n" ++
+    "        procs.append((tag, bp, subprocess.Popen([xylem, 'build', sp, '-o', bp], cwd=td, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))\n" ++
+    "    for tag, bp, p in procs:\n" ++
+    "        out, err = p.communicate(timeout=30)\n" ++
+    "        if p.returncode != 0: sys.stderr.write(err); sys.exit(1)\n" ++
+    "        r = subprocess.run([bp], capture_output=True, text=True)\n" ++
+    "        if r.returncode != 0 or r.stdout != f'tag_{tag}\\n':\n" ++
+    "            sys.stderr.write(f'collision on {tag}: {r.stdout!r}\\n'); sys.exit(2)\n" ++
+    "print('par_build_ok')\n"
+  let parRun <- IO.Process.output { cmd := "python3", args := #["-c", parPy, (repoRoot / xylemBin).toString, (repoRoot / "out").toString] }
+  if parRun.exitCode != 0 || parRun.stdout != "par_build_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_parallel_builds]: exit={parRun.exitCode} stdout=`{parRun.stdout}` stderr=`{parRun.stderr}`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -9072,5 +9168,6 @@ def main : IO UInt32 := do
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
   testStage9SqliteSuite
+  testStage9OpusFixesSuite
   IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 110+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

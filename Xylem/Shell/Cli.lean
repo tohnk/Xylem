@@ -106,6 +106,20 @@ private def canonicalizePath (p : System.FilePath) : IO System.FilePath := do
   try IO.FS.realPath p
   catch _ => pure p
 
+private def resolveParentDir (cwd : System.FilePath) (fp : String) : IO System.FilePath := do
+  let p : System.FilePath := fp
+  let full := if p.isAbsolute then p else cwd / p
+  let canon <- canonicalizePath full
+  return canon.parent.getD cwd
+
+private def uniqueTmpTag : IO String := do
+  let pid <- IO.Process.getPID
+  let ns <- IO.monoNanosNow
+  return s!"{pid}_{ns}"
+
+private def removeFileQuiet (p : System.FilePath) : IO Unit := do
+  try IO.FS.removeFile p catch _ => pure ()
+
 private def appendUniquePath (xs : List System.FilePath) (p : System.FilePath) : List System.FilePath :=
   if xs.contains p then xs else xs ++ [p]
 
@@ -263,8 +277,7 @@ private def loadSourceFiles (filePaths : List String)
         actualPaths := [entryP.toString]
   else if root?.isNone then
     if let some firstFp := actualPaths.head? then
-      let p : System.FilePath := firstFp
-      let startD := (p.parent).getD cwd
+      let startD <- resolveParentDir cwd firstFp
       if let some (projRoot, _) <- findProjectManifest startD then
         root? := some projRoot
         match <- loadProjectGraph projRoot with
@@ -494,9 +507,12 @@ private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO 
       | none =>
         let tmpDir : System.FilePath := "out/emit_ll"
         IO.FS.createDirAll tmpDir
-        let tmpLl := tmpDir / "verify.ll"
+        let tag <- uniqueTmpTag
+        let tmpLl := tmpDir / s!"verify_{tag}.ll"
         IO.FS.writeFile tmpLl ll
-        match <- verifyLlvmIr tc tmpLl with
+        let vres <- verifyLlvmIr tc tmpLl
+        removeFileQuiet tmpLl
+        match vres with
         | .ok () =>
           IO.print ll
           return 0
@@ -530,17 +546,23 @@ def buildFiles (filePaths : List String) (outBin : System.FilePath)
   IO.FS.createDirAll llDir
   if let some parent := outBin.parent then
     IO.FS.createDirAll parent
-  let llPath := llDir / s!"{prog.moduleName}.ll"
+  let tag <- uniqueTmpTag
+  let llPath := llDir / s!"{prog.moduleName}_{tag}.ll"
   let llText <-
     match emitLlvmModule prog true with
     | .ok s => pure s
     | .error err => return .error s!"LLVM emission error: {err}"
   IO.FS.writeFile llPath llText
-  match <- verifyLlvmIr tc llPath with
-  | .error err => return .error err
+  let vres <- verifyLlvmIr tc llPath
+  match vres with
+  | .error err =>
+    removeFileQuiet llPath
+    return .error err
   | .ok () => pure ()
-  compileLlvmIr tc llPath (runtimeC :: (projCfg.cShims ++ cShims)) outBin extraFlags
+  let cres <- compileLlvmIr tc llPath (runtimeC :: (projCfg.cShims ++ cShims)) outBin extraFlags
     projCfg.cFlags.toArray projCfg.linkFlags.toArray
+  removeFileQuiet llPath
+  return cres
 
 private def runBuild (parsed : ParsedArgs) : IO UInt32 := do
   let outBin : System.FilePath := parsed.outPath?.getD "out/a.out"
@@ -551,13 +573,20 @@ private def runBuild (parsed : ParsedArgs) : IO UInt32 := do
     return 1
 
 private def runExecute (parsed : ParsedArgs) : IO UInt32 := do
-  let outBin : System.FilePath := parsed.outPath?.getD "out/run_bin"
+  let (outBin, isTemp) : System.FilePath × Bool <-
+    match parsed.outPath? with
+    | some p => pure ((p : System.FilePath), false)
+    | none =>
+      let tag <- uniqueTmpTag
+      pure (("out/build" : System.FilePath) / s!"run_bin_{tag}", true)
   match <- buildFiles parsed.xyFiles outBin parsed.cShims with
   | .error err =>
+    if isTemp then removeFileQuiet outBin
     IO.eprintln err
     return 1
   | .ok () =>
     let res <- IO.Process.output { cmd := outBin.toString, args := #[] }
+    if isTemp then removeFileQuiet outBin
     if !res.stdout.isEmpty then IO.print res.stdout
     if !res.stderr.isEmpty then IO.eprint res.stderr
     return res.exitCode
@@ -628,8 +657,7 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
           targetFiles := [entryP.toString]
   else if root?.isNone then
     if let some firstFp := targetFiles.head? then
-      let p : System.FilePath := firstFp
-      let startD := (p.parent).getD cwd
+      let startD <- resolveParentDir cwd firstFp
       if let some (projRoot, _) <- findProjectManifest startD then
         root? := some projRoot
         match <- loadProjectGraph projRoot with
@@ -732,21 +760,30 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
     | .error err => return .error err
   let testDir : System.FilePath := "out/xylem_test_run"
   IO.FS.createDirAll testDir
-  let llPath := testDir / "runner.ll"
-  let binPath := testDir / "runner_bin"
+  let tag <- uniqueTmpTag
+  let llPath := testDir / s!"runner_{tag}.ll"
+  let binPath := testDir / s!"runner_bin_{tag}"
   let llText <-
     match emitLlvmModule prog true with
     | .ok s => pure s
     | .error err => return .error s!"LLVM emission error: {err}"
   IO.FS.writeFile llPath llText
-  match <- verifyLlvmIr tc llPath with
-  | .error err => return .error err
+  let vres <- verifyLlvmIr tc llPath
+  match vres with
+  | .error err =>
+    removeFileQuiet llPath
+    return .error err
   | .ok () => pure ()
-  match <- compileLlvmIr tc llPath (runtimeC :: (projCfg.cShims ++ cShims)) binPath #["-O2"]
-      projCfg.cFlags.toArray projCfg.linkFlags.toArray with
-  | .error err => return .error err
+  let cres <- compileLlvmIr tc llPath (runtimeC :: (projCfg.cShims ++ cShims)) binPath #["-O2"]
+      projCfg.cFlags.toArray projCfg.linkFlags.toArray
+  removeFileQuiet llPath
+  match cres with
+  | .error err =>
+    removeFileQuiet binPath
+    return .error err
   | .ok () => pure ()
   let res <- IO.Process.output { cmd := binPath.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  removeFileQuiet binPath
   let outLines := res.stdout.splitOn "\n"
   let passCount := (outLines.filter (fun l => l.startsWith "PASS ")).length
   let failCount := (outLines.filter (fun l => l.startsWith "FAIL ")).length

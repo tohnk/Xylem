@@ -235,17 +235,28 @@ joinSlices xs sep =
 lines : &'a String -> Array (StrSlice 'a)
 lines s = StrSlice.split (String.asSlice s) '\n'
 
-repeatLoop : &String -> Int -> String -> String
-repeatLoop s rem acc decreases rem =
+-- O(N) string repetition via exponentiation by squaring (O(log N) appends instead of O(N^2)).
+repeatPowLoop : String -> Int -> String -> String
+repeatPowLoop chunk rem acc decreases rem =
   case rem <= 0 of
     True -> acc
-    False -> repeatLoop s (rem - 1) (String.append acc (copy s))
+    False ->
+      let acc =
+            case rem % 2 == 1 of
+              True -> String.append acc (copy &chunk)
+              False -> acc
+          half = rem / 2
+      in case half <= 0 of
+        True -> acc
+        False ->
+          let doubled = String.append (copy &chunk) chunk
+          in repeatPowLoop doubled half acc
 
 repeat : &String -> Int -> String
 repeat s n =
-  case n <= 0 of
+  case n <= 0 || String.length s == 0 of
     True -> ""
-    False -> repeatLoop s n ""
+    False -> repeatPowLoop (copy s) n ""
 
 -- Exact signed 64-bit integer parser (handles full `[Int.min, Int.max]` without overflow traps!).
 -- Accumulates negatively (`acc <= 0`) so `-9223372036854775808` never overflows intermediate bounds.

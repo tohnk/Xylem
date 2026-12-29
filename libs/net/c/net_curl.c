@@ -217,8 +217,9 @@ int64_t xy_net_stream_new(XyStrSlice method, XyStrSlice url, int64_t connect_tim
     (void)curl_easy_setopt(s->easy, CURLOPT_ERRORBUFFER, s->err_msg);
     (void)curl_easy_setopt(s->easy, CURLOPT_URL, s->url);
     (void)curl_easy_setopt(s->easy, CURLOPT_CUSTOMREQUEST, s->method);
-    (void)curl_easy_setopt(s->easy, CURLOPT_FOLLOWLOCATION, 1L);
-    (void)curl_easy_setopt(s->easy, CURLOPT_MAXREDIRS, 10L);
+    /* Do NOT follow redirects automatically: libcurl does not strip custom headers
+       such as `x-api-key` on cross-host redirects. Callers inspect 3xx + `Location`. */
+    (void)curl_easy_setopt(s->easy, CURLOPT_FOLLOWLOCATION, 0L);
     (void)curl_easy_setopt(s->easy, CURLOPT_SSL_VERIFYPEER, 1L);
     (void)curl_easy_setopt(s->easy, CURLOPT_SSL_VERIFYHOST, 2L);
     (void)curl_easy_setopt(s->easy, CURLOPT_NOSIGNAL, 1L);

@@ -24,13 +24,27 @@ Every failure mode belongs to the highest tier it can statically inhabit:
    external data or the environment (malformed UTF-8 from C, missing files, EOF, user-input
    parsing, untrusted lookups) return explicit sum types rather than sentinel values, magic error
    codes, or silent aborts.
-3. **Immediate runtime trap for unproved invariant violations:** integer overflow/underflow,
+3. **State-preserving runtime traps for unproved invariant violations:** integer overflow/underflow,
    division by zero, invalid bit shifts, out-of-bounds indexing, non-finite floating-point results,
    invalid handles, stack/heap exhaustion, and failed assertions trap immediately and loudly rather
-   than silently corrupting state.
+   than silently corrupting state—and **preventing data loss on a trap is a first-class requirement**,
+   not an afterthought. Rather than adding exceptions or stack unwinding (which break linear
+   resource soundness and expose half-mutated state), Layer 3 (`shell`) protects user state through
+   a 3-tier recovery stack:
+   - **Fault-isolated pure boundaries:** `shell` can invoke pure `core`/`format` steps across an
+     isolated trap boundary that reclaims temporary heap allocations on trap and returns an explicit
+     error while leaving the caller's immutable state 100% intact for saving or recovery.
+   - **Crash-consistent atomic checkpoints:** durable disk writes (`write` → `sync` → atomic
+     `rename`) protect against all unrecoverable failures—including `shell`/`ffi` traps, OOM, stack
+     overflow, `SIGKILL`, and power loss.
+   - **Opt-in emergency crash snapshots:** for high-frequency workloads where writing to disk on
+     every state change is impractical, an opt-in linear snapshot handle lets `shell` commit
+     serialized bytes into a lock-free double buffer (zero overhead when unused) that a fatal trap
+     atomically flushes to disk without heap allocation before aborting.
 4. **No silent failures:** no silent integer wrapping, no silent narrowing truncation, no silent
-   handle generation wraparound, no silent `U+FFFD` replacement at FFI boundaries, and no undefined
-   behavior in safe code. (Explicit wrapping or lossy conversions exist only as named operations.)
+   handle generation wraparound, no silent `U+FFFD` replacement at FFI boundaries, no silent data
+   corruption, and no undefined behavior in safe code. (Explicit wrapping or lossy conversions exist
+   only as named operations.)
 
 ---
 

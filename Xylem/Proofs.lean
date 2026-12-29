@@ -1,6 +1,8 @@
 import Xylem.Proofs.Core.Span
 import Xylem.Proofs.Core.Layer
+import Xylem.Proofs.Core.Lexer
 import Xylem.Proofs.Core.Layout
+import Xylem.Proofs.Core.Parser
 import Xylem.Proofs.Core.Manifest
 import Xylem.Proofs.Core.Int64
 import Xylem.Proofs.Core.ModuleGraph

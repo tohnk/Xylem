@@ -316,6 +316,9 @@ private def llvmParMapChunkName (inTy outTy : Ty) : String :=
 private def llvmTaskSpawnRunnerName (payloadTy fnTy : Ty) : String :=
   s!"@xy_task_spawn_runner_{mangleLlvmTy payloadTy.unborrow}_{mangleLlvmTy fnTy.unborrow}"
 
+private def llvmTrapCatchRunnerName (argTy resTy : Ty) : String :=
+  s!"@xy_trap_catch_runner_{mangleLlvmTy argTy.unborrow}_{mangleLlvmTy resTy.unborrow}"
+
 def llvmParamName (name : String) : String :=
   s!"%p_{encodeLlvmIdent name}"
 
@@ -2009,6 +2012,54 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (raw, st) := freshReg "canraw" st
     let st := emitLine s!"  {raw} = extractvalue \{ i64 } {aStr}, 0" st
     .ok ("0", emitLine s!"  call void @xylem_cancel_close_token(i64 {raw})" st)
+  | .crashSnapOpen => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for CrashSnapshot.open"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let (errSlot, st) := emitEntryAlloca "csoerrp" "i64" st
+    let (h, st) := freshReg "csoh" st
+    let (errVal, st) := freshReg "csoerr" st
+    let (isOk, st) := freshReg "csook" st
+    let (okLbl, st) := freshLbl "cso_ok" st
+    let (errLbl, st) := freshLbl "cso_err" st
+    let (mergeLbl, st) := freshLbl "cso_merge" st
+    let st := emitLine s!"  {h} = call i64 @xylem_crash_snap_open(ptr {aStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errVal}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (w, st) := freshReg "csow" st
+    let st := emitLine s!"  {w} = insertvalue \{ i64 } undef, i64 {h}, 0" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [("{ i64 }", w)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errVal st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "csophi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
+  | .crashSnapClose =>
+    let (raw, st) := freshReg "cscraw" st
+    let st := emitLine s!"  {raw} = extractvalue \{ i64 } {aStr}, 0" st
+    .ok ("0", emitLine s!"  call void @xylem_crash_snap_close(i64 {raw})" st)
+  | .signalInstallInterrupt =>
+    .ok ("0", emitLine "  call void @xylem_signal_install_interrupt()" st)
+  | .signalWasInterrupted =>
+    let (r, st) := freshReg "sigw" st
+    .ok (r, emitLine s!"  {r} = call zeroext i1 @xylem_signal_was_interrupted()" st)
+  | .signalClearInterrupt =>
+    .ok ("0", emitLine "  call void @xylem_signal_clear_interrupt()" st)
+  | .osRandomBytes => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Os.randomBytes"
+    let (errSlot, st) := emitEntryAlloca "rberrp" "i64" st
+    let (arrPtr, st) := freshReg "rbarr" st
+    let (errVal, st) := freshReg "rberr" st
+    let st := emitLine s!"  {arrPtr} = call ptr @xylem_os_random_bytes(i64 {aStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrNonNull prog resName arrPtr errVal true st
   | .consoleReadLine => do
     let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for Console.readLine"
     let resLlvm <- llvmTyChecked prog (.adt resName)
@@ -2076,6 +2127,54 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (errVal, st) := freshReg "rmerr" st
     let st := emitLine s!"  {errVal} = call i64 @xylem_file_remove(ptr {aStr})" st
     emitResultUnitFromErr prog resName errVal true st
+  | .fileSync => do
+    let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.sync"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let (errVal, st) := freshReg "fsyerr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_sync(ptr {aStr})" st
+    let (resVal, st) <- emitResultUnitFromErr prog resName errVal true st
+    .ok (emitMakePair "ptr" aStr resLlvm resVal st)
+  | .fileSize => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.size"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let (szSlot, st) := emitEntryAlloca "fszslot" "i64" st
+    let (errVal, st) := freshReg "fszerr" st
+    let (isOk, st) := freshReg "fszok" st
+    let (okLbl, st) := freshLbl "fsz_ok" st
+    let (errLbl, st) := freshLbl "fsz_err" st
+    let (mergeLbl, st) := freshLbl "fsz_merge" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_size(ptr {aStr}, ptr {szSlot})" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errVal}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (szVal, st) := freshReg "fszv" st
+    let st := emitLine s!"  {szVal} = load i64, ptr {szSlot}" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [("i64", szVal)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errVal st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "fszphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
+  | .fileLock => do
+    let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.lock"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let (errVal, st) := freshReg "flkerr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_lock(ptr {aStr})" st
+    let (resVal, st) <- emitResultUnitFromErr prog resName errVal true st
+    .ok (emitMakePair "ptr" aStr resLlvm resVal st)
+  | .fileUnlock => do
+    let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.unlock"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let (errVal, st) := freshReg "fulkerr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_unlock(ptr {aStr})" st
+    let (resVal, st) <- emitResultUnitFromErr prog resName errVal true st
+    .ok (emitMakePair "ptr" aStr resLlvm resVal st)
   | .dirList => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Dir.list"
     let (errSlot, st) := emitEntryAlloca "dlerrp" "i64" st
@@ -2960,6 +3059,30 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let resLlvm <- llvmTyChecked prog (.adt resName)
     let (resVal, st) <- emitResultUnitFromErr prog resName errVal true st
     .ok (emitMakePair "ptr" lhs resLlvm resVal st)
+  | .fileRename => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.rename"
+    let (errVal, st) := freshReg "rnerr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_rename(ptr {lhs}, ptr {rhs})" st
+    emitResultUnitFromErr prog resName errVal true st
+  | .fileReadChunk => do
+    let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for File.readChunk"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let (errSlot, st) := emitEntryAlloca "rcerrp" "i64" st
+    let (arrPtr, st) := freshReg "rcarr" st
+    let (errVal, st) := freshReg "rcerr" st
+    let st := emitLine s!"  {arrPtr} = call ptr @xylem_file_read_chunk(ptr {lhs}, i64 {rhs}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    let (resVal, st) <- emitResultPtrNonNull prog resName arrPtr errVal true st
+    .ok (emitMakePair "ptr" lhs resLlvm resVal st)
+  | .fileChmod => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.chmod"
+    let (errVal, st) := freshReg "cmerr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_chmod(ptr {lhs}, i64 {rhs})" st
+    emitResultUnitFromErr prog resName errVal true st
+  | .crashSnapCommit =>
+    let (raw, st) := freshReg "csmraw" st
+    let st := emitLine s!"  {raw} = extractvalue \{ i64 } {lhs}, 0" st
+    .ok ("0", emitLine s!"  call void @xylem_crash_snap_commit(i64 {raw}, ptr {rhs})" st)
   | .processRun => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.run"
     let resLlvm <- llvmTyChecked prog (.adt resName)
@@ -3957,6 +4080,41 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let (phiR, st) := freshReg "prcphi" st
     let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
     .ok (phiR, st)
+  | .trapCatchPure, [envAtom, fnAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Trap.catchPure"
+    let okTy <- match fnAtom.ty.unborrow with | .fn _ r => .ok r | _ => .error "unexpected callback type for Trap.catchPure"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let argLlvm <- llvmTyChecked prog envAtom.ty
+    let okLlvm <- llvmTyChecked prog okTy
+    let envStr <- renderAtom vmap envAtom
+    let fnStr <- renderAtom vmap fnAtom
+    let (argSlot, st) := emitEntryAlloca "tcparg" argLlvm st
+    let (outSlot, st) := emitEntryAlloca "tcpout" okLlvm st
+    let (errSlot, st) := emitEntryAlloca "tcperr" "ptr" st
+    let (okReg, st) := freshReg "tcpok" st
+    let (okLbl, st) := freshLbl "tcp_ok" st
+    let (errLbl, st) := freshLbl "tcp_err" st
+    let (mergeLbl, st) := freshLbl "tcp_merge" st
+    let st := emitLine s!"  store {argLlvm} {envStr}, ptr {argSlot}" st
+    let st := emitLine s!"  {okReg} = call zeroext i1 @xylem_trap_catch_pure(ptr {llvmTrapCatchRunnerName envAtom.ty okTy}, ptr {fnStr}, ptr {argSlot}, ptr {outSlot}, ptr {errSlot})" st
+    let st := emitLine s!"  call void {llvmDropName fnAtom.ty}(ptr {fnStr})" st
+    let st := emitLine s!"  br i1 {okReg}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (okValRaw, st) := freshReg "tcpv" st
+    let st := emitLine s!"  {okValRaw} = load {okLlvm}, ptr {outSlot}" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [(okLlvm, okValRaw)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (errStrPtr, st) := freshReg "tcpe" st
+    let st := emitLine s!"  {errStrPtr} = load ptr, ptr {errSlot}" st
+    let (errVal, st) <- emitMakeCtor prog resName 0 [("ptr", errStrPtr)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "tcpphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errVal}, %{errEnd} ]" st
+    .ok (phiR, st)
   | .arrayPop, [arrAtom] => do
     let (elemTy, mbName) <-
       match retTy with
@@ -4709,6 +4867,7 @@ private structure MetaAcc where
   parJoinTys : List Ty := []
   parMapPairs : List (Ty × Ty) := []
   taskSpawnPairs : List (Ty × Ty) := []
+  trapCatchPairs : List (Ty × Ty) := []
 
 private def MetaAcc.addStr (s : String) (m : MetaAcc) : MetaAcc :=
   if m.strs.contains s then m else { m with strs := m.strs ++ [s] }
@@ -4737,6 +4896,12 @@ private def MetaAcc.addTaskSpawn (pTy fnTy : Ty) (m : MetaAcc) : MetaAcc :=
   let uf := fnTy.unborrow
   if m.taskSpawnPairs.any (fun (a, b) => mangleLlvmTy a == mangleLlvmTy up && mangleLlvmTy b == mangleLlvmTy uf) then m
   else { m with taskSpawnPairs := m.taskSpawnPairs ++ [(up, uf)] }
+
+private def MetaAcc.addTrapCatch (argTy resTy : Ty) (m : MetaAcc) : MetaAcc :=
+  let ua := argTy.unborrow
+  let ur := resTy.unborrow
+  if m.trapCatchPairs.any (fun (a, b) => mangleLlvmTy a == mangleLlvmTy ua && mangleLlvmTy b == mangleLlvmTy ur) then m
+  else { m with trapCatchPairs := m.trapCatchPairs ++ [(ua, ur)] }
 
 private def collectExprMeta (fuel : Nat) (acc : MetaAcc) (e : CoreExpr) : Except String MetaAcc :=
   match fuel with
@@ -4771,6 +4936,9 @@ private def collectExprMeta (fuel : Nat) (acc : MetaAcc) (e : CoreExpr) : Except
     | .primCall .taskScopeWith [_, bodyAtom] _ => .ok (acc.addDrop bodyAtom.ty)
     | .primCall .taskSpawn [_, pAtom, fnAtom] _ =>
       .ok (acc.addDrop fnAtom.ty |>.addTaskSpawn pAtom.ty fnAtom.ty)
+    | .primCall .trapCatchPure [envAtom, fnAtom] _ =>
+      let resTy := match fnAtom.ty.unborrow with | .fn _ r => r | _ => .unit
+      .ok (acc.addDrop fnAtom.ty |>.addTrapCatch envAtom.ty resTy)
     | .letVal _ _ rhs body => do
       let a1 <- collectExprMeta fuel' acc rhs
       collectExprMeta fuel' a1 body
@@ -5207,6 +5375,25 @@ private def emitTaskSpawnRunner (prog : CoreProgram) (payloadTy fnTy : Ty) : Str
     , "  %fn = load ptr, ptr %vtab"
     , s!"  %_u = call i8 %fn(ptr %env, {plt} %payload)"
     , s!"  call void {llvmDropName uf}(ptr %clo)"
+    , "  ret void"
+    , "}"
+    ]
+
+private def emitTrapCatchRunner (prog : CoreProgram) (argTy resTy : Ty) : String :=
+  let ua := argTy.unborrow
+  let ur := resTy.unborrow
+  let alt := llvmTy prog ua
+  let rlt := llvmTy prog ur
+  String.intercalate "\n"
+    [ s!"define void {llvmTrapCatchRunnerName ua ur}(ptr %clo, ptr %argPtr, ptr %outPtr) \{"
+    , "entry:"
+    , s!"  %arg = load {alt}, ptr %argPtr"
+    , "  %vtab = load ptr, ptr %clo"
+    , "  %envp = getelementptr inbounds { ptr, ptr }, ptr %clo, i32 0, i32 1"
+    , "  %env = load ptr, ptr %envp"
+    , "  %fn = load ptr, ptr %vtab"
+    , s!"  %res = call {rlt} %fn(ptr %env, {alt} %arg)"
+    , s!"  store {rlt} %res, ptr %outPtr"
     , "  ret void"
     , "}"
     ]
@@ -5991,6 +6178,21 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare i64 @xylem_file_close(ptr)"
        , "declare zeroext i1 @xylem_file_exists(ptr)"
        , "declare i64 @xylem_file_remove(ptr)"
+       , "declare i64 @xylem_file_rename(ptr, ptr)"
+       , "declare i64 @xylem_file_sync(ptr)"
+       , "declare i64 @xylem_file_size(ptr, ptr)"
+       , "declare ptr @xylem_file_read_chunk(ptr, i64, ptr)"
+       , "declare i64 @xylem_file_chmod(ptr, i64)"
+       , "declare i64 @xylem_file_lock(ptr)"
+       , "declare i64 @xylem_file_unlock(ptr)"
+       , "declare zeroext i1 @xylem_trap_catch_pure(ptr, ptr, ptr, ptr, ptr)"
+       , "declare i64 @xylem_crash_snap_open(ptr, ptr)"
+       , "declare void @xylem_crash_snap_commit(i64, ptr)"
+       , "declare void @xylem_crash_snap_close(i64)"
+       , "declare void @xylem_signal_install_interrupt()"
+       , "declare zeroext i1 @xylem_signal_was_interrupted()"
+       , "declare void @xylem_signal_clear_interrupt()"
+       , "declare ptr @xylem_os_random_bytes(i64, ptr)"
        , "declare ptr @xylem_dir_list(ptr, ptr)"
        , "declare i64 @xylem_dir_create_all(ptr)"
        , "declare ptr @xylem_process_args(ptr)"
@@ -6047,6 +6249,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
   let parJoinBlocks := macc.parJoinTys.map (emitParJoinThunk prog)
   let parMapBlocks := macc.parMapPairs.map (fun (it, ot) => emitParMapChunk prog it ot)
   let taskSpawnBlocks := macc.taskSpawnPairs.map (fun (pt, ft) => emitTaskSpawnRunner prog pt ft)
+  let trapCatchBlocks := macc.trapCatchPairs.map (fun (at_, rt) => emitTrapCatchRunner prog at_ rt)
   let cloSupportBlocks := prog.closures.map (emitClosureSupport prog)
   let cloBlocks <- prog.closures.mapM (emitClosureFunction prog strTbl)
   let fnBlocks <- prog.functions.mapM (emitFunction prog strTbl)
@@ -6067,6 +6270,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
     ++ parJoinBlocks
     ++ parMapBlocks
     ++ taskSpawnBlocks
+    ++ trapCatchBlocks
     ++ cloSupportBlocks
     ++ cloBlocks
     ++ fnBlocks

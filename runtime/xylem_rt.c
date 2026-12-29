@@ -5,6 +5,7 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -14,10 +15,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(__APPLE__)
+#include <sys/random.h>
+#endif
 
 static int32_t g_xylem_argc = 0;
 static char **g_xylem_argv = NULL;
@@ -72,9 +77,153 @@ static uint16_t xylem_next_compact_uid(void) {
     return (uint16_t)uid;
 }
 
+/* ========================== Stage 9: Trap Recovery (`Trap.catchPure` & `CrashSnapshot`) ========================== */
+
+#define XY_TRAP_TOMBSTONE ((void *)(uintptr_t)1)
+#define XY_CRASH_SNAP_SLOTS 16
+
+typedef struct XyTrapFrame {
+    jmp_buf jb;
+    const char *trap_msg;
+    void **ptrs;
+    size_t count;
+    size_t used;
+    size_t cap;
+    struct XyTrapFrame *parent;
+} XyTrapFrame;
+
+static _Thread_local XyTrapFrame *g_tls_trap_frame = NULL;
+
+typedef struct XyCrashSnapshot {
+    pthread_mutex_t commit_mu;
+    char *path;
+    char *tmp_path;
+    uint8_t *buf[2];
+    size_t len[2];
+    size_t cap[2];
+    _Atomic int active_idx; /* -1 before first commit, else 0 or 1 */
+} XyCrashSnapshot;
+
+static _Atomic(XyCrashSnapshot *) g_crash_snapshots[XY_CRASH_SNAP_SLOTS];
+static _Atomic bool g_in_fatal_trap = false;
+
+static size_t xy_ptr_hash(const void *p) {
+    uintptr_t x = (uintptr_t)p;
+    x ^= x >> 33;
+    x *= (uintptr_t)0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static void xy_trap_frame_grow(XyTrapFrame *f) {
+    size_t new_cap = (f->cap == 0) ? 64 : (f->cap * 2);
+    void **nt = (void **)calloc(new_cap, sizeof(void *));
+    if (nt == NULL) {
+        return;
+    }
+    size_t mask = new_cap - 1;
+    size_t ncount = 0;
+    for (size_t i = 0; i < f->cap; i++) {
+        void *p = f->ptrs[i];
+        if (p != NULL && p != XY_TRAP_TOMBSTONE) {
+            size_t idx = xy_ptr_hash(p) & mask;
+            while (nt[idx] != NULL) {
+                idx = (idx + 1) & mask;
+            }
+            nt[idx] = p;
+            ncount++;
+        }
+    }
+    free(f->ptrs);
+    f->ptrs = nt;
+    f->cap = new_cap;
+    f->count = ncount;
+    f->used = ncount;
+}
+
+static void xy_trap_frame_add(XyTrapFrame *f, void *p) {
+    if (f->cap == 0 || (f->used + 1) * 2 >= f->cap) {
+        xy_trap_frame_grow(f);
+    }
+    if (f->cap == 0) return;
+    size_t mask = f->cap - 1;
+    size_t idx = xy_ptr_hash(p) & mask;
+    size_t first_tomb = (size_t)-1;
+    for (;;) {
+        void *cur = f->ptrs[idx];
+        if (cur == NULL) {
+            size_t slot = (first_tomb != (size_t)-1) ? first_tomb : idx;
+            f->ptrs[slot] = p;
+            f->count++;
+            if (first_tomb == (size_t)-1) f->used++;
+            return;
+        }
+        if (cur == XY_TRAP_TOMBSTONE && first_tomb == (size_t)-1) {
+            first_tomb = idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+static void xy_trap_frame_remove(XyTrapFrame *f, void *p) {
+    if (f->cap == 0 || f->count == 0) return;
+    size_t mask = f->cap - 1;
+    size_t idx = xy_ptr_hash(p) & mask;
+    for (size_t probe = 0; probe < f->cap; probe++) {
+        void *cur = f->ptrs[idx];
+        if (cur == NULL) return;
+        if (cur == p) {
+            f->ptrs[idx] = XY_TRAP_TOMBSTONE;
+            f->count--;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+/* Lock-free, allocation-free POSIX write + fsync + atomic rename of all committed CrashSnapshots. */
+static void xy_crash_snapshot_flush_fatal(void) {
+    if (atomic_exchange_explicit(&g_in_fatal_trap, true, memory_order_acq_rel)) {
+        return;
+    }
+    for (int i = 0; i < XY_CRASH_SNAP_SLOTS; i++) {
+        XyCrashSnapshot *snap = atomic_load_explicit(&g_crash_snapshots[i], memory_order_acquire);
+        if (snap == NULL) continue;
+        int idx = atomic_load_explicit(&snap->active_idx, memory_order_acquire);
+        if (idx != 0 && idx != 1) continue;
+        const uint8_t *data = snap->buf[idx];
+        size_t len = snap->len[idx];
+        int fd = open(snap->tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) continue;
+        size_t written = 0;
+        bool ok = true;
+        while (written < len) {
+            ssize_t w = write(fd, data + written, len - written);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            written += (size_t)w;
+        }
+        if (ok) {
+            (void)fsync(fd);
+        }
+        close(fd);
+        if (ok) {
+            (void)rename(snap->tmp_path, snap->path);
+        }
+    }
+}
+
 /* Immediate deterministic trap for unproved Layer 2/3 runtime invariant violations. */
 __attribute__((noreturn))
 void xylem_trap(const char *msg) {
+    if (g_tls_trap_frame != NULL) {
+        g_tls_trap_frame->trap_msg = (msg != NULL) ? msg : "runtime trap";
+        longjmp(g_tls_trap_frame->jb, 1);
+    }
+    xy_crash_snapshot_flush_fatal();
     if (msg != NULL) {
         fprintf(stderr, "xylem trap: %s\n", msg);
     } else {
@@ -114,12 +263,18 @@ void *xylem_alloc(int64_t bytes) {
         xylem_trap("out of memory");
     }
     atomic_fetch_add_explicit(&g_live_allocs, 1, memory_order_relaxed);
+    if (__builtin_expect(g_tls_trap_frame != NULL, 0)) {
+        xy_trap_frame_add(g_tls_trap_frame, p);
+    }
     return p;
 }
 
 void xylem_free(void *p) {
     if (p == NULL) {
         return;
+    }
+    if (__builtin_expect(g_tls_trap_frame != NULL, 0)) {
+        xy_trap_frame_remove(g_tls_trap_frame, p);
     }
     int64_t prev = atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_acq_rel);
     if (prev <= 0) {
@@ -1535,7 +1690,7 @@ static void xylem_par_pool_init(void) {
 }
 
 void xylem_par_join_run(void (*fn1)(void *), void *ctx1, void (*fn2)(void *), void *ctx2) {
-    if (g_in_par_pool) {
+    if (g_in_par_pool || g_tls_trap_frame != NULL) {
         /* Nested Par inside a worker/active pool call: run deterministically inline (deadlock-free). */
         fn1(ctx1);
         fn2(ctx2);
@@ -1586,7 +1741,7 @@ void xylem_par_for(int64_t count, void (*fn)(void *, int64_t, int64_t), void *ct
     if (count <= 0) {
         return;
     }
-    if (count == 1 || g_in_par_pool) {
+    if (count == 1 || g_in_par_pool || g_tls_trap_frame != NULL) {
         fn(ctx, 0, count);
         return;
     }
@@ -3887,4 +4042,269 @@ void xylem_time_sleep_ms(int64_t ms) {
     while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
         req = rem;
     }
+}
+
+/* ========================== Stage 9: Trap.catchPure, CrashSnapshot, File+, Signal, Os ========================== */
+
+bool xylem_trap_catch_pure(
+    void (*runner)(void *clo, void *arg_ptr, void *out_ptr),
+    void *clo,
+    void *arg_ptr,
+    void *out_ptr,
+    XyString **out_err) {
+    XyTrapFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    XyTrapFrame *volatile prev_frame = g_tls_trap_frame;
+    frame.parent = prev_frame;
+    g_tls_trap_frame = &frame;
+    if (setjmp(frame.jb) == 0) {
+        runner(clo, arg_ptr, out_ptr);
+        g_tls_trap_frame = prev_frame;
+        free(frame.ptrs);
+        *out_err = NULL;
+        return true;
+    } else {
+        g_tls_trap_frame = prev_frame;
+        for (size_t i = 0; i < frame.cap; i++) {
+            void *p = frame.ptrs[i];
+            if (p != NULL && p != XY_TRAP_TOMBSTONE) {
+                free(p);
+                atomic_fetch_sub_explicit(&g_live_allocs, 1, memory_order_acq_rel);
+            }
+        }
+        free(frame.ptrs);
+        const char *m = frame.trap_msg ? frame.trap_msg : "runtime trap";
+        *out_err = xylem_str_from_lit((const uint8_t *)m, (int64_t)strlen(m));
+        return false;
+    }
+}
+
+uint64_t xylem_crash_snap_open(const XyString *path, int64_t *out_err) {
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        *out_err = (int64_t)EINVAL;
+        return 0;
+    }
+    XyCrashSnapshot *snap = (XyCrashSnapshot *)xylem_alloc((int64_t)sizeof(XyCrashSnapshot));
+    pthread_mutex_init(&snap->commit_mu, NULL);
+    int64_t plen = xylem_checked_add_i64(path->len, 1, "snapshot path overflow");
+    int64_t tlen = xylem_checked_add_i64(path->len, 5, "snapshot tmp path overflow");
+    snap->path = (char *)xylem_alloc(plen);
+    snap->tmp_path = (char *)xylem_alloc(tlen);
+    memcpy(snap->path, path->data, (size_t)path->len);
+    snap->path[path->len] = '\0';
+    memcpy(snap->tmp_path, path->data, (size_t)path->len);
+    memcpy(snap->tmp_path + path->len, ".tmp", 5);
+    snap->buf[0] = NULL; snap->buf[1] = NULL;
+    snap->len[0] = 0;    snap->len[1] = 0;
+    snap->cap[0] = 0;    snap->cap[1] = 0;
+    atomic_init(&snap->active_idx, -1);
+
+    int slot = -1;
+    for (int i = 0; i < XY_CRASH_SNAP_SLOTS; i++) {
+        XyCrashSnapshot *expected = NULL;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_crash_snapshots[i], &expected, snap, memory_order_acq_rel, memory_order_acquire)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        pthread_mutex_destroy(&snap->commit_mu);
+        xylem_free(snap->path);
+        xylem_free(snap->tmp_path);
+        xylem_free(snap);
+        *out_err = (int64_t)ENOSPC;
+        return 0;
+    }
+    atomic_fetch_add_explicit(&g_live_sync_objs, 1, memory_order_relaxed);
+    *out_err = 0;
+    return (uint64_t)(uintptr_t)snap;
+}
+
+void xylem_crash_snap_commit(uint64_t h, const XyArray *bytes) {
+    XyCrashSnapshot *snap = (XyCrashSnapshot *)(uintptr_t)h;
+    pthread_mutex_lock(&snap->commit_mu);
+    int cur = atomic_load_explicit(&snap->active_idx, memory_order_relaxed);
+    int dst = (cur == 0) ? 1 : 0;
+    size_t need = (bytes->len > 0) ? (size_t)bytes->len : 0;
+    if (need > snap->cap[dst]) {
+        uint8_t *nb = (uint8_t *)xylem_alloc((int64_t)need);
+        xylem_free(snap->buf[dst]);
+        snap->buf[dst] = nb;
+        snap->cap[dst] = need;
+    }
+    if (need > 0) {
+        memcpy(snap->buf[dst], bytes->data, need);
+    }
+    snap->len[dst] = need;
+    atomic_store_explicit(&snap->active_idx, dst, memory_order_release);
+    pthread_mutex_unlock(&snap->commit_mu);
+}
+
+void xylem_crash_snap_close(uint64_t h) {
+    XyCrashSnapshot *snap = (XyCrashSnapshot *)(uintptr_t)h;
+    for (int i = 0; i < XY_CRASH_SNAP_SLOTS; i++) {
+        XyCrashSnapshot *expected = snap;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_crash_snapshots[i], &expected, NULL, memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+    pthread_mutex_destroy(&snap->commit_mu);
+    xylem_free(snap->buf[0]);
+    xylem_free(snap->buf[1]);
+    xylem_free(snap->path);
+    xylem_free(snap->tmp_path);
+    xylem_free(snap);
+    atomic_fetch_sub_explicit(&g_live_sync_objs, 1, memory_order_acq_rel);
+}
+
+int64_t xylem_file_rename(const XyString *old_path, const XyString *new_path) {
+    if (old_path->len == 0 || new_path->len == 0 ||
+        memchr(old_path->data, '\0', (size_t)old_path->len) != NULL ||
+        memchr(new_path->data, '\0', (size_t)new_path->len) != NULL) {
+        return (int64_t)EINVAL;
+    }
+    errno = 0;
+    if (rename((const char *)old_path->data, (const char *)new_path->data) != 0) {
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    return 0;
+}
+
+int64_t xylem_file_sync(void *fp_raw) {
+    FILE *fp = (FILE *)fp_raw;
+    errno = 0;
+    if (fflush(fp) != 0) {
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    errno = 0;
+    if (fsync(fileno(fp)) != 0) {
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    return 0;
+}
+
+int64_t xylem_file_size(const XyString *path, int64_t *out_size) {
+    *out_size = 0;
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL) {
+        return (int64_t)EINVAL;
+    }
+    struct stat st;
+    errno = 0;
+    if (stat((const char *)path->data, &st) != 0) {
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    *out_size = (int64_t)st.st_size;
+    return 0;
+}
+
+XyArray *xylem_file_read_chunk(void *fp_raw, int64_t max_bytes, int64_t *out_err) {
+    if (max_bytes < 0) {
+        *out_err = (int64_t)EINVAL;
+        return NULL;
+    }
+    if (max_bytes == 0) {
+        *out_err = 0;
+        return xylem_arr_new(1, 0);
+    }
+    FILE *fp = (FILE *)fp_raw;
+    XyArray *arr = xylem_arr_new(1, max_bytes);
+    errno = 0;
+    size_t n = fread(arr->data, 1, (size_t)max_bytes, fp);
+    if (n == 0 && ferror(fp)) {
+        int saved = errno;
+        xylem_arr_free(arr);
+        *out_err = (saved > 0) ? (int64_t)saved : 1;
+        return NULL;
+    }
+    arr->len = (int64_t)n;
+    *out_err = 0;
+    return arr;
+}
+
+int64_t xylem_file_chmod(const XyString *path, int64_t mode) {
+    if (path->len == 0 || memchr(path->data, '\0', (size_t)path->len) != NULL ||
+        mode < 0 || mode > 07777) {
+        return (int64_t)EINVAL;
+    }
+    errno = 0;
+    if (chmod((const char *)path->data, (mode_t)mode) != 0) {
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    return 0;
+}
+
+int64_t xylem_file_lock(void *fp_raw) {
+    FILE *fp = (FILE *)fp_raw;
+    errno = 0;
+    while (flock(fileno(fp), LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    return 0;
+}
+
+int64_t xylem_file_unlock(void *fp_raw) {
+    FILE *fp = (FILE *)fp_raw;
+    errno = 0;
+    while (flock(fileno(fp), LOCK_UN) != 0) {
+        if (errno == EINTR) continue;
+        return (errno > 0) ? (int64_t)errno : 1;
+    }
+    return 0;
+}
+
+static volatile sig_atomic_t g_sig_interrupted = 0;
+
+static void xy_sig_interrupt_handler(int sig) {
+    (void)sig;
+    g_sig_interrupted = 1;
+}
+
+void xylem_signal_install_interrupt(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = xy_sig_interrupt_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+}
+
+bool xylem_signal_was_interrupted(void) {
+    return g_sig_interrupted != 0;
+}
+
+void xylem_signal_clear_interrupt(void) {
+    g_sig_interrupted = 0;
+}
+
+XyArray *xylem_os_random_bytes(int64_t count, int64_t *out_err) {
+    if (count < 0) {
+        *out_err = (int64_t)EINVAL;
+        return NULL;
+    }
+    XyArray *arr = xylem_arr_new(1, count);
+    if (count > 0) {
+#if defined(__APPLE__)
+        arc4random_buf(arr->data, (size_t)count);
+#else
+        size_t got = 0;
+        while (got < (size_t)count) {
+            ssize_t r = getrandom((uint8_t *)arr->data + got, (size_t)count - got, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                int saved = errno;
+                xylem_arr_free(arr);
+                *out_err = (saved > 0) ? (int64_t)saved : 1;
+                return NULL;
+            }
+            got += (size_t)r;
+        }
+#endif
+        arr->len = count;
+    }
+    *out_err = 0;
+    return arr;
 }

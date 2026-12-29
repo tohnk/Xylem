@@ -415,25 +415,29 @@ inductive BuiltinOp where
   | parJoin | parMap
   | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine | consoleReadLineCancel
   | fileOpenWrite | fileOpenAppend | fileOpenRead | fileWrite | fileWriteBytes | fileReadAll | fileReadBytes | fileClose
-  | fileExists | fileRemove | dirList | dirCreateAll
+  | fileExists | fileRemove | fileRename | fileSync | fileSize | fileReadChunk | fileChmod | fileLock | fileUnlock | dirList | dirCreateAll
   | processArgs | processRun | processRunCancel | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
   | taskScope | taskScopeWith | taskSpawn
   | chanNew | chanCloneSender | chanSend | chanCloseSender | chanRecv | chanTryRecv | chanRecvTimeout | chanSelect2 | chanSelect2Timeout | chanCloseReceiver
   | oneshotNew | oneshotSend | oneshotRecv
   | reqChanNew | reqChanCloneSender | reqChanCall | reqChanCloseSender | reqChanAccept | reqChanAcceptTimeout | reqChanCloseReceiver
   | cancelNew | cancelCloneToken | cancelTrigger | cancelCloseTrigger | cancelIsCancelled | cancelCloseToken
+  | trapCatchPure | crashSnapOpen | crashSnapCommit | crashSnapClose
+  | signalInstallInterrupt | signalWasInterrupted | signalClearInterrupt | osRandomBytes
   deriving Repr, BEq, DecidableEq
 
 def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileUnlock | .dirList | .dirCreateAll
   | .processArgs | .processRun | .processRunCancel | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope | .taskScopeWith | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanRecvTimeout | .chanSelect2 | .chanSelect2Timeout | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanAcceptTimeout | .reqChanCloseReceiver
-  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken => true
+  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken
+  | .trapCatchPure | .crashSnapOpen | .crashSnapCommit | .crashSnapClose
+  | .signalInstallInterrupt | .signalWasInterrupted | .signalClearInterrupt | .osRandomBytes => true
   | _ => false
 
 structure ResolvedFieldStep where
@@ -773,7 +777,21 @@ def preludeTypeEnv : TypeEnv :=
       [ { name := "$CancelToken", tag := 0, typeName := "CancelToken", lifetimeParams := [], typeParams := [], fieldTys := [.uint64] } ]
     , hasEq := false, hasOrd := false, hasHash := false, hasDebug := false, isBuiltin := true, isOpaqueExternal := true
     }
-  { adts := [ordering, maybe, result, ioError, tryRecv, recvTimeout, select2, cancelTrigger, cancelToken], records := [] }
+  let trapError : AdtInfo :=
+    { name := "TrapError", displayName := "TrapError", isLinear := false
+    , lifetimeParams := [], typeParams := []
+    , ctors :=
+      [ { name := "TrapError", tag := 0, typeName := "TrapError", lifetimeParams := [], typeParams := [], fieldTys := [.string] } ]
+    , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
+    }
+  let crashSnapshot : AdtInfo :=
+    { name := "CrashSnapshot", displayName := "CrashSnapshot", isLinear := true
+    , lifetimeParams := [], typeParams := []
+    , ctors :=
+      [ { name := "$CrashSnapshot", tag := 0, typeName := "CrashSnapshot", lifetimeParams := [], typeParams := [], fieldTys := [.uint64] } ]
+    , hasEq := false, hasOrd := false, hasHash := false, hasDebug := false, isBuiltin := true, isOpaqueExternal := true
+    }
+  { adts := [ordering, maybe, result, ioError, tryRecv, recvTimeout, select2, cancelTrigger, cancelToken, trapError, crashSnapshot], records := [] }
 
 private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
   let ordTy := InferTy.con "Ordering" [] []
@@ -1174,6 +1192,13 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "File", "close" => some (.fileClose, mono (.fn [.file] resIoUnit))
   | "File", "exists" => some (.fileExists, mono (.fn [.borrow "_elid0" .string] .bool))
   | "File", "remove" => some (.fileRemove, mono (.fn [.borrow "_elid0" .string] resIoUnit))
+  | "File", "rename" => some (.fileRename, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" .string] resIoUnit))
+  | "File", "sync" => some (.fileSync, mono (.fn [.file] (.tuple [.file, resIoUnit])))
+  | "File", "size" => some (.fileSize, mono (.fn [.borrow "_elid0" .string] (.con "Result" [] [ioErrTy, .int])))
+  | "File", "readChunk" => some (.fileReadChunk, mono (.fn [.file, .int] (.tuple [.file, resIoBytes])))
+  | "File", "chmod" => some (.fileChmod, mono (.fn [.borrow "_elid0" .string, .int] resIoUnit))
+  | "File", "lock" => some (.fileLock, mono (.fn [.file] (.tuple [.file, resIoUnit])))
+  | "File", "unlock" => some (.fileUnlock, mono (.fn [.file] (.tuple [.file, resIoUnit])))
   | "Dir", "list" => some (.dirList, mono (.fn [.borrow "_elid0" .string] resIoStrs))
   | "Dir", "createAll" => some (.dirCreateAll, mono (.fn [.borrow "_elid0" .string] resIoUnit))
   | "Process", "args" => some (.processArgs, mono (.fn [.unit] resIoStrs))
@@ -1273,6 +1298,20 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
     some (.cancelIsCancelled, mono (.fn [.borrow "_elid0" (.con "CancelToken" [] [])] .bool))
   | "Cancel", "closeToken" =>
     some (.cancelCloseToken, mono (.fn [.con "CancelToken" [] []] .unit))
+  | "Trap", "catchPure" =>
+    some (.trapCatchPure, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                          , ty := .fn [.borrow "a" (.tVar 0), .fn [.borrow "a" (.tVar 0)] (.tVar 1)]
+                                      (.con "Result" [] [.con "TrapError" [] [], .tVar 1]) })
+  | "CrashSnapshot", "open" =>
+    some (.crashSnapOpen, mono (.fn [.borrow "_elid0" .string] (.con "Result" [] [ioErrTy, .con "CrashSnapshot" [] []])))
+  | "CrashSnapshot", "commit" =>
+    some (.crashSnapCommit, mono (.fn [.borrow "_elid0" (.con "CrashSnapshot" [] []), .borrow "_elid1" (.array .byte)] .unit))
+  | "CrashSnapshot", "close" =>
+    some (.crashSnapClose, mono (.fn [.con "CrashSnapshot" [] []] .unit))
+  | "Signal", "installInterrupt" => some (.signalInstallInterrupt, mono (.fn [.unit] .unit))
+  | "Signal", "wasInterrupted" => some (.signalWasInterrupted, mono (.fn [.unit] .bool))
+  | "Signal", "clearInterrupt" => some (.signalClearInterrupt, mono (.fn [.unit] .unit))
+  | "Os", "randomBytes" => some (.osRandomBytes, mono (.fn [.int] resIoBytes))
   | _, _ => none
 
 private def collectTyExprVars (te : TyExpr) : List (String × Bool) :=
@@ -2508,7 +2547,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
               match ctx.typeLookupWithOrigin modName with
               | some res => some res
               | none =>
-                if ["Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"].contains modName then some (modName, none) else none
+                if ["Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2", "TrapError"].contains modName then some (modName, none) else none
             match canonAndOrig? with
             | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
             | some (canonT, orig?) =>
@@ -3775,9 +3814,9 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box", "Ord", "Hash",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
-     "Par", "Task", "Channel", "Oneshot", "ReqChannel", "Cancel",
+     "Par", "Task", "Channel", "Oneshot", "ReqChannel", "Cancel", "Trap", "CrashSnapshot", "Signal", "Os",
      "Unit", "Console", "File", "Dir", "Process", "Env", "Time", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
+     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "TrapError", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut seenExposedOpenCtors : List String := []
   for imp in m.imports do
     let isStdExtension :=
@@ -3874,7 +3913,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
+     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "TrapError", "CrashSnapshot", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut localTypeMap : List (String × String) := []
   let mut tenv : TypeEnv := { adts := preludeTypeEnv.adts ++ importedAdts, records := importedRecs }
 
@@ -4796,6 +4835,133 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         let opLbl := match nc.kind with
           | .arith s | .ordered s => s | .intMod => "%" | .signedNeg => "unary `-`"
         throw { file := file, span := nc.span, message := s!"operator `{opLbl}` is only built in for primitive numeric/vector types, not `{other.render}` (user-defined operator overloading is not supported)" }
+
+  -- 11b. Verify every `Trap.catchPure` callback is statically pure (only `core`/`format` functions & pure ops)!
+  let texprSpanLocal : TExpr -> Span
+    | .intLit _ sp | .int32Lit _ sp | .uint32Lit _ sp | .uint64Lit _ sp | .byteLit _ sp
+    | .floatLit _ sp | .float32Lit _ sp | .boolLit _ sp | .charLit _ sp | .stringLit _ sp | .unitLit sp
+    | .localVar _ _ sp | .topRef _ _ _ sp | .foreignRef _ _ _ sp | .builtinRef _ _ _ sp
+    | .derivedCompareRef _ _ _ sp | .derivedDebugRef _ _ _ sp
+    | .ctorVal _ _ _ _ _ sp | .tupleLit _ _ sp | .arrayLit _ _ _ sp | .recordLit _ _ _ _ sp
+    | .fieldAccess _ _ _ _ _ _ _ sp | .recordUpdate _ _ _ _ _ sp
+    | .borrow _ _ sp | .copyExpr _ _ _ sp | .lambda _ _ _ sp | .call _ _ _ sp
+    | .unary _ _ _ sp | .binary _ _ _ _ _ sp | .letIn _ _ _ sp
+    | .caseOf _ _ _ _ _ sp | .caseGuards _ _ sp => sp
+  let pureTopNames : List String :=
+    upstreamIfaces.foldl (fun acc ui =>
+      if ui.layer == .core || ui.layer == .format then
+        acc ++ ui.fnSchemes.map (fun (_, canon, _) => canon)
+      else acc) []
+  let rec checkPureExpr (fuel : Nat) (e : TExpr) : Except TypeError Unit :=
+    match fuel with
+    | 0 => .error { file := file, span := texprSpanLocal e, message := "`Trap.catchPure` purity check recursion depth exceeded" }
+    | fuel' + 1 =>
+      match e with
+      | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+      | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+      | .localVar _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => .ok ()
+      | .topRef cname _ _ sp =>
+        if pureTopNames.contains cname then .ok ()
+        else .error { file := file, span := sp, message := s!"`Trap.catchPure` callback may only call `core` or `format` functions (cannot call `{cname}`)" }
+      | .foreignRef fnName _ _ sp =>
+        .error { file := file, span := sp, message := s!"`Trap.catchPure` callback cannot call `ffi` foreign function `{fnName}`" }
+      | .builtinRef op _ _ sp =>
+        if op.requiresShellLayer then
+          .error { file := file, span := sp, message := "`Trap.catchPure` callback cannot invoke Layer 3 `shell` IO/concurrency operations" }
+        else .ok ()
+      | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ =>
+        args.forM (checkPureExpr fuel')
+      | .arrayLit args _ _ _ =>
+        args.forM (checkPureExpr fuel')
+      | .recordLit _ _ fields _ _ =>
+        fields.forM (fun (_, fe) => checkPureExpr fuel' fe)
+      | .recordUpdate base _ _ updates _ _ => do
+        checkPureExpr fuel' base
+        updates.forM (fun (_, ue) => checkPureExpr fuel' ue)
+      | .fieldAccess target _ _ _ _ _ _ _ | .unary _ target _ _ | .borrow target _ _ | .copyExpr target _ _ _ =>
+        checkPureExpr fuel' target
+      | .binary _ l r _ _ _ => do
+        checkPureExpr fuel' l
+        checkPureExpr fuel' r
+      | .call callee args _ _ => do
+        checkPureExpr fuel' callee
+        args.forM (checkPureExpr fuel')
+      | .lambda _ body _ _ =>
+        checkPureExpr fuel' body
+      | .letIn binds body _ _ => do
+        binds.forM (fun b => checkPureExpr fuel' b.rhs)
+        checkPureExpr fuel' body
+      | .caseOf scr _ _ arms _ _ => do
+        checkPureExpr fuel' scr
+        arms.forM (fun a => do
+          a.guards.forM (fun g => do
+            match g.cond with | some ce => checkPureExpr fuel' ce | none => .ok ()
+            checkPureExpr fuel' g.body)
+          match a.body with | some be => checkPureExpr fuel' be | none => .ok ())
+      | .caseGuards gs _ _ =>
+        gs.forM (fun g => do
+          match g.cond with | some ce => checkPureExpr fuel' ce | none => .ok ()
+          checkPureExpr fuel' g.body)
+  let rec checkTrapCatchCalls (fuel : Nat) (e : TExpr) : Except TypeError Unit :=
+    match fuel with
+    | 0 => .error { file := file, span := texprSpanLocal e, message := "`Trap.catchPure` scan recursion depth exceeded" }
+    | fuel' + 1 =>
+      match e with
+      | .call (.builtinRef .trapCatchPure _ _ sp) args _ _ => do
+        match args with
+        | [envArg, fnArg] =>
+          checkTrapCatchCalls fuel' envArg
+          match fnArg with
+          | .topRef cname _ _ fsp =>
+            if !pureTopNames.contains cname then
+              .error { file := file, span := fsp, message := s!"`Trap.catchPure` callback must be a `core`/`format` function or pure lambda (cannot call `{cname}`)" }
+            else .ok ()
+          | .lambda _ body _ _ =>
+            checkPureExpr 512 body
+          | _ =>
+            .error { file := file, span := texprSpanLocal fnArg, message := "`Trap.catchPure` callback must be a `core`/`format` function or pure lambda literal (arbitrary closure variables may hold `shell` effects)" }
+        | _ => .error { file := file, span := sp, message := "arity mismatch for `Trap.catchPure`" }
+      | .builtinRef .trapCatchPure _ _ sp =>
+        .error { file := file, span := sp, message := "`Trap.catchPure` must be called directly with an environment borrow and a statically pure callback" }
+      | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+      | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+      | .localVar _ _ _ | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _
+      | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => .ok ()
+      | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ =>
+        args.forM (checkTrapCatchCalls fuel')
+      | .arrayLit args _ _ _ =>
+        args.forM (checkTrapCatchCalls fuel')
+      | .recordLit _ _ fields _ _ =>
+        fields.forM (fun (_, fe) => checkTrapCatchCalls fuel' fe)
+      | .recordUpdate base _ _ updates _ _ => do
+        checkTrapCatchCalls fuel' base
+        updates.forM (fun (_, ue) => checkTrapCatchCalls fuel' ue)
+      | .fieldAccess target _ _ _ _ _ _ _ | .unary _ target _ _ | .borrow target _ _ | .copyExpr target _ _ _ =>
+        checkTrapCatchCalls fuel' target
+      | .binary _ l r _ _ _ => do
+        checkTrapCatchCalls fuel' l
+        checkTrapCatchCalls fuel' r
+      | .call callee args _ _ => do
+        checkTrapCatchCalls fuel' callee
+        args.forM (checkTrapCatchCalls fuel')
+      | .lambda _ body _ _ =>
+        checkTrapCatchCalls fuel' body
+      | .letIn binds body _ _ => do
+        binds.forM (fun b => checkTrapCatchCalls fuel' b.rhs)
+        checkTrapCatchCalls fuel' body
+      | .caseOf scr _ _ arms _ _ => do
+        checkTrapCatchCalls fuel' scr
+        arms.forM (fun a => do
+          a.guards.forM (fun g => do
+            match g.cond with | some ce => checkTrapCatchCalls fuel' ce | none => .ok ()
+            checkTrapCatchCalls fuel' g.body)
+          match a.body with | some be => checkTrapCatchCalls fuel' be | none => .ok ())
+      | .caseGuards gs _ _ =>
+        gs.forM (fun g => do
+          match g.cond with | some ce => checkTrapCatchCalls fuel' ce | none => .ok ()
+          checkTrapCatchCalls fuel' g.body)
+  for f in checkedFns do
+    checkTrapCatchCalls 512 f.body
 
   let localFnSchemes : List (String × String × Scheme) :=
     topEnv.take localTopEnv.length

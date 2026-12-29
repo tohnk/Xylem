@@ -227,6 +227,10 @@ inductive CoreUnOp where
   | fileClose
   | fileExists
   | fileRemove
+  | fileSync
+  | fileSize
+  | fileLock
+  | fileUnlock
   | dirList
   | dirCreateAll
   | processArgs
@@ -254,6 +258,12 @@ inductive CoreUnOp where
   | cancelCloseTrigger
   | cancelIsCancelled
   | cancelCloseToken
+  | crashSnapOpen
+  | crashSnapClose
+  | signalInstallInterrupt
+  | signalWasInterrupted
+  | signalClearInterrupt
+  | osRandomBytes
   | arrayAsSlice
   | sliceLen
   | sliceToArray
@@ -394,6 +404,10 @@ inductive CoreBinOp where
   | consolePrintInt
   | fileWrite
   | fileWriteBytes
+  | fileRename
+  | fileReadChunk
+  | fileChmod
+  | crashSnapCommit
   | processRun
   | chanSend
   | chanRecvTimeout
@@ -429,6 +443,7 @@ inductive CorePrimOp where
   | chanSelect2Timeout
   | consoleReadLineCancel
   | processRunCancel
+  | trapCatchPure
   | vecNew (dim : Nat)
   | arrayPop
   | arrayReplace

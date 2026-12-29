@@ -884,12 +884,14 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .closure _ _ | .gcRemapFn _ _ _ => .ok (.string "<fn>")
     | _ => .ok (.string "<opaque>")
   | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll
   | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver
-  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken =>
+  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken
+  | .crashSnapOpen | .crashSnapClose
+  | .signalInstallInterrupt | .signalWasInterrupted | .signalClearInterrupt | .osRandomBytes =>
     .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
 def evalStrSliceSplitLoop (bs dbs : ByteArray) (fuel pos segStart : Nat) (acc : List Val) : List Val :=
@@ -1546,7 +1548,7 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
         | none => .trap .invalidHandle
     | _, _ => .internalError "type error in gcArenaGet"
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
-  | .fileWrite | .fileWriteBytes | .processRun
+  | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
   | .chanSend | .chanRecvTimeout | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout =>
     .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
@@ -1956,7 +1958,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       evalParMapLoop prog step fVal elems []
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout
-  | .consoleReadLineCancel | .processRunCancel =>
+  | .consoleReadLineCancel | .processRunCancel | .trapCatchPure =>
     .internalError "Layer 3 concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
   | .arrayPop =>
     match argVals, retTy with

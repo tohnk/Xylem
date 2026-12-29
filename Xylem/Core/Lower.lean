@@ -2192,6 +2192,34 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
     match args with | [p] => return (.unary .fileRemove p resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.remove" }
+  | .fileRename =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [oldP, newP] => return (.binary .fileRename oldP newP resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.rename" }
+  | .fileSync =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [f] => return (.unary .fileSync f retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.sync" }
+  | .fileSize =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .int]) curSt false
+    match args with | [p] => return (.unary .fileSize p resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.size" }
+  | .fileReadChunk =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .byte]) curSt false
+    match args with | [f, n] => return (.binary .fileReadChunk f n retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.readChunk" }
+  | .fileChmod =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [p, mode] => return (.binary .fileChmod p mode resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.chmod" }
+  | .fileLock =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [f] => return (.unary .fileLock f retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.lock" }
+  | .fileUnlock =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [f] => return (.unary .fileUnlock f retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for File.unlock" }
   | .dirList =>
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .string]) curSt false
     match args with | [p] => return (.unary .dirList p resTy, s')
@@ -2316,6 +2344,33 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .cancelCloseToken =>
     match args with | [tok] => return (.unary .cancelCloseToken tok .unit, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Cancel.closeToken" }
+  | .trapCatchPure =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "TrapError" [] []) curSt false
+    match args with | [envArg, fnArg] => return (.primCall .trapCatchPure [envArg, fnArg] retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Trap.catchPure" }
+  | .crashSnapOpen =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .con "CrashSnapshot" [] []]) curSt false
+    match args with | [p] => return (.unary .crashSnapOpen p resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for CrashSnapshot.open" }
+  | .crashSnapCommit =>
+    match args with | [snap, bs] => return (.binary .crashSnapCommit snap bs .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CrashSnapshot.commit" }
+  | .crashSnapClose =>
+    match args with | [snap] => return (.unary .crashSnapClose snap .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CrashSnapshot.close" }
+  | .signalInstallInterrupt =>
+    match args with | [u] => return (.unary .signalInstallInterrupt u .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Signal.installInterrupt" }
+  | .signalWasInterrupted =>
+    match args with | [u] => return (.unary .signalWasInterrupted u .bool, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Signal.wasInterrupted" }
+  | .signalClearInterrupt =>
+    match args with | [u] => return (.unary .signalClearInterrupt u .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Signal.clearInterrupt" }
+  | .osRandomBytes =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .byte]) curSt false
+    match args with | [n] => return (.unary .osRandomBytes n resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Os.randomBytes" }
 
 /-- Pending ownership actions committed atomically once a pattern fully matches. -/
 structure PatCommit where

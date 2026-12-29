@@ -616,6 +616,61 @@ private def texprSpan : TExpr -> Span
   | .call _ _ _ sp | .unary _ _ _ sp | .binary _ _ _ _ _ sp
   | .letIn _ _ _ sp | .caseOf _ _ _ _ _ sp | .caseGuards _ _ sp => sp
 
+/-- Fail-closed check that no free local variable in `e` carries a function value or opaque type variable
+    (used by `Trap.catchPure` to forbid smuggling `shell` closures via captured borrows). -/
+private def checkNoFnFreeVarsChecked (fuel : Nat) (file : String) (tenv : TypeEnv) (subst : Subst) (sp : Span)
+    (bound : List String) (e : TExpr) : Except OwnershipError Unit :=
+  match fuel with
+  | 0 => .error { file := file, span := sp, message := "`Trap.catchPure` capture scan recursion depth exceeded" }
+  | fuel' + 1 =>
+    let walkList (xs : List TExpr) : Except OwnershipError Unit :=
+      xs.forM (checkNoFnFreeVarsChecked fuel' file tenv subst sp bound)
+    match e with
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => .ok ()
+    | .localVar n ty vsp =>
+      if bound.contains n then .ok ()
+      else if tyContainsFnOrVar 64 file vsp tenv [] subst ty then
+        .error { file := file, span := vsp, message := s!"`Trap.catchPure` callback cannot capture function value or opaque type variable `{n}` (could smuggle `shell` effects)" }
+      else .ok ()
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => walkList args
+    | .recordLit _ _ fs _ _ => walkList (fs.map Prod.snd)
+    | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ =>
+      checkNoFnFreeVarsChecked fuel' file tenv subst sp bound t
+    | .recordUpdate b _ _ us _ _ => do
+      checkNoFnFreeVarsChecked fuel' file tenv subst sp bound b
+      walkList (us.map Prod.snd)
+    | .lambda ps body _ lsp => do
+      let pNames <- ps.foldlM (fun a (p, _) => do
+        .ok (a ++ (<- collectPatNamesChecked 128 file lsp p))) []
+      checkNoFnFreeVarsChecked fuel' file tenv subst lsp (pNames ++ bound) body
+    | .call callee args _ _ => do
+      checkNoFnFreeVarsChecked fuel' file tenv subst sp bound callee
+      walkList args
+    | .binary _ l r _ _ _ => do
+      checkNoFnFreeVarsChecked fuel' file tenv subst sp bound l
+      checkNoFnFreeVarsChecked fuel' file tenv subst sp bound r
+    | .letIn binds body _ lsp => do
+      let curBound <- binds.foldlM (fun cb b => do
+        checkNoFnFreeVarsChecked fuel' file tenv subst lsp cb b.rhs
+        let pn <- collectPatNamesChecked 128 file lsp b.pat
+        .ok (pn ++ cb)) bound
+      checkNoFnFreeVarsChecked fuel' file tenv subst lsp curBound body
+    | .caseOf scr _ _ arms _ csp => do
+      checkNoFnFreeVarsChecked fuel' file tenv subst csp bound scr
+      arms.forM fun arm => do
+        let pNames <- collectPatNamesChecked 128 file csp arm.pat
+        let ab := pNames ++ bound
+        arm.guards.forM fun g => do
+          match g.cond with | some c => checkNoFnFreeVarsChecked fuel' file tenv subst csp ab c | none => .ok ()
+          checkNoFnFreeVarsChecked fuel' file tenv subst csp ab g.body
+        match arm.body with | some b => checkNoFnFreeVarsChecked fuel' file tenv subst csp ab b | none => .ok ()
+    | .caseGuards gs _ gsp =>
+      gs.forM fun g => do
+        match g.cond with | some c => checkNoFnFreeVarsChecked fuel' file tenv subst gsp bound c | none => .ok ()
+        checkNoFnFreeVarsChecked fuel' file tenv subst gsp bound g.body
+
 /-- Fail-closed collector of all local variable names referenced in a `TExpr`
     (for NLL borrow liveness and closure capture). -/
 private def collectUsedVarsChecked (fuel : Nat) (file : String) (sp : Span)
@@ -828,6 +883,7 @@ structure OwnCtx where
   linVars : List Nat
   nextScope : Nat
   taskScopeBarrier : Option Nat := none
+  inTrapCatchPure : Bool := false
 
 def isPlaceExpr : TExpr -> Bool
   | .localVar _ _ _ => true
@@ -1110,7 +1166,13 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
           -- `env` parameter is bound at `lamScope = ctx.nextScope + 1` and dropped before
           -- `xylem_scope_join_and_free`, so forbid spawned tasks from borrowing it or inner locals!
           { ctx with taskScopeBarrier := some (ctx.nextScope + 1) }
+        | .builtinRef .trapCatchPure _ _ _ =>
+          { ctx with inTrapCatchPure := true }
         | _ => ctx
+      if let .builtinRef .trapCatchPure _ _ _ := callee then
+        if let envArg :: _ := args then
+          if tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst (texprTy envArg) then
+            throw { file := ctx.file, span := sp, message := "`Trap.catchPure` environment cannot contain function values or opaque type variables (could smuggle `shell` effects)" }
       for a in args do
         rem := rem.drop 1
         let later <- rem.foldlM (fun acc x => do
@@ -1353,6 +1415,8 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
               | .linear =>
                 throw { file := ctx.file, span := sp, message := s!"closures may not capture linear value `{vname}` (pass it as a lambda parameter instead)" }
               | .affine =>
+                if ctx.inTrapCatchPure then
+                  throw { file := ctx.file, span := sp, message := s!"`Trap.catchPure` callback cannot capture owned affine value `{vname}` by move (borrow `&{vname}` or pass it via `env`)" }
                 if slot.isCapturedReadOnly then
                   throw { file := ctx.file, span := sp, message := s!"nested closure cannot move outer captured variable `{vname}` (use `copy {vname}` or `&{vname}`)" }
                 checkNotBorrowed ctx.file sp slot curEnv liveAfter inExprBorrows
@@ -1367,8 +1431,10 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
                 -- `scopeId := lamScope` to forbid returning `&vname` referencing the closure env
                 -- (borrows stored inside `slot.origins` are preserved cleanly by `checkExprBorrowed`!).
                 capturedEnv := capturedEnv ++ [{ slot with scopeId := lamScope }]
+      if ctx.inTrapCatchPure then
+        checkNoFnFreeVarsChecked 512 ctx.file ctx.tenv ctx.subst sp paramNames body
       -- 2. Check lambda body with lambda params (which MAY be `linear`!) + captured non-linear vars.
-      let lamCtx := { ctx with nextScope := lamScope }
+      let lamCtx := { ctx with nextScope := lamScope, inTrapCatchPure := false }
       let mut lamParamSlots : List VarSlot := []
       for (pp, _) in params do
         let ps <- bindTPatSlots ctx.file ctx.tenv ctx.linVars ctx.subst lamScope false [] pp

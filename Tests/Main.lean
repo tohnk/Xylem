@@ -2208,6 +2208,58 @@ private def testRejections : IO Unit := do
      "        in (sc, ()))\n" ++
      "  in c\n")
     "spawned task cannot borrow local variable `s` declared inside `Task.scope`"
+  assertReject "stage9_trap_catch_pure_forbidden_in_core"
+    ("core module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  case Trap.catchPure &1 (\\x -> copy x + 1) of\n" ++
+     "    Ok n -> n\n" ++
+     "    Err _ -> 0\n")
+    "only permitted in a `shell` module"
+  assertReject "stage9_trap_catch_pure_rejects_shell_io"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let _ = Trap.catchPure &1 (\\_x -> File.exists &\"/tmp\")\n" ++
+     "  in c\n")
+    "`Trap.catchPure` callback cannot invoke Layer 3 `shell`"
+  assertReject "stage9_trap_catch_pure_rejects_shell_fn"
+    ("shell module M exposing (main)\n\n" ++
+     "helper : &Int -> Int\nhelper x = copy x + 1\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let _ = Trap.catchPure &1 helper\n" ++
+     "  in c\n")
+    "`Trap.catchPure` callback must be a `core`/`format` function"
+  assertReject "stage9_trap_catch_pure_rejects_affine_capture"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let owned = \"affine_val\"\n" ++
+     "      _ = Trap.catchPure &1 (\\_x ->\n" ++
+     "        let s2 = String.append owned \"!\"\n" ++
+     "        in String.length &s2)\n" ++
+     "  in c\n")
+    "`Trap.catchPure` callback cannot capture owned affine value `owned` by move"
+  assertReject "stage9_trap_catch_pure_rejects_fn_env"
+    ("shell module M exposing (main)\n\n" ++
+     "record BadEnv = { cb : Int -> Bool }\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let env = BadEnv { cb = \\_n -> File.exists &\"/tmp\" }\n" ++
+     "      _ = Trap.catchPure &env (\\e -> (e.cb) 1)\n" ++
+     "  in c\n")
+    "`Trap.catchPure` environment cannot contain function values"
+  assertReject "stage9_trap_catch_pure_rejects_bare_ref"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let f = Trap.catchPure\n" ++
+     "      _ = f &1 (\\_x -> File.exists &\"/tmp\")\n" ++
+     "  in c\n")
+    "`Trap.catchPure` must be called directly"
+  assertReject "stage9_crash_snapshot_undischarged_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let _ = case CrashSnapshot.open &\"out/unused.snap\" of\n" ++
+     "        Ok _snap -> 1\n" ++
+     "        Err _ -> 0\n" ++
+     "  in c\n")
+    "linear"
   -- Stage 2 (linear SlotMap + SlotMap.drain) rejections
   assertReject "stage2_linear_slotmap_undischarged_rejected"
     ("shell module M exposing (main)\n\n" ++
@@ -5833,6 +5885,152 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
       let _ := child.stdin
       if ec != 0 || stdoutStr != "cancel_stdin_pipe_ok\n" then
         throw <| IO.userError s!"FAIL [stage3_cancel_stdin_pipe/{modeName}]: exit={ec} stdout=`{stdoutStr}` stderr=`{stderrStr}`"
+
+  -- 8d. Stage 9 Block 1: `Trap.catchPure` (leak-free recovery across overflow/div0/OOB/assert + Par inline),
+  --     `CrashSnapshot` (normal close 0 leaks + fatal trap atomic flush), `File.{rename,sync,size,readChunk,chmod,lock,unlock}`,
+  --     `Signal` (real SIGINT capture), and `Os.randomBytes`!
+  let trapCoreSrc :=
+    "core module PureStep exposing (AppState(..), step)\n\n" ++
+    "record AppState = { label : String, nums : Array Int }\n\n" ++
+    "step : &AppState -> Int -> String\n" ++
+    "step st mode =\n" ++
+    "  let tmp1 = String.append (copy st.label) \"_working\"\n" ++
+    "      tmpArr = [10, 20, 30, 40]\n" ++
+    "      tmpArrRef = &tmpArr\n" ++
+    "      tmp1Ref = &tmp1\n" ++
+    "      (pA, pB) = Par.join (\\_ -> Array.length tmpArrRef) (\\_ -> String.length tmp1Ref)\n" ++
+    "      mapped = Par.map st.nums (\\n -> copy n * 2)\n" ++
+    "  in case\n" ++
+    "    | mode == 0 -> String.append tmp1 (String.fromInt (pA + pB + Array.length &mapped))\n" ++
+    "    | mode == 1 -> String.fromInt (Int.max + 1)\n" ++
+    "    | mode == 2 -> String.fromInt (100 / 0)\n" ++
+    "    | mode == 3 -> String.fromInt (copy (Array.get &tmpArr 99))\n" ++
+    "    | otherwise ->\n" ++
+    "      let () = assert False\n" ++
+    "      in tmp1\n"
+  let trapShellSrc :=
+    "shell module TrapRecoveryMain exposing (main)\n" ++
+    "import PureStep\n\n" ++
+    "isTrapErr : Result TrapError String -> Bool\n" ++
+    "isTrapErr r = case r of\n" ++
+    "  Err (TrapError msg) -> String.length &msg > 0\n" ++
+    "  Ok _ -> False\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let st = PureStep.AppState { label = \"intact\", nums = [1, 2, 3] }\n" ++
+    "      r0 = Trap.catchPure &st (\\s -> PureStep.step s 0)\n" ++
+    "      r1 = Trap.catchPure &st (\\s -> PureStep.step s 1)\n" ++
+    "      r2 = Trap.catchPure &st (\\s -> PureStep.step s 2)\n" ++
+    "      r3 = Trap.catchPure &st (\\s -> PureStep.step s 3)\n" ++
+    "      r4 = Trap.catchPure &st (\\s -> PureStep.step s 4)\n" ++
+    "      ok0 = case r0 of\n" ++
+    "        Ok out -> out == \"intact_working21\"\n" ++
+    "        Err _ -> False\n" ++
+    "      okTraps = isTrapErr r1 && isTrapErr r2 && isTrapErr r3 && isTrapErr r4\n" ++
+    "      okIntact = (copy &st.label == \"intact\") && (Array.length &st.nums == 3)\n" ++
+    "      -- Also test clean CrashSnapshot open/commit/close (0 leaks, no recovery file created!)\n" ++
+    "      okSnapClean = case CrashSnapshot.open &\"out/stage9_clean_snap.bin\" of\n" ++
+    "        Err _ -> False\n" ++
+    "        Ok snap ->\n" ++
+    "          let _ = CrashSnapshot.commit &snap &[65u8, 66u8, 67u8]\n" ++
+    "              _ = CrashSnapshot.close snap\n" ++
+    "          in not (File.exists &\"out/stage9_clean_snap.bin\")\n" ++
+    "  in case ok0 && okTraps && okIntact && okSnapClean of\n" ++
+    "    True -> Console.print c &\"trap_catch_pure_ok\"\n" ++
+    "    False -> Console.print c &\"trap_catch_pure_bad\"\n"
+  runNativeCase tc "stage9_trap_catch_pure_and_clean_snapshot"
+    [("PureStep.xy", trapCoreSrc), ("TrapRecoveryMain.xy", trapShellSrc)] []
+    "trap_catch_pure_ok\n"
+
+  -- Fatal CrashSnapshot flush test: open snapshot, commit v1 then v2, trigger fatal trap -> verify v2 on disk!
+  let fatalSnapPath : System.FilePath := "out/stage9_fatal_snap.bin"
+  if <- fatalSnapPath.pathExists then IO.FS.removeFile fatalSnapPath
+  let fatalSnapSrc :=
+    "shell module FatalSnapMain exposing (main)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  case CrashSnapshot.open &\"out/stage9_fatal_snap.bin\" of\n" ++
+    "    Err _ -> Console.print c &\"open_err\"\n" ++
+    "    Ok snap ->\n" ++
+    "      let _ = CrashSnapshot.commit &snap &[118u8, 49u8]\n" ++
+    "          _ = CrashSnapshot.commit &snap &[115u8, 110u8, 97u8, 112u8, 95u8, 118u8, 50u8]\n" ++
+    "          () = assert False\n" ++
+    "          _ = CrashSnapshot.close snap\n" ++
+    "      in c\n"
+  do
+    let prog <-
+      match compileModulesToCore [("FatalSnapMain.xy", fatalSnapSrc)] with
+      | .ok p => pure p
+      | .error e => throw <| IO.userError s!"FAIL [stage9_fatal_snap]: compile error: {e.message}"
+    let outDir : System.FilePath := "out/m3_native"
+    IO.FS.createDirAll outDir
+    let llPath := outDir / "stage9_fatal_snap.ll"
+    let ll <- match emitLlvmModule prog true with | .ok s => pure s | .error err => throw <| IO.userError err
+    IO.FS.writeFile llPath ll
+    match <- verifyLlvmIr tc llPath with | .ok () => pure () | .error err => throw <| IO.userError err
+    let binPath := outDir / "stage9_fatal_snap_O3"
+    match <- compileLlvmIr tc llPath ["runtime/xylem_rt.c"] binPath #["-O3"] with
+    | .ok () => pure ()
+    | .error err => throw <| IO.userError err
+    let res <- IO.Process.output { cmd := binPath.toString, args := #[] }
+    if res.exitCode == 0 || !containsSubstr res.stderr "xylem trap" then
+      throw <| IO.userError s!"FAIL [stage9_fatal_snap]: expected fatal trap, got exit={res.exitCode} stderr=`{res.stderr}`"
+    let savedBytes <- IO.FS.readFile fatalSnapPath
+    if savedBytes != "snap_v2" then
+      throw <| IO.userError s!"FAIL [stage9_fatal_snap]: expected `snap_v2` on disk, got `{savedBytes}`"
+    IO.FS.removeFile fatalSnapPath
+
+  -- Files (rename, sync, size, readChunk, chmod, lock/unlock), Signal (real SIGINT), and Os.randomBytes!
+  let filesSigRandSrc :=
+    "shell module FilesSigRand exposing (main)\n\n" ++
+    "runChecks : Unit -> Result IoError Bool\n" ++
+    "runChecks () =\n" ++
+    "  let tmpP = \"out/stage9_fs_tmp.dat\"\n" ++
+    "      dstP = \"out/stage9_fs_dst.dat\"\n" ++
+    "      f = try File.openWrite &tmpP\n" ++
+    "      defer File.close f\n" ++
+    "      () = try File.lock !f\n" ++
+    "      () = try File.write !f &\"abcdefghij\"\n" ++
+    "      () = try File.sync !f\n" ++
+    "      () = try File.unlock !f\n" ++
+    "      () = try File.close f\n" ++
+    "      () = try File.chmod &tmpP 384\n" ++
+    "      () = try File.rename &tmpP &dstP\n" ++
+    "      sz = try File.size &dstP\n" ++
+    "      rf = try File.openRead &dstP\n" ++
+    "      defer File.close rf\n" ++
+    "      c1 = try File.readChunk !rf 4\n" ++
+    "      c2 = try File.readChunk !rf 4\n" ++
+    "      c3 = try File.readChunk !rf 10\n" ++
+    "      c4 = try File.readChunk !rf 10\n" ++
+    "      () = try File.close rf\n" ++
+    "      () = try File.remove &dstP\n" ++
+    "      okChunks = (sz == 10) && (Array.length &c1 == 4) && (Array.length &c2 == 4)\n" ++
+    "              && (Array.length &c3 == 2) && (Array.length &c4 == 0)\n" ++
+    "              && (copy (Array.get &c1 0) == 97u8) && (copy (Array.get &c3 1) == 106u8)\n" ++
+    "      r1 = try Os.randomBytes 32\n" ++
+    "      r2 = try Os.randomBytes 32\n" ++
+    "      okRand = (Array.length &r1 == 32) && (Array.length &r2 == 32) && (r1 != r2)\n" ++
+    "            && (case Os.randomBytes (-1) of\n" ++
+    "                  Err (OsError _) -> True\n" ++
+    "                  _ -> False)\n" ++
+    "      _ = Signal.installInterrupt ()\n" ++
+    "      sigBefore = Signal.wasInterrupted ()\n" ++
+    "      _ = Process.run &\"sh\" &[\"-c\", \"kill -INT $PPID\"]\n" ++
+    "      sigAfter = Signal.wasInterrupted ()\n" ++
+    "      _ = Signal.clearInterrupt ()\n" ++
+    "      sigCleared = Signal.wasInterrupted ()\n" ++
+    "      okSig = (not sigBefore) && sigAfter && (not sigCleared)\n" ++
+    "  in Ok (okChunks && okRand && okSig)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  case runChecks () of\n" ++
+    "    Ok True -> Console.print c &\"files_sig_rand_ok\"\n" ++
+    "    Ok False -> Console.print c &\"files_sig_rand_false\"\n" ++
+    "    Err e -> Console.print c &(IoError.debug &e)\n"
+  runNativeCase tc "stage9_files_signals_and_os_random"
+    [("FilesSigRand.xy", filesSigRandSrc)] []
+    "files_sig_rand_ok\n"
 
   -- 9. Layer 4 FFI with Int32, UInt32, UInt64, Float32 + Float32 NaN boundary trap!
   let fixedFfiShimPath : System.FilePath := "out/v1_fixed_ffi_shim.c"

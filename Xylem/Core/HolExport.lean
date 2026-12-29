@@ -86,13 +86,15 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .parJoin | .parMap
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileUnlock | .dirList | .dirCreateAll
   | .processArgs | .processRun | .processRunCancel | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope | .taskScopeWith | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanRecvTimeout | .chanSelect2 | .chanSelect2Timeout | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanAcceptTimeout | .reqChanCloseReceiver
-  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken => false
+  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken
+  | .trapCatchPure | .crashSnapOpen | .crashSnapCommit | .crashSnapClose
+  | .signalInstallInterrupt | .signalWasInterrupted | .signalClearInterrupt | .osRandomBytes => false
 
 /-- Exhaustive expected argument arity for every `BuiltinOp`. -/
 def BuiltinOp.arity : BuiltinOp -> Nat
@@ -117,13 +119,15 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaNew | .gcArenaLen | .gcIdIndex | .hashHash
   | .consoleReadLine
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll
   | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver
-  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken => 1
+  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken
+  | .crashSnapOpen | .crashSnapClose
+  | .signalInstallInterrupt | .signalWasInterrupted | .signalClearInterrupt | .osRandomBytes => 1
   | .intWrapAdd _ | .intWrapSub _ | .intWrapMul _
   | .intBitAnd _ | .intBitOr _ | .intBitXor _
   | .intShl _ | .intLshr _ | .intAshr _ | .intRotl _ | .intRotr _
@@ -148,8 +152,8 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet | .gcIdCompare
   | .ordCompare
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .processRun
-  | .chanSend | .chanRecvTimeout | .chanSelect2 | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout | .taskScopeWith => 2
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
+  | .chanSend | .chanRecvTimeout | .chanSelect2 | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout | .taskScopeWith | .trapCatchPure => 2
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
   | .stringSlice | .stringTrySlice | .strSliceSub | .strSliceTrySub
@@ -360,6 +364,13 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .fileClose => "File.close"
   | .fileExists => "File.exists"
   | .fileRemove => "File.remove"
+  | .fileRename => "File.rename"
+  | .fileSync => "File.sync"
+  | .fileSize => "File.size"
+  | .fileReadChunk => "File.readChunk"
+  | .fileChmod => "File.chmod"
+  | .fileLock => "File.lock"
+  | .fileUnlock => "File.unlock"
   | .dirList => "Dir.list"
   | .dirCreateAll => "Dir.createAll"
   | .processArgs => "Process.args"
@@ -399,6 +410,14 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .cancelCloseTrigger => "Cancel.closeTrigger"
   | .cancelIsCancelled => "Cancel.isCancelled"
   | .cancelCloseToken => "Cancel.closeToken"
+  | .trapCatchPure => "Trap.catchPure"
+  | .crashSnapOpen => "CrashSnapshot.open"
+  | .crashSnapCommit => "CrashSnapshot.commit"
+  | .crashSnapClose => "CrashSnapshot.close"
+  | .signalInstallInterrupt => "Signal.installInterrupt"
+  | .signalWasInterrupted => "Signal.wasInterrupted"
+  | .signalClearInterrupt => "Signal.clearInterrupt"
+  | .osRandomBytes => "Os.randomBytes"
 
 /-- Fail-closed type-parameter substitution in `HolExport` (`C3-S1-7`). -/
 def substHolTyExport (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) : Except String HolTy :=

@@ -371,7 +371,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
   | vecNew _ | arenaTryGet | slotMapGet | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapSet | compactSlotMapRemove
-  | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel
+  | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | trapCatchPure
   | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub
   | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
     unfold evalPrimCall at h ⊢
@@ -1564,12 +1564,14 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .hashStrSlice => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .uint64
   | .debugScalar => stripBorrows resTy = .string
   | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileExists | .fileRemove | .dirList | .dirCreateAll
+  | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll
   | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
   | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver
-  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken => False
+  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken
+  | .crashSnapOpen | .crashSnapClose
+  | .signalInstallInterrupt | .signalWasInterrupted | .signalClearInterrupt | .osRandomBytes => False
 
 theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {argTy resTy : Ty}
     (hv : ValHasTy prog v argTy) (hOp : PureUnOpHasTy prog op argTy resTy) :
@@ -2027,12 +2029,14 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
   | debugScalar =>
     cases v <;> (try cases ‹Bool›) <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hOp]; exact .string _)
   | consoleReadLine | fileOpenWrite | fileOpenAppend | fileOpenRead | fileReadAll | fileReadBytes | fileClose
-  | fileExists | fileRemove | dirList | dirCreateAll
+  | fileExists | fileRemove | fileSync | fileSize | fileLock | fileUnlock | dirList | dirCreateAll
   | processArgs | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
   | chanNew | chanCloneSender | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
   | oneshotNew | oneshotRecv
   | reqChanNew | reqChanCloneSender | reqChanCloseSender | reqChanAccept | reqChanCloseReceiver
-  | cancelNew | cancelCloneToken | cancelTrigger | cancelCloseTrigger | cancelIsCancelled | cancelCloseToken =>
+  | cancelNew | cancelCloneToken | cancelTrigger | cancelCloseTrigger | cancelIsCancelled | cancelCloseToken
+  | crashSnapOpen | crashSnapClose
+  | signalInstallInterrupt | signalWasInterrupted | signalClearInterrupt | osRandomBytes =>
     exact False.elim hOp
 
 /-- Static typing for pure Core IR binary operators (all 46 non-IO binary ops). -/
@@ -2178,7 +2182,7 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
   | .gcArenaGet =>
     ∃ e1 e2, stripBorrows lhsTy = .gcArena e1 ∧ stripBorrows rhsTy = .gcId e2 ∧ stripBorrows resTy = stripBorrows e1
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
-  | .fileWrite | .fileWriteBytes | .processRun
+  | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
   | .chanSend | .chanRecvTimeout | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout => False
 
 theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val}
@@ -2837,7 +2841,7 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
             simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
             exact hElems v (List.mem_of_getElem? hget)
   | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt
-  | fileWrite | fileWriteBytes | processRun
+  | fileWrite | fileWriteBytes | fileRename | fileReadChunk | fileChmod | crashSnapCommit | processRun
   | chanSend | chanRecvTimeout | oneshotSend | reqChanCall | reqChanAcceptTimeout => exact False.elim hOp
 
 /-- Tag refinement context tracking proven ADT tags from `ctorTag` + `caseInt` branches. -/
@@ -3011,7 +3015,7 @@ def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (r
       stripBorrows t1 = .array e ∧
       stripBorrows t2 = .fn [p] r ∧ stripBorrows p = stripBorrows e ∧
       stripBorrows retTy = .array eOut ∧ stripBorrows eOut = stripBorrows r
-  | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout | .consoleReadLineCancel | .processRunCancel => False
+  | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout | .consoleReadLineCancel | .processRunCancel | .trapCatchPure => False
   | .arrayPop =>
     ∃ e t1 tArr mn tOut, argTys = [t1] ∧
       stripBorrows t1 = .array e ∧
@@ -4176,7 +4180,7 @@ theorem evalPrimCall_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr 
         unfold ValHasTy at hRes ⊢; simp only [stripBorrows] at hRes; rw [hR]; exact hRes
       | trap _ | outOfSteps => simp [evalPrimCall, hEv]
       | internalError _ => simp [hEv] at hRes
-  | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel => exact False.elim hOp
+  | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | trapCatchPure => exact False.elim hOp
   | arrayPop =>
     rcases hOp with ⟨e, t1, tArr, mn, tOut, rfl, h1, rfl, hArr, hC0, hC1, hOut⟩
     rcases listValHasTy_inv1 hArgs with ⟨v1, rfl, hv1⟩

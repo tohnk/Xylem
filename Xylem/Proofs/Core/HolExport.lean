@@ -507,6 +507,7 @@ def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
   | .chanSelect2Timeout => some .chanSelect2Timeout
   | .consoleReadLineCancel => some .consoleReadLineCancel
   | .processRunCancel => some .processRunCancel
+  | .trapCatchPure => some .trapCatchPure
   | .arrayPop => some .arrayPop
   | .arrayReplace => some .arrayReplace
   | .arraySlice => some .arraySlice
@@ -553,6 +554,7 @@ theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
   | chanSelect2Timeout => exact ⟨.chanSelect2Timeout, rfl⟩
   | consoleReadLineCancel => exact ⟨.consoleReadLineCancel, rfl⟩
   | processRunCancel => exact ⟨.processRunCancel, rfl⟩
+  | trapCatchPure => exact ⟨.trapCatchPure, rfl⟩
   | arrayPop => exact ⟨.arrayPop, rfl⟩
   | arrayReplace => exact ⟨.arrayReplace, rfl⟩
   | arraySlice => exact ⟨.arraySlice, rfl⟩

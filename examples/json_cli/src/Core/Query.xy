@@ -43,6 +43,7 @@ statsValue v rem decreases rem =
       case v of
         Json.JsonNull -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 0, nulls = 1 }
         Json.JsonBool _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 1, nulls = 0 }
+        Json.JsonInt _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 1, bools = 0, nulls = 0 }
         Json.JsonNum _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 1, bools = 0, nulls = 0 }
         Json.JsonStr _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 1, numbers = 0, bools = 0, nulls = 0 }
         Json.JsonArr xs ->

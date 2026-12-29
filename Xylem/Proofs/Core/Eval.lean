@@ -1872,7 +1872,7 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
     | int n _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string (toString n)
   | stringFromFloat =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | float f _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string (toString f)
+    | float f _ => exact by simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string (formatFiniteFloat f)
   | floatParse =>
     rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
     | strSlice s =>

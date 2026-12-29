@@ -6,6 +6,7 @@ core module Std.Json exposing
   , stringify
   , getField
   , asStr
+  , asInt
   , asNum
   , asBool
   , asArr
@@ -28,6 +29,7 @@ formatErr e = JsonErr.debug e
 data JsonValue
   = JsonNull
   | JsonBool Bool
+  | JsonInt Int
   | JsonNum Float
   | JsonStr String
   | JsonArr (Array JsonValue)
@@ -98,8 +100,13 @@ pushUtf8Codepoint buf cp =
     | cp < 0x800 ->
       let buf = Array.push buf (byteOf (0xC0 + (cp / 64)))
       in Array.push buf (byteOf (0x80 + (cp % 64)))
-    | otherwise ->
+    | cp < 0x10000 ->
       let buf = Array.push buf (byteOf (0xE0 + (cp / 4096)))
+          buf = Array.push buf (byteOf (0x80 + ((cp / 64) % 64)))
+      in Array.push buf (byteOf (0x80 + (cp % 64)))
+    | otherwise ->
+      let buf = Array.push buf (byteOf (0xF0 + (cp / 262144)))
+          buf = Array.push buf (byteOf (0x80 + ((cp / 4096) % 64)))
           buf = Array.push buf (byteOf (0x80 + ((cp / 64) % 64)))
       in Array.push buf (byteOf (0x80 + (cp % 64)))
 
@@ -133,9 +140,23 @@ parseStringLoop sv pos buf rem decreases rem =
                   case parseHex4 sv (pos + 2) of
                     Nothing -> Err (InvalidEscape (pos + 1))
                     Just cp ->
-                      case cp >= 0xD800 && cp <= 0xDFFF of
-                        True -> Err (InvalidEscape (pos + 1))
-                        False -> parseStringLoop sv (pos + 6) (pushUtf8Codepoint buf cp) (rem - 1)
+                      case
+                        | cp >= 0xD800 && cp <= 0xDBFF ->
+                          case pos + 7 < StrSlice.len sv
+                               && Byte.toInt (StrSlice.byteAt sv (pos + 6)) == 92
+                               && Byte.toInt (StrSlice.byteAt sv (pos + 7)) == 117 of
+                            False -> Err (InvalidEscape (pos + 1))
+                            True ->
+                              case parseHex4 sv (pos + 8) of
+                                Nothing -> Err (InvalidEscape (pos + 1))
+                                Just lo ->
+                                  case lo >= 0xDC00 && lo <= 0xDFFF of
+                                    False -> Err (InvalidEscape (pos + 1))
+                                    True ->
+                                      let scalar = 0x10000 + (cp - 0xD800) * 1024 + (lo - 0xDC00)
+                                      in parseStringLoop sv (pos + 12) (pushUtf8Codepoint buf scalar) (rem - 1)
+                        | cp >= 0xDC00 && cp <= 0xDFFF -> Err (InvalidEscape (pos + 1))
+                        | otherwise -> parseStringLoop sv (pos + 6) (pushUtf8Codepoint buf cp) (rem - 1)
                 | otherwise -> Err (InvalidEscape (pos + 1))
         | otherwise ->
           parseStringLoop sv (pos + 1) (Array.push buf (StrSlice.byteAt sv pos)) (rem - 1)
@@ -159,7 +180,44 @@ scanDigits sv pos rem decreases rem =
         True -> scanDigits sv (pos + 1) (rem - 1)
         False -> pos
 
-parseNumber : StrSlice -> Int -> Result JsonErr (Float, Int)
+-- Exact signed 64-bit integer parser for pre-validated JSON integer tokens (optional `-`, digits only).
+-- Accumulates negatively (`acc <= 0`) so `Int.min` (`-9223372036854775808`) never overflows intermediate bounds.
+parseJsonIntNeg : StrSlice -> Int -> Int -> Int -> Bool -> Maybe Int
+parseJsonIntNeg sv i rem acc isNeg decreases rem =
+  case rem <= 0 of
+    True ->
+      case isNeg of
+        True -> Just acc
+        False ->
+          case acc == Int.min of
+            True -> Nothing
+            False -> Just (-acc)
+    False ->
+      let b = Byte.toInt (StrSlice.byteAt sv i)
+      in case b >= 48 && b <= 57 of
+        False -> Nothing
+        True ->
+          let d = b - 48
+              minDiv10 = -922337203685477580
+          in case
+            | acc < minDiv10 -> Nothing
+            | acc == minDiv10 && d > 8 -> Nothing
+            | otherwise -> parseJsonIntNeg sv (i + 1) (rem - 1) (acc * 10 - d) isNeg
+
+parseJsonInt64 : StrSlice -> Maybe Int
+parseJsonInt64 sv =
+  let n = StrSlice.len sv
+  in case n == 0 of
+    True -> Nothing
+    False ->
+      case Byte.toInt (StrSlice.byteAt sv 0) == 45 of
+        True ->
+          case n == 1 of
+            True -> Nothing
+            False -> parseJsonIntNeg sv 1 (n - 1) 0 True
+        False -> parseJsonIntNeg sv 0 n 0 False
+
+parseNumber : StrSlice -> Int -> Result JsonErr (JsonValue, Int)
 parseNumber sv startPos =
   let n = StrSlice.len sv
       p0 = case startPos < n && Byte.toInt (StrSlice.byteAt sv startPos) == 45 of
@@ -197,12 +255,22 @@ parseNumber sv startPos =
                   True -> Err (InvalidNumber pFrac)
                   False -> Ok ed
           pEnd = try pExpRes
+          isFloat = pFrac != pInt || pEnd != pFrac
       in case StrSlice.trySub sv startPos pEnd of
         Nothing -> Err (InvalidNumber startPos)
         Just numSlice ->
-          case Float.parse numSlice of
-            Just f -> Ok (f, pEnd)
-            Nothing -> Err (InvalidNumber startPos)
+          case isFloat of
+            False ->
+              case parseJsonInt64 numSlice of
+                Just iv -> Ok (JsonInt iv, pEnd)
+                Nothing ->
+                  case Float.parse numSlice of
+                    Just f -> Ok (JsonNum f, pEnd)
+                    Nothing -> Err (InvalidNumber startPos)
+            True ->
+              case Float.parse numSlice of
+                Just f -> Ok (JsonNum f, pEnd)
+                Nothing -> Err (InvalidNumber startPos)
 
 parseValue : StrSlice -> Int -> Int -> Int -> Result JsonErr (JsonValue, Int)
 parseValue sv rawPos depth rem decreases rem =
@@ -245,8 +313,7 @@ parseValue sv rawPos depth rem decreases rem =
                     True -> Ok (JsonObj [], p1 + 1)
                     False -> parseObjectLoop sv p1 (depth + 1) [] (rem - 1)
                 | b == 45 || (b >= 48 && b <= 57) ->
-                  let (f, nextPos) = try parseNumber sv pos
-                  in Ok (JsonNum f, nextPos)
+                  parseNumber sv pos
                 | otherwise -> Err (UnexpectedChar pos)
 
 parseArrayLoop : StrSlice -> Int -> Int -> Array JsonValue -> Int -> Result JsonErr (JsonValue, Int)
@@ -332,6 +399,8 @@ pushEscapedStringLoop buf sv i rem decreases rem =
           buf = case
             | b == 34 -> Array.push (Array.push buf 92u8) 34u8
             | b == 92 -> Array.push (Array.push buf 92u8) 92u8
+            | b == 8 -> Array.push (Array.push buf 92u8) 98u8
+            | b == 12 -> Array.push (Array.push buf 92u8) 102u8
             | b == 10 -> Array.push (Array.push buf 92u8) 110u8
             | b == 13 -> Array.push (Array.push buf 92u8) 114u8
             | b == 9 -> Array.push (Array.push buf 92u8) 116u8
@@ -358,6 +427,9 @@ stringifyValue val buf rem decreases rem =
         JsonNull -> pushAscii buf &"null"
         JsonBool True -> pushAscii buf &"true"
         JsonBool False -> pushAscii buf &"false"
+        JsonInt n ->
+          let ns = String.fromInt n
+          in pushAscii buf &ns
         JsonNum f ->
           let fs = String.fromFloat f
           in pushAscii buf &fs
@@ -399,7 +471,7 @@ stringifyObjLoop kvs i n buf rem decreases rem =
 
 stringify : &JsonValue -> String
 stringify val =
-  let buf = stringifyValue val [] 1000000
+  let buf = stringifyValue val [] 1000000000000
   in case String.fromUtf8 buf of
     Ok s -> s
     Err _ -> "null"
@@ -426,10 +498,17 @@ asStr v =
     JsonStr s -> Just s
     _ -> Nothing
 
+asInt : &JsonValue -> Maybe Int
+asInt v =
+  case v of
+    JsonInt n -> Just n
+    _ -> Nothing
+
 asNum : &JsonValue -> Maybe Float
 asNum v =
   case v of
     JsonNum f -> Just f
+    JsonInt n -> Just (Float.fromInt n)
     _ -> Nothing
 
 asBool : &JsonValue -> Maybe Bool
@@ -472,19 +551,83 @@ test_json_roundtrip () =
             Just nObj ->
               case getField nObj &"x" of
                 Just xv ->
-                  case asNum xv of
-                    Just f -> f == (-42.0)
-                    Nothing -> False
+                  case (asInt xv, asNum xv) of
+                    (Just iv, Just fv) -> iv == (-42) && fv == (-42.0)
+                    _ -> False
                 Nothing -> False
             Nothing -> False
           encoded = stringify &val
           okRoundtrip = case parse &encoded of
             Ok val2 -> val == val2
             Err _ -> False
+          okInt32000 = case parse &"32000" of
+            Ok v -> v == JsonInt 32000 && stringify &v == "32000"
+            Err _ -> False
+          okInt53 = case parse &"9007199254740993" of
+            Ok v -> v == JsonInt 9007199254740993 && stringify &v == "9007199254740993"
+            Err _ -> False
+          okIntBounds =
+            (case parse &"9223372036854775807" of
+              Ok v -> v == JsonInt Int.max && stringify &v == "9223372036854775807"
+              Err _ -> False)
+            && (case parse &"-9223372036854775808" of
+              Ok v -> v == JsonInt Int.min && stringify &v == "-9223372036854775808"
+              Err _ -> False)
+            && (case parse &"9223372036854775808" of
+              Ok (JsonNum _) -> True
+              _ -> False)
+          okSmallFloat = case parse &"0.0000001" of
+            Ok v ->
+              let s = stringify &v
+              in v == JsonNum 0.0000001 && s == "1e-7" && parse &s == Ok (JsonNum 0.0000001)
+            Err _ -> False
+          okSurrogate = case parse &"\"\\ud83d\\ude00\"" of
+            Ok v ->
+              let s = stringify &v
+              in case asStr &v of
+                Just es ->
+                  String.length es == 4
+                  && Byte.toInt (String.byteAt es 0) == 0xF0
+                  && Byte.toInt (String.byteAt es 1) == 0x9F
+                  && Byte.toInt (String.byteAt es 2) == 0x98
+                  && Byte.toInt (String.byteAt es 3) == 0x80
+                  && parse &s == Ok v
+                Nothing -> False
+            Err _ -> False
+          okSurrogateBounds =
+            (case parse &"\"\\ud800\\udc00\\uDBFF\\uDFFF\"" of
+              Ok v ->
+                case asStr &v of
+                  Just es ->
+                    String.length es == 8
+                    && Byte.toInt (String.byteAt es 0) == 0xF0
+                    && Byte.toInt (String.byteAt es 1) == 0x90
+                    && Byte.toInt (String.byteAt es 2) == 0x80
+                    && Byte.toInt (String.byteAt es 3) == 0x80
+                    && Byte.toInt (String.byteAt es 4) == 0xF4
+                    && Byte.toInt (String.byteAt es 5) == 0x8F
+                    && Byte.toInt (String.byteAt es 6) == 0xBF
+                    && Byte.toInt (String.byteAt es 7) == 0xBF
+                  Nothing -> False
+              Err _ -> False)
+          okRejectBadSurrogates =
+            let rejectEsc = \raw ->
+                  case parse raw of
+                    Err (InvalidEscape _) -> True
+                    _ -> False
+            in rejectEsc &"\"\\ud83d\""
+            && rejectEsc &"\"\\ude00\""
+            && rejectEsc &"\"\\ud83d\\u0041\""
+            && rejectEsc &"\"\\ud83d\\ud83d\""
+            && rejectEsc &"\"\\ude00\\ud83d\""
+            && rejectEsc &"\"\\ud83d\\u12\""
           okRejectTrail = case parse &"123 extra" of
             Err (TrailingTokens _) -> True
             _ -> False
           okRejectBadNum = case parse &"01" of
             Err _ -> True
             _ -> False
-      in okName && okVer && okNested && okRoundtrip && okRejectTrail && okRejectBadNum
+      in okName && okVer && okNested && okRoundtrip
+         && okInt32000 && okInt53 && okIntBounds && okSmallFloat
+         && okSurrogate && okSurrogateBounds && okRejectBadSurrogates
+         && okRejectTrail && okRejectBadNum

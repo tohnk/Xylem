@@ -2356,20 +2356,336 @@ XyString *xylem_debug_uint64(uint64_t v) {
     return xylem_str_format("%" PRIu64, v);
 }
 
+/* Shortest round-trip IEEE 754 binary64 decimal formatter (Dragon4 / Burger-Dybvig).
+ * Matches `Xylem.Core.formatFiniteFloat` in `Xylem/Core/Eval.lean` bit-for-bit on every
+ * finite IEEE 754 double, with zero heap allocation and zero libc locale/printf quirks. */
+#define XY_BI_CAP 48
+
+typedef struct {
+    uint32_t limbs[XY_BI_CAP];
+    int len;
+} XyBigInt;
+
+static void xy_bi_set_u64(XyBigInt *b, uint64_t v) {
+    if (v == 0) {
+        b->len = 0;
+    } else if (v <= 0xFFFFFFFFULL) {
+        b->limbs[0] = (uint32_t)v;
+        b->len = 1;
+    } else {
+        b->limbs[0] = (uint32_t)(v & 0xFFFFFFFFULL);
+        b->limbs[1] = (uint32_t)(v >> 32);
+        b->len = 2;
+    }
+}
+
+static void xy_bi_mul_u32(XyBigInt *b, uint32_t m) {
+    if (b->len == 0 || m == 1) return;
+    if (m == 0) { b->len = 0; return; }
+    uint64_t carry = 0;
+    for (int i = 0; i < b->len; i++) {
+        uint64_t prod = (uint64_t)b->limbs[i] * (uint64_t)m + carry;
+        b->limbs[i] = (uint32_t)(prod & 0xFFFFFFFFULL);
+        carry = prod >> 32;
+    }
+    if (carry != 0) {
+        if (b->len >= XY_BI_CAP) {
+            xylem_trap("float format overflow");
+        }
+        b->limbs[b->len++] = (uint32_t)carry;
+    }
+}
+
+static void xy_bi_mul_pow5(XyBigInt *b, int exp5) {
+    static const uint32_t pow5_tbl[14] = {
+        1U, 5U, 25U, 125U, 625U, 3125U, 15625U, 78125U, 390625U,
+        1953125U, 9765625U, 48828125U, 244140625U, 1220703125U
+    };
+    while (exp5 >= 13) {
+        xy_bi_mul_u32(b, pow5_tbl[13]);
+        exp5 -= 13;
+    }
+    if (exp5 > 0) {
+        xy_bi_mul_u32(b, pow5_tbl[exp5]);
+    }
+}
+
+static void xy_bi_shl(XyBigInt *b, int bits) {
+    if (b->len == 0 || bits <= 0) return;
+    int word_shift = bits / 32;
+    int bit_shift = bits % 32;
+    if (bit_shift == 0) {
+        if (b->len + word_shift > XY_BI_CAP) {
+            xylem_trap("float format overflow");
+        }
+        for (int i = b->len - 1; i >= 0; i--) {
+            b->limbs[i + word_shift] = b->limbs[i];
+        }
+        for (int i = 0; i < word_shift; i++) {
+            b->limbs[i] = 0;
+        }
+        b->len += word_shift;
+    } else {
+        int old_len = b->len;
+        uint32_t top = b->limbs[old_len - 1] >> (32 - bit_shift);
+        int new_len = old_len + word_shift + (top != 0 ? 1 : 0);
+        if (new_len > XY_BI_CAP) {
+            xylem_trap("float format overflow");
+        }
+        if (top != 0) {
+            b->limbs[old_len + word_shift] = top;
+        }
+        for (int i = old_len - 1; i >= 0; i--) {
+            uint32_t cur = b->limbs[i];
+            uint32_t next_low = (i > 0) ? (b->limbs[i - 1] >> (32 - bit_shift)) : 0;
+            b->limbs[i + word_shift] = (cur << bit_shift) | next_low;
+        }
+        for (int i = 0; i < word_shift; i++) {
+            b->limbs[i] = 0;
+        }
+        b->len = new_len;
+    }
+}
+
+static int xy_bi_cmp(const XyBigInt *a, const XyBigInt *b) {
+    if (a->len != b->len) return (a->len < b->len) ? -1 : 1;
+    for (int i = a->len - 1; i >= 0; i--) {
+        if (a->limbs[i] != b->limbs[i]) return (a->limbs[i] < b->limbs[i]) ? -1 : 1;
+    }
+    return 0;
+}
+
+static void xy_bi_add(XyBigInt *dst, const XyBigInt *a, const XyBigInt *b) {
+    int max_len = (a->len > b->len) ? a->len : b->len;
+    uint64_t carry = 0;
+    for (int i = 0; i < max_len; i++) {
+        uint64_t av = (i < a->len) ? (uint64_t)a->limbs[i] : 0;
+        uint64_t bv = (i < b->len) ? (uint64_t)b->limbs[i] : 0;
+        uint64_t sum = av + bv + carry;
+        dst->limbs[i] = (uint32_t)(sum & 0xFFFFFFFFULL);
+        carry = sum >> 32;
+    }
+    dst->len = max_len;
+    if (carry != 0) {
+        if (dst->len >= XY_BI_CAP) {
+            xylem_trap("float format overflow");
+        }
+        dst->limbs[dst->len++] = (uint32_t)carry;
+    }
+}
+
+/* Assumes a >= b. Computes a -= b. */
+static void xy_bi_sub_inplace(XyBigInt *a, const XyBigInt *b) {
+    int64_t borrow = 0;
+    for (int i = 0; i < a->len; i++) {
+        int64_t av = (int64_t)a->limbs[i];
+        int64_t bv = (i < b->len) ? (int64_t)b->limbs[i] : 0;
+        int64_t diff = av - bv - borrow;
+        if (diff < 0) {
+            diff += ((int64_t)1 << 32);
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        a->limbs[i] = (uint32_t)diff;
+    }
+    while (a->len > 0 && a->limbs[a->len - 1] == 0) {
+        a->len--;
+    }
+}
+
+static bool xy_bi_high_cond(const XyBigInt *r, const XyBigInt *mp, const XyBigInt *s, bool is_even) {
+    XyBigInt sum;
+    xy_bi_add(&sum, r, mp);
+    int c = xy_bi_cmp(&sum, s);
+    return is_even ? (c >= 0) : (c > 0);
+}
+
+static int64_t xy_format_finite_double(double v, char out[64]) {
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    bool sign = (bits >> 63) != 0;
+    int exp_bits = (int)((bits >> 52) & 0x7FFU);
+    uint64_t mant_bits = bits & 0xFFFFFFFFFFFFFULL;
+    if (exp_bits == 0x7FF) {
+        const char *s = (mant_bits != 0) ? "NaN" : (sign ? "-Inf" : "Inf");
+        size_t n = strlen(s);
+        memcpy(out, s, n + 1);
+        return (int64_t)n;
+    }
+    if (exp_bits == 0 && mant_bits == 0) {
+        const char *s = sign ? "-0.0" : "0.0";
+        size_t n = strlen(s);
+        memcpy(out, s, n + 1);
+        return (int64_t)n;
+    }
+    uint64_t m;
+    int e2;
+    bool lower_closer;
+    if (exp_bits == 0) {
+        m = mant_bits;
+        e2 = -1074;
+        lower_closer = false;
+    } else {
+        m = (1ULL << 52) | mant_bits;
+        e2 = exp_bits - 1075;
+        lower_closer = (mant_bits == 0 && exp_bits > 1);
+    }
+    bool is_even = ((m & 1ULL) == 0);
+    int r2, s2, mp2, mm2;
+    if (e2 >= 0) {
+        if (lower_closer) { r2 = e2 + 2; s2 = 2; mp2 = e2 + 1; mm2 = e2; }
+        else              { r2 = e2 + 1; s2 = 1; mp2 = e2;     mm2 = e2; }
+    } else {
+        if (lower_closer) { r2 = 2; s2 = -e2 + 2; mp2 = 1; mm2 = 0; }
+        else              { r2 = 1; s2 = -e2 + 1; mp2 = 0; mm2 = 0; }
+    }
+    int bit_len = 0;
+    for (uint64_t tmp = m; tmp != 0; tmp >>= 1) bit_len++;
+    int e_msb = (bit_len - 1) + e2;
+    int64_t prod = (int64_t)e_msb * 78913;
+    int k0 = (int)(prod >= 0 ? (prod / 262144) : -(((-prod) + 262143) / 262144));
+    int r5 = 0, s5 = 0;
+    if (k0 >= 0) {
+        s5 = k0;
+        s2 += k0;
+    } else {
+        int nk = -k0;
+        r5 = nk;
+        r2 += nk;
+        mp2 += nk;
+        mm2 += nk;
+    }
+    int min2 = r2;
+    if (s2 < min2) min2 = s2;
+    if (mp2 < min2) min2 = mp2;
+    if (mm2 < min2) min2 = mm2;
+
+    XyBigInt r, s, mp, mm;
+    xy_bi_set_u64(&r, m);  xy_bi_mul_pow5(&r, r5);  xy_bi_shl(&r, r2 - min2);
+    xy_bi_set_u64(&s, 1);  xy_bi_mul_pow5(&s, s5);  xy_bi_shl(&s, s2 - min2);
+    xy_bi_set_u64(&mp, 1); xy_bi_mul_pow5(&mp, r5); xy_bi_shl(&mp, mp2 - min2);
+    xy_bi_set_u64(&mm, 1); xy_bi_mul_pow5(&mm, r5); xy_bi_shl(&mm, mm2 - min2);
+
+    int dec_exp = k0;
+    for (int iter = 0; iter < 8; iter++) {
+        XyBigInt r10 = r, mp10 = mp;
+        xy_bi_mul_u32(&r10, 10);
+        xy_bi_mul_u32(&mp10, 10);
+        if (!xy_bi_high_cond(&r10, &mp10, &s, is_even)) {
+            r = r10;
+            mp = mp10;
+            xy_bi_mul_u32(&mm, 10);
+            dec_exp--;
+        } else {
+            break;
+        }
+    }
+    for (int iter = 0; iter < 8; iter++) {
+        if (xy_bi_high_cond(&r, &mp, &s, is_even)) {
+            xy_bi_mul_u32(&s, 10);
+            dec_exp++;
+        } else {
+            break;
+        }
+    }
+
+    char digs[24];
+    int ndigs = 0;
+    for (int step = 0; step < 24; step++) {
+        xy_bi_mul_u32(&r, 10);
+        xy_bi_mul_u32(&mp, 10);
+        xy_bi_mul_u32(&mm, 10);
+        int q = 0;
+        while (xy_bi_cmp(&r, &s) >= 0) {
+            xy_bi_sub_inplace(&r, &s);
+            q++;
+        }
+        int cmp_low = xy_bi_cmp(&r, &mm);
+        bool low = is_even ? (cmp_low <= 0) : (cmp_low < 0);
+        bool high = xy_bi_high_cond(&r, &mp, &s, is_even);
+        if (!low && !high) {
+            digs[ndigs++] = (char)('0' + q);
+        } else if (low && !high) {
+            digs[ndigs++] = (char)('0' + q);
+            break;
+        } else if (!low && high) {
+            digs[ndigs++] = (char)('0' + q + 1);
+            break;
+        } else {
+            XyBigInt r2x = r;
+            xy_bi_shl(&r2x, 1);
+            int c2 = xy_bi_cmp(&r2x, &s);
+            int d = (c2 < 0) ? q : ((c2 > 0) ? (q + 1) : ((q % 2 == 0) ? q : (q + 1)));
+            digs[ndigs++] = (char)('0' + d);
+            break;
+        }
+    }
+
+    int pos = 0;
+    if (sign) out[pos++] = '-';
+    int exp = dec_exp - 1;
+    if (exp >= -4 && exp < 16) {
+        if (dec_exp <= 0) {
+            out[pos++] = '0';
+            out[pos++] = '.';
+            for (int i = 0; i < -dec_exp; i++) out[pos++] = '0';
+            for (int i = 0; i < ndigs; i++) out[pos++] = digs[i];
+        } else if (dec_exp < ndigs) {
+            for (int i = 0; i < dec_exp; i++) out[pos++] = digs[i];
+            out[pos++] = '.';
+            for (int i = dec_exp; i < ndigs; i++) out[pos++] = digs[i];
+        } else {
+            for (int i = 0; i < ndigs; i++) out[pos++] = digs[i];
+            for (int i = ndigs; i < dec_exp; i++) out[pos++] = '0';
+            out[pos++] = '.';
+            out[pos++] = '0';
+        }
+    } else {
+        out[pos++] = digs[0];
+        if (ndigs > 1) {
+            out[pos++] = '.';
+            for (int i = 1; i < ndigs; i++) out[pos++] = digs[i];
+        }
+        out[pos++] = 'e';
+        int en = snprintf(out + pos, (size_t)(64 - pos), "%d", exp);
+        if (en < 0 || pos + en >= 64) {
+            xylem_trap("format error");
+        }
+        pos += en;
+    }
+    out[pos] = '\0';
+    return (int64_t)pos;
+}
+
 XyString *xylem_debug_float(double v) {
-    return xylem_str_format("%f", v);
+    char buf[64];
+    int64_t len = xy_format_finite_double(v, buf);
+    return xylem_str_from_lit((const uint8_t *)buf, len);
 }
 
 XyString *xylem_debug_vec2(float x, float y) {
-    return xylem_str_format("Vec2(%f, %f)", (double)x, (double)y);
+    char bx[64], by[64];
+    (void)xy_format_finite_double((double)x, bx);
+    (void)xy_format_finite_double((double)y, by);
+    return xylem_str_format("Vec2(%s, %s)", bx, by);
 }
 
 XyString *xylem_debug_vec3(float x, float y, float z) {
-    return xylem_str_format("Vec3(%f, %f, %f)", (double)x, (double)y, (double)z);
+    char bx[64], by[64], bz[64];
+    (void)xy_format_finite_double((double)x, bx);
+    (void)xy_format_finite_double((double)y, by);
+    (void)xy_format_finite_double((double)z, bz);
+    return xylem_str_format("Vec3(%s, %s, %s)", bx, by, bz);
 }
 
 XyString *xylem_debug_vec4(float x, float y, float z, float w) {
-    return xylem_str_format("Vec4(%f, %f, %f, %f)", (double)x, (double)y, (double)z, (double)w);
+    char bx[64], by[64], bz[64], bw[64];
+    (void)xy_format_finite_double((double)x, bx);
+    (void)xy_format_finite_double((double)y, by);
+    (void)xy_format_finite_double((double)z, bz);
+    (void)xy_format_finite_double((double)w, bw);
+    return xylem_str_format("Vec4(%s, %s, %s, %s)", bx, by, bz, bw);
 }
 
 XyString *xylem_debug_char(uint32_t cp) {

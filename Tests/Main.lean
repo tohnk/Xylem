@@ -4796,8 +4796,25 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     "             && (Float.parse (String.asSlice &fBad5) == Nothing)\n" ++
     "             && (Float.parse (String.asSlice &fBad6) == Nothing)\n" ++
     "             && (Float.parse (String.asSlice &fBad7) == Nothing)\n" ++
-    "             && (String.fromFloat 1.5 == \"1.500000\")\n" ++
-    "  in case okPreds && okStrip && okJoin && okInt && okFloat of\n" ++
+    "             && (String.fromFloat 1.5 == \"1.5\")\n" ++
+    "             && (String.fromFloat 0.0 == \"0.0\")\n" ++
+    "             && (String.fromFloat (Float.neg 0.0) == \"-0.0\")\n" ++
+    "             && (String.fromFloat 0.1 == \"0.1\")\n" ++
+    "             && (String.fromFloat 0.3 == \"0.3\")\n" ++
+    "             && (String.fromFloat 32000.0 == \"32000.0\")\n" ++
+    "             && (String.fromFloat 0.0001 == \"0.0001\")\n" ++
+    "             && (String.fromFloat 0.0000001 == \"1e-7\")\n" ++
+    "             && (String.fromFloat 1.0e100 == \"1e100\")\n" ++
+    "             && (String.fromFloat (-1.7976931348623157e308) == \"-1.7976931348623157e308\")\n" ++
+    "             && (String.fromFloat 2.2250738585072014e-308 == \"2.2250738585072014e-308\")\n" ++
+    "             && (String.fromFloat 5.0e-324 == \"5e-324\")\n" ++
+    "      rtSmall = String.fromFloat 0.0000001\n" ++
+    "      rtMax = String.fromFloat (-1.7976931348623157e308)\n" ++
+    "      rtMinSub = String.fromFloat 5.0e-324\n" ++
+    "      okFloatRt = (Float.parse (String.asSlice &rtSmall) == Just 0.0000001)\n" ++
+    "               && (Float.parse (String.asSlice &rtMax) == Just (-1.7976931348623157e308))\n" ++
+    "               && (Float.parse (String.asSlice &rtMinSub) == Just 5.0e-324)\n" ++
+    "  in case okPreds && okStrip && okJoin && okInt && okFloat && okFloatRt of\n" ++
     "    True -> 909\n" ++
     "    False -> -1\n"
   runDifferentialModules tc "cli_stdlib_string_and_float_parse"
@@ -6163,7 +6180,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     throw <| IO.userError s!"FAIL [block_d_json_cli_query_eq]: exit={jcQueryEq.exitCode} stdout=`{jcQueryEq.stdout}` stderr=`{jcQueryEq.stderr}`"
   let jcQuerySp <- IO.Process.output
     { cmd := jsonCliBin.toString, args := #["query", (jsonDir / "good.json").toString, "--key", "server.port"], env := leakEnv }
-  if jcQuerySp.exitCode != 0 || jcQuerySp.stdout != "443.000000\n" then
+  if jcQuerySp.exitCode != 0 || jcQuerySp.stdout != "443\n" then
     throw <| IO.userError s!"FAIL [block_d_json_cli_query_sp]: exit={jcQuerySp.exitCode} stdout=`{jcQuerySp.stdout}` stderr=`{jcQuerySp.stderr}`"
   let jcMissing <- IO.Process.output
     { cmd := jsonCliBin.toString, args := #["query", (jsonDir / "good.json").toString, "--key=server.nope"], env := leakEnv }
@@ -6237,6 +6254,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- Discriminating runtime regression test 1 (surfaced by stateful libFuzzer + ASan on runtime/xylem_rt.c):
   -- `xylem_debug_float` previously formatted `%f` into `char buf[64]` and passed the untruncated `snprintf`
   -- return length `n` to `xylem_str_from_lit`, causing a stack-buffer-over-read for any finite `|v| >= 1e56`.
+  -- Now uses shortest round-trip Dragon4 formatting across `String.fromFloat`, `Float.debug`, and `Vec*.debug`.
   let bigFloatSrc :=
     "shell module FuzzRegBigFloat exposing (main)\n\n" ++
     "record BigF = { v : Float, q : Vec4 } deriving (Debug)\n\n" ++
@@ -6246,16 +6264,16 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      sMax = String.fromFloat (-1.7976931348623157e308)\n" ++
     "      bf = BigF { v = 1.0e100, q = Vec4.new 3.4e38f32 (-3.4e38f32) 1.0f32 0.0f32 }\n" ++
     "      dbg = BigF.debug &bf\n" ++
-    "      okLen = (String.length &s100 == 108) && (String.length &sMax == 317) && (String.length &dbg > 150)\n" ++
-    "      c = Console.printInt c (String.length &s100)\n" ++
-    "      c = Console.printInt c (String.length &sMax)\n" ++
-    "      c = Console.print c &(case okLen of\n" ++
+    "      okFmt = (s100 == \"1e100\") && (sMax == \"-1.7976931348623157e308\") && (String.length &dbg > 40)\n" ++
+    "      c = Console.print c &s100\n" ++
+    "      c = Console.print c &sMax\n" ++
+    "      c = Console.print c &(case okFmt of\n" ++
     "            True -> \"big_float_ok\"\n" ++
     "            False -> \"big_float_bad\")\n" ++
     "  in c\n"
   runNativeCase tc "fuzz_reg_rt_debug_float_large_no_stack_overflow"
     [("FuzzRegBigFloat.xy", bigFloatSrc)] []
-    "108\n317\nbig_float_ok\n"
+    "1e100\n-1.7976931348623157e308\nbig_float_ok\n"
 
   -- Discriminating runtime regression test 2 (surfaced by stateful libFuzzer on runtime/xylem_rt.c):
   -- `xylem_qsort_str_cmp` previously returned `xylem_str_cmp(sa, sb)` (Xylem Ordering tag 0/1/2) directly

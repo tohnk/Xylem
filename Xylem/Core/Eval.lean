@@ -49,17 +49,128 @@ inductive Val where
   | closure (cloFnName : String) (captures : List Val)
   deriving Repr, BEq
 
+/-- Shortest round-trip IEEE 754 binary64 decimal formatter (Dragon4 / Burger–Dybvig).
+    Matches `xy_format_finite_double` in `runtime/xylem_rt.c` bit-for-bit on every finite `Float`,
+    always emitting valid float syntax (contains `.` or `e`) that round-trips bit-exactly through
+    `Float.parse` / `strtod`. -/
+def formatFiniteFloat (f : Float) : String :=
+  let bits : UInt64 := f.toBits
+  let sign : Bool := (bits >>> 63) != 0
+  let expBits : Nat := ((bits >>> 52) &&& 0x7FF).toNat
+  let mantBits : Nat := (bits &&& 0xFFFFFFFFFFFFF).toNat
+  if expBits == 0x7FF then
+    if mantBits != 0 then "NaN" else if sign then "-Inf" else "Inf"
+  else if expBits == 0 && mantBits == 0 then
+    if sign then "-0.0" else "0.0"
+  else
+    let (m, e2, lowerCloser) : Nat × Int × Bool :=
+      if expBits == 0 then
+        (mantBits, -1074, false)
+      else
+        ((1 <<< 52) + mantBits, Int.ofNat expBits - 1075, mantBits == 0 && expBits > 1)
+    let isEven : Bool := m % 2 == 0
+    let (r2_0, s2_0, mp2_0, mm2_0) : Int × Int × Int × Int :=
+      if e2 >= 0 then
+        if lowerCloser then (e2 + 2, 2, e2 + 1, e2)
+        else (e2 + 1, 1, e2, e2)
+      else
+        if lowerCloser then (2, -e2 + 2, 1, 0)
+        else (1, -e2 + 1, 0, 0)
+    let rec bitLen (fuel : Nat) (x : Nat) (acc : Nat) : Nat :=
+      match fuel with
+      | 0 => acc
+      | fuel' + 1 => if x == 0 then acc else bitLen fuel' (x >>> 1) (acc + 1)
+    let eMsb : Int := Int.ofNat (bitLen 64 m 0 - 1) + e2
+    let k0 : Int := (eMsb * 78913).fdiv 262144
+    let (r2_1, s2_1, mp2_1, mm2_1, r5, s5) : Int × Int × Int × Int × Nat × Nat :=
+      if k0 >= 0 then
+        (r2_0, s2_0 + k0, mp2_0, mm2_0, 0, k0.toNat)
+      else
+        let nk := (-k0).toNat
+        (r2_0 + (-k0), s2_0, mp2_0 + (-k0), mm2_0 + (-k0), nk, 0)
+    let min2 : Int := min (min r2_1 s2_1) (min mp2_1 mm2_1)
+    let p5r : Nat := 5 ^ r5
+    let p5s : Nat := 5 ^ s5
+    let r0 : Nat := (m * p5r) <<< (r2_1 - min2).toNat
+    let s0 : Nat := p5s <<< (s2_1 - min2).toNat
+    let mp0 : Nat := p5r <<< (mp2_1 - min2).toNat
+    let mm0 : Nat := p5r <<< (mm2_1 - min2).toNat
+    let highCond (rv mpv sv : Nat) : Bool :=
+      if isEven then rv + mpv >= sv else rv + mpv > sv
+    let rec scaleDown (fuel : Nat) (rv mpv mmv sv : Nat) (k : Int) : Nat × Nat × Nat × Nat × Int :=
+      match fuel with
+      | 0 => (rv, mpv, mmv, sv, k)
+      | fuel' + 1 =>
+        if !(highCond (rv * 10) (mpv * 10) sv) then
+          scaleDown fuel' (rv * 10) (mpv * 10) (mmv * 10) sv (k - 1)
+        else (rv, mpv, mmv, sv, k)
+    let rec scaleUp (fuel : Nat) (rv mpv mmv sv : Nat) (k : Int) : Nat × Nat × Nat × Nat × Int :=
+      match fuel with
+      | 0 => (rv, mpv, mmv, sv, k)
+      | fuel' + 1 =>
+        if highCond rv mpv sv then
+          scaleUp fuel' rv mpv mmv (sv * 10) (k + 1)
+        else (rv, mpv, mmv, sv, k)
+    let (r1, mp1, mm1, s1, k1) := scaleDown 8 r0 mp0 mm0 s0 k0
+    let (r2, mp2, mm2, s2, decExp) := scaleUp 8 r1 mp1 mm1 s1 k1
+    let rec genDigits (fuel : Nat) (rv mpv mmv sv : Nat) (acc : List Nat) : List Nat :=
+      match fuel with
+      | 0 => acc.reverse
+      | fuel' + 1 =>
+        let r10 := rv * 10
+        let mp10 := mpv * 10
+        let mm10 := mmv * 10
+        let q := r10 / sv
+        let rem := r10 % sv
+        let low := if isEven then rem <= mm10 else rem < mm10
+        let high := if isEven then rem + mp10 >= sv else rem + mp10 > sv
+        if !low && !high then
+          genDigits fuel' rem mp10 mm10 sv (q :: acc)
+        else if low && !high then
+          (q :: acc).reverse
+        else if !low && high then
+          ((q + 1) :: acc).reverse
+        else
+          let rem2 := rem * 2
+          let d :=
+            if rem2 < sv then q
+            else if rem2 > sv then q + 1
+            else if q % 2 == 0 then q else q + 1
+          (d :: acc).reverse
+    let digs := genDigits 24 r2 mp2 mm2 s2 []
+    let digStr := String.ofList (digs.map fun d => Char.ofNat ('0'.toNat + d))
+    let n := digs.length
+    let exp := decExp - 1
+    let pfx := if sign then "-" else ""
+    if exp >= -4 && exp < 16 then
+      if decExp <= 0 then
+        pfx ++ "0." ++ String.ofList (List.replicate (-decExp).toNat '0') ++ digStr
+      else if decExp.toNat < n then
+        let kNat := decExp.toNat
+        let pre := String.ofList (digs.take kNat |>.map fun d => Char.ofNat ('0'.toNat + d))
+        let post := String.ofList (digs.drop kNat |>.map fun d => Char.ofNat ('0'.toNat + d))
+        pfx ++ pre ++ "." ++ post
+      else
+        pfx ++ digStr ++ String.ofList (List.replicate (decExp.toNat - n) '0') ++ ".0"
+    else
+      if n <= 1 then
+        pfx ++ digStr ++ "e" ++ toString exp
+      else
+        let first := String.ofList (digs.take 1 |>.map fun d => Char.ofNat ('0'.toNat + d))
+        let rest := String.ofList (digs.drop 1 |>.map fun d => Char.ofNat ('0'.toNat + d))
+        pfx ++ first ++ "." ++ rest ++ "e" ++ toString exp
+
 def Val.render : Val -> String
   | .int n => toString n
   | .int32 n => toString n
   | .uint32 n => toString n
   | .uint64 n => toString n
   | .byte n => toString n
-  | .float f => toString f
-  | .float32 f => toString f.toFloat
-  | .vec2 x y => s!"Vec2({x.toFloat}, {y.toFloat})"
-  | .vec3 x y z => s!"Vec3({x.toFloat}, {y.toFloat}, {z.toFloat})"
-  | .vec4 x y z w => s!"Vec4({x.toFloat}, {y.toFloat}, {z.toFloat}, {w.toFloat})"
+  | .float f => formatFiniteFloat f
+  | .float32 f => formatFiniteFloat f.toFloat
+  | .vec2 x y => s!"Vec2({formatFiniteFloat x.toFloat}, {formatFiniteFloat y.toFloat})"
+  | .vec3 x y z => s!"Vec3({formatFiniteFloat x.toFloat}, {formatFiniteFloat y.toFloat}, {formatFiniteFloat z.toFloat})"
+  | .vec4 x y z w => s!"Vec4({formatFiniteFloat x.toFloat}, {formatFiniteFloat y.toFloat}, {formatFiniteFloat z.toFloat}, {formatFiniteFloat w.toFloat})"
   | .bool true => "True"
   | .bool false => "False"
   | .char c => s!"'{c}'"
@@ -495,7 +606,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | _ => .internalError "type error in Core IR stringFromInt"
   | .stringFromFloat =>
     match v with
-    | .float f => .ok (.string (toString f))
+    | .float f => .ok (.string (formatFiniteFloat f))
     | _ => .internalError "type error in Core IR stringFromFloat"
   | .floatParse =>
     let mbName := match resTy with | .adt n => n | _ => "Maybe$$1_Float"
@@ -751,11 +862,11 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .uint32 n => .ok (.string (toString n))
     | .uint64 n => .ok (.string (toString n))
     | .byte n => .ok (.string (toString n))
-    | .float f => .ok (.string (toString f))
-    | .float32 f => .ok (.string (toString f.toFloat))
-    | .vec2 x y => .ok (.string s!"Vec2({x.toFloat}, {y.toFloat})")
-    | .vec3 x y z => .ok (.string s!"Vec3({x.toFloat}, {y.toFloat}, {z.toFloat})")
-    | .vec4 x y z w => .ok (.string s!"Vec4({x.toFloat}, {y.toFloat}, {z.toFloat}, {w.toFloat})")
+    | .float f => .ok (.string (formatFiniteFloat f))
+    | .float32 f => .ok (.string (formatFiniteFloat f.toFloat))
+    | .vec2 x y => .ok (.string s!"Vec2({formatFiniteFloat x.toFloat}, {formatFiniteFloat y.toFloat})")
+    | .vec3 x y z => .ok (.string s!"Vec3({formatFiniteFloat x.toFloat}, {formatFiniteFloat y.toFloat}, {formatFiniteFloat z.toFloat})")
+    | .vec4 x y z w => .ok (.string s!"Vec4({formatFiniteFloat x.toFloat}, {formatFiniteFloat y.toFloat}, {formatFiniteFloat z.toFloat}, {formatFiniteFloat w.toFloat})")
     | .bool true => .ok (.string "True")
     | .bool false => .ok (.string "False")
     | .char c => .ok (.string s!"'{c}'")

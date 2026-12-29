@@ -1,0 +1,75 @@
+core module Std.Maybe exposing
+  ( isJust
+  , isNothing
+  , map
+  , andThen
+  , unwrapOr
+  , unwrapOrElse
+  , orElse
+  , okOr
+  , okOrElse
+  , filter
+  )
+
+isJust : &Maybe (linear a) -> Bool
+isJust m =
+  case m of
+    Just _ -> True
+    Nothing -> False
+
+isNothing : &Maybe (linear a) -> Bool
+isNothing m =
+  case m of
+    Just _ -> False
+    Nothing -> True
+
+map : (linear a -> linear b) -> Maybe (linear a) -> Maybe (linear b)
+map f m =
+  case m of
+    Just v -> Just (f v)
+    Nothing -> Nothing
+
+andThen : (linear a -> Maybe (linear b)) -> Maybe (linear a) -> Maybe (linear b)
+andThen f m =
+  case m of
+    Just v -> f v
+    Nothing -> Nothing
+
+unwrapOr : a -> Maybe a -> a
+unwrapOr fallback m =
+  case m of
+    Just v -> v
+    Nothing -> fallback
+
+unwrapOrElse : (Unit -> linear a) -> Maybe (linear a) -> linear a
+unwrapOrElse f m =
+  case m of
+    Just v -> v
+    Nothing -> f ()
+
+orElse : (Unit -> Maybe (linear a)) -> Maybe (linear a) -> Maybe (linear a)
+orElse f m =
+  case m of
+    Just v -> Just v
+    Nothing -> f ()
+
+okOr : e -> Maybe (linear a) -> Result e (linear a)
+okOr err m =
+  case m of
+    Just v -> Ok v
+    Nothing -> Err err
+
+okOrElse : (Unit -> linear e) -> Maybe (linear a) -> Result (linear e) (linear a)
+okOrElse f m =
+  case m of
+    Just v -> Ok v
+    Nothing -> Err (f ())
+
+filter : (&a -> Bool) -> Maybe a -> Maybe a
+filter pred m =
+  case m of
+    Just v ->
+      case pred &v of
+        True -> Just v
+        False -> Nothing
+    Nothing -> Nothing

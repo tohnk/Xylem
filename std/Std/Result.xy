@@ -1,0 +1,72 @@
+core module Std.Result exposing
+  ( isOk
+  , isErr
+  , map
+  , mapErr
+  , andThen
+  , orElse
+  , unwrapOr
+  , unwrapOrElse
+  , toMaybe
+  , errToMaybe
+  )
+
+isOk : &Result (linear e) (linear a) -> Bool
+isOk r =
+  case r of
+    Ok _ -> True
+    Err _ -> False
+
+isErr : &Result (linear e) (linear a) -> Bool
+isErr r =
+  case r of
+    Ok _ -> False
+    Err _ -> True
+
+map : (linear a -> linear b) -> Result (linear e) (linear a) -> Result (linear e) (linear b)
+map f r =
+  case r of
+    Ok v -> Ok (f v)
+    Err e -> Err e
+
+mapErr : (linear e1 -> linear e2) -> Result (linear e1) (linear a) -> Result (linear e2) (linear a)
+mapErr f r =
+  case r of
+    Ok v -> Ok v
+    Err e -> Err (f e)
+
+andThen : (linear a -> Result (linear e) (linear b)) -> Result (linear e) (linear a) -> Result (linear e) (linear b)
+andThen f r =
+  case r of
+    Ok v -> f v
+    Err e -> Err e
+
+orElse : (linear e1 -> Result (linear e2) (linear a)) -> Result (linear e1) (linear a) -> Result (linear e2) (linear a)
+orElse f r =
+  case r of
+    Ok v -> Ok v
+    Err e -> f e
+
+unwrapOr : a -> Result e a -> a
+unwrapOr fallback r =
+  case r of
+    Ok v -> v
+    Err _ -> fallback
+
+unwrapOrElse : (linear e -> linear a) -> Result (linear e) (linear a) -> linear a
+unwrapOrElse f r =
+  case r of
+    Ok v -> v
+    Err e -> f e
+
+toMaybe : Result e (linear a) -> Maybe (linear a)
+toMaybe r =
+  case r of
+    Ok v -> Just v
+    Err _ -> Nothing
+
+errToMaybe : Result (linear e) a -> Maybe (linear e)
+errToMaybe r =
+  case r of
+    Ok _ -> Nothing
+    Err e -> Just e

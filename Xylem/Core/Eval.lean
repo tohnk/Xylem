@@ -506,6 +506,14 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .int32 n => .ok (.int n)
     | _ => .internalError "type error in Core IR int32ToInt"
+  | .int32WrapFromInt =>
+    match v with
+    | .int n => .ok (.int32 (Int32.ofInt n).toInt)
+    | _ => .internalError "type error in Core IR int32WrapFromInt"
+  | .int32FromUInt32 =>
+    match v with
+    | .uint32 n => .ok (.int32 (UInt32.ofNat n).toInt32.toInt)
+    | _ => .internalError "type error in Core IR int32FromUInt32"
   | .uint32FromInt =>
     let mName := match resTy with | .adt n => n | _ => "Maybe$$1_UInt32"
     match v with
@@ -517,6 +525,14 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .uint32 n => .ok (.int (Int.ofNat n))
     | _ => .internalError "type error in Core IR uint32ToInt"
+  | .uint32WrapFromInt =>
+    match v with
+    | .int n => .ok (.uint32 (Int32.ofInt n).toUInt32.toNat)
+    | _ => .internalError "type error in Core IR uint32WrapFromInt"
+  | .uint32FromInt32 =>
+    match v with
+    | .int32 n => .ok (.uint32 (Int32.ofInt n).toUInt32.toNat)
+    | _ => .internalError "type error in Core IR uint32FromInt32"
   | .uint64FromInt =>
     let mName := match resTy with | .adt n => n | _ => "Maybe$$1_UInt64"
     match v with
@@ -572,6 +588,18 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
       else
         .ok (.ctor mName 0 [])
     | _ => .internalError "type error in Core IR floatToInt"
+  | .floatToBits =>
+    match v with
+    | .float f => .ok (.uint64 f.toBits.toNat)
+    | _ => .internalError "type error in Core IR floatToBits"
+  | .floatFromBits =>
+    let mName := match resTy with | .adt n => n | _ => "Maybe$$1_Float"
+    match v with
+    | .uint64 n =>
+      let f := Float.ofBits (UInt64.ofNat n)
+      if !f.isNaN && !f.isInf then .ok (.ctor mName 1 [.float f])
+      else .ok (.ctor mName 0 [])
+    | _ => .internalError "type error in Core IR floatFromBits"
   | .float32Neg =>
     match v with
     | .float32 f => checkFiniteFloat32 (-f)
@@ -603,6 +631,18 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
       else
         .ok (.ctor mName 0 [])
     | _ => .internalError "type error in Core IR float32ToInt"
+  | .float32ToBits =>
+    match v with
+    | .float32 f => .ok (.uint32 f.toBits.toNat)
+    | _ => .internalError "type error in Core IR float32ToBits"
+  | .float32FromBits =>
+    let mName := match resTy with | .adt n => n | _ => "Maybe$$1_Float32"
+    match v with
+    | .uint32 n =>
+      let f := Float32.ofBits (UInt32.ofNat n)
+      if !f.isNaN && !f.isInf then .ok (.ctor mName 1 [.float32 f])
+      else .ok (.ctor mName 0 [])
+    | _ => .internalError "type error in Core IR float32FromBits"
   | .floatMathUn false mop =>
     match v with
     | .float f => evalFloatMathUn64 mop f
@@ -639,6 +679,10 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .byte n => .ok (.int (Int.ofNat n))
     | _ => .internalError "type error in Core IR byteToInt"
+  | .byteWrapFromInt =>
+    match v with
+    | .int n => .ok (.byte (Int8.ofInt n).toUInt8.toNat)
+    | _ => .internalError "type error in Core IR byteWrapFromInt"
   | .byteFromInt =>
     let mbName := match resTy with | .adt n => n | _ => "Maybe$$1_Byte"
     match v with
@@ -790,6 +834,14 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .string s => .ok (.strSlice s)
     | _ => .internalError "type error in Core IR stringAsSlice"
+  | .stringAsBytes =>
+    match v with
+    | .string s => .ok (.slice (s.toUTF8.toList.map (fun b => Val.byte b.toNat)))
+    | _ => .internalError "type error in Core IR stringAsBytes"
+  | .stringToBytes =>
+    match v with
+    | .string s => .ok (.array (s.toUTF8.toList.map (fun b => Val.byte b.toNat)))
+    | _ => .internalError "type error in Core IR stringToBytes"
   | .strSliceLen =>
     match v with
     | .strSlice s => liftIntResult (checkedI64 (Int.ofNat s.toUTF8.size))
@@ -798,6 +850,14 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .strSlice s => .ok (.string s)
     | _ => .internalError "type error in Core IR strSliceToString"
+  | .strSliceAsBytes =>
+    match v with
+    | .strSlice s => .ok (.slice (s.toUTF8.toList.map (fun b => Val.byte b.toNat)))
+    | _ => .internalError "type error in Core IR strSliceAsBytes"
+  | .strSliceToBytes =>
+    match v with
+    | .strSlice s => .ok (.array (s.toUTF8.toList.map (fun b => Val.byte b.toNat)))
+    | _ => .internalError "type error in Core IR strSliceToBytes"
   | .strSliceTrim =>
     match v with
     | .strSlice s =>
@@ -960,7 +1020,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .gcArena _ _ => .ok (.string "<GcArena>")
     | .closure _ _ | .gcRemapFn _ _ _ => .ok (.string "<fn>")
     | _ => .ok (.string "<opaque>")
-  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
+  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileReadText | .fileReadFileBytes | .fileClose
   | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll
   | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
@@ -1499,6 +1559,10 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     match lhs, rhs with
     | .array a, .array b => .ok (.array (a ++ b))
     | _, _ => .internalError "type error in arrayAppend"
+  | .arrayAppendSlice =>
+    match lhs, rhs with
+    | .array a, .slice b => .ok (.array (a ++ b))
+    | _, _ => .internalError "type error in arrayAppendSlice"
   | .arrayReplicate =>
     match lhs with
     | .int n =>
@@ -1625,7 +1689,7 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
         | none => .trap .invalidHandle
     | _, _ => .internalError "type error in gcArenaGet"
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
-  | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
+  | .fileWrite | .fileWriteBytes | .fileWriteText | .fileWriteFileBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
   | .chanSend | .chanRecvTimeout | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout =>
     .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 

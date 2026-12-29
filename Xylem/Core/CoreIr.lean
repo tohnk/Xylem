@@ -201,8 +201,12 @@ inductive CoreUnOp where
   | int32Neg
   | int32FromInt
   | int32ToInt
+  | int32WrapFromInt
+  | int32FromUInt32
   | uint32FromInt
   | uint32ToInt
+  | uint32WrapFromInt
+  | uint32FromInt32
   | uint64FromInt
   | uint64ToInt
   | uint64WrapFromInt
@@ -213,18 +217,23 @@ inductive CoreUnOp where
   | floatFromInt
   | floatToFloat32
   | floatToInt
+  | floatToBits
+  | floatFromBits
   | float32Neg
   | float32Abs
   | float32Sqrt
   | float32FromInt
   | float32ToFloat
   | float32ToInt
+  | float32ToBits
+  | float32FromBits
   | floatMathUn (isF32 : Bool) (op : FloatMathUnOp)
   | vecNeg (dim : Nat)
   | vecLength (dim : Nat)
   | vecProj (dim : Nat) (idx : Nat)
   | byteToInt
   | byteFromInt
+  | byteWrapFromInt
   | charToInt
   | charFromInt
   | stringLength
@@ -256,6 +265,8 @@ inductive CoreUnOp where
   | fileOpenRead
   | fileReadAll
   | fileReadBytes
+  | fileReadText
+  | fileReadFileBytes
   | fileClose
   | fileExists
   | fileRemove
@@ -300,9 +311,13 @@ inductive CoreUnOp where
   | sliceLen
   | sliceToArray
   | stringAsSlice
+  | stringAsBytes
+  | stringToBytes
   | strSliceLen
   | strSliceToString
   | strSliceTrim
+  | strSliceAsBytes
+  | strSliceToBytes
   | hashScalar
   | hashString
   | hashStrSlice
@@ -416,6 +431,7 @@ inductive CoreBinOp where
   | arrayGet
   | arrayPush
   | arrayAppend
+  | arrayAppendSlice
   | arrayReplicate
   | sliceGet
   | strSliceByteAt
@@ -436,6 +452,8 @@ inductive CoreBinOp where
   | consolePrintInt
   | fileWrite
   | fileWriteBytes
+  | fileWriteText
+  | fileWriteFileBytes
   | fileRename
   | fileReadChunk
   | fileChmod

@@ -384,25 +384,25 @@ inductive BuiltinOp where
   | intShl (w : IntWidth) | intLshr (w : IntWidth) | intAshr (w : IntWidth)
   | intRotl (w : IntWidth) | intRotr (w : IntWidth)
   | intCountOnes (w : IntWidth) | intLeadingZeros (w : IntWidth) | intTrailingZeros (w : IntWidth)
-  | int32FromInt | int32ToInt | int32Quot | int32Rem | int32Compare
-  | uint32FromInt | uint32ToInt | uint32Compare
+  | int32FromInt | int32ToInt | int32WrapFromInt | int32FromUInt32 | int32Quot | int32Rem | int32Compare
+  | uint32FromInt | uint32ToInt | uint32WrapFromInt | uint32FromInt32 | uint32Compare
   | uint64FromInt | uint64ToInt | uint64WrapFromInt | uint64WrapToInt | uint64Compare
   | floatAdd | floatSub | floatMul | floatDiv | floatNeg | floatAbs | floatSqrt
-  | floatLt | floatLe | floatGt | floatGe | floatCompare | floatFromInt | floatToFloat32 | floatToInt
+  | floatLt | floatLe | floatGt | floatGe | floatCompare | floatFromInt | floatToFloat32 | floatToInt | floatToBits | floatFromBits
   | float32Add | float32Sub | float32Mul | float32Div | float32Neg | float32Abs | float32Sqrt
-  | float32Lt | float32Le | float32Gt | float32Ge | float32Compare | float32FromInt | float32FromFloat | float32ToFloat | float32ToInt
+  | float32Lt | float32Le | float32Gt | float32Ge | float32Compare | float32FromInt | float32FromFloat | float32ToFloat | float32ToInt | float32ToBits | float32FromBits
   | floatMathUn (isF32 : Bool) (op : FloatMathUnOp)
   | floatMathBin (isF32 : Bool) (op : FloatMathBinOp)
   | vecNew (dim : Nat) | vecScale (dim : Nat) | vecDot (dim : Nat) | vecLength (dim : Nat) | vec3Cross
-  | byteFromInt | byteToInt | byteAdd | byteSub | byteCompare
+  | byteFromInt | byteToInt | byteWrapFromInt | byteAdd | byteSub | byteCompare
   | charFromInt | charToInt | charCompare
   | intQuot | intRem | intCompare
-  | boolCompare | unitCompare
+  | boolCompare | boolDebug | unitCompare
   -- Milestone 3 String / Array / Arena / Linear IO
-  | stringLength | stringAppend | stringFromInt | stringFromFloat | floatParse | stringCompare | stringByteAt | stringFromUtf8 | stringFromUtf8Lossy
-  | stringAsSlice | stringSlice | stringTrySlice
-  | strSliceLen | strSliceByteAt | strSliceSub | strSliceTrySub | strSliceToString | strSliceTrim | strSliceSplit | strSliceCompare
-  | arrayLength | arrayGet | arraySet | arrayPush | arrayPop | arrayReplace | arraySwap | arrayAppend | arrayReplicate
+  | stringLength | stringAppend | stringFromInt | stringFromFloat | stringFromBool | floatParse | stringCompare | stringByteAt | stringFromUtf8 | stringFromUtf8Lossy
+  | stringAsSlice | stringSlice | stringTrySlice | stringAsBytes | stringToBytes
+  | strSliceLen | strSliceByteAt | strSliceSub | strSliceTrySub | strSliceToString | strSliceTrim | strSliceSplit | strSliceCompare | strSliceAsBytes | strSliceToBytes
+  | arrayLength | arrayGet | arraySet | arrayPush | arrayPop | arrayReplace | arraySwap | arrayAppend | arrayExtend | arrayAppendSlice | arrayReplicate
   | arrayAsSlice | arraySlice | arrayTrySlice
   | sliceLen | sliceGet | sliceTryGet | sliceSub | sliceTrySub | sliceToArray
   | boxNew | boxUnbox | boxGet
@@ -415,6 +415,7 @@ inductive BuiltinOp where
   | parJoin | parMap
   | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine | consoleReadLineCancel
   | fileOpenWrite | fileOpenAppend | fileOpenRead | fileWrite | fileWriteBytes | fileReadAll | fileReadBytes | fileClose
+  | fileReadText | fileWriteText | fileReadFileBytes | fileWriteFileBytes
   | fileExists | fileRemove | fileRename | fileSync | fileSize | fileReadChunk | fileChmod | fileLock | fileTryLock | fileUnlock | fileIsDir | fileStat | fileSeek | dirList | dirCreateAll | dirCwd
   | processArgs | processRun | processRunCancel | processRunBytes
   | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose
@@ -431,6 +432,7 @@ inductive BuiltinOp where
 def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
+  | .fileReadText | .fileWriteText | .fileReadFileBytes | .fileWriteFileBytes
   | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
@@ -817,6 +819,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   let maybeChar := InferTy.con "Maybe" [] [.char]
   let maybeInt := InferTy.con "Maybe" [] [.int]
   let maybeFloat := InferTy.con "Maybe" [] [.float]
+  let maybeFloat32 := InferTy.con "Maybe" [] [.float32]
   let maybeStr := InferTy.con "Maybe" [] [.string]
   let maybeI32 := InferTy.con "Maybe" [] [.int32]
   let maybeU32 := InferTy.con "Maybe" [] [.uint32]
@@ -846,6 +849,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Float", "fromInt" => some (.floatFromInt, mono (.fn [.int] .float))
   | "Float", "toFloat32" => some (.floatToFloat32, mono (.fn [.float] .float32))
   | "Float", "toInt" => some (.floatToInt, mono (.fn [.float] maybeInt))
+  | "Float", "toBits" => some (.floatToBits, mono (.fn [.float] .uint64))
+  | "Float", "fromBits" => some (.floatFromBits, mono (.fn [.uint64] maybeFloat))
   | "Float", "parse" => some (.floatParse, mono (.fn [.strSlice "_elid0"] maybeFloat))
   | "Float", "sin" => some (.floatMathUn false .sin, mono (.fn [.float] .float))
   | "Float", "cos" => some (.floatMathUn false .cos, mono (.fn [.float] .float))
@@ -877,6 +882,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Float32", "fromFloat" => some (.float32FromFloat, mono (.fn [.float] .float32))
   | "Float32", "toFloat" => some (.float32ToFloat, mono (.fn [.float32] .float))
   | "Float32", "toInt" => some (.float32ToInt, mono (.fn [.float32] maybeInt))
+  | "Float32", "toBits" => some (.float32ToBits, mono (.fn [.float32] .uint32))
+  | "Float32", "fromBits" => some (.float32FromBits, mono (.fn [.uint32] maybeFloat32))
   | "Float32", "sin" => some (.floatMathUn true .sin, mono (.fn [.float32] .float32))
   | "Float32", "cos" => some (.floatMathUn true .cos, mono (.fn [.float32] .float32))
   | "Float32", "tan" => some (.floatMathUn true .tan, mono (.fn [.float32] .float32))
@@ -908,6 +915,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Byte", "max" => some (.intConst .u8 true, mono .byte)
   | "Byte", "fromInt" => some (.byteFromInt, mono (.fn [.int] maybeByte))
   | "Byte", "toInt" => some (.byteToInt, mono (.fn [.byte] .int))
+  | "Byte", "wrappingFromInt" => some (.byteWrapFromInt, mono (.fn [.int] .byte))
   | "Byte", "add" => some (.byteAdd, mono (.fn [.byte, .byte] .byte))
   | "Byte", "sub" => some (.byteSub, mono (.fn [.byte, .byte] .byte))
   | "Byte", "wrappingAdd" => some (.intWrapAdd .u8, mono (.fn [.byte, .byte] .byte))
@@ -952,6 +960,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Int32", "max" => some (.intConst .i32 true, mono .int32)
   | "Int32", "fromInt" => some (.int32FromInt, mono (.fn [.int] maybeI32))
   | "Int32", "toInt" => some (.int32ToInt, mono (.fn [.int32] .int))
+  | "Int32", "wrappingFromInt" => some (.int32WrapFromInt, mono (.fn [.int] .int32))
+  | "Int32", "fromUInt32" => some (.int32FromUInt32, mono (.fn [.uint32] .int32))
   | "Int32", "quot" => some (.int32Quot, mono (.fn [.int32, .int32] .int32))
   | "Int32", "rem" => some (.int32Rem, mono (.fn [.int32, .int32] .int32))
   | "Int32", "wrappingAdd" => some (.intWrapAdd .i32, mono (.fn [.int32, .int32] .int32))
@@ -974,6 +984,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "UInt32", "max" => some (.intConst .u32 true, mono .uint32)
   | "UInt32", "fromInt" => some (.uint32FromInt, mono (.fn [.int] maybeU32))
   | "UInt32", "toInt" => some (.uint32ToInt, mono (.fn [.uint32] .int))
+  | "UInt32", "wrappingFromInt" => some (.uint32WrapFromInt, mono (.fn [.int] .uint32))
+  | "UInt32", "fromInt32" => some (.uint32FromInt32, mono (.fn [.int32] .uint32))
   | "UInt32", "wrappingAdd" => some (.intWrapAdd .u32, mono (.fn [.uint32, .uint32] .uint32))
   | "UInt32", "wrappingSub" => some (.intWrapSub .u32, mono (.fn [.uint32, .uint32] .uint32))
   | "UInt32", "wrappingMul" => some (.intWrapMul .u32, mono (.fn [.uint32, .uint32] .uint32))
@@ -1011,6 +1023,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "UInt64", "trailingZeros" => some (.intTrailingZeros .u64, mono (.fn [.uint64] .int))
   | "UInt64", "compare" => some (.uint64Compare, mono (.fn [.borrow "_elid0" .uint64, .borrow "_elid1" .uint64] ordTy))
   | "Bool", "compare" => some (.boolCompare, mono (.fn [.borrow "_elid0" .bool, .borrow "_elid1" .bool] ordTy))
+  | "Bool", "debug" => some (.boolDebug, mono (.fn [.borrow "_elid0" .bool] .string))
   | "Unit", "compare" => some (.unitCompare, mono (.fn [.borrow "_elid0" .unit, .borrow "_elid1" .unit] ordTy))
   -- Stage 7: Built-in polymorphic `Ord.compare` & `Hash.hash`
   | "Ord", "compare" =>
@@ -1024,6 +1037,7 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "String", "append" => some (.stringAppend, mono (.fn [.string, .string] .string))
   | "String", "fromInt" => some (.stringFromInt, mono (.fn [.int] .string))
   | "String", "fromFloat" => some (.stringFromFloat, mono (.fn [.float] .string))
+  | "String", "fromBool" => some (.stringFromBool, mono (.fn [.bool] .string))
   | "String", "compare" => some (.stringCompare, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" .string] ordTy))
   | "String", "byteAt" => some (.stringByteAt, mono (.fn [.borrow "_elid0" .string, .int] .byte))
   | "String", "fromUtf8" => some (.stringFromUtf8, mono (.fn [.array .byte] resIntStr))
@@ -1031,6 +1045,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "String", "asSlice" => some (.stringAsSlice, mono (.fn [.borrow "a" .string] (.strSlice "a")))
   | "String", "slice" => some (.stringSlice, mono (.fn [.borrow "a" .string, .int, .int] (.strSlice "a")))
   | "String", "trySlice" => some (.stringTrySlice, mono (.fn [.borrow "a" .string, .int, .int] (.con "Maybe" [] [.strSlice "a"])))
+  | "String", "asBytes" => some (.stringAsBytes, mono (.fn [.borrow "a" .string] (.slice "a" .byte)))
+  | "String", "toBytes" => some (.stringToBytes, mono (.fn [.borrow "_elid0" .string] (.array .byte)))
   -- Stage 6: Zero-copy `StrSlice 'a`
   | "StrSlice", "len" => some (.strSliceLen, mono (.fn [.strSlice "_elid0"] .int))
   | "StrSlice", "byteAt" => some (.strSliceByteAt, mono (.fn [.strSlice "_elid0", .int] .byte))
@@ -1040,6 +1056,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "StrSlice", "trim" => some (.strSliceTrim, mono (.fn [.strSlice "a"] (.strSlice "a")))
   | "StrSlice", "split" => some (.strSliceSplit, mono (.fn [.strSlice "a", .char] (.array (.strSlice "a"))))
   | "StrSlice", "compare" => some (.strSliceCompare, mono (.fn [.borrow "_elid0" (.strSlice "_elid2"), .borrow "_elid1" (.strSlice "_elid3")] ordTy))
+  | "StrSlice", "asBytes" => some (.strSliceAsBytes, mono (.fn [.strSlice "a"] (.slice "a" .byte)))
+  | "StrSlice", "toBytes" => some (.strSliceToBytes, mono (.fn [.strSlice "_elid0"] (.array .byte)))
   -- Array (polymorphic in affine `a`, read-only slices support `linear a`!)
   | "Array", "length" =>
     some (.arrayLength, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "_elid0" (.array (.tVar 0))] .int })
@@ -1057,6 +1075,10 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
     some (.arraySwap, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .int, .int] (.array (.tVar 0)) })
   | "Array", "append" =>
     some (.arrayAppend, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .array (.tVar 0)] (.array (.tVar 0)) })
+  | "Array", "extend" =>
+    some (.arrayExtend, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.array (.tVar 0), .borrow "_elid0" (.array (.tVar 0))] (.array (.tVar 0)) })
+  | "Array", "appendSlice" =>
+    some (.arrayAppendSlice, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.array (.tVar 0), .slice "_elid0" (.tVar 0)] (.array (.tVar 0)) })
   | "Array", "replicate" =>
     some (.arrayReplicate, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.int, .tVar 0] (.array (.tVar 0)) })
   | "Array", "asSlice" =>
@@ -1208,6 +1230,10 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "File", "readAll" => some (.fileReadAll, mono (.fn [.file] (.tuple [.file, resIoStr])))
   | "File", "readBytes" => some (.fileReadBytes, mono (.fn [.file] (.tuple [.file, resIoBytes])))
   | "File", "close" => some (.fileClose, mono (.fn [.file] resIoUnit))
+  | "File", "readText" => some (.fileReadText, mono (.fn [.borrow "_elid0" .string] resIoStr))
+  | "File", "writeText" => some (.fileWriteText, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" .string] resIoUnit))
+  | "File", "readFileBytes" => some (.fileReadFileBytes, mono (.fn [.borrow "_elid0" .string] resIoBytes))
+  | "File", "writeFileBytes" => some (.fileWriteFileBytes, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" (.array .byte)] resIoUnit))
   | "File", "exists" => some (.fileExists, mono (.fn [.borrow "_elid0" .string] .bool))
   | "File", "remove" => some (.fileRemove, mono (.fn [.borrow "_elid0" .string] resIoUnit))
   | "File", "rename" => some (.fileRename, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" .string] resIoUnit))
@@ -3904,7 +3930,9 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   for imp in m.imports do
     let isStdExtension :=
       (imp.moduleName == "Std.Array" && imp.aliasName == "Array") ||
-      (imp.moduleName == "Std.String" && imp.aliasName == "String")
+      (imp.moduleName == "Std.String" && imp.aliasName == "String") ||
+      (imp.moduleName == "Std.Result" && imp.aliasName == "Result") ||
+      (imp.moduleName == "Std.Maybe" && imp.aliasName == "Maybe")
     if builtinModNames.contains imp.aliasName && !isStdExtension then
       throw { file := file, span := imp.span, message := s!"import alias `{imp.aliasName}` cannot shadow built-in module `{imp.aliasName}`" }
     let iface <-

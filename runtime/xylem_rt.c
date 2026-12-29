@@ -834,6 +834,41 @@ XyArray *xylem_arr_append(XyArray *dst, XyArray *src) {
     return dst;
 }
 
+XyArray *xylem_arr_append_slice_raw(XyArray *dst, const void *src_ptr, int64_t src_len) {
+    if (src_len > 0) {
+        int64_t total = xylem_checked_add_i64(dst->len, src_len, "array length overflow");
+        xylem_arr_ensure_cap(dst, total);
+        int64_t src_bytes = xylem_checked_mul_i64(src_len, dst->elem_size, "array copy overflow");
+        memcpy(dst->data + (size_t)dst->len * (size_t)dst->elem_size,
+               src_ptr,
+               (size_t)src_bytes);
+        dst->len = total;
+    }
+    return dst;
+}
+
+int64_t xylem_arr_ensure_extra(XyArray *dst, int64_t extra) {
+    int64_t old_len = dst->len;
+    if (extra > 0) {
+        int64_t total = xylem_checked_add_i64(old_len, extra, "array length overflow");
+        xylem_arr_ensure_cap(dst, total);
+    }
+    return old_len;
+}
+
+void xylem_arr_set_len(XyArray *dst, int64_t new_len) {
+    dst->len = new_len;
+}
+
+XyArray *xylem_arr_from_raw_bytes(const uint8_t *src, int64_t len) {
+    XyArray *arr = xylem_arr_new(1, len);
+    if (len > 0 && src != NULL) {
+        memcpy(arr->data, src, (size_t)len);
+        arr->len = len;
+    }
+    return arr;
+}
+
 XyArray *xylem_arr_clone_raw(const XyArray *src) {
     XyArray *dst = xylem_arr_new(src->elem_size, src->len);
     if (src->len > 0 && src->data != NULL) {
@@ -3603,6 +3638,74 @@ int64_t xylem_file_write_bytes(void *fp_raw, const XyArray *bytes) {
         return (errno > 0) ? (int64_t)errno : 1;
     }
     return 0;
+}
+
+XyString *xylem_file_read_text_path(const XyString *path, int64_t *out_err) {
+    int64_t open_err = 0;
+    void *fp = xylem_file_open_read(path, &open_err);
+    if (fp == NULL) {
+        *out_err = open_err;
+        return NULL;
+    }
+    int64_t read_err = 0;
+    XyString *s = xylem_file_read_all(fp, &read_err);
+    int64_t close_err = xylem_file_close(fp);
+    if (s == NULL) {
+        *out_err = read_err;
+        return NULL;
+    }
+    if (close_err != 0) {
+        xylem_str_free(s);
+        *out_err = close_err;
+        return NULL;
+    }
+    *out_err = 0;
+    return s;
+}
+
+int64_t xylem_file_write_text_path(const XyString *path, const XyString *data) {
+    int64_t open_err = 0;
+    void *fp = xylem_file_open_write(path, &open_err);
+    if (fp == NULL) {
+        return open_err;
+    }
+    int64_t w_err = xylem_file_write(fp, data);
+    int64_t c_err = xylem_file_close(fp);
+    return (w_err != 0) ? w_err : c_err;
+}
+
+XyArray *xylem_file_read_bytes_path(const XyString *path, int64_t *out_err) {
+    int64_t open_err = 0;
+    void *fp = xylem_file_open_read(path, &open_err);
+    if (fp == NULL) {
+        *out_err = open_err;
+        return NULL;
+    }
+    int64_t read_err = 0;
+    XyArray *arr = xylem_file_read_bytes(fp, &read_err);
+    int64_t close_err = xylem_file_close(fp);
+    if (arr == NULL) {
+        *out_err = read_err;
+        return NULL;
+    }
+    if (close_err != 0) {
+        xylem_arr_free(arr);
+        *out_err = close_err;
+        return NULL;
+    }
+    *out_err = 0;
+    return arr;
+}
+
+int64_t xylem_file_write_bytes_path(const XyString *path, const XyArray *bytes) {
+    int64_t open_err = 0;
+    void *fp = xylem_file_open_write(path, &open_err);
+    if (fp == NULL) {
+        return open_err;
+    }
+    int64_t w_err = xylem_file_write_bytes(fp, bytes);
+    int64_t c_err = xylem_file_close(fp);
+    return (w_err != 0) ? w_err : c_err;
 }
 
 bool xylem_file_exists(const XyString *path) {

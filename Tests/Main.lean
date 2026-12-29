@@ -9871,6 +9871,216 @@ private def testStage9ProbeFixesSuite (tc : Toolchain) : IO Unit := do
   if dtMs > 5000 then
     throw <| IO.userError s!"FAIL [stage9_hol_ite_reg_perf]: verification took {dtMs}ms (expected < 5000ms)"
 
+private def testStage9Batch1GapsSuite (tc : Toolchain) : IO Unit := do
+  let xylemBin : System.FilePath := ".lake/build/bin/xylem"
+  let b1Dir : System.FilePath := "out/stage9_batch1_gaps"
+  IO.FS.createDirAll (b1Dir / "src")
+  IO.FS.writeFile (b1Dir / "xylem.toml")
+    "[package]\nname = \"stage9_batch1_gaps\"\nentry = \"src/Main.xy\"\n"
+  -- 1. Pure Core IR Eval + Native LLVM differential check for G1/G2/G3/G4/G6/G9
+  IO.FS.writeFile (b1Dir / "src" / "PureChecks.xy")
+    ("core module PureChecks exposing (main)\n" ++
+     "import Std.Bytes\n" ++
+     "import Std.Result\n" ++
+     "import Std.Maybe\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  -- G1: String/StrSlice asBytes & toBytes (UTF-8 multi-byte)\n" ++
+     "  let s = \"Hi😀\"\n" ++
+     "      sSl = String.asBytes &s\n" ++
+     "      sArr = String.toBytes &s\n" ++
+     "      sub = String.slice &s 2 6\n" ++
+     "      subSl = StrSlice.asBytes sub\n" ++
+     "      subArr = StrSlice.toBytes sub\n" ++
+     "      okG1 = (Slice.len sSl == 6) && (Array.length &sArr == 6)\n" ++
+     "          && (copy (Slice.get sSl 0) == 72u8) && (copy (Array.get &sArr 2) == 240u8)\n" ++
+     "          && (Slice.len subSl == 4) && (Array.length &subArr == 4)\n" ++
+     "          && (copy (Array.get &subArr 3) == 128u8)\n" ++
+     "          && Bytes.sliceEq subSl (Array.asSlice &subArr)\n" ++
+     "      -- G3 + G4: wrapping casts, Int32 <-> UInt32, Float/Float32 bitcasts & Std.Bytes\n" ++
+     "      bWrap = Byte.wrappingFromInt (-1)\n" ++
+     "      i32Wrap = Int32.wrappingFromInt 4294967295\n" ++
+     "      u32Wrap = UInt32.wrappingFromInt (-1)\n" ++
+     "      uFromI = UInt32.fromInt32 (-1i32)\n" ++
+     "      iFromU = Int32.fromUInt32 4294967295u32\n" ++
+     "      okCasts = (bWrap == 255u8) && (i32Wrap == -1i32) && (u32Wrap == 4294967295u32)\n" ++
+     "             && (uFromI == 4294967295u32) && (iFromU == -1i32)\n" ++
+     "      fBits = Float.toBits (-3.25)\n" ++
+     "      fBack = Float.fromBits fBits\n" ++
+     "      fNan = Float.fromBits 9221120237041090560u64\n" ++
+     "      fInf = Float.fromBits 9218868437227405312u64\n" ++
+     "      f32Bits = Float32.toBits 1.5f32\n" ++
+     "      f32Back = Float32.fromBits f32Bits\n" ++
+     "      f32Nan = Float32.fromBits 2143289344u32\n" ++
+     "      f32Inf = Float32.fromBits 2139095040u32\n" ++
+     "      okBits = (fBack == Just (-3.25)) && Maybe.isNothing &fNan && Maybe.isNothing &fInf\n" ++
+     "            && (f32Back == Just 1.5f32) && Maybe.isNothing &f32Nan && Maybe.isNothing &f32Inf\n" ++
+     "      buf = Bytes.pushU16LE [] 0x1234\n" ++
+     "      buf = Bytes.pushU16BE buf 0x1234\n" ++
+     "      buf = Bytes.pushU32LE buf 0x89ABCDEFu32\n" ++
+     "      buf = Bytes.pushU32BE buf 0x89ABCDEFu32\n" ++
+     "      buf = Bytes.pushI32LE buf (-123456i32)\n" ++
+     "      buf = Bytes.pushI32BE buf (-123456i32)\n" ++
+     "      buf = Bytes.pushU64LE buf 0x0123456789ABCDEFu64\n" ++
+     "      buf = Bytes.pushU64BE buf 0x0123456789ABCDEFu64\n" ++
+     "      buf = Bytes.pushI64LE buf (-9876543210123)\n" ++
+     "      buf = Bytes.pushI64BE buf (-9876543210123)\n" ++
+     "      buf = Bytes.pushF32LE buf (-2.5f32)\n" ++
+     "      buf = Bytes.pushF32BE buf (-2.5f32)\n" ++
+     "      buf = Bytes.pushF64LE buf 123.75\n" ++
+     "      buf = Bytes.pushF64BE buf 123.75\n" ++
+     "      bsl = Array.asSlice &buf\n" ++
+     "      okBytes = (Bytes.readU16LE bsl 0 == Just 0x1234)\n" ++
+     "             && (Bytes.readU16BE bsl 2 == Just 0x1234)\n" ++
+     "             && (Bytes.readU32LE bsl 4 == Just 0x89ABCDEFu32)\n" ++
+     "             && (Bytes.readU32BE bsl 8 == Just 0x89ABCDEFu32)\n" ++
+     "             && (Bytes.readI32LE bsl 12 == Just (-123456i32))\n" ++
+     "             && (Bytes.readI32BE bsl 16 == Just (-123456i32))\n" ++
+     "             && (Bytes.readU64LE bsl 20 == Just 0x0123456789ABCDEFu64)\n" ++
+     "             && (Bytes.readU64BE bsl 28 == Just 0x0123456789ABCDEFu64)\n" ++
+     "             && (Bytes.readI64LE bsl 36 == Just (-9876543210123))\n" ++
+     "             && (Bytes.readI64BE bsl 44 == Just (-9876543210123))\n" ++
+     "             && (Bytes.readF32LE bsl 52 == Just (-2.5f32))\n" ++
+     "             && (Bytes.readF32BE bsl 56 == Just (-2.5f32))\n" ++
+     "             && (Bytes.readF64LE bsl 60 == Just 123.75)\n" ++
+     "             && (Bytes.readF64BE bsl 68 == Just 123.75)\n" ++
+     "             && Maybe.isNothing &(Bytes.readU64LE bsl 70)\n" ++
+     "             && Maybe.isNothing &(Bytes.readU32LE bsl (-1))\n" ++
+     "      hexStr = Bytes.toHex (Array.slice &buf 0 4)\n" ++
+     "      hexParsed = Bytes.fromHex (String.asSlice &\"34121234\")\n" ++
+     "      hexBad1 = Bytes.fromHex (String.asSlice &\"abc\")\n" ++
+     "      hexBad2 = Bytes.fromHex (String.asSlice &\"zz\")\n" ++
+     "      okHex = (hexStr == \"34121234\") && (hexParsed == Just [0x34u8, 0x12u8, 0x12u8, 0x34u8])\n" ++
+     "           && Maybe.isNothing &hexBad1 && Maybe.isNothing &hexBad2\n" ++
+     "           && Bytes.startsWith bsl (Array.slice &buf 0 4)\n" ++
+     "           && (Bytes.indexOf bsl (Array.slice &buf 8 12) == Just 8)\n" ++
+     "      -- G6: Array.extend & Array.appendSlice on Copy (`Byte`) and affine (`String`)\n" ++
+     "      b1 = [1u8, 2u8]\n" ++
+     "      b2 = [3u8, 4u8, 5u8]\n" ++
+     "      bExt = Array.extend b1 &b2\n" ++
+     "      bSlApp = Array.appendSlice bExt (Array.slice &b2 1 3)\n" ++
+     "      strs1 = [\"alpha\", \"beta\"]\n" ++
+     "      strs2 = [\"gamma\", \"delta\"]\n" ++
+     "      strsExt = Array.extend strs1 &strs2\n" ++
+     "      strsSl = Array.appendSlice strsExt (Array.slice &strs2 0 1)\n" ++
+     "      okG6 = (bSlApp == [1u8, 2u8, 3u8, 4u8, 5u8, 4u8, 5u8])\n" ++
+     "          && (strsSl == [\"alpha\", \"beta\", \"gamma\", \"delta\", \"gamma\"])\n" ++
+     "          && (Array.length &strs2 == 2)\n" ++
+     "      -- G2: Std.Result & Std.Maybe combinators\n" ++
+     "      rOk = case True of\n" ++
+     "        True -> Ok 10\n" ++
+     "        False -> Err \"x\"\n" ++
+     "      rMapped = Result.andThen (\\x -> Ok (x * 3)) (Result.map (\\x -> x + 2) rOk)\n" ++
+     "      rErr = case True of\n" ++
+     "        True -> Err 7\n" ++
+     "        False -> Ok 0\n" ++
+     "      rErr2 = Result.mapErr (\\e -> e + 1) rErr\n" ++
+     "      m1 = Maybe.filter (\\x -> copy x > 5) (Just 9)\n" ++
+     "      m2 = Maybe.filter (\\x -> copy x > 5) (Just 2)\n" ++
+     "      noInt = case True of\n" ++
+     "        True -> Nothing\n" ++
+     "        False -> Just 0\n" ++
+     "      okG2 = (Result.unwrapOr 0 rMapped == 36)\n" ++
+     "          && (Result.errToMaybe rErr2 == Just 8)\n" ++
+     "          && (Maybe.unwrapOr 0 m1 == 9) && Maybe.isNothing &m2\n" ++
+     "          && (Maybe.okOr \"nope\" (Just 42) == Ok 42)\n" ++
+     "          && (Maybe.okOr \"nope\" noInt == Err \"nope\")\n" ++
+     "      -- G9: String.fromBool & Bool.debug\n" ++
+     "      tFlag = True\n" ++
+     "      fFlag = False\n" ++
+     "      okG9 = (String.fromBool True == \"True\") && (String.fromBool False == \"False\")\n" ++
+     "          && (Bool.debug &tFlag == \"True\") && (Bool.debug &fFlag == \"False\")\n" ++
+     "  in case okG1 && okCasts && okBits && okBytes && okHex && okG6 && okG2 && okG9 of\n" ++
+     "    True -> 1\n" ++
+     "    False -> 0\n")
+  let evalOut <- IO.Process.output { cmd := xylemBin.toString, args := #["eval", (b1Dir / "src" / "PureChecks.xy").toString] }
+  if evalOut.exitCode != 0 || evalOut.stdout.trimAscii.toString != "1" then
+    throw <| IO.userError s!"FAIL [stage9_batch1_pure_eval]: exit={evalOut.exitCode} stdout=`{evalOut.stdout}` stderr=`{evalOut.stderr}`"
+  let pureBin := b1Dir / "pure_o2"
+  let pureLl := b1Dir / "pure.ll"
+  let pureAsan := b1Dir / "pure_asan"
+  let pureBld <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (b1Dir / "src" / "PureChecks.xy").toString, "-o", pureBin.toString] }
+  if pureBld.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch1_pure_build]: exit={pureBld.exitCode}\nstderr: {pureBld.stderr}"
+  let pureRun <- IO.Process.output { cmd := pureBin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if pureRun.exitCode != 0 || pureRun.stdout.trimAscii.toString != "1" then
+    throw <| IO.userError s!"FAIL [stage9_batch1_pure_run]: exit={pureRun.exitCode} stdout=`{pureRun.stdout}` stderr=`{pureRun.stderr}`"
+  let pureEmit <- IO.Process.output { cmd := xylemBin.toString, args := #["emit-ll", (b1Dir / "src" / "PureChecks.xy").toString, "-o", pureLl.toString] }
+  if pureEmit.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch1_pure_emit]: {pureEmit.stderr}"
+  match <- compileLlvmIr tc pureLl [("runtime/xylem_rt.c" : System.FilePath)] pureAsan #["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] with
+  | .error err => throw <| IO.userError s!"FAIL [stage9_batch1_pure_asan_build]: {err}"
+  | .ok () => pure ()
+  let pureAsanRun <- IO.Process.output { cmd := pureAsan.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1"), ("ASAN_OPTIONS", some "detect_leaks=0")] }
+  if pureAsanRun.exitCode != 0 || pureAsanRun.stdout.trimAscii.toString != "1" then
+    throw <| IO.userError s!"FAIL [stage9_batch1_pure_asan_run]: exit={pureAsanRun.exitCode} stdout=`{pureAsanRun.stdout}` stderr=`{pureAsanRun.stderr}`"
+
+  -- 2. Shell test for G7 (`File.readText`/`writeText`/`readFileBytes`/`writeFileBytes`) + G2 linear `Result.mapErr` on `File`
+  IO.FS.writeFile (b1Dir / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import Std.Result\n" ++
+     "import Std.Maybe\n\n" ++
+     "data AppErr = AppIo IoError | AppMissing\n\n" ++
+     "openLinearViaMapErr : &String -> Result AppErr String\n" ++
+     "openLinearViaMapErr p =\n" ++
+     "  let f = try Result.mapErr (\\e -> AppIo e) (File.openRead p)\n" ++
+     "      f = try Maybe.okOr AppMissing (Just f)\n" ++
+     "      defer File.close f\n" ++
+     "      r = File.readAll !f\n" ++
+     "      txt = try Result.mapErr (\\e -> AppIo e) r\n" ++
+     "  in Ok txt\n\n" ++
+     "runShellChecks : Unit -> Result IoError Bool\n" ++
+     "runShellChecks () =\n" ++
+     "  let pTxt = \"out/stage9_b1_text.txt\"\n" ++
+     "      pBin = \"out/stage9_b1_bytes.bin\"\n" ++
+     "      pMiss = \"out/stage9_b1_no_such_file.bin\"\n" ++
+     "      _ = File.remove &pTxt\n" ++
+     "      _ = File.remove &pBin\n" ++
+     "      msg = \"hello 😀 world\"\n" ++
+     "      () = try File.writeText &pTxt &msg\n" ++
+     "      gotTxt = try File.readText &pTxt\n" ++
+     "      rawBytes = [0u8, 255u8, 254u8, 65u8, 0u8]\n" ++
+     "      () = try File.writeFileBytes &pBin &rawBytes\n" ++
+     "      gotBytes = try File.readFileBytes &pBin\n" ++
+     "      okBadUtf8 = case File.readText &pBin of\n" ++
+     "        Err (InvalidUtf8 off) -> off == 1\n" ++
+     "        _ -> False\n" ++
+     "      okNotFound = case File.readText &pMiss of\n" ++
+     "        Err NotFound -> True\n" ++
+     "        _ -> False\n" ++
+     "      okNotFoundB = case File.readFileBytes &pMiss of\n" ++
+     "        Err NotFound -> True\n" ++
+     "        _ -> False\n" ++
+     "      okLinMap = case openLinearViaMapErr &pTxt of\n" ++
+     "        Ok s -> s == msg\n" ++
+     "        Err _ -> False\n" ++
+     "      _ = File.remove &pTxt\n" ++
+     "      _ = File.remove &pBin\n" ++
+     "  in Ok ((gotTxt == msg) && (gotBytes == rawBytes) && okBadUtf8 && okNotFound && okNotFoundB && okLinMap)\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  case runShellChecks () of\n" ++
+     "    Ok True -> Console.print c &\"batch1_shell_ok\"\n" ++
+     "    _ -> Console.print c &\"batch1_shell_bad\"\n")
+  let shBin := b1Dir / "shell_o2"
+  let shLl := b1Dir / "shell.ll"
+  let shAsan := b1Dir / "shell_asan"
+  let shBld <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (b1Dir / "src" / "Main.xy").toString, "-o", shBin.toString] }
+  if shBld.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch1_shell_build]: exit={shBld.exitCode}\nstderr: {shBld.stderr}"
+  let shRun <- IO.Process.output { cmd := shBin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if shRun.exitCode != 0 || shRun.stdout != "batch1_shell_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_batch1_shell_run]: exit={shRun.exitCode} stdout=`{shRun.stdout}` stderr=`{shRun.stderr}`"
+  let shEmit <- IO.Process.output { cmd := xylemBin.toString, args := #["emit-ll", (b1Dir / "src" / "Main.xy").toString, "-o", shLl.toString] }
+  if shEmit.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch1_shell_emit]: {shEmit.stderr}"
+  match <- compileLlvmIr tc shLl [("runtime/xylem_rt.c" : System.FilePath)] shAsan #["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] with
+  | .error err => throw <| IO.userError s!"FAIL [stage9_batch1_shell_asan_build]: {err}"
+  | .ok () => pure ()
+  let shAsanRun <- IO.Process.output { cmd := shAsan.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1"), ("ASAN_OPTIONS", some "detect_leaks=0")] }
+  if shAsanRun.exitCode != 0 || shAsanRun.stdout != "batch1_shell_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_batch1_shell_asan_run]: exit={shAsanRun.exitCode} stdout=`{shAsanRun.stdout}` stderr=`{shAsanRun.stderr}`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -9885,5 +10095,6 @@ def main : IO UInt32 := do
   testStage9SqliteSuite
   testStage9OpusFixesSuite tc
   testStage9ProbeFixesSuite tc
+  testStage9Batch1GapsSuite tc
   IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 110+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

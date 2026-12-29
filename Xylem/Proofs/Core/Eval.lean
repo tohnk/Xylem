@@ -1482,10 +1482,14 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
     stripBorrows argTy = .int ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.int32]
   | .int32ToInt => stripBorrows argTy = .int32 ∧ stripBorrows resTy = .int
+  | .int32WrapFromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .int32
+  | .int32FromUInt32 => stripBorrows argTy = .uint32 ∧ stripBorrows resTy = .int32
   | .uint32FromInt =>
     stripBorrows argTy = .int ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.uint32]
   | .uint32ToInt => stripBorrows argTy = .uint32 ∧ stripBorrows resTy = .int
+  | .uint32WrapFromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .uint32
+  | .uint32FromInt32 => stripBorrows argTy = .int32 ∧ stripBorrows resTy = .uint32
   | .uint64FromInt =>
     stripBorrows argTy = .int ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.uint64]
@@ -1500,18 +1504,27 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .floatToInt =>
     stripBorrows argTy = .float ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.int]
+  | .floatToBits => stripBorrows argTy = .float ∧ stripBorrows resTy = .uint64
+  | .floatFromBits =>
+    stripBorrows argTy = .uint64 ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.float]
   | .float32Neg | .float32Abs | .float32Sqrt => stripBorrows argTy = .float32 ∧ stripBorrows resTy = .float32
   | .float32FromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .float32
   | .float32ToFloat => stripBorrows argTy = .float32 ∧ stripBorrows resTy = .float
   | .float32ToInt =>
     stripBorrows argTy = .float32 ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.int]
+  | .float32ToBits => stripBorrows argTy = .float32 ∧ stripBorrows resTy = .uint32
+  | .float32FromBits =>
+    stripBorrows argTy = .uint32 ∧
+    ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.float32]
   | .floatMathUn false _ => stripBorrows argTy = .float ∧ stripBorrows resTy = .float
   | .floatMathUn true _ => stripBorrows argTy = .float32 ∧ stripBorrows resTy = .float32
   | .vecNeg dim => ∃ vt, vecDimTy dim = some vt ∧ stripBorrows argTy = vt ∧ stripBorrows resTy = vt
   | .vecLength dim => ∃ vt, vecDimTy dim = some vt ∧ stripBorrows argTy = vt ∧ stripBorrows resTy = .float32
   | .vecProj dim idx => ∃ vt, vecDimTy dim = some vt ∧ idx < dim ∧ stripBorrows argTy = vt ∧ stripBorrows resTy = .float32
   | .byteToInt => stripBorrows argTy = .byte ∧ stripBorrows resTy = .int
+  | .byteWrapFromInt => stripBorrows argTy = .int ∧ stripBorrows resTy = .byte
   | .byteFromInt =>
     stripBorrows argTy = .int ∧
     ∃ mn, resTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.byte]
@@ -1535,9 +1548,13 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .sliceLen => (∃ e, stripBorrows argTy = .slice e) ∧ stripBorrows resTy = .int
   | .sliceToArray => ∃ e, stripBorrows argTy = .slice e ∧ stripBorrows resTy = .array e
   | .stringAsSlice => stripBorrows argTy = .string ∧ stripBorrows resTy = .strSlice
+  | .stringAsBytes => stripBorrows argTy = .string ∧ ∃ e, stripBorrows resTy = .slice e ∧ stripBorrows e = .byte
+  | .stringToBytes => stripBorrows argTy = .string ∧ ∃ e, stripBorrows resTy = .array e ∧ stripBorrows e = .byte
   | .strSliceLen => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .int
   | .strSliceToString => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .string
   | .strSliceTrim => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .strSlice
+  | .strSliceAsBytes => stripBorrows argTy = .strSlice ∧ ∃ e, stripBorrows resTy = .slice e ∧ stripBorrows e = .byte
+  | .strSliceToBytes => stripBorrows argTy = .strSlice ∧ ∃ e, stripBorrows resTy = .array e ∧ stripBorrows e = .byte
   | .boxNew => ∃ e, stripBorrows argTy = stripBorrows e ∧ stripBorrows resTy = .box e
   | .boxUnbox | .boxGet => ∃ e, stripBorrows argTy = .box e ∧ stripBorrows resTy = stripBorrows e
   | .arenaNew => ∃ e, stripBorrows resTy = .arena e
@@ -1565,7 +1582,7 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .hashString => stripBorrows argTy = .string ∧ stripBorrows resTy = .uint64
   | .hashStrSlice => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .uint64
   | .debugScalar => stripBorrows resTy = .string
-  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
+  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileReadText | .fileReadFileBytes | .fileClose
   | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll
   | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
@@ -1678,6 +1695,16 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
       have h4 : i64Max = 9223372036854775807 := rfl
       unfold inI32Range at hIn; rw [h1, h2, decide_eq_true_eq] at hIn
       unfold inI64Range; rw [h3, h4, decide_eq_true_eq]; omega
+  | int32WrapFromInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int n _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .int32 _ (int32_toInt_inI32Range _)
+  | int32FromUInt32 =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | uint32 n _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .int32 _ (int32_toInt_inI32Range _)
   | uint32FromInt =>
     rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
     | int n _ =>
@@ -1696,6 +1723,16 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
       have hMin : i64Min = -9223372036854775808 := rfl
       have hMax : i64Max = 9223372036854775807 := rfl
       unfold inI64Range; rw [hMin, hMax, Int.ofNat_eq_natCast, decide_eq_true_eq]; omega
+  | uint32WrapFromInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int n _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .uint32 _ (uint32_toNat_le_u32Max _)
+  | uint32FromInt32 =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int32 n _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .uint32 _ (uint32_toNat_le_u32Max _)
   | uint64FromInt =>
     rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
     | int n hIn =>
@@ -1753,6 +1790,18 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
       simp only [evalUnary]; split
       · exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.int _ (int64_toInt_inI64Range _)) .nil)
       · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | floatToBits =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float f _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .uint64 _ (uint64_toNat_le_u64Max _)
+  | floatFromBits =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | uint64 n _ =>
+      simp only [evalUnary]; split
+      · rename_i hFin
+        exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.float _ hFin) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
   | float32Neg =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | float32 f _ => exact resultHasTy_checkFiniteFloat32 hR
@@ -1776,6 +1825,18 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
     | float32 f _ =>
       simp only [evalUnary]; split
       · exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.int _ (int64_toInt_inI64Range _)) .nil)
+      · exact valHasTy_ctor_of_adtHasCtor h0 .nil
+  | float32ToBits =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | float32 f _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .uint32 _ (uint32_toNat_le_u32Max _)
+  | float32FromBits =>
+    rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
+    | uint32 n _ =>
+      simp only [evalUnary]; split
+      · rename_i hFin
+        exact valHasTy_ctor_of_adtHasCtor h1 (.cons (.float32 _ hFin) .nil)
       · exact valHasTy_ctor_of_adtHasCtor h0 .nil
   | floatMathUn isF32 mop =>
     cases isF32
@@ -1836,6 +1897,11 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
       rw [hMin, hMax, Int.ofNat_eq_natCast]
       simp only [decide_eq_true_eq]
       omega
+  | byteWrapFromInt =>
+    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
+    | int n _ =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      exact .byte _ (uint8_toNat_le_255 _)
   | byteFromInt =>
     rcases hOp with ⟨hA, mn, rfl, h0, h1⟩; rw [hA] at hv; cases hv with
     | int n _ =>
@@ -1948,6 +2014,22 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | string s =>
       simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .strSlice s
+  | stringAsBytes =>
+    rcases hOp with ⟨hA, e, hR, hE⟩; rw [hA] at hv; cases hv with
+    | string s =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      apply ValHasTyCore.slice
+      intro x hx
+      rcases List.mem_map.mp hx with ⟨b, _, rfl⟩
+      rw [hE]; exact .byte b.toNat (uint8_toNat_le_255 b)
+  | stringToBytes =>
+    rcases hOp with ⟨hA, e, hR, hE⟩; rw [hA] at hv; cases hv with
+    | string s =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      apply ValHasTyCore.array
+      intro x hx
+      rcases List.mem_map.mp hx with ⟨b, _, rfl⟩
+      rw [hE]; exact .byte b.toNat (uint8_toNat_le_255 b)
   | strSliceLen =>
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | strSlice s => exact resultHasTy_liftCheckedI64 hR
@@ -1959,6 +2041,22 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | strSlice s =>
       simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .strSlice _
+  | strSliceAsBytes =>
+    rcases hOp with ⟨hA, e, hR, hE⟩; rw [hA] at hv; cases hv with
+    | strSlice s =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      apply ValHasTyCore.slice
+      intro x hx
+      rcases List.mem_map.mp hx with ⟨b, _, rfl⟩
+      rw [hE]; exact .byte b.toNat (uint8_toNat_le_255 b)
+  | strSliceToBytes =>
+    rcases hOp with ⟨hA, e, hR, hE⟩; rw [hA] at hv; cases hv with
+    | strSlice s =>
+      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
+      apply ValHasTyCore.array
+      intro x hx
+      rcases List.mem_map.mp hx with ⟨b, _, rfl⟩
+      rw [hE]; exact .byte b.toNat (uint8_toNat_le_255 b)
   | boxNew =>
     rcases hOp with ⟨e, hA, hR⟩; rw [hA] at hv
     simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]
@@ -2046,7 +2144,7 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
       exact .uint64 _ (hFold s.toUTF8.toList 14695981039346656037 (by decide))
   | debugScalar =>
     cases v <;> (try cases ‹Bool›) <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hOp]; exact .string _)
-  | consoleReadLine | fileOpenWrite | fileOpenAppend | fileOpenRead | fileReadAll | fileReadBytes | fileClose
+  | consoleReadLine | fileOpenWrite | fileOpenAppend | fileOpenRead | fileReadAll | fileReadBytes | fileReadText | fileReadFileBytes | fileClose
   | fileExists | fileRemove | fileSync | fileSize | fileLock | fileUnlock | dirList | dirCreateAll
   | processArgs | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
   | chanNew | chanCloneSender | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
@@ -2170,6 +2268,9 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
   | .arrayAppend =>
     ∃ e1 e2 e3, stripBorrows lhsTy = .array e1 ∧ stripBorrows rhsTy = .array e2 ∧
       stripBorrows resTy = .array e3 ∧ stripBorrows e1 = stripBorrows e3 ∧ stripBorrows e2 = stripBorrows e3
+  | .arrayAppendSlice =>
+    ∃ e1 e2 e3, stripBorrows lhsTy = .array e1 ∧ stripBorrows rhsTy = .slice e2 ∧
+      stripBorrows resTy = .array e3 ∧ stripBorrows e1 = stripBorrows e3 ∧ stripBorrows e2 = stripBorrows e3
   | .arrayReplicate =>
     ∃ e, stripBorrows lhsTy = .int ∧ stripBorrows rhsTy = stripBorrows e ∧ stripBorrows resTy = .array e
   | .sliceGet =>
@@ -2200,7 +2301,7 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
   | .gcArenaGet =>
     ∃ e1 e2, stripBorrows lhsTy = .gcArena e1 ∧ stripBorrows rhsTy = .gcId e2 ∧ stripBorrows resTy = stripBorrows e1
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
-  | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
+  | .fileWrite | .fileWriteBytes | .fileWriteText | .fileWriteFileBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
   | .chanSend | .chanRecvTimeout | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout => False
 
 theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val}
@@ -2645,6 +2746,18 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
         rcases List.mem_append.mp hv with hm | hm
         · rw [← he1]; exact hElems1 v hm
         · rw [← he2]; exact hElems2 v hm
+  | arrayAppendSlice =>
+    rcases hOp with ⟨e1, e2, e3, hLt, hRt, hRes, he1, he2⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL with
+    | array es1 _ hElems1 =>
+      cases hR with
+      | slice es2 _ hElems2 =>
+        simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
+        apply ValHasTyCore.array
+        intro v hv
+        rcases List.mem_append.mp hv with hm | hm
+        · rw [← he1]; exact hElems1 v hm
+        · rw [← he2]; exact hElems2 v hm
   | arrayReplicate =>
     rcases hOp with ⟨e, hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL with
@@ -2859,7 +2972,7 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
             simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
             exact hElems v (List.mem_of_getElem? hget)
   | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt
-  | fileWrite | fileWriteBytes | fileRename | fileReadChunk | fileChmod | crashSnapCommit | processRun
+  | fileWrite | fileWriteBytes | fileWriteText | fileWriteFileBytes | fileRename | fileReadChunk | fileChmod | crashSnapCommit | processRun
   | chanSend | chanRecvTimeout | oneshotSend | reqChanCall | reqChanAcceptTimeout => exact False.elim hOp
 
 /-- Tag refinement context tracking proven ADT tags from `ctorTag` + `caseInt` branches. -/

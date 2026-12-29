@@ -62,19 +62,19 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .intWrapAdd _ | .intWrapSub _ | .intWrapMul _
   | .intBitAnd _ | .intBitOr _ | .intBitXor _ | .intBitNot _
   | .intCountOnes _ | .intLeadingZeros _ | .intTrailingZeros _
-  | .int32FromInt | .int32ToInt | .int32Compare
-  | .uint32FromInt | .uint32ToInt | .uint32Compare
+  | .int32FromInt | .int32ToInt | .int32WrapFromInt | .int32FromUInt32 | .int32Compare
+  | .uint32FromInt | .uint32ToInt | .uint32WrapFromInt | .uint32FromInt32 | .uint32Compare
   | .uint64FromInt | .uint64ToInt | .uint64WrapFromInt | .uint64WrapToInt | .uint64Compare
-  | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare | .floatToInt
-  | .float32Lt | .float32Le | .float32Gt | .float32Ge | .float32Compare | .float32ToInt
+  | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare | .floatToInt | .floatToBits | .floatFromBits
+  | .float32Lt | .float32Le | .float32Gt | .float32Ge | .float32Compare | .float32ToInt | .float32ToBits | .float32FromBits
   | .vecNew _
-  | .byteFromInt | .byteToInt | .byteCompare
+  | .byteFromInt | .byteToInt | .byteWrapFromInt | .byteCompare
   | .charFromInt | .charToInt | .charCompare
-  | .intCompare | .boolCompare | .unitCompare
-  | .stringLength | .stringAppend | .stringFromInt | .stringFromFloat | .floatParse | .stringCompare | .stringFromUtf8 | .stringFromUtf8Lossy
-  | .stringAsSlice | .stringTrySlice
-  | .strSliceLen | .strSliceTrySub | .strSliceToString | .strSliceTrim | .strSliceSplit | .strSliceCompare
-  | .arrayLength | .arrayPush | .arrayPop | .arrayAppend | .arrayAsSlice | .arrayTrySlice
+  | .intCompare | .boolCompare | .boolDebug | .unitCompare
+  | .stringLength | .stringAppend | .stringFromInt | .stringFromFloat | .stringFromBool | .floatParse | .stringCompare | .stringFromUtf8 | .stringFromUtf8Lossy
+  | .stringAsSlice | .stringTrySlice | .stringAsBytes | .stringToBytes
+  | .strSliceLen | .strSliceTrySub | .strSliceToString | .strSliceTrim | .strSliceSplit | .strSliceCompare | .strSliceAsBytes | .strSliceToBytes
+  | .arrayLength | .arrayPush | .arrayPop | .arrayAppend | .arrayExtend | .arrayAppendSlice | .arrayAsSlice | .arrayTrySlice
   | .sliceLen | .sliceTryGet | .sliceTrySub | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex | .arenaIdCompare
@@ -86,6 +86,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .parJoin | .parMap
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
+  | .fileReadText | .fileWriteText | .fileReadFileBytes | .fileWriteFileBytes
   | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
@@ -104,23 +105,23 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .assertCond
   | .intBitNot _
   | .intCountOnes _ | .intLeadingZeros _ | .intTrailingZeros _
-  | .int32FromInt | .int32ToInt
-  | .uint32FromInt | .uint32ToInt
+  | .int32FromInt | .int32ToInt | .int32WrapFromInt | .int32FromUInt32
+  | .uint32FromInt | .uint32ToInt | .uint32WrapFromInt | .uint32FromInt32
   | .uint64FromInt | .uint64ToInt | .uint64WrapFromInt | .uint64WrapToInt
-  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt | .floatToFloat32 | .floatToInt
-  | .float32Neg | .float32Abs | .float32Sqrt | .float32FromInt | .float32FromFloat | .float32ToFloat | .float32ToInt
+  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt | .floatToFloat32 | .floatToInt | .floatToBits | .floatFromBits
+  | .float32Neg | .float32Abs | .float32Sqrt | .float32FromInt | .float32FromFloat | .float32ToFloat | .float32ToInt | .float32ToBits | .float32FromBits
   | .floatMathUn _ _
   | .vecLength _
-  | .byteFromInt | .byteToInt | .charFromInt | .charToInt
-  | .stringLength | .stringFromInt | .stringFromFloat | .floatParse | .stringFromUtf8 | .stringFromUtf8Lossy | .stringAsSlice
-  | .strSliceLen | .strSliceToString | .strSliceTrim
+  | .byteFromInt | .byteToInt | .byteWrapFromInt | .charFromInt | .charToInt | .boolDebug
+  | .stringLength | .stringFromInt | .stringFromFloat | .stringFromBool | .floatParse | .stringFromUtf8 | .stringFromUtf8Lossy | .stringAsSlice | .stringAsBytes | .stringToBytes
+  | .strSliceLen | .strSliceToString | .strSliceTrim | .strSliceAsBytes | .strSliceToBytes
   | .arrayLength | .arrayPop | .arrayAsSlice | .sliceLen | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaLen | .arenaIdIndex
   | .slotMapNew | .slotMapLen | .compactSlotMapNew | .compactSlotMapLen | .secMapNew | .secMapClear | .secMapLen
   | .gcArenaNew | .gcArenaLen | .gcIdIndex | .hashHash
   | .consoleReadLine
-  | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
+  | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileReadText | .fileReadFileBytes | .fileClose
   | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .dirList | .dirCreateAll | .dirCwd
   | .processArgs | .processCloseStdin | .processKill | .processClose | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope
@@ -145,7 +146,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .intQuot | .intRem | .intCompare | .boolCompare | .unitCompare
   | .stringAppend | .stringCompare | .stringByteAt
   | .strSliceByteAt | .strSliceSplit | .strSliceCompare
-  | .arrayGet | .arrayPush | .arrayAppend | .arrayReplicate
+  | .arrayGet | .arrayPush | .arrayAppend | .arrayExtend | .arrayAppendSlice | .arrayReplicate
   | .sliceGet | .sliceTryGet
   | .arenaAlloc | .arenaGet | .arenaTryGet | .arenaIdCompare
   | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotIdCompare
@@ -154,7 +155,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet | .gcIdCompare
   | .ordCompare
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .fileSeek | .crashSnapCommit | .processRun | .processWriteStdin
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .fileWriteText | .fileWriteFileBytes | .fileRename | .fileReadChunk | .fileChmod | .fileSeek | .crashSnapCommit | .processRun | .processWriteStdin
   | .chanSend | .chanRecvTimeout | .chanSelect2 | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout | .taskScopeWith | .trapCatchPure => 2
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
@@ -204,11 +205,15 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .intTrailingZeros w => s!"{intWidthPrefix w}.trailingZeros"
   | .int32FromInt => "Int32.fromInt"
   | .int32ToInt => "Int32.toInt"
+  | .int32WrapFromInt => "Int32.wrappingFromInt"
+  | .int32FromUInt32 => "Int32.fromUInt32"
   | .int32Quot => "Int32.quot"
   | .int32Rem => "Int32.rem"
   | .int32Compare => "Int32.compare"
   | .uint32FromInt => "UInt32.fromInt"
   | .uint32ToInt => "UInt32.toInt"
+  | .uint32WrapFromInt => "UInt32.wrappingFromInt"
+  | .uint32FromInt32 => "UInt32.fromInt32"
   | .uint32Compare => "UInt32.compare"
   | .uint64FromInt => "UInt64.fromInt"
   | .uint64ToInt => "UInt64.toInt"
@@ -219,9 +224,11 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .intRem => "Int.rem"
   | .intCompare => "Int.compare"
   | .boolCompare => "Bool.compare"
+  | .boolDebug => "Bool.debug"
   | .unitCompare => "Unit.compare"
   | .byteFromInt => "Byte.fromInt"
   | .byteToInt => "Byte.toInt"
+  | .byteWrapFromInt => "Byte.wrappingFromInt"
   | .byteAdd => "Byte.add"
   | .byteSub => "Byte.sub"
   | .byteCompare => "Byte.compare"
@@ -238,6 +245,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .floatFromInt => "Float.fromInt"
   | .floatToFloat32 => "Float.toFloat32"
   | .floatToInt => "Float.toInt"
+  | .floatToBits => "Float.toBits"
+  | .floatFromBits => "Float.fromBits"
   | .floatLt => "Float.lt"
   | .floatLe => "Float.le"
   | .floatGt => "Float.gt"
@@ -259,6 +268,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .float32FromFloat => "Float32.fromFloat"
   | .float32ToFloat => "Float32.toFloat"
   | .float32ToInt => "Float32.toInt"
+  | .float32ToBits => "Float32.toBits"
+  | .float32FromBits => "Float32.fromBits"
   | .floatMathUn isF32 mop => s!"{if isF32 then "Float32" else "Float"}.{floatMathUnName mop}"
   | .floatMathBin isF32 mop => s!"{if isF32 then "Float32" else "Float"}.{floatMathBinName mop}"
   | .vecNew dim => s!"Vec{dim}.new"
@@ -271,6 +282,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .stringAppend => "String.append"
   | .stringFromInt => "String.fromInt"
   | .stringFromFloat => "String.fromFloat"
+  | .stringFromBool => "String.fromBool"
   | .floatParse => "Float.parse"
   | .stringCompare => "String.compare"
   | .stringFromUtf8 => "String.fromUtf8"
@@ -278,6 +290,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .stringAsSlice => "String.asSlice"
   | .stringSlice => "String.slice"
   | .stringTrySlice => "String.trySlice"
+  | .stringAsBytes => "String.asBytes"
+  | .stringToBytes => "String.toBytes"
   | .strSliceLen => "StrSlice.len"
   | .strSliceByteAt => "StrSlice.byteAt"
   | .strSliceSub => "StrSlice.sub"
@@ -286,6 +300,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .strSliceTrim => "StrSlice.trim"
   | .strSliceSplit => "StrSlice.split"
   | .strSliceCompare => "StrSlice.compare"
+  | .strSliceAsBytes => "StrSlice.asBytes"
+  | .strSliceToBytes => "StrSlice.toBytes"
   | .arrayLength => "Array.length"
   | .arrayGet => "Array.get"
   | .arraySet => "Array.set"
@@ -294,6 +310,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .arrayReplace => "Array.replace"
   | .arraySwap => "Array.swap"
   | .arrayAppend => "Array.append"
+  | .arrayExtend => "Array.extend"
+  | .arrayAppendSlice => "Array.appendSlice"
   | .arrayReplicate => "Array.replicate"
   | .arrayAsSlice => "Array.asSlice"
   | .arraySlice => "Array.slice"
@@ -366,6 +384,10 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .fileReadAll => "File.readAll"
   | .fileReadBytes => "File.readBytes"
   | .fileClose => "File.close"
+  | .fileReadText => "File.readText"
+  | .fileWriteText => "File.writeText"
+  | .fileReadFileBytes => "File.readFileBytes"
+  | .fileWriteFileBytes => "File.writeFileBytes"
   | .fileExists => "File.exists"
   | .fileRemove => "File.remove"
   | .fileRename => "File.rename"

@@ -1160,6 +1160,11 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
   | .int32ToInt =>
     let (r, st) := freshReg "i32sext" st
     .ok (r, emitLine s!"  {r} = sext i32 {aStr} to i64" st)
+  | .int32WrapFromInt | .uint32WrapFromInt =>
+    let (r, st) := freshReg "w32tr" st
+    .ok (r, emitLine s!"  {r} = trunc i64 {aStr} to i32" st)
+  | .int32FromUInt32 | .uint32FromInt32 =>
+    .ok (aStr, st)
   | .uint32FromInt => do
     let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for UInt32.fromInt"
     let mbLlvm <- llvmTyChecked prog (.adt mbName)
@@ -1288,6 +1293,34 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (phiR, st) := freshReg "mf2i" st
     let st := emitLine s!"  {phiR} = phi {mbLlvm} [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
     .ok (phiR, st)
+  | .floatToBits =>
+    let (r, st) := freshReg "f2bits" st
+    .ok (r, emitLine s!"  {r} = bitcast double {aStr} to i64" st)
+  | .floatFromBits => do
+    let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Float.fromBits"
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let (fv, st) := freshReg "fbval" st
+    let (absV, st) := freshReg "fbabs" st
+    let (okCond, st) := freshReg "fbok" st
+    let (justLbl, st) := freshLbl "fb_just" st
+    let (nothLbl, st) := freshLbl "fb_noth" st
+    let (mergeLbl, st) := freshLbl "fb_merge" st
+    let st := emitLine s!"  {fv} = bitcast i64 {aStr} to double" st
+    let st := emitLine s!"  {absV} = call double @llvm.fabs.f64(double {fv})" st
+    let st := emitLine s!"  {okCond} = fcmp olt double {absV}, 0x7FF0000000000000" st
+    let st := emitLine s!"  br i1 {okCond}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (jPtr, st) <- emitMakeCtor prog mbName 1 [("double", fv)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nPtr, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "mfb" st
+    let st := emitLine s!"  {phiR} = phi {mbLlvm} [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
+    .ok (phiR, st)
   | .float32Neg =>
     let (r, st) := freshReg "f32neg" st
     let st := emitLine s!"  {r} = fneg float {aStr}" st
@@ -1342,6 +1375,34 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (phiR, st) := freshReg "mf32i" st
     let st := emitLine s!"  {phiR} = phi {mbLlvm} [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
     .ok (phiR, st)
+  | .float32ToBits =>
+    let (r, st) := freshReg "f32bits" st
+    .ok (r, emitLine s!"  {r} = bitcast float {aStr} to i32" st)
+  | .float32FromBits => do
+    let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Float32.fromBits"
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let (fv, st) := freshReg "f32bval" st
+    let (absV, st) := freshReg "f32babs" st
+    let (okCond, st) := freshReg "f32bok" st
+    let (justLbl, st) := freshLbl "f32b_just" st
+    let (nothLbl, st) := freshLbl "f32b_noth" st
+    let (mergeLbl, st) := freshLbl "f32b_merge" st
+    let st := emitLine s!"  {fv} = bitcast i32 {aStr} to float" st
+    let st := emitLine s!"  {absV} = call float @llvm.fabs.f32(float {fv})" st
+    let st := emitLine s!"  {okCond} = fcmp olt float {absV}, 0x7FF0000000000000" st
+    let st := emitLine s!"  br i1 {okCond}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (jPtr, st) <- emitMakeCtor prog mbName 1 [("float", fv)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nPtr, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "mf32b" st
+    let st := emitLine s!"  {phiR} = phi {mbLlvm} [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
+    .ok (phiR, st)
   | .floatMathUn isF32 mop =>
     let ft := if isF32 then "float" else "double"
     let cfn := floatMathUnCName isF32 mop
@@ -1381,6 +1442,9 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
   | .byteToInt =>
     let (r, st) := freshReg "b2i" st
     .ok (r, emitLine s!"  {r} = zext i8 {aStr} to i64" st)
+  | .byteWrapFromInt =>
+    let (r, st) := freshReg "wbtr" st
+    .ok (r, emitLine s!"  {r} = trunc i64 {aStr} to i8" st)
   | .charToInt =>
     let (r, st) := freshReg "c2i" st
     .ok (r, emitLine s!"  {r} = zext i32 {aStr} to i64" st)
@@ -1528,12 +1592,28 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  br label %{loopLbl}" st
     let st := emitLabel doneLbl st
     .ok (arr, st)
-  | .stringAsSlice =>
+  | .stringAsSlice | .stringAsBytes =>
     let (pR, st) := freshReg "ssptr" st
     let (lR, st) := freshReg "sslen" st
     let st := emitLine s!"  {pR} = call ptr @xylem_str_data_ptr(ptr {aStr})" st
     let st := emitLine s!"  {lR} = call i64 @xylem_str_len(ptr {aStr})" st
     .ok (emitMakePair "ptr" pR "i64" lR st)
+  | .stringToBytes =>
+    let (pR, st) := freshReg "s2bp" st
+    let (lR, st) := freshReg "s2bl" st
+    let (r, st) := freshReg "s2ba" st
+    let st := emitLine s!"  {pR} = call ptr @xylem_str_data_ptr(ptr {aStr})" st
+    let st := emitLine s!"  {lR} = call i64 @xylem_str_len(ptr {aStr})" st
+    .ok (r, emitLine s!"  {r} = call ptr @xylem_arr_from_raw_bytes(ptr {pR}, i64 {lR})" st)
+  | .strSliceAsBytes =>
+    .ok (aStr, st)
+  | .strSliceToBytes =>
+    let (pR, st) := freshReg "ss2bp" st
+    let (lR, st) := freshReg "ss2bl" st
+    let (r, st) := freshReg "ss2ba" st
+    let st := emitLine s!"  {pR} = extractvalue \{ ptr, i64 } {aStr}, 0" st
+    let st := emitLine s!"  {lR} = extractvalue \{ ptr, i64 } {aStr}, 1" st
+    .ok (r, emitLine s!"  {r} = call ptr @xylem_arr_from_raw_bytes(ptr {pR}, i64 {lR})" st)
   | .strSliceToString =>
     let (pR, st) := freshReg "sstsp" st
     let (lR, st) := freshReg "sstsl" st
@@ -2117,6 +2197,22 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
     let (resVal, st) <- emitResultPtrNonNull prog resName arrPtr errVal true st
     .ok (emitMakePair "ptr" aStr resLlvm resVal st)
+  | .fileReadText => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.readText"
+    let (errSlot, st) := emitEntryAlloca "rterrp" "i64" st
+    let (sPtr, st) := freshReg "rtstr" st
+    let (errVal, st) := freshReg "rterr" st
+    let st := emitLine s!"  {sPtr} = call ptr @xylem_file_read_text_path(ptr {aStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrNonNull prog resName sPtr errVal true st
+  | .fileReadFileBytes => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.readFileBytes"
+    let (errSlot, st) := emitEntryAlloca "rfberrp" "i64" st
+    let (arrPtr, st) := freshReg "rfbarr" st
+    let (errVal, st) := freshReg "rfberr" st
+    let st := emitLine s!"  {arrPtr} = call ptr @xylem_file_read_bytes_path(ptr {aStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrNonNull prog resName arrPtr errVal true st
   | .fileClose => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.close"
     let (errVal, st) := freshReg "cerr" st
@@ -2779,6 +2875,51 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
   | .arrayAppend =>
     let (r, st) := freshReg "aapp" st
     .ok (r, emitLine s!"  {r} = call ptr @xylem_arr_append(ptr {lhs}, ptr {rhs})" st)
+  | .arrayAppendSlice => do
+    let elemTy <- match resTy with | .array e => .ok e | _ => .error "unexpected return type for Array.appendSlice"
+    let elemLlvm <- llvmTyChecked prog elemTy
+    let (sPtr, st) := freshReg "asp" st
+    let (sLen, st) := freshReg "asl" st
+    let st := emitLine s!"  {sPtr} = extractvalue \{ ptr, i64 } {rhs}, 0" st
+    let st := emitLine s!"  {sLen} = extractvalue \{ ptr, i64 } {rhs}, 1" st
+    if !tyOwnsHeap prog elemTy then
+      let (r, st) := freshReg "aas" st
+      .ok (r, emitLine s!"  {r} = call ptr @xylem_arr_append_slice_raw(ptr {lhs}, ptr {sPtr}, i64 {sLen})" st)
+    else
+      let (oldLen, st) := freshReg "asold" st
+      let st := emitLine s!"  {oldLen} = call i64 @xylem_arr_ensure_extra(ptr {lhs}, i64 {sLen})" st
+      let (dstData, st) := emitArrDataPtrRaw lhs st
+      let (loopLbl, st) := freshLbl "as_loop" st
+      let (bodyLbl, st) := freshLbl "as_body" st
+      let (doneLbl, st) := freshLbl "as_done" st
+      let (iPhi, st) := freshReg "asi" st
+      let (cond, st) := freshReg "asc" st
+      let (srcSlot, st) := freshReg "ass" st
+      let (valR, st) := freshReg "asv" st
+      let (cln, st) := freshReg "ascln" st
+      let (dstIdx, st) := freshReg "asdi" st
+      let (dstSlot, st) := freshReg "asd" st
+      let (nextI, st) := freshReg "asni" st
+      let (newLen, st) := freshReg "asnl" st
+      let preBlk := st.currentBlock
+      let st := emitLine s!"  br label %{loopLbl}" st
+      let st := emitLabel loopLbl st
+      let st := emitLine s!"  {iPhi} = phi i64 [ 0, %{preBlk} ], [ {nextI}, %{bodyLbl} ]" st
+      let st := emitLine s!"  {cond} = icmp slt i64 {iPhi}, {sLen}" st
+      let st := emitLine s!"  br i1 {cond}, label %{bodyLbl}, label %{doneLbl}" st
+      let st := emitLabel bodyLbl st
+      let st := emitLine s!"  {srcSlot} = getelementptr inbounds {elemLlvm}, ptr {sPtr}, i64 {iPhi}" st
+      let st := emitLine s!"  {valR} = load {elemLlvm}, ptr {srcSlot}" st
+      let st := emitLine s!"  {cln} = call {elemLlvm} {llvmCloneName elemTy}({elemLlvm} {valR})" st
+      let st := emitLine s!"  {dstIdx} = add nuw i64 {oldLen}, {iPhi}" st
+      let st := emitLine s!"  {dstSlot} = getelementptr inbounds {elemLlvm}, ptr {dstData}, i64 {dstIdx}" st
+      let st := emitLine s!"  store {elemLlvm} {cln}, ptr {dstSlot}" st
+      let st := emitLine s!"  {nextI} = add nuw i64 {iPhi}, 1" st
+      let st := emitLine s!"  br label %{loopLbl}" st
+      let st := emitLabel doneLbl st
+      let st := emitLine s!"  {newLen} = add nuw i64 {oldLen}, {sLen}" st
+      let st := emitLine s!"  call void @xylem_arr_set_len(ptr {lhs}, i64 {newLen})" st
+      .ok (lhs, st)
   | .arrayReplicate => do
     let elemTy := rhsTy.unborrow
     let elemLlvm <- llvmTyChecked prog elemTy
@@ -3062,6 +3203,16 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let resLlvm <- llvmTyChecked prog (.adt resName)
     let (resVal, st) <- emitResultUnitFromErr prog resName errVal true st
     .ok (emitMakePair "ptr" lhs resLlvm resVal st)
+  | .fileWriteText => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.writeText"
+    let (errVal, st) := freshReg "wterr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_write_text_path(ptr {lhs}, ptr {rhs})" st
+    emitResultUnitFromErr prog resName errVal true st
+  | .fileWriteFileBytes => do
+    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.writeFileBytes"
+    let (errVal, st) := freshReg "wfberr" st
+    let st := emitLine s!"  {errVal} = call i64 @xylem_file_write_bytes_path(ptr {lhs}, ptr {rhs})" st
+    emitResultUnitFromErr prog resName errVal true st
   | .fileRename => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.rename"
     let (errVal, st) := freshReg "rnerr" st
@@ -5319,6 +5470,7 @@ private def collectExprMeta (fuel : Nat) (acc : MetaAcc) (e : CoreExpr) : Except
     | .unary .reqChanNew _ (.tuple [.reqSender qTy _, _]) => .ok (acc.addDrop qTy)
     | .unary .secMapClear _ (.secondaryMap _ valTy) => .ok (acc.addDrop valTy)
     | .unary .sliceToArray _ (.array elemTy) => .ok (acc.addClone elemTy)
+    | .binary .arrayAppendSlice _ _ (.array elemTy) => .ok (acc.addClone elemTy)
     | .binary .arrayReplicate _ _ (.array elemTy) => .ok (acc.addClone elemTy |>.addDrop elemTy)
     | .primCall .slotMapSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
     | .primCall .slotMapUpdate [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
@@ -6464,6 +6616,10 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_arr_pop_slot(ptr)"
        , "declare void @xylem_arr_swap(ptr, i64, i64)"
        , "declare ptr @xylem_arr_append(ptr, ptr)"
+       , "declare ptr @xylem_arr_append_slice_raw(ptr, ptr, i64)"
+       , "declare i64 @xylem_arr_ensure_extra(ptr, i64)"
+       , "declare void @xylem_arr_set_len(ptr, i64)"
+       , "declare ptr @xylem_arr_from_raw_bytes(ptr, i64)"
        , "declare ptr @xylem_arr_clone_raw(ptr)"
        , "declare void @xylem_arr_free(ptr)"
        , "declare ptr @xylem_empty_buf_ptr()"
@@ -6583,6 +6739,10 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare i64 @xylem_file_write_bytes(ptr, ptr)"
        , "declare ptr @xylem_file_read_all(ptr, ptr)"
        , "declare ptr @xylem_file_read_bytes(ptr, ptr)"
+       , "declare ptr @xylem_file_read_text_path(ptr, ptr)"
+       , "declare i64 @xylem_file_write_text_path(ptr, ptr)"
+       , "declare ptr @xylem_file_read_bytes_path(ptr, ptr)"
+       , "declare i64 @xylem_file_write_bytes_path(ptr, ptr)"
        , "declare i64 @xylem_file_close(ptr)"
        , "declare zeroext i1 @xylem_file_exists(ptr)"
        , "declare i64 @xylem_file_remove(ptr)"

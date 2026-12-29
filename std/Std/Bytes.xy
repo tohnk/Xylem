@@ -1,0 +1,345 @@
+core module Std.Bytes exposing
+  ( pushU16LE
+  , pushU16BE
+  , pushU32LE
+  , pushU32BE
+  , pushI32LE
+  , pushI32BE
+  , pushU64LE
+  , pushU64BE
+  , pushI64LE
+  , pushI64BE
+  , pushF32LE
+  , pushF32BE
+  , pushF64LE
+  , pushF64BE
+  , readU16LE
+  , readU16BE
+  , readU32LE
+  , readU32BE
+  , readI32LE
+  , readI32BE
+  , readU64LE
+  , readU64BE
+  , readI64LE
+  , readI64BE
+  , readF32LE
+  , readF32BE
+  , readF64LE
+  , readF64BE
+  , toHex
+  , fromHex
+  , sliceEq
+  , startsWith
+  , indexOf
+  )
+
+byteAtU32 : UInt32 -> Int -> Byte
+byteAtU32 v shift =
+  Byte.wrappingFromInt (UInt32.toInt (UInt32.bitAnd (UInt32.lshr v shift) 255u32))
+
+byteAtU64 : UInt64 -> Int -> Byte
+byteAtU64 v shift =
+  Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.bitAnd (UInt64.lshr v shift) 255u64))
+
+pushU16LE : Array Byte -> Int -> Array Byte
+pushU16LE buf v =
+  let b0 = Byte.wrappingFromInt v
+      b1 = Byte.wrappingFromInt (Int.lshr v 8)
+      buf = Array.push buf b0
+  in Array.push buf b1
+
+pushU16BE : Array Byte -> Int -> Array Byte
+pushU16BE buf v =
+  let b0 = Byte.wrappingFromInt (Int.lshr v 8)
+      b1 = Byte.wrappingFromInt v
+      buf = Array.push buf b0
+  in Array.push buf b1
+
+pushU32LE : Array Byte -> UInt32 -> Array Byte
+pushU32LE buf v =
+  let buf = Array.push buf (byteAtU32 v 0)
+      buf = Array.push buf (byteAtU32 v 8)
+      buf = Array.push buf (byteAtU32 v 16)
+  in Array.push buf (byteAtU32 v 24)
+
+pushU32BE : Array Byte -> UInt32 -> Array Byte
+pushU32BE buf v =
+  let buf = Array.push buf (byteAtU32 v 24)
+      buf = Array.push buf (byteAtU32 v 16)
+      buf = Array.push buf (byteAtU32 v 8)
+  in Array.push buf (byteAtU32 v 0)
+
+pushI32LE : Array Byte -> Int32 -> Array Byte
+pushI32LE buf v = pushU32LE buf (UInt32.fromInt32 v)
+
+pushI32BE : Array Byte -> Int32 -> Array Byte
+pushI32BE buf v = pushU32BE buf (UInt32.fromInt32 v)
+
+pushU64LE : Array Byte -> UInt64 -> Array Byte
+pushU64LE buf v =
+  let buf = Array.push buf (byteAtU64 v 0)
+      buf = Array.push buf (byteAtU64 v 8)
+      buf = Array.push buf (byteAtU64 v 16)
+      buf = Array.push buf (byteAtU64 v 24)
+      buf = Array.push buf (byteAtU64 v 32)
+      buf = Array.push buf (byteAtU64 v 40)
+      buf = Array.push buf (byteAtU64 v 48)
+  in Array.push buf (byteAtU64 v 56)
+
+pushU64BE : Array Byte -> UInt64 -> Array Byte
+pushU64BE buf v =
+  let buf = Array.push buf (byteAtU64 v 56)
+      buf = Array.push buf (byteAtU64 v 48)
+      buf = Array.push buf (byteAtU64 v 40)
+      buf = Array.push buf (byteAtU64 v 32)
+      buf = Array.push buf (byteAtU64 v 24)
+      buf = Array.push buf (byteAtU64 v 16)
+      buf = Array.push buf (byteAtU64 v 8)
+  in Array.push buf (byteAtU64 v 0)
+
+pushI64LE : Array Byte -> Int -> Array Byte
+pushI64LE buf v = pushU64LE buf (UInt64.wrappingFromInt v)
+
+pushI64BE : Array Byte -> Int -> Array Byte
+pushI64BE buf v = pushU64BE buf (UInt64.wrappingFromInt v)
+
+pushF32LE : Array Byte -> Float32 -> Array Byte
+pushF32LE buf v = pushU32LE buf (Float32.toBits v)
+
+pushF32BE : Array Byte -> Float32 -> Array Byte
+pushF32BE buf v = pushU32BE buf (Float32.toBits v)
+
+pushF64LE : Array Byte -> Float -> Array Byte
+pushF64LE buf v = pushU64LE buf (Float.toBits v)
+
+pushF64BE : Array Byte -> Float -> Array Byte
+pushF64BE buf v = pushU64BE buf (Float.toBits v)
+
+readU16LE : Slice 'a Byte -> Int -> Maybe Int
+readU16LE sl off =
+  case off >= 0 && off <= Slice.len sl - 2 of
+    False -> Nothing
+    True ->
+      let b0 = Byte.toInt (copy (Slice.get sl off))
+          b1 = Byte.toInt (copy (Slice.get sl (off + 1)))
+      in Just (Int.bitOr b0 (Int.shl b1 8))
+
+readU16BE : Slice 'a Byte -> Int -> Maybe Int
+readU16BE sl off =
+  case off >= 0 && off <= Slice.len sl - 2 of
+    False -> Nothing
+    True ->
+      let b0 = Byte.toInt (copy (Slice.get sl off))
+          b1 = Byte.toInt (copy (Slice.get sl (off + 1)))
+      in Just (Int.bitOr (Int.shl b0 8) b1)
+
+readU32LE : Slice 'a Byte -> Int -> Maybe UInt32
+readU32LE sl off =
+  case off >= 0 && off <= Slice.len sl - 4 of
+    False -> Nothing
+    True ->
+      let b0 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl off)))
+          b1 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 1))))
+          b2 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 2))))
+          b3 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 3))))
+          v = UInt32.bitOr b0 (UInt32.bitOr (UInt32.shl b1 8) (UInt32.bitOr (UInt32.shl b2 16) (UInt32.shl b3 24)))
+      in Just v
+
+readU32BE : Slice 'a Byte -> Int -> Maybe UInt32
+readU32BE sl off =
+  case off >= 0 && off <= Slice.len sl - 4 of
+    False -> Nothing
+    True ->
+      let b0 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl off)))
+          b1 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 1))))
+          b2 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 2))))
+          b3 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 3))))
+          v = UInt32.bitOr (UInt32.shl b0 24) (UInt32.bitOr (UInt32.shl b1 16) (UInt32.bitOr (UInt32.shl b2 8) b3))
+      in Just v
+
+readI32LE : Slice 'a Byte -> Int -> Maybe Int32
+readI32LE sl off =
+  case readU32LE sl off of
+    Just u -> Just (Int32.fromUInt32 u)
+    Nothing -> Nothing
+
+readI32BE : Slice 'a Byte -> Int -> Maybe Int32
+readI32BE sl off =
+  case readU32BE sl off of
+    Just u -> Just (Int32.fromUInt32 u)
+    Nothing -> Nothing
+
+readU64LE : Slice 'a Byte -> Int -> Maybe UInt64
+readU64LE sl off =
+  case off >= 0 && off <= Slice.len sl - 8 of
+    False -> Nothing
+    True ->
+      let b0 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl off)))
+          b1 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 1))))
+          b2 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 2))))
+          b3 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 3))))
+          b4 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 4))))
+          b5 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 5))))
+          b6 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 6))))
+          b7 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 7))))
+          lo = UInt64.bitOr b0 (UInt64.bitOr (UInt64.shl b1 8) (UInt64.bitOr (UInt64.shl b2 16) (UInt64.shl b3 24)))
+          hi = UInt64.bitOr (UInt64.shl b4 32) (UInt64.bitOr (UInt64.shl b5 40) (UInt64.bitOr (UInt64.shl b6 48) (UInt64.shl b7 56)))
+      in Just (UInt64.bitOr lo hi)
+
+readU64BE : Slice 'a Byte -> Int -> Maybe UInt64
+readU64BE sl off =
+  case off >= 0 && off <= Slice.len sl - 8 of
+    False -> Nothing
+    True ->
+      let b0 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl off)))
+          b1 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 1))))
+          b2 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 2))))
+          b3 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 3))))
+          b4 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 4))))
+          b5 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 5))))
+          b6 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 6))))
+          b7 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 7))))
+          hi = UInt64.bitOr (UInt64.shl b0 56) (UInt64.bitOr (UInt64.shl b1 48) (UInt64.bitOr (UInt64.shl b2 40) (UInt64.shl b3 32)))
+          lo = UInt64.bitOr (UInt64.shl b4 24) (UInt64.bitOr (UInt64.shl b5 16) (UInt64.bitOr (UInt64.shl b6 8) b7))
+      in Just (UInt64.bitOr hi lo)
+
+readI64LE : Slice 'a Byte -> Int -> Maybe Int
+readI64LE sl off =
+  case readU64LE sl off of
+    Just u -> Just (UInt64.wrappingToInt u)
+    Nothing -> Nothing
+
+readI64BE : Slice 'a Byte -> Int -> Maybe Int
+readI64BE sl off =
+  case readU64BE sl off of
+    Just u -> Just (UInt64.wrappingToInt u)
+    Nothing -> Nothing
+
+readF32LE : Slice 'a Byte -> Int -> Maybe Float32
+readF32LE sl off =
+  case readU32LE sl off of
+    Just u -> Float32.fromBits u
+    Nothing -> Nothing
+
+readF32BE : Slice 'a Byte -> Int -> Maybe Float32
+readF32BE sl off =
+  case readU32BE sl off of
+    Just u -> Float32.fromBits u
+    Nothing -> Nothing
+
+readF64LE : Slice 'a Byte -> Int -> Maybe Float
+readF64LE sl off =
+  case readU64LE sl off of
+    Just u -> Float.fromBits u
+    Nothing -> Nothing
+
+readF64BE : Slice 'a Byte -> Int -> Maybe Float
+readF64BE sl off =
+  case readU64BE sl off of
+    Just u -> Float.fromBits u
+    Nothing -> Nothing
+
+hexDigitByte : Int -> Byte
+hexDigitByte n =
+  case n < 10 of
+    True -> Byte.wrappingFromInt (48 + n)
+    False -> Byte.wrappingFromInt (87 + n)
+
+toHexLoop : Slice 'a Byte -> Int -> Int -> Array Byte -> Array Byte
+toHexLoop sl i n acc decreases n - i =
+  case i >= n of
+    True -> acc
+    False ->
+      let b = Byte.toInt (copy (Slice.get sl i))
+          hi = hexDigitByte (Int.lshr b 4)
+          lo = hexDigitByte (Int.bitAnd b 15)
+          acc = Array.push acc hi
+          acc = Array.push acc lo
+      in toHexLoop sl (i + 1) n acc
+
+toHex : Slice 'a Byte -> String
+toHex sl =
+  let raw = toHexLoop sl 0 (Slice.len sl) []
+  in case String.fromUtf8 raw of
+    Ok s -> s
+    Err _ -> ""
+
+parseHexNibble : Int -> Int
+parseHexNibble c =
+  case
+    | c >= 48 && c <= 57 -> c - 48
+    | c >= 97 && c <= 102 -> c - 87
+    | c >= 65 && c <= 70 -> c - 55
+    | otherwise -> -1
+
+fromHexLoop : StrSlice 'a -> Int -> Int -> Array Byte -> Maybe (Array Byte)
+fromHexLoop s i n acc decreases n - i =
+  case i >= n of
+    True -> Just acc
+    False ->
+      let hi = parseHexNibble (Byte.toInt (StrSlice.byteAt s i))
+          lo = parseHexNibble (Byte.toInt (StrSlice.byteAt s (i + 1)))
+      in case hi < 0 || lo < 0 of
+        True -> Nothing
+        False ->
+          let b = Byte.wrappingFromInt (Int.bitOr (Int.shl hi 4) lo)
+          in fromHexLoop s (i + 2) n (Array.push acc b)
+
+fromHex : StrSlice 'a -> Maybe (Array Byte)
+fromHex s =
+  let n = StrSlice.len s
+  in case n % 2 != 0 of
+    True -> Nothing
+    False -> fromHexLoop s 0 n []
+
+sliceEqLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Bool
+sliceEqLoop a b i n decreases n - i =
+  case i >= n of
+    True -> True
+    False ->
+      case copy (Slice.get a i) == copy (Slice.get b i) of
+        True -> sliceEqLoop a b (i + 1) n
+        False -> False
+
+sliceEq : Slice 'a Byte -> Slice 'b Byte -> Bool
+sliceEq a b =
+  let na = Slice.len a
+      nb = Slice.len b
+  in case na == nb of
+    False -> False
+    True -> sliceEqLoop a b 0 na
+
+startsWith : Slice 'a Byte -> Slice 'b Byte -> Bool
+startsWith hay prefix =
+  let np = Slice.len prefix
+  in case Slice.len hay >= np of
+    False -> False
+    True -> sliceEqLoop hay prefix 0 np
+
+matchesAtLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Int -> Bool
+matchesAtLoop hay needle pos j n decreases n - j =
+  case j >= n of
+    True -> True
+    False ->
+      case copy (Slice.get hay (pos + j)) == copy (Slice.get needle j) of
+        True -> matchesAtLoop hay needle pos (j + 1) n
+        False -> False
+
+indexOfLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Int -> Maybe Int
+indexOfLoop hay needle pos limit nLen decreases limit - pos + 1 =
+  case pos > limit of
+    True -> Nothing
+    False ->
+      case matchesAtLoop hay needle pos 0 nLen of
+        True -> Just pos
+        False -> indexOfLoop hay needle (pos + 1) limit nLen
+
+indexOf : Slice 'a Byte -> Slice 'b Byte -> Maybe Int
+indexOf hay needle =
+  let hLen = Slice.len hay
+      nLen = Slice.len needle
+  in case
+    | nLen == 0 -> Just 0
+    | nLen > hLen -> Nothing
+    | otherwise -> indexOfLoop hay needle 0 (hLen - nLen) nLen

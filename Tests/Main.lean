@@ -7109,6 +7109,103 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if netRun.exitCode != 0 || netRun.stdout != "libs_net_ok\n" then
     throw <| IO.userError s!"FAIL [stage9_block4_net_run]: exit={netRun.exitCode} stdout=`{netRun.stdout}` stderr=`{netRun.stderr}`"
 
+  -- Real encrypted HTTPS/TLS verification + `Net.Sse` incremental streaming test (offline ephemeral CA cert)
+  let tlsTestRoot : System.FilePath := "out/stage9_tls_sse_test"
+  IO.FS.createDirAll (tlsTestRoot / "src")
+  IO.FS.writeFile (tlsTestRoot / "xylem.toml")
+    ("[package]\nname = \"stage9_tls_sse_test\"\nentry = \"src/Main.xy\"\n\n" ++
+     "[dependencies]\nnet = \"../../libs/net\"\n")
+  IO.FS.writeFile (tlsTestRoot / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import Net.Http\n" ++
+     "import Net.Sse\n\n" ++
+     "streamSseLoop : &Http.HttpStream -> &CancelToken -> Sse.SseParser -> Array Sse.SseEvent -> Result Http.HttpError (Array Sse.SseEvent)\n" ++
+     "partial streamSseLoop st tok parser acc =\n" ++
+     "  let ch = try Http.readChunk st 4096 tok 5000\n" ++
+     "  in case Array.length &ch == 0 of\n" ++
+     "    True -> Ok (Array.append acc (Sse.finish parser))\n" ++
+     "    False ->\n" ++
+     "      let (parser2, evs) = Sse.feedBytes parser &ch\n" ++
+     "      in streamSseLoop st tok parser2 (Array.append acc evs)\n\n" ++
+     "runTlsTest : &String -> &String -> Result Http.HttpError Bool\n" ++
+     "runTlsTest httpsUrl caPath =\n" ++
+     "  let okUnit = Sse.test_sse_parser ()\n" ++
+     "      (trig, tok) = Cancel.new ()\n" ++
+     "      defer Cancel.closeTrigger trig\n" ++
+     "      defer Cancel.closeToken tok\n" ++
+     "      okRejected = case Http.get httpsUrl &tok 5000 of\n" ++
+     "        Err (Http.HttpTransportError _ _) -> True\n" ++
+     "        _ -> False\n" ++
+     "      st = try Http.openStreamWithCa &\"GET\" httpsUrl &[] &[] caPath 5000\n" ++
+     "      defer Http.close st\n" ++
+     "      evs = try streamSseLoop &st &tok (Sse.new ()) []\n" ++
+     "      code = Http.status &st\n" ++
+     "      _ = Http.close st\n" ++
+     "      okEvs = (code == 200) && (Array.length &evs == 2)\n" ++
+     "           && (copy (Array.get &evs 0) == Sse.SseEvent { event = \"token\", payload = \"hello\", id = \"1\" })\n" ++
+     "           && (copy (Array.get &evs 1) == Sse.SseEvent { event = \"message\", payload = \"[DONE]\", id = \"1\" })\n" ++
+     "      _ = Cancel.closeToken tok\n" ++
+     "      _ = Cancel.closeTrigger trig\n" ++
+     "  in Ok (okUnit && okRejected && okEvs)\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  case Process.args () of\n" ++
+     "    Err _ -> Console.print c &\"args_err\"\n" ++
+     "    Ok argv ->\n" ++
+     "      case Array.length &argv < 3 of\n" ++
+     "        True -> Console.print c &\"missing_args\"\n" ++
+     "        False ->\n" ++
+     "          let url = copy (Array.get &argv 1)\n" ++
+     "              ca  = copy (Array.get &argv 2)\n" ++
+     "          in case runTlsTest &url &ca of\n" ++
+     "            Ok True -> Console.print c &\"tls_sse_ok\"\n" ++
+     "            Ok False -> Console.print c &\"tls_sse_false\"\n" ++
+     "            Err e -> Console.print c &(Http.errorToString &e)\n")
+  let tlsTestBin : System.FilePath := "out/stage9_tls_sse_bin"
+  let tlsBuild <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (tlsTestRoot / "src" / "Main.xy").toString, "-o", tlsTestBin.toString] }
+  if tlsBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_tls_sse_build]: exit={tlsBuild.exitCode}\nstderr: {tlsBuild.stderr}"
+  let tlsHarnessPy : String :=
+    "import http.server, socketserver, ssl, threading, time, subprocess, tempfile, os, sys\n" ++
+    "with tempfile.TemporaryDirectory() as td:\n" ++
+    "    cfg = os.path.join(td, 'openssl.cnf')\n" ++
+    "    cert = os.path.join(td, 'cert.pem')\n" ++
+    "    key = os.path.join(td, 'key.pem')\n" ++
+    "    with open(cfg, 'w') as f:\n" ++
+    "        f.write('[req]\\ndistinguished_name = dn\\nx509_extensions = v3_req\\nprompt = no\\n[dn]\\nCN = 127.0.0.1\\n[v3_req]\\nbasicConstraints = CA:TRUE\\nsubjectAltName = IP:127.0.0.1, DNS:localhost\\n')\n" ++
+    "    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-config', cfg, '-extensions', 'v3_req'], check=True, capture_output=True)\n" ++
+    "    class H(http.server.BaseHTTPRequestHandler):\n" ++
+    "        protocol_version = 'HTTP/1.1'\n" ++
+    "        def log_message(self, fmt, *args): pass\n" ++
+    "        def do_GET(self):\n" ++
+    "            self.send_response(200)\n" ++
+    "            self.send_header('Content-Type', 'text/event-stream')\n" ++
+    "            self.send_header('Transfer-Encoding', 'chunked')\n" ++
+    "            self.end_headers()\n" ++
+    "            for part in [b'event: token\\nid: 1\\ndata: hel', b'lo\\n\\n', b'data: [DONE]\\n\\n']:\n" ++
+    "                self.wfile.write(f'{len(part):x}\\r\\n'.encode() + part + b'\\r\\n')\n" ++
+    "                self.wfile.flush()\n" ++
+    "                time.sleep(0.03)\n" ++
+    "            self.wfile.write(b'0\\r\\n\\r\\n')\n" ++
+    "            self.wfile.flush()\n" ++
+    "    class S(socketserver.ThreadingMixIn, http.server.HTTPServer):\n" ++
+    "        daemon_threads = True\n" ++
+    "    srv = S(('127.0.0.1', 0), H)\n" ++
+    "    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n" ++
+    "    ctx.load_cert_chain(certfile=cert, keyfile=key)\n" ++
+    "    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)\n" ++
+    "    port = srv.server_address[1]\n" ++
+    "    threading.Thread(target=srv.serve_forever, daemon=True).start()\n" ++
+    "    try:\n" ++
+    "        env = dict(os.environ); env['XYLEM_CHECK_LEAKS'] = '1'\n" ++
+    "        r = subprocess.run([sys.argv[1], f'https://127.0.0.1:{port}/sse', cert], capture_output=True, text=True, env=env, timeout=15)\n" ++
+    "        sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)\n" ++
+    "    finally:\n" ++
+    "        srv.shutdown(); srv.server_close()\n"
+  let tlsRun <- IO.Process.output { cmd := "python3", args := #["-c", tlsHarnessPy, tlsTestBin.toString] }
+  if tlsRun.exitCode != 0 || tlsRun.stdout != "tls_sse_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_tls_sse_run]: exit={tlsRun.exitCode} stdout=`{tlsRun.stdout}` stderr=`{tlsRun.stderr}`"
+
   -- Block D end-to-end tests:
   -- 1. Pure Xylem immediate-mode UI library (`libs/ui`, diamond dep on `libs/platform`, zero C code)
   let uiTest <- IO.Process.output

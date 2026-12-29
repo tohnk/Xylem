@@ -40,6 +40,7 @@ typedef struct {
     size_t req_body_len;
     char *method;
     char *url;
+    char *ca_bundle;
     uint8_t *buf;
     size_t head;
     size_t len;
@@ -184,6 +185,7 @@ static void xy_net_destroy_stream(XyNetStream *s) {
     free(s->req_body);
     free(s->method);
     free(s->url);
+    free(s->ca_bundle);
     free(s->buf);
     free(s->hdr_buf);
     pthread_mutex_destroy(&s->mu);
@@ -301,6 +303,29 @@ int64_t xy_net_stream_set_body(int64_t handle, XyByteView body) {
         (void)curl_easy_setopt(s->easy, CURLOPT_POSTFIELDS, (const char *)s->req_body);
         (void)curl_easy_setopt(s->easy, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)s->req_body_len);
     }
+    pthread_mutex_unlock(&s->mu);
+    return 0;
+}
+
+int64_t xy_net_stream_set_ca_bundle(int64_t handle, XyStrSlice ca_path) {
+    XyNetStream *s = xy_net_get_stream(handle);
+    if (!s || ca_path.len <= 0) return -1;
+    if (xy_net_has_ctl_or_nul(ca_path.ptr, ca_path.len, true)) return -1;
+    pthread_mutex_lock(&s->mu);
+    if (s->started) {
+        pthread_mutex_unlock(&s->mu);
+        return -1;
+    }
+    char *copy = (char *)malloc((size_t)ca_path.len + 1);
+    if (!copy) {
+        pthread_mutex_unlock(&s->mu);
+        return -2;
+    }
+    memcpy(copy, ca_path.ptr, (size_t)ca_path.len);
+    copy[ca_path.len] = '\0';
+    free(s->ca_bundle);
+    s->ca_bundle = copy;
+    (void)curl_easy_setopt(s->easy, CURLOPT_CAINFO, s->ca_bundle);
     pthread_mutex_unlock(&s->mu);
     return 0;
 }

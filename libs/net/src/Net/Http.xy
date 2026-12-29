@@ -3,11 +3,13 @@ shell module Net.Http exposing
   , HttpResponse(..)
   , HttpStream
   , openStream
+  , openStreamWithCa
   , readChunk
   , status
   , responseHeaders
   , close
   , request
+  , requestWithCa
   , get
   , errorToString
   )
@@ -57,8 +59,8 @@ addHeadersLoop handleId hdrs i rem decreases rem =
         True -> Err (HttpInvalidRequest "invalid HTTP header name or value")
         False -> addHeadersLoop handleId hdrs (i + 1) (rem - 1)
 
-openStream : &String -> &String -> &Array (String, String) -> &Array Byte -> Int -> Result HttpError HttpStream
-openStream method url headers body connectTimeoutMs =
+openStreamWithCa : &String -> &String -> &Array (String, String) -> &Array Byte -> &String -> Int -> Result HttpError HttpStream
+openStreamWithCa method url headers body caBundlePath connectTimeoutMs =
   let hid = Net.streamNew (String.asSlice method) (String.asSlice url) connectTimeoutMs
   in case hid <= 0 of
     True -> Err (HttpInvalidRequest "invalid HTTP method/URL or too many active streams")
@@ -76,13 +78,25 @@ openStream method url headers body connectTimeoutMs =
               let _ = Net.streamClose hid
               in Err (HttpInvalidRequest "failed to attach request body")
             False ->
-              let src = Net.streamStart hid
-              in case src != 0 of
+              let crc = case String.length caBundlePath > 0 of
+                    True -> Net.streamSetCaBundle hid (String.asSlice caBundlePath)
+                    False -> 0
+              in case crc != 0 of
                 True ->
-                  let msg = readErrorMsg hid
-                      _ = Net.streamClose hid
-                  in Err (HttpTransportError (-src - 10) msg)
-                False -> Ok (HttpStream { id = hid })
+                  let _ = Net.streamClose hid
+                  in Err (HttpInvalidRequest "invalid TLS CA bundle path")
+                False ->
+                  let src = Net.streamStart hid
+                  in case src != 0 of
+                    True ->
+                      let msg = readErrorMsg hid
+                          _ = Net.streamClose hid
+                      in Err (HttpTransportError (-src - 10) msg)
+                    False -> Ok (HttpStream { id = hid })
+
+openStream : &String -> &String -> &Array (String, String) -> &Array Byte -> Int -> Result HttpError HttpStream
+openStream method url headers body connectTimeoutMs =
+  openStreamWithCa method url headers body &"" connectTimeoutMs
 
 readChunkLoop : Int -> Int -> &CancelToken -> Bool -> Int -> Result HttpError (Array Byte)
 partial readChunkLoop handleId maxBytes tok hasDeadline deadlineMs =
@@ -174,8 +188,8 @@ partial collectBodyLoop st tok hasDeadline deadlineMs acc =
         True -> Ok acc
         False -> collectBodyLoop st tok hasDeadline deadlineMs (Array.append acc chunk)
 
-request : &String -> &String -> &Array (String, String) -> &Array Byte -> &CancelToken -> Int -> Result HttpError HttpResponse
-request method url headers body tok timeoutMs =
+requestWithCa : &String -> &String -> &Array (String, String) -> &Array Byte -> &String -> &CancelToken -> Int -> Result HttpError HttpResponse
+requestWithCa method url headers body caBundlePath tok timeoutMs =
   let hasDeadline = timeoutMs >= 0
       deadlineMs = case hasDeadline of
         True -> Time.monotonicMs () + timeoutMs
@@ -183,13 +197,17 @@ request method url headers body tok timeoutMs =
       connectMs = case hasDeadline of
         True -> timeoutMs
         False -> 30000
-      st = try openStream method url headers body connectMs
+      st = try openStreamWithCa method url headers body caBundlePath connectMs
       defer close st
       respBody = try collectBodyLoop &st tok hasDeadline deadlineMs []
       code = status &st
       respHdrs = responseHeaders &st
       _ = close st
   in Ok (HttpResponse { status = code, headers = respHdrs, body = respBody })
+
+request : &String -> &String -> &Array (String, String) -> &Array Byte -> &CancelToken -> Int -> Result HttpError HttpResponse
+request method url headers body tok timeoutMs =
+  requestWithCa method url headers body &"" tok timeoutMs
 
 get : &String -> &CancelToken -> Int -> Result HttpError HttpResponse
 get url tok timeoutMs =

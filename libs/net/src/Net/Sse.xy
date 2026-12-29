@@ -1,0 +1,164 @@
+core module Net.Sse exposing
+  ( SseEvent(..)
+  , SseParser(..)
+  , new
+  , feedBytes
+  , feedChunk
+  , finish
+  , test_sse_parser
+  )
+
+import Std.String
+
+-- Pure incremental WHATWG Server-Sent Events (`text/event-stream`) parser.
+-- Buffers raw bytes up to LF (`\n`), handling CRLF, multi-line `data:`, comments,
+-- and UTF-8 sequences split across arbitrary `Http.readChunk` boundaries.
+
+record SseEvent =
+  { event : String
+  , payload : String
+  , id : String
+  } deriving (Eq, Debug)
+
+record SseParser =
+  { pending : Array Byte
+  , curEvent : String
+  , curData : Array String
+  , lastId : String
+  } deriving (Eq, Debug)
+
+new : Unit -> SseParser
+new () =
+  SseParser { pending = [], curEvent = "", curData = [], lastId = "" }
+
+processLine : SseParser -> &String -> Array SseEvent -> (SseParser, Array SseEvent)
+processLine (SseParser { pending, curEvent, curData, lastId }) line out =
+  let sv = String.asSlice line
+      n = StrSlice.len sv
+  in case n == 0 of
+    True ->
+      case Array.length &curData == 0 of
+        True ->
+          (SseParser { pending = pending, curEvent = "", curData = [], lastId = lastId }, out)
+        False ->
+          let evName = case String.length &curEvent == 0 of
+                True -> "message"
+                False -> curEvent
+              evData = String.join &curData &"\n"
+              ev = SseEvent { event = evName, payload = evData, id = copy &lastId }
+          in (SseParser { pending = pending, curEvent = "", curData = [], lastId = lastId }, Array.push out ev)
+    False ->
+      case StrSlice.byteAt sv 0 == 58u8 of -- ':' comment
+        True ->
+          (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, out)
+        False ->
+          let (fieldName, fieldVal) = case String.indexOfSlice sv (String.asSlice &":") of
+                Nothing -> (StrSlice.toString sv, "")
+                Just ci ->
+                  let fname = StrSlice.toString (StrSlice.sub sv 0 ci)
+                      vStart = case ci + 1 < n && StrSlice.byteAt sv (ci + 1) == 32u8 of
+                        True -> ci + 2
+                        False -> ci + 1
+                      fval = StrSlice.toString (StrSlice.sub sv vStart n)
+                  in (fname, fval)
+          in case
+            | fieldName == "data" ->
+              (SseParser { pending = pending, curEvent = curEvent, curData = Array.push curData fieldVal, lastId = lastId }, out)
+            | fieldName == "event" ->
+              (SseParser { pending = pending, curEvent = fieldVal, curData = curData, lastId = lastId }, out)
+            | fieldName == "id" ->
+              (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = fieldVal }, out)
+            | otherwise ->
+              (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, out)
+
+findByteLoop : &Array Byte -> Byte -> Int -> Int -> Maybe Int
+findByteLoop bs target i rem decreases rem =
+  case rem <= 0 of
+    True -> Nothing
+    False ->
+      case copy (Array.get bs i) == target of
+        True -> Just i
+        False -> findByteLoop bs target (i + 1) (rem - 1)
+
+drainLinesLoop : SseParser -> Int -> Array SseEvent -> (SseParser, Array SseEvent)
+drainLinesLoop st rem out decreases rem =
+  case rem <= 0 of
+    True -> (st, out)
+    False ->
+      let SseParser { pending, curEvent, curData, lastId } = st
+          plen = Array.length &pending
+      in case findByteLoop &pending 10u8 0 plen of
+        Nothing ->
+          (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, out)
+        Just nlIdx ->
+          let lineEnd = case nlIdx > 0 && copy (Array.get &pending (nlIdx - 1)) == 13u8 of
+                True -> nlIdx - 1
+                False -> nlIdx
+              lineBytes = Slice.toArray (Array.slice &pending 0 lineEnd)
+              restBytes = Slice.toArray (Array.slice &pending (nlIdx + 1) plen)
+              nextBase = SseParser { pending = restBytes, curEvent = curEvent, curData = curData, lastId = lastId }
+          in case String.fromUtf8 lineBytes of
+            Err _ -> drainLinesLoop nextBase (rem - 1) out
+            Ok lineStr ->
+              let (st2, out2) = processLine nextBase &lineStr out
+              in drainLinesLoop st2 (rem - 1) out2
+
+feedBytes : SseParser -> &Array Byte -> (SseParser, Array SseEvent)
+feedBytes (SseParser { pending, curEvent, curData, lastId }) chunk =
+  let merged = Array.append pending (copy chunk)
+      n = Array.length &merged
+      st = SseParser { pending = merged, curEvent = curEvent, curData = curData, lastId = lastId }
+  in drainLinesLoop st (n + 1) []
+
+strBytesLoop : StrSlice -> Int -> Int -> Array Byte -> Array Byte
+strBytesLoop sv i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False -> strBytesLoop sv (i + 1) (rem - 1) (Array.push acc (StrSlice.byteAt sv i))
+
+feedChunk : SseParser -> &String -> (SseParser, Array SseEvent)
+feedChunk st chunk =
+  let sv = String.asSlice chunk
+      bs = strBytesLoop sv 0 (StrSlice.len sv) []
+  in feedBytes st &bs
+
+finish : SseParser -> Array SseEvent
+finish st =
+  let SseParser { pending, curEvent, curData, lastId } = st
+      (st1, out1) =
+        case Array.length &pending == 0 of
+          True ->
+            (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, [])
+          False ->
+            let plen = Array.length &pending
+                lineEnd = case copy (Array.get &pending (plen - 1)) == 13u8 of
+                  True -> plen - 1
+                  False -> plen
+                lineBytes = Slice.toArray (Array.slice &pending 0 lineEnd)
+                cleared = SseParser { pending = [], curEvent = curEvent, curData = curData, lastId = lastId }
+            in case String.fromUtf8 lineBytes of
+              Ok lineStr -> processLine cleared &lineStr []
+              Err _ -> (cleared, [])
+      (_st2, out2) = processLine st1 &"" out1
+  in out2
+
+test_sse_parser : Unit -> Bool
+test_sse_parser () =
+  let p0 = new ()
+      -- Split mid-UTF-8 emoji `😀` (`F0 9F 98 80`) and mid-CRLF across chunks!
+      c1 = [58u8, 107u8, 101u8, 101u8, 112u8, 10u8,
+            101u8, 118u8, 101u8, 110u8, 116u8, 58u8, 32u8, 100u8, 101u8, 108u8, 116u8, 97u8, 13u8, 10u8,
+            105u8, 100u8, 58u8, 32u8, 49u8, 10u8,
+            100u8, 97u8, 116u8, 97u8, 58u8, 32u8, 240u8, 159u8]
+      c2 = [152u8, 128u8, 13u8]
+      c3 = [10u8, 100u8, 97u8, 116u8, 97u8, 58u8, 32u8, 108u8, 105u8, 110u8, 101u8, 50u8, 10u8, 10u8]
+      (p1, e1) = feedBytes p0 &c1
+      (p2, e2) = feedBytes p1 &c2
+      (p3, e3) = feedBytes p2 &c3
+      (p4, e4) = feedChunk p3 &"data: [DONE]"
+      e5 = finish p4
+      ok1 = (Array.length &e1 == 0) && (Array.length &e2 == 0) && (Array.length &e3 == 1)
+         && (copy (Array.get &e3 0) == SseEvent { event = "delta", payload = "😀\nline2", id = "1" })
+      ok2 = (Array.length &e4 == 0) && (Array.length &e5 == 1)
+         && (copy (Array.get &e5 0) == SseEvent { event = "message", payload = "[DONE]", id = "1" })
+  in ok1 && ok2

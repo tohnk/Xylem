@@ -277,6 +277,36 @@ private def testUnitCore : IO Unit := do
      | .error err => containsSubstr err.message "borrow place nesting depth limit exceeded"
      | .ok _ => false)
 
+  -- Group 3 frontend fail-closed regressions:
+  -- 1. `classifyOwnership` must fail closed to `.linear` on unknown nominal types (never silently `.affine`).
+  expect "G3-1 classifyOwnership fails closed to .linear on unknown nominal type"
+    (classifyOwnership { adts := [], records := [] } [] [] (.con "MissingLinear" [] []) == .linear)
+
+  -- 2. `tyCanCarryBorrowChecked` must fail closed to `.ok true` on unknown nominal types so
+  --    `checkExpr` never drops local borrow origins attached to an unregistered nominal wrapper.
+  let unkBorrowTy : InferTy := .con "MissingBorrowWrapper" [] []
+  let unkBorrowFn : TFn :=
+    { name := "leak_unknown", displayName := "leak_unknown", isPartial := false
+    , params := [(.var "x" .string dummySpan, .string)]
+    , retTy := unkBorrowTy, quantVars := [], linearVars := [], eqVars := [], decreases := none
+    , body :=
+        .letIn
+          [{ pat := .var "w" unkBorrowTy dummySpan
+           , patTy := unkBorrowTy
+           , rhs := .ctorVal "Mk" "MissingBorrowWrapper" []
+                      [.borrow (.localVar "x" .string dummySpan) (.borrow "a" .string) dummySpan]
+                      unkBorrowTy dummySpan }]
+          (.localVar "w" unkBorrowTy dummySpan)
+          unkBorrowTy dummySpan
+    , span := dummySpan }
+  let unkBorrowMod : TModule :=
+    { name := "Test", file := "Test.xy", layer := .core, exports := []
+    , adts := [], records := [], functions := [unkBorrowFn], foreigns := [], subst := [] }
+  expect "G3-2 tyCanCarryBorrowChecked fails closed on unknown nominal type (catches escaping local borrow)"
+    (match checkModuleOwnership unkBorrowMod with
+     | .error err => containsSubstr err.message "cannot return borrow referencing local value"
+     | .ok () => false)
+
 private def assertReject (name : String) (src : String) (expectedSubstr : String) : IO Unit := do
   match compileToCore src with
   | .ok _ =>

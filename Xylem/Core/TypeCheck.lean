@@ -678,7 +678,7 @@ def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : 
           | some rinfo =>
             if rinfo.isLinear || argKs.contains .linear then .linear
             else .affine -- All records require explicit `copy` in v1 (SPEC.md Section 4.3)!
-          | none => .affine
+          | none => .linear
   go 128 [] t
 
 def preludeTypeEnv : TypeEnv :=

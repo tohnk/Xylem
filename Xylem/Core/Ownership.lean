@@ -188,7 +188,7 @@ private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
                 else
                   let instFty <- instFieldTyChecked file sp mapping fty
                   tyCanCarryBorrowChecked fuel' file sp tenv vis' s instFty) false
-            | none => .ok false
+            | none => .ok true
 
 /-- True iff resolved `InferTy` contains a `Scope` handle (directly or inside a container/ADT/record).
     Fails CLOSED (`true`) on `fuel = 0` or unknown nominal type. -/

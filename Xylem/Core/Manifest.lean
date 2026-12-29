@@ -55,7 +55,7 @@ structure ProjectManifest where
 def moduleNameToRelPath (modName : String) : String :=
   String.intercalate "/" (modName.splitOn ".") ++ ".xy"
 
-private def stripTomlComment (line : String) : String :=
+def stripTomlComment (line : String) : String :=
   let rec go (inStr esc : Bool) (acc : List Char) : List Char -> String
     | [] => String.ofList acc.reverse
     | c :: rest =>
@@ -70,7 +70,7 @@ private def stripTomlComment (line : String) : String :=
         else go false false (c :: acc) rest
   go false false [] line.toList
 
-private def parseTomlString (lineNo : Nat) (raw : String) : Except ManifestError String :=
+def parseTomlString (lineNo : Nat) (raw : String) : Except ManifestError String :=
   let s := raw.trimAscii.toString
   match s.toList with
   | '"' :: rest =>
@@ -92,13 +92,13 @@ private def parseTomlString (lineNo : Nat) (raw : String) : Except ManifestError
     go false [] rest
   | _ => .error { line := lineNo, message := s!"expected quoted string in `xylem.toml`, got `{s}`" }
 
-private def parseTomlBool (lineNo : Nat) (raw : String) : Except ManifestError Bool :=
+def parseTomlBool (lineNo : Nat) (raw : String) : Except ManifestError Bool :=
   match raw.trimAscii.toString with
   | "true" => .ok true
   | "false" => .ok false
   | other => .error { line := lineNo, message := s!"expected `true` or `false` in `xylem.toml`, got `{other}`" }
 
-private def splitTomlArrayItems (lineNo : Nat) (inner : String) : Except ManifestError (List String) :=
+def splitTomlArrayItems (lineNo : Nat) (inner : String) : Except ManifestError (List String) :=
   let rec go (inStr esc : Bool) (cur : List Char) (acc : List String) : List Char -> Except ManifestError (List String)
     | [] =>
       if inStr then .error { line := lineNo, message := "unterminated string in array literal in `xylem.toml`" }
@@ -121,7 +121,7 @@ private def splitTomlArrayItems (lineNo : Nat) (inner : String) : Except Manifes
         else go false false (c :: cur) acc cs
   go false false [] [] inner.toList
 
-private def parseTomlStringArray (lineNo : Nat) (raw : String) : Except ManifestError (List String) := do
+def parseTomlStringArray (lineNo : Nat) (raw : String) : Except ManifestError (List String) := do
   let s := raw.trimAscii.toString
   if !s.startsWith "[" || !s.endsWith "]" then
     throw { line := lineNo, message := s!"expected `[...]` string array in `xylem.toml`, got `{s}`" }
@@ -130,7 +130,7 @@ private def parseTomlStringArray (lineNo : Nat) (raw : String) : Except Manifest
   let items <- splitTomlArrayItems lineNo inner
   items.mapM (parseTomlString lineNo)
 
-private def splitKeyVal (line : String) : Option (String × String) :=
+def splitKeyVal (line : String) : Option (String × String) :=
   let rec go (acc : List Char) : List Char -> Option (String × String)
     | [] => none
     | '=' :: rest => some ((String.ofList acc.reverse).trimAscii.toString, (String.ofList rest).trimAscii.toString)

@@ -20,17 +20,17 @@ structure TptpQuery where
   selectedThms : List String
   deriving Repr
 
-private def sanitizeTptpChar (c : Char) : String :=
+def sanitizeTptpChar (c : Char) : String :=
   if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_' then
     String.singleton c
   else if c == '.' then "_dot_"
   else s!"_x{c.toNat}_"
 
-private def tptpLower (prefix_ name : String) : String :=
+def tptpLower (prefix_ name : String) : String :=
   -- TPTP constants/functions/types must start with lowercase letter
   s!"{prefix_}{String.join (name.toList.map sanitizeTptpChar)}"
 
-private def tptpVar (name : String) : String :=
+def tptpVar (name : String) : String :=
   -- TPTP quantified variables MUST start with uppercase letter
   s!"V_{String.join (name.toList.map sanitizeTptpChar)}"
 

@@ -8,29 +8,29 @@ Tracks `( ... )`, `{ ... }`, and `[ ... ]` delimiter frames alongside `let`, `of
 and scrutinee-less `case | ...` indentation blocks.
 -/
 
-private inductive BlockKind where
+inductive BlockKind where
   | letBlock
   | caseBlock
   | guardBlock
   deriving Repr, BEq, DecidableEq
 
-private inductive LayoutFrame where
+inductive LayoutFrame where
   | indented (col : Nat) (kind : BlockKind)
   | paren
   | brace
   | bracket
   deriving Repr, BEq
 
-private structure LayoutState where
+structure LayoutState where
   frames : List LayoutFrame
   pending : Option BlockKind
   prevLine : Nat
   out : List Token
 
-private def emit (st : LayoutState) (tok : Token) : LayoutState :=
+def emit (st : LayoutState) (tok : Token) : LayoutState :=
   { st with out := tok :: st.out }
 
-private def closeDedent (col : Nat) (sp : Span) (frames : List LayoutFrame)
+def closeDedent (col : Nat) (sp : Span) (frames : List LayoutFrame)
     (out : List Token) : List LayoutFrame × List Token :=
   match frames with
   | .indented bcol k :: rest =>
@@ -40,7 +40,7 @@ private def closeDedent (col : Nat) (sp : Span) (frames : List LayoutFrame)
       (.indented bcol k :: rest, out)
   | other => (other, out)
 
-private def closeForIn (sp : Span) (frames : List LayoutFrame) (out : List Token) :
+def closeForIn (sp : Span) (frames : List LayoutFrame) (out : List Token) :
     List LayoutFrame × List Token :=
   match frames with
   | .indented _ .letBlock :: rest =>
@@ -49,7 +49,7 @@ private def closeForIn (sp : Span) (frames : List LayoutFrame) (out : List Token
     closeForIn sp rest (Token.mk .vClose sp :: out)
   | other => (other, out)
 
-private def closeForRParen (sp : Span) (frames : List LayoutFrame) (out : List Token) :
+def closeForRParen (sp : Span) (frames : List LayoutFrame) (out : List Token) :
     List LayoutFrame × List Token :=
   match frames with
   | .paren :: rest => (rest, out)
@@ -57,7 +57,7 @@ private def closeForRParen (sp : Span) (frames : List LayoutFrame) (out : List T
     closeForRParen sp rest (Token.mk .vClose sp :: out)
   | other => (other, out)
 
-private def closeForRBrace (sp : Span) (frames : List LayoutFrame) (out : List Token) :
+def closeForRBrace (sp : Span) (frames : List LayoutFrame) (out : List Token) :
     List LayoutFrame × List Token :=
   match frames with
   | .brace :: rest => (rest, out)
@@ -65,7 +65,7 @@ private def closeForRBrace (sp : Span) (frames : List LayoutFrame) (out : List T
     closeForRBrace sp rest (Token.mk .vClose sp :: out)
   | other => (other, out)
 
-private def closeForRBracket (sp : Span) (frames : List LayoutFrame) (out : List Token) :
+def closeForRBracket (sp : Span) (frames : List LayoutFrame) (out : List Token) :
     List LayoutFrame × List Token :=
   match frames with
   | .bracket :: rest => (rest, out)
@@ -73,16 +73,16 @@ private def closeForRBracket (sp : Span) (frames : List LayoutFrame) (out : List
     closeForRBracket sp rest (Token.mk .vClose sp :: out)
   | other => (other, out)
 
-private def enclosingIndentCol : List LayoutFrame -> Option Nat
+def enclosingIndentCol : List LayoutFrame -> Option Nat
   | .indented bcol _ :: _ => some bcol
   | .paren :: _ | .brace :: _ | .bracket :: _ | [] => none
 
-private def hasEnclosingDelim : List LayoutFrame -> Bool
+def hasEnclosingDelim : List LayoutFrame -> Bool
   | [] => false
   | .paren :: _ | .brace :: _ | .bracket :: _ => true
   | .indented _ _ :: rest => hasEnclosingDelim rest
 
-private def closeForComma (sp : Span) (frames : List LayoutFrame) (out : List Token) :
+def closeForComma (sp : Span) (frames : List LayoutFrame) (out : List Token) :
     List LayoutFrame × List Token :=
   if !hasEnclosingDelim frames then
     (frames, out)
@@ -92,14 +92,14 @@ private def closeForComma (sp : Span) (frames : List LayoutFrame) (out : List To
       | other, acc => (other, acc)
     go frames out
 
-private def closeAllAtEof (sp : Span) (frames : List LayoutFrame) (out : List Token) :
+def closeAllAtEof (sp : Span) (frames : List LayoutFrame) (out : List Token) :
     List Token :=
   match frames with
   | [] => out
   | .indented _ _ :: rest => closeAllAtEof sp rest (Token.mk .vClose sp :: out)
   | .paren :: rest | .brace :: rest | .bracket :: rest => closeAllAtEof sp rest out
 
-private def applyLayoutLoop : List Token -> LayoutState -> List Token
+def applyLayoutLoop : List Token -> LayoutState -> List Token
   | [], st => st.out.reverse
   | tok :: rest, st =>
     let sp := tok.span

@@ -1673,7 +1673,7 @@ private def instantiateScheme (sp : Span) (sc : Scheme) (st : TCState) :
     hashChecks := newHashes ++ st1.hashChecks
     affineChecks := newAffs ++ st1.affineChecks })
 
-private def checkTypeSatisfiesEq (tenv : TypeEnv) (sp : Span) (s : Subst)
+def checkTypeSatisfiesEq (tenv : TypeEnv) (sp : Span) (s : Subst)
     (allowVars : Bool) (t : InferTy) : Except TypeError (List Nat) :=
   let rec go (fuel : Nat) (ty : InferTy) : Except TypeError (List Nat) := do
     match fuel with
@@ -1719,7 +1719,7 @@ private def checkTypeSatisfiesEq (tenv : TypeEnv) (sp : Span) (s : Subst)
         return vs
   go 64 t
 
-private def checkTypeSatisfiesOrd (tenv : TypeEnv) (sp : Span) (s : Subst)
+def checkTypeSatisfiesOrd (tenv : TypeEnv) (sp : Span) (s : Subst)
     (allowVars : Bool) (t : InferTy) : Except TypeError (List Nat) :=
   let rec go (fuel : Nat) (ty : InferTy) : Except TypeError (List Nat) := do
     match fuel with
@@ -1765,7 +1765,7 @@ private def checkTypeSatisfiesOrd (tenv : TypeEnv) (sp : Span) (s : Subst)
         return vs
   go 64 t
 
-private def checkTypeSatisfiesHash (tenv : TypeEnv) (sp : Span) (s : Subst)
+def checkTypeSatisfiesHash (tenv : TypeEnv) (sp : Span) (s : Subst)
     (allowVars : Bool) (t : InferTy) : Except TypeError (List Nat) :=
   let rec go (fuel : Nat) (ty : InferTy) : Except TypeError (List Nat) := do
     match fuel with
@@ -2894,13 +2894,13 @@ private def formatHoleError (h : HoleRecord) (s : Subst) : TypeError :=
 /-- Provably injective module-name encoder: `_` -> `__`, `.` -> `_d`.
     Preserves single-segment names without `_`/`.` (e.g. `Unboxed` -> `Unboxed`), while
     strictly separating `module A.B` (`A_dB`) from `module A_B` (`A__B`) and `module A_dB` (`A__dB`). -/
-private def escapeModName (modName : String) : String :=
+def escapeModName (modName : String) : String :=
   String.ofList (modName.toList.foldr (fun c acc =>
     if c == '_' then '_' :: '_' :: acc
     else if c == '.' then '_' :: 'd' :: acc
     else c :: acc) [])
 
-private def qualifyName (modName : String) (isEntryMain : Bool) (name : String) : String :=
+def qualifyName (modName : String) (isEntryMain : Bool) (name : String) : String :=
   if isEntryMain && name == "main" then "main"
   else s!"{escapeModName modName}${name}"
 
@@ -2909,7 +2909,7 @@ private def hasDupList (xs : List String) : Bool :=
 
 /-- True iff resolved type `ty` directly or indirectly contains Layer 3 linear IO capabilities
     (`Console` or `File`), including through local/imported ADT or record definitions. -/
-private def hasIoCapType (tenv : TypeEnv) (s : Subst) (ty : InferTy) : Bool :=
+def hasIoCapType (tenv : TypeEnv) (s : Subst) (ty : InferTy) : Bool :=
   let rec check (fuel : Nat) (visited : List String) (t : InferTy) : Bool :=
     match fuel with
     | 0 => true -- conservative fail-closed

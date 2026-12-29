@@ -103,13 +103,13 @@ inductive LinCond where
   | neqZero (expr : LinExpr)
   deriving Repr, BEq
 
-private def linExprMentionsAny (names : List String) (e : LinExpr) : Bool :=
+def linExprMentionsAny (names : List String) (e : LinExpr) : Bool :=
   e.coeffs.any (fun (v, _) => names.contains v)
 
-private def linCondMentionsAny (names : List String) : LinCond -> Bool
+def linCondMentionsAny (names : List String) : LinCond -> Bool
   | .leZero e | .neqZero e => linExprMentionsAny names e
 
-private def extractCondsFromBool (fuel : Nat) (negate : Bool) (e : TExpr) : List LinCond :=
+def extractCondsFromBool (fuel : Nat) (negate : Bool) (e : TExpr) : List LinCond :=
   match fuel with
   | 0 => []
   | fuel' + 1 =>
@@ -188,20 +188,20 @@ def provesNonNeg (conds : List LinCond) (target : LinExpr) : Bool :=
         | .neqZero _ => false
 
 /-- Subterm provenance entry `(varName, rootParamName, isStrictSubterm)`. -/
-private abbrev SubtermMap := List (String × String × Bool)
+abbrev SubtermMap := List (String × String × Bool)
 
-private def lookupSubterm (v : String) : SubtermMap -> Option (String × Bool)
+def lookupSubterm (v : String) : SubtermMap -> Option (String × Bool)
   | [] => none
   | (k, root, strict) :: rest => if k == v then some (root, strict) else lookupSubterm v rest
 
-private def unwrapBorrowVar : TExpr -> Option String
+def unwrapBorrowVar : TExpr -> Option String
   | .localVar v _ _ => some v
   | .borrow inner _ _ => unwrapBorrowVar inner
   | .call (.builtinRef .boxUnbox _ _ _) [inner] _ _ => unwrapBorrowVar inner
   | .call (.builtinRef .boxGet _ _ _) [inner] _ _ => unwrapBorrowVar inner
   | _ => none
 
-private def collectTotPatNames (fuel : Nat) (p : TPat) : Except String (List String) :=
+def collectTotPatNames (fuel : Nat) (p : TPat) : Except String (List String) :=
   match fuel with
   | 0 => .error "totality checker: pattern nesting depth exceeded"
   | fuel' + 1 =>
@@ -215,14 +215,14 @@ private def collectTotPatNames (fuel : Nat) (p : TPat) : Except String (List Str
     | .record _ _ fs _ _ _ =>
       fs.foldlM (fun acc (_, _, sub) => do .ok (acc ++ (<- collectTotPatNames fuel' sub))) []
 
-private def dropSubterms (names : List String) (sub : SubtermMap) : SubtermMap :=
+def dropSubterms (names : List String) (sub : SubtermMap) : SubtermMap :=
   sub.filter (fun (v, _, _) => !names.contains v)
 
-private def dropAliases (names : List String) (als : List (String × LinExpr)) :
+def dropAliases (names : List String) (als : List (String × LinExpr)) :
     List (String × LinExpr) :=
   als.filter (fun (v, e) => !names.contains v && !linExprMentionsAny names e)
 
-private def dropConds (names : List String) (conds : List LinCond) : List LinCond :=
+def dropConds (names : List String) (conds : List LinCond) : List LinCond :=
   conds.filter (fun c => !linCondMentionsAny names c)
 
 private def bindPatSubterms (fuel : Nat) (root : String) (strictNow : Bool) (p : TPat) : SubtermMap :=
@@ -239,7 +239,7 @@ private def bindPatSubterms (fuel : Nat) (root : String) (strictNow : Bool) (p :
     | .record _ _ fs _ _ _ =>
       fs.foldl (fun acc (_, _, sub) => acc ++ bindPatSubterms fuel' root true sub) []
 
-private structure CallSite where
+structure CallSite where
   callee : String
   args : List TExpr
   isHigherOrderRef : Bool
@@ -251,7 +251,7 @@ private structure CallSite where
 
 /-- Fail-closed pure recursive collector of all calls/references to local functions along with
     shadowing-safe structural subterm context, linear path conditions, and `let` aliases. -/
-private def collectCallSites (fuel : Nat) (file : String) (localNames : List String)
+def collectCallSites (fuel : Nat) (file : String) (localNames : List String)
     (subterms : SubtermMap) (conds : List LinCond) (aliases : List (String × LinExpr))
     (shadowed : List String) (e : TExpr) : Except TotalityError (List CallSite) :=
   match fuel with

@@ -126,11 +126,11 @@ def llvmStructTy (fieldTys : List String) : String :=
   if fieldTys.isEmpty then "{ i8 }"
   else "{ " ++ String.intercalate ", " fieldTys ++ " }"
 
-private def alignUp (offset align : Nat) : Nat :=
+def alignUp (offset align : Nat) : Nat :=
   if align <= 1 then offset
   else ((offset + align - 1) / align) * align
 
-private def structAbiLayout (layouts : List (Nat × Nat)) : Nat × Nat :=
+def structAbiLayout (layouts : List (Nat × Nat)) : Nat × Nat :=
   if layouts.isEmpty then (1, 1)
   else
     let (off, maxAl) := layouts.foldl (fun (cur, ma) (sz, al) =>
@@ -139,7 +139,7 @@ private def structAbiLayout (layouts : List (Nat × Nat)) : Nat × Nat :=
     (max 1 (alignUp off maxAl), maxAl)
 
 /-- Deterministic LP64 (AArch64 / x86-64) ABI `(size, align)` calculator for inline unboxed LLVM types. -/
-private def tyAbiLayout (fuel : Nat) (prog : CoreProgram) (t : Ty) : Nat × Nat :=
+def tyAbiLayout (fuel : Nat) (prog : CoreProgram) (t : Ty) : Nat × Nat :=
   match fuel with
   | 0 => (8, 8)
   | fuel' + 1 =>
@@ -184,7 +184,7 @@ private def tyAbiLayout (fuel : Nat) (prog : CoreProgram) (t : Ty) : Nat × Nat 
             structAbiLayout [(4, 4), (carSz, carAl)]
       | none => (8, 8)
 
-private def adtPayloadCarrier (fuel : Nat) (prog : CoreProgram) (madt : MonoAdt) : String :=
+def adtPayloadCarrier (fuel : Nat) (prog : CoreProgram) (madt : MonoAdt) : String :=
   let (maxSz, maxAl) := madt.ctors.foldl (fun (ms, ma) c =>
     if c.fields.isEmpty then (ms, ma)
     else
@@ -319,7 +319,7 @@ private def llvmTaskSpawnRunnerName (payloadTy fnTy : Ty) : String :=
 def llvmParamName (name : String) : String :=
   s!"%p_{encodeLlvmIdent name}"
 
-private def checkTyRepresentable (fuel : Nat) (unboxFuel : Nat)
+def checkTyRepresentable (fuel : Nat) (unboxFuel : Nat)
     (unboxVisited boxedVisited : List String) (prog : CoreProgram) (t : Ty) :
     Except String Unit :=
   match fuel, unboxFuel with

@@ -66,7 +66,7 @@ def markMoved (name : String) (sp : Span) : OwnEnv -> OwnEnv
     if s.name == name then { s with status := .moved sp } :: rest
     else s :: markMoved name sp rest
 
-private def unionOrigins (a b : List BorrowOrigin) : List BorrowOrigin :=
+def unionOrigins (a b : List BorrowOrigin) : List BorrowOrigin :=
   b.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) a
 
 private def extractBorrowLifetimesChecked (fuel : Nat) (file : String) (sp : Span)
@@ -140,7 +140,7 @@ private def instFieldTyChecked (file : String) (sp : Span) (mapping : List (Nat 
 /-- True iff a value of type `t` can hold a borrowed reference directly or indirectly
     (borrow type, closure/function type that may capture a borrow, type variable, or
     container/ADT/record containing any of those). Strictly fail-closed on fuel exhaustion. -/
-private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
+def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
     (tenv : TypeEnv) (visited : List String) (s : Subst) (t : InferTy) :
     Except OwnershipError Bool :=
   match fuel with
@@ -192,7 +192,7 @@ private def tyCanCarryBorrowChecked (fuel : Nat) (file : String) (sp : Span)
 
 /-- True iff resolved `InferTy` contains a `Scope` handle (directly or inside a container/ADT/record).
     Fails CLOSED (`true`) on `fuel = 0` or unknown nominal type. -/
-private def tyContainsScope (fuel : Nat) (file : String) (sp : Span)
+def tyContainsScope (fuel : Nat) (file : String) (sp : Span)
     (tenv : TypeEnv) (visited : List String) (s : Subst) (t : InferTy) : Bool :=
   match fuel with
   | 0 => true
@@ -360,7 +360,7 @@ private def tyContainsRawFnChecked (fuel : Nat) (file : String) (sp : Span)
 
 /-- True iff RAW (unsubstituted) `InferTy` can carry a borrow, closure, or unresolved polymorphic
     type variable. Strictly fail-closed on fuel 0 or unknown nominal type. -/
-private def tyCanCarryBorrowRawChecked (fuel : Nat) (file : String) (sp : Span)
+def tyCanCarryBorrowRawChecked (fuel : Nat) (file : String) (sp : Span)
     (tenv : TypeEnv) (visited : List String) (t : InferTy) : Except OwnershipError Bool :=
   match fuel with
   | 0 => .error { file := file, span := sp, message := "raw borrow-containment check recursion depth exceeded" }
@@ -412,7 +412,7 @@ private def tyCanCarryBorrowRawChecked (fuel : Nat) (file : String) (sp : Span)
 
 /-- True iff RAW (unsubstituted) `InferTy` contains a channel/sync handle (`.sender`, `.receiver`,
     `.reqSender`, `.reqReceiver`, `.reply`, `.awaiter`), directly or inside nominal types. -/
-private def tyContainsChannelRawChecked (fuel : Nat) (file : String) (sp : Span)
+def tyContainsChannelRawChecked (fuel : Nat) (file : String) (sp : Span)
     (tenv : TypeEnv) (visited : List String) (t : InferTy) : Except OwnershipError Bool :=
   match fuel with
   | 0 => .error { file := file, span := sp, message := "channel-containment check recursion depth exceeded" }
@@ -458,7 +458,7 @@ private def tyContainsChannelRawChecked (fuel : Nat) (file : String) (sp : Span)
 /-- True iff RAW (unsubstituted) `InferTy` contains a callback `.fn ps r _` that can return a
     borrow-capable value (`tyCanCarryBorrowRawChecked r`) OR takes a higher-order callback/channel
     argument through which a value could be smuggled back out into the callee. -/
-private def tyHasDangerousCallbackRawChecked (fuel : Nat) (file : String) (sp : Span)
+def tyHasDangerousCallbackRawChecked (fuel : Nat) (file : String) (sp : Span)
     (tenv : TypeEnv) (visited : List String) (t : InferTy) : Except OwnershipError Bool :=
   match fuel with
   | 0 => .error { file := file, span := sp, message := "callback-flow check recursion depth exceeded" }
@@ -517,7 +517,7 @@ private def tyHasDangerousCallbackRawChecked (fuel : Nat) (file : String) (sp : 
 /-- True iff resolved `InferTy` can carry an unlabeled closure or unresolved polymorphic value
     (`.fn` or `.tVar`), whose captured borrows are NOT indexed by explicit lifetime parameters.
     Fails CLOSED (`true`) on `fuel = 0` or unknown nominal type. -/
-private def tyContainsFnOrVar (fuel : Nat) (file : String) (sp : Span)
+def tyContainsFnOrVar (fuel : Nat) (file : String) (sp : Span)
     (tenv : TypeEnv) (visited : List String) (s : Subst) (t : InferTy) : Bool :=
   match fuel with
   | 0 => true

@@ -37,10 +37,10 @@ structure SmtQuery where
 
 /-! ### 1. MePo-Style Symbol-Overlap Premise Selector -/
 
-private def addUniqueStr (xs : List String) (s : String) : List String :=
+def addUniqueStr (xs : List String) (s : String) : List String :=
   if xs.contains s then xs else xs ++ [s]
 
-private def mergeUniqueStr (xs ys : List String) : List String :=
+def mergeUniqueStr (xs ys : List String) : List String :=
   ys.foldl addUniqueStr xs
 
 def collectHolTermSymbols (fuel : Nat) (t : HolTerm) (acc : List String) : List String :=
@@ -66,7 +66,7 @@ def collectHolTermSymbols (fuel : Nat) (t : HolTerm) (acc : List String) : List 
     | .var _ _ | .intLit _ | .boolLit _ | .charLit _ | .strLit _ | .floatLit _ _ => acc
 
 /-- Score a candidate premise's symbol set against active goal symbols (MePo overlap ratio × 1000). -/
-private def mepoScore (goalSyms candSyms : List String) : Nat :=
+def mepoScore (goalSyms candSyms : List String) : Nat :=
   if candSyms.isEmpty then 0
   else
     let hits := (candSyms.filter (fun s => goalSyms.contains s)).length
@@ -74,7 +74,7 @@ private def mepoScore (goalSyms candSyms : List String) : Nat :=
     else (hits * 1000) / (candSyms.length + 1) + hits * 100
 
 /-- Simple deterministic insertion sort by descending score (total, zero `partial`). -/
-private def sortByScoreDesc {α : Type} (xs : List (Nat × α)) : List (Nat × α) :=
+def sortByScoreDesc {α : Type} (xs : List (Nat × α)) : List (Nat × α) :=
   let rec insertItem (item : Nat × α) : List (Nat × α) -> List (Nat × α)
     | [] => [item]
     | h :: t => if item.1 >= h.1 then item :: h :: t else h :: insertItem item t
@@ -123,7 +123,7 @@ def selectPremises (thy : HolTheory) (provedThms : List (String × Thm))
 
 /-! ### 2. SMT-LIB2 Identifier & Sort Sanitization -/
 
-private def sanitizeSmtChar (c : Char) : String :=
+def sanitizeSmtChar (c : Char) : String :=
   if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_' then
     String.singleton c
   else if c == '.' then "_dot_"
@@ -211,7 +211,7 @@ private def collectTermTypes (fuel : Nat) (t : HolTerm) (acc : List HolTy) : Lis
 private def smtIntLit (n : Int) : String :=
   if n >= 0 then s!"{n}" else s!"(- {-n})"
 
-private def smtEscapeString (s : String) : String :=
+def smtEscapeString (s : String) : String :=
   String.join (s.toList.map fun c =>
     if c == '"' then "\"\""
     else if c.toNat < 32 || c.toNat > 126 then " "
@@ -593,7 +593,7 @@ def encodeGoalToSmtLib2 (thy : HolTheory) (provedThms : List (String × Thm))
 
 /-! ### 5. SMT-LIB2 Output & Counterexample Model Parsers -/
 
-private def splitSexprTokens (s : String) : List String :=
+def splitSexprTokens (s : String) : List String :=
   let rec go (cs : List Char) (cur : List Char) (acc : List String) : List String :=
     match cs with
     | [] =>

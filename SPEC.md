@@ -226,8 +226,18 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - **Layer 3 (`shell` only) — Structured Concurrency & Linear Channels (Zero `async`/`await` Coloring):**
   - **Scoped tasks (`Scope`, linear):**
     - `Task.scope : (Scope -> (Scope, linear a)) -> linear a` *(joins all spawned workers before returning and before dropping outer borrows)*
+    - `Task.scopeWith : linear env -> (Scope -> linear env -> (Scope, linear a)) -> linear a` *(passes an explicit linear/affine environment — such as `Console`, `File`, or `CancelTrigger` — into the scope body without linear closure capture)*
     - `Task.spawn : Scope -> linear b -> (linear b -> Unit) -> Scope` *(passes a linear payload explicitly into the worker body, preserving the single `->` function arrow with no linear closure capture)*
-    - **Scoped borrow safety:** ownership checking enforces a `Task.scope` barrier forbidding spawned closures (and calls passing `Scope` into helpers) from capturing borrows of locals declared inside `Task.scope` or of owned locals/by-value parameters inside a `Scope`-receiving helper, while allowing borrows of values living strictly outside `Task.scope` (and `&'a` parameters) with zero `Arc`.
+    - **Scoped borrow safety:** ownership checking enforces a `Task.scope` / `Task.scopeWith` barrier forbidding spawned closures (and calls passing `Scope` into helpers) from capturing borrows of `scopeWith`'s moved-in `env`, locals declared inside the scope, or owned locals/by-value parameters inside a `Scope`-receiving helper, while allowing borrows of values living strictly outside `Task.scope` (and `&'a` parameters) with zero `Arc`.
+  - **Cooperative OS-level cancellation (`CancelTrigger`, `CancelToken`, linear opaque handles) & cancellable/timed I/O:**
+    - `Cancel.new : Unit -> (CancelTrigger, CancelToken)` *(backed by a lock-free atomic flag + non-blocking `O_CLOEXEC` POSIX self-pipe)*
+    - `Cancel.cloneToken : &CancelToken -> CancelToken`
+    - `Cancel.trigger : CancelTrigger -> Unit` *(fires cancellation, waking all `poll()` waiters immediately, and discharges the trigger)*
+    - `Cancel.closeTrigger : CancelTrigger -> Unit` *(discharges trigger without cancelling)*
+    - `Cancel.isCancelled : &CancelToken -> Bool` *(fast atomic load)*
+    - `Cancel.closeToken : CancelToken -> Unit` *(frees pipe/object when last handle closes)*
+    - `Console.readLineCancel : Console -> &CancelToken -> Int -> (Console, Result IoError String)` *(supports both cooperative cancellation and monotonic timeout; `timeout_ms < 0` waits indefinitely until line/EOF/cancel, `>= 0` enforces millisecond deadline; returns `Err TimedOut` / `Err Cancelled`)*
+    - `Process.runCancel : &String -> &Array String -> &CancelToken -> Int -> Result IoError (Int, String, String)` *(isolates child in its own process group via `setpgid(0, 0)`, polls stdout/stderr + cancel pipe with optional millisecond timeout, and sends `SIGTERM`/`SIGKILL` to the full process group + reaps cleanly on timeout or cancel)*
   - **Split linear MPSC channels (`Sender a`, `Receiver a`):**
     - `Channel.new : Unit -> (Sender a, Receiver a)`
     - `Channel.cloneSender : &Sender a -> Sender a`
@@ -271,7 +281,7 @@ Layers 1 (`core`) and 2 (`format`, renamed from `pure` in Stage 8) share the **e
 - **FFI boundary contract (`ffi` layer):**
   - Only primitive C-safe types (`Int`, `Int32`, `UInt32`, `UInt64`, `Byte`, `Bool`, `Char`, `Float`, `Float32`, flat C-layout all-primitive `record`s, `&String`), plus **(Stage 6)** symmetric zero-copy decoupled buffer views, cross `foreign` declarations. Returned `Float`/`Float32` values are checked finite and returned `Char` values are checked as valid Unicode scalars at the boundary.
   - **Symmetric decoupled FFI buffer views *(Stage 6)*:** `&Array T`, `Slice 'a T`, `StrSlice 'a` (read-only Xylem → C) and uniquely owned affine `Array T` (zero-copy in-place C → Xylem fill, returning ownership to Xylem) lower to a **2-field C struct** `typedef struct { [const] T *ptr; int64_t len; } XyView;` (`{ ptr, i64 }` — never exposing internal `XyArray *`, preserving 1-to-1 parameter counts, passing in 2 registers on x86-64/ARM64). Empty arrays substitute a non-null aligned static dummy pointer when `len == 0` so C11 `memcpy`/`memcmp` never hits `NULL` UB; owned `Array Float`/`Array Float32` buffers returned from C are validated finite across all elements.
-  - External bytes decoded into `String` (including `File.readAll` and `Console.readLine`) are validated as strict RFC 3629 UTF-8 and return `Result IoError String` (with prelude `data IoError = Eof | InvalidUtf8 Int | NotFound | PermissionDenied | OsError Int`) on malformed input — never silently substituting `U+FFFD`.
+  - External bytes decoded into `String` (including `File.readAll` and `Console.readLine`) are validated as strict RFC 3629 UTF-8 and return `Result IoError String` (with prelude `data IoError = Eof | InvalidUtf8 Int | NotFound | PermissionDenied | OsError Int | TimedOut | Cancelled`) on malformed input — never silently substituting `U+FFFD`.
 
 ### 5.2 Totality (Layers 1 & 2)
 - Every recursive function in `core` and `format` must terminate:

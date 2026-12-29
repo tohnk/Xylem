@@ -20,8 +20,13 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#if !defined(__APPLE__)
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#define xy_get_environ() (*_NSGetEnviron())
+#else
 #include <sys/random.h>
+extern char **environ;
+#define xy_get_environ() (environ)
 #endif
 
 static int32_t g_xylem_argc = 0;
@@ -3717,14 +3722,26 @@ static bool xylem_buf_append(uint8_t **buf, int64_t *len, int64_t *cap, const ui
     return true;
 }
 
-static void xy_process_kill_group_and_reap(pid_t pid) {
+static int64_t xy_status_to_exit_code(int status) {
+    if (WIFEXITED(status)) {
+        return (int64_t)WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        return (int64_t)(128 + WTERMSIG(status));
+    }
+    return 1;
+}
+
+static int64_t xy_process_kill_group_and_reap(pid_t pid) {
     /* Terminate entire child process group (`-pid`), including backgrounded grandchildren. */
     (void)kill(-pid, SIGTERM);
     int status = 0;
     for (int attempt = 0; attempt < 25; attempt++) {
         pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid || (w < 0 && errno == ECHILD)) {
-            return;
+        if (w == pid) {
+            return xy_status_to_exit_code(status);
+        }
+        if (w < 0 && errno == ECHILD) {
+            return 1;
         }
         struct timespec ts;
         ts.tv_sec = 0;
@@ -3733,6 +3750,139 @@ static void xy_process_kill_group_and_reap(pid_t pid) {
     }
     (void)kill(-pid, SIGKILL);
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return xy_status_to_exit_code(status);
+}
+
+static pthread_once_t g_xy_sigpipe_once = PTHREAD_ONCE_INIT;
+static void xy_ignore_sigpipe_init(void) {
+    (void)signal(SIGPIPE, SIG_IGN);
+}
+
+static void xy_set_cloexec(int fd) {
+    if (fd >= 0) {
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+}
+
+static void xy_set_nonblock(int fd) {
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) {
+            (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+}
+
+static void xy_dup2_keep_open(int src_fd, int dst_fd) {
+    if (src_fd == dst_fd) {
+        int fl = fcntl(dst_fd, F_GETFD, 0);
+        if (fl >= 0) {
+            (void)fcntl(dst_fd, F_SETFD, fl & ~FD_CLOEXEC);
+        }
+    } else {
+        (void)dup2(src_fd, dst_fd);
+    }
+}
+
+typedef struct {
+    const XyString *k;
+    const XyString *v;
+} XyStrPair;
+
+static int64_t xy_build_envp(
+    const XyArray *extra_env,
+    char ***out_envp,
+    char ***out_owned_strs,
+    int64_t *out_owned_cnt) {
+    *out_envp = NULL;
+    *out_owned_strs = NULL;
+    *out_owned_cnt = 0;
+    if (extra_env == NULL || extra_env->len == 0) {
+        return 0;
+    }
+    const XyStrPair *pairs = (const XyStrPair *)extra_env->data;
+    for (int64_t i = 0; i < extra_env->len; i++) {
+        const XyString *k = pairs[i].k;
+        const XyString *v = pairs[i].v;
+        if (k->len == 0 || memchr(k->data, '\0', (size_t)k->len) != NULL ||
+            memchr(k->data, '=', (size_t)k->len) != NULL) {
+            return (int64_t)EINVAL;
+        }
+        if (v->len > 0 && memchr(v->data, '\0', (size_t)v->len) != NULL) {
+            return (int64_t)EINVAL;
+        }
+    }
+    char **cur = xy_get_environ();
+    int64_t base_cnt = 0;
+    if (cur != NULL) {
+        while (cur[base_cnt] != NULL) base_cnt++;
+    }
+    int64_t max_slots = xylem_checked_add_i64(
+        xylem_checked_add_i64(base_cnt, extra_env->len, "envp overflow"),
+        1,
+        "envp overflow");
+    char **envp = (char **)xylem_alloc(xylem_checked_mul_i64(max_slots, (int64_t)sizeof(char *), "envp overflow"));
+    char **owned = (char **)xylem_alloc(xylem_checked_mul_i64(extra_env->len, (int64_t)sizeof(char *), "envp overflow"));
+    int64_t out_idx = 0;
+    for (int64_t i = 0; i < base_cnt; i++) {
+        const char *entry = cur[i];
+        const char *eq = strchr(entry, '=');
+        size_t klen = eq ? (size_t)(eq - entry) : strlen(entry);
+        bool overridden = false;
+        for (int64_t j = 0; j < extra_env->len; j++) {
+            if ((size_t)pairs[j].k->len == klen && memcmp(entry, pairs[j].k->data, klen) == 0) {
+                overridden = true;
+                break;
+            }
+        }
+        if (!overridden) {
+            envp[out_idx++] = cur[i];
+        }
+    }
+    int64_t owned_cnt = 0;
+    for (int64_t i = 0; i < extra_env->len; i++) {
+        const XyString *k = pairs[i].k;
+        const XyString *v = pairs[i].v;
+        /* If a later entry in `extra_env` shares the same key, skip this earlier one so last wins. */
+        bool shadowed = false;
+        for (int64_t j = i + 1; j < extra_env->len; j++) {
+            if (pairs[j].k->len == k->len && memcmp(pairs[j].k->data, k->data, (size_t)k->len) == 0) {
+                shadowed = true;
+                break;
+            }
+        }
+        if (shadowed) continue;
+        int64_t kv_len = xylem_checked_add_i64(
+            xylem_checked_add_i64(k->len, v->len, "env entry overflow"),
+            2,
+            "env entry overflow");
+        char *kv = (char *)xylem_alloc(kv_len);
+        memcpy(kv, k->data, (size_t)k->len);
+        kv[k->len] = '=';
+        if (v->len > 0) {
+            memcpy(kv + k->len + 1, v->data, (size_t)v->len);
+        }
+        kv[k->len + 1 + v->len] = '\0';
+        owned[owned_cnt++] = kv;
+        envp[out_idx++] = kv;
+    }
+    envp[out_idx] = NULL;
+    *out_envp = envp;
+    *out_owned_strs = owned;
+    *out_owned_cnt = owned_cnt;
+    return 0;
+}
+
+static void xy_free_envp(char **envp, char **owned, int64_t owned_cnt) {
+    if (owned != NULL) {
+        for (int64_t i = 0; i < owned_cnt; i++) {
+            xylem_free(owned[i]);
+        }
+        xylem_free(owned);
+    }
+    if (envp != NULL) {
+        xylem_free(envp);
+    }
 }
 
 static int64_t xy_process_run_impl(
@@ -4005,6 +4155,754 @@ int64_t xylem_process_run_cancel(
     XyString **out_stderr) {
     XyCancel *c = (XyCancel *)(uintptr_t)cancel_h;
     return xy_process_run_impl(prog, args, c, timeout_ms >= 0, timeout_ms, out_code, out_stdout, out_stderr);
+}
+
+int64_t xylem_process_run_bytes(
+    const XyString *prog,
+    const XyArray *args,
+    const XyString *cwd,
+    const XyArray *extra_env,
+    const XyArray *stdin_bytes,
+    uint64_t cancel_h,
+    int64_t timeout_ms,
+    int64_t *out_code,
+    XyArray **out_stdout,
+    XyArray **out_stderr) {
+    pthread_once(&g_xy_sigpipe_once, xy_ignore_sigpipe_init);
+    *out_code = 0;
+    *out_stdout = NULL;
+    *out_stderr = NULL;
+    XyCancel *cancel = (XyCancel *)(uintptr_t)cancel_h;
+    bool has_timeout = (timeout_ms >= 0);
+    if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+        return XY_IO_ERR_CANCELLED;
+    }
+    if (has_timeout && timeout_ms <= 0) {
+        return XY_IO_ERR_TIMED_OUT;
+    }
+    if (prog->len == 0 || memchr(prog->data, '\0', (size_t)prog->len) != NULL) {
+        return (int64_t)EINVAL;
+    }
+    if (cwd != NULL && cwd->len > 0 && memchr(cwd->data, '\0', (size_t)cwd->len) != NULL) {
+        return (int64_t)EINVAL;
+    }
+    XyString **arg_elems = (XyString **)args->data;
+    for (int64_t i = 0; i < args->len; i++) {
+        if (arg_elems[i]->len > 0 && memchr(arg_elems[i]->data, '\0', (size_t)arg_elems[i]->len) != NULL) {
+            return (int64_t)EINVAL;
+        }
+    }
+
+    char **c_envp = NULL;
+    char **owned_env = NULL;
+    int64_t owned_env_cnt = 0;
+    int64_t env_rc = xy_build_envp(extra_env, &c_envp, &owned_env, &owned_env_cnt);
+    if (env_rc != 0) {
+        return env_rc;
+    }
+
+    int64_t deadline_ns = has_timeout ? xy_deadline_ns_from_ms(timeout_ms) : 0;
+
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};
+    if (pipe(in_pipe) != 0) {
+        int e = errno;
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    if (pipe(out_pipe) != 0) {
+        int e = errno;
+        close(in_pipe[0]); close(in_pipe[1]);
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    if (pipe(err_pipe) != 0) {
+        int e = errno;
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    if (pipe(exec_pipe) != 0) {
+        int e = errno;
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    xy_set_cloexec(in_pipe[0]);   xy_set_cloexec(in_pipe[1]);
+    xy_set_cloexec(out_pipe[0]);  xy_set_cloexec(out_pipe[1]);
+    xy_set_cloexec(err_pipe[0]);  xy_set_cloexec(err_pipe[1]);
+    xy_set_cloexec(exec_pipe[0]); xy_set_cloexec(exec_pipe[1]);
+
+    int64_t argv_slots = xylem_checked_add_i64(args->len, 2, "process argv overflow");
+    char **c_argv = (char **)xylem_alloc(xylem_checked_mul_i64(argv_slots, (int64_t)sizeof(char *), "process argv overflow"));
+    c_argv[0] = (char *)prog->data;
+    for (int64_t i = 0; i < args->len; i++) {
+        c_argv[i + 1] = (char *)arg_elems[i]->data;
+    }
+    c_argv[args->len + 1] = NULL;
+    const char *c_cwd = (cwd != NULL && cwd->len > 0) ? (const char *)cwd->data : NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        xylem_free(c_argv);
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        return (e > 0) ? (int64_t)e : 1;
+    }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        (void)signal(SIGPIPE, SIG_DFL);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        close(exec_pipe[0]);
+        xy_dup2_keep_open(in_pipe[0], STDIN_FILENO);
+        xy_dup2_keep_open(out_pipe[1], STDOUT_FILENO);
+        xy_dup2_keep_open(err_pipe[1], STDERR_FILENO);
+        if (in_pipe[0] != STDIN_FILENO) close(in_pipe[0]);
+        if (out_pipe[1] != STDOUT_FILENO) close(out_pipe[1]);
+        if (err_pipe[1] != STDERR_FILENO) close(err_pipe[1]);
+        if (c_cwd != NULL && chdir(c_cwd) != 0) {
+            int e = (errno > 0) ? errno : ENOENT;
+            (void)write(exec_pipe[1], &e, sizeof(e));
+            close(exec_pipe[1]);
+            _exit(127);
+        }
+        if (c_envp != NULL) {
+            xy_get_environ() = c_envp;
+        }
+        execvp(c_argv[0], c_argv);
+        int e = (errno > 0) ? errno : ENOENT;
+        (void)write(exec_pipe[1], &e, sizeof(e));
+        close(exec_pipe[1]);
+        _exit(127);
+    }
+
+    (void)setpgid(pid, pid);
+    xylem_free(c_argv);
+    xy_free_envp(c_envp, owned_env, owned_env_cnt);
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    close(exec_pipe[1]);
+
+    xy_set_nonblock(in_pipe[1]);
+    xy_set_nonblock(out_pipe[0]);
+    xy_set_nonblock(err_pipe[0]);
+
+    int64_t in_len = (stdin_bytes != NULL) ? stdin_bytes->len : 0;
+    const uint8_t *in_data = (stdin_bytes != NULL) ? (const uint8_t *)stdin_bytes->data : NULL;
+    int64_t in_off = 0;
+    if (in_len <= 0) {
+        close(in_pipe[1]);
+        in_pipe[1] = -1;
+    }
+
+    uint8_t *obuf = NULL;
+    int64_t olen = 0, ocap = 0;
+    uint8_t *ebuf = NULL;
+    int64_t elen = 0, ecap = 0;
+
+    struct pollfd pfds[4];
+    pfds[0].fd = out_pipe[0]; pfds[0].events = POLLIN;  pfds[0].revents = 0;
+    pfds[1].fd = err_pipe[0]; pfds[1].events = POLLIN;  pfds[1].revents = 0;
+    pfds[2].fd = in_pipe[1];  pfds[2].events = POLLOUT; pfds[2].revents = 0;
+    nfds_t nfds = 3;
+    if (cancel != NULL) {
+        pfds[3].fd = cancel->pipe_rd; pfds[3].events = POLLIN; pfds[3].revents = 0;
+        nfds = 4;
+    }
+    int open_cnt = 2;
+    uint8_t chunk[4096];
+    int64_t abort_err = 0;
+
+    while (open_cnt > 0) {
+        if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+            abort_err = XY_IO_ERR_CANCELLED;
+            break;
+        }
+        int poll_ms = -1;
+        if (has_timeout) {
+            int64_t rem_ns = deadline_ns - xy_monotonic_ns_raw();
+            if (rem_ns <= 0) {
+                abort_err = XY_IO_ERR_TIMED_OUT;
+                break;
+            }
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            poll_ms = (rem_ms > (int64_t)INT32_MAX) ? INT32_MAX : (int)rem_ms;
+        }
+        int pr = poll(pfds, nfds, poll_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (cancel != NULL &&
+            ((pfds[3].revents & (POLLIN | POLLHUP | POLLERR)) ||
+             atomic_load_explicit(&cancel->cancelled, memory_order_acquire))) {
+            abort_err = XY_IO_ERR_CANCELLED;
+            break;
+        }
+        if (pr == 0) {
+            if (has_timeout && xy_monotonic_ns_raw() >= deadline_ns) {
+                abort_err = XY_IO_ERR_TIMED_OUT;
+                break;
+            }
+            continue;
+        }
+        if (pfds[2].fd >= 0 && (pfds[2].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            int64_t rem_in = in_len - in_off;
+            size_t to_write = (rem_in > 4096) ? 4096 : (size_t)rem_in;
+            ssize_t nw = write(pfds[2].fd, in_data + in_off, to_write);
+            if (nw > 0) {
+                in_off += (int64_t)nw;
+                if (in_off >= in_len) {
+                    close(pfds[2].fd);
+                    pfds[2].fd = -1;
+                }
+            } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                /* Retry next poll */
+            } else {
+                close(pfds[2].fd);
+                pfds[2].fd = -1;
+            }
+        }
+        for (int idx = 0; idx < 2; idx++) {
+            if (pfds[idx].fd < 0) continue;
+            if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
+                ssize_t nr = read(pfds[idx].fd, chunk, sizeof(chunk));
+                if (nr > 0) {
+                    if (idx == 0) {
+                        xylem_buf_append(&obuf, &olen, &ocap, chunk, (size_t)nr);
+                    } else {
+                        xylem_buf_append(&ebuf, &elen, &ecap, chunk, (size_t)nr);
+                    }
+                } else if (nr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                    /* Retry next poll */
+                } else {
+                    close(pfds[idx].fd);
+                    pfds[idx].fd = -1;
+                    open_cnt--;
+                }
+            }
+        }
+    }
+    if (pfds[0].fd >= 0) close(pfds[0].fd);
+    if (pfds[1].fd >= 0) close(pfds[1].fd);
+    if (pfds[2].fd >= 0) close(pfds[2].fd);
+
+    if (abort_err != 0) {
+        close(exec_pipe[0]);
+        xylem_free(obuf);
+        xylem_free(ebuf);
+        (void)xy_process_kill_group_and_reap(pid);
+        return abort_err;
+    }
+
+    int exec_errno = 0;
+    ssize_t enr = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
+    close(exec_pipe[0]);
+
+    int status = 0;
+    if (cancel != NULL || has_timeout) {
+        for (;;) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+                abort_err = XY_IO_ERR_CANCELLED;
+                break;
+            }
+            int wait_ms = 5;
+            if (has_timeout) {
+                int64_t rem_ns = deadline_ns - xy_monotonic_ns_raw();
+                if (rem_ns <= 0) {
+                    abort_err = XY_IO_ERR_TIMED_OUT;
+                    break;
+                }
+                int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+                if (rem_ms < wait_ms) wait_ms = (int)rem_ms;
+            }
+            if (cancel != NULL) {
+                struct pollfd cpfd;
+                cpfd.fd = cancel->pipe_rd;
+                cpfd.events = POLLIN;
+                cpfd.revents = 0;
+                (void)poll(&cpfd, 1, wait_ms);
+            } else {
+                struct timespec ts;
+                ts.tv_sec = 0;
+                ts.tv_nsec = (long)wait_ms * 1000000L;
+                nanosleep(&ts, NULL);
+            }
+        }
+        if (abort_err != 0) {
+            xylem_free(obuf);
+            xylem_free(ebuf);
+            (void)xy_process_kill_group_and_reap(pid);
+            return abort_err;
+        }
+    } else {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+
+    if (enr == (ssize_t)sizeof(exec_errno) && exec_errno != 0) {
+        xylem_free(obuf);
+        xylem_free(ebuf);
+        return (int64_t)exec_errno;
+    }
+
+    XyArray *out_arr = xylem_arr_new(1, olen);
+    if (olen > 0) {
+        memcpy(out_arr->data, obuf, (size_t)olen);
+        out_arr->len = olen;
+    }
+    XyArray *err_arr = xylem_arr_new(1, elen);
+    if (elen > 0) {
+        memcpy(err_arr->data, ebuf, (size_t)elen);
+        err_arr->len = elen;
+    }
+    xylem_free(obuf);
+    xylem_free(ebuf);
+    *out_stdout = out_arr;
+    *out_stderr = err_arr;
+    *out_code = xy_status_to_exit_code(status);
+    return 0;
+}
+
+typedef struct {
+    pid_t pid;
+    int stdin_fd;
+    int stdout_fd;
+    int stderr_fd;
+    bool reaped;
+    int64_t exit_code;
+    pthread_mutex_t stdin_mu;
+    pthread_mutex_t stdout_mu;
+    pthread_mutex_t stderr_mu;
+    pthread_mutex_t state_mu;
+} XyChild;
+
+uint64_t xylem_process_spawn(
+    const XyString *prog,
+    const XyArray *args,
+    const XyString *cwd,
+    const XyArray *extra_env,
+    int64_t *out_err) {
+    pthread_once(&g_xy_sigpipe_once, xy_ignore_sigpipe_init);
+    *out_err = 0;
+    if (prog->len == 0 || memchr(prog->data, '\0', (size_t)prog->len) != NULL) {
+        *out_err = (int64_t)EINVAL;
+        return 0;
+    }
+    if (cwd != NULL && cwd->len > 0 && memchr(cwd->data, '\0', (size_t)cwd->len) != NULL) {
+        *out_err = (int64_t)EINVAL;
+        return 0;
+    }
+    XyString **arg_elems = (XyString **)args->data;
+    for (int64_t i = 0; i < args->len; i++) {
+        if (arg_elems[i]->len > 0 && memchr(arg_elems[i]->data, '\0', (size_t)arg_elems[i]->len) != NULL) {
+            *out_err = (int64_t)EINVAL;
+            return 0;
+        }
+    }
+
+    char **c_envp = NULL;
+    char **owned_env = NULL;
+    int64_t owned_env_cnt = 0;
+    int64_t env_rc = xy_build_envp(extra_env, &c_envp, &owned_env, &owned_env_cnt);
+    if (env_rc != 0) {
+        *out_err = env_rc;
+        return 0;
+    }
+
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};
+    if (pipe(in_pipe) != 0) {
+        int e = errno;
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        *out_err = (e > 0) ? (int64_t)e : 1;
+        return 0;
+    }
+    if (pipe(out_pipe) != 0) {
+        int e = errno;
+        close(in_pipe[0]); close(in_pipe[1]);
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        *out_err = (e > 0) ? (int64_t)e : 1;
+        return 0;
+    }
+    if (pipe(err_pipe) != 0) {
+        int e = errno;
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        *out_err = (e > 0) ? (int64_t)e : 1;
+        return 0;
+    }
+    if (pipe(exec_pipe) != 0) {
+        int e = errno;
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        *out_err = (e > 0) ? (int64_t)e : 1;
+        return 0;
+    }
+    xy_set_cloexec(in_pipe[0]);   xy_set_cloexec(in_pipe[1]);
+    xy_set_cloexec(out_pipe[0]);  xy_set_cloexec(out_pipe[1]);
+    xy_set_cloexec(err_pipe[0]);  xy_set_cloexec(err_pipe[1]);
+    xy_set_cloexec(exec_pipe[0]); xy_set_cloexec(exec_pipe[1]);
+
+    int64_t argv_slots = xylem_checked_add_i64(args->len, 2, "process argv overflow");
+    char **c_argv = (char **)xylem_alloc(xylem_checked_mul_i64(argv_slots, (int64_t)sizeof(char *), "process argv overflow"));
+    c_argv[0] = (char *)prog->data;
+    for (int64_t i = 0; i < args->len; i++) {
+        c_argv[i + 1] = (char *)arg_elems[i]->data;
+    }
+    c_argv[args->len + 1] = NULL;
+    const char *c_cwd = (cwd != NULL && cwd->len > 0) ? (const char *)cwd->data : NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        xylem_free(c_argv);
+        xy_free_envp(c_envp, owned_env, owned_env_cnt);
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        *out_err = (e > 0) ? (int64_t)e : 1;
+        return 0;
+    }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        (void)signal(SIGPIPE, SIG_DFL);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        close(exec_pipe[0]);
+        xy_dup2_keep_open(in_pipe[0], STDIN_FILENO);
+        xy_dup2_keep_open(out_pipe[1], STDOUT_FILENO);
+        xy_dup2_keep_open(err_pipe[1], STDERR_FILENO);
+        if (in_pipe[0] != STDIN_FILENO) close(in_pipe[0]);
+        if (out_pipe[1] != STDOUT_FILENO) close(out_pipe[1]);
+        if (err_pipe[1] != STDERR_FILENO) close(err_pipe[1]);
+        if (c_cwd != NULL && chdir(c_cwd) != 0) {
+            int e = (errno > 0) ? errno : ENOENT;
+            (void)write(exec_pipe[1], &e, sizeof(e));
+            close(exec_pipe[1]);
+            _exit(127);
+        }
+        if (c_envp != NULL) {
+            xy_get_environ() = c_envp;
+        }
+        execvp(c_argv[0], c_argv);
+        int e = (errno > 0) ? errno : ENOENT;
+        (void)write(exec_pipe[1], &e, sizeof(e));
+        close(exec_pipe[1]);
+        _exit(127);
+    }
+
+    (void)setpgid(pid, pid);
+    xylem_free(c_argv);
+    xy_free_envp(c_envp, owned_env, owned_env_cnt);
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    close(exec_pipe[1]);
+
+    int exec_errno = 0;
+    ssize_t enr = 0;
+    while ((enr = read(exec_pipe[0], &exec_errno, sizeof(exec_errno))) < 0 && errno == EINTR) {}
+    close(exec_pipe[0]);
+    if (enr == (ssize_t)sizeof(exec_errno) && exec_errno != 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        *out_err = (int64_t)exec_errno;
+        return 0;
+    }
+
+    xy_set_nonblock(out_pipe[0]);
+    xy_set_nonblock(err_pipe[0]);
+
+    XyChild *ch = (XyChild *)xylem_alloc((int64_t)sizeof(XyChild));
+    ch->pid = pid;
+    ch->stdin_fd = in_pipe[1];
+    ch->stdout_fd = out_pipe[0];
+    ch->stderr_fd = err_pipe[0];
+    ch->reaped = false;
+    ch->exit_code = 0;
+    pthread_mutex_init(&ch->stdin_mu, NULL);
+    pthread_mutex_init(&ch->stdout_mu, NULL);
+    pthread_mutex_init(&ch->stderr_mu, NULL);
+    pthread_mutex_init(&ch->state_mu, NULL);
+    atomic_fetch_add_explicit(&g_live_sync_objs, 1, memory_order_relaxed);
+    return (uint64_t)(uintptr_t)ch;
+}
+
+int64_t xylem_process_write_stdin(uint64_t child_h, const XyArray *bytes, int64_t *out_written) {
+    XyChild *ch = (XyChild *)(uintptr_t)child_h;
+    *out_written = 0;
+    pthread_mutex_lock(&ch->stdin_mu);
+    if (ch->stdin_fd < 0) {
+        pthread_mutex_unlock(&ch->stdin_mu);
+        return (int64_t)EPIPE;
+    }
+    const uint8_t *src = (const uint8_t *)bytes->data;
+    int64_t total = bytes->len;
+    int64_t off = 0;
+    while (off < total) {
+        ssize_t nw = write(ch->stdin_fd, src + off, (size_t)(total - off));
+        if (nw > 0) {
+            off += (int64_t)nw;
+        } else if (nw < 0 && errno == EINTR) {
+            continue;
+        } else {
+            int e = (errno > 0) ? errno : EPIPE;
+            pthread_mutex_unlock(&ch->stdin_mu);
+            *out_written = off;
+            return (int64_t)e;
+        }
+    }
+    pthread_mutex_unlock(&ch->stdin_mu);
+    *out_written = off;
+    return 0;
+}
+
+void xylem_process_close_stdin(uint64_t child_h) {
+    XyChild *ch = (XyChild *)(uintptr_t)child_h;
+    pthread_mutex_lock(&ch->stdin_mu);
+    if (ch->stdin_fd >= 0) {
+        close(ch->stdin_fd);
+        ch->stdin_fd = -1;
+    }
+    pthread_mutex_unlock(&ch->stdin_mu);
+}
+
+static XyArray *xy_process_read_pipe(
+    int *fd_ptr,
+    pthread_mutex_t *mu,
+    int64_t max_bytes,
+    uint64_t cancel_h,
+    int64_t timeout_ms,
+    int64_t *out_err) {
+    *out_err = 0;
+    if (max_bytes < 0) {
+        *out_err = (int64_t)EINVAL;
+        return NULL;
+    }
+    XyCancel *cancel = (XyCancel *)(uintptr_t)cancel_h;
+    bool has_timeout = (timeout_ms >= 0);
+    if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+        *out_err = XY_IO_ERR_CANCELLED;
+        return NULL;
+    }
+    if (max_bytes == 0) {
+        return xylem_arr_new(1, 0);
+    }
+    int64_t deadline_ns = has_timeout ? xy_deadline_ns_from_ms(timeout_ms) : 0;
+
+    pthread_mutex_lock(mu);
+    if (*fd_ptr < 0) {
+        pthread_mutex_unlock(mu);
+        return xylem_arr_new(1, 0);
+    }
+
+    XyArray *arr = xylem_arr_new(1, max_bytes);
+    for (;;) {
+        if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+            pthread_mutex_unlock(mu);
+            xylem_arr_free(arr);
+            *out_err = XY_IO_ERR_CANCELLED;
+            return NULL;
+        }
+        ssize_t nr = read(*fd_ptr, arr->data, (size_t)max_bytes);
+        if (nr > 0) {
+            arr->len = (int64_t)nr;
+            pthread_mutex_unlock(mu);
+            return arr;
+        }
+        if (nr == 0) {
+            close(*fd_ptr);
+            *fd_ptr = -1;
+            pthread_mutex_unlock(mu);
+            return arr; /* len == 0 -> EOF */
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            int e = errno;
+            pthread_mutex_unlock(mu);
+            xylem_arr_free(arr);
+            *out_err = (e > 0) ? (int64_t)e : 1;
+            return NULL;
+        }
+        int poll_ms = -1;
+        if (has_timeout) {
+            int64_t rem_ns = deadline_ns - xy_monotonic_ns_raw();
+            if (rem_ns <= 0) {
+                pthread_mutex_unlock(mu);
+                xylem_arr_free(arr);
+                *out_err = XY_IO_ERR_TIMED_OUT;
+                return NULL;
+            }
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            poll_ms = (rem_ms > (int64_t)INT32_MAX) ? INT32_MAX : (int)rem_ms;
+        }
+        struct pollfd pfds[2];
+        pfds[0].fd = *fd_ptr; pfds[0].events = POLLIN; pfds[0].revents = 0;
+        nfds_t nfds = 1;
+        if (cancel != NULL) {
+            pfds[1].fd = cancel->pipe_rd; pfds[1].events = POLLIN; pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int pr = poll(pfds, nfds, poll_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            pthread_mutex_unlock(mu);
+            xylem_arr_free(arr);
+            *out_err = (e > 0) ? (int64_t)e : 1;
+            return NULL;
+        }
+        if (cancel != NULL &&
+            ((pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) ||
+             atomic_load_explicit(&cancel->cancelled, memory_order_acquire))) {
+            pthread_mutex_unlock(mu);
+            xylem_arr_free(arr);
+            *out_err = XY_IO_ERR_CANCELLED;
+            return NULL;
+        }
+        if (pr == 0 && has_timeout && xy_monotonic_ns_raw() >= deadline_ns) {
+            pthread_mutex_unlock(mu);
+            xylem_arr_free(arr);
+            *out_err = XY_IO_ERR_TIMED_OUT;
+            return NULL;
+        }
+    }
+}
+
+XyArray *xylem_process_read_stdout(uint64_t child_h, int64_t max_bytes, uint64_t cancel_h, int64_t timeout_ms, int64_t *out_err) {
+    XyChild *ch = (XyChild *)(uintptr_t)child_h;
+    return xy_process_read_pipe(&ch->stdout_fd, &ch->stdout_mu, max_bytes, cancel_h, timeout_ms, out_err);
+}
+
+XyArray *xylem_process_read_stderr(uint64_t child_h, int64_t max_bytes, uint64_t cancel_h, int64_t timeout_ms, int64_t *out_err) {
+    XyChild *ch = (XyChild *)(uintptr_t)child_h;
+    return xy_process_read_pipe(&ch->stderr_fd, &ch->stderr_mu, max_bytes, cancel_h, timeout_ms, out_err);
+}
+
+int64_t xylem_process_kill(uint64_t child_h) {
+    XyChild *ch = (XyChild *)(uintptr_t)child_h;
+    pthread_mutex_lock(&ch->state_mu);
+    if (!ch->reaped) {
+        if (kill(-ch->pid, SIGKILL) != 0 && errno != ESRCH) {
+            int e = errno;
+            pthread_mutex_unlock(&ch->state_mu);
+            return (e > 0) ? (int64_t)e : 1;
+        }
+    }
+    pthread_mutex_unlock(&ch->state_mu);
+    return 0;
+}
+
+int64_t xylem_process_wait_cancel(uint64_t child_h, uint64_t cancel_h, int64_t timeout_ms, int64_t *out_code) {
+    XyChild *ch = (XyChild *)(uintptr_t)child_h;
+    XyCancel *cancel = (XyCancel *)(uintptr_t)cancel_h;
+    bool has_timeout = (timeout_ms >= 0);
+    *out_code = 0;
+    int64_t deadline_ns = has_timeout ? xy_deadline_ns_from_ms(timeout_ms) : 0;
+
+    for (;;) {
+        int status = 0;
+        pthread_mutex_lock(&ch->state_mu);
+        if (ch->reaped) {
+            *out_code = ch->exit_code;
+            pthread_mutex_unlock(&ch->state_mu);
+            return 0;
+        }
+        pid_t w = waitpid(ch->pid, &status, WNOHANG);
+        if (w == ch->pid) {
+            ch->exit_code = xy_status_to_exit_code(status);
+            ch->reaped = true;
+            *out_code = ch->exit_code;
+            pthread_mutex_unlock(&ch->state_mu);
+            return 0;
+        }
+        if (w < 0 && errno == ECHILD) {
+            ch->reaped = true;
+            ch->exit_code = 0;
+            *out_code = 0;
+            pthread_mutex_unlock(&ch->state_mu);
+            return 0;
+        }
+        pthread_mutex_unlock(&ch->state_mu);
+
+        if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+            return XY_IO_ERR_CANCELLED;
+        }
+        int wait_ms = 5;
+        if (has_timeout) {
+            int64_t rem_ns = deadline_ns - xy_monotonic_ns_raw();
+            if (rem_ns <= 0) {
+                return XY_IO_ERR_TIMED_OUT;
+            }
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            if (rem_ms < wait_ms) wait_ms = (int)rem_ms;
+        }
+        if (cancel != NULL) {
+            struct pollfd cpfd;
+            cpfd.fd = cancel->pipe_rd;
+            cpfd.events = POLLIN;
+            cpfd.revents = 0;
+            (void)poll(&cpfd, 1, wait_ms);
+        } else {
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = (long)wait_ms * 1000000L;
+            nanosleep(&ts, NULL);
+        }
+    }
+}
+
+int64_t xylem_process_close(uint64_t child_h) {
+    XyChild *ch = (XyChild *)(uintptr_t)child_h;
+    if (ch->stdin_fd >= 0) { close(ch->stdin_fd); ch->stdin_fd = -1; }
+    if (ch->stdout_fd >= 0) { close(ch->stdout_fd); ch->stdout_fd = -1; }
+    if (ch->stderr_fd >= 0) { close(ch->stderr_fd); ch->stderr_fd = -1; }
+    int64_t code = ch->exit_code;
+    if (!ch->reaped) {
+        int status = 0;
+        pid_t w = waitpid(ch->pid, &status, WNOHANG);
+        if (w == ch->pid) {
+            code = xy_status_to_exit_code(status);
+        } else if (w == 0) {
+            code = xy_process_kill_group_and_reap(ch->pid);
+        }
+        ch->reaped = true;
+        ch->exit_code = code;
+    }
+    pthread_mutex_destroy(&ch->stdin_mu);
+    pthread_mutex_destroy(&ch->stdout_mu);
+    pthread_mutex_destroy(&ch->stderr_mu);
+    pthread_mutex_destroy(&ch->state_mu);
+    xylem_free(ch);
+    atomic_fetch_sub_explicit(&g_live_sync_objs, 1, memory_order_acq_rel);
+    return code;
 }
 
 int64_t xylem_time_now_ms(void) {

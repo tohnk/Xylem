@@ -371,7 +371,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
   | vecNew _ | arenaTryGet | slotMapGet | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapSet | compactSlotMapRemove
-  | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | trapCatchPure
+  | secMapSet | secMapGet | secMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | trapCatchPure
   | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub
   | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
     unfold evalPrimCall at h ⊢
@@ -3015,7 +3015,7 @@ def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (r
       stripBorrows t1 = .array e ∧
       stripBorrows t2 = .fn [p] r ∧ stripBorrows p = stripBorrows e ∧
       stripBorrows retTy = .array eOut ∧ stripBorrows eOut = stripBorrows r
-  | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout | .consoleReadLineCancel | .processRunCancel | .trapCatchPure => False
+  | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout | .consoleReadLineCancel | .processRunCancel | .processRunBytes | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose | .trapCatchPure => False
   | .arrayPop =>
     ∃ e t1 tArr mn tOut, argTys = [t1] ∧
       stripBorrows t1 = .array e ∧
@@ -4180,7 +4180,7 @@ theorem evalPrimCall_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr 
         unfold ValHasTy at hRes ⊢; simp only [stripBorrows] at hRes; rw [hR]; exact hRes
       | trap _ | outOfSteps => simp [evalPrimCall, hEv]
       | internalError _ => simp [hEv] at hRes
-  | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | trapCatchPure => exact False.elim hOp
+  | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | trapCatchPure => exact False.elim hOp
   | arrayPop =>
     rcases hOp with ⟨e, t1, tArr, mn, tOut, rfl, h1, rfl, hArr, hC0, hC1, hOut⟩
     rcases listValHasTy_inv1 hArgs with ⟨v1, rfl, hv1⟩

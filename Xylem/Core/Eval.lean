@@ -1958,7 +1958,9 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       evalParMapLoop prog step fVal elems []
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout
-  | .consoleReadLineCancel | .processRunCancel | .trapCatchPure =>
+  | .consoleReadLineCancel | .processRunCancel | .processRunBytes | .processSpawn
+  | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr
+  | .processKill | .processWaitCancel | .processClose | .trapCatchPure =>
     .internalError "Layer 3 concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
   | .arrayPop =>
     match argVals, retTy with

@@ -443,6 +443,15 @@ inductive CorePrimOp where
   | chanSelect2Timeout
   | consoleReadLineCancel
   | processRunCancel
+  | processRunBytes
+  | processSpawn
+  | processWriteStdin
+  | processCloseStdin
+  | processReadStdout
+  | processReadStderr
+  | processKill
+  | processWaitCancel
+  | processClose
   | trapCatchPure
   | vecNew (dim : Nat)
   | arrayPop

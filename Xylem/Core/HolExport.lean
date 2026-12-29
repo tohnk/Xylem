@@ -87,7 +87,9 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileUnlock | .dirList | .dirCreateAll
-  | .processArgs | .processRun | .processRunCancel | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
+  | .processArgs | .processRun | .processRunCancel | .processRunBytes
+  | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
+  | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope | .taskScopeWith | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanRecvTimeout | .chanSelect2 | .chanSelect2Timeout | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
@@ -120,7 +122,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .consoleReadLine
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll
-  | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
+  | .processArgs | .processCloseStdin | .processKill | .processClose | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
@@ -152,13 +154,14 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet | .gcIdCompare
   | .ordCompare
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun | .processWriteStdin
   | .chanSend | .chanRecvTimeout | .chanSelect2 | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout | .taskScopeWith | .trapCatchPure => 2
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
   | .stringSlice | .stringTrySlice | .strSliceSub | .strSliceTrySub
-  | .slotMapSet | .slotMapUpdate | .slotMapDrain | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn | .chanSelect2Timeout | .consoleReadLineCancel => 3
-  | .gcArenaCompact | .processRunCancel => 4
+  | .slotMapSet | .slotMapUpdate | .slotMapDrain | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn | .chanSelect2Timeout | .consoleReadLineCancel | .processWaitCancel => 3
+  | .gcArenaCompact | .processRunCancel | .processSpawn | .processReadStdout | .processReadStderr => 4
+  | .processRunBytes => 7
 
 def intWidthPrefix : IntWidth -> String
   | .i64 => "Int"
@@ -376,6 +379,15 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .processArgs => "Process.args"
   | .processRun => "Process.run"
   | .processRunCancel => "Process.runCancel"
+  | .processRunBytes => "Process.runBytes"
+  | .processSpawn => "Process.spawn"
+  | .processWriteStdin => "Process.writeStdin"
+  | .processCloseStdin => "Process.closeStdin"
+  | .processReadStdout => "Process.readStdout"
+  | .processReadStderr => "Process.readStderr"
+  | .processKill => "Process.kill"
+  | .processWaitCancel => "Process.waitCancel"
+  | .processClose => "Process.close"
   | .envGet => "Env.get"
   | .timeNowMs => "Time.nowMs"
   | .timeMonotonicMs => "Time.monotonicMs"

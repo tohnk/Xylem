@@ -2260,6 +2260,20 @@ private def testRejections : IO Unit := do
      "        Err _ -> 0\n" ++
      "  in c\n")
     "linear"
+  assertReject "stage9_process_child_undischarged_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let _ = case Process.spawn &\"true\" &[] &\"\" &[] of\n" ++
+     "        Ok _ch -> 1\n" ++
+     "        Err _ -> 0\n" ++
+     "  in c\n")
+    "linear"
+  assertReject "stage9_process_run_bytes_forbidden_in_core"
+    ("core module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let _ = Process.spawn &\"true\" &[] &\"\" &[]\n" ++
+     "  in 0\n")
+    "only permitted in a `shell` module"
   -- Stage 2 (linear SlotMap + SlotMap.drain) rejections
   assertReject "stage2_linear_slotmap_undischarged_rejected"
     ("shell module M exposing (main)\n\n" ++
@@ -6031,6 +6045,92 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   runNativeCase tc "stage9_files_signals_and_os_random"
     [("FilesSigRand.xy", filesSigRandSrc)] []
     "files_sig_rand_ok\n"
+
+  -- 8e. Stage 9 Block 2: `Process.runBytes` (cwd/env/stdin/raw non-UTF-8 bytes/group-kill timeout)
+  --     and linear two-way piped `Process.spawn` (writeStdin/closeStdin/readStdout/readStderr/kill/waitCancel/close).
+  let procBlock2Src :=
+    "shell module ProcBlock2 exposing (main)\n" ++
+    "import Std.String\n\n" ++
+    "drainOutLoop : &Child -> &CancelToken -> Array Byte -> Int -> Result IoError (Array Byte)\n" ++
+    "drainOutLoop ch tok acc rem decreases rem =\n" ++
+    "  case rem <= 0 of\n" ++
+    "    True -> Ok acc\n" ++
+    "    False ->\n" ++
+    "      let chunk = try Process.readStdout ch 64 tok 2000\n" ++
+    "      in case Array.length &chunk == 0 of\n" ++
+    "        True -> Ok acc\n" ++
+    "        False -> drainOutLoop ch tok (Array.append acc chunk) (rem - 1)\n\n" ++
+    "runAll : Unit -> Result IoError Bool\n" ++
+    "runAll () =\n" ++
+    "  let (trig, tok) = Cancel.new ()\n" ++
+    "      defer Cancel.closeTrigger trig\n" ++
+    "      defer Cancel.closeToken tok\n" ++
+    "      envPairs = [(\"XY_B2_KEY\", \"hello_env\"), (\"XY_B2_DUP\", \"first\"), (\"XY_B2_DUP\", \"second\")]\n" ++
+    "      inBytes = [105u8, 110u8, 95u8, 111u8, 107u8]\n" ++
+    "      (c1, out1, err1) = try Process.runBytes &\"sh\" &[\"-c\", \"pwd; printf '%s|%s|' \\\"$XY_B2_KEY\\\" \\\"$XY_B2_DUP\\\"; cat; printf '\\\\377\\\\376\\\\000'; printf '\\\\377err' >&2\"] &\"/tmp\" &envPairs &inBytes &tok 5000\n" ++
+    "      n1 = Array.length &out1\n" ++
+    "      okPrefix = case n1 > 3 of\n" ++
+    "        False -> False\n" ++
+    "        True ->\n" ++
+    "          let pre = Slice.toArray (Array.slice &out1 0 (n1 - 3))\n" ++
+    "          in case String.fromUtf8 pre of\n" ++
+    "            Ok txt -> String.contains &txt &\"/tmp\" && String.contains &txt &\"hello_env|second|in_ok\"\n" ++
+    "            Err _ -> False\n" ++
+    "      ok1 = (c1 == 0) && okPrefix\n" ++
+    "         && (copy (Array.get &out1 (n1 - 3)) == 255u8)\n" ++
+    "         && (copy (Array.get &out1 (n1 - 2)) == 254u8)\n" ++
+    "         && (copy (Array.get &out1 (n1 - 1)) == 0u8)\n" ++
+    "         && (Array.length &err1 == 4)\n" ++
+    "         && (copy (Array.get &err1 0) == 255u8)\n" ++
+    "      t0 = Time.monotonicMs ()\n" ++
+    "      bgRes = Process.runBytes &\"sh\" &[\"-c\", \"sleep 4 & echo started\"] &\"\" &[] &[] &tok 150\n" ++
+    "      elapsed = Time.monotonicMs () - t0\n" ++
+    "      okBg = (elapsed < 1000) && (case bgRes of\n" ++
+    "        Err TimedOut -> True\n" ++
+    "        _ -> False)\n" ++
+    "      ch = try Process.spawn &\"sh\" &[\"-c\", \"read line; echo \\\"got:$line\\\"; echo \\\"err:$line\\\" >&2; exit 7\"] &\"\" &[]\n" ++
+    "      defer Process.close ch\n" ++
+    "      nw = try Process.writeStdin &ch &[112u8, 105u8, 110u8, 103u8, 10u8]\n" ++
+    "      _ = Process.closeStdin &ch\n" ++
+    "      sout = try drainOutLoop &ch &tok [] 16\n" ++
+    "      serr = try Process.readStderr &ch 64 &tok 2000\n" ++
+    "      ec = try Process.waitCancel &ch &tok 2000\n" ++
+    "      ecClose = Process.close ch\n" ++
+    "      okPipe = (nw == 5) && (ec == 7) && (ecClose == 7)\n" ++
+    "            && (case String.fromUtf8 sout of\n" ++
+    "                  Ok s -> s == \"got:ping\\n\"\n" ++
+    "                  Err _ -> False)\n" ++
+    "            && (case String.fromUtf8 serr of\n" ++
+    "                  Ok s -> s == \"err:ping\\n\"\n" ++
+    "                  Err _ -> False)\n" ++
+    "      ch2 = try Process.spawn &\"sh\" &[\"-c\", \"sleep 10 & sleep 10\"] &\"\" &[]\n" ++
+    "      defer Process.close ch2\n" ++
+    "      wTimeout = case Process.waitCancel &ch2 &tok 60 of\n" ++
+    "        Err TimedOut -> True\n" ++
+    "        _ -> False\n" ++
+    "      () = try Process.kill &ch2\n" ++
+    "      ec2 = try Process.waitCancel &ch2 &tok 2000\n" ++
+    "      _ = Process.close ch2\n" ++
+    "      okKill = wTimeout && (ec2 == 137)\n" ++
+    "      okBadCwd = case Process.spawn &\"true\" &[] &\"/nonexistent_xylem_dir_xyz\" &[] of\n" ++
+    "        Err NotFound -> True\n" ++
+    "        Err _ -> False\n" ++
+    "        Ok badCh ->\n" ++
+    "          let _ = Process.close badCh\n" ++
+    "          in False\n" ++
+    "      _ = Cancel.closeToken tok\n" ++
+    "      _ = Cancel.closeTrigger trig\n" ++
+    "  in Ok (ok1 && okBg && okPipe && okKill && okBadCwd)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  case runAll () of\n" ++
+    "    Ok True -> Console.print c &\"proc_block2_ok\"\n" ++
+    "    Ok False -> Console.print c &\"proc_block2_false\"\n" ++
+    "    Err e -> Console.print c &(IoError.debug &e)\n"
+  let stdStrSrcB2 <- IO.FS.readFile "std/Std/String.xy"
+  runNativeCase tc "stage9_process_run_bytes_and_two_way_spawn"
+    [("std/Std/String.xy", stdStrSrcB2), ("ProcBlock2.xy", procBlock2Src)] []
+    "proc_block2_ok\n"
 
   -- 9. Layer 4 FFI with Int32, UInt32, UInt64, Float32 + Float32 NaN boundary trap!
   let fixedFfiShimPath : System.FilePath := "out/v1_fixed_ffi_shim.c"

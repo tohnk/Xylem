@@ -4080,6 +4080,205 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let (phiR, st) := freshReg "prcphi" st
     let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
     .ok (phiR, st)
+  | .processRunBytes, [progAtom, argvAtom, cwdAtom, envAtom, inAtom, tokAtom, msAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.runBytes"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let progStr <- renderAtom vmap progAtom
+    let argvStr <- renderAtom vmap argvAtom
+    let cwdStr <- renderAtom vmap cwdAtom
+    let envStr <- renderAtom vmap envAtom
+    let inStr <- renderAtom vmap inAtom
+    let tokStr <- renderAtom vmap tokAtom
+    let msStr <- renderAtom vmap msAtom
+    let tupLlvm := llvmStructTy ["i64", "ptr", "ptr"]
+    let (codeSlot, st) := emitEntryAlloca "prbcode" "i64" st
+    let (outSlot, st) := emitEntryAlloca "prbout" "ptr" st
+    let (errSlot, st) := emitEntryAlloca "prberr" "ptr" st
+    let (errCode, st) := freshReg "prbrc" st
+    let (isOk, st) := freshReg "prbok" st
+    let (okLbl, st) := freshLbl "prb_ok" st
+    let (errLbl, st) := freshLbl "prb_err" st
+    let (mergeLbl, st) := freshLbl "prb_merge" st
+    let (rawTok, st) := freshReg "prbtok" st
+    let st := emitLine s!"  {rawTok} = extractvalue \{ i64 } {tokStr}, 0" st
+    let st := emitLine s!"  {errCode} = call i64 @xylem_process_run_bytes(ptr {progStr}, ptr {argvStr}, ptr {cwdStr}, ptr {envStr}, ptr {inStr}, i64 {rawTok}, i64 {msStr}, ptr {codeSlot}, ptr {outSlot}, ptr {errSlot})" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errCode}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (cVal, st) := freshReg "prbc" st
+    let (oVal, st) := freshReg "prbo" st
+    let (eVal, st) := freshReg "prbe" st
+    let (t1, st) := freshReg "prbt1" st
+    let (t2, st) := freshReg "prbt2" st
+    let (t3, st) := freshReg "prbt3" st
+    let st := emitLine s!"  {cVal} = load i64, ptr {codeSlot}" st
+    let st := emitLine s!"  {oVal} = load ptr, ptr {outSlot}" st
+    let st := emitLine s!"  {eVal} = load ptr, ptr {errSlot}" st
+    let st := emitLine s!"  {t1} = insertvalue {tupLlvm} undef, i64 {cVal}, 0" st
+    let st := emitLine s!"  {t2} = insertvalue {tupLlvm} {t1}, ptr {oVal}, 1" st
+    let st := emitLine s!"  {t3} = insertvalue {tupLlvm} {t2}, ptr {eVal}, 2" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [(tupLlvm, t3)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCode st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "prbphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
+  | .processSpawn, [progAtom, argvAtom, cwdAtom, envAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.spawn"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let progStr <- renderAtom vmap progAtom
+    let argvStr <- renderAtom vmap argvAtom
+    let cwdStr <- renderAtom vmap cwdAtom
+    let envStr <- renderAtom vmap envAtom
+    let (errSlot, st) := emitEntryAlloca "psperrp" "i64" st
+    let (h, st) := freshReg "psph" st
+    let (errVal, st) := freshReg "psperr" st
+    let (isOk, st) := freshReg "pspok" st
+    let (okLbl, st) := freshLbl "psp_ok" st
+    let (errLbl, st) := freshLbl "psp_err" st
+    let (mergeLbl, st) := freshLbl "psp_merge" st
+    let st := emitLine s!"  {h} = call i64 @xylem_process_spawn(ptr {progStr}, ptr {argvStr}, ptr {cwdStr}, ptr {envStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errVal}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (w, st) := freshReg "pspw" st
+    let st := emitLine s!"  {w} = insertvalue \{ i64 } undef, i64 {h}, 0" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [("{ i64 }", w)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errVal st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "pspphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
+  | .processWriteStdin, [chAtom, bsAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.writeStdin"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let chStr <- renderAtom vmap chAtom
+    let bsStr <- renderAtom vmap bsAtom
+    let (rawCh, st) := freshReg "pwsraw" st
+    let (wrSlot, st) := emitEntryAlloca "pwswr" "i64" st
+    let (errCode, st) := freshReg "pwsrc" st
+    let (isOk, st) := freshReg "pwsok" st
+    let (okLbl, st) := freshLbl "pws_ok" st
+    let (errLbl, st) := freshLbl "pws_err" st
+    let (mergeLbl, st) := freshLbl "pws_merge" st
+    let st := emitLine s!"  {rawCh} = extractvalue \{ i64 } {chStr}, 0" st
+    let st := emitLine s!"  {errCode} = call i64 @xylem_process_write_stdin(i64 {rawCh}, ptr {bsStr}, ptr {wrSlot})" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errCode}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (wrVal, st) := freshReg "pwsv" st
+    let st := emitLine s!"  {wrVal} = load i64, ptr {wrSlot}" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [("i64", wrVal)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCode st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "pwsphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
+  | .processCloseStdin, [chAtom] => do
+    let chStr <- renderAtom vmap chAtom
+    let (rawCh, st) := freshReg "pcsraw" st
+    let st := emitLine s!"  {rawCh} = extractvalue \{ i64 } {chStr}, 0" st
+    .ok ("0", emitLine s!"  call void @xylem_process_close_stdin(i64 {rawCh})" st)
+  | .processReadStdout, [chAtom, nAtom, tokAtom, msAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.readStdout"
+    let chStr <- renderAtom vmap chAtom
+    let nStr <- renderAtom vmap nAtom
+    let tokStr <- renderAtom vmap tokAtom
+    let msStr <- renderAtom vmap msAtom
+    let (rawCh, st) := freshReg "proraw" st
+    let (rawTok, st) := freshReg "protok" st
+    let (errSlot, st) := emitEntryAlloca "proerrp" "i64" st
+    let (arrPtr, st) := freshReg "proarr" st
+    let (errVal, st) := freshReg "proerr" st
+    let st := emitLine s!"  {rawCh} = extractvalue \{ i64 } {chStr}, 0" st
+    let st := emitLine s!"  {rawTok} = extractvalue \{ i64 } {tokStr}, 0" st
+    let st := emitLine s!"  {arrPtr} = call ptr @xylem_process_read_stdout(i64 {rawCh}, i64 {nStr}, i64 {rawTok}, i64 {msStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrNonNull prog resName arrPtr errVal true st
+  | .processReadStderr, [chAtom, nAtom, tokAtom, msAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.readStderr"
+    let chStr <- renderAtom vmap chAtom
+    let nStr <- renderAtom vmap nAtom
+    let tokStr <- renderAtom vmap tokAtom
+    let msStr <- renderAtom vmap msAtom
+    let (rawCh, st) := freshReg "preraw" st
+    let (rawTok, st) := freshReg "pretok" st
+    let (errSlot, st) := emitEntryAlloca "preerrp" "i64" st
+    let (arrPtr, st) := freshReg "prearr" st
+    let (errVal, st) := freshReg "preerr" st
+    let st := emitLine s!"  {rawCh} = extractvalue \{ i64 } {chStr}, 0" st
+    let st := emitLine s!"  {rawTok} = extractvalue \{ i64 } {tokStr}, 0" st
+    let st := emitLine s!"  {arrPtr} = call ptr @xylem_process_read_stderr(i64 {rawCh}, i64 {nStr}, i64 {rawTok}, i64 {msStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    emitResultPtrNonNull prog resName arrPtr errVal true st
+  | .processKill, [chAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.kill"
+    let chStr <- renderAtom vmap chAtom
+    let (rawCh, st) := freshReg "pklraw" st
+    let (errCode, st) := freshReg "pklrc" st
+    let st := emitLine s!"  {rawCh} = extractvalue \{ i64 } {chStr}, 0" st
+    let st := emitLine s!"  {errCode} = call i64 @xylem_process_kill(i64 {rawCh})" st
+    emitResultUnitFromErr prog resName errCode true st
+  | .processWaitCancel, [chAtom, tokAtom, msAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.waitCancel"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let chStr <- renderAtom vmap chAtom
+    let tokStr <- renderAtom vmap tokAtom
+    let msStr <- renderAtom vmap msAtom
+    let (rawCh, st) := freshReg "pwcraw" st
+    let (rawTok, st) := freshReg "pwctok" st
+    let (codeSlot, st) := emitEntryAlloca "pwccode" "i64" st
+    let (errCode, st) := freshReg "pwcrc" st
+    let (isOk, st) := freshReg "pwcok" st
+    let (okLbl, st) := freshLbl "pwc_ok" st
+    let (errLbl, st) := freshLbl "pwc_err" st
+    let (mergeLbl, st) := freshLbl "pwc_merge" st
+    let st := emitLine s!"  {rawCh} = extractvalue \{ i64 } {chStr}, 0" st
+    let st := emitLine s!"  {rawTok} = extractvalue \{ i64 } {tokStr}, 0" st
+    let st := emitLine s!"  {errCode} = call i64 @xylem_process_wait_cancel(i64 {rawCh}, i64 {rawTok}, i64 {msStr}, ptr {codeSlot})" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errCode}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (codeVal, st) := freshReg "pwcv" st
+    let st := emitLine s!"  {codeVal} = load i64, ptr {codeSlot}" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [("i64", codeVal)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCode st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "pwcphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
+  | .processClose, [chAtom] => do
+    let chStr <- renderAtom vmap chAtom
+    let (rawCh, st) := freshReg "pclraw" st
+    let (codeVal, st) := freshReg "pclcode" st
+    let st := emitLine s!"  {rawCh} = extractvalue \{ i64 } {chStr}, 0" st
+    let st := emitLine s!"  {codeVal} = call i64 @xylem_process_close(i64 {rawCh})" st
+    .ok (codeVal, st)
   | .trapCatchPure, [envAtom, fnAtom] => do
     let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Trap.catchPure"
     let okTy <- match fnAtom.ty.unborrow with | .fn _ r => .ok r | _ => .error "unexpected callback type for Trap.catchPure"
@@ -6198,6 +6397,15 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_process_args(ptr)"
        , "declare i64 @xylem_process_run(ptr, ptr, ptr, ptr, ptr)"
        , "declare i64 @xylem_process_run_cancel(ptr, ptr, i64, i64, ptr, ptr, ptr)"
+       , "declare i64 @xylem_process_run_bytes(ptr, ptr, ptr, ptr, ptr, i64, i64, ptr, ptr, ptr)"
+       , "declare i64 @xylem_process_spawn(ptr, ptr, ptr, ptr, ptr)"
+       , "declare i64 @xylem_process_write_stdin(i64, ptr, ptr)"
+       , "declare void @xylem_process_close_stdin(i64)"
+       , "declare ptr @xylem_process_read_stdout(i64, i64, i64, i64, ptr)"
+       , "declare ptr @xylem_process_read_stderr(i64, i64, i64, i64, ptr)"
+       , "declare i64 @xylem_process_kill(i64)"
+       , "declare i64 @xylem_process_wait_cancel(i64, i64, i64, ptr)"
+       , "declare i64 @xylem_process_close(i64)"
        , "declare ptr @xylem_env_get(ptr, ptr, ptr)"
        , "declare i64 @xylem_time_now_ms()"
        , "declare i64 @xylem_time_monotonic_ms()"

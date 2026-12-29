@@ -2240,6 +2240,40 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .tuple [.int, .string, .string]]) curSt false
     match args with | [progArg, argvArg, tok, ms] => return (.primCall .processRunCancel [progArg, argvArg, tok, ms] resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Process.runCancel" }
+  | .processRunBytes =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .tuple [.int, .array .byte, .array .byte]]) curSt false
+    match args with | [progArg, argvArg, cwdArg, envArg, inArg, tok, ms] => return (.primCall .processRunBytes [progArg, argvArg, cwdArg, envArg, inArg, tok, ms] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.runBytes" }
+  | .processSpawn =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .con "Child" [] []]) curSt false
+    match args with | [progArg, argvArg, cwdArg, envArg] => return (.primCall .processSpawn [progArg, argvArg, cwdArg, envArg] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.spawn" }
+  | .processWriteStdin =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .int]) curSt false
+    match args with | [ch, bs] => return (.primCall .processWriteStdin [ch, bs] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.writeStdin" }
+  | .processCloseStdin =>
+    match args with | [ch] => return (.primCall .processCloseStdin [ch] .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Process.closeStdin" }
+  | .processReadStdout =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .byte]) curSt false
+    match args with | [ch, n, tok, ms] => return (.primCall .processReadStdout [ch, n, tok, ms] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.readStdout" }
+  | .processReadStderr =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .byte]) curSt false
+    match args with | [ch, n, tok, ms] => return (.primCall .processReadStderr [ch, n, tok, ms] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.readStderr" }
+  | .processKill =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
+    match args with | [ch] => return (.primCall .processKill [ch] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.kill" }
+  | .processWaitCancel =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .int]) curSt false
+    match args with | [ch, tok, ms] => return (.primCall .processWaitCancel [ch, tok, ms] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.waitCancel" }
+  | .processClose =>
+    match args with | [ch] => return (.primCall .processClose [ch] .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Process.close" }
   | .envGet =>
     let (_, s1) <- resolveConcreteTy 64 pctx [] [] sp (.con "Maybe" [] [.string]) curSt false
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .con "Maybe" [] [.string]]) s1 false

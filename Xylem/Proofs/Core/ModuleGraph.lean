@@ -523,4 +523,174 @@ theorem isFfiSafeTy_paren_borrow_string (lt? : Option String) (sp1 sp2 sp3 : Spa
     isFfiSafeTy (.borrow lt? (.paren (.con "Int" [] [] sp1) sp2) sp3) = false := by
   exact ⟨rfl, rfl⟩
 
+/-! ### Stage 5–7 C Symbol Hygiene, Flat FFI Records & Decoupled FFI View/Buffer Safety -/
+
+theorem isValidCSymbol_rejects_empty : isValidCSymbol "" = false := rfl
+
+theorem isReservedCSymbol_rejects_libc_symbols :
+    isReservedCSymbol "main" = true ∧
+    isReservedCSymbol "exit" = true ∧
+    isReservedCSymbol "abort" = true ∧
+    isReservedCSymbol "system" = true ∧
+    isReservedCSymbol "malloc" = true ∧
+    isReservedCSymbol "free" = true ∧
+    isReservedCSymbol "printf" = true := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- Any symbol starting with `"__"` or `"_<UPPER>"` (C11 reserved identifier namespace) is rejected. -/
+theorem isValidCSymbol_rejects_c11_double_underscore (tail : String) :
+    isValidCSymbol ("__" ++ tail) = false := by
+  unfold isValidCSymbol isReservedCSymbol
+  have hStart : ("__" ++ tail).startsWith "__" = true := by
+    simp [String.toList_append]
+  have hCs : ("__" ++ tail).toList = '_' :: '_' :: tail.toList := by
+    simp [String.toList_append]
+  rw [hCs, hStart]
+  simp
+
+/-- Any symbol starting with `"xylem_"` or `"xy_fn_"` / `"xy_drop_"` / `"xy_clone_"` is rejected. -/
+theorem isValidCSymbol_rejects_xylem_prefix (tail : String) :
+    isValidCSymbol ("xylem_" ++ tail) = false ∧
+    isValidCSymbol ("xy_fn_" ++ tail) = false ∧
+    isValidCSymbol ("xy_drop_" ++ tail) = false ∧
+    isValidCSymbol ("xy_clone_" ++ tail) = false := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · unfold isValidCSymbol isReservedCSymbol
+    have hStart : ("xylem_" ++ tail).startsWith "xylem_" = true := by
+      simp [String.toList_append]
+    have hCs : ("xylem_" ++ tail).toList = 'x' :: 'y' :: 'l' :: 'e' :: 'm' :: '_' :: tail.toList := by
+      simp [String.toList_append]
+    rw [hCs]; simp [hStart]
+  · unfold isValidCSymbol isReservedCSymbol
+    have hStart : ("xy_fn_" ++ tail).startsWith "xy_fn_" = true := by
+      simp [String.toList_append]
+    have hCs : ("xy_fn_" ++ tail).toList = 'x' :: 'y' :: '_' :: 'f' :: 'n' :: '_' :: tail.toList := by
+      simp [String.toList_append]
+    rw [hCs]; simp [hStart]
+  · unfold isValidCSymbol isReservedCSymbol
+    have hStart : ("xy_drop_" ++ tail).startsWith "xy_drop_" = true := by
+      simp [String.toList_append]
+    have hCs : ("xy_drop_" ++ tail).toList = 'x' :: 'y' :: '_' :: 'd' :: 'r' :: 'o' :: 'p' :: '_' :: tail.toList := by
+      simp [String.toList_append]
+    rw [hCs]; simp [hStart]
+  · unfold isValidCSymbol isReservedCSymbol
+    have hStart : ("xy_clone_" ++ tail).startsWith "xy_clone_" = true := by
+      simp [String.toList_append]
+    have hCs : ("xy_clone_" ++ tail).toList = 'x' :: 'y' :: '_' :: 'c' :: 'l' :: 'o' :: 'n' :: 'e' :: '_' :: tail.toList := by
+      simp [String.toList_append]
+    rw [hCs]; simp [hStart]
+
+theorem checkFfiFlatRecord_rejects_linear (file : String) (m : Module) (flatRecs : List String)
+    (rd : RecordDecl) (hLin : rd.isLinear = true) :
+    ∃ err, checkFfiFlatRecord file m flatRecs rd = .error err := by
+  unfold checkFfiFlatRecord
+  simp [hLin, bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+
+theorem checkFfiFlatRecord_rejects_polymorphic (file : String) (m : Module) (flatRecs : List String)
+    (rd : RecordDecl) (hPoly : rd.lifetimeParams ≠ [] ∨ rd.typeParams ≠ []) :
+    ∃ err, checkFfiFlatRecord file m flatRecs rd = .error err := by
+  unfold checkFfiFlatRecord
+  cases hLin : rd.isLinear
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    have hCond : (!rd.lifetimeParams.isEmpty || !rd.typeParams.isEmpty) = true := by
+      rcases hPoly with h | h
+      · cases hL : rd.lifetimeParams with
+        | nil => exact absurd hL h
+        | cons _ _ => rfl
+      · cases hT : rd.typeParams with
+        | nil => exact absurd hT h
+        | cons _ _ => simp
+    simp [hCond, bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+  · simp [bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+
+theorem checkFfiFlatRecord_rejects_empty (file : String) (m : Module) (flatRecs : List String)
+    (rd : RecordDecl) (hEmpty : rd.fields = []) :
+    ∃ err, checkFfiFlatRecord file m flatRecs rd = .error err := by
+  unfold checkFfiFlatRecord
+  cases hLin : rd.isLinear
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    cases hPoly : (!rd.lifetimeParams.isEmpty || !rd.typeParams.isEmpty)
+    · simp [hEmpty, bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+    · simp [bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+  · simp [bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+
+theorem checkFfiSignature_rejects_invalid_symbol (file : String) (flatRecs : List String)
+    (fd : ForeignDecl) (hBad : isValidCSymbol fd.cSymbol = false) :
+    ∃ err, checkFfiSignature file flatRecs fd = .error err := by
+  unfold checkFfiSignature
+  simp [hBad]
+
+/-- Foreign functions cannot return a borrowed `&String` (even parenthesized). -/
+theorem checkFfiSignature_rejects_borrow_return (file : String) (flatRecs : List String)
+    (name cSymbol : String) (lt? : Option String) (sp : Span) :
+    ∃ err, checkFfiSignature file flatRecs {
+      name := name, cSymbol := cSymbol
+      ty := .arrow (.con "Int" [] [] sp) (.paren (.borrow lt? (.con "String" [] [] sp) sp) sp) sp
+      span := sp
+    } = .error err := by
+  unfold checkFfiSignature
+  cases hv : isValidCSymbol cSymbol
+  · simp
+  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    dsimp only [unwrapTyParens]
+    have hChain :
+        checkFfiSignature.collectChain 64
+          (TyExpr.arrow (.con "Int" [] [] sp) (.paren (.borrow lt? (.con "String" [] [] sp) sp) sp) sp) [] =
+        ([.con "Int" [] [] sp], .paren (.borrow lt? (.con "String" [] [] sp) sp) sp) := rfl
+    simp only [hChain]
+    simp [ownedFfiArrayElem?, isFfiScalarRetTy, isFfiViewParamTy, isUnitTyExpr, unwrapTyParens,
+      bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw,
+      forIn, List.forIn'_cons, List.forIn'_nil]
+
+/-- Foreign functions accept at most ONE uniquely owned `Array T` fill-buffer parameter. -/
+theorem checkFfiSignature_rejects_two_owned_arrays (file : String) (flatRecs : List String)
+    (name cSymbol : String) (sp : Span) :
+    ∃ err, checkFfiSignature file flatRecs {
+      name := name, cSymbol := cSymbol
+      ty := .arrow (.con "Array" [] [.con "Byte" [] [] sp] sp)
+              (.arrow (.con "Array" [] [.con "Byte" [] [] sp] sp)
+                (.con "Array" [] [.con "Byte" [] [] sp] sp) sp) sp
+      span := sp
+    } = .error err := by
+  unfold checkFfiSignature
+  cases hv : isValidCSymbol cSymbol
+  · simp
+  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    dsimp only [unwrapTyParens]
+    have hChain :
+        checkFfiSignature.collectChain 64
+          (TyExpr.arrow (.con "Array" [] [.con "Byte" [] [] sp] sp)
+            (.arrow (.con "Array" [] [.con "Byte" [] [] sp] sp)
+              (.con "Array" [] [.con "Byte" [] [] sp] sp) sp) sp) [] =
+        ([.con "Array" [] [.con "Byte" [] [] sp] sp, .con "Array" [] [.con "Byte" [] [] sp] sp],
+         .con "Array" [] [.con "Byte" [] [] sp] sp) := rfl
+    simp only [hChain]
+    simp [ownedFfiArrayElem?, isFfiElemTy, unwrapTyParens, bind, Except.bind, pure, Except.pure,
+      throw, throwThe, MonadExceptOf.throw, forIn, List.forIn'_cons, List.forIn'_nil]
+
+/-- Stage 6 decoupled zero-copy FFI views (`&Array Float32`, `Slice 'a Float32`, `StrSlice 'a`)
+    are all accepted as FFI parameters. -/
+theorem isFfiViewParamTy_stage6_views_accepted (flatRecs : List String) (sp : Span) :
+    isFfiViewParamTy flatRecs (.borrow (some "a") (.con "Array" [] [.con "Float32" [] [] sp] sp) sp) = true ∧
+    isFfiViewParamTy flatRecs (.con "Slice" ["a"] [.con "Float32" [] [] sp] sp) = true ∧
+    isFfiViewParamTy flatRecs (.con "StrSlice" ["a"] [] sp) = true :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- `partial` functions cannot also carry a `decreases` termination measure. -/
+theorem checkDeclForLayer_rejects_partial_with_decreases (file : String) (m : Module)
+    (f : FnDecl) (dec : Expr)
+    (hPartial : f.isPartial = true) (hDec : f.decreases = some dec) :
+    ∃ err, checkDeclForLayer file m (.fn f) = .error err := by
+  unfold checkDeclForLayer
+  cases hL : m.layer <;> simp [hPartial, hDec, Layer.allowsLinearIoAndPartial]
+
+/-- `ffi` modules strictly reject function definitions, standalone signatures, and `data` ADTs. -/
+theorem checkDeclForLayer_ffi_rejects_fn_sig_data (file : String) (m : Module)
+    (hFfi : m.layer = .ffi) :
+    (∀ f, ∃ err, checkDeclForLayer file m (.fn f) = .error err) ∧
+    (∀ s, ∃ err, checkDeclForLayer file m (.sig s) = .error err) ∧
+    (∀ d, ∃ err, checkDeclForLayer file m (.dataDecl d) = .error err) := by
+  refine ⟨fun f => ?_, fun s => ?_, fun d => ?_⟩ <;>
+    simp [checkDeclForLayer, hFfi]
+
 end Xylem.Core

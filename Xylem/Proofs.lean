@@ -1,5 +1,7 @@
 import Xylem.Proofs.Core.Span
 import Xylem.Proofs.Core.Layer
+import Xylem.Proofs.Core.Layout
+import Xylem.Proofs.Core.Manifest
 import Xylem.Proofs.Core.Int64
 import Xylem.Proofs.Core.ModuleGraph
 import Xylem.Proofs.Core.Maranget
@@ -15,3 +17,5 @@ import Xylem.Proofs.Core.Compile
 import Xylem.Proofs.Core.Totality
 import Xylem.Proofs.Pure.Diag
 import Xylem.Proofs.Pure.LlvmEmit
+import Xylem.Proofs.Pure.SmtExport
+import Xylem.Proofs.Pure.TptpExport

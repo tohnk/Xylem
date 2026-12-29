@@ -12,6 +12,10 @@ Extrinsic Lean 4 Soundness Proofs for the Totality Checker's Symbolic Linear Ter
 - `decreases_check_implies_wf_descent`: whenever `provesNonNeg` discharges both strict decrease
   (`mCurr - mCall - 1 ≥ 0`) and non-negativity (`mCall ≥ 0 ∨ mCurr - 1 ≥ 0`), the measure strictly
   descends in `ℤ` with a lower bound of `0` (genuine well-founded descent on `ℕ`!).
+- `texprToLin?_sound` & `extractCondsFromBool_sound`: connects surface integer/boolean `TExpr`
+  guards directly to `satisfiesLinCond` (end-to-end bridge from surface guards to well-founded descent).
+- `dropSubterms_no_shadowed`, `dropAliases_no_shadowed`, `dropConds_no_shadowed`, and
+  `collectCallSites_fuel_zero_fails`: strict binder shadowing non-leakage & fail-closed collection.
 -/
 
 instance : LawfulBEq LinExpr where
@@ -307,5 +311,341 @@ theorem decreases_check_implies_wf_descent (val : String -> Int) (conds : List L
   · have h2 := provesNonNeg_sound val conds _ hConds hCurrPos
     rw [evalLinExpr_sub, hOne] at h2
     refine ⟨by omega, by omega, by omega⟩
+
+/-! ### Surface `TExpr` Linear & Boolean Guard Extraction Soundness -/
+
+/-- Pure integer evaluation semantics for linear `TExpr` fragments. -/
+def evalTExprInt? (val : String -> Int) : TExpr -> Option Int
+  | .intLit n _ => some n
+  | .localVar v _ _ => some (val v)
+  | .unary .neg arg _ _ => (evalTExprInt? val arg).map (- ·)
+  | .binary .add l r _ _ _ =>
+    match evalTExprInt? val l, evalTExprInt? val r with
+    | some a, some b => some (a + b)
+    | _, _ => none
+  | .binary .sub l r _ _ _ =>
+    match evalTExprInt? val l, evalTExprInt? val r with
+    | some a, some b => some (a - b)
+    | _, _ => none
+  | .binary .mul l r _ _ _ =>
+    match evalTExprInt? val l, evalTExprInt? val r with
+    | some a, some b => some (a * b)
+    | _, _ => none
+  | _ => none
+
+/-- Pure boolean evaluation semantics for linear comparison & logical `TExpr` guards. -/
+def evalTExprBool? (val : String -> Int) : TExpr -> Option Bool
+  | .unary .not arg _ _ => (evalTExprBool? val arg).map (! ·)
+  | .binary .and l r _ _ _ =>
+    match evalTExprBool? val l, evalTExprBool? val r with
+    | some a, some b => some (a && b)
+    | _, _ => none
+  | .binary .or l r _ _ _ =>
+    match evalTExprBool? val l, evalTExprBool? val r with
+    | some a, some b => some (a || b)
+    | _, _ => none
+  | .binary .lt l r _ _ _ =>
+    match evalTExprInt? val l, evalTExprInt? val r with
+    | some a, some b => some (decide (a < b))
+    | _, _ => none
+  | .binary .le l r _ _ _ =>
+    match evalTExprInt? val l, evalTExprInt? val r with
+    | some a, some b => some (decide (a ≤ b))
+    | _, _ => none
+  | .binary .gt l r _ _ _ =>
+    match evalTExprInt? val l, evalTExprInt? val r with
+    | some a, some b => some (decide (a > b))
+    | _, _ => none
+  | .binary .ge l r _ _ _ =>
+    match evalTExprInt? val l, evalTExprInt? val r with
+    | some a, some b => some (decide (a ≥ b))
+    | _, _ => none
+  | .binary .eq l r _ _ _ =>
+    match evalTExprInt? val l, evalTExprInt? val r with
+    | some a, some b => some (decide (a = b))
+    | _, _ => none
+  | .binary .neq l r _ _ _ =>
+    match evalTExprInt? val l, evalTExprInt? val r with
+    | some a, some b => some (decide (a ≠ b))
+    | _, _ => none
+  | _ => none
+
+theorem texprToLin?_fuel_zero_none (e : TExpr) : texprToLin? 0 e = none := rfl
+
+/-- **Linear Expression Parser Soundness (`texprToLin?_sound`):**
+    Whenever `texprToLin? fuel e = some lin`, `e` evaluates under every integer valuation `val`
+    to `evalLinExpr val lin`. -/
+theorem texprToLin?_sound (fuel : Nat) (val : String -> Int) (e : TExpr) (lin : LinExpr)
+    (h : texprToLin? fuel e = some lin) :
+    evalTExprInt? val e = some (evalLinExpr val lin) := by
+  induction fuel generalizing e lin with
+  | zero => cases h
+  | succ fuel' ih =>
+    unfold texprToLin? at h
+    split at h
+    · rename_i n sp
+      simp only [Option.some.injEq] at h; subst h
+      simp [evalTExprInt?, evalLinExpr, LinExpr.ofInt, evalLinCoeffs]
+    · rename_i v ty sp
+      simp only [Option.some.injEq] at h; subst h
+      simp [evalTExprInt?, evalLinExpr, LinExpr.ofVar, evalLinCoeffs]
+    · rename_i arg ty sp
+      cases ha : texprToLin? fuel' arg with
+      | none => simp [ha] at h
+      | some la =>
+        simp only [ha, Option.some.injEq] at h; subst h
+        rw [evalTExprInt?, ih arg la ha]
+        simp [evalLinExpr_neg]
+    · rename_i l r ot rt sp
+      cases hl : texprToLin? fuel' l with
+      | none => simp [hl] at h
+      | some la =>
+        cases hr : texprToLin? fuel' r with
+        | none => simp [hl, hr] at h
+        | some rb =>
+          simp only [hl, hr, Option.some.injEq] at h; subst h
+          rw [evalTExprInt?, ih l la hl, ih r rb hr, evalLinExpr_add]
+    · rename_i l r ot rt sp
+      cases hl : texprToLin? fuel' l with
+      | none => simp [hl] at h
+      | some la =>
+        cases hr : texprToLin? fuel' r with
+        | none => simp [hl, hr] at h
+        | some rb =>
+          simp only [hl, hr, Option.some.injEq] at h; subst h
+          rw [evalTExprInt?, ih l la hl, ih r rb hr, evalLinExpr_sub]
+    · rename_i k sp1 r ot rt sp
+      cases hr : texprToLin? fuel' r with
+      | none => simp [hr] at h
+      | some rb =>
+        simp only [hr, Option.some.injEq] at h; subst h
+        rw [evalTExprInt?, evalTExprInt?, ih r rb hr, evalLinExpr_scale]
+    · rename_i l k sp1 ot rt sp _
+      cases hl : texprToLin? fuel' l with
+      | none => simp [hl] at h
+      | some la =>
+        simp only [hl, Option.some.injEq] at h; subst h
+        rw [evalTExprInt?, ih l la hl, evalTExprInt?, evalLinExpr_scale, Int.mul_comm]
+    · cases h
+
+/-- **Surface Boolean Guard Extraction Soundness (`extractCondsFromBool_sound`):**
+    Whenever a surface boolean guard `e` evaluates to `!negate` under valuation `val`, every
+    linear condition emitted by `extractCondsFromBool fuel negate e` holds under `val`. -/
+theorem extractCondsFromBool_sound (fuel : Nat) (val : String -> Int) (negate : Bool) (e : TExpr)
+    (hEval : evalTExprBool? val e = some (!negate)) :
+    ∀ c ∈ extractCondsFromBool fuel negate e, satisfiesLinCond val c := by
+  induction fuel generalizing negate e with
+  | zero => intro c hc; cases hc
+  | succ fuel' ih =>
+    unfold extractCondsFromBool
+    cases e with
+    | unary op arg ty sp =>
+      cases op with
+      | not =>
+        simp only [evalTExprBool?] at hEval
+        cases ha : evalTExprBool? val arg with
+        | none => simp [ha] at hEval
+        | some b =>
+          simp only [ha, Option.map_some, Option.some.injEq] at hEval
+          have hb : evalTExprBool? val arg = some (!(!negate)) := by
+            rw [ha]; congr 1; cases b <;> cases negate <;> simp_all
+          exact ih (!negate) arg hb
+      | neg => intro c hc; cases hc
+    | binary op l r ot rt sp =>
+      cases op with
+      | and =>
+        cases negate with
+        | true => intro c hc; cases hc
+        | false =>
+          simp only [Bool.not_false, ↓reduceIte]
+          simp only [evalTExprBool?, Bool.not_false] at hEval
+          cases hl : evalTExprBool? val l with
+          | none => simp [hl] at hEval
+          | some bl =>
+            cases hr : evalTExprBool? val r with
+            | none => simp [hl, hr] at hEval
+            | some br =>
+              simp only [hl, hr, Option.some.injEq, Bool.and_eq_true] at hEval
+              rcases hEval with ⟨rfl, rfl⟩
+              intro c hc
+              rcases List.mem_append.mp hc with hcL | hcR
+              · exact ih false l hl c hcL
+              · exact ih false r hr c hcR
+      | or =>
+        cases negate with
+        | false => intro c hc; cases hc
+        | true =>
+          simp only [↓reduceIte]
+          simp only [evalTExprBool?, Bool.not_true] at hEval
+          cases hl : evalTExprBool? val l with
+          | none => simp [hl] at hEval
+          | some bl =>
+            cases hr : evalTExprBool? val r with
+            | none => simp [hl, hr] at hEval
+            | some br =>
+              simp only [hl, hr, Option.some.injEq, Bool.or_eq_false_iff] at hEval
+              rcases hEval with ⟨rfl, rfl⟩
+              intro c hc
+              rcases List.mem_append.mp hc with hcL | hcR
+              · exact ih true l hl c hcL
+              · exact ih true r hr c hcR
+      | lt =>
+        dsimp only
+        cases hl : texprToLin? 32 l with
+        | none => dsimp only; intro c hc; cases hc
+        | some la =>
+          cases hr : texprToLin? 32 r with
+          | none => dsimp only; intro c hc; cases hc
+          | some rb =>
+            dsimp only
+            simp only [evalTExprBool?, texprToLin?_sound 32 val l la hl,
+              texprToLin?_sound 32 val r rb hr, Option.some.injEq] at hEval
+            have hOne : evalLinExpr val (LinExpr.ofInt 1) = 1 := by
+              simp [LinExpr.ofInt, evalLinExpr, evalLinCoeffs]
+            cases negate with
+            | false =>
+              simp only [Bool.not_false, decide_eq_true_eq] at hEval
+              simp only [Bool.not_false, ↓reduceIte, List.mem_singleton]
+              intro c hc; subst hc
+              simp only [satisfiesLinCond, evalLinExpr_add, evalLinExpr_sub, hOne]; omega
+            | true =>
+              simp only [Bool.not_true, decide_eq_false_iff_not] at hEval
+              simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.mem_singleton]
+              intro c hc; subst hc
+              simp only [satisfiesLinCond, evalLinExpr_sub]; omega
+      | le =>
+        dsimp only
+        cases hl : texprToLin? 32 l with
+        | none => dsimp only; intro c hc; cases hc
+        | some la =>
+          cases hr : texprToLin? 32 r with
+          | none => dsimp only; intro c hc; cases hc
+          | some rb =>
+            dsimp only
+            simp only [evalTExprBool?, texprToLin?_sound 32 val l la hl,
+              texprToLin?_sound 32 val r rb hr, Option.some.injEq] at hEval
+            have hOne : evalLinExpr val (LinExpr.ofInt 1) = 1 := by
+              simp [LinExpr.ofInt, evalLinExpr, evalLinCoeffs]
+            cases negate with
+            | false =>
+              simp only [Bool.not_false, decide_eq_true_eq] at hEval
+              simp only [Bool.not_false, ↓reduceIte, List.mem_singleton]
+              intro c hc; subst hc
+              simp only [satisfiesLinCond, evalLinExpr_sub]; omega
+            | true =>
+              simp only [Bool.not_true, decide_eq_false_iff_not] at hEval
+              simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.mem_singleton]
+              intro c hc; subst hc
+              simp only [satisfiesLinCond, evalLinExpr_add, evalLinExpr_sub, hOne]; omega
+      | gt =>
+        have hSwapped : evalTExprBool? val
+            (.binary .lt r l .int .bool (Span.point { offset := 0, line := 1, col := 1 })) =
+            some (!negate) := by
+          simp only [evalTExprBool?] at hEval ⊢
+          cases hl : evalTExprInt? val l <;> cases hr : evalTExprInt? val r <;>
+            simp [hl, hr] at hEval ⊢
+          exact hEval
+        exact ih negate _ hSwapped
+      | ge =>
+        have hSwapped : evalTExprBool? val
+            (.binary .le r l .int .bool (Span.point { offset := 0, line := 1, col := 1 })) =
+            some (!negate) := by
+          simp only [evalTExprBool?] at hEval ⊢
+          cases hl : evalTExprInt? val l <;> cases hr : evalTExprInt? val r <;>
+            simp [hl, hr] at hEval ⊢
+          exact hEval
+        exact ih negate _ hSwapped
+      | eq =>
+        dsimp only
+        cases hl : texprToLin? 32 l with
+        | none => dsimp only; intro c hc; cases hc
+        | some la =>
+          cases hr : texprToLin? 32 r with
+          | none => dsimp only; intro c hc; cases hc
+          | some rb =>
+            dsimp only
+            simp only [evalTExprBool?, texprToLin?_sound 32 val l la hl,
+              texprToLin?_sound 32 val r rb hr, Option.some.injEq] at hEval
+            cases negate with
+            | false =>
+              simp only [Bool.not_false, decide_eq_true_eq] at hEval
+              simp only [Bool.not_false, ↓reduceIte, List.mem_cons]
+              intro c hc
+              rcases hc with rfl | rfl | hNil
+              · simp only [satisfiesLinCond, evalLinExpr_sub]; omega
+              · simp only [satisfiesLinCond, evalLinExpr_neg, evalLinExpr_sub]; omega
+              · cases hNil
+            | true =>
+              simp only [Bool.not_true, decide_eq_false_iff_not] at hEval
+              simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.mem_singleton]
+              intro c hc; subst hc
+              simp only [satisfiesLinCond, evalLinExpr_sub]; omega
+      | neq =>
+        have hSwapped : evalTExprBool? val
+            (.binary .eq l r .int .bool (Span.point { offset := 0, line := 1, col := 1 })) =
+            some (!(!negate)) := by
+          simp only [evalTExprBool?] at hEval ⊢
+          cases hl : evalTExprInt? val l <;> cases hr : evalTExprInt? val r <;>
+            simp [hl, hr] at hEval ⊢
+          cases negate <;> simp_all
+        exact ih (!negate) _ hSwapped
+      | _ => intro c hc; cases hc
+    | _ => intro c hc; cases hc
+
+/-! ### Strict Shadowing Non-Leakage & Fail-Closed Call-Site Collection -/
+
+/-- No shadowed variable in `names` can ever remain in `dropSubterms names sub`. -/
+theorem dropSubterms_no_shadowed (names : List String) (sub : SubtermMap) (v : String)
+    (hShad : v ∈ names) :
+    lookupSubterm v (dropSubterms names sub) = none := by
+  induction sub with
+  | nil => rfl
+  | cons entry rest ih =>
+    rcases entry with ⟨k, root, strict⟩
+    unfold dropSubterms
+    simp only [List.filter_cons]
+    by_cases hk : names.contains k = true
+    · simp only [hk, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      exact ih
+    · have hNe : k ≠ v := fun heq => hk (heq ▸ List.contains_iff_mem.mpr hShad)
+      simp only [hk, Bool.not_false, ↓reduceIte, lookupSubterm, beq_false_of_ne hNe,
+        Bool.false_eq_true]
+      exact ih
+
+/-- Every alias surviving `dropAliases names als` has neither its LHS variable nor any RHS
+    variable in the shadowed set `names`. -/
+theorem dropAliases_no_shadowed (names : List String) (als : List (String × LinExpr)) :
+    ∀ p ∈ dropAliases names als,
+      p.1 ∉ names ∧ linExprMentionsAny names p.2 = false := by
+  intro p hp
+  unfold dropAliases at hp
+  have ⟨_, hPred⟩ := List.mem_filter.mp hp
+  rcases Bool.and_eq_true_iff.mp hPred with ⟨h1, h2⟩
+  refine ⟨(fun hMem => by rw [List.contains_iff_mem.mpr hMem] at h1; cases h1), ?_⟩
+  cases hm : linExprMentionsAny names p.2 with
+  | false => rfl
+  | true => simp [hm] at h2
+
+/-- No linear condition surviving `dropConds names conds` mentions any shadowed variable in `names`. -/
+theorem dropConds_no_shadowed (names : List String) (conds : List LinCond) :
+    ∀ c ∈ dropConds names conds, linCondMentionsAny names c = false := by
+  intro c hc
+  unfold dropConds at hc
+  have ⟨_, hPred⟩ := List.mem_filter.mp hc
+  cases hm : linCondMentionsAny names c with
+  | false => rfl
+  | true => simp [hm] at hPred
+
+theorem collectTotPatNames_fuel_zero_fails (p : TPat) :
+    ∃ err, collectTotPatNames 0 p = .error err :=
+  ⟨_, rfl⟩
+
+/-- **Fail-Closed Call-Site Collection:** exhausting recursion fuel in `collectCallSites` always
+    returns `.error` (NEVER silently returns `[]`, which would falsely accept non-terminating loops). -/
+theorem collectCallSites_fuel_zero_fails (file : String) (localNames : List String)
+    (subterms : SubtermMap) (conds : List LinCond) (aliases : List (String × LinExpr))
+    (shadowed : List String) (e : TExpr) :
+    ∃ err, collectCallSites 0 file localNames subterms conds aliases shadowed e = .error err :=
+  ⟨_, rfl⟩
 
 end Xylem.Core

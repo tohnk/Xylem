@@ -179,37 +179,37 @@ structure LexError where
   message : String
   deriving Repr, BEq
 
-private def isLowerStart (c : Char) : Bool :=
+def isLowerStart (c : Char) : Bool :=
   ('a' <= c && c <= 'z') || c == '_'
 
-private def isUpperStart (c : Char) : Bool :=
+def isUpperStart (c : Char) : Bool :=
   'A' <= c && c <= 'Z'
 
-private def isIdentCont (c : Char) : Bool :=
+def isIdentCont (c : Char) : Bool :=
   ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_'
 
-private def isDigit (c : Char) : Bool :=
+def isDigit (c : Char) : Bool :=
   '0' <= c && c <= '9'
 
-private def hexVal? (c : Char) : Option Nat :=
+def hexVal? (c : Char) : Option Nat :=
   if '0' <= c && c <= '9' then some (c.toNat - '0'.toNat)
   else if 'a' <= c && c <= 'f' then some (10 + c.toNat - 'a'.toNat)
   else if 'A' <= c && c <= 'F' then some (10 + c.toNat - 'A'.toNat)
   else none
 
-private def advancePos (p : Pos) (c : Char) : Pos :=
+def advancePos (p : Pos) (c : Char) : Pos :=
   let step := c.utf8Size
   if c == '\n' then
     { offset := p.offset + step, line := p.line + 1, col := 1 }
   else
     { offset := p.offset + step, line := p.line, col := p.col + 1 }
 
-private def skipLineComment : List Char -> Pos -> List Char × Pos
+def skipLineComment : List Char -> Pos -> List Char × Pos
   | [], p => ([], p)
   | '\n' :: cs, p => ('\n' :: cs, p)
   | c :: cs, p => skipLineComment cs (advancePos p c)
 
-private def skipBlockComment (depth : Nat) (startSpan : Span) :
+def skipBlockComment (depth : Nat) (startSpan : Span) :
     List Char -> Pos -> Except LexError (List Char × Pos)
   | [], p =>
     .error { span := { startPos := startSpan.startPos, endPos := p }, message := "unterminated block comment `{-`" }
@@ -223,7 +223,7 @@ private def skipBlockComment (depth : Nat) (startSpan : Span) :
   | c :: cs, p =>
     skipBlockComment depth startSpan cs (advancePos p c)
 
-private def takeIdent (cs : List Char) (p : Pos) (acc : List Char) :
+def takeIdent (cs : List Char) (p : Pos) (acc : List Char) :
     String × List Char × Pos :=
   match cs with
   | c :: rest =>
@@ -234,7 +234,7 @@ private def takeIdent (cs : List Char) (p : Pos) (acc : List Char) :
   | [] =>
     (String.ofList acc.reverse, [], p)
 
-private def takeDecDigitsChars (p0 : Pos) (saturateAt? : Option Nat) (cs : List Char) (p : Pos)
+def takeDecDigitsChars (p0 : Pos) (saturateAt? : Option Nat) (cs : List Char) (p : Pos)
     (val : Nat) (chars : List Char) :
     Except LexError (Nat × List Char × List Char × Pos) :=
   match cs with
@@ -265,7 +265,7 @@ private def takeDecDigitsChars (p0 : Pos) (saturateAt? : Option Nat) (cs : List 
       .ok (val, chars, cs, p)
   | [] => .ok (val, chars, [], p)
 
-private def takeHexDigits (p0 : Pos) (cs : List Char) (p : Pos) (val : Nat) (count : Nat) :
+def takeHexDigits (p0 : Pos) (cs : List Char) (p : Pos) (val : Nat) (count : Nat) :
     Except LexError (Nat × Nat × List Char × Pos) :=
   match cs with
   | c :: rest =>
@@ -289,7 +289,7 @@ private def takeHexDigits (p0 : Pos) (cs : List Char) (p : Pos) (val : Nat) (cou
         .ok (val, count, cs, p)
   | [] => .ok (val, count, [], p)
 
-private def buildFloat (intPart : Nat) (intDigitCount : Nat) (fracDigits : List Nat)
+def buildFloat (intPart : Nat) (intDigitCount : Nat) (fracDigits : List Nat)
     (expSign : Int) (expVal : Nat) : Float :=
   let (mantissa, fracLen) :=
     fracDigits.foldl (fun (m, k) d => (m * 10 + d, k + 1)) (intPart, 0)
@@ -307,7 +307,7 @@ private def buildFloat (intPart : Nat) (intDigitCount : Nat) (fracDigits : List 
     else
       Float.ofScientific mantissa true (-totalExp).toNat
 
-private def takeFracDigits (p0 : Pos) (cs : List Char) (p : Pos) (acc : List Nat) (chars : List Char) :
+def takeFracDigits (p0 : Pos) (cs : List Char) (p : Pos) (acc : List Nat) (chars : List Char) :
     Except LexError (List Nat × List Char × List Char × Pos) :=
   match cs with
   | c :: rest =>
@@ -327,7 +327,7 @@ private def takeFracDigits (p0 : Pos) (cs : List Char) (p : Pos) (acc : List Nat
       .ok (acc.reverse, chars, cs, p)
   | [] => .ok (acc.reverse, chars, [], p)
 
-private def parseFloatSuffix (p0 pEnd : Pos) (raw : String) (f : Float) (rest : List Char) :
+def parseFloatSuffix (p0 pEnd : Pos) (raw : String) (f : Float) (rest : List Char) :
     Except LexError (TokKind × List Char × Pos) :=
   match rest with
   | c :: r =>
@@ -352,7 +352,7 @@ private def parseFloatSuffix (p0 pEnd : Pos) (raw : String) (f : Float) (rest : 
     else
       .ok (.floatLit raw f, [], pEnd)
 
-private def parseIntSuffix (p0 pEnd : Pos) (val : Nat) (allowFloat32 : Bool) (rest : List Char) :
+def parseIntSuffix (p0 pEnd : Pos) (val : Nat) (allowFloat32 : Bool) (rest : List Char) :
     Except LexError (TokKind × List Char × Pos) :=
   match rest with
   | c :: r =>
@@ -382,7 +382,7 @@ private def parseIntSuffix (p0 pEnd : Pos) (val : Nat) (allowFloat32 : Bool) (re
       .ok (.intLit val, rest, pEnd)
   | [] => .ok (.intLit val, [], pEnd)
 
-private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
+def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
     Except LexError (TokKind × List Char × Pos) := do
   let (intVal, intChars, rest1, p2) <-
     takeDecDigitsChars p0 none rest0 p1 (firstChar.toNat - '0'.toNat) [firstChar]
@@ -434,7 +434,7 @@ private def parseNumber (firstChar : Char) (rest0 : List Char) (p0 p1 : Pos) :
   else
     parseIntSuffix p0 p3 intVal true rest2
 
-private def parseCharOrLifetime (cs : List Char) (p0 p1 : Pos) :
+def parseCharOrLifetime (cs : List Char) (p0 p1 : Pos) :
     Except LexError (TokKind × List Char × Pos) :=
   match cs with
   | '\\' :: esc :: '\'' :: rest =>
@@ -465,7 +465,7 @@ private def parseCharOrLifetime (cs : List Char) (p0 p1 : Pos) :
   | [] =>
     .error { span := { startPos := p0, endPos := p1 }, message := "unterminated character literal" }
 
-private def parseStringLit (p0 : Pos) : List Char -> Pos -> List Char ->
+def parseStringLit (p0 : Pos) : List Char -> Pos -> List Char ->
     Except LexError (String × List Char × Pos)
   | [], p, _ =>
     .error { span := { startPos := p0, endPos := p }, message := "unterminated string literal" }
@@ -490,7 +490,7 @@ private def parseStringLit (p0 : Pos) : List Char -> Pos -> List Char ->
   | c :: rest, p, acc =>
     parseStringLit p0 rest (advancePos p c) (c :: acc)
 
-private def keywordOrLower (s : String) : TokKind :=
+def keywordOrLower (s : String) : TokKind :=
   match s with
   | "core" => .kwCore
   | "format" => .kwFormat
@@ -521,13 +521,13 @@ private def keywordOrLower (s : String) : TokKind :=
   | "_" => .wildcard
   | _ => .lowerIdent s
 
-private def keywordOrUpper (s : String) : TokKind :=
+def keywordOrUpper (s : String) : TokKind :=
   match s with
   | "True" => .kwTrue
   | "False" => .kwFalse
   | _ => .upperIdent s
 
-private def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
+def lexLoop (fuel : Nat) (cs : List Char) (p : Pos) (acc : List Token) :
     Except LexError (List Token) :=
   match fuel with
   | 0 =>

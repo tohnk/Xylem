@@ -20,34 +20,34 @@ structure ParseError where
   message : String
   deriving Repr, BEq
 
-private structure PState where
+structure PState where
   tokens : Array Token
   pos : Nat
 
-private abbrev PResult (α : Type) := Except ParseError (α × PState)
+abbrev PResult (α : Type) := Except ParseError (α × PState)
 
-private def PState.peek (st : PState) : Token :=
+def PState.peek (st : PState) : Token :=
   if h : st.pos < st.tokens.size then
     st.tokens[st.pos]
   else
     let fallbackPos : Pos := { offset := 0, line := 1, col := 1 }
     Token.mk .eof (Span.point fallbackPos)
 
-private def PState.peekAt (st : PState) (delta : Nat) : Token :=
+def PState.peekAt (st : PState) (delta : Nat) : Token :=
   let idx := st.pos + delta
   if h : idx < st.tokens.size then
     st.tokens[idx]
   else
     st.peek
 
-private def expectTok (k : TokKind) (st : PState) : PResult Token :=
+def expectTok (k : TokKind) (st : PState) : PResult Token :=
   let tok := st.peek
   if tok.kind == k then
     .ok (tok, { st with pos := st.pos + 1 })
   else
     .error { span := tok.span, message := s!"expected {k.describe}, got {tok.kind.describe}" }
 
-private def skipSemis (fuel : Nat) (st : PState) : PState :=
+def skipSemis (fuel : Nat) (st : PState) : PState :=
   match fuel with
   | 0 => st
   | fuel' + 1 =>
@@ -56,13 +56,13 @@ private def skipSemis (fuel : Nat) (st : PState) : PState :=
     else
       st
 
-private def canStartTyAtom (k : TokKind) : Bool :=
+def canStartTyAtom (k : TokKind) : Bool :=
   match k with
   | .upperIdent _ | .lowerIdent _ | .kwLinear | .lParen | .amp => true
   | _ => false
 
 mutual
-  private def parseTyAtom (fuel : Nat) (st : PState) : PResult TyExpr :=
+  def parseTyAtom (fuel : Nat) (st : PState) : PResult TyExpr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -116,7 +116,7 @@ mutual
       | _ =>
         .error { span := tok.span, message := s!"expected type, got {tok.kind.describe}" }
 
-  private def parseTyTupleRest (fuel : Nat) (startSpan : Span) (acc : List TyExpr) (st : PState) :
+  def parseTyTupleRest (fuel : Nat) (startSpan : Span) (acc : List TyExpr) (st : PState) :
       PResult TyExpr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -132,7 +132,7 @@ mutual
           | .error e => .error e
           | .ok (rp, st2) => .ok (.tuple acc'.reverse (Span.merge startSpan rp.span), st2)
 
-  private def parseTyApp (fuel : Nat) (st : PState) : PResult TyExpr :=
+  def parseTyApp (fuel : Nat) (st : PState) : PResult TyExpr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -163,7 +163,7 @@ mutual
           parseTyConArgs fuel' name startSp [] [] st1
       | _ => parseTyAtom fuel' st
 
-  private def parseTyConArgs (fuel : Nat) (name : String) (startSp : Span)
+  def parseTyConArgs (fuel : Nat) (name : String) (startSp : Span)
       (ltsAcc : List String) (acc : List TyExpr) (st : PState) : PResult TyExpr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -181,7 +181,7 @@ mutual
           let endSp := match args.getLast? with | some a => a.span | none => startSp
           .ok (.con name ltsAcc.reverse args (Span.merge startSp endSp), st)
 
-  private def parseForallLts (fuel : Nat) (startSp : Span) (ltsAcc : List String) (st : PState) :
+  def parseForallLts (fuel : Nat) (startSp : Span) (ltsAcc : List String) (st : PState) :
       PResult TyExpr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -200,7 +200,7 @@ mutual
       | k =>
         .error { span := st.peek.span, message := s!"expected lifetime `'a` or `.` in `forall` type, got {k.describe}" }
 
-  private def parseTyExpr (fuel : Nat) (st : PState) : PResult TyExpr :=
+  def parseTyExpr (fuel : Nat) (st : PState) : PResult TyExpr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -220,13 +220,13 @@ mutual
             .ok (lhs, st1)
 end
 
-private def canStartPatAtom (k : TokKind) : Bool :=
+def canStartPatAtom (k : TokKind) : Bool :=
   match k with
   | .wildcard | .lowerIdent _ | .upperIdent _ | .kwTrue | .kwFalse
   | .intLit _ | .fixedIntLit _ _ | .charLit _ | .lParen => true
   | _ => false
 
-private def checkFixedIntExpr (n : Nat) (w : IntWidth) (sp : Span) : Except ParseError Expr :=
+def checkFixedIntExpr (n : Nat) (w : IntWidth) (sp : Span) : Except ParseError Expr :=
   match w with
   | .i64 =>
     if Int.ofNat n <= i64Max then .ok (.intLit (Int.ofNat n) sp)
@@ -244,7 +244,7 @@ private def checkFixedIntExpr (n : Nat) (w : IntWidth) (sp : Span) : Except Pars
     if n <= 255 then .ok (.byteLit n sp)
     else .error { span := sp, message := s!"Byte literal `{n}u8` exceeds unsigned 8-bit range (0..255)" }
 
-private def checkFixedIntPat (n : Nat) (w : IntWidth) (sp : Span) : Except ParseError Pat :=
+def checkFixedIntPat (n : Nat) (w : IntWidth) (sp : Span) : Except ParseError Pat :=
   match w with
   | .i64 =>
     if Int.ofNat n <= i64Max then .ok (.intLit (Int.ofNat n) sp)
@@ -263,7 +263,7 @@ private def checkFixedIntPat (n : Nat) (w : IntWidth) (sp : Span) : Except Parse
     else .error { span := sp, message := s!"Byte pattern `{n}u8` exceeds unsigned 8-bit range (0..255)" }
 
 mutual
-  private def parsePatAtom (fuel : Nat) (st : PState) : PResult Pat :=
+  def parsePatAtom (fuel : Nat) (st : PState) : PResult Pat :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -339,7 +339,7 @@ mutual
       | _ =>
         .error { span := tok.span, message := s!"expected pattern, got {tok.kind.describe}" }
 
-  private def parsePatTupleRest (fuel : Nat) (startSpan : Span) (acc : List Pat) (st : PState) :
+  def parsePatTupleRest (fuel : Nat) (startSpan : Span) (acc : List Pat) (st : PState) :
       PResult Pat :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -355,7 +355,7 @@ mutual
           | .error e => .error e
           | .ok (rp, st2) => .ok (.tuple acc'.reverse (Span.merge startSpan rp.span), st2)
 
-  private def parseRecordPat (fuel : Nat) (typeName : String) (startSpan : Span) (st : PState)
+  def parseRecordPat (fuel : Nat) (typeName : String) (startSpan : Span) (st : PState)
       (acc : List (String × Pat)) : PResult Pat :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -393,7 +393,7 @@ mutual
         | _ =>
           .error { span := st.peek.span, message := s!"expected record field name or `..`, got {st.peek.kind.describe}" }
 
-  private def parsePat (fuel : Nat) (st : PState) : PResult Pat :=
+  def parsePat (fuel : Nat) (st : PState) : PResult Pat :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -419,7 +419,7 @@ mutual
           parseCtorPatArgs fuel' name startSp [] st1
       | _ => parsePatAtom fuel' st
 
-  private def parseCtorPatArgs (fuel : Nat) (name : String) (startSp : Span)
+  def parseCtorPatArgs (fuel : Nat) (name : String) (startSp : Span)
       (acc : List Pat) (st : PState) : PResult Pat :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -434,13 +434,13 @@ mutual
         .ok (.ctor name args (Span.merge startSp endSp), st)
 end
 
-private def canStartAtom (k : TokKind) : Bool :=
+def canStartAtom (k : TokKind) : Bool :=
   match k with
   | .intLit _ | .fixedIntLit _ _ | .floatLit _ _ | .float32Lit _ _ | .charLit _ | .stringLit _ | .kwTrue | .kwFalse
   | .lowerIdent _ | .upperIdent _ | .hole _ | .lParen | .lBrace | .lBracket | .amp | .kwCopy => true
   | _ => false
 
-private def binOpInfo? : TokKind -> Option (Nat × Bool × Bool × BinOp)
+def binOpInfo? : TokKind -> Option (Nat × Bool × Bool × BinOp)
   | .pipePipe => some (1, true, false, .or)
   | .ampAmp => some (2, true, false, .and)
   | .eqEq => some (3, false, true, .eq)
@@ -457,7 +457,7 @@ private def binOpInfo? : TokKind -> Option (Nat × Bool × Bool × BinOp)
   | .percent => some (6, false, false, .mod)
   | _ => none
 
-private def desugarPipe (lhs rhs : Expr) (span : Span) : Expr :=
+def desugarPipe (lhs rhs : Expr) (span : Span) : Expr :=
   let rec collectApp (e : Expr) (acc : List Expr) : Expr × List Expr :=
     match e with
     | .app f a _ => collectApp f (a :: acc)
@@ -472,7 +472,7 @@ private def desugarPipe (lhs rhs : Expr) (span : Span) : Expr :=
 
 /-- Scan the current `let` item at nesting depth 0 to check whether it has a `pat = rhs`
     separator before the item ends (`;`, `}`, `in`, or EOF). -/
-private def hasTopLevelEqInLetItem (st : PState) : Bool :=
+def hasTopLevelEqInLetItem (st : PState) : Bool :=
   let rec go (fuel : Nat) (pos : Nat) (depth : Nat) : Bool :=
     match fuel with
     | 0 => false
@@ -491,7 +491,7 @@ private def hasTopLevelEqInLetItem (st : PState) : Bool :=
   go (st.tokens.size - st.pos + 1) st.pos 0
 
 /-- Scan the current `let` item RHS at nesting depth 0 to check whether `!var` threading appears. -/
-private def hasTopLevelBangInLetItem (st : PState) : Bool :=
+def hasTopLevelBangInLetItem (st : PState) : Bool :=
   let rec go (fuel : Nat) (pos : Nat) (depth : Nat) : Bool :=
     match fuel with
     | 0 => false
@@ -509,7 +509,7 @@ private def hasTopLevelBangInLetItem (st : PState) : Bool :=
         | _ => go fuel' (pos + 1) depth
   go (st.tokens.size - st.pos + 1) st.pos 0
 
-private def parseBangVar (st : PState) : PResult (String × Span) :=
+def parseBangVar (st : PState) : PResult (String × Span) :=
   let bangTok := st.peek
   let st1 := { st with pos := st.pos + 1 }
   match st1.peek.kind with
@@ -522,14 +522,14 @@ private def parseBangVar (st : PState) : PResult (String × Span) :=
   | other =>
     .error { span := st1.peek.span, message := s!"expected lowercase variable name after `!`, got {other.describe}" }
 
-private def addThreadedVar (toks : List (String × Span)) (tv : String × Span) :
+def addThreadedVar (toks : List (String × Span)) (tv : String × Span) :
     Except ParseError (List (String × Span)) :=
   if toks.any (fun (n, _) => n == tv.1) then
     .error { span := tv.2, message := s!"duplicate threaded variable `!{tv.1}` in the same call" }
   else
     .ok (toks ++ [tv])
 
-private def buildThreadedPat (pat? : Option Pat) (toks : List (String × Span)) (rhsSpan : Span) :
+def buildThreadedPat (pat? : Option Pat) (toks : List (String × Span)) (rhsSpan : Span) :
     Except ParseError Pat :=
   let tokPats := toks.map fun (n, sp) => Pat.var n sp
   match pat?, tokPats with
@@ -543,7 +543,7 @@ private def buildThreadedPat (pat? : Option Pat) (toks : List (String × Span)) 
   | some p, tp :: tps =>
     .ok (.tuple ((tp :: tps) ++ [p]) (Span.merge tp.span p.span))
 
-private def parseFieldPath (fuel : Nat) (st : PState) (acc : List String) : PResult (List String) :=
+def parseFieldPath (fuel : Nat) (st : PState) (acc : List String) : PResult (List String) :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>
@@ -558,7 +558,7 @@ private def parseFieldPath (fuel : Nat) (st : PState) (acc : List String) : PRes
       .error { span := st.peek.span, message := s!"expected field name in record update path, got {st.peek.kind.describe}" }
 
 mutual
-  private def parseExpr (fuel : Nat) (st : PState) : PResult Expr :=
+  def parseExpr (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -568,7 +568,7 @@ mutual
       | .backslash => parseLambda fuel' st
       | _ => parseBinExpr fuel' 1 st
 
-  private def parseLambda (fuel : Nat) (st : PState) : PResult Expr :=
+  def parseLambda (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -585,7 +585,7 @@ mutual
           | .ok (body, st3) =>
             .ok (.lambda params body (Span.merge bsTok.span body.span), st3)
 
-  private def parseLambdaParams (fuel : Nat) (st : PState) (acc : List Pat) : PResult (List Pat) :=
+  def parseLambdaParams (fuel : Nat) (st : PState) (acc : List Pat) : PResult (List Pat) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -596,7 +596,7 @@ mutual
         | .error e => .error e
         | .ok (p, st1) => parseLambdaParams fuel' st1 (p :: acc)
 
-  private def parseLet (fuel : Nat) (st : PState) : PResult Expr :=
+  def parseLet (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -619,7 +619,7 @@ mutual
               | .ok (body, st5) =>
                 .ok (.letIn binds body (Span.merge letTok.span body.span), st5)
 
-  private def parseLetBinds (fuel : Nat) (st : PState) (acc : List LetBind) : PResult (List LetBind) :=
+  def parseLetBinds (fuel : Nat) (st : PState) (acc : List LetBind) : PResult (List LetBind) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -721,7 +721,7 @@ mutual
             let bind : LetBind := { pat := fullPat, rhs := rhs, span := rhs.span }
             parseLetBinds fuel' st2 (bind :: acc)
 
-  private def parseLetRhs (fuel : Nat) (st : PState) : PResult (Expr × List (String × Span)) :=
+  def parseLetRhs (fuel : Nat) (st : PState) : PResult (Expr × List (String × Span)) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -747,7 +747,7 @@ mutual
           | .ok ((appExpr, toks), st2) =>
             parseThreadedPipeLoop fuel' appExpr toks st2
 
-  private def parseThreadedAppLoop (fuel : Nat) (fn : Expr) (toks : List (String × Span))
+  def parseThreadedAppLoop (fuel : Nat) (fn : Expr) (toks : List (String × Span))
       (st : PState) : PResult (Expr × List (String × Span)) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -769,7 +769,7 @@ mutual
       else
         .ok ((fn, toks), st)
 
-  private def parseThreadedPipeLoop (fuel : Nat) (lhs : Expr) (toks : List (String × Span))
+  def parseThreadedPipeLoop (fuel : Nat) (lhs : Expr) (toks : List (String × Span))
       (st : PState) : PResult (Expr × List (String × Span)) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -795,7 +795,7 @@ mutual
         | .ok (e, st') => .ok ((e, []), st')
         | .error e => .error e
 
-  private def parseCase (fuel : Nat) (st : PState) : PResult Expr :=
+  def parseCase (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -833,7 +833,7 @@ mutual
                   let endSpan := match arms.getLast? with | some a => a.span | none => scrut.span
                   .ok (.caseOf scrut arms (Span.merge caseTok.span endSpan), st5)
 
-  private def parseCaseArms (fuel : Nat) (st : PState) (acc : List CaseArm) : PResult (List CaseArm) :=
+  def parseCaseArms (fuel : Nat) (st : PState) (acc : List CaseArm) : PResult (List CaseArm) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -863,7 +863,7 @@ mutual
           else
             .error { span := st2.peek.span, message := s!"expected `->` or `|` guard in `case` arm, got {st2.peek.kind.describe}" }
 
-  private def parseGuardBlock (fuel : Nat) (st : PState) (acc : List GuardBranch) :
+  def parseGuardBlock (fuel : Nat) (st : PState) (acc : List GuardBranch) :
       PResult (List GuardBranch) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -897,7 +897,7 @@ mutual
                 let br : GuardBranch := { cond := some cond, body := body, span := Span.merge pipeTok.span body.span }
                 parseGuardBlock fuel' st5 (br :: acc)
 
-  private def parseBinExpr (fuel : Nat) (minPrec : Nat) (st : PState) : PResult Expr :=
+  def parseBinExpr (fuel : Nat) (minPrec : Nat) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -906,7 +906,7 @@ mutual
       | .ok (lhs, st1) =>
         parseBinLoop fuel' minPrec false lhs st1
 
-  private def parseBinLoop (fuel : Nat) (minPrec : Nat) (sawNonAssocAtMin : Bool)
+  def parseBinLoop (fuel : Nat) (minPrec : Nat) (sawNonAssocAtMin : Bool)
       (lhs : Expr) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -943,7 +943,7 @@ mutual
             else
               parseBinLoop fuel' minPrec sawNonAssocAtMin nextExpr st2
 
-  private def parseUnary (fuel : Nat) (st : PState) : PResult Expr :=
+  def parseUnary (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -977,7 +977,7 @@ mutual
           | .ok (arg, st2) => .ok (.unary .neg arg (Span.merge tok.span arg.span), st2)
       | _ => parseApp fuel' st
 
-  private def parseApp (fuel : Nat) (st : PState) : PResult Expr :=
+  def parseApp (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -995,7 +995,7 @@ mutual
         | .error e => .error e
         | .ok (fn, st1) => parseAppLoop fuel' fn st1
 
-  private def parseAppLoop (fuel : Nat) (fn : Expr) (st : PState) : PResult Expr :=
+  def parseAppLoop (fuel : Nat) (fn : Expr) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -1009,7 +1009,7 @@ mutual
       else
         .ok (fn, st)
 
-  private def parsePostfix (fuel : Nat) (st : PState) : PResult Expr :=
+  def parsePostfix (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -1032,7 +1032,7 @@ mutual
         | .error e => .error e
         | .ok (base, st1) => parsePostfixLoop fuel' base st1
 
-  private def parsePostfixLoop (fuel : Nat) (e : Expr) (st : PState) : PResult Expr :=
+  def parsePostfixLoop (fuel : Nat) (e : Expr) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -1048,7 +1048,7 @@ mutual
       else
         .ok (e, st)
 
-  private def parseRecordFields (fuel : Nat) (typeName : String) (startSpan : Span)
+  def parseRecordFields (fuel : Nat) (typeName : String) (startSpan : Span)
       (st : PState) (acc : List (String × Expr)) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -1080,7 +1080,7 @@ mutual
         | _ =>
           .error { span := st.peek.span, message := s!"expected record field name, got {st.peek.kind.describe}" }
 
-  private def parseRecordUpdates (fuel : Nat) (base : Expr) (startSpan : Span) (st : PState)
+  def parseRecordUpdates (fuel : Nat) (base : Expr) (startSpan : Span) (st : PState)
       (acc : List (List String × Expr)) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -1107,7 +1107,7 @@ mutual
                 | .ok (rb, st4) =>
                   .ok (.recordUpdate base acc'.reverse (Span.merge startSpan rb.span), st4)
 
-  private def parseTupleExprRest (fuel : Nat) (startSpan : Span) (acc : List Expr) (st : PState) :
+  def parseTupleExprRest (fuel : Nat) (startSpan : Span) (acc : List Expr) (st : PState) :
       PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -1123,7 +1123,7 @@ mutual
           | .error err => .error err
           | .ok (rp, st2) => .ok (.tuple acc'.reverse (Span.merge startSpan rp.span), st2)
 
-  private def parseArrayElems (fuel : Nat) (startSpan : Span) (acc : List Expr) (st : PState) :
+  def parseArrayElems (fuel : Nat) (startSpan : Span) (acc : List Expr) (st : PState) :
       PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -1143,7 +1143,7 @@ mutual
             | .error err => .error err
             | .ok (rb, st2) => .ok (.arrayLit acc'.reverse (Span.merge startSpan rb.span), st2)
 
-  private def parseAtom (fuel : Nat) (st : PState) : PResult Expr :=
+  def parseAtom (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -1226,7 +1226,7 @@ mutual
         .error { span := tok.span, message := s!"expected expression, got {tok.kind.describe}" }
 end
 
-private def parseModuleName (fuel : Nat) (st : PState) (acc : List String) : PResult String :=
+def parseModuleName (fuel : Nat) (st : PState) (acc : List String) : PResult String :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>
@@ -1240,7 +1240,7 @@ private def parseModuleName (fuel : Nat) (st : PState) (acc : List String) : PRe
     | _ =>
       .error { span := st.peek.span, message := s!"expected module name segment, got {st.peek.kind.describe}" }
 
-private def parseExportList (fuel : Nat) (st : PState) (acc : List ExportItem) : PResult (List ExportItem) :=
+def parseExportList (fuel : Nat) (st : PState) (acc : List ExportItem) : PResult (List ExportItem) :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>
@@ -1279,7 +1279,7 @@ private def parseExportList (fuel : Nat) (st : PState) (acc : List ExportItem) :
           | .error e => .error e
           | .ok (_, st2) => .ok ((item :: acc).reverse, st2)
 
-private def parseImports (fuel : Nat) (st : PState) (acc : List ImportDecl) : PResult (List ImportDecl) :=
+def parseImports (fuel : Nat) (st : PState) (acc : List ImportDecl) : PResult (List ImportDecl) :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>
@@ -1333,7 +1333,7 @@ private def parseDeclTypeParams (fuel : Nat) (st : PState)
     | .lowerIdent tv => parseDeclTypeParams fuel' { st with pos := st.pos + 1 } ltsAcc (tv :: tvsAcc)
     | _ => .ok ((ltsAcc.reverse, tvsAcc.reverse), st)
 
-private def parseDerivingItems (fuel : Nat) (st : PState) (acc : List DerivingItem) :
+def parseDerivingItems (fuel : Nat) (st : PState) (acc : List DerivingItem) :
     PResult (List DerivingItem) :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -1529,7 +1529,7 @@ private def parseRecordAfterKw (fuel : Nat) (isLinear : Bool) (startSpan : Span)
   | _ =>
     .error { span := st.peek.span, message := s!"expected record type name after `record`, got {st.peek.kind.describe}" }
 
-private def findMatchingRParen (fuel : Nat) (st : PState) (delta depth : Nat) : Option Nat :=
+def findMatchingRParen (fuel : Nat) (st : PState) (delta depth : Nat) : Option Nat :=
   match fuel with
   | 0 => none
   | fuel' + 1 =>
@@ -1542,15 +1542,15 @@ private def findMatchingRParen (fuel : Nat) (st : PState) (delta depth : Nat) : 
       else findMatchingRParen fuel' st (delta + 1) (depth - 1)
     | _ => findMatchingRParen fuel' st (delta + 1) depth
 
-private structure ParsedConstraints where
+structure ParsedConstraints where
   eqs : List String := []
   ords : List String := []
   hashes : List String := []
 
-private def isBuiltinConstraintName (cname : String) : Bool :=
+def isBuiltinConstraintName (cname : String) : Bool :=
   cname == "Eq" || cname == "Ord" || cname == "Hash"
 
-private def addParsedConstraint (sp : Span) (cname tv : String) (acc : ParsedConstraints) :
+def addParsedConstraint (sp : Span) (cname tv : String) (acc : ParsedConstraints) :
     Except ParseError ParsedConstraints :=
   match cname with
   | "Eq" =>
@@ -1565,7 +1565,7 @@ private def addParsedConstraint (sp : Span) (cname tv : String) (acc : ParsedCon
   | other =>
     .error { span := sp, message := s!"unknown type constraint `{other}` (Xylem has no user-defined type classes; only built-in `Eq`, `Ord`, and `Hash` are supported)" }
 
-private def parseParenConstraints (fuel : Nat) (st : PState) (acc : ParsedConstraints) :
+def parseParenConstraints (fuel : Nat) (st : PState) (acc : ParsedConstraints) :
     PResult ParsedConstraints :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
@@ -1603,7 +1603,7 @@ private def parseParenConstraints (fuel : Nat) (st : PState) (acc : ParsedConstr
     | _ =>
       .error { span := tok.span, message := s!"expected `Eq`, `Ord`, or `Hash` constraint, got {tok.kind.describe}" }
 
-private def parseSigConstraints (fuel : Nat) (st : PState) : PResult ParsedConstraints :=
+def parseSigConstraints (fuel : Nat) (st : PState) : PResult ParsedConstraints :=
   let tok := st.peek
   match tok.kind with
   | .upperIdent cname =>
@@ -1634,7 +1634,7 @@ private def parseSigConstraints (fuel : Nat) (st : PState) : PResult ParsedConst
     | none => .ok ({}, st)
   | _ => .ok ({}, st)
 
-private def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
+def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
   let tok := st.peek
   match tok.kind with
   | .kwLinear =>
@@ -1706,7 +1706,7 @@ private def parseDecl (fuel : Nat) (st : PState) : PResult Decl :=
   | _ =>
     .error { span := tok.span, message := s!"expected top-level declaration, got {tok.kind.describe}" }
 
-private def parseDecls (fuel : Nat) (st : PState) (acc : List Decl) : PResult (List Decl) :=
+def parseDecls (fuel : Nat) (st : PState) (acc : List Decl) : PResult (List Decl) :=
   match fuel with
   | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
   | fuel' + 1 =>

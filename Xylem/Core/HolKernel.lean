@@ -321,6 +321,9 @@ structure HolAdtDef where
   name : String
   typeParams : List String
   ctors : List HolCtorDef
+  /-- Field names in constructor declaration order when this ADT originated from a Xylem `record`
+      (empty for sum-type ADTs). Enables `.hol` dot-projection `r.field`. -/
+  recordFields : List String := []
   deriving Repr, BEq
 
 structure HolFnDef where
@@ -2052,6 +2055,25 @@ def collectMulTerms (fuel : Nat) (t : HolTerm) : List (HolTerm × HolTerm × Hol
       collectMulTerms fuel' c ++ collectMulTerms fuel' t1 ++ collectMulTerms fuel' t2
     | _ => []
 
+/-- Collect Euclidean division/modulo terms `a / b` and `a % b` so interval bounds on `a` and `b`
+    soundly bound `a / b` and `a % b` whenever `b ≥ 1`. -/
+def collectDivModTerms (fuel : Nat) (t : HolTerm) : List (HolTerm × Bool × HolTerm × HolTerm) :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match t with
+    | .ediv a b =>
+      (t, false, a, b) :: collectDivModTerms fuel' a ++ collectDivModTerms fuel' b
+    | .emod a b =>
+      (t, true, a, b) :: collectDivModTerms fuel' a ++ collectDivModTerms fuel' b
+    | .app f a | .eq f a | .and f a | .or f a | .imp f a
+    | .add f a | .sub f a | .mul f a | .lt f a | .le f a =>
+      collectDivModTerms fuel' f ++ collectDivModTerms fuel' a
+    | .not a | .neg a => collectDivModTerms fuel' a
+    | .ite c t1 t2 =>
+      collectDivModTerms fuel' c ++ collectDivModTerms fuel' t1 ++ collectDivModTerms fuel' t2
+    | _ => []
+
 structure ArithFacts where
   leZeros : List HolLin
   neqZeros : List HolLin
@@ -2137,6 +2159,21 @@ def getHolLinBounds (les : List HolLin) (key : String) : Option Int × Option In
         (lo', hi?)
       else (lo?, hi?)
     | _ => (lo?, hi?)) (none, none)
+
+/-- Derive constant lower/upper bounds on a constant or single-variable linear expression `l`
+    from the accumulated linear inequality system `les`. -/
+def getLinBounds (les : List HolLin) (l : HolLin) : Option Int × Option Int :=
+  match l.terms with
+  | [] => (some l.const, some l.const)
+  | [(k, c)] =>
+    if c == 0 then (some l.const, some l.const)
+    else
+      let (lo?, hi?) := getHolLinBounds les k
+      if c > 0 then
+        (lo?.map (fun lo => c * lo + l.const), hi?.map (fun hi => c * hi + l.const))
+      else
+        (hi?.map (fun hi => c * hi + l.const), lo?.map (fun lo => c * lo + l.const))
+  | _ => (none, none)
 
 /-- One step of sound Fourier–Motzkin elimination on variable `v` over `les` (bounded output cap). -/
 def fmElimVar (v : String) (les : List HolLin) : List HolLin :=
@@ -2245,9 +2282,55 @@ def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFac
                   else acc
                 | _, _ => acc
               | _, _, _ => acc) les1
-            let allVars := lesWithMul.foldl (fun acc e =>
+            let divModTerms := (facts.posAtoms ++ facts.negAtoms).foldl (fun acc t => acc ++ collectDivModTerms 64 t) []
+            let lesWithDivMod := divModTerms.foldl (fun acc (dt, isMod, a, b) =>
+              match termToHolLinChecked 64 a, termToHolLinChecked 64 b, holTermKeyChecked 1024 dt with
+              | .ok la, .ok lb, .ok k =>
+                let (loA?, hiA?) := getLinBounds acc la
+                let (loB?, hiB?) := getLinBounds acc lb
+                match loB? with
+                | some loB =>
+                  if loB >= 1 then
+                    if isMod then
+                      let acc1 := { const := 0, terms := [(k, -1)] } ::
+                        holLinAdd { const := 1, terms := [(k, 1)] } (holLinNeg lb) :: acc
+                      match hiB? with
+                      | some hiB => { const := -(hiB - 1), terms := [(k, 1)] } :: acc1
+                      | none => acc1
+                    else
+                      let acc1 :=
+                        match loA? with
+                        | some loA =>
+                          if loA >= 0 then
+                            { const := 0, terms := [(k, -1)] } ::
+                            holLinAdd { const := 0, terms := [(k, 1)] } (holLinNeg la) :: acc
+                          else acc
+                        | none => acc
+                      let acc2 :=
+                        match loA?, hiB? with
+                        | some loA, some hiB =>
+                          if loB == hiB then
+                            { const := Int.ediv loA loB, terms := [(k, -1)] } :: acc1
+                          else acc1
+                        | _, _ => acc1
+                      match hiA?, hiB? with
+                      | some hiA, some hiB =>
+                        if loB == hiB then
+                          { const := -(Int.ediv hiA loB), terms := [(k, 1)] } :: acc2
+                        else if hiA >= 0 then
+                          { const := -(Int.ediv hiA loB), terms := [(k, 1)] } :: acc2
+                        else acc2
+                      | some hiA, none =>
+                        if hiA >= 0 then
+                          { const := -(Int.ediv hiA loB), terms := [(k, 1)] } :: acc2
+                        else acc2
+                      | none, _ => acc2
+                  else acc
+                | none => acc
+              | _, _, _ => acc) lesWithMul
+            let allVars := lesWithDivMod.foldl (fun acc e =>
               e.terms.foldl (fun a (k, _) => if a.contains k then a else k :: a) acc) []
-            fmLoop facts.neqZeros allVars lesWithMul
+            fmLoop facts.neqZeros allVars lesWithDivMod
     | cur :: rest =>
       match branchFuel with
       | 0 => false
@@ -3310,6 +3393,11 @@ def reduceDecidableIteWithProof (fuel : Nat) (curHyps : List HolTerm) (t : HolTe
     | .le l r => redBin l r HolTerm.le
     | .not a => redUn a HolTerm.not
     | .neg a => redUn a HolTerm.neg
+    | .matchCtor s adt arms ty => do
+      let (s', thS) <- reduceDecidableIteWithProof fuel' curHyps s
+      let t1 := HolTerm.matchCtor s' adt arms ty
+      let th1 <- Thm.rewriteTerm thS t t1
+      return (t1, th1)
     | .ctorApp adt cn cargs ty => do
       let th0 <- Thm.refl t
       let (finT, finTh, _) <-

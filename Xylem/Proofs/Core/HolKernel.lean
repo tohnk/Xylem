@@ -2493,6 +2493,18 @@ structure HolArithModel where
     termToHolLinChecked 64 b = .ok lb -> lb = { const := 0, terms := [(kb, 1)] } ->
     holTermKeyChecked 1024 (.mul a b) = .ok k ->
     valInt k = valInt ka * valInt kb
+  ediv_coherent : ∀ {a b la lb k},
+    termToHolLinChecked 64 a = .ok la ->
+    termToHolLinChecked 64 b = .ok lb ->
+    holTermKeyChecked 1024 (.ediv a b) = .ok k ->
+    evalHolLin valInt lb ≠ 0 ->
+    valInt k = evalHolLin valInt la / evalHolLin valInt lb
+  emod_coherent : ∀ {a b la lb k},
+    termToHolLinChecked 64 a = .ok la ->
+    termToHolLinChecked 64 b = .ok lb ->
+    holTermKeyChecked 1024 (.emod a b) = .ok k ->
+    evalHolLin valInt lb ≠ 0 ->
+    valInt k = evalHolLin valInt la % evalHolLin valInt lb
   floatLit_finite : ∀ {raw fv}, !(fv.isNaN || fv.isInf) = true -> holds (.isFinite (.floatLit raw fv))
   floatFromInt_finite : ∀ {iArg la},
     termToHolLinChecked 64 iArg = .ok la ->
@@ -2793,6 +2805,162 @@ private theorem argProvablyInI64_sound (M : HolArithModel) (les : List HolLin) (
                     omega
             · cases hOk
 
+private theorem collectDivModTerms_spec (fuel : Nat) (t : HolTerm) :
+    ∀ item ∈ collectDivModTerms fuel t,
+      (item.2.1 = false ∧ item.1 = .ediv item.2.2.1 item.2.2.2) ∨
+      (item.2.1 = true ∧ item.1 = .emod item.2.2.1 item.2.2.2) := by
+  induction fuel generalizing t with
+  | zero => intro item h; cases h
+  | succ fuel' ih =>
+    intro item h
+    unfold collectDivModTerms at h
+    cases t with
+    | ediv a b =>
+      simp only [List.mem_cons, List.mem_append] at h
+      rcases h with (rfl | h1) | h2
+      · exact Or.inl ⟨rfl, rfl⟩
+      · exact ih a item h1
+      · exact ih b item h2
+    | emod a b =>
+      simp only [List.mem_cons, List.mem_append] at h
+      rcases h with (rfl | h1) | h2
+      · exact Or.inr ⟨rfl, rfl⟩
+      · exact ih a item h1
+      · exact ih b item h2
+    | app f a | eq f a | and f a | or f a | imp f a
+    | add f a | sub f a | mul f a | lt f a | le f a =>
+      simp only [List.mem_append] at h
+      rcases h with h1 | h2
+      · exact ih f item h1
+      · exact ih a item h2
+    | not a | neg a => exact ih a item h
+    | ite c t1 t2 =>
+      simp only [List.mem_append] at h
+      rcases h with (h1 | h2) | h3
+      · exact ih c item h1
+      · exact ih t1 item h2
+      · exact ih t2 item h3
+    | _ => cases h
+
+private theorem getLinBounds_sound (val : String -> Int) (les : List HolLin) (l : HolLin)
+    (hLes : ∀ e ∈ les, evalHolLin val e ≤ 0) :
+    (∀ lo, (getLinBounds les l).1 = some lo -> lo ≤ evalHolLin val l) ∧
+    (∀ hi, (getLinBounds les l).2 = some hi -> evalHolLin val l ≤ hi) := by
+  unfold getLinBounds evalHolLin
+  cases hT : l.terms with
+  | nil =>
+    simp only [evalLinTerms, Int.add_zero]
+    exact ⟨fun lo h => by injection h with h; omega, fun hi h => by injection h with h; omega⟩
+  | cons p rest =>
+    cases rest with
+    | nil =>
+      rcases p with ⟨k, c⟩
+      simp only [evalLinTerms, Int.add_zero]
+      by_cases hC0 : c = 0
+      · subst hC0; simp only [beq_self_eq_true, ↓reduceIte, Int.zero_mul, Int.add_zero]
+        exact ⟨fun lo h => by injection h with h; omega, fun hi h => by injection h with h; omega⟩
+      · have hC0b : (c == 0) = false := by cases h : (c == 0) with | false => rfl | true => exact absurd (eq_of_beq h) hC0
+        simp only [hC0b, Bool.false_eq_true, ↓reduceIte]
+        have ⟨hLoK, hHiK⟩ := getHolLinBounds_sound val les k hLes
+        cases hB : getHolLinBounds les k with
+        | mk lo? hi? =>
+          rw [hB] at hLoK hHiK
+          by_cases hPos : c > 0
+          · simp only [hPos, ↓reduceIte]
+            constructor
+            · intro lo hEq
+              cases lo? with
+              | none => cases hEq
+              | some lo0 =>
+                simp only [Option.map_some, Option.some.injEq] at hEq
+                have hLe := hLoK lo0 rfl
+                have hMul := Int.mul_le_mul_of_nonneg_left hLe (show (0 : Int) ≤ c by omega)
+                omega
+            · intro hi hEq
+              cases hi? with
+              | none => cases hEq
+              | some hi0 =>
+                simp only [Option.map_some, Option.some.injEq] at hEq
+                have hLe := hHiK hi0 rfl
+                have hMul := Int.mul_le_mul_of_nonneg_left hLe (show (0 : Int) ≤ c by omega)
+                omega
+          · simp only [hPos, ↓reduceIte]
+            have hNeg : c < 0 := by omega
+            constructor
+            · intro lo hEq
+              cases hi? with
+              | none => cases hEq
+              | some hi0 =>
+                simp only [Option.map_some, Option.some.injEq] at hEq
+                have hLe := hHiK hi0 rfl
+                have hMul := Int.mul_le_mul_of_nonneg_left hLe (show (0 : Int) ≤ -c by omega)
+                have h1 : (-c) * val k = -(c * val k) := by rw [Int.neg_mul]
+                have h2 : (-c) * hi0 = -(c * hi0) := by rw [Int.neg_mul]
+                omega
+            · intro hi hEq
+              cases lo? with
+              | none => cases hEq
+              | some lo0 =>
+                simp only [Option.map_some, Option.some.injEq] at hEq
+                have hLe := hLoK lo0 rfl
+                have hMul := Int.mul_le_mul_of_nonneg_left hLe (show (0 : Int) ≤ -c by omega)
+                have h1 : (-c) * lo0 = -(c * lo0) := by rw [Int.neg_mul]
+                have h2 : (-c) * val k = -(c * val k) := by rw [Int.neg_mul]
+                omega
+    | cons _ _ =>
+      exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+
+private theorem ediv_nonneg_of_nonneg_pos {a b : Int} (ha : 0 ≤ a) (hb : 0 < b) :
+    0 ≤ a / b := by
+  have hId := ediv_emod_identity a b
+  have hModLt := Int.emod_lt_of_pos a hb
+  by_cases hLt : a / b < 0
+  · have hLeNeg1 : a / b ≤ -1 := by omega
+    have hMul := Int.mul_le_mul_of_nonneg_left hLeNeg1 (show (0 : Int) ≤ b by omega)
+    omega
+  · omega
+
+private theorem ediv_le_self_of_nonneg_pos {a b : Int} (ha : 0 ≤ a) (hb : 1 ≤ b) :
+    a / b ≤ a := by
+  have hId := ediv_emod_identity a b
+  have hMod0 := Int.emod_nonneg a (show b ≠ 0 by omega)
+  have hQ0 := ediv_nonneg_of_nonneg_pos ha (show 0 < b by omega)
+  have hMul := Int.mul_le_mul_of_nonneg_right hb hQ0
+  rw [Int.one_mul] at hMul
+  omega
+
+private theorem ediv_mono_of_pos {x y d : Int} (hd : 0 < d) (hxy : x ≤ y) :
+    x / d ≤ y / d := by
+  have hIx := ediv_emod_identity x d
+  have hIy := ediv_emod_identity y d
+  have hMx0 := Int.emod_nonneg x (show d ≠ 0 by omega)
+  have hMyLt := Int.emod_lt_of_pos y hd
+  by_cases hGt : y / d < x / d
+  · have hStep : y / d + 1 ≤ x / d := by omega
+    have hMul := Int.mul_le_mul_of_nonneg_left hStep (show (0 : Int) ≤ d by omega)
+    rw [Int.mul_add, Int.mul_one] at hMul
+    omega
+  · omega
+
+private theorem ediv_le_upper_of_pos_bounds {va vb hiA loB : Int}
+    (hVa : va ≤ hiA) (hHiA : 0 ≤ hiA) (hLoB : 1 ≤ loB) (hVb : loB ≤ vb) :
+    va / vb ≤ hiA / loB := by
+  have hQHi0 := ediv_nonneg_of_nonneg_pos hHiA (show 0 < loB by omega)
+  by_cases hQPos : va / vb ≤ 0
+  · omega
+  · have hQ0 : 0 ≤ va / vb := by omega
+    have hIdV := ediv_emod_identity va vb
+    have hModV0 := Int.emod_nonneg va (show vb ≠ 0 by omega)
+    have hIdH := ediv_emod_identity hiA loB
+    have hModHLt := Int.emod_lt_of_pos hiA (show 0 < loB by omega)
+    have hMul1 := Int.mul_le_mul_of_nonneg_right hVb hQ0
+    by_cases hGt : hiA / loB < va / vb
+    · have hStep : hiA / loB + 1 ≤ va / vb := by omega
+      have hMul2 := Int.mul_le_mul_of_nonneg_left hStep (show (0 : Int) ≤ loB by omega)
+      rw [Int.mul_add, Int.mul_one] at hMul2
+      omega
+    · omega
+
 private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
     (hFacts : FactsSat M facts) :
     refuteFormulaList 0 [] facts = false := by
@@ -3035,7 +3203,284 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
               · exact hAcc
             · exact hAcc
   have hLesWithMul := hMulStep mulTerms les1 hMulAll hLes1
-  exact fmLoop_sound M.valInt facts.neqZeros _ _ hLesWithMul hFacts.2.2.1
+  have hDivModAll : ∀ item ∈ (facts.posAtoms ++ facts.negAtoms).foldl
+      (fun acc t => acc ++ collectDivModTerms 64 t) [],
+      (item.2.1 = false ∧ item.1 = .ediv item.2.2.1 item.2.2.2) ∨
+      (item.2.1 = true ∧ item.1 = .emod item.2.2.1 item.2.2.2) := by
+    have hGen : ∀ (ts : List HolTerm) (acc : List (HolTerm × Bool × HolTerm × HolTerm)),
+        (∀ item ∈ acc, (item.2.1 = false ∧ item.1 = .ediv item.2.2.1 item.2.2.2) ∨
+                       (item.2.1 = true ∧ item.1 = .emod item.2.2.1 item.2.2.2)) ->
+        ∀ item ∈ ts.foldl (fun a t => a ++ collectDivModTerms 64 t) acc,
+          (item.2.1 = false ∧ item.1 = .ediv item.2.2.1 item.2.2.2) ∨
+          (item.2.1 = true ∧ item.1 = .emod item.2.2.1 item.2.2.2) := by
+      intro ts
+      induction ts with
+      | nil => intro acc hAcc; exact hAcc
+      | cons t0 trest ihT =>
+        intro acc hAcc
+        simp only [List.foldl_cons]
+        apply ihT
+        intro item hMem
+        rcases List.mem_append.mp hMem with h1 | h2
+        · exact hAcc item h1
+        · exact collectDivModTerms_spec 64 t0 item h2
+    exact hGen (facts.posAtoms ++ facts.negAtoms) [] (fun _ h => by cases h)
+  have hDivModStep : ∀ (items : List (HolTerm × Bool × HolTerm × HolTerm)) (acc : List HolLin),
+      (∀ item ∈ items, (item.2.1 = false ∧ item.1 = .ediv item.2.2.1 item.2.2.2) ∨
+                       (item.2.1 = true ∧ item.1 = .emod item.2.2.1 item.2.2.2)) ->
+      (∀ e ∈ acc, evalHolLin M.valInt e ≤ 0) ->
+      ∀ e ∈ items.foldl (fun acc (dt, isMod, a, b) =>
+        match termToHolLinChecked 64 a, termToHolLinChecked 64 b, holTermKeyChecked 1024 dt with
+        | .ok la, .ok lb, .ok k =>
+          let (loA?, hiA?) := getLinBounds acc la
+          let (loB?, hiB?) := getLinBounds acc lb
+          match loB? with
+          | some loB =>
+            if loB >= 1 then
+              if isMod then
+                let acc1 := { const := 0, terms := [(k, -1)] } ::
+                  holLinAdd { const := 1, terms := [(k, 1)] } (holLinNeg lb) :: acc
+                match hiB? with
+                | some hiB => { const := -(hiB - 1), terms := [(k, 1)] } :: acc1
+                | none => acc1
+              else
+                let acc1 :=
+                  match loA? with
+                  | some loA =>
+                    if loA >= 0 then
+                      { const := 0, terms := [(k, -1)] } ::
+                      holLinAdd { const := 0, terms := [(k, 1)] } (holLinNeg la) :: acc
+                    else acc
+                  | none => acc
+                let acc2 :=
+                  match loA?, hiB? with
+                  | some loA, some hiB =>
+                    if loB == hiB then
+                      { const := Int.ediv loA loB, terms := [(k, -1)] } :: acc1
+                    else acc1
+                  | _, _ => acc1
+                match hiA?, hiB? with
+                | some hiA, some hiB =>
+                  if loB == hiB then
+                    { const := -(Int.ediv hiA loB), terms := [(k, 1)] } :: acc2
+                  else if hiA >= 0 then
+                    { const := -(Int.ediv hiA loB), terms := [(k, 1)] } :: acc2
+                  else acc2
+                | some hiA, none =>
+                  if hiA >= 0 then
+                    { const := -(Int.ediv hiA loB), terms := [(k, 1)] } :: acc2
+                  else acc2
+                | none, _ => acc2
+            else acc
+          | none => acc
+        | _, _, _ => acc) acc, evalHolLin M.valInt e ≤ 0 := by
+    intro items
+    induction items with
+    | nil => intro acc _ hAcc; exact hAcc
+    | cons it0 itRest ihI =>
+      intro acc hItems hAcc
+      rcases it0 with ⟨dt, isMod, a, b⟩
+      have hIt := hItems (dt, isMod, a, b) (List.Mem.head _)
+      simp only [List.foldl_cons]
+      apply ihI _ (fun x hx => hItems x (List.Mem.tail _ hx))
+      cases hla : termToHolLinChecked 64 a with
+      | error _ => exact hAcc
+      | ok la =>
+        cases hlb : termToHolLinChecked 64 b with
+        | error _ => exact hAcc
+        | ok lb =>
+          cases hk : holTermKeyChecked 1024 dt with
+          | error _ => exact hAcc
+          | ok k =>
+            dsimp only
+            have ⟨hLoA, hHiA⟩ := getLinBounds_sound M.valInt acc la hAcc
+            have ⟨hLoB, hHiB⟩ := getLinBounds_sound M.valInt acc lb hAcc
+            cases hBA : getLinBounds acc la with
+            | mk loA? hiA? =>
+              cases hBB : getLinBounds acc lb with
+              | mk loB? hiB? =>
+                rw [hBA] at hLoA hHiA
+                rw [hBB] at hLoB hHiB
+                dsimp only
+                cases loB? with
+                | none => exact hAcc
+                | some loB =>
+                  dsimp only
+                  by_cases hLoB1 : loB ≥ 1
+                  · simp only [hLoB1, ↓reduceIte]
+                    have hVbGe : loB ≤ evalHolLin M.valInt lb := hLoB loB rfl
+                    have hVbPos : 0 < evalHolLin M.valInt lb := by omega
+                    have hVbNz : evalHolLin M.valInt lb ≠ 0 := by omega
+                    cases isMod with
+                    | true =>
+                      simp only [↓reduceIte]
+                      have hDt : dt = .emod a b := by
+                        rcases hIt with ⟨hF, _⟩ | ⟨_, hEq⟩
+                        · cases hF
+                        · exact hEq
+                      rw [hDt] at hk
+                      have hCoh := M.emod_coherent hla hlb hk hVbNz
+                      have hMod0 := Int.emod_nonneg (evalHolLin M.valInt la) hVbNz
+                      have hModLt := Int.emod_lt_of_pos (evalHolLin M.valInt la) hVbPos
+                      have hAcc1 : ∀ e ∈ (({ const := 0, terms := [(k, -1)] } : HolLin) ::
+                          holLinAdd { const := 1, terms := [(k, 1)] } (holLinNeg lb) :: acc),
+                          evalHolLin M.valInt e ≤ 0 := by
+                        intro e he
+                        cases he with
+                        | head =>
+                          simp only [evalHolLin, evalLinTerms]; rw [hCoh]; omega
+                        | tail _ he2 =>
+                          cases he2 with
+                          | head =>
+                            rw [evalHolLin_add, evalHolLin_neg]
+                            have h1 : evalHolLin M.valInt { const := 1, terms := [(k, 1)] } = 1 + M.valInt k := by
+                              simp only [evalHolLin, evalLinTerms]; omega
+                            rw [h1, hCoh]; omega
+                          | tail _ he3 => exact hAcc e he3
+                      cases hiB? with
+                      | none => exact hAcc1
+                      | some hiB =>
+                        have hVbLe := hHiB hiB rfl
+                        intro e he
+                        cases he with
+                        | head =>
+                          simp only [evalHolLin, evalLinTerms]; rw [hCoh]; omega
+                        | tail _ he2 => exact hAcc1 e he2
+                    | false =>
+                      simp only [Bool.false_eq_true, ↓reduceIte]
+                      have hDt : dt = .ediv a b := by
+                        rcases hIt with ⟨_, hEq⟩ | ⟨hT, _⟩
+                        · exact hEq
+                        · cases hT
+                      rw [hDt] at hk
+                      have hCoh := M.ediv_coherent hla hlb hk hVbNz
+                      let acc1 : List HolLin := match loA? with
+                        | some loA =>
+                          if loA ≥ 0 then
+                            ({ const := 0, terms := [(k, -1)] } : HolLin) ::
+                            holLinAdd { const := 0, terms := [(k, 1)] } (holLinNeg la) :: acc
+                          else acc
+                        | none => acc
+                      have hAcc1 : ∀ e ∈ acc1, evalHolLin M.valInt e ≤ 0 := by
+                        dsimp only [acc1]
+                        cases loA? with
+                        | none => exact hAcc
+                        | some loA =>
+                          dsimp only
+                          by_cases hLoA0 : loA ≥ 0
+                          · simp only [hLoA0, ↓reduceIte]
+                            have hVaGe := hLoA loA rfl
+                            have hVa0 : 0 ≤ evalHolLin M.valInt la := by omega
+                            have hVb1 : 1 ≤ evalHolLin M.valInt lb := by omega
+                            have hDiv0 := ediv_nonneg_of_nonneg_pos hVa0 hVbPos
+                            have hDivLe := ediv_le_self_of_nonneg_pos hVa0 hVb1
+                            intro e he
+                            cases he with
+                            | head =>
+                              have hE : evalHolLin M.valInt { const := 0, terms := [(k, -1)] } = -M.valInt k := by
+                                simp only [evalHolLin, evalLinTerms]; omega
+                              rw [hE, hCoh]; omega
+                            | tail _ he2 =>
+                              cases he2 with
+                              | head =>
+                                rw [evalHolLin_add, evalHolLin_neg]
+                                have h1 : evalHolLin M.valInt { const := 0, terms := [(k, 1)] } = M.valInt k := by
+                                  simp only [evalHolLin, evalLinTerms]; omega
+                                rw [h1, hCoh]; omega
+                              | tail _ he3 => exact hAcc e he3
+                          · simp only [hLoA0, ↓reduceIte]; exact hAcc
+                      let acc2 : List HolLin := match loA?, hiB? with
+                        | some loA, some hiB =>
+                          if loB == hiB then
+                            ({ const := Int.ediv loA loB, terms := [(k, -1)] } : HolLin) :: acc1
+                          else acc1
+                        | _, _ => acc1
+                      have hAcc2 : ∀ e ∈ acc2, evalHolLin M.valInt e ≤ 0 := by
+                        dsimp only [acc2]
+                        cases loA? with
+                        | none => exact hAcc1
+                        | some loA =>
+                          cases hiB? with
+                          | none => exact hAcc1
+                          | some hiB =>
+                            by_cases hEqB : loB = hiB
+                            · subst hEqB
+                              simp only [beq_self_eq_true, ↓reduceIte]
+                              have hVaGe := hLoA loA rfl
+                              have hVbLe := hHiB loB rfl
+                              have hVbEq : evalHolLin M.valInt lb = loB := by omega
+                              have hMono := ediv_mono_of_pos (show 0 < loB by omega) hVaGe
+                              intro e he
+                              cases he with
+                              | head =>
+                                have hE : evalHolLin M.valInt { const := Int.ediv loA loB, terms := [(k, -1)] } = loA / loB - M.valInt k := by
+                                  simp only [evalHolLin, evalLinTerms]; change loA / loB + ((-1) * M.valInt k + 0) = _; omega
+                                rw [hE, hCoh, hVbEq]; omega
+                              | tail _ he2 => exact hAcc1 e he2
+                            · have hEqBf : (loB == hiB) = false := by
+                                cases h : (loB == hiB) with | false => rfl | true => exact absurd (eq_of_beq h) hEqB
+                              simp only [hEqBf, Bool.false_eq_true, ↓reduceIte]; exact hAcc1
+                      have hStep3 : ∀ (base : List HolLin), (∀ e ∈ base, evalHolLin M.valInt e ≤ 0) ->
+                          ∀ e ∈ (match hiA?, hiB? with
+                            | some hiA, some hiB =>
+                              if loB == hiB then ({ const := -(Int.ediv hiA loB), terms := [(k, 1)] } : HolLin) :: base
+                              else if hiA ≥ 0 then ({ const := -(Int.ediv hiA loB), terms := [(k, 1)] } : HolLin) :: base
+                              else base
+                            | some hiA, none =>
+                              if hiA ≥ 0 then ({ const := -(Int.ediv hiA loB), terms := [(k, 1)] } : HolLin) :: base
+                              else base
+                            | none, _ => base), evalHolLin M.valInt e ≤ 0 := by
+                        intro base hBase
+                        cases hHiAEq : hiA? with
+                        | none => exact hBase
+                        | some hiA =>
+                          have hVaLe := hHiA hiA hHiAEq
+                          cases hHiBEq : hiB? with
+                          | some hiB =>
+                            by_cases hEqB : loB = hiB
+                            · subst hEqB
+                              simp only [beq_self_eq_true, ↓reduceIte]
+                              have hVbLe := hHiB loB hHiBEq
+                              have hVbEq : evalHolLin M.valInt lb = loB := by omega
+                              have hMono := ediv_mono_of_pos (show 0 < loB by omega) hVaLe
+                              intro e he
+                              cases he with
+                              | head =>
+                                have hE : evalHolLin M.valInt { const := -(Int.ediv hiA loB), terms := [(k, 1)] } = -(hiA / loB) + M.valInt k := by
+                                  simp only [evalHolLin, evalLinTerms]; change -(hiA / loB) + (1 * M.valInt k + 0) = _; omega
+                                rw [hE, hCoh, hVbEq]; omega
+                              | tail _ he2 => exact hBase e he2
+                            · have hEqBf : (loB == hiB) = false := by
+                                cases h : (loB == hiB) with | false => rfl | true => exact absurd (eq_of_beq h) hEqB
+                              simp only [hEqBf, Bool.false_eq_true, ↓reduceIte]
+                              by_cases hHiA0 : hiA ≥ 0
+                              · simp only [hHiA0, ↓reduceIte]
+                                have hUp := ediv_le_upper_of_pos_bounds hVaLe (by omega) (by omega) hVbGe
+                                intro e he
+                                cases he with
+                                | head =>
+                                  have hE : evalHolLin M.valInt { const := -(Int.ediv hiA loB), terms := [(k, 1)] } = -(hiA / loB) + M.valInt k := by
+                                    simp only [evalHolLin, evalLinTerms]; change -(hiA / loB) + (1 * M.valInt k + 0) = _; omega
+                                  rw [hE, hCoh]; omega
+                                | tail _ he2 => exact hBase e he2
+                              · simp only [hHiA0, ↓reduceIte]; exact hBase
+                          | none =>
+                            by_cases hHiA0 : hiA ≥ 0
+                            · simp only [hHiA0, ↓reduceIte]
+                              have hUp := ediv_le_upper_of_pos_bounds hVaLe (by omega) (by omega) hVbGe
+                              intro e he
+                              cases he with
+                              | head =>
+                                have hE : evalHolLin M.valInt { const := -(Int.ediv hiA loB), terms := [(k, 1)] } = -(hiA / loB) + M.valInt k := by
+                                  simp only [evalHolLin, evalLinTerms]; change -(hiA / loB) + (1 * M.valInt k + 0) = _; omega
+                                rw [hE, hCoh]; omega
+                              | tail _ he2 => exact hBase e he2
+                            · simp only [hHiA0, ↓reduceIte]; exact hBase
+                      have hFinal := hStep3 acc2 hAcc2
+                      cases hiA? <;> cases hiB? <;> cases loA? <;> exact hFinal
+                  · simp only [hLoB1, ↓reduceIte]; exact hAcc
+  have hLesWithDivMod := hDivModStep _ _ hDivModAll hLesWithMul
+  exact fmLoop_sound M.valInt facts.neqZeros _ _ hLesWithDivMod hFacts.2.2.1
 
 private theorem holTy_beq_int {o : Option HolTy} (h : (o == some .int) = true) :
     o = some .int := by

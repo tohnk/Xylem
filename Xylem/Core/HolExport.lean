@@ -531,7 +531,7 @@ private def recordInfoToHol (r : RecordInfo) : Except String HolAdtDef := do
   let tvNames := r.typeParams.map (fun id => s!"a{id}")
   let fts <- r.fields.mapM (fun (_, fty) => inferTyToHol 64 [] fty)
   let ctor : HolCtorDef := { name := r.displayName, fieldTys := fts }
-  .ok { name := r.displayName, typeParams := tvNames, ctors := [ctor] }
+  .ok { name := r.displayName, typeParams := tvNames, ctors := [ctor], recordFields := r.fields.map Prod.fst }
 
 def dropShadowed (names : List String) (env : List (String × HolTerm)) : List (String × HolTerm) :=
   env.filter (fun (k, _) => !names.contains k)

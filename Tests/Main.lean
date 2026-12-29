@@ -10081,6 +10081,137 @@ private def testStage9Batch1GapsSuite (tc : Toolchain) : IO Unit := do
   if shAsanRun.exitCode != 0 || shAsanRun.stdout != "batch1_shell_ok\n" then
     throw <| IO.userError s!"FAIL [stage9_batch1_shell_asan_run]: exit={shAsanRun.exitCode} stdout=`{shAsanRun.stdout}` stderr=`{shAsanRun.stderr}`"
 
+private def testStage9Batch2HolGapsSuite : IO Unit := do
+  let xylemBin : System.FilePath := ".lake/build/bin/xylem"
+  let b2Dir : System.FilePath := "out/stage9_batch2_hol"
+  IO.FS.createDirAll (b2Dir / "src" / "Core")
+  IO.FS.writeFile (b2Dir / "xylem.toml")
+    "[package]\nname = \"stage9_batch2_hol\"\nentry = \"src/Core/Ledger.xy\"\n\n[verify]\nno_traps_in_core = true\n"
+  -- 1. Positive G5 (ediv/emod bounds) + G10 (.hol dot-projection) suite
+  IO.FS.writeFile (b2Dir / "src" / "Core" / "Ledger.xy")
+    ("core module Core.Ledger exposing (Hero, World, Account, Tx, defaultWorld, applyFeeOnly, avgPerTx, ringGet, boostHero, divTight, main)\n\n" ++
+     "record Hero = { hp : Int, shield : Int }\n" ++
+     "record World = { hero : Hero, score : Int }\n" ++
+     "record Account = { balance : Int, limit : Int, txCount : Int }\n" ++
+     "data Tx = Deposit Int | Withdraw Int\n\n" ++
+     "defaultWorld : World\n" ++
+     "defaultWorld = World { hero = Hero { hp = 50, shield = 10 }, score = 0 }\n\n" ++
+     "applyFeeOnly : Account -> Int -> Int -> Account\n" ++
+     "applyFeeOnly a base pct =\n" ++
+     "  let cBase = case\n" ++
+     "        | base < 0 -> 0\n" ++
+     "        | base > 10000 -> 10000\n" ++
+     "        | otherwise -> base\n" ++
+     "      cPct = case\n" ++
+     "        | pct < 0 -> 0\n" ++
+     "        | pct > 100 -> 100\n" ++
+     "        | otherwise -> pct\n" ++
+     "      fee = (cBase * cPct) / 100\n" ++
+     "      nextBal = case a.balance - fee < 0 of\n" ++
+     "        True -> 0\n" ++
+     "        False -> a.balance - fee\n" ++
+     "  in Account { balance = nextBal, limit = a.limit, txCount = a.txCount + 1 }\n\n" ++
+     "avgPerTx : Account -> Int\n" ++
+     "avgPerTx a = a.balance / a.txCount\n\n" ++
+     "ringGet : &Array Int -> Int -> Int\n" ++
+     "ringGet xs h = copy (Array.get xs (h % Array.length xs))\n\n" ++
+     "boostHero : World -> World\n" ++
+     "boostHero w =\n" ++
+     "  case w.hero.hp < 100 of\n" ++
+     "    True -> World { hero = Hero { hp = w.hero.hp + 1, shield = w.hero.shield }, score = w.score }\n" ++
+     "    False -> w\n\n" ++
+     "divTight : Int -> Int -> Int\n" ++
+     "divTight a b = a / b\n\n" ++
+     "main : Bool\n" ++
+     "main =\n" ++
+     "  let a = Account { balance = 500, limit = 1000, txCount = 4 }\n" ++
+     "      a2 = applyFeeOnly (copy a) 2000 10\n" ++
+     "      xs = Array.push (Array.push (Array.push [] 10) 20) 30\n" ++
+     "      w2 = boostHero defaultWorld\n" ++
+     "  in (a2.balance == 300) && (avgPerTx a == 125) && (ringGet &xs (-1) == 30) && (w2.hero.hp == 51)\n")
+  IO.FS.writeFile (b2Dir / "src" / "Core" / "Ledger.hol")
+    ("proof Core.Ledger\n\n" ++
+     "requires applyFeeOnly (a : Account) (base : Int) (pct : Int) : a.balance >= 0 /\\ a.balance <= 1000000 /\\ a.limit >= 0 /\\ a.limit <= 1000000 /\\ a.txCount >= 0 /\\ a.txCount <= 1000000\n" ++
+     "requires avgPerTx (a : Account) : a.txCount > 0 /\\ a.balance >= 0 /\\ a.balance <= 1000000\n" ++
+     "requires ringGet (xs : Array Int) (h : Int) : Array.length xs > 0\n" ++
+     "requires boostHero (w : World) : w.hero.hp >= 0 /\\ w.hero.hp <= 1000\n" ++
+     "requires divTight (a : Int) (b : Int) : a >= 0 /\\ a <= 100 /\\ b >= 2\n\n" ++
+     "discharge_all by grind [defaultWorld]\n\n" ++
+     "theorem applyFee_nonneg : forall (a : Account). forall (base : Int). forall (pct : Int). a.balance >= 0 /\\ a.balance <= 1000000 /\\ a.limit >= 0 /\\ a.limit <= 1000000 /\\ a.txCount >= 0 /\\ a.txCount <= 1000000 -> (applyFeeOnly a base pct).balance >= 0\n" ++
+     "proof\n" ++
+     "  by grind [applyFeeOnly]\n" ++
+     "qed\n\n" ++
+     "theorem avgPerTx_bounds : forall (a : Account). a.txCount > 0 /\\ a.balance >= 0 /\\ a.balance <= 1000000 -> avgPerTx a >= 0 /\\ avgPerTx a <= a.balance\n" ++
+     "proof\n" ++
+     "  by grind [avgPerTx]\n" ++
+     "qed\n\n" ++
+     "theorem divTight_upper_50 : forall (a : Int). forall (b : Int). a >= 0 /\\ a <= 100 /\\ b >= 2 -> divTight a b <= 50\n" ++
+     "proof\n" ++
+     "  by grind [divTight]\n" ++
+     "qed\n\n" ++
+     "theorem boostHero_hp : forall (w : World). w.hero.hp >= 0 /\\ w.hero.hp <= 50 -> (boostHero w).hero.hp = w.hero.hp + 1\n" ++
+     "proof\n" ++
+     "  by grind [boostHero]\n" ++
+     "qed\n\n" ++
+     "theorem defaultWorld_hp : defaultWorld.hero.hp = 50\n" ++
+     "proof\n" ++
+     "  by grind [defaultWorld]\n" ++
+     "qed\n")
+  let verOk <- IO.Process.output { cmd := xylemBin.toString, args := #["verify", (b2Dir / "src" / "Core" / "Ledger.xy").toString] }
+  if verOk.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch2_hol_verify]: exit={verOk.exitCode}\nstdout: {verOk.stdout}\nstderr: {verOk.stderr}"
+  let evalOk <- IO.Process.output { cmd := xylemBin.toString, args := #["eval", (b2Dir / "src" / "Core" / "Ledger.xy").toString] }
+  if evalOk.exitCode != 0 || evalOk.stdout.trimAscii.toString != "True" then
+    throw <| IO.userError s!"FAIL [stage9_batch2_hol_eval]: exit={evalOk.exitCode} stdout=`{evalOk.stdout}` stderr=`{evalOk.stderr}`"
+
+  -- 2. Negative soundness & rejection checks for G5 and G10
+  let expectVerifyFail (tag : String) (xySrc : String) (holSrc : String) (substr : String) : IO Unit := do
+    let d := b2Dir / tag
+    IO.FS.createDirAll d
+    IO.FS.writeFile (d / "xylem.toml")
+      s!"[package]\nname = \"neg_{tag}\"\nentry = \"Test.xy\"\n\n[verify]\nno_traps_in_core = true\n"
+    IO.FS.writeFile (d / "Test.xy") xySrc
+    IO.FS.writeFile (d / "Test.hol") holSrc
+    let out <- IO.Process.output { cmd := xylemBin.toString, args := #["verify", (d / "Test.xy").toString] }
+    if out.exitCode == 0 then
+      throw <| IO.userError s!"FAIL [stage9_batch2_neg_{tag}]: unexpectedly passed verification!\nstdout: {out.stdout}"
+    let combined := out.stdout ++ "\n" ++ out.stderr
+    if !substr.isEmpty && (combined.splitOn substr).length < 2 then
+      throw <| IO.userError s!"FAIL [stage9_batch2_neg_{tag}]: expected `{substr}` in output, got:\n{combined}"
+
+  -- G5 neg 1: division by potentially-zero b must still fail
+  expectVerifyFail "div_zero"
+    "core module Test exposing (f)\nf : Int -> Int -> Int\nf a b = a / b\n"
+    "proof Test\nrequires f (a : Int) (b : Int) : a >= 0 /\\ b >= 0\ndischarge_all by grind\n"
+    ""
+  -- G5 neg 2: negative dividend a / b >= 0 is FALSE (a = -5, b = 2 => -3)
+  expectVerifyFail "div_neg_dividend"
+    "core module Test exposing (f)\nf : Int -> Int -> Int\nf a b = a / b\n"
+    ("proof Test\nrequires f (a : Int) (b : Int) : a >= -100 /\\ a <= 100 /\\ b >= 1\ndischarge_all by grind\n" ++
+     "theorem bogus : forall (a : Int). forall (b : Int). a >= -100 /\\ a <= 100 /\\ b >= 1 -> f a b >= 0\nproof\n  by grind [f]\nqed\n")
+    ""
+  -- G5 neg 3: over-tight upper bound a / b <= 49 is FALSE (a = 100, b = 2 => 50)
+  expectVerifyFail "div_overtight"
+    "core module Test exposing (f)\nf : Int -> Int -> Int\nf a b = a / b\n"
+    ("proof Test\nrequires f (a : Int) (b : Int) : a >= 0 /\\ a <= 100 /\\ b >= 2\ndischarge_all by grind\n" ++
+     "theorem bogus : forall (a : Int). forall (b : Int). a >= 0 /\\ a <= 100 /\\ b >= 2 -> f a b <= 49\nproof\n  by grind [f]\nqed\n")
+    ""
+  -- G5 neg 4: ringGet without Array.length xs > 0 must fail
+  expectVerifyFail "mod_empty_arr"
+    "core module Test exposing (f)\nf : &Array Int -> Int -> Int\nf xs h = copy (Array.get xs (h % Array.length xs))\n"
+    "proof Test\ndischarge_all by grind\n"
+    ""
+  -- G10 neg 1: unknown record field
+  expectVerifyFail "dot_unknown_field"
+    "core module Test exposing (Acc, f)\nrecord Acc = { balance : Int }\nf : Acc -> Int\nf a = a.balance\n"
+    "proof Test\nrequires f (a : Acc) : a.nonexistent >= 0\ndischarge_all by grind\n"
+    "has no field"
+  -- G10 neg 2: dot-projection on multi-ctor ADT (not a record)
+  expectVerifyFail "dot_non_record"
+    "core module Test exposing (Tx, f)\ndata Tx = Deposit Int | Withdraw Int\nf : Tx -> Int\nf tx = case tx of\n  Deposit n -> n\n  Withdraw n -> n\n"
+    "proof Test\nrequires f (tx : Tx) : tx.balance >= 0\ndischarge_all by grind\n"
+    "not a record"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -10096,5 +10227,6 @@ def main : IO UInt32 := do
   testStage9OpusFixesSuite tc
   testStage9ProbeFixesSuite tc
   testStage9Batch1GapsSuite tc
+  testStage9Batch2HolGapsSuite
   IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 110+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

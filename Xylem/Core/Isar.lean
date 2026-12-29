@@ -499,6 +499,56 @@ private def lookupCtorInTheory (thy : HolTheory) (cname : String) : Option (HolA
     | some c => some (a, c)
     | none => none
 
+/-- Lower `.hol` record dot-projection chains `r.f1.f2` into the exact single-constructor
+    `.matchCtor` representation emitted by `HolExport.lean` (zero new kernel primitives). -/
+private def projectRecordFields (thy : HolTheory) (file : String) (line : Nat)
+    (baseTerm : HolTerm) (fields : List String) : Except VerifyError HolTerm :=
+  fields.foldlM (fun curTerm fname => do
+    match holTermTy? 1024 curTerm with
+    | some (.adt adtName adtArgs) =>
+      match thy.findAdt adtName with
+      | some adt =>
+        match adt.ctors with
+        | [cdef] =>
+          if adt.recordFields.length != cdef.fieldTys.length then
+            .error { file := file, line := line, message := s!"`{adtName}` is not a record with named fields (cannot project `.{fname}`)" }
+          else if adtArgs.length != adt.typeParams.length then
+            .error { file := file, line := line, message := s!"record `{adtName}` type-argument arity mismatch projecting `.{fname}`" }
+          else
+            match adt.recordFields.findIdx? (· == fname) with
+            | none =>
+              .error { file := file, line := line, message := s!"record `{adtName}` has no field `{fname}`" }
+            | some fidx =>
+              let tyEnv := adt.typeParams.zip adtArgs
+              let instFieldTys <-
+                match cdef.fieldTys.mapM (substHolTyChecked 64 tyEnv) with
+                | .ok ts => .ok ts
+                | .error m => .error { file := file, line := line, message := m }
+              match instFieldTys[fidx]? with
+              | none => .error { file := file, line := line, message := s!"field index out of range for `{adtName}.{fname}`" }
+              | some targetTy =>
+                let used :=
+                  match freeVarNamesChecked 512 curTerm with
+                  | .ok vs => vs
+                  | .error _ => []
+                let (binders, _) :=
+                  ((List.range instFieldTys.length).zip instFieldTys).foldl
+                    (fun (acc : List (String × HolTy) × List String) (idx, fty) =>
+                      let (bs, u) := acc
+                      let bn := freshAvoid s!"_rf{idx}" u
+                      (bs ++ [(bn, fty)], bn :: u))
+                    ([], used)
+                match binders[fidx]? with
+                | some (targetVar, _) =>
+                  .ok (.matchCtor curTerm adt.name [(cdef.name, binders, .var targetVar targetTy)] targetTy)
+                | none => .error { file := file, line := line, message := s!"internal field binder error for `{adtName}.{fname}`" }
+        | _ => .error { file := file, line := line, message := s!"type `{adtName}` is not a record (cannot project `.{fname}`)" }
+      | none => .error { file := file, line := line, message := s!"unknown record type `{adtName}` projecting `.{fname}`" }
+    | some otherTy =>
+      .error { file := file, line := line, message := s!"cannot project field `.{fname}` on non-record type `{otherTy.render}`" }
+    | none =>
+      .error { file := file, line := line, message := s!"cannot infer type of target when projecting `.{fname}`" }) baseTerm
+
 private def isTermStart (st : IPState) : Bool :=
   match st.peek.kind with
   | .intLit _ | .floatLit _ _ | .strLit _ | .charLit _ | .lParen => true
@@ -548,7 +598,14 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
         | .lParen => do
           let (e, s1) <- parseHolTerm fuel' thy varEnv s.advance
           let (_, s2) <- expectKind .rParen "`)`" s1
-          return (e, s2)
+          if s2.peek.kind == .dot then
+            match s2.advance.peek.kind with
+            | .ident fldPath =>
+              let proj <- projectRecordFields thy s.file s2.peek.line e (fldPath.splitOn ".")
+              return (proj, s2.advance.advance)
+            | _ => .error { file := s.file, line := s2.peek.line, message := "expected record field name after `.`" }
+          else
+            return (e, s2)
         | .ident "True" => .ok (.boolLit true, s.advance)
         | .ident "False" => .ok (.boolLit false, s.advance)
         | .ident name =>
@@ -592,7 +649,29 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
                   if builtinHeads.contains name then
                     .ok (.const name (.tvar "_builtin"), s.advance)
                   else
-                    .error { file := s.file, line := s.peek.line, message := s!"unknown identifier `{name}`" }
+                    let parts := name.splitOn "."
+                    let rec findDefPrefix (k : Nat) : Option (HolTerm × List String) :=
+                      match k with
+                      | 0 => none
+                      | k' + 1 =>
+                        let cand := String.intercalate "." (parts.take k)
+                        match thy.findDef cand with
+                        | some d => if d.params.isEmpty then some (.const cand d.retTy, parts.drop k) else findDefPrefix k'
+                        | none => findDefPrefix k'
+                    match parts with
+                    | root :: f1 :: restFlds =>
+                      let baseAndFields? : Option (HolTerm × List String) :=
+                        match varEnv.find? (fun (k, _) => k == root) with
+                        | some (_, ty) => some (.var root ty, f1 :: restFlds)
+                        | none => findDefPrefix (parts.length - 1)
+                      match baseAndFields? with
+                      | some (bt, flds) => do
+                        let proj <- projectRecordFields thy s.file s.peek.line bt flds
+                        return (proj, s.advance)
+                      | none =>
+                        .error { file := s.file, line := s.peek.line, message := s!"unknown identifier `{name}`" }
+                    | _ =>
+                      .error { file := s.file, line := s.peek.line, message := s!"unknown identifier `{name}`" }
         | _ => .error { file := s.file, line := s.peek.line, message := "expected HOL term" }
 
       let parseApp (s : IPState) : Except VerifyError (HolTerm × IPState) := do

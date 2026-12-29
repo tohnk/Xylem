@@ -234,7 +234,10 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
     - `Channel.send : Sender a -> a -> (Sender a, Bool)` *(moves `a` zero-copy; returns `False` and drops `a` cleanly if receiver already closed)*
     - `Channel.closeSender : Sender a -> Unit`
     - `Channel.recv : Receiver a -> (Receiver a, Maybe a)` *(blocks until an item arrives or all senders close)*
-    - `Channel.tryRecv : Receiver a -> (Receiver a, Maybe a)` *(non-blocking poll)*
+    - `Channel.tryRecv : Receiver a -> (Receiver a, TryRecv a)` *(non-blocking 3-way poll: `TryOk a | TryEmpty | TryClosed`)*
+    - `Channel.recvTimeout : Receiver a -> Int -> (Receiver a, RecvTimeout a)` *(monotonic millisecond wait: `RecvOk a | RecvTimedOut | RecvClosed`)*
+    - `Channel.select2 : Receiver a -> Receiver b -> (Receiver a, Receiver b, Select2 a b)` *(fair 2-channel wait exploiting linear single-receiver MPSC for zero-allocation waiter registration: `SelectFirst a | SelectSecond b | SelectFirstClosed | SelectSecondClosed | SelectBothClosed | SelectTimedOut`)*
+    - `Channel.select2Timeout : Receiver a -> Receiver b -> Int -> (Receiver a, Receiver b, Select2 a b)` *(2-channel select with monotonic millisecond timeout)*
     - `Channel.closeReceiver : Receiver a -> Unit` *(drains and drops any unread queued elements)*
   - **Linear one-shot reply channels (`Reply a`, `Awaiter a`):**
     - `Oneshot.new : Unit -> (Reply a, Awaiter a)`
@@ -246,6 +249,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
     - `ReqChannel.call : ReqSender req resp -> req -> (ReqSender req resp, Maybe resp)` *(returns `Nothing` cleanly if the actor closes before replying)*
     - `ReqChannel.closeSender : ReqSender req resp -> Unit`
     - `ReqChannel.accept : ReqReceiver req resp -> (ReqReceiver req resp, Maybe (req, Reply resp))` *(delivers a linear `Reply resp` token the actor must discharge)*
+    - `ReqChannel.acceptTimeout : ReqReceiver req resp -> Int -> (ReqReceiver req resp, RecvTimeout (req, Reply resp))` *(monotonic millisecond timeout; `RecvTimeout (req, Reply resp)` stays linear so `Reply resp` cannot be dropped)*
     - `ReqChannel.closeReceiver : ReqReceiver req resp -> Unit`
 
 ---

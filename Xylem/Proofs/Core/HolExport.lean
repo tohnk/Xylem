@@ -501,9 +501,12 @@ def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
   | .parJoin => some .parJoin
   | .parMap => some .parMap
   | .taskScope => some .taskScope
+  | .taskScopeWith => some .taskScopeWith
   | .taskSpawn => some .taskSpawn
   | .chanSelect2 => some .chanSelect2
   | .chanSelect2Timeout => some .chanSelect2Timeout
+  | .consoleReadLineCancel => some .consoleReadLineCancel
+  | .processRunCancel => some .processRunCancel
   | .arrayPop => some .arrayPop
   | .arrayReplace => some .arrayReplace
   | .arraySlice => some .arraySlice
@@ -544,9 +547,12 @@ theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
   | parJoin => exact ⟨.parJoin, rfl⟩
   | parMap => exact ⟨.parMap, rfl⟩
   | taskScope => exact ⟨.taskScope, rfl⟩
+  | taskScopeWith => exact ⟨.taskScopeWith, rfl⟩
   | taskSpawn => exact ⟨.taskSpawn, rfl⟩
   | chanSelect2 => exact ⟨.chanSelect2, rfl⟩
   | chanSelect2Timeout => exact ⟨.chanSelect2Timeout, rfl⟩
+  | consoleReadLineCancel => exact ⟨.consoleReadLineCancel, rfl⟩
+  | processRunCancel => exact ⟨.processRunCancel, rfl⟩
   | arrayPop => exact ⟨.arrayPop, rfl⟩
   | arrayReplace => exact ⟨.arrayReplace, rfl⟩
   | arraySlice => exact ⟨.arraySlice, rfl⟩

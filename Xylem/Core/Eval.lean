@@ -888,7 +888,8 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
   | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
-  | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver =>
+  | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver
+  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken =>
     .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
 def evalStrSliceSplitLoop (bs dbs : ByteArray) (fuel pos segStart : Nat) (acc : List Val) : List Val :=
@@ -1954,7 +1955,8 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
     | [.array elems, fVal] =>
       evalParMapLoop prog step fVal elems []
     | _ => .internalError "type/arity mismatch in Core IR primCall"
-  | .taskScope | .taskSpawn | .chanSelect2 | .chanSelect2Timeout =>
+  | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout
+  | .consoleReadLineCancel | .processRunCancel =>
     .internalError "Layer 3 concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
   | .arrayPop =>
     match argVals, retTy with

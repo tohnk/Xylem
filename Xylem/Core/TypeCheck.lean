@@ -413,25 +413,27 @@ inductive BuiltinOp where
   | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcIdCompare | gcArenaCompact
   | ordCompare | hashHash
   | parJoin | parMap
-  | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine
+  | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine | consoleReadLineCancel
   | fileOpenWrite | fileOpenAppend | fileOpenRead | fileWrite | fileWriteBytes | fileReadAll | fileReadBytes | fileClose
   | fileExists | fileRemove | dirList | dirCreateAll
-  | processArgs | processRun | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
-  | taskScope | taskSpawn
+  | processArgs | processRun | processRunCancel | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
+  | taskScope | taskScopeWith | taskSpawn
   | chanNew | chanCloneSender | chanSend | chanCloseSender | chanRecv | chanTryRecv | chanRecvTimeout | chanSelect2 | chanSelect2Timeout | chanCloseReceiver
   | oneshotNew | oneshotSend | oneshotRecv
   | reqChanNew | reqChanCloneSender | reqChanCall | reqChanCloseSender | reqChanAccept | reqChanAcceptTimeout | reqChanCloseReceiver
+  | cancelNew | cancelCloneToken | cancelTrigger | cancelCloseTrigger | cancelIsCancelled | cancelCloseToken
   deriving Repr, BEq, DecidableEq
 
 def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .dirList | .dirCreateAll
-  | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
-  | .taskScope | .taskSpawn
+  | .processArgs | .processRun | .processRunCancel | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
+  | .taskScope | .taskScopeWith | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanRecvTimeout | .chanSelect2 | .chanSelect2Timeout | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
-  | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanAcceptTimeout | .reqChanCloseReceiver => true
+  | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanAcceptTimeout | .reqChanCloseReceiver
+  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken => true
   | _ => false
 
 structure ResolvedFieldStep where
@@ -719,6 +721,8 @@ def preludeTypeEnv : TypeEnv :=
       , { name := "NotFound", tag := 2, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [] }
       , { name := "PermissionDenied", tag := 3, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [] }
       , { name := "OsError", tag := 4, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [.int] }
+      , { name := "TimedOut", tag := 5, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [] }
+      , { name := "Cancelled", tag := 6, typeName := "IoError", lifetimeParams := [], typeParams := [], fieldTys := [] }
       ]
     , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
     }
@@ -755,7 +759,21 @@ def preludeTypeEnv : TypeEnv :=
       ]
     , hasEq := true, hasOrd := true, hasHash := true, hasDebug := true, isBuiltin := true
     }
-  { adts := [ordering, maybe, result, ioError, tryRecv, recvTimeout, select2], records := [] }
+  let cancelTrigger : AdtInfo :=
+    { name := "CancelTrigger", displayName := "CancelTrigger", isLinear := true
+    , lifetimeParams := [], typeParams := []
+    , ctors :=
+      [ { name := "$CancelTrigger", tag := 0, typeName := "CancelTrigger", lifetimeParams := [], typeParams := [], fieldTys := [.uint64] } ]
+    , hasEq := false, hasOrd := false, hasHash := false, hasDebug := false, isBuiltin := true, isOpaqueExternal := true
+    }
+  let cancelToken : AdtInfo :=
+    { name := "CancelToken", displayName := "CancelToken", isLinear := true
+    , lifetimeParams := [], typeParams := []
+    , ctors :=
+      [ { name := "$CancelToken", tag := 0, typeName := "CancelToken", lifetimeParams := [], typeParams := [], fieldTys := [.uint64] } ]
+    , hasEq := false, hasOrd := false, hasHash := false, hasDebug := false, isBuiltin := true, isOpaqueExternal := true
+    }
+  { adts := [ordering, maybe, result, ioError, tryRecv, recvTimeout, select2, cancelTrigger, cancelToken], records := [] }
 
 private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
   let ordTy := InferTy.con "Ordering" [] []
@@ -1144,6 +1162,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Console", "eprintRaw" => some (.consoleEprintRaw, mono (.fn [.console, .borrow "_elid0" .string] .console))
   | "Console", "printInt" => some (.consolePrintInt, mono (.fn [.console, .int] .console))
   | "Console", "readLine" => some (.consoleReadLine, mono (.fn [.console] (.tuple [.console, resIoStr])))
+  | "Console", "readLineCancel" =>
+    some (.consoleReadLineCancel, mono (.fn [.console, .borrow "_elid0" (.con "CancelToken" [] []), .int] (.tuple [.console, resIoStr])))
   | "File", "openWrite" => some (.fileOpenWrite, mono (.fn [.borrow "_elid0" .string] resIoFile))
   | "File", "openAppend" => some (.fileOpenAppend, mono (.fn [.borrow "_elid0" .string] resIoFile))
   | "File", "openRead" => some (.fileOpenRead, mono (.fn [.borrow "_elid0" .string] resIoFile))
@@ -1158,6 +1178,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Dir", "createAll" => some (.dirCreateAll, mono (.fn [.borrow "_elid0" .string] resIoUnit))
   | "Process", "args" => some (.processArgs, mono (.fn [.unit] resIoStrs))
   | "Process", "run" => some (.processRun, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" (.array .string)] resIoProc))
+  | "Process", "runCancel" =>
+    some (.processRunCancel, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" (.array .string), .borrow "_elid2" (.con "CancelToken" [] []), .int] resIoProc))
   | "Env", "get" => some (.envGet, mono (.fn [.borrow "_elid0" .string] resIoMaybeStr))
   | "Time", "nowMs" => some (.timeNowMs, mono (.fn [.unit] .int))
   | "Time", "monotonicMs" => some (.timeMonotonicMs, mono (.fn [.unit] .int))
@@ -1166,6 +1188,9 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Task", "scope" =>
     some (.taskScope, { quantVars := [0], linearVars := [0], eqVars := []
                       , ty := .fn [.fn [.scope] (.tuple [.scope, .tVar 0])] (.tVar 0) })
+  | "Task", "scopeWith" =>
+    some (.taskScopeWith, { quantVars := [0, 1], linearVars := [0, 1], eqVars := []
+                          , ty := .fn [.tVar 0, .fn [.scope, .tVar 0] (.tuple [.scope, .tVar 1])] (.tVar 1) })
   | "Task", "spawn" =>
     some (.taskSpawn, { quantVars := [0], linearVars := [0], eqVars := []
                       , ty := .fn [.scope, .tVar 0, .fn [.tVar 0] .unit] .scope })
@@ -1236,6 +1261,18 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "ReqChannel", "closeReceiver" =>
     some (.reqChanCloseReceiver, { quantVars := [0, 1], linearVars := [], eqVars := []
                                  , ty := .fn [.reqReceiver (.tVar 0) (.tVar 1)] .unit })
+  | "Cancel", "new" =>
+    some (.cancelNew, mono (.fn [.unit] (.tuple [.con "CancelTrigger" [] [], .con "CancelToken" [] []])))
+  | "Cancel", "cloneToken" =>
+    some (.cancelCloneToken, mono (.fn [.borrow "_elid0" (.con "CancelToken" [] [])] (.con "CancelToken" [] [])))
+  | "Cancel", "trigger" =>
+    some (.cancelTrigger, mono (.fn [.con "CancelTrigger" [] []] .unit))
+  | "Cancel", "closeTrigger" =>
+    some (.cancelCloseTrigger, mono (.fn [.con "CancelTrigger" [] []] .unit))
+  | "Cancel", "isCancelled" =>
+    some (.cancelIsCancelled, mono (.fn [.borrow "_elid0" (.con "CancelToken" [] [])] .bool))
+  | "Cancel", "closeToken" =>
+    some (.cancelCloseToken, mono (.fn [.con "CancelToken" [] []] .unit))
   | _, _ => none
 
 private def collectTyExprVars (te : TyExpr) : List (String × Bool) :=
@@ -3738,9 +3775,9 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box", "Ord", "Hash",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
-     "Par", "Task", "Channel", "Oneshot", "ReqChannel",
+     "Par", "Task", "Channel", "Oneshot", "ReqChannel", "Cancel",
      "Unit", "Console", "File", "Dir", "Process", "Env", "Time", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
+     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut seenExposedOpenCtors : List String := []
   for imp in m.imports do
     let isStdExtension :=
@@ -3837,7 +3874,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
      "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
+     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut localTypeMap : List (String × String) := []
   let mut tenv : TypeEnv := { adts := preludeTypeEnv.adts ++ importedAdts, records := importedRecs }
 

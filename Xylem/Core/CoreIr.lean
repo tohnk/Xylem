@@ -248,6 +248,12 @@ inductive CoreUnOp where
   | reqChanCloseSender
   | reqChanAccept
   | reqChanCloseReceiver
+  | cancelNew
+  | cancelCloneToken
+  | cancelTrigger
+  | cancelCloseTrigger
+  | cancelIsCancelled
+  | cancelCloseToken
   | arrayAsSlice
   | sliceLen
   | sliceToArray
@@ -417,9 +423,12 @@ inductive CorePrimOp where
   | parJoin
   | parMap
   | taskScope
+  | taskScopeWith
   | taskSpawn
   | chanSelect2
   | chanSelect2Timeout
+  | consoleReadLineCancel
+  | processRunCancel
   | vecNew (dim : Nat)
   | arrayPop
   | arrayReplace

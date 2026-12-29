@@ -2149,6 +2149,10 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .string]) curSt false
     match args with | [c] => return (.unary .consoleReadLine c retTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Console.readLine" }
+  | .consoleReadLineCancel =>
+    let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .string]) curSt false
+    match args with | [c, tok, ms] => return (.primCall .consoleReadLineCancel [c, tok, ms] retTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Console.readLineCancel" }
   | .fileOpenWrite =>
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .file]) curSt false
     match args with | [p] => return (.unary .fileOpenWrite p resTy, s')
@@ -2204,6 +2208,10 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .tuple [.int, .string, .string]]) curSt false
     match args with | [progArg, argvArg] => return (.binary .processRun progArg argvArg resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Process.run" }
+  | .processRunCancel =>
+    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .tuple [.int, .string, .string]]) curSt false
+    match args with | [progArg, argvArg, tok, ms] => return (.primCall .processRunCancel [progArg, argvArg, tok, ms] resTy, s')
+                    | _ => throw { span := sp, message := "arity mismatch for Process.runCancel" }
   | .envGet =>
     let (_, s1) <- resolveConcreteTy 64 pctx [] [] sp (.con "Maybe" [] [.string]) curSt false
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .con "Maybe" [] [.string]]) s1 false
@@ -2224,6 +2232,9 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .taskScope =>
     match args with | [bodyFn] => return (.primCall .taskScope [bodyFn] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Task.scope" }
+  | .taskScopeWith =>
+    match args with | [envArg, bodyFn] => return (.primCall .taskScopeWith [envArg, bodyFn] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Task.scopeWith" }
   | .taskSpawn =>
     match args with | [sc, payload, fn] => return (.primCall .taskSpawn [sc, payload, fn] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Task.spawn" }
@@ -2287,6 +2298,24 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .reqChanCloseReceiver =>
     match args with | [r] => return (.unary .reqChanCloseReceiver r .unit, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for ReqChannel.closeReceiver" }
+  | .cancelNew =>
+    match args with | [u] => return (.unary .cancelNew u retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Cancel.new" }
+  | .cancelCloneToken =>
+    match args with | [tok] => return (.unary .cancelCloneToken tok retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Cancel.cloneToken" }
+  | .cancelTrigger =>
+    match args with | [trig] => return (.unary .cancelTrigger trig .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Cancel.trigger" }
+  | .cancelCloseTrigger =>
+    match args with | [trig] => return (.unary .cancelCloseTrigger trig .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Cancel.closeTrigger" }
+  | .cancelIsCancelled =>
+    match args with | [tok] => return (.unary .cancelIsCancelled tok .bool, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Cancel.isCancelled" }
+  | .cancelCloseToken =>
+    match args with | [tok] => return (.unary .cancelCloseToken tok .unit, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Cancel.closeToken" }
 
 /-- Pending ownership actions committed atomically once a pattern fully matches. -/
 structure PatCommit where

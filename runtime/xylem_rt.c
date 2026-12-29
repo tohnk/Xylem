@@ -5,6 +5,7 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -2372,6 +2373,85 @@ void xylem_reqchan_close_receiver(XyReqChannel *rc) {
     }
 }
 
+/* ========================== Layer 3 Cooperative Cancellation (`CancelToken`) ========================== */
+
+#define XY_IO_ERR_TIMED_OUT 1000001LL
+#define XY_IO_ERR_CANCELLED 1000002LL
+
+typedef struct XyCancel {
+    _Atomic bool cancelled;
+    _Atomic int64_t refcount; /* starts at 2: CancelTrigger + initial CancelToken */
+    int pipe_rd;
+    int pipe_wr;
+} XyCancel;
+
+static void xy_fd_set_nonblock_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
+static void xy_cancel_release(XyCancel *c) {
+    int64_t prev = atomic_fetch_sub_explicit(&c->refcount, 1, memory_order_acq_rel);
+    if (prev <= 0) {
+        xylem_trap("double close of Cancel handle detected");
+    }
+    if (prev == 1) {
+        close(c->pipe_rd);
+        close(c->pipe_wr);
+        xylem_free(c);
+        atomic_fetch_sub_explicit(&g_live_sync_objs, 1, memory_order_acq_rel);
+    }
+}
+
+uint64_t xylem_cancel_new(void) {
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) {
+        xylem_trap("failed to create cancel pipe");
+    }
+    xy_fd_set_nonblock_cloexec(fds[0]);
+    xy_fd_set_nonblock_cloexec(fds[1]);
+    XyCancel *c = (XyCancel *)xylem_alloc((int64_t)sizeof(XyCancel));
+    atomic_init(&c->cancelled, false);
+    atomic_init(&c->refcount, 2);
+    c->pipe_rd = fds[0];
+    c->pipe_wr = fds[1];
+    atomic_fetch_add_explicit(&g_live_sync_objs, 1, memory_order_relaxed);
+    return (uint64_t)(uintptr_t)c;
+}
+
+uint64_t xylem_cancel_clone_token(uint64_t h) {
+    XyCancel *c = (XyCancel *)(uintptr_t)h;
+    atomic_fetch_add_explicit(&c->refcount, 1, memory_order_relaxed);
+    return h;
+}
+
+void xylem_cancel_trigger(uint64_t h) {
+    XyCancel *c = (XyCancel *)(uintptr_t)h;
+    bool was = atomic_exchange_explicit(&c->cancelled, true, memory_order_acq_rel);
+    if (!was) {
+        uint8_t wake = 1;
+        ssize_t wr = write(c->pipe_wr, &wake, 1);
+        (void)wr;
+    }
+    xy_cancel_release(c);
+}
+
+void xylem_cancel_close_trigger(uint64_t h) {
+    xy_cancel_release((XyCancel *)(uintptr_t)h);
+}
+
+bool xylem_cancel_is_cancelled(uint64_t h) {
+    XyCancel *c = (XyCancel *)(uintptr_t)h;
+    return atomic_load_explicit(&c->cancelled, memory_order_acquire);
+}
+
+void xylem_cancel_close_token(uint64_t h) {
+    xy_cancel_release((XyCancel *)(uintptr_t)h);
+}
+
 /* ========================== Layer 3 Linear IO ========================== */
 
 void xylem_console_print(const XyString *s) {
@@ -2382,26 +2462,127 @@ void xylem_console_print_int(int64_t n) {
     xylem_print_i64(n);
 }
 
+/* Shared raw-FD stdin line buffer (Console is linear so single-owner access).
+ * Using raw read(STDIN_FILENO) avoids stdio FILE buffering mismatch with poll(). */
+static uint8_t g_stdin_buf[4096];
+static int64_t g_stdin_pos = 0;
+static int64_t g_stdin_len = 0;
+
 /* Read one line from stdin (stripping trailing \n and optional \r\n).
+ * Supports optional cooperative cancellation (`cancel != NULL`) and monotonic timeout
+ * (`has_timeout && timeout_ms >= 0`).
  * On Ok: returns non-NULL XyString* and sets *out_err = 0.
  * On clean EOF (0 bytes before EOF): returns NULL and sets *out_err = 0.
+ * On TimedOut: returns NULL and sets *out_err = XY_IO_ERR_TIMED_OUT.
+ * On Cancelled: returns NULL and sets *out_err = XY_IO_ERR_CANCELLED.
  * On OS I/O error: returns NULL and sets *out_err > 0 (POSIX errno).
  * On invalid UTF-8 at byte offset `bad`: returns NULL and sets *out_err = -(bad + 1) (< 0). */
-XyString *xylem_console_read_line(int64_t *out_err) {
+static XyString *xy_stdin_read_line(
+    XyCancel *cancel, bool has_timeout, int64_t timeout_ms, int64_t *out_err) {
+    if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+        *out_err = XY_IO_ERR_CANCELLED;
+        return NULL;
+    }
+    int64_t deadline_ns = (has_timeout && timeout_ms > 0) ? xy_deadline_ns_from_ms(timeout_ms) : 0;
     int64_t cap = 128;
     int64_t len = 0;
     uint8_t *buf = (uint8_t *)xylem_alloc(cap);
     bool got_any = false;
     for (;;) {
-        errno = 0;
-        int ch = fgetc(stdin);
-        if (ch == EOF) {
-            if (ferror(stdin)) {
+        if (g_stdin_pos < g_stdin_len) {
+            uint8_t ch = g_stdin_buf[g_stdin_pos++];
+            got_any = true;
+            if (ch == '\n') {
+                break;
+            }
+            if (len == cap) {
+                if (cap > INT64_MAX / 2) {
+                    xylem_free(buf);
+                    xylem_trap("console readLine buffer overflow");
+                }
+                int64_t new_cap = cap * 2;
+                uint8_t *nb = (uint8_t *)xylem_alloc(new_cap);
+                memcpy(nb, buf, (size_t)len);
+                xylem_free(buf);
+                buf = nb;
+                cap = new_cap;
+            }
+            buf[len++] = ch;
+            continue;
+        }
+        if (cancel != NULL || has_timeout) {
+            if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+                xylem_free(buf);
+                *out_err = XY_IO_ERR_CANCELLED;
+                return NULL;
+            }
+            int poll_ms = -1;
+            if (has_timeout) {
+                if (timeout_ms <= 0) {
+                    poll_ms = 0;
+                } else {
+                    int64_t rem_ns = deadline_ns - xy_monotonic_ns_raw();
+                    if (rem_ns <= 0) {
+                        xylem_free(buf);
+                        *out_err = XY_IO_ERR_TIMED_OUT;
+                        return NULL;
+                    }
+                    int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+                    poll_ms = (rem_ms > (int64_t)INT32_MAX) ? INT32_MAX : (int)rem_ms;
+                }
+            }
+            struct pollfd pfds[2];
+            pfds[0].fd = STDIN_FILENO;
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+            nfds_t nfds = 1;
+            if (cancel != NULL) {
+                pfds[1].fd = cancel->pipe_rd;
+                pfds[1].events = POLLIN;
+                pfds[1].revents = 0;
+                nfds = 2;
+            }
+            int pr = poll(pfds, nfds, poll_ms);
+            if (pr < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
                 int saved_errno = errno;
                 xylem_free(buf);
                 *out_err = (saved_errno > 0) ? (int64_t)saved_errno : 1;
                 return NULL;
             }
+            if (cancel != NULL &&
+                ((pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) ||
+                 atomic_load_explicit(&cancel->cancelled, memory_order_acquire))) {
+                xylem_free(buf);
+                *out_err = XY_IO_ERR_CANCELLED;
+                return NULL;
+            }
+            if (pr == 0) {
+                if (has_timeout && (timeout_ms <= 0 || xy_monotonic_ns_raw() >= deadline_ns)) {
+                    xylem_free(buf);
+                    *out_err = XY_IO_ERR_TIMED_OUT;
+                    return NULL;
+                }
+                continue;
+            }
+            if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                continue;
+            }
+        }
+        errno = 0;
+        ssize_t nr = read(STDIN_FILENO, g_stdin_buf, sizeof(g_stdin_buf));
+        if (nr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int saved_errno = errno;
+            xylem_free(buf);
+            *out_err = (saved_errno > 0) ? (int64_t)saved_errno : 1;
+            return NULL;
+        }
+        if (nr == 0) {
             if (!got_any) {
                 xylem_free(buf);
                 *out_err = 0;
@@ -2409,23 +2590,8 @@ XyString *xylem_console_read_line(int64_t *out_err) {
             }
             break;
         }
-        got_any = true;
-        if (ch == '\n') {
-            break;
-        }
-        if (len == cap) {
-            if (cap > INT64_MAX / 2) {
-                xylem_free(buf);
-                xylem_trap("console readLine buffer overflow");
-            }
-            int64_t new_cap = cap * 2;
-            uint8_t *nb = (uint8_t *)xylem_alloc(new_cap);
-            memcpy(nb, buf, (size_t)len);
-            xylem_free(buf);
-            buf = nb;
-            cap = new_cap;
-        }
-        buf[len++] = (uint8_t)ch;
+        g_stdin_pos = 0;
+        g_stdin_len = (int64_t)nr;
     }
     if (len > 0 && buf[len - 1] == '\r') {
         len--;
@@ -2440,6 +2606,15 @@ XyString *xylem_console_read_line(int64_t *out_err) {
     xylem_free(buf);
     *out_err = 0;
     return s;
+}
+
+XyString *xylem_console_read_line(int64_t *out_err) {
+    return xy_stdin_read_line(NULL, false, 0, out_err);
+}
+
+XyString *xylem_console_read_line_cancel(uint64_t cancel_h, int64_t timeout_ms, int64_t *out_err) {
+    XyCancel *c = (XyCancel *)(uintptr_t)cancel_h;
+    return xy_stdin_read_line(c, timeout_ms >= 0, timeout_ms, out_err);
 }
 
 void *xylem_file_open_write(const XyString *path, int64_t *out_err) {
@@ -2541,6 +2716,8 @@ XyString *xylem_file_read_all(void *fp_raw, int64_t *out_err) {
  *   code < 0  -> tag 1 (InvalidUtf8 Int), payload = -(code + 1)
  *   code == ENOENT -> tag 2 (NotFound), payload 0
  *   code == EACCES || code == EPERM -> tag 3 (PermissionDenied), payload 0
+ *   code == XY_IO_ERR_TIMED_OUT || code == ETIMEDOUT -> tag 5 (TimedOut), payload 0
+ *   code == XY_IO_ERR_CANCELLED || code == ECANCELED -> tag 6 (Cancelled), payload 0
  *   other code > 0 -> tag 4 (OsError Int), payload = code */
 int64_t xylem_io_error_classify(int64_t code, int64_t *out_payload) {
     if (code == 0) {
@@ -2558,6 +2735,14 @@ int64_t xylem_io_error_classify(int64_t code, int64_t *out_payload) {
     if (code == (int64_t)EACCES || code == (int64_t)EPERM) {
         *out_payload = 0;
         return 3;
+    }
+    if (code == XY_IO_ERR_TIMED_OUT || code == (int64_t)ETIMEDOUT) {
+        *out_payload = 0;
+        return 5;
+    }
+    if (code == XY_IO_ERR_CANCELLED || code == (int64_t)ECANCELED) {
+        *out_payload = 0;
+        return 6;
     }
     *out_payload = code;
     return 4;
@@ -3377,15 +3562,42 @@ static bool xylem_buf_append(uint8_t **buf, int64_t *len, int64_t *cap, const ui
     return true;
 }
 
-int64_t xylem_process_run(
+static void xy_process_kill_group_and_reap(pid_t pid) {
+    /* Terminate entire child process group (`-pid`), including backgrounded grandchildren. */
+    (void)kill(-pid, SIGTERM);
+    int status = 0;
+    for (int attempt = 0; attempt < 25; attempt++) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid || (w < 0 && errno == ECHILD)) {
+            return;
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 2000000L; /* 2ms */
+        nanosleep(&ts, NULL);
+    }
+    (void)kill(-pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
+static int64_t xy_process_run_impl(
     const XyString *prog,
     const XyArray *args,
+    XyCancel *cancel,
+    bool has_timeout,
+    int64_t timeout_ms,
     int64_t *out_code,
     XyString **out_stdout,
     XyString **out_stderr) {
     *out_code = 0;
     *out_stdout = NULL;
     *out_stderr = NULL;
+    if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+        return XY_IO_ERR_CANCELLED;
+    }
+    if (has_timeout && timeout_ms <= 0) {
+        return XY_IO_ERR_TIMED_OUT;
+    }
     if (prog->len == 0 || memchr(prog->data, '\0', (size_t)prog->len) != NULL) {
         return (int64_t)EINVAL;
     }
@@ -3395,6 +3607,8 @@ int64_t xylem_process_run(
             return (int64_t)EINVAL;
         }
     }
+    int64_t deadline_ns = has_timeout ? xy_deadline_ns_from_ms(timeout_ms) : 0;
+
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
     int exec_pipe[2] = {-1, -1};
@@ -3430,6 +3644,8 @@ int64_t xylem_process_run(
         return (e > 0) ? (int64_t)e : 1;
     }
     if (pid == 0) {
+        /* Place child and any spawned grandchildren into an isolated process group. */
+        (void)setpgid(0, 0);
         close(out_pipe[0]);
         close(err_pipe[0]);
         close(exec_pipe[0]);
@@ -3444,6 +3660,7 @@ int64_t xylem_process_run(
         _exit(127);
     }
 
+    (void)setpgid(pid, pid);
     xylem_free(c_argv);
     close(out_pipe[1]);
     close(err_pipe[1]);
@@ -3454,17 +3671,50 @@ int64_t xylem_process_run(
     uint8_t *ebuf = NULL;
     int64_t elen = 0, ecap = 0;
 
-    struct pollfd pfds[2];
-    pfds[0].fd = out_pipe[0]; pfds[0].events = POLLIN;
-    pfds[1].fd = err_pipe[0]; pfds[1].events = POLLIN;
+    struct pollfd pfds[3];
+    pfds[0].fd = out_pipe[0]; pfds[0].events = POLLIN; pfds[0].revents = 0;
+    pfds[1].fd = err_pipe[0]; pfds[1].events = POLLIN; pfds[1].revents = 0;
+    nfds_t nfds = 2;
+    if (cancel != NULL) {
+        pfds[2].fd = cancel->pipe_rd; pfds[2].events = POLLIN; pfds[2].revents = 0;
+        nfds = 3;
+    }
     int open_cnt = 2;
     uint8_t chunk[4096];
+    int64_t abort_err = 0;
 
     while (open_cnt > 0) {
-        int pr = poll(pfds, 2, -1);
+        if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+            abort_err = XY_IO_ERR_CANCELLED;
+            break;
+        }
+        int poll_ms = -1;
+        if (has_timeout) {
+            int64_t rem_ns = deadline_ns - xy_monotonic_ns_raw();
+            if (rem_ns <= 0) {
+                abort_err = XY_IO_ERR_TIMED_OUT;
+                break;
+            }
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            poll_ms = (rem_ms > (int64_t)INT32_MAX) ? INT32_MAX : (int)rem_ms;
+        }
+        int pr = poll(pfds, nfds, poll_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        if (cancel != NULL &&
+            ((pfds[2].revents & (POLLIN | POLLHUP | POLLERR)) ||
+             atomic_load_explicit(&cancel->cancelled, memory_order_acquire))) {
+            abort_err = XY_IO_ERR_CANCELLED;
+            break;
+        }
+        if (pr == 0) {
+            if (has_timeout && xy_monotonic_ns_raw() >= deadline_ns) {
+                abort_err = XY_IO_ERR_TIMED_OUT;
+                break;
+            }
+            continue;
         }
         for (int idx = 0; idx < 2; idx++) {
             if (pfds[idx].fd < 0) continue;
@@ -3487,12 +3737,65 @@ int64_t xylem_process_run(
     if (pfds[0].fd >= 0) close(pfds[0].fd);
     if (pfds[1].fd >= 0) close(pfds[1].fd);
 
+    if (abort_err != 0) {
+        close(exec_pipe[0]);
+        xylem_free(obuf);
+        xylem_free(ebuf);
+        xy_process_kill_group_and_reap(pid);
+        return abort_err;
+    }
+
     int exec_errno = 0;
     ssize_t enr = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
     close(exec_pipe[0]);
 
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (cancel != NULL || has_timeout) {
+        for (;;) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) {
+                break;
+            }
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (cancel != NULL && atomic_load_explicit(&cancel->cancelled, memory_order_acquire)) {
+                abort_err = XY_IO_ERR_CANCELLED;
+                break;
+            }
+            int wait_ms = 5;
+            if (has_timeout) {
+                int64_t rem_ns = deadline_ns - xy_monotonic_ns_raw();
+                if (rem_ns <= 0) {
+                    abort_err = XY_IO_ERR_TIMED_OUT;
+                    break;
+                }
+                int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+                if (rem_ms < wait_ms) wait_ms = (int)rem_ms;
+            }
+            if (cancel != NULL) {
+                struct pollfd cpfd;
+                cpfd.fd = cancel->pipe_rd;
+                cpfd.events = POLLIN;
+                cpfd.revents = 0;
+                (void)poll(&cpfd, 1, wait_ms);
+            } else {
+                struct timespec ts;
+                ts.tv_sec = 0;
+                ts.tv_nsec = (long)wait_ms * 1000000L;
+                nanosleep(&ts, NULL);
+            }
+        }
+        if (abort_err != 0) {
+            xylem_free(obuf);
+            xylem_free(ebuf);
+            xy_process_kill_group_and_reap(pid);
+            return abort_err;
+        }
+    } else {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
 
     if (enr == (ssize_t)sizeof(exec_errno) && exec_errno != 0) {
         xylem_free(obuf);
@@ -3526,6 +3829,27 @@ int64_t xylem_process_run(
         *out_code = 1;
     }
     return 0;
+}
+
+int64_t xylem_process_run(
+    const XyString *prog,
+    const XyArray *args,
+    int64_t *out_code,
+    XyString **out_stdout,
+    XyString **out_stderr) {
+    return xy_process_run_impl(prog, args, NULL, false, 0, out_code, out_stdout, out_stderr);
+}
+
+int64_t xylem_process_run_cancel(
+    const XyString *prog,
+    const XyArray *args,
+    uint64_t cancel_h,
+    int64_t timeout_ms,
+    int64_t *out_code,
+    XyString **out_stdout,
+    XyString **out_stderr) {
+    XyCancel *c = (XyCancel *)(uintptr_t)cancel_h;
+    return xy_process_run_impl(prog, args, c, timeout_ms >= 0, timeout_ms, out_code, out_stdout, out_stderr);
 }
 
 int64_t xylem_time_now_ms(void) {

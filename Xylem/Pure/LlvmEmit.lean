@@ -1978,6 +1978,37 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     .ok (emitMakePair "ptr" aStr mbLlvm phiR st)
   | .reqChanCloseReceiver =>
     .ok ("0", emitLine s!"  call void @xylem_reqchan_close_receiver(ptr {aStr})" st)
+  | .cancelNew =>
+    let (h, st) := freshReg "canh" st
+    let (w, st) := freshReg "canw" st
+    let st := emitLine s!"  {h} = call i64 @xylem_cancel_new()" st
+    let st := emitLine s!"  {w} = insertvalue \{ i64 } undef, i64 {h}, 0" st
+    .ok (emitMakePair "{ i64 }" w "{ i64 }" w st)
+  | .cancelCloneToken =>
+    let (raw, st) := freshReg "canraw" st
+    let (h, st) := freshReg "cancl" st
+    let (w, st) := freshReg "canclw" st
+    let st := emitLine s!"  {raw} = extractvalue \{ i64 } {aStr}, 0" st
+    let st := emitLine s!"  {h} = call i64 @xylem_cancel_clone_token(i64 {raw})" st
+    let st := emitLine s!"  {w} = insertvalue \{ i64 } undef, i64 {h}, 0" st
+    .ok (w, st)
+  | .cancelTrigger =>
+    let (raw, st) := freshReg "canraw" st
+    let st := emitLine s!"  {raw} = extractvalue \{ i64 } {aStr}, 0" st
+    .ok ("0", emitLine s!"  call void @xylem_cancel_trigger(i64 {raw})" st)
+  | .cancelCloseTrigger =>
+    let (raw, st) := freshReg "canraw" st
+    let st := emitLine s!"  {raw} = extractvalue \{ i64 } {aStr}, 0" st
+    .ok ("0", emitLine s!"  call void @xylem_cancel_close_trigger(i64 {raw})" st)
+  | .cancelIsCancelled =>
+    let (raw, st) := freshReg "canraw" st
+    let (b, st) := freshReg "canis" st
+    let st := emitLine s!"  {raw} = extractvalue \{ i64 } {aStr}, 0" st
+    .ok (b, emitLine s!"  {b} = call zeroext i1 @xylem_cancel_is_cancelled(i64 {raw})" st)
+  | .cancelCloseToken =>
+    let (raw, st) := freshReg "canraw" st
+    let st := emitLine s!"  {raw} = extractvalue \{ i64 } {aStr}, 0" st
+    .ok ("0", emitLine s!"  call void @xylem_cancel_close_token(i64 {raw})" st)
   | .consoleReadLine => do
     let resName <- match resTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for Console.readLine"
     let resLlvm <- llvmTyChecked prog (.adt resName)
@@ -3773,6 +3804,26 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitLine s!"  call void @xylem_scope_join_and_free(ptr {scOut})" st
     let st := emitLine s!"  call void {llvmDropName bodyAtom.ty}(ptr {bodyStr})" st
     .ok (resVal, st)
+  | .taskScopeWith, [envAtom, bodyAtom] => do
+    let resLlvm <- llvmTyChecked prog retTy
+    let envLlvm <- llvmTyChecked prog envAtom.ty
+    let envStr <- renderAtom vmap envAtom
+    let bodyStr <- renderAtom vmap bodyAtom
+    let (sc, st) := freshReg "tscope" st
+    let st := emitLine s!"  {sc} = call ptr @xylem_scope_new()" st
+    let (vtab, st) := emitLoadField "{ ptr, ptr }" bodyStr 0 "ptr" st
+    let (env, st) := emitLoadField "{ ptr, ptr }" bodyStr 1 "ptr" st
+    let (callFn, st) := emitLoadField "{ ptr, ptr, ptr }" vtab 0 "ptr" st
+    let pairTy := llvmStructTy ["ptr", resLlvm]
+    let (pairVal, st) := freshReg "tspair" st
+    let (scOut, st) := freshReg "tssc" st
+    let (resVal, st) := freshReg "tsres" st
+    let st := emitLine s!"  {pairVal} = call {pairTy} {callFn}(ptr {env}, ptr {sc}, {envLlvm} {envStr})" st
+    let st := emitLine s!"  {scOut} = extractvalue {pairTy} {pairVal}, 0" st
+    let st := emitLine s!"  {resVal} = extractvalue {pairTy} {pairVal}, 1" st
+    let st := emitLine s!"  call void @xylem_scope_join_and_free(ptr {scOut})" st
+    let st := emitLine s!"  call void {llvmDropName bodyAtom.ty}(ptr {bodyStr})" st
+    .ok (resVal, st)
   | .taskSpawn, [scAtom, payloadAtom, fnAtom] => do
     let pLlvm <- llvmTyChecked prog payloadAtom.ty
     let scStr <- renderAtom vmap scAtom
@@ -3845,6 +3896,67 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let (phiR, st) := freshReg "s2phi" st
     let st := emitLine s!"  {phiR} = phi {selLlvm} [ {v0}, %{fEnd} ], [ {v1}, %{sEnd} ], [ {v2}, %{fcEnd} ], [ {v3}, %{scEnd} ], [ {v4}, %{bcEnd} ], [ {v5}, %{toEnd} ]" st
     .ok (emitMakeTriple "ptr" r1Str "ptr" r2Str selLlvm phiR st)
+  | .consoleReadLineCancel, [cAtom, tokAtom, msAtom] => do
+    let resName <- match retTy with | .tuple [_, .adt n] => .ok n | _ => .error "unexpected return type for Console.readLineCancel"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let cStr <- renderAtom vmap cAtom
+    let tokStr <- renderAtom vmap tokAtom
+    let msStr <- renderAtom vmap msAtom
+    let (errSlot, st) := emitEntryAlloca "rlcerrp" "i64" st
+    let (rawTok, st) := freshReg "rlctok" st
+    let (sPtr, st) := freshReg "rlcstr" st
+    let (errVal, st) := freshReg "rlcerr" st
+    let st := emitLine s!"  {rawTok} = extractvalue \{ i64 } {tokStr}, 0" st
+    let st := emitLine s!"  {sPtr} = call ptr @xylem_console_read_line_cancel(i64 {rawTok}, i64 {msStr}, ptr {errSlot})" st
+    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
+    let (resVal, st) <- emitResultPtrNonNull prog resName sPtr errVal true st
+    .ok (emitMakePair "i8" cStr resLlvm resVal st)
+  | .processRunCancel, [progAtom, argvAtom, tokAtom, msAtom] => do
+    let resName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for Process.runCancel"
+    let resLlvm <- llvmTyChecked prog (.adt resName)
+    let progStr <- renderAtom vmap progAtom
+    let argvStr <- renderAtom vmap argvAtom
+    let tokStr <- renderAtom vmap tokAtom
+    let msStr <- renderAtom vmap msAtom
+    let tupLlvm := llvmStructTy ["i64", "ptr", "ptr"]
+    let (codeSlot, st) := emitEntryAlloca "prccode" "i64" st
+    let (outSlot, st) := emitEntryAlloca "prcout" "ptr" st
+    let (errStrSlot, st) := emitEntryAlloca "prcerr" "ptr" st
+    let (errCode, st) := freshReg "prcrc" st
+    let (isOk, st) := freshReg "prcok" st
+    let (okLbl, st) := freshLbl "prc_ok" st
+    let (errLbl, st) := freshLbl "prc_err" st
+    let (mergeLbl, st) := freshLbl "prc_merge" st
+    let (rawTok, st) := freshReg "prctok" st
+    let st := emitLine s!"  {rawTok} = extractvalue \{ i64 } {tokStr}, 0" st
+    let st := emitLine s!"  {errCode} = call i64 @xylem_process_run_cancel(ptr {progStr}, ptr {argvStr}, i64 {rawTok}, i64 {msStr}, ptr {codeSlot}, ptr {outSlot}, ptr {errStrSlot})" st
+    let st := emitLine s!"  {isOk} = icmp eq i64 {errCode}, 0" st
+    let st := emitLine s!"  br i1 {isOk}, label %{okLbl}, label %{errLbl}" st
+    let st := emitLabel okLbl st
+    let (cVal, st) := freshReg "prcc" st
+    let (oVal, st) := freshReg "prco" st
+    let (eVal, st) := freshReg "prce" st
+    let (t1, st) := freshReg "prct1" st
+    let (t2, st) := freshReg "prct2" st
+    let (t3, st) := freshReg "prct3" st
+    let st := emitLine s!"  {cVal} = load i64, ptr {codeSlot}" st
+    let st := emitLine s!"  {oVal} = load ptr, ptr {outSlot}" st
+    let st := emitLine s!"  {eVal} = load ptr, ptr {errStrSlot}" st
+    let st := emitLine s!"  {t1} = insertvalue {tupLlvm} undef, i64 {cVal}, 0" st
+    let st := emitLine s!"  {t2} = insertvalue {tupLlvm} {t1}, ptr {oVal}, 1" st
+    let st := emitLine s!"  {t3} = insertvalue {tupLlvm} {t2}, ptr {eVal}, 2" st
+    let (okVal, st) <- emitMakeCtor prog resName 1 [(tupLlvm, t3)] st
+    let okEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel errLbl st
+    let (ioTy, ioVal, st) <- emitIoErrorFromCode prog errCode st
+    let (errValR, st) <- emitMakeCtor prog resName 0 [(ioTy, ioVal)] st
+    let errEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "prcphi" st
+    let st := emitLine s!"  {phiR} = phi {resLlvm} [ {okVal}, %{okEnd} ], [ {errValR}, %{errEnd} ]" st
+    .ok (phiR, st)
   | .arrayPop, [arrAtom] => do
     let (elemTy, mbName) <-
       match retTy with
@@ -4656,6 +4768,7 @@ private def collectExprMeta (fuel : Nat) (acc : MetaAcc) (e : CoreExpr) : Except
       let inElemTy := match arrAtom.ty.unborrow with | .array e => e | other => other
       .ok (acc.addDrop fAtom.ty |>.addParMap inElemTy outElemTy)
     | .primCall .taskScope [bodyAtom] _ => .ok (acc.addDrop bodyAtom.ty)
+    | .primCall .taskScopeWith [_, bodyAtom] _ => .ok (acc.addDrop bodyAtom.ty)
     | .primCall .taskSpawn [_, pAtom, fnAtom] _ =>
       .ok (acc.addDrop fnAtom.ty |>.addTaskSpawn pAtom.ty fnAtom.ty)
     | .letVal _ _ rhs body => do
@@ -5853,6 +5966,12 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare zeroext i1 @xylem_reqchan_accept(ptr, ptr, ptr)"
        , "declare i32 @xylem_reqchan_accept_timeout(ptr, i64, ptr, ptr)"
        , "declare void @xylem_reqchan_close_receiver(ptr)"
+       , "declare i64 @xylem_cancel_new()"
+       , "declare i64 @xylem_cancel_clone_token(i64)"
+       , "declare void @xylem_cancel_trigger(i64)"
+       , "declare void @xylem_cancel_close_trigger(i64)"
+       , "declare zeroext i1 @xylem_cancel_is_cancelled(i64)"
+       , "declare void @xylem_cancel_close_token(i64)"
        , "declare void @xylem_init_args(i32, ptr)"
        , "declare zeroext i1 @xylem_float_parse(ptr, i64, ptr)"
        , "declare void @xylem_console_print(ptr)"
@@ -5861,6 +5980,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare void @xylem_console_eprint_raw(ptr)"
        , "declare void @xylem_console_print_int(i64)"
        , "declare ptr @xylem_console_read_line(ptr)"
+       , "declare ptr @xylem_console_read_line_cancel(i64, i64, ptr)"
        , "declare ptr @xylem_file_open_write(ptr, ptr)"
        , "declare ptr @xylem_file_open_append(ptr, ptr)"
        , "declare ptr @xylem_file_open_read(ptr, ptr)"
@@ -5875,6 +5995,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare i64 @xylem_dir_create_all(ptr)"
        , "declare ptr @xylem_process_args(ptr)"
        , "declare i64 @xylem_process_run(ptr, ptr, ptr, ptr, ptr)"
+       , "declare i64 @xylem_process_run_cancel(ptr, ptr, i64, i64, ptr, ptr, ptr)"
        , "declare ptr @xylem_env_get(ptr, ptr, ptr)"
        , "declare i64 @xylem_time_now_ms()"
        , "declare i64 @xylem_time_monotonic_ms()"

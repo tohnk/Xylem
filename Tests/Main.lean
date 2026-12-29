@@ -2167,6 +2167,47 @@ private def testRejections : IO Unit := do
      "      _ = ReqChannel.closeReceiver rx\n" ++
      "  in c\n")
     "linear"
+  assertReject "stage3_cancel_forbidden_in_core"
+    ("core module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let (trig, tok) = Cancel.new ()\n" ++
+     "      _ = Cancel.closeTrigger trig\n" ++
+     "      _ = Cancel.closeToken tok\n" ++
+     "  in 0\n")
+    "only permitted in a `shell` module"
+  assertReject "stage3_cancel_trigger_undischarged"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (_trig, tok) = Cancel.new ()\n" ++
+     "      _ = Cancel.closeToken tok\n" ++
+     "  in c\n")
+    "linear"
+  assertReject "stage3_cancel_token_undischarged"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (trig, _tok) = Cancel.new ()\n" ++
+     "      _ = Cancel.closeTrigger trig\n" ++
+     "  in c\n")
+    "linear"
+  assertReject "stage3_cancel_trigger_double_fire"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let (trig, tok) = Cancel.new ()\n" ++
+     "      _ = Cancel.trigger trig\n" ++
+     "      _ = Cancel.trigger trig\n" ++
+     "      _ = Cancel.closeToken tok\n" ++
+     "  in c\n")
+    "use of moved value `trig`"
+  assertReject "stage3_scope_with_borrow_env_param_rejected"
+    ("shell module M exposing (main)\n\n" ++
+     "main : Console -> Console\nmain c =\n" ++
+     "  let owned = \"moved_in\"\n" ++
+     "      _ = Task.scopeWith owned (\\sc s ->\n" ++
+     "        let r = &s\n" ++
+     "            sc = Task.spawn sc () (\\_u -> let _ = String.length r in ())\n" ++
+     "        in (sc, ()))\n" ++
+     "  in c\n")
+    "spawned task cannot borrow local variable `s` declared inside `Task.scope`"
   -- Stage 2 (linear SlotMap + SlotMap.drain) rejections
   assertReject "stage2_linear_slotmap_undischarged_rejected"
     ("shell module M exposing (main)\n\n" ++
@@ -5029,7 +5070,9 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "  InvalidUtf8 off -> -(off + 1)\n" ++
     "  NotFound -> 2\n" ++
     "  PermissionDenied -> 13\n" ++
-    "  OsError n -> n\n\n" ++
+    "  OsError n -> n\n" ++
+    "  TimedOut -> 110\n" ++
+    "  Cancelled -> 125\n\n" ++
     "main : Console -> Console\n" ++
     "main c =\n" ++
     "  let path = \"out/m3_io_test.txt\"\n" ++
@@ -5665,6 +5708,131 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     [("ReadLineShell.xy", readLineSrc)] []
     (ByteArray.mk #[0x41, 0xFF, 0x0A])
     "-2\n0\n0\n"
+
+  -- 8b. Cooperative OS-level Cancellation (`CancelToken`) + `Process.runCancel` (timeout + group kill + live cancel)
+  --     + `Console.readLineCancel` (normal read + pre-cancelled)!
+  let cancelProcSrc :=
+    "shell module CancelProcTest exposing (main)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let (trA, tkA) = Cancel.new ()\n" ++
+    "      tkA2 = Cancel.cloneToken &tkA\n" ++
+    "      okInit = not (Cancel.isCancelled &tkA) && not (Cancel.isCancelled &tkA2)\n" ++
+    "      _ = Cancel.closeTrigger trA\n" ++
+    "      okUnfired = not (Cancel.isCancelled &tkA) && not (Cancel.isCancelled &tkA2)\n" ++
+    "      _ = Cancel.closeToken tkA\n" ++
+    "      _ = Cancel.closeToken tkA2\n" ++
+    "      (trB, tkB) = Cancel.new ()\n" ++
+    "      okEcho = case Process.runCancel &\"echo\" &[\"hello_cancel\"] &tkB 1000 of\n" ++
+    "        Ok (code, out, _err) -> (code == 0) && (out == \"hello_cancel\\n\")\n" ++
+    "        Err _ -> False\n" ++
+    "      t0 = Time.monotonicMs ()\n" ++
+    "      okBgTimeout = case Process.runCancel &\"sh\" &[\"-c\", \"sleep 4 & echo started\"] &tkB 60 of\n" ++
+    "        Err TimedOut -> True\n" ++
+    "        _ -> False\n" ++
+    "      bgMs = Time.monotonicMs () - t0\n" ++
+    "      okBgFast = bgMs < 1500\n" ++
+    "      _ = Cancel.closeTrigger trB\n" ++
+    "      _ = Cancel.closeToken tkB\n" ++
+    "      (trC, tkC) = Cancel.new ()\n" ++
+    "      tkCRef = &tkC\n" ++
+    "      t1 = Time.monotonicMs ()\n" ++
+    "      okLiveCancel = Task.scopeWith trC (\\sc trIn ->\n" ++
+    "        let sc = Task.spawn sc trIn (\\tr ->\n" ++
+    "              let _ = Time.sleepMs 30\n" ++
+    "              in Cancel.trigger tr)\n" ++
+    "            res = Process.runCancel &\"sh\" &[\"-c\", \"sleep 5\"] tkCRef (-1)\n" ++
+    "            ok = case res of\n" ++
+    "              Err Cancelled -> True\n" ++
+    "              _ -> False\n" ++
+    "        in (sc, ok))\n" ++
+    "      cancelMs = Time.monotonicMs () - t1\n" ++
+    "      okPreCancelled = Cancel.isCancelled &tkC && (case Process.runCancel &\"echo\" &[\"never\"] &tkC 1000 of\n" ++
+    "        Err Cancelled -> True\n" ++
+    "        _ -> False)\n" ++
+    "      _ = Cancel.closeToken tkC\n" ++
+    "      (trD, tkD) = Cancel.new ()\n" ++
+    "      (c, lr1) = Console.readLineCancel c &tkD 1000\n" ++
+    "      okLine1 = case lr1 of\n" ++
+    "        Ok s -> s == \"line_one\"\n" ++
+    "        Err _ -> False\n" ++
+    "      _ = Cancel.trigger trD\n" ++
+    "      (c, lr2) = Console.readLineCancel c &tkD 1000\n" ++
+    "      okPreLine = case lr2 of\n" ++
+    "        Err Cancelled -> True\n" ++
+    "        _ -> False\n" ++
+    "      _ = Cancel.closeToken tkD\n" ++
+    "  in case okInit && okUnfired && okEcho && okBgTimeout && okBgFast && okLiveCancel && (cancelMs < 1500) && okPreCancelled && okLine1 && okPreLine of\n" ++
+    "    True -> Console.print c &\"cancel_proc_ok\"\n" ++
+    "    False -> Console.print c &\"cancel_proc_bad\"\n"
+  runNativeCaseWithStdin tc "stage3_cancel_token_process_and_readline"
+    [("CancelProcTest.xy", cancelProcSrc)] []
+    ("line_one\nline_two\n".toUTF8)
+    "cancel_proc_ok\n"
+
+  -- 8c. Live open-pipe `Console.readLineCancel` timeout + mid-read `Cancel.trigger` inside `Task.scope` (-O3 & ASan+UBSan)!
+  let cancelStdinSrc :=
+    "shell module CancelStdinPipe exposing (main)\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let (tr, tk) = Cancel.new ()\n" ++
+    "      tkRef = &tk\n" ++
+    "      t0 = Time.monotonicMs ()\n" ++
+    "      (c, rTo) = Console.readLineCancel c tkRef 25\n" ++
+    "      okTo = case rTo of\n" ++
+    "        Err TimedOut -> True\n" ++
+    "        _ -> False\n" ++
+    "      (c, okCan) = Task.scopeWith (c, tr) (\\sc (c, tr) ->\n" ++
+    "        let sc = Task.spawn sc tr (\\t ->\n" ++
+    "              let _ = Time.sleepMs 25\n" ++
+    "              in Cancel.trigger t)\n" ++
+    "            (c, rCan) = Console.readLineCancel c tkRef (-1)\n" ++
+    "            ok = case rCan of\n" ++
+    "              Err Cancelled -> True\n" ++
+    "              _ -> False\n" ++
+    "        in (sc, (c, ok)))\n" ++
+    "      elapsed = Time.monotonicMs () - t0\n" ++
+    "      _ = Cancel.closeToken tk\n" ++
+    "  in case okTo && okCan && (elapsed < 1000) of\n" ++
+    "    True -> Console.print c &\"cancel_stdin_pipe_ok\"\n" ++
+    "    False -> Console.print c &\"cancel_stdin_pipe_bad\"\n"
+  do
+    let prog <-
+      match compileModulesToCore [("CancelStdinPipe.xy", cancelStdinSrc)] with
+      | .ok p => pure p
+      | .error e =>
+        throw <| IO.userError s!"FAIL [stage3_cancel_stdin_pipe]: compile error at {e.file}:{e.span.startPos.line}:{e.span.startPos.col}: {e.message}"
+    let outDir : System.FilePath := "out/m3_native"
+    IO.FS.createDirAll outDir
+    let llPath := outDir / "stage3_cancel_stdin_pipe.ll"
+    let ll <-
+      match emitLlvmModule prog true with
+      | .ok s => pure s
+      | .error err => throw <| IO.userError s!"FAIL [stage3_cancel_stdin_pipe]: emitLlvmModule failed: {err}"
+    IO.FS.writeFile llPath ll
+    match <- verifyLlvmIr tc llPath with
+    | .ok () => pure ()
+    | .error err => throw <| IO.userError s!"FAIL [stage3_cancel_stdin_pipe]: opt verify failed:\n{err}"
+    for (modeName, flags) in ([ ("O3", #["-O3"]), ("asan", #["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]) ] : List (String × Array String)) do
+      let binPath := outDir / s!"stage3_cancel_stdin_pipe_{modeName}"
+      match <- compileLlvmIr tc llPath ["runtime/xylem_rt.c"] binPath flags with
+      | .ok () => pure ()
+      | .error err => throw <| IO.userError s!"FAIL [stage3_cancel_stdin_pipe/{modeName}]: clang failed:\n{err}"
+      let child <- IO.Process.spawn {
+        cmd := binPath.toString
+        args := #[]
+        env := leakEnv
+        stdin := .piped
+        stdout := .piped
+        stderr := .piped
+      }
+      -- Keep `child.stdin` open while child runs so stdin genuinely blocks until timed out & cancelled!
+      let stdoutStr <- child.stdout.readToEnd
+      let stderrStr <- child.stderr.readToEnd
+      let ec <- child.wait
+      let _ := child.stdin
+      if ec != 0 || stdoutStr != "cancel_stdin_pipe_ok\n" then
+        throw <| IO.userError s!"FAIL [stage3_cancel_stdin_pipe/{modeName}]: exit={ec} stdout=`{stdoutStr}` stderr=`{stderrStr}`"
 
   -- 9. Layer 4 FFI with Int32, UInt32, UInt64, Float32 + Float32 NaN boundary trap!
   let fixedFfiShimPath : System.FilePath := "out/v1_fixed_ffi_shim.c"

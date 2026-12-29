@@ -84,14 +84,15 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex | .gcIdCompare
   | .ordCompare | .hashHash
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .dirList | .dirCreateAll
-  | .processArgs | .processRun | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
-  | .taskScope | .taskSpawn
+  | .processArgs | .processRun | .processRunCancel | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
+  | .taskScope | .taskScopeWith | .taskSpawn
   | .chanNew | .chanCloneSender | .chanSend | .chanCloseSender | .chanRecv | .chanTryRecv | .chanRecvTimeout | .chanSelect2 | .chanSelect2Timeout | .chanCloseReceiver
   | .oneshotNew | .oneshotSend | .oneshotRecv
-  | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanAcceptTimeout | .reqChanCloseReceiver => false
+  | .reqChanNew | .reqChanCloneSender | .reqChanCall | .reqChanCloseSender | .reqChanAccept | .reqChanAcceptTimeout | .reqChanCloseReceiver
+  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken => false
 
 /-- Exhaustive expected argument arity for every `BuiltinOp`. -/
 def BuiltinOp.arity : BuiltinOp -> Nat
@@ -121,7 +122,8 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .taskScope
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
   | .oneshotNew | .oneshotRecv
-  | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver => 1
+  | .reqChanNew | .reqChanCloneSender | .reqChanCloseSender | .reqChanAccept | .reqChanCloseReceiver
+  | .cancelNew | .cancelCloneToken | .cancelTrigger | .cancelCloseTrigger | .cancelIsCancelled | .cancelCloseToken => 1
   | .intWrapAdd _ | .intWrapSub _ | .intWrapMul _
   | .intBitAnd _ | .intBitOr _ | .intBitXor _
   | .intShl _ | .intLshr _ | .intAshr _ | .intRotl _ | .intRotr _
@@ -147,12 +149,12 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .ordCompare
   | .parJoin | .parMap
   | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .processRun
-  | .chanSend | .chanRecvTimeout | .chanSelect2 | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout => 2
+  | .chanSend | .chanRecvTimeout | .chanSelect2 | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout | .taskScopeWith => 2
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
   | .stringSlice | .stringTrySlice | .strSliceSub | .strSliceTrySub
-  | .slotMapSet | .slotMapUpdate | .slotMapDrain | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn | .chanSelect2Timeout => 3
-  | .gcArenaCompact => 4
+  | .slotMapSet | .slotMapUpdate | .slotMapDrain | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn | .chanSelect2Timeout | .consoleReadLineCancel => 3
+  | .gcArenaCompact | .processRunCancel => 4
 
 def intWidthPrefix : IntWidth -> String
   | .i64 => "Int"
@@ -347,6 +349,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .consoleEprintRaw => "Console.eprintRaw"
   | .consolePrintInt => "Console.printInt"
   | .consoleReadLine => "Console.readLine"
+  | .consoleReadLineCancel => "Console.readLineCancel"
   | .fileOpenWrite => "File.openWrite"
   | .fileOpenAppend => "File.openAppend"
   | .fileOpenRead => "File.openRead"
@@ -361,12 +364,14 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .dirCreateAll => "Dir.createAll"
   | .processArgs => "Process.args"
   | .processRun => "Process.run"
+  | .processRunCancel => "Process.runCancel"
   | .envGet => "Env.get"
   | .timeNowMs => "Time.nowMs"
   | .timeMonotonicMs => "Time.monotonicMs"
   | .timeMonotonicNs => "Time.monotonicNs"
   | .timeSleepMs => "Time.sleepMs"
   | .taskScope => "Task.scope"
+  | .taskScopeWith => "Task.scopeWith"
   | .taskSpawn => "Task.spawn"
   | .chanNew => "Channel.new"
   | .chanCloneSender => "Channel.cloneSender"
@@ -388,6 +393,12 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .reqChanAccept => "ReqChannel.accept"
   | .reqChanAcceptTimeout => "ReqChannel.acceptTimeout"
   | .reqChanCloseReceiver => "ReqChannel.closeReceiver"
+  | .cancelNew => "Cancel.new"
+  | .cancelCloneToken => "Cancel.cloneToken"
+  | .cancelTrigger => "Cancel.trigger"
+  | .cancelCloseTrigger => "Cancel.closeTrigger"
+  | .cancelIsCancelled => "Cancel.isCancelled"
+  | .cancelCloseToken => "Cancel.closeToken"
 
 /-- Fail-closed type-parameter substitution in `HolExport` (`C3-S1-7`). -/
 def substHolTyExport (fuel : Nat) (env : List (String × HolTy)) (t : HolTy) : Except String HolTy :=

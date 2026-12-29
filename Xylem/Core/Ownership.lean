@@ -1098,14 +1098,19 @@ private def checkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Li
       let mut rem := args
       let isTaskScopeCall :=
         match callee with
-        | .builtinRef .taskScope _ _ _ => true
+        | .builtinRef .taskScope _ _ _ | .builtinRef .taskScopeWith _ _ _ => true
         | _ => false
       let argCtx :=
-        if isTaskScopeCall then
+        match callee with
+        | .builtinRef .taskScope _ _ _ =>
           match args with
           | [.lambda _ _ _ _] => { ctx with taskScopeBarrier := some (ctx.nextScope + 2) }
           | _ => { ctx with taskScopeBarrier := some (ctx.nextScope + 1) }
-        else ctx
+        | .builtinRef .taskScopeWith _ _ _ =>
+          -- `env` parameter is bound at `lamScope = ctx.nextScope + 1` and dropped before
+          -- `xylem_scope_join_and_free`, so forbid spawned tasks from borrowing it or inner locals!
+          { ctx with taskScopeBarrier := some (ctx.nextScope + 1) }
+        | _ => ctx
       for a in args do
         rem := rem.drop 1
         let later <- rem.foldlM (fun acc x => do

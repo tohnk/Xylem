@@ -490,9 +490,10 @@ def hasTopLevelEqInLetItem (st : PState) : Bool :=
         | _ => go fuel' (pos + 1) depth
   go (st.tokens.size - st.pos + 1) st.pos 0
 
-/-- Scan the current `let` item RHS at nesting depth 0 to check whether `!var` threading appears. -/
+/-- Scan the current `let` item RHS to check whether `!var` threading appears at top-level
+    or inside plain parenthesized call-argument wrappers (excluding `let`/`case`/`\`/brackets/braces). -/
 def hasTopLevelBangInLetItem (st : PState) : Bool :=
-  let rec go (fuel : Nat) (pos : Nat) (depth : Nat) : Bool :=
+  let rec go (fuel : Nat) (pos : Nat) (ctxStack : List Bool) : Bool :=
     match fuel with
     | 0 => false
     | fuel' + 1 =>
@@ -501,13 +502,64 @@ def hasTopLevelBangInLetItem (st : PState) : Bool :=
       | some tok =>
         match tok.kind with
         | .eof => false
-        | .bang => if depth == 0 then true else go fuel' (pos + 1) depth
-        | .vSemi | .kwIn => if depth == 0 then false else go fuel' (pos + 1) depth
-        | .lParen | .lBracket | .lBrace | .vOpen => go fuel' (pos + 1) (depth + 1)
+        | .bang => if ctxStack.all id then true else go fuel' (pos + 1) ctxStack
+        | .vSemi | .kwIn => if ctxStack.isEmpty then false else go fuel' (pos + 1) ctxStack
+        | .kwLet | .kwCase | .backslash =>
+          if ctxStack.isEmpty then false else go fuel' (pos + 1) ctxStack
+        | .lParen =>
+          let nextIsCtrl :=
+            match st.tokens[pos + 1]? with
+            | some nt => nt.kind == TokKind.kwLet || nt.kind == TokKind.kwCase || nt.kind == TokKind.backslash
+            | none => false
+          go fuel' (pos + 1) ((!nextIsCtrl) :: ctxStack)
+        | .lBracket | .lBrace | .vOpen => go fuel' (pos + 1) (false :: ctxStack)
         | .rParen | .rBracket | .rBrace | .vClose =>
-          if depth == 0 then false else go fuel' (pos + 1) (depth - 1)
-        | _ => go fuel' (pos + 1) depth
-  go (st.tokens.size - st.pos + 1) st.pos 0
+          match ctxStack with
+          | [] => false
+          | _ :: rest => go fuel' (pos + 1) rest
+        | _ => go fuel' (pos + 1) ctxStack
+  go (st.tokens.size - st.pos + 1) st.pos []
+
+/-- Check whether a parenthesized subexpression starting at `(` (`st.pos`) is a plain single-expression
+    wrapper (not a tuple, `let`, `case`, or lambda) containing a hoistable `!var` call. -/
+def hasBangInsideParens (st : PState) : Bool :=
+  if st.peek.kind != TokKind.lParen then false
+  else
+    let startPos := st.pos + 1
+    let firstIsCtrl :=
+      match st.tokens[startPos]? with
+      | some nt => nt.kind == TokKind.kwLet || nt.kind == TokKind.kwCase || nt.kind == TokKind.backslash || nt.kind == TokKind.rParen
+      | none => true
+    if firstIsCtrl then false
+    else
+      let rec go (fuel : Nat) (pos : Nat) (ctxStack : List Bool) (sawBang : Bool) : Bool :=
+        match fuel with
+        | 0 => false
+        | fuel' + 1 =>
+          match st.tokens[pos]? with
+          | none => false
+          | some tok =>
+            match tok.kind with
+            | .eof => false
+            | .comma => if ctxStack.isEmpty then false else go fuel' (pos + 1) ctxStack sawBang
+            | .bang => go fuel' (pos + 1) ctxStack (sawBang || ctxStack.all id)
+            | .lParen =>
+              let nextIsCtrl :=
+                match st.tokens[pos + 1]? with
+                | some nt => nt.kind == TokKind.kwLet || nt.kind == TokKind.kwCase || nt.kind == TokKind.backslash
+                | none => false
+              go fuel' (pos + 1) ((!nextIsCtrl) :: ctxStack) sawBang
+            | .lBracket | .lBrace | .vOpen => go fuel' (pos + 1) (false :: ctxStack) sawBang
+            | .rParen =>
+              match ctxStack with
+              | [] => sawBang
+              | _ :: rest => go fuel' (pos + 1) rest sawBang
+            | .rBracket | .rBrace | .vClose =>
+              match ctxStack with
+              | [] => false
+              | _ :: rest => go fuel' (pos + 1) rest sawBang
+            | _ => go fuel' (pos + 1) ctxStack sawBang
+      go (st.tokens.size - startPos + 1) startPos [] false
 
 def parseBangVar (st : PState) : PResult (String × Span) :=
   let bangTok := st.peek
@@ -566,6 +618,13 @@ mutual
       | .kwLet => parseLet fuel' st
       | .kwCase => parseCase fuel' st
       | .backslash => parseLambda fuel' st
+      | .kwTry =>
+        let tryTok := st.peek
+        let st1 := { st with pos := st.pos + 1 }
+        match parseExpr fuel' st1 with
+        | .error e => .error e
+        | .ok (inner, st2) =>
+          .ok (.tryExpr inner (Span.merge tryTok.span inner.span), st2)
       | _ => parseBinExpr fuel' 1 st
 
   def parseLambda (fuel : Nat) (st : PState) : PResult Expr :=
@@ -637,22 +696,23 @@ mutual
           let bind : LetBind := { pat := .wild sp, rhs := cleanExpr, kind := kind, span := sp }
           parseLetBinds fuel' st3 (bind :: acc)
       else if st1.peek.kind == TokKind.kwTry then
-        -- Bare `try expr` statement (e.g. `try File.write !f &"hi"` or `try validate x`), expecting `Unit` payload.
+        -- Bare `try expr` statement (e.g. `try File.write !f &"hi"` or `try Result.mapErr AppIo (File.write !f &"hi")`), expecting `Unit` payload.
         let tryTok := st1.peek
         let st2 := { st1 with pos := st1.pos + 1 }
-        let rhsRes : PResult (Expr × List (String × Span)) :=
+        let rhsRes : PResult (Expr × List (String × Span) × List LetBind) :=
           if hasTopLevelBangInLetItem st2 then parseLetRhs fuel' st2
           else
             match parseExpr fuel' st2 with
-            | .ok (e, stNext) => .ok ((e, []), stNext)
+            | .ok (e, stNext) => .ok ((e, [], []), stNext)
             | .error e => .error e
         match rhsRes with
         | .error e => .error e
-        | .ok ((rhs, toks), st3) =>
+        | .ok ((rhs, toks, hoisted), st3) =>
           let sp := Span.merge tryTok.span rhs.span
+          let accH := hoisted.reverse ++ acc
           if toks.isEmpty then
             let bind : LetBind := { pat := .unitLit tryTok.span, rhs := rhs, kind := .tryBind, span := sp }
-            parseLetBinds fuel' st3 (bind :: acc)
+            parseLetBinds fuel' st3 (bind :: accH)
           else
             let tmpName := s!"tryVal${tryTok.span.startPos.offset}"
             let tmpPat := Pat.var tmpName tryTok.span
@@ -661,7 +721,7 @@ mutual
             | .ok fullPat =>
               let step1 : LetBind := { pat := fullPat, rhs := rhs, kind := .normal, span := sp }
               let step2 : LetBind := { pat := .unitLit tryTok.span, rhs := .var tmpName tryTok.span, kind := .tryBind, span := sp }
-              parseLetBinds fuel' st3 (step2 :: step1 :: acc)
+              parseLetBinds fuel' st3 (step2 :: step1 :: accH)
       else if hasTopLevelEqInLetItem st1 then
         match parsePat fuel' st1 with
         | .error e => .error e
@@ -672,19 +732,20 @@ mutual
             if st3.peek.kind == TokKind.kwTry then
               let tryTok := st3.peek
               let st4 := { st3 with pos := st3.pos + 1 }
-              let rhsRes : PResult (Expr × List (String × Span)) :=
+              let rhsRes : PResult (Expr × List (String × Span) × List LetBind) :=
                 if hasTopLevelBangInLetItem st4 then parseLetRhs fuel' st4
                 else
                   match parseExpr fuel' st4 with
-                  | .ok (e, stNext) => .ok ((e, []), stNext)
+                  | .ok (e, stNext) => .ok ((e, [], []), stNext)
                   | .error e => .error e
               match rhsRes with
               | .error e => .error e
-              | .ok ((rhs, toks), st5) =>
+              | .ok ((rhs, toks, hoisted), st5) =>
                 let sp := Span.merge pat.span rhs.span
+                let accH := hoisted.reverse ++ acc
                 if toks.isEmpty then
                   let bind : LetBind := { pat := pat, rhs := rhs, kind := .tryBind, span := sp }
-                  parseLetBinds fuel' st5 (bind :: acc)
+                  parseLetBinds fuel' st5 (bind :: accH)
                 else
                   let tmpName := s!"tryVal${tryTok.span.startPos.offset}"
                   let tmpPat := Pat.var tmpName tryTok.span
@@ -693,62 +754,103 @@ mutual
                   | .ok fullPat =>
                     let step1 : LetBind := { pat := fullPat, rhs := rhs, kind := .normal, span := sp }
                     let step2 : LetBind := { pat := pat, rhs := .var tmpName tryTok.span, kind := .tryBind, span := sp }
-                    parseLetBinds fuel' st5 (step2 :: step1 :: acc)
+                    parseLetBinds fuel' st5 (step2 :: step1 :: accH)
             else
-              let rhsRes : PResult (Expr × List (String × Span)) :=
+              let rhsRes : PResult (Expr × List (String × Span) × List LetBind) :=
                 if hasTopLevelBangInLetItem st3 then
                   parseLetRhs fuel' st3
                 else
                   match parseExpr fuel' st3 with
-                  | .ok (e, stNext) => .ok ((e, []), stNext)
+                  | .ok (e, stNext) => .ok ((e, [], []), stNext)
                   | .error e => .error e
               match rhsRes with
               | .error e => .error e
-              | .ok ((rhs, toks), st4) =>
+              | .ok ((rhs, toks, hoisted), st4) =>
+                let accH := hoisted.reverse ++ acc
                 match buildThreadedPat (some pat) toks rhs.span with
                 | .error e => .error e
                 | .ok fullPat =>
                   let bind : LetBind := { pat := fullPat, rhs := rhs, span := Span.merge pat.span rhs.span }
-                  parseLetBinds fuel' st4 (bind :: acc)
+                  parseLetBinds fuel' st4 (bind :: accH)
       else
         -- Bare `!token`-threading statement (e.g. `Console.print !c &"hi"` or `!c |> Console.print &"hi"`).
         match parseLetRhs fuel' st1 with
         | .error e => .error e
-        | .ok ((rhs, toks), st2) =>
+        | .ok ((rhs, toks, hoisted), st2) =>
+          let accH := hoisted.reverse ++ acc
           match buildThreadedPat none toks rhs.span with
           | .error e => .error e
           | .ok fullPat =>
             let bind : LetBind := { pat := fullPat, rhs := rhs, span := rhs.span }
-            parseLetBinds fuel' st2 (bind :: acc)
+            parseLetBinds fuel' st2 (bind :: accH)
 
-  def parseLetRhs (fuel : Nat) (st : PState) : PResult (Expr × List (String × Span)) :=
+  def parseHoistedParenBang (fuel : Nat) (seenToks : List (String × Span)) (st : PState) :
+      PResult (Expr × List (String × Span) × List LetBind) :=
+    match fuel with
+    | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
+    | fuel' + 1 =>
+      let lpTok := st.peek
+      let st1 := { st with pos := st.pos + 1 }
+      match parseLetRhs fuel' st1 with
+      | .error e => .error e
+      | .ok ((innerExpr, innerToks, innerHoisted), st2) =>
+        match expectTok .rParen st2 with
+        | .error e => .error e
+        | .ok (rpTok, st3) =>
+          let fullSpan := Span.merge lpTok.span rpTok.span
+          let addAll (acc : List (String × Span)) (xs : List (String × Span)) :
+              Except ParseError (List (String × Span)) :=
+            xs.foldlM addThreadedVar acc
+          match addAll seenToks innerToks with
+          | .error e => .error e
+          | .ok seen' =>
+            if innerToks.isEmpty then
+              .ok ((innerExpr, seen', innerHoisted), st3)
+            else
+              let tmpName := s!"bangTmp${lpTok.span.startPos.offset}"
+              let tmpPat := Pat.var tmpName fullSpan
+              match buildThreadedPat (some tmpPat) innerToks innerExpr.span with
+              | .error e => .error e
+              | .ok fullPat =>
+                let hoistBind : LetBind := { pat := fullPat, rhs := innerExpr, kind := .normal, span := fullSpan }
+                .ok ((.var tmpName fullSpan, seen', innerHoisted ++ [hoistBind]), st3)
+
+  def parseLetRhs (fuel : Nat) (st : PState) : PResult (Expr × List (String × Span) × List LetBind) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
       match st.peek.kind with
       | .kwLet | .kwCase | .backslash | .minus | .kwNot =>
         match parseExpr fuel' st with
-        | .ok (e, st') => .ok ((e, []), st')
+        | .ok (e, st') => .ok ((e, [], []), st')
         | .error e => .error e
       | .bang =>
         match parseBangVar st with
         | .error e => .error e
         | .ok ((name, sp), st1) =>
           if st1.peek.kind != TokKind.pipeGt then
-            .error { span := st1.peek.span, message := s!"expected `|>` after `!{name}` (or pass `!{name}` as an argument to a call)" }
+            .error { span := st1.peek.span, message := s!"expected `|>` after `!{name}` (use `not x` for boolean negation, or pass `!{name}` as an argument to a call)" }
           else
-            parseThreadedPipeLoop fuel' (.var name sp) [(name, sp)] st1
+            parseThreadedPipeLoop fuel' (.var name sp) [(name, sp)] [(name, sp)] [] st1
       | _ =>
-        match parsePostfix fuel' st with
+        let headRes : PResult (Expr × List (String × Span) × List LetBind) :=
+          if hasBangInsideParens st then
+            parseHoistedParenBang fuel' [] st
+          else
+            match parsePostfix fuel' st with
+            | .ok (h, st1) => .ok ((h, [], []), st1)
+            | .error e => .error e
+        match headRes with
         | .error e => .error e
-        | .ok (head, st1) =>
-          match parseThreadedAppLoop fuel' head [] st1 with
+        | .ok ((head, seen0, hoisted0), st1) =>
+          match parseThreadedAppLoop fuel' head [] seen0 hoisted0 st1 with
           | .error e => .error e
-          | .ok ((appExpr, toks), st2) =>
-            parseThreadedPipeLoop fuel' appExpr toks st2
+          | .ok ((appExpr, toks, seen1, hoisted1), st2) =>
+            parseThreadedPipeLoop fuel' appExpr toks seen1 hoisted1 st2
 
   def parseThreadedAppLoop (fuel : Nat) (fn : Expr) (toks : List (String × Span))
-      (st : PState) : PResult (Expr × List (String × Span)) :=
+      (seenToks : List (String × Span)) (hoisted : List LetBind)
+      (st : PState) : PResult (Expr × List (String × Span) × List (String × Span) × List LetBind) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -756,21 +858,27 @@ mutual
         match parseBangVar st with
         | .error e => .error e
         | .ok ((name, sp), st1) =>
-          match addThreadedVar toks (name, sp) with
+          match addThreadedVar seenToks (name, sp) with
           | .error e => .error e
-          | .ok toks' =>
+          | .ok seen' =>
             let arg := Expr.var name sp
-            parseThreadedAppLoop fuel' (.app fn arg (Span.merge fn.span sp)) toks' st1
+            parseThreadedAppLoop fuel' (.app fn arg (Span.merge fn.span sp)) (toks ++ [(name, sp)]) seen' hoisted st1
+      else if hasBangInsideParens st then
+        match parseHoistedParenBang fuel' seenToks st with
+        | .error e => .error e
+        | .ok ((arg, seen', moreHoisted), st1) =>
+          parseThreadedAppLoop fuel' (.app fn arg (Span.merge fn.span arg.span)) toks seen' (hoisted ++ moreHoisted) st1
       else if canStartAtom st.peek.kind then
         match parsePostfix fuel' st with
         | .error e => .error e
         | .ok (arg, st1) =>
-          parseThreadedAppLoop fuel' (.app fn arg (Span.merge fn.span arg.span)) toks st1
+          parseThreadedAppLoop fuel' (.app fn arg (Span.merge fn.span arg.span)) toks seenToks hoisted st1
       else
-        .ok ((fn, toks), st)
+        .ok ((fn, toks, seenToks, hoisted), st)
 
   def parseThreadedPipeLoop (fuel : Nat) (lhs : Expr) (toks : List (String × Span))
-      (st : PState) : PResult (Expr × List (String × Span)) :=
+      (seenToks : List (String × Span)) (hoisted : List LetBind)
+      (st : PState) : PResult (Expr × List (String × Span) × List LetBind) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -779,20 +887,20 @@ mutual
         match parsePostfix fuel' st1 with
         | .error e => .error e
         | .ok (rhsHead, st2) =>
-          match parseThreadedAppLoop fuel' rhsHead toks st2 with
+          match parseThreadedAppLoop fuel' rhsHead toks seenToks hoisted st2 with
           | .error e => .error e
-          | .ok ((rhsApp, toks'), st3) =>
+          | .ok ((rhsApp, toks', seen', hoisted'), st3) =>
             let piped := desugarPipe lhs rhsApp (Span.merge lhs.span rhsApp.span)
-            parseThreadedPipeLoop fuel' piped toks' st3
+            parseThreadedPipeLoop fuel' piped toks' seen' hoisted' st3
       else if !toks.isEmpty then
         match binOpInfo? st.peek.kind with
         | some _ =>
           .error { span := st.peek.span, message := s!"cannot combine `!var` threading with binary operator {st.peek.kind.describe}" }
         | none =>
-          .ok ((lhs, toks), st)
+          .ok ((lhs, toks, hoisted), st)
       else
         match parseBinLoop fuel' 1 false lhs st with
-        | .ok (e, st') => .ok ((e, []), st')
+        | .ok (e, st') => .ok ((e, [], hoisted), st')
         | .error e => .error e
 
   def parseCase (fuel : Nat) (st : PState) : PResult Expr :=
@@ -1000,7 +1108,9 @@ mutual
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
       if st.peek.kind == TokKind.bang then
-        .error { span := st.peek.span, message := "`!var` linear/state threading is only permitted as a direct argument of a `let`-bound call (e.g. `let f !x arg` or `let res = f !x arg`)" }
+        .error { span := st.peek.span, message := "`!var` linear/state threading is only permitted in a `let` binding RHS (use `not x` for boolean negation; for linear threading write e.g. `let f !x arg` or `let res = f !x arg`)" }
+      else if st.peek.kind == TokKind.kwTry then
+        .error { span := st.peek.span, message := "`try` in an argument position must be parenthesized (e.g. `Ok (try expr)`) or placed in a `let` RHS / `case` arm" }
       else if canStartAtom st.peek.kind then
         match parsePostfix fuel' st with
         | .error e => .error e
@@ -1215,9 +1325,9 @@ mutual
               | .error err => .error err
               | .ok (_, st3) => .ok (e, st3)
       | .bang =>
-        .error { span := tok.span, message := "`!var` linear/state threading is only permitted as a direct argument of a `let`-bound call (e.g. `let f !x arg` or `let res = f !x arg`)" }
+        .error { span := tok.span, message := "`!var` linear/state threading is only permitted in a `let` binding RHS (use `not x` for boolean negation; for linear threading write e.g. `let f !x arg` or `let res = f !x arg`)" }
       | .kwTry =>
-        .error { span := tok.span, message := "`try` is only permitted as the RHS of a `let` binding (e.g. `let x = try expr in ...`)" }
+        .error { span := tok.span, message := "`try` in an argument position must be parenthesized (e.g. `Ok (try expr)`) or placed in a `let` RHS / `case` arm" }
       | .kwDefer =>
         .error { span := tok.span, message := "`defer` is only permitted as a statement inside a `let` block" }
       | .kwErrdefer =>

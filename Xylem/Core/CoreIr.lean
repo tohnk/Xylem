@@ -256,6 +256,7 @@ inductive CoreUnOp where
   | secMapNew
   | secMapLen
   | secMapClear
+  | compactSecMapNew
   | gcArenaNew
   | gcArenaLen
   | gcIdIndex
@@ -481,6 +482,9 @@ inductive CorePrimOp where
   | secMapSet
   | secMapGet
   | secMapRemove
+  | compactSecMapSet
+  | compactSecMapGet
+  | compactSecMapRemove
   | gcArenaTryGet
   | gcArenaSet
   | gcArenaCompact

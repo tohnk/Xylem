@@ -294,7 +294,7 @@ def resolveConcreteTy (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     | .compactSlotId e =>
       let (ce, s') <- resolveConcreteTy fuel' pctx fnSubst tyMap sp e st useSubst
       return (.compactSlotId ce, s')
-    | .secondaryMap k v =>
+    | .secondaryMap k v | .compactSecondaryMap k v =>
       let (ck, s1) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp k st useSubst
       let (cv, s2) <- resolveConcreteTy fuel' pctx fnSubst tyMap sp v s1 useSubst
       return (.secondaryMap ck cv, s2)
@@ -2143,6 +2143,24 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .secMapLen =>
     match args with | [sec] => return (.unary .secMapLen sec .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for SecondaryMap.len" }
+  | .compactSecMapNew =>
+    match args with | [sm] => return (.unary .compactSecMapNew sm retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSecondaryMap.new" }
+  | .compactSecMapSet =>
+    match args with | [sec, id, v] => return (.primCall .compactSecMapSet [sec, id, v] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSecondaryMap.set" }
+  | .compactSecMapGet =>
+    match args with | [sec, id] => return (.primCall .compactSecMapGet [sec, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSecondaryMap.get" }
+  | .compactSecMapRemove =>
+    match args with | [sec, id] => return (.primCall .compactSecMapRemove [sec, id] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSecondaryMap.remove" }
+  | .compactSecMapClear =>
+    match args with | [sec] => return (.unary .secMapClear sec retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSecondaryMap.clear" }
+  | .compactSecMapLen =>
+    match args with | [sec] => return (.unary .secMapLen sec .int, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for CompactSecondaryMap.len" }
   | .gcArenaNew =>
     let siteUid := Int.ofNat (curSt.nextTemp + 1)
     let st' := { curSt with nextTemp := curSt.nextTemp + 1 }

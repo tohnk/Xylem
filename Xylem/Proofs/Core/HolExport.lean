@@ -417,6 +417,9 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .secMapNew => some .secMapNew
   | .secMapClear => some .secMapClear
   | .secMapLen => some .secMapLen
+  | .compactSecMapNew => some .compactSecMapNew
+  | .compactSecMapClear => some .secMapClear
+  | .compactSecMapLen => some .secMapLen
   | .gcArenaNew => some .gcArenaNew
   | .gcArenaLen => some .gcArenaLen
   | .gcIdIndex => some .gcIdIndex
@@ -512,6 +515,9 @@ def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
   | .secMapSet => some .secMapSet
   | .secMapGet => some .secMapGet
   | .secMapRemove => some .secMapRemove
+  | .compactSecMapSet => some .compactSecMapSet
+  | .compactSecMapGet => some .compactSecMapGet
+  | .compactSecMapRemove => some .compactSecMapRemove
   | .gcArenaTryGet => some .gcArenaTryGet
   | .gcArenaSet => some .gcArenaSet
   | .gcArenaCompact => some .gcArenaCompact
@@ -574,6 +580,9 @@ theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
   | secMapSet => exact ⟨.secMapSet, rfl⟩
   | secMapGet => exact ⟨.secMapGet, rfl⟩
   | secMapRemove => exact ⟨.secMapRemove, rfl⟩
+  | compactSecMapSet => exact ⟨.compactSecMapSet, rfl⟩
+  | compactSecMapGet => exact ⟨.compactSecMapGet, rfl⟩
+  | compactSecMapRemove => exact ⟨.compactSecMapRemove, rfl⟩
   | gcArenaTryGet => exact ⟨.gcArenaTryGet, rfl⟩
   | gcArenaSet => exact ⟨.gcArenaSet, rfl⟩
   | gcArenaCompact => exact ⟨.gcArenaCompact, rfl⟩
@@ -822,6 +831,10 @@ theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
     have hOk := checkedI64_ofNat_ok_of_le liveLen hFit.2.1
     simp [liftIntResult, hOk]
   · -- `secMapLen`
+    rename_i liveLen
+    have hOk := checkedI64_ofNat_ok_of_le liveLen hFit.2
+    simp [liftIntResult, hOk]
+  · -- `compactSecMapLen`
     rename_i liveLen
     have hOk := checkedI64_ofNat_ok_of_le liveLen hFit.2
     simp [liftIntResult, hOk]

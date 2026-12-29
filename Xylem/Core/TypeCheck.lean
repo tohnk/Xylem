@@ -54,6 +54,7 @@ inductive InferTy where
   | compactSlotMap (elem : InferTy)
   | compactSlotId (elem : InferTy)
   | secondaryMap (keyElem : InferTy) (valElem : InferTy)
+  | compactSecondaryMap (keyElem : InferTy) (valElem : InferTy)
   | gcArena (elem : InferTy)
   | gcId (elem : InferTy)
   | scope
@@ -111,6 +112,7 @@ def applySubstLoop (fuel : Nat) (s : Subst) (t : InferTy) : InferTy :=
     | .compactSlotMap e => .compactSlotMap (applySubstLoop fuel' s e)
     | .compactSlotId e => .compactSlotId (applySubstLoop fuel' s e)
     | .secondaryMap k v => .secondaryMap (applySubstLoop fuel' s k) (applySubstLoop fuel' s v)
+    | .compactSecondaryMap k v => .compactSecondaryMap (applySubstLoop fuel' s k) (applySubstLoop fuel' s v)
     | .gcArena e => .gcArena (applySubstLoop fuel' s e)
     | .gcId e => .gcId (applySubstLoop fuel' s e)
     | .scope => .scope
@@ -175,6 +177,7 @@ def InferTy.render : InferTy -> String :=
       | .compactSlotMap e => s!"CompactSlotMap {go fuel' e}"
       | .compactSlotId e => s!"CompactSlotId {go fuel' e}"
       | .secondaryMap k v => s!"SecondaryMap ({go fuel' k}) ({go fuel' v})"
+      | .compactSecondaryMap k v => s!"CompactSecondaryMap ({go fuel' k}) ({go fuel' v})"
       | .gcArena e => s!"GcArena {go fuel' e}"
       | .gcId e => s!"GcId {go fuel' e}"
       | .scope => "Scope"
@@ -196,7 +199,7 @@ def InferTy.render : InferTy -> String :=
           let s := go fuel' a
           match a with
           | .con _ _ (_ :: _) | .fn _ _ _ | .array _ | .slice _ _ | .strSlice _ | .box _ | .arena _
-          | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+          | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .compactSecondaryMap _ _ | .gcArena _ | .gcId _
           | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => s!"({s})"
           | _ => s
         dispN ++ " " ++ String.intercalate " " (ltParts ++ argParts)
@@ -222,7 +225,7 @@ def occursInLoop (fuel : Nat) (id : Nat) (s : Subst) (t : InferTy) : Bool :=
     | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope => false
     | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => occursInLoop fuel' id s e
-    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => occursInLoop fuel' id s q || occursInLoop fuel' id s r
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r => occursInLoop fuel' id s q || occursInLoop fuel' id s r
     | .tuple es => es.any (occursInLoop fuel' id s)
     | .con _ _ args => args.any (occursInLoop fuel' id s)
     | .fn ps ret _ => ps.any (occursInLoop fuel' id s) || occursInLoop fuel' id s ret
@@ -282,6 +285,8 @@ mutual
       | .compactSlotMap e1, .compactSlotMap e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .compactSlotId e1, .compactSlotId e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .secondaryMap k1 v1, .secondaryMap k2 v2 =>
+        unifyListLoop fuel' rigidVars sp [(k1, k2), (v1, v2)] s
+      | .compactSecondaryMap k1 v1, .compactSecondaryMap k2 v2 =>
         unifyListLoop fuel' rigidVars sp [(k1, k2), (v1, v2)] s
       | .gcArena e1, .gcArena e2 => unifyLoop fuel' rigidVars sp e1 e2 s
       | .gcId e1, .gcId e2 => unifyLoop fuel' rigidVars sp e1 e2 s
@@ -410,6 +415,7 @@ inductive BuiltinOp where
   | slotMapNew | slotMapInsert | slotMapGet | slotMapSet | slotMapUpdate | slotMapRemove | slotMapLen | slotMapDrain | slotIdCompare
   | compactSlotMapNew | compactSlotMapInsert | compactSlotMapGet | compactSlotMapSet | compactSlotMapUpdate | compactSlotMapRemove | compactSlotMapLen | compactSlotMapDrain | compactSlotIdCompare
   | secMapNew | secMapSet | secMapGet | secMapRemove | secMapClear | secMapLen
+  | compactSecMapNew | compactSecMapSet | compactSecMapGet | compactSecMapRemove | compactSecMapClear | compactSecMapLen
   | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcIdCompare | gcArenaCompact
   | ordCompare | hashHash
   | parJoin | parMap
@@ -600,6 +606,7 @@ private def substVars (mapping : List (Nat × InferTy)) (t : InferTy) : InferTy 
       | .compactSlotMap e => .compactSlotMap (go fuel' e)
       | .compactSlotId e => .compactSlotId (go fuel' e)
       | .secondaryMap k v => .secondaryMap (go fuel' k) (go fuel' v)
+      | .compactSecondaryMap k v => .compactSecondaryMap (go fuel' k) (go fuel' v)
       | .gcArena e => .gcArena (go fuel' e)
       | .gcId e => .gcId (go fuel' e)
       | .sender e => .sender (go fuel' e)
@@ -657,7 +664,7 @@ def classifyOwnership (tenv : TypeEnv) (linearVars : List Nat) (s : Subst) (t : 
         match go fuel' visited e with
         | .linear => .linear
         | _ => .affine
-      | .secondaryMap _ v =>
+      | .secondaryMap _ v | .compactSecondaryMap _ v =>
         match go fuel' visited v with
         | .linear => .linear
         | _ => .affine
@@ -1182,6 +1189,24 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "SecondaryMap", "len" =>
     some (.secMapLen, { quantVars := [0, 1], linearVars := [0], eqVars := []
                       , ty := .fn [.borrow "_elid0" (.secondaryMap (.tVar 0) (.tVar 1))] .int })
+  | "CompactSecondaryMap", "new" =>
+    some (.compactSecMapNew, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                             , ty := .fn [.borrow "_elid0" (.compactSlotMap (.tVar 0))] (.compactSecondaryMap (.tVar 0) (.tVar 1)) })
+  | "CompactSecondaryMap", "set" =>
+    some (.compactSecMapSet, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                             , ty := .fn [.compactSecondaryMap (.tVar 0) (.tVar 1), .compactSlotId (.tVar 0), .tVar 1] (.compactSecondaryMap (.tVar 0) (.tVar 1)) })
+  | "CompactSecondaryMap", "get" =>
+    some (.compactSecMapGet, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                             , ty := .fn [.borrow "a" (.compactSecondaryMap (.tVar 0) (.tVar 1)), .compactSlotId (.tVar 0)] (.con "Maybe" [] [.borrow "a" (.tVar 1)]) })
+  | "CompactSecondaryMap", "remove" =>
+    some (.compactSecMapRemove, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                                , ty := .fn [.compactSecondaryMap (.tVar 0) (.tVar 1), .compactSlotId (.tVar 0)] (.tuple [.compactSecondaryMap (.tVar 0) (.tVar 1), .con "Maybe" [] [.tVar 1]]) })
+  | "CompactSecondaryMap", "clear" =>
+    some (.compactSecMapClear, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                               , ty := .fn [.compactSecondaryMap (.tVar 0) (.tVar 1)] (.compactSecondaryMap (.tVar 0) (.tVar 1)) })
+  | "CompactSecondaryMap", "len" =>
+    some (.compactSecMapLen, { quantVars := [0, 1], linearVars := [0], eqVars := []
+                             , ty := .fn [.borrow "_elid0" (.compactSecondaryMap (.tVar 0) (.tVar 1))] .int })
   | "GcArena", "new" =>
     some (.gcArenaNew, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.unit] (.gcArena (.tVar 0)) })
   | "GcArena", "alloc" =>
@@ -1440,7 +1465,7 @@ private def collectInferOuterBorrows (t : InferTy) : List String :=
     | .con _ lts args => lts ++ args.foldl (fun a e => a ++ go e) []
     | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e => go e
-    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => go q ++ go r
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r => go q ++ go r
     | .tuple es => es.foldl (fun a e => a ++ go e) []
     | .fn _ _ _ => [] -- Nested function types have independent lifetime elision scopes
     | _ => []
@@ -1588,6 +1613,12 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
         return (.secondaryMap ck cv, idx2)
       | .con "SecondaryMap" _ args sp =>
         throw { span := sp, message := s!"`SecondaryMap` expects 2 type arguments, got {args.length}" }
+      | .con "CompactSecondaryMap" [] [keyT, valT] _ =>
+        let (ck, idx1) <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts keyT
+        let (cv, idx2) <- go fuel' idx1 allowedLts retLt? isReturnPos false inScopeLts valT
+        return (.compactSecondaryMap ck cv, idx2)
+      | .con "CompactSecondaryMap" _ args sp =>
+        throw { span := sp, message := s!"`CompactSecondaryMap` expects 2 type arguments, got {args.length}" }
       | .con "GcArena" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.gcArena ce, idx')
@@ -1886,7 +1917,7 @@ def checkTypeSatisfiesEq (tenv : TypeEnv) (sp : Span) (s : Subst)
       | .borrow _ inner | .slice _ inner => go fuel' inner
       | .strSlice _ => return []
       | .array elem | .box elem => go fuel' elem
-      | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ =>
+      | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .compactSecondaryMap _ _ | .gcArena _ =>
         throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Eq`" }
       | .tVar id =>
         if allowVars then return [id]
@@ -1932,7 +1963,7 @@ def checkTypeSatisfiesOrd (tenv : TypeEnv) (sp : Span) (s : Subst)
       | .vec2 | .vec3 | .vec4 =>
         throw { span := sp, message := s!"SIMD vector type `{(applySubst s ty).render}` does not satisfy `Ord`" }
       | .borrow _ inner | .slice _ inner | .array inner | .box inner => go fuel' inner
-      | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ =>
+      | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .compactSecondaryMap _ _ | .gcArena _ =>
         throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Ord`" }
       | .tVar id =>
         if allowVars then return [id]
@@ -1976,7 +2007,7 @@ def checkTypeSatisfiesHash (tenv : TypeEnv) (sp : Span) (s : Subst)
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ =>
         throw { span := sp, message := "linear IO/concurrency capability types do not satisfy `Hash`" }
       | .borrow _ inner | .slice _ inner | .array inner | .box inner => go fuel' inner
-      | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _ =>
+      | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .compactSecondaryMap _ _ | .gcArena _ =>
         throw { span := sp, message := "heap arena/slot-map containers do not satisfy `Hash`" }
       | .tVar id =>
         if allowVars then return [id]
@@ -2187,7 +2218,7 @@ private def inferToMColTy (fuel : Nat) (s : Subst) (t : InferTy) : MColTy :=
     | .tuple es => .tuple (es.map (inferToMColTy fuel' s))
     | .con n _ args => .nominal n (args.map (inferToMColTy fuel' s))
     | .string | .strSlice _ | .int32 | .uint32 | .uint64 | .float32 | .vec2 | .vec3 | .vec4
-    | .array _ | .slice _ _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+    | .array _ | .slice _ _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .compactSecondaryMap _ _ | .gcArena _ | .gcId _
     | .console | .file | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
     | .fn _ _ _ | .tVar _ => .other
 
@@ -2235,7 +2266,7 @@ private def substInferToMCol (paramMap : List (Nat × MColTy)) : InferTy -> MCol
   | .tuple es => .tuple (es.map (substInferToMCol paramMap))
   | .con n _ as => .nominal n (as.map (substInferToMCol paramMap))
   | .string | .strSlice _ | .int32 | .uint32 | .uint64 | .float32 | .vec2 | .vec3 | .vec4
-  | .array _ | .slice _ _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .gcArena _ | .gcId _
+  | .array _ | .slice _ _ | .box _ | .arena _ | .arenaId _ | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _ | .secondaryMap _ _ | .compactSecondaryMap _ _ | .gcArena _ | .gcId _
   | .console | .file | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
   | .fn _ _ _ => .other
 
@@ -2352,6 +2383,7 @@ private structure ResolveCtx where
   recLookup : String -> Option (RecordInfo × Option (String × Option String))
   typeLookupWithOrigin : String -> Option (String × Option (String × Option String))
   exposedValOrigin : List (String × String × String) -- `(canonName, modName, exName)` for exposed values
+  enclosingErrDefers : List (Expr × Bool × List (String × InferTy) × Span) := []
 
 private def isTPlaceExprLocal : TExpr -> Bool
   | .localVar _ _ _ => true
@@ -2485,6 +2517,150 @@ private def collectTExprMovedVars (fuel : Nat) (tenv : TypeEnv) (linVars : List 
         (match g.cond with | some c => collectTExprMovedVars fuel' tenv linVars s c | none => []) ++
         collectTExprMovedVars fuel' tenv linVars s g.body) []
 
+private def exprHasUnscopedTry (fuel : Nat) (e : Expr) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    match e with
+    | .tryExpr _ _ => true
+    | .lambda _ _ _ => false
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _
+    | .unitLit _ | .var _ _ | .qualVar _ _ _ | .ctor _ _ | .qualCtor _ _ _ | .hole _ _ => false
+    | .tuple es _ | .arrayLit es _ => es.any (exprHasUnscopedTry fuel')
+    | .recordLit _ fs _ => fs.any (fun (_, fe) => exprHasUnscopedTry fuel' fe)
+    | .recordUpdate base us _ =>
+      exprHasUnscopedTry fuel' base || us.any (fun (_, ue) => exprHasUnscopedTry fuel' ue)
+    | .fieldAccess t _ _ | .borrow t _ | .copyExpr t _ | .unary _ t _ =>
+      exprHasUnscopedTry fuel' t
+    | .binary _ l r _ | .app l r _ =>
+      exprHasUnscopedTry fuel' l || exprHasUnscopedTry fuel' r
+    | .letIn bs body _ =>
+      bs.any (fun b => b.kind == .tryBind || exprHasUnscopedTry fuel' b.rhs) ||
+      exprHasUnscopedTry fuel' body
+    | .caseOf scrut arms _ =>
+      exprHasUnscopedTry fuel' scrut ||
+      arms.any fun a =>
+        (match a.body with | some b => exprHasUnscopedTry fuel' b | none => false) ||
+        a.guards.any (fun g =>
+          (match g.cond with | some c => exprHasUnscopedTry fuel' c | none => false) ||
+          exprHasUnscopedTry fuel' g.body)
+    | .caseGuards gs _ =>
+      gs.any (fun g =>
+        (match g.cond with | some c => exprHasUnscopedTry fuel' c | none => false) ||
+        exprHasUnscopedTry fuel' g.body)
+
+private def extractExprTryBinds (fuel : Nat) (e : Expr) (counter : Nat) :
+    Except TypeError (Expr × List LetBind × Nat) := do
+  match fuel with
+  | 0 => throw { span := e.span, message := "internal `try` lowering recursion limit exceeded" }
+  | fuel' + 1 =>
+    match e with
+    | .tryExpr inner sp =>
+      let (inner', b1, c1) <- extractExprTryBinds fuel' inner counter
+      let v := s!"tryExpr${sp.startPos.offset}_{c1}"
+      let bind : LetBind := { pat := .var v sp, rhs := inner', kind := .tryBind, span := sp }
+      return (.var v sp, b1 ++ [bind], c1 + 1)
+    | .binary op l r sp =>
+      let (l', b1, c1) <- extractExprTryBinds fuel' l counter
+      if (op == .and || op == .or) && exprHasUnscopedTry 128 r then
+        throw { span := r.span, message := "cannot use `try` on the right-hand side of short-circuit `&&`/`||`; bind it in a `let` or `case` branch first" }
+      let (r', b2, c2) <- extractExprTryBinds fuel' r c1
+      return (.binary op l' r' sp, b1 ++ b2, c2)
+    | .app f a sp =>
+      let (f', b1, c1) <- extractExprTryBinds fuel' f counter
+      let (a', b2, c2) <- extractExprTryBinds fuel' a c1
+      return (.app f' a' sp, b1 ++ b2, c2)
+    | .unary op a sp =>
+      let (a', b1, c1) <- extractExprTryBinds fuel' a counter
+      return (.unary op a' sp, b1, c1)
+    | .fieldAccess t fld sp =>
+      let (t', b1, c1) <- extractExprTryBinds fuel' t counter
+      return (.fieldAccess t' fld sp, b1, c1)
+    | .borrow t sp =>
+      let (t', b1, c1) <- extractExprTryBinds fuel' t counter
+      return (.borrow t' sp, b1, c1)
+    | .copyExpr t sp =>
+      let (t', b1, c1) <- extractExprTryBinds fuel' t counter
+      return (.copyExpr t' sp, b1, c1)
+    | .tuple es sp =>
+      let mut out : List Expr := []
+      let mut bs : List LetBind := []
+      let mut c := counter
+      for el in es do
+        let (el', b1, c1) <- extractExprTryBinds fuel' el c
+        out := out ++ [el']
+        bs := bs ++ b1
+        c := c1
+      return (.tuple out sp, bs, c)
+    | .arrayLit es sp =>
+      let mut out : List Expr := []
+      let mut bs : List LetBind := []
+      let mut c := counter
+      for el in es do
+        let (el', b1, c1) <- extractExprTryBinds fuel' el c
+        out := out ++ [el']
+        bs := bs ++ b1
+        c := c1
+      return (.arrayLit out sp, bs, c)
+    | .recordLit tn fs sp =>
+      let mut out : List (String × Expr) := []
+      let mut bs : List LetBind := []
+      let mut c := counter
+      for (fn, fe) in fs do
+        let (fe', b1, c1) <- extractExprTryBinds fuel' fe c
+        out := out ++ [(fn, fe')]
+        bs := bs ++ b1
+        c := c1
+      return (.recordLit tn out sp, bs, c)
+    | .recordUpdate base us sp =>
+      let (base', b0, c0) <- extractExprTryBinds fuel' base counter
+      let mut out : List (List String × Expr) := []
+      let mut bs : List LetBind := b0
+      let mut c := c0
+      for (fp, fe) in us do
+        let (fe', b1, c1) <- extractExprTryBinds fuel' fe c
+        out := out ++ [(fp, fe')]
+        bs := bs ++ b1
+        c := c1
+      return (.recordUpdate base' out sp, bs, c)
+    | .caseOf scrut arms sp =>
+      let (scrut', b1, c1) <- extractExprTryBinds fuel' scrut counter
+      return (.caseOf scrut' arms sp, b1, c1)
+    | _ => return (e, [], counter)
+
+private def wrapExprTry (e : Expr) : Except TypeError Expr := do
+  let (e', bs, _) <- extractExprTryBinds 256 e 0
+  if bs.isEmpty then return e
+  else return .letIn bs e' e.span
+
+private def wrapCaseTailInCtor (fuel : Nat) (ctorName : String) (e : Expr) : Expr :=
+  match fuel with
+  | 0 => .app (.ctor ctorName e.span) e e.span
+  | fuel' + 1 =>
+    match e with
+    | .caseOf scrut arms sp =>
+      let arms' := arms.map fun a =>
+        { a with
+          body := a.body.map (wrapCaseTailInCtor fuel' ctorName)
+          guards := a.guards.map fun g => { g with body := wrapCaseTailInCtor fuel' ctorName g.body } }
+      .caseOf scrut arms' sp
+    | .caseGuards gs sp =>
+      let gs' := gs.map fun g => { g with body := wrapCaseTailInCtor fuel' ctorName g.body }
+      .caseGuards gs' sp
+    | .letIn bs body sp =>
+      .letIn bs (wrapCaseTailInCtor fuel' ctorName body) sp
+    | _ => .app (.ctor ctorName e.span) e e.span
+
+private def isCaseWithArmTry : Expr -> Bool
+  | .caseOf _ arms _ =>
+    arms.any fun a =>
+      (match a.body with | some b => exprHasUnscopedTry 128 b | none => false) ||
+      a.guards.any (fun g => exprHasUnscopedTry 128 g.body)
+  | .caseGuards gs _ =>
+    gs.any (fun g => exprHasUnscopedTry 128 g.body)
+  | _ => false
+
 mutual
 private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
     (locals : List LocalBinding) (added : List LocalBinding)
@@ -2494,6 +2670,7 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
   match fuel with
   | 0 => throw { span := sp, message := "internal typechecker recursion limit exceeded" }
   | fuel' + 1 =>
+    let clearCtx := { ctx with enclosingErrDefers := [] }
     let disarmDefers (curSt : TCState)
         (defers : List (Expr × Bool × List (String × InferTy) × Span))
         (consumed : List String) (rebound : List LocalBinding) :
@@ -2511,32 +2688,109 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
       let mut out : List TLetBind := []
       let mut stAcc := curSt
       for (cleanExpr, _, _, cleanSp) in defers do
-        let ((tclean, cleanTy), stN) <- inferExpr fuel' ctx curLocals cleanExpr stAcc
+        let ((tclean, cleanTy), stN) <- inferExpr fuel' clearCtx curLocals cleanExpr stAcc
         stAcc := { stN with affineChecks := { ty := cleanTy, span := cleanSp } :: stN.affineChecks }
         out := out ++ [{ pat := .wild cleanTy cleanSp, patTy := cleanTy, rhs := tclean }]
       return (out, stAcc)
+    let finishTryBind (bPat : Pat) (bSpan : Span) (trhs : TExpr) (rhsTy : InferTy)
+        (st1 : TCState) (rest : List LetBind) :
+        Except TypeError ((TExpr × InferTy) × TCState) := do
+      let consumed := collectTExprMovedVars 128 ctx.tenv st1.linearRigidVars st1.subst trhs
+      let errDefers := disarmDefers st1 activeDefers consumed []
+      match applySubst st1.subst rhsTy with
+      | .con "Result" [] [errTy, okTy] =>
+        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none bPat okTy st1
+        checkDuplicatePatVars patBinds
+        let okDefers := disarmDefers st2 activeDefers consumed patBinds
+        let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) okDefers rest body sp st2
+        match applySubst st3.subst restTy with
+        | .con "Maybe" _ _ =>
+          throw { span := bSpan, message := "cannot use `try` on `Result` inside an expression returning `Maybe` (convert explicitly instead of mixing `Result` and `Maybe`)" }
+        | _ => pure ()
+        let (finalOkTy, st4) := freshTyVar st3
+        let resFullTy := InferTy.con "Result" [] [errTy, finalOkTy]
+        let sUnif <-
+          match unify st4.rigidVars bSpan resFullTy restTy st4.subst with
+          | .ok s => pure s
+          | .error ue =>
+            throw { span := bSpan, message := s!"`try` on `Result` requires enclosing `let` to return `Result` with matching error type: {ue.message}" }
+        let st5 := { st4 with subst := sUnif }
+        let (errCleanBinds, st6) <- emitDeferBinds errDefers locals st5
+        let errVar := s!"tryErr${bSpan.startPos.offset}_{st6.nextVar}"
+        let st7 := { st6 with nextVar := st6.nextVar + 1 }
+        let errVal : TExpr := .ctorVal "Err" "Result" [errTy, finalOkTy] [.localVar errVar errTy bSpan] resFullTy bSpan
+        let errBody : TExpr :=
+          if errCleanBinds.isEmpty then errVal
+          else .letIn errCleanBinds errVal resFullTy bSpan
+        let okArm : TCaseArm :=
+          { pat := .ctor "Ok" "Result" [errTy, okTy] [tpat] rhsTy bSpan
+          , guards := [], body := some trest }
+        let errArm : TCaseArm :=
+          { pat := .ctor "Err" "Result" [errTy, okTy] [.var errVar errTy bSpan] rhsTy bSpan
+          , guards := [], body := some errBody }
+        return ((.caseOf trhs rhsTy false [okArm, errArm] resFullTy sp, resFullTy), st7)
+      | .con "Maybe" [] [okTy] =>
+        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none bPat okTy st1
+        checkDuplicatePatVars patBinds
+        let okDefers := disarmDefers st2 activeDefers consumed patBinds
+        let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) okDefers rest body sp st2
+        match applySubst st3.subst restTy with
+        | .con "Result" _ _ =>
+          throw { span := bSpan, message := "cannot use `try` on `Maybe` inside an expression returning `Result` (convert explicitly instead of mixing `Result` and `Maybe`)" }
+        | _ => pure ()
+        let (finalOkTy, st4) := freshTyVar st3
+        let mbFullTy := InferTy.con "Maybe" [] [finalOkTy]
+        let sUnif <-
+          match unify st4.rigidVars bSpan mbFullTy restTy st4.subst with
+          | .ok s => pure s
+          | .error ue =>
+            throw { span := bSpan, message := s!"`try` on `Maybe` requires enclosing `let` to return `Maybe`: {ue.message}" }
+        let st5 := { st4 with subst := sUnif }
+        let (errCleanBinds, st6) <- emitDeferBinds errDefers locals st5
+        let nothVal : TExpr := .ctorVal "Nothing" "Maybe" [finalOkTy] [] mbFullTy bSpan
+        let nothBody : TExpr :=
+          if errCleanBinds.isEmpty then nothVal
+          else .letIn errCleanBinds nothVal mbFullTy bSpan
+        let justArm : TCaseArm :=
+          { pat := .ctor "Just" "Maybe" [okTy] [tpat] rhsTy bSpan
+          , guards := [], body := some trest }
+        let nothArm : TCaseArm :=
+          { pat := .ctor "Nothing" "Maybe" [okTy] [] rhsTy bSpan
+          , guards := [], body := some nothBody }
+        return ((.caseOf trhs rhsTy false [justArm, nothArm] mbFullTy sp, mbFullTy), st6)
+      | other =>
+        throw { span := bSpan, message := s!"`try` requires a `Result` or `Maybe` expression, got `{other.render}`" }
     match remBinds with
     | [] =>
-      let ((tbody, bodyTy), st1) <- inferExpr fuel' ctx locals body st
-      let normalDefers := activeDefers.filter (fun (_, isErr, _, _) => !isErr)
-      if normalDefers.isEmpty then
-        checkUnused added st1
-        return ((tbody, bodyTy), st1)
+      let (body', bodyTryBinds, _) <- extractExprTryBinds 256 body 0
+      if !bodyTryBinds.isEmpty then
+        inferLetSeq fuel' ctx locals added activeDefers bodyTryBinds body' sp st
       else
-        let (cleanBinds, st2) <- emitDeferBinds normalDefers locals st1
-        checkUnused added st2
-        let resVar := s!"deferRes${sp.startPos.offset}_{st2.nextVar}"
-        let st3 := { st2 with nextVar := st2.nextVar + 1 }
-        let resBind : TLetBind := { pat := .var resVar bodyTy sp, patTy := bodyTy, rhs := tbody }
-        return ((.letIn (resBind :: cleanBinds) (.localVar resVar bodyTy sp) bodyTy sp, bodyTy), st3)
+        let errOnlyDefers := activeDefers.filter (fun (_, isErr, _, _) => isErr)
+        let bodyCtx := { ctx with enclosingErrDefers := errOnlyDefers }
+        let ((tbody, bodyTy), st1) <- inferExpr fuel' bodyCtx locals body st
+        let normalDefers := activeDefers.filter (fun (_, isErr, _, _) => !isErr)
+        if normalDefers.isEmpty then
+          checkUnused added st1
+          return ((tbody, bodyTy), st1)
+        else
+          let (cleanBinds, st2) <- emitDeferBinds normalDefers locals st1
+          checkUnused added st2
+          let resVar := s!"deferRes${sp.startPos.offset}_{st2.nextVar}"
+          let st3 := { st2 with nextVar := st2.nextVar + 1 }
+          let resBind : TLetBind := { pat := .var resVar bodyTy sp, patTy := bodyTy, rhs := tbody }
+          return ((.letIn (resBind :: cleanBinds) (.localVar resVar bodyTy sp) bodyTy sp, bodyTy), st3)
     | b :: rest =>
       match b.kind with
       | .deferStmt | .errdeferStmt =>
         if ctx.curLayer != .shell then
           let kw := if b.kind == .errdeferStmt then "errdefer" else "defer"
           throw { span := b.span, message := s!"`{kw}` is only permitted in Layer 3 `shell` modules" }
+        if exprHasUnscopedTry 128 b.rhs then
+          let kw := if b.kind == .errdeferStmt then "errdefer" else "defer"
+          throw { span := b.span, message := s!"cannot use `try` inside a `{kw}` cleanup expression" }
         -- Validate cleanup expression & non-linear return type up front even if no later `try` fires.
-        let ((tclean, cleanTy), st1) <- inferExpr fuel' ctx locals b.rhs st
+        let ((tclean, cleanTy), st1) <- inferExpr fuel' clearCtx locals b.rhs st
         let st2 := { st1 with affineChecks := { ty := cleanTy, span := b.span } :: st1.affineChecks }
         let rawTracked := collectTExprMovedVars 128 ctx.tenv st2.linearRigidVars st2.subst tclean
         let tracked := rawTracked.filterMap fun n =>
@@ -2549,80 +2803,45 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
         let nextDefers := (b.rhs, b.kind == .errdeferStmt, tracked, b.span) :: activeDefers
         inferLetSeq fuel' ctx locals added nextDefers rest body sp st2
       | .normal =>
-        let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx locals b.rhs st
-        let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
-        checkDuplicatePatVars patBinds
-        let consumed := collectTExprMovedVars 128 ctx.tenv st2.linearRigidVars st2.subst trhs
-        let nextDefers := disarmDefers st2 activeDefers consumed patBinds
-        let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) nextDefers rest body sp st2
-        return ((.letIn [{ pat := tpat, patTy := rhsTy, rhs := trhs }] trest restTy sp, restTy), st3)
+        let (rhs', preTryBinds, _) <- extractExprTryBinds 256 b.rhs 0
+        if !preTryBinds.isEmpty then
+          inferLetSeq fuel' ctx locals added activeDefers (preTryBinds ++ [{ b with rhs := rhs' }] ++ rest) body sp st
+        else if isCaseWithArmTry b.rhs then
+          match inferExpr fuel' clearCtx locals b.rhs st with
+          | .ok ((trhs, rhsTy), st1) =>
+            let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
+            checkDuplicatePatVars patBinds
+            let consumed := collectTExprMovedVars 128 ctx.tenv st2.linearRigidVars st2.subst trhs
+            let nextDefers := disarmDefers st2 activeDefers consumed patBinds
+            let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) nextDefers rest body sp st2
+            return ((.letIn [{ pat := tpat, patTy := rhsTy, rhs := trhs }] trest restTy sp, restTy), st3)
+          | .error _ =>
+            let okWrapped := wrapCaseTailInCtor 64 "Ok" b.rhs
+            match inferExpr fuel' clearCtx locals okWrapped st with
+            | .ok ((trhs, rhsTy), st1) =>
+              finishTryBind b.pat b.span trhs rhsTy st1 rest
+            | .error errOk =>
+              if (errOk.message.splitOn "cannot use `try` on `Maybe`").length >= 2 then
+                let justWrapped := wrapCaseTailInCtor 64 "Just" b.rhs
+                let ((trhs, rhsTy), st1) <- inferExpr fuel' clearCtx locals justWrapped st
+                finishTryBind b.pat b.span trhs rhsTy st1 rest
+              else
+                throw errOk
+        else
+          let ((trhs, rhsTy), st1) <- inferExpr fuel' clearCtx locals b.rhs st
+          let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
+          checkDuplicatePatVars patBinds
+          let consumed := collectTExprMovedVars 128 ctx.tenv st2.linearRigidVars st2.subst trhs
+          let nextDefers := disarmDefers st2 activeDefers consumed patBinds
+          let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) nextDefers rest body sp st2
+          return ((.letIn [{ pat := tpat, patTy := rhsTy, rhs := trhs }] trest restTy sp, restTy), st3)
       | .tryBind =>
-        let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx locals b.rhs st
-        let consumed := collectTExprMovedVars 128 ctx.tenv st1.linearRigidVars st1.subst trhs
-        let errDefers := disarmDefers st1 activeDefers consumed []
-        match applySubst st1.subst rhsTy with
-        | .con "Result" [] [errTy, okTy] =>
-          let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat okTy st1
-          checkDuplicatePatVars patBinds
-          let okDefers := disarmDefers st2 activeDefers consumed patBinds
-          let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) okDefers rest body sp st2
-          match applySubst st3.subst restTy with
-          | .con "Maybe" _ _ =>
-            throw { span := b.span, message := "cannot use `try` on `Result` inside an expression returning `Maybe` (convert explicitly instead of mixing `Result` and `Maybe`)" }
-          | _ => pure ()
-          let (finalOkTy, st4) := freshTyVar st3
-          let resFullTy := InferTy.con "Result" [] [errTy, finalOkTy]
-          let sUnif <-
-            match unify st4.rigidVars b.span resFullTy restTy st4.subst with
-            | .ok s => pure s
-            | .error ue =>
-              throw { span := b.span, message := s!"`try` on `Result` requires enclosing `let` to return `Result` with matching error type: {ue.message}" }
-          let st5 := { st4 with subst := sUnif }
-          let (errCleanBinds, st6) <- emitDeferBinds errDefers locals st5
-          let errVar := s!"tryErr${b.span.startPos.offset}_{st6.nextVar}"
-          let st7 := { st6 with nextVar := st6.nextVar + 1 }
-          let errVal : TExpr := .ctorVal "Err" "Result" [errTy, finalOkTy] [.localVar errVar errTy b.span] resFullTy b.span
-          let errBody : TExpr :=
-            if errCleanBinds.isEmpty then errVal
-            else .letIn errCleanBinds errVal resFullTy b.span
-          let okArm : TCaseArm :=
-            { pat := .ctor "Ok" "Result" [errTy, okTy] [tpat] rhsTy b.span
-            , guards := [], body := some trest }
-          let errArm : TCaseArm :=
-            { pat := .ctor "Err" "Result" [errTy, okTy] [.var errVar errTy b.span] rhsTy b.span
-            , guards := [], body := some errBody }
-          return ((.caseOf trhs rhsTy false [okArm, errArm] resFullTy sp, resFullTy), st7)
-        | .con "Maybe" [] [okTy] =>
-          let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat okTy st1
-          checkDuplicatePatVars patBinds
-          let okDefers := disarmDefers st2 activeDefers consumed patBinds
-          let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) okDefers rest body sp st2
-          match applySubst st3.subst restTy with
-          | .con "Result" _ _ =>
-            throw { span := b.span, message := "cannot use `try` on `Maybe` inside an expression returning `Result` (convert explicitly instead of mixing `Maybe` and `Result`)" }
-          | _ => pure ()
-          let (finalOkTy, st4) := freshTyVar st3
-          let mbFullTy := InferTy.con "Maybe" [] [finalOkTy]
-          let sUnif <-
-            match unify st4.rigidVars b.span mbFullTy restTy st4.subst with
-            | .ok s => pure s
-            | .error ue =>
-              throw { span := b.span, message := s!"`try` on `Maybe` requires enclosing `let` to return `Maybe`: {ue.message}" }
-          let st5 := { st4 with subst := sUnif }
-          let (errCleanBinds, st6) <- emitDeferBinds errDefers locals st5
-          let nothVal : TExpr := .ctorVal "Nothing" "Maybe" [finalOkTy] [] mbFullTy b.span
-          let nothBody : TExpr :=
-            if errCleanBinds.isEmpty then nothVal
-            else .letIn errCleanBinds nothVal mbFullTy b.span
-          let justArm : TCaseArm :=
-            { pat := .ctor "Just" "Maybe" [okTy] [tpat] rhsTy b.span
-            , guards := [], body := some trest }
-          let nothArm : TCaseArm :=
-            { pat := .ctor "Nothing" "Maybe" [okTy] [] rhsTy b.span
-            , guards := [], body := some nothBody }
-          return ((.caseOf trhs rhsTy false [justArm, nothArm] mbFullTy sp, mbFullTy), st6)
-        | other =>
-          throw { span := b.span, message := s!"`try` requires a `Result` or `Maybe` expression, got `{other.render}`" }
+        let (rhs', preTryBinds, _) <- extractExprTryBinds 256 b.rhs 0
+        if !preTryBinds.isEmpty then
+          inferLetSeq fuel' ctx locals added activeDefers (preTryBinds ++ [{ b with rhs := rhs' }] ++ rest) body sp st
+        else
+          let ((trhs, rhsTy), st1) <- inferExpr fuel' clearCtx locals b.rhs st
+          finishTryBind b.pat b.span trhs rhsTy st1 rest
 
 private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
     (locals : List LocalBinding) (e : Expr) (st : TCState) :
@@ -2925,7 +3144,9 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         typedParams := typedParams ++ [(tp, tv)]
         paramTys := paramTys ++ [tv]
       checkDuplicatePatVars paramBinds
-      let ((tbody, bodyTy), stEnd) <- inferExpr fuel' ctx (paramBinds ++ locals) body curSt
+      let lamCtx := { ctx with enclosingErrDefers := [] }
+      let bodyW <- wrapExprTry body
+      let ((tbody, bodyTy), stEnd) <- inferExpr fuel' lamCtx (paramBinds ++ locals) bodyW curSt
       checkUnused paramBinds stEnd
       let fnTy := InferTy.fn paramTys bodyTy
       return ((.lambda typedParams tbody fnTy sp, fnTy), stEnd)
@@ -3015,7 +3236,9 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
                   typedParams := typedParams ++ [(tp, ep')]
                   paramTys := paramTys ++ [ep']
                 checkDuplicatePatVars paramBinds
-                let ((tbody, bodyTy), stEnd) <- inferExpr fuel' ctx (paramBinds ++ locals) body lamSt
+                let lamCtx := { ctx with enclosingErrDefers := [] }
+                let bodyW <- wrapExprTry body
+                let ((tbody, bodyTy), stEnd) <- inferExpr fuel' lamCtx (paramBinds ++ locals) bodyW lamSt
                 checkUnused paramBinds stEnd
                 let fnTy := InferTy.fn paramTys bodyTy
                 pure ((.lambda typedParams tbody fnTy lsp, fnTy), stEnd)
@@ -3076,14 +3299,21 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         return ((.binary op tlhs trhs lhsTy .bool sp, .bool), st3)
       | .pipe =>
         throw { span := sp, message := "internal error: `|>` was not desugared before typechecking" }
+    | .tryExpr _ sp =>
+      throw { span := sp, message := "`try` is only permitted in `let` bindings, `case` arms, or a `Result`/`Maybe`-returning body" }
     | .letIn binds body sp =>
-      if binds.all (fun b => b.kind == .normal) then
+      let hasSpecial :=
+        !ctx.enclosingErrDefers.isEmpty ||
+        binds.any (fun b => b.kind != .normal || exprHasUnscopedTry 128 b.rhs) ||
+        exprHasUnscopedTry 128 body
+      if !hasSpecial then
+        let clearCtx := { ctx with enclosingErrDefers := [] }
         let mut curLocals := locals
         let mut added : List LocalBinding := []
         let mut tbinds : List TLetBind := []
         let mut curSt := st
         for b in binds do
-          let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx curLocals b.rhs curSt
+          let ((trhs, rhsTy), st1) <- inferExpr fuel' clearCtx curLocals b.rhs curSt
           let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
           checkDuplicatePatVars patBinds
           curLocals := patBinds ++ curLocals
@@ -3094,9 +3324,10 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         checkUnused added st2
         return ((.letIn tbinds tbody bodyTy sp, bodyTy), st2)
       else
-        inferLetSeq fuel' ctx locals [] [] binds body sp st
+        inferLetSeq fuel' ctx locals [] ctx.enclosingErrDefers binds body sp st
     | .caseGuards guards sp =>
       checkGuardExhaustiveness guards sp
+      let clearCtx := { ctx with enclosingErrDefers := [] }
       let (resTy, st0) := freshTyVar st
       let mut curSt := st0
       let mut tguards : List TGuardBranch := []
@@ -3105,17 +3336,21 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
           match g.cond with
           | none => pure none
           | some c =>
-            let ((tc, cTy), st1) <- inferExpr fuel' ctx locals c curSt
+            if exprHasUnscopedTry 128 c then
+              throw { span := c.span, message := "cannot use `try` inside a `case` guard condition; bind it before the `case`" }
+            let ((tc, cTy), st1) <- inferExpr fuel' clearCtx locals c curSt
             let s' <- unify st1.rigidVars c.span .bool cTy st1.subst
             curSt := { st1 with subst := s' }
             pure (some tc)
-        let ((tbody, bTy), st2) <- inferExpr fuel' ctx locals g.body curSt
+        let bodyW <- wrapExprTry g.body
+        let ((tbody, bTy), st2) <- inferExpr fuel' ctx locals bodyW curSt
         let s' <- unify st2.rigidVars g.body.span resTy bTy st2.subst
         curSt := { st2 with subst := s' }
         tguards := tguards ++ [{ cond := tcond, body := tbody }]
       return ((.caseGuards tguards resTy sp, resTy), curSt)
     | .caseOf scrut arms sp =>
-      let ((tscrut, scrutTy), st0) <- inferExpr fuel' ctx locals scrut st
+      let clearCtx := { ctx with enclosingErrDefers := [] }
+      let ((tscrut, scrutTy), st0) <- inferExpr fuel' clearCtx locals scrut st
       let (borrowLt?, _) := peelBorrows 32 st0.subst scrutTy
       let viaBorrow := borrowLt?.isSome
       let (resTy, st1) := freshTyVar st0
@@ -3128,7 +3363,8 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         let locals' := patBinds ++ locals
         match arm.body with
         | some bExpr =>
-          let ((tbody, bTy), st3) <- inferExpr fuel' ctx locals' bExpr curSt
+          let bExprW <- wrapExprTry bExpr
+          let ((tbody, bTy), st3) <- inferExpr fuel' ctx locals' bExprW curSt
           let s' <- unify st3.rigidVars bExpr.span resTy bTy st3.subst
           curSt := { st3 with subst := s' }
           checkUnused patBinds curSt
@@ -3141,11 +3377,14 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
               match g.cond with
               | none => pure none
               | some c =>
-                let ((tc, cTy), stG1) <- inferExpr fuel' ctx locals' c curSt
+                if exprHasUnscopedTry 128 c then
+                  throw { span := c.span, message := "cannot use `try` inside a `case` guard condition; bind it before the `case`" }
+                let ((tc, cTy), stG1) <- inferExpr fuel' clearCtx locals' c curSt
                 let s' <- unify stG1.rigidVars c.span .bool cTy stG1.subst
                 curSt := { stG1 with subst := s' }
                 pure (some tc)
-            let ((tbody, bTy), stG2) <- inferExpr fuel' ctx locals' g.body curSt
+            let bodyW <- wrapExprTry g.body
+            let ((tbody, bTy), stG2) <- inferExpr fuel' ctx locals' bodyW curSt
             let s' <- unify stG2.rigidVars g.body.span resTy bTy stG2.subst
             curSt := { stG2 with subst := s' }
             tguards := tguards ++ [{ cond := tcond, body := tbody }]
@@ -3214,7 +3453,7 @@ def hasIoCapType (tenv : TypeEnv) (s : Subst) (ty : InferTy) : Bool :=
       | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _ => true
       | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e | .borrow _ e =>
         check fuel' visited e
-      | .secondaryMap k v => check fuel' visited k || check fuel' visited v
+      | .secondaryMap k v | .compactSecondaryMap k v => check fuel' visited k || check fuel' visited v
       | .tuple es => es.any (check fuel' visited)
       | .fn ps r _ => ps.any (check fuel' visited) || check fuel' visited r
       | .con n _ args =>
@@ -3266,7 +3505,7 @@ private def collectAstFreeVars (fuel : Nat) (bound : List String) (e : Expr) : L
     | .recordUpdate base updates _ =>
       let bvs := collectAstFreeVars fuel' bound base
       updates.foldl (fun acc (_, ue) => acc ++ collectAstFreeVars fuel' bound ue) bvs
-    | .fieldAccess target _ _ | .borrow target _ | .copyExpr target _ | .unary _ target _ =>
+    | .fieldAccess target _ _ | .borrow target _ | .copyExpr target _ | .unary _ target _ | .tryExpr target _ =>
       collectAstFreeVars fuel' bound target
     | .binary _ lhs rhs _ =>
       collectAstFreeVars fuel' bound lhs ++ collectAstFreeVars fuel' bound rhs
@@ -3350,7 +3589,7 @@ private def collectFreeTyVars (fuel : Nat) (s : Subst) (t : InferTy) (acc : List
     | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope => acc
     | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => collectFreeTyVars fuel' s e acc
-    | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r =>
       let a1 := collectFreeTyVars fuel' s q acc
       collectFreeTyVars fuel' s r a1
     | .tuple es => es.foldl (fun a e => collectFreeTyVars fuel' s e a) acc
@@ -3369,7 +3608,7 @@ private def tyHasBorrowAny (fuel : Nat) (s : Subst) (t : InferTy) : Bool :=
     | .bool | .char | .string | .unit | .console | .file | .scope | .tVar _ => false
     | .array e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e => tyHasBorrowAny fuel' s e
-    | .reqSender q r | .reqReceiver q r | .secondaryMap q r => tyHasBorrowAny fuel' s q || tyHasBorrowAny fuel' s r
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r => tyHasBorrowAny fuel' s q || tyHasBorrowAny fuel' s r
     | .tuple es => es.any (tyHasBorrowAny fuel' s)
     | .con _ lts args => !lts.isEmpty || args.any (tyHasBorrowAny fuel' s)
     | .fn ps r _ => ps.any (tyHasBorrowAny fuel' s) || tyHasBorrowAny fuel' s r
@@ -3385,7 +3624,7 @@ private def hasHigherRankedBorrowTy (fuel : Nat) (s : Subst) (t : InferTy) : Boo
     | .bool | .char | .string | .strSlice _ | .unit | .console | .file | .scope | .tVar _ => false
     | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
     | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => hasHigherRankedBorrowTy fuel' s e
-    | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r =>
       hasHigherRankedBorrowTy fuel' s q || hasHigherRankedBorrowTy fuel' s r
     | .tuple es => es.any (hasHigherRankedBorrowTy fuel' s)
     | .con _ _ args => args.any (hasHigherRankedBorrowTy fuel' s)
@@ -3407,6 +3646,7 @@ private def setOuterBorrowLtsConst (fuel : Nat) (ltName : String) (t : InferTy) 
     | .compactSlotMap e => .compactSlotMap (setOuterBorrowLtsConst fuel' ltName e)
     | .compactSlotId e => .compactSlotId (setOuterBorrowLtsConst fuel' ltName e)
     | .secondaryMap k v => .secondaryMap (setOuterBorrowLtsConst fuel' ltName k) (setOuterBorrowLtsConst fuel' ltName v)
+    | .compactSecondaryMap k v => .compactSecondaryMap (setOuterBorrowLtsConst fuel' ltName k) (setOuterBorrowLtsConst fuel' ltName v)
     | .gcArena e => .gcArena (setOuterBorrowLtsConst fuel' ltName e)
     | .gcId e => .gcId (setOuterBorrowLtsConst fuel' ltName e)
     | .sender e => .sender (setOuterBorrowLtsConst fuel' ltName e)
@@ -3466,6 +3706,10 @@ private def setOuterBorrowLtsFresh (fuel : Nat) (nextIdx : Nat) (t : InferTy) : 
       let (k', idx1) := setOuterBorrowLtsFresh fuel' nextIdx k
       let (v', idx2) := setOuterBorrowLtsFresh fuel' idx1 v
       (.secondaryMap k' v', idx2)
+    | .compactSecondaryMap k v =>
+      let (k', idx1) := setOuterBorrowLtsFresh fuel' nextIdx k
+      let (v', idx2) := setOuterBorrowLtsFresh fuel' idx1 v
+      (.compactSecondaryMap k' v', idx2)
     | .gcArena e =>
       let (e', idx') := setOuterBorrowLtsFresh fuel' nextIdx e
       (.gcArena e', idx')
@@ -3922,7 +4166,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   let builtinModNames :=
     ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box", "Ord", "Hash",
-     "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
+     "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "CompactSecondaryMap", "GcArena", "GcId",
      "Par", "Task", "Channel", "Oneshot", "ReqChannel", "Cancel", "Trap", "CrashSnapshot", "Signal", "Os",
      "Unit", "Console", "File", "Dir", "Process", "Env", "Time", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
      "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "TrapError", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
@@ -4022,7 +4266,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   let builtinTypeNames :=
     ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
      "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
-     "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "GcArena", "GcId",
+     "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "CompactSecondaryMap", "GcArena", "GcId",
      "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
      "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "TrapError", "CrashSnapshot", "Child", "FileStat", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut localTypeMap : List (String × String) := []
@@ -4156,7 +4400,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           some (acc ++ ds)) [n]
       | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => collectTyCons fuel' e
-      | .reqSender q r | .reqReceiver q r | .secondaryMap q r => do
+      | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r => do
         let dq <- collectTyCons fuel' q
         let dr <- collectTyCons fuel' r
         some (dq ++ dr)
@@ -4213,7 +4457,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       | .con _ _ args => args.any (mentionsVar fuel' tv)
       | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
       | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => mentionsVar fuel' tv e
-      | .reqSender q r | .reqReceiver q r | .secondaryMap q r => mentionsVar fuel' tv q || mentionsVar fuel' tv r
+      | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r => mentionsVar fuel' tv q || mentionsVar fuel' tv r
       | .tuple es => es.any (mentionsVar fuel' tv)
       | .fn ps r _ => ps.any (mentionsVar fuel' tv) || mentionsVar fuel' tv r
       | _ => false
@@ -4240,7 +4484,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
               else checkVarInTy cf' tv m r
             | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
             | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => checkVarInTy cf' tv m e
-            | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
+            | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r =>
               let (ok1, d1, m1) := checkVarInTy cf' tv m q
               if !ok1 then (false, d1, m1)
               else
@@ -4301,7 +4545,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         | .con n _ args => canReach n root || args.any (mentionsScc fuel')
         | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
         | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => mentionsScc fuel' e
-        | .reqSender q r | .reqReceiver q r | .secondaryMap q r => mentionsScc fuel' q || mentionsScc fuel' r
+        | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r => mentionsScc fuel' q || mentionsScc fuel' r
         | .tuple es => es.any (mentionsScc fuel')
         | .fn ps r _ => ps.any (mentionsScc fuel') || mentionsScc fuel' r
         | _ => false
@@ -4316,7 +4560,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           else checkPos fuel' memo r
         | .array e | .slice _ e | .box e | .arena e | .arenaId e | .slotMap e | .slotId e | .compactSlotMap e | .compactSlotId e | .gcArena e | .gcId e
         | .sender e | .receiver e | .reply e | .awaiter e | .borrow _ e => checkPos fuel' memo e
-        | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
+        | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r =>
           let (ok1, m1) := checkPos fuel' memo q
           if !ok1 then (false, m1) else checkPos fuel' m1 r
         | .tuple es =>
@@ -4365,7 +4609,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       | .borrow _ inner => inlineReaches fuel' visited target inner
       | .box _ | .array _ | .slice _ _ | .strSlice _ | .arena _ | .arenaId _
       | .slotMap _ | .slotId _ | .compactSlotMap _ | .compactSlotId _
-      | .secondaryMap _ _ | .gcArena _ | .gcId _
+      | .secondaryMap _ _ | .compactSecondaryMap _ _ | .gcArena _ | .gcId _
       | .fn _ _ _ | .sender _ | .receiver _ | .reply _ | .awaiter _
       | .reqSender _ _ | .reqReceiver _ _
       | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
@@ -4631,7 +4875,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           let sDec <- liftErr (unify stDec.rigidVars decExpr.span .int decTy stDec.subst)
           st := { stDec with subst := sDec }
           pure (some tdec)
-      let ((tbody, bodyTy), st1) <- liftErr (inferExpr 2048 ctx paramLocals f.body st)
+      let bodyW <- liftErr (wrapExprTry f.body)
+      let ((tbody, bodyTy), st1) <- liftErr (inferExpr 2048 ctx paramLocals bodyW st)
       st := st1
       let s' <- liftErr (unify st.rigidVars f.body.span retTy bodyTy st.subst)
       st := { st with subst := s', rigidVars := [], linearRigidVars := [] }
@@ -4778,7 +5023,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         let sDec <- liftErr (unify stDec.rigidVars decExpr.span .int decTy stDec.subst)
         st := { stDec with subst := sDec }
         pure (some tdec)
-    let ((tbody, bodyTy), st1) <- liftErr (inferExpr 2048 ctx paramLocals f.body st)
+    let bodyW <- liftErr (wrapExprTry f.body)
+    let ((tbody, bodyTy), st1) <- liftErr (inferExpr 2048 ctx paramLocals bodyW st)
     st := st1
     let s' <- liftErr (unify st.rigidVars f.body.span retTy bodyTy st.subst)
     st := { st with subst := s', rigidVars := [], linearRigidVars := [] }

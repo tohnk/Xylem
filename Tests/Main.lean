@@ -2366,14 +2366,21 @@ private def testRejections : IO Unit := do
     ("shell module M exposing (main)\n\n" ++
      "main : Console -> Console\nmain c = Console.print !c &\"hi\"\n")
     "`!var` linear/state threading is only permitted"
-  assertReject "bang_nested_in_subexpr_rejected"
+  assertReject "bang_nested_in_array_lit_rejected"
+    ("format module M exposing (main)\n\n" ++
+     "main : Int\nmain =\n" ++
+     "  let xs = [1]\n" ++
+     "      _ = [Array.push !xs 2]\n" ++
+     "  in Array.length &xs\n")
+    "`!var` linear/state threading is only permitted"
+  assertReject "bang_nested_non_tuple_return_rejected"
     ("format module M exposing (main)\n\n" ++
      "id : a -> a\nid x = x\n\n" ++
      "main : Int\nmain =\n" ++
      "  let xs = [1]\n" ++
      "      _ = id (Array.push !xs 2)\n" ++
      "  in Array.length &xs\n")
-    "`!var` linear/state threading is only permitted"
+    "type mismatch"
   assertReject "bang_with_binop_rejected"
     ("format module M exposing (main)\n\n" ++
      "inc : Int -> (Int, Int)\ninc n = (n + 1, n)\n\n" ++
@@ -2767,7 +2774,49 @@ private def testRejections : IO Unit := do
     "`errdefer` is only permitted in Layer 3 `shell`"
   assertReject "stage8_reject_try_outside_let"
     "core module M exposing (f)\n\nf : Maybe Int -> Maybe Int\nf m = try m\n"
-    "`try` is only permitted as the RHS of a `let`"
+    "`try` on `Maybe` requires enclosing `let` to return `Maybe`"
+  assertReject "stage9_b3_reject_try_unparenthesized_arg"
+    "core module M exposing (f)\n\nf : Maybe Int -> Maybe Int\nf m = Just try m\n"
+    "`try` in an argument position must be parenthesized"
+  assertReject "stage9_b3_reject_bang_bool_negation_hint"
+    "core module M exposing (f)\n\nf : Bool -> Bool\nf flag = !flag\n"
+    "use `not x` for boolean negation"
+  assertReject "stage9_b3_reject_bang_app_outside_let_hint"
+    "core module M exposing (f)\n\ng : Bool -> Bool\ng x = x\nf : Bool -> Bool\nf flag = g !flag\n"
+    "use `not x` for boolean negation"
+  assertReject "stage9_b3_reject_dup_bang_nested_parens"
+    "core module M exposing (f)\n\nop : Int -> (Int, Int)\nop x = (x, x)\npair : Int -> Int -> Int\npair a b = a + b\nf : Int -> Int\nf x =\n  let r = pair (op !x) (op !x)\n  in x + r\n"
+    "duplicate threaded variable `!x`"
+  assertReject "stage9_b3_reject_bang_inside_lambda_parens"
+    "core module M exposing (f)\n\nop : Int -> (Int, Int)\nop x = (x, x)\nwrap : (Int -> (Int, Int)) -> Int\nwrap _ = 0\nf : Int -> Int\nf x =\n  let r = wrap (\\y -> op !x)\n  in x + r\n"
+    "use `not x` for boolean negation"
+  assertReject "stage9_b3_reject_try_rhs_short_circuit_and"
+    "core module M exposing (f)\n\nf : Result Int Bool -> Result Int Bool\nf r = Ok (True && (try r))\n"
+    "short-circuit `&&`/`||`"
+  assertReject "stage9_b3_reject_try_in_guard_cond"
+    "core module M exposing (f)\n\nf : Result Int Bool -> Result Int Int\nf r = case\n  | try r -> Ok 1\n  | otherwise -> Ok 0\n"
+    "guard condition"
+  assertReject "stage9_b3_reject_try_in_defer"
+    "shell module M exposing (f)\n\nclean : Unit -> Result Int Unit\nclean () = Ok ()\nf : Result Int Int\nf =\n  let defer try clean ()\n  in Ok 1\n"
+    "cleanup expression"
+  assertReject "stage9_b3_reject_try_escape_closure"
+    "core module M exposing (f)\n\nparseOne : Int -> Result Int Int\nparseOne x = Ok x\nf : Result Int (Int -> Int)\nf = Ok (\\x -> try parseOne x)\n"
+    "`try` on `Result` requires enclosing `let` to return `Result`"
+  assertReject "stage9_b3_reject_try_case_mix_result_maybe"
+    "core module M exposing (f)\n\nf : Bool -> Result Int Int -> Maybe Int -> Result Int Int\nf flag r m =\n  let x = case flag of\n        True -> try r\n        False -> try m\n  in Ok x\n"
+    "cannot use `try` on `Result` inside an expression returning `Maybe`"
+  assertReject "stage9_b3_reject_compact_secmap_wrong_id_type"
+    "core module M exposing (f)\n\nf : &CompactSecondaryMap Int Int -> SlotId Int -> Maybe (&Int)\nf m id = CompactSecondaryMap.get m id\n"
+    "type mismatch"
+  assertReject "stage9_b3_reject_tuple_nll_move_still_borrowed_snd"
+    "core module M exposing (f)\n\nf : String -> String -> Int\nf s1 s2 =\n  let (_, b) = (&s1, &s2)\n      s2Next = String.append s2 \"!\"\n  in String.length &s2Next + String.length b\n"
+    "cannot move `s2`"
+  assertReject "stage9_b3_reject_tuple_nll_move_while_tuple_live"
+    "core module M exposing (f)\n\nf : String -> String -> Int\nf s1 s2 =\n  let t = (&s1, &s2)\n      s1Next = String.append s1 \"!\"\n      (_, b) = t\n  in String.length &s1Next + String.length b\n"
+    "cannot move `s1`"
+  assertReject "stage9_b3_reject_tuple_nll_branch_merged_snd"
+    "core module M exposing (f)\n\nf : Bool -> String -> String -> String -> Int\nf flag s1 s2 s3 =\n  let t = case flag of\n        True -> (&s1, &s2)\n        False -> (&s1, &s3)\n      (_, b) = t\n      s3Next = String.append s3 \"!\"\n  in String.length &s3Next + String.length b\n"
+    "cannot move `s3`"
   assertReject "stage8_reject_try_mix_result_in_maybe"
     "core module M exposing (f)\n\nf : Result Int Int -> Maybe Int\nf r =\n  let x = try r\n  in Just x\n"
     "cannot use `try` on `Result` inside an expression returning `Maybe`"
@@ -10212,6 +10261,266 @@ private def testStage9Batch2HolGapsSuite : IO Unit := do
     "proof Test\nrequires f (tx : Tx) : tx.balance >= 0\ndischarge_all by grind\n"
     "not a record"
 
+private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
+  let xylemBin : System.FilePath := ".lake/build/bin/xylem"
+  let b3Dir : System.FilePath := "out/stage9_batch3_gaps"
+  IO.FS.createDirAll (b3Dir / "src")
+  IO.FS.writeFile (b3Dir / "xylem.toml")
+    "[package]\nname = \"stage9_batch3_gaps\"\nentry = \"src/Main.xy\"\n"
+
+  -- 1. Pure differential suite (Core IR Eval + Native -O2 + ASan+UBSan + XYLEM_CHECK_LEAKS=1):
+  --    G8(b) nested !var wrapper, G8(c) expression try & case-arm try, G11(a) CompactSecondaryMap, G11(b) per-element tuple NLL
+  IO.FS.writeFile (b3Dir / "src" / "PureChecks.xy")
+    ("core module PureChecks exposing (main)\n" ++
+     "import Std.Maybe\n\n" ++
+     "parsePos : Int -> Result String Int\n" ++
+     "parsePos n = case n > 0 of\n" ++
+     "  True -> Ok n\n" ++
+     "  False -> Err \"nonpos\"\n\n" ++
+     "exprTryCase : Bool -> Int -> Result String Int\n" ++
+     "exprTryCase flag n =\n" ++
+     "  case flag of\n" ++
+     "    True -> Ok ((try parsePos n) + 1)\n" ++
+     "    False -> Ok 0\n\n" ++
+     "exprTryGuards : Bool -> Int -> Result String Int\n" ++
+     "exprTryGuards flag n = case\n" ++
+     "  | flag -> Ok ((try parsePos n) * 2)\n" ++
+     "  | otherwise -> Ok 1\n\n" ++
+     "letCaseTryResult : Bool -> Int -> Result String Int\n" ++
+     "letCaseTryResult flag n =\n" ++
+     "  let x = case flag of\n" ++
+     "        True -> try parsePos n\n" ++
+     "        False -> 10\n" ++
+     "  in Ok (x + 1)\n\n" ++
+     "letCaseTryMaybe : Bool -> Maybe Int -> Maybe Int\n" ++
+     "letCaseTryMaybe flag m =\n" ++
+     "  let x = case flag of\n" ++
+     "        True -> try m\n" ++
+     "        False -> 7\n" ++
+     "  in Just (x + 1)\n\n" ++
+     "nestedTryExpr : Int -> Result String Int\n" ++
+     "nestedTryExpr n =\n" ++
+     "  let x = try parsePos ((try parsePos n) + 2)\n" ++
+     "  in Ok x\n\n" ++
+     "topLevelExprTry : Maybe Int -> Maybe Int\n" ++
+     "topLevelExprTry m = Just ((try m) + 5)\n\n" ++
+     "tupleNllChecks : Bool -> Int\n" ++
+     "tupleNllChecks flag =\n" ++
+     "  let s1 = \"hello\"\n" ++
+     "      s2 = \"world\"\n" ++
+     "      (_, b1) = (&s1, &s2)\n" ++
+     "      s1Next = String.append s1 \"!\"\n" ++
+     "      n1 = String.length &s1Next + String.length b1\n" ++
+     "      u1 = \"abc\"\n" ++
+     "      u2 = \"defg\"\n" ++
+     "      t = (&u1, &u2)\n" ++
+     "      (_, b2) = t\n" ++
+     "      u1Next = String.append u1 \"!\"\n" ++
+     "      n2 = String.length &u1Next + String.length b2\n" ++
+     "      p1 = \"x\"\n" ++
+     "      p2 = \"yy\"\n" ++
+     "      p3 = \"zzz\"\n" ++
+     "      ((_, bx), _) = ((&p1, &p2), &p3)\n" ++
+     "      p13 = String.append p1 p3\n" ++
+     "      n3 = String.length &p13 + String.length bx\n" ++
+     "      q1 = \"12\"\n" ++
+     "      q2 = \"345\"\n" ++
+     "      (qa, qb) = (&q1, &q2)\n" ++
+     "      nq1 = String.length qa\n" ++
+     "      q1Next = String.append q1 \"!\"\n" ++
+     "      n4 = nq1 + String.length &q1Next + String.length qb\n" ++
+     "      r1 = \"aa\"\n" ++
+     "      r2 = \"bbb\"\n" ++
+     "      r3 = \"cccc\"\n" ++
+     "      rt = case flag of\n" ++
+     "        True -> (&r1, &r2)\n" ++
+     "        False -> (&r1, &r3)\n" ++
+     "      (_, rb) = rt\n" ++
+     "      r1Next = String.append r1 \"!\"\n" ++
+     "      n5 = String.length &r1Next + String.length rb\n" ++
+     "  in n1 + n2 + n3 + n4 + n5\n\n" ++
+     "compactSecMapChecks : Unit -> Bool\n" ++
+     "compactSecMapChecks () =\n" ++
+     "  let sm = CompactSlotMap.new ()\n" ++
+     "      id1 = CompactSlotMap.insert !sm 10\n" ++
+     "      id2 = CompactSlotMap.insert !sm 20\n" ++
+     "      csec = CompactSecondaryMap.new &sm\n" ++
+     "      csec = CompactSecondaryMap.set csec id1 \"alpha\"\n" ++
+     "      csec = CompactSecondaryMap.set csec id2 \"beta\"\n" ++
+     "      csec = CompactSecondaryMap.set csec id1 \"alpha2\"\n" ++
+     "      csecClone = copy csec\n" ++
+     "      ok1 = (CompactSecondaryMap.len &csec == 2)\n" ++
+     "         && (CompactSecondaryMap.get &csec id1 == Just &\"alpha2\")\n" ++
+     "         && (CompactSecondaryMap.get &csecClone id2 == Just &\"beta\")\n" ++
+     "      -- Nested !var in pure wrapper call (G8b)\n" ++
+     "      remVal = Maybe.unwrapOr 0 (CompactSlotMap.remove !sm id1)\n" ++
+     "      id1New = CompactSlotMap.insert !sm 30\n" ++
+     "      -- ABA check: id1 is stale after slot reuse; setting id1New overwrites slot with new gen\n" ++
+     "      csec = CompactSecondaryMap.set csec id1New \"gamma\"\n" ++
+     "      ok2 = (remVal == 10) && (CompactSlotMap.len &sm == 2)\n" ++
+     "         && Maybe.isNothing &(CompactSecondaryMap.get &csec id1)\n" ++
+     "         && (CompactSecondaryMap.get &csec id1New == Just &\"gamma\")\n" ++
+     "      (csec, popped) = CompactSecondaryMap.remove csec id2\n" ++
+     "      ok3 = (popped == Just \"beta\") && (CompactSecondaryMap.len &csec == 1)\n" ++
+     "      csec = CompactSecondaryMap.clear csec\n" ++
+     "      ok4 = (CompactSecondaryMap.len &csec == 0)\n" ++
+     "         && Maybe.isNothing &(CompactSecondaryMap.get &csec id1New)\n" ++
+     "  in ok1 && ok2 && ok3 && ok4\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let lam = \\x -> Ok ((try parsePos x) + 5)\n" ++
+     "      okTry = (exprTryCase True 4 == Ok 5) && (exprTryCase True (-1) == Err \"nonpos\")\n" ++
+     "           && (exprTryCase False (-1) == Ok 0)\n" ++
+     "           && (exprTryGuards True 3 == Ok 6) && (exprTryGuards True 0 == Err \"nonpos\")\n" ++
+     "           && (letCaseTryResult True 7 == Ok 8) && (letCaseTryResult True (-2) == Err \"nonpos\")\n" ++
+     "           && (letCaseTryResult False (-2) == Ok 11)\n" ++
+     "           && (letCaseTryMaybe True (Just 9) == Just 10) && (letCaseTryMaybe True Nothing == Nothing)\n" ++
+     "           && (letCaseTryMaybe False Nothing == Just 8)\n" ++
+     "           && (nestedTryExpr 3 == Ok 5) && (nestedTryExpr (-1) == Err \"nonpos\")\n" ++
+     "           && (topLevelExprTry (Just 4) == Just 9) && (topLevelExprTry Nothing == Nothing)\n" ++
+     "           && (lam 2 == Ok 7) && (lam 0 == Err \"nonpos\")\n" ++
+     "      -- n1=6+5=11, n2=4+4=8, n3=4+2=6, n4=2+3+3=8, n5=3+3=6 => 39\n" ++
+     "      okNll = (tupleNllChecks True == 39)\n" ++
+     "      okSec = compactSecMapChecks ()\n" ++
+     "  in case okTry && okNll && okSec of\n" ++
+     "    True -> 1\n" ++
+     "    False -> 0\n")
+  let pEval <- IO.Process.output { cmd := xylemBin.toString, args := #["eval", (b3Dir / "src" / "PureChecks.xy").toString] }
+  if pEval.exitCode != 0 || pEval.stdout.trimAscii.toString != "1" then
+    throw <| IO.userError s!"FAIL [stage9_batch3_pure_eval]: exit={pEval.exitCode} stdout=`{pEval.stdout}` stderr=`{pEval.stderr}`"
+  let pBin := b3Dir / "pure_o2"
+  let pLl := b3Dir / "pure.ll"
+  let pAsan := b3Dir / "pure_asan"
+  let pBld <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (b3Dir / "src" / "PureChecks.xy").toString, "-o", pBin.toString] }
+  if pBld.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch3_pure_build]: exit={pBld.exitCode}\nstderr: {pBld.stderr}"
+  let pRun <- IO.Process.output { cmd := pBin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if pRun.exitCode != 0 || pRun.stdout.trimAscii.toString != "1" then
+    throw <| IO.userError s!"FAIL [stage9_batch3_pure_run]: exit={pRun.exitCode} stdout=`{pRun.stdout}` stderr=`{pRun.stderr}`"
+  let pEmit <- IO.Process.output { cmd := xylemBin.toString, args := #["emit-ll", (b3Dir / "src" / "PureChecks.xy").toString, "-o", pLl.toString] }
+  if pEmit.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch3_pure_emit]: {pEmit.stderr}"
+  match <- compileLlvmIr tc pLl [("runtime/xylem_rt.c" : System.FilePath)] pAsan #["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] with
+  | .error err => throw <| IO.userError s!"FAIL [stage9_batch3_pure_asan_build]: {err}"
+  | .ok () => pure ()
+  let pAsanRun <- IO.Process.output { cmd := pAsan.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1"), ("ASAN_OPTIONS", some "detect_leaks=0")] }
+  if pAsanRun.exitCode != 0 || pAsanRun.stdout.trimAscii.toString != "1" then
+    throw <| IO.userError s!"FAIL [stage9_batch3_pure_asan_run]: exit={pAsanRun.exitCode} stdout=`{pAsanRun.stdout}` stderr=`{pAsanRun.stderr}`"
+
+  -- 2. Shell test for G8(b) nested !var + G8(c) expression/case try with active defer & errdefer (zero leaks under ASan+UBSan+XYLEM_CHECK_LEAKS=1)
+  IO.FS.writeFile (b3Dir / "src" / "Main.xy")
+    ("shell module Main exposing (main)\n" ++
+     "import Std.Result\n\n" ++
+     "data AppErr = AppIo IoError | AppBad\n\n" ++
+     "failApp : Unit -> Result AppErr Unit\n" ++
+     "failApp () = Err AppBad\n\n" ++
+     "mapIo : Result IoError (linear a) -> Result AppErr (linear a)\n" ++
+     "mapIo r = Result.mapErr (\\e -> AppIo e) r\n\n" ++
+     "nestedBangLockAndRead : &String -> Result AppErr String\n" ++
+     "nestedBangLockAndRead p =\n" ++
+     "  let f = try Result.mapErr (\\e -> AppIo e) (File.openRead p)\n" ++
+     "      defer File.close f\n" ++
+     "      locked = try Result.mapErr (\\e -> AppIo e) (File.tryLock !f)\n" ++
+     "      txt = try Result.mapErr (\\e -> AppIo e) (File.readAll !f)\n" ++
+     "      _ = try (File.seek !f 0) |> mapIo\n" ++
+     "      txt2 = try (File.readAll !f) |> mapIo\n" ++
+     "  in case locked && (txt == txt2) of\n" ++
+     "    True -> Ok txt\n" ++
+     "    False -> Err AppBad\n\n" ++
+     "errdeferAcrossCaseTry : &String -> Bool -> Result AppErr File\n" ++
+     "errdeferAcrossCaseTry p failFlag =\n" ++
+     "  let f = try Result.mapErr (\\e -> AppIo e) (File.openRead p)\n" ++
+     "      errdefer File.close f\n" ++
+     "  in case failFlag of\n" ++
+     "    True ->\n" ++
+     "      let () = try failApp ()\n" ++
+     "      in Ok f\n" ++
+     "    False -> Ok f\n\n" ++
+     "deferAcrossLetCaseTry : &String -> Bool -> Result AppErr Int\n" ++
+     "deferAcrossLetCaseTry p failFlag =\n" ++
+     "  let f = try Result.mapErr (\\e -> AppIo e) (File.openRead p)\n" ++
+     "      defer File.close f\n" ++
+     "      n = case failFlag of\n" ++
+     "        True ->\n" ++
+     "          let () = try failApp ()\n" ++
+     "          in 1\n" ++
+     "        False -> 42\n" ++
+     "  in Ok n\n\n" ++
+     "runShellB3 : Unit -> Result IoError Bool\n" ++
+     "runShellB3 () =\n" ++
+     "  let p = \"out/stage9_b3_test.txt\"\n" ++
+     "      _ = File.remove &p\n" ++
+     "      () = try File.writeText &p &\"batch3_ok\"\n" ++
+     "      okNested = case nestedBangLockAndRead &p of\n" ++
+     "        Ok s -> s == \"batch3_ok\"\n" ++
+     "        Err _ -> False\n" ++
+     "      okErrDefFail = case errdeferAcrossCaseTry &p True of\n" ++
+     "        Err AppBad -> True\n" ++
+     "        Ok f ->\n" ++
+     "          let _ = File.close f\n" ++
+     "          in False\n" ++
+     "        Err _ -> False\n" ++
+     "      okErrDefOk = case errdeferAcrossCaseTry &p False of\n" ++
+     "        Ok f ->\n" ++
+     "          let _ = File.close f\n" ++
+     "          in True\n" ++
+     "        Err _ -> False\n" ++
+     "      okDefFail = case deferAcrossLetCaseTry &p True of\n" ++
+     "        Err AppBad -> True\n" ++
+     "        _ -> False\n" ++
+     "      okDefOk = case deferAcrossLetCaseTry &p False of\n" ++
+     "        Ok 42 -> True\n" ++
+     "        _ -> False\n" ++
+     "      _ = File.remove &p\n" ++
+     "  in Ok (okNested && okErrDefFail && okErrDefOk && okDefFail && okDefOk)\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  case runShellB3 () of\n" ++
+     "    Ok True -> Console.print c &\"batch3_shell_ok\"\n" ++
+     "    _ -> Console.print c &\"batch3_shell_bad\"\n")
+  let shBin := b3Dir / "shell_o2"
+  let shLl := b3Dir / "shell.ll"
+  let shAsan := b3Dir / "shell_asan"
+  let shBld <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (b3Dir / "src" / "Main.xy").toString, "-o", shBin.toString] }
+  if shBld.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch3_shell_build]: exit={shBld.exitCode}\nstderr: {shBld.stderr}"
+  let shRun <- IO.Process.output { cmd := shBin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if shRun.exitCode != 0 || shRun.stdout != "batch3_shell_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_batch3_shell_run]: exit={shRun.exitCode} stdout=`{shRun.stdout}` stderr=`{shRun.stderr}`"
+  let shEmit <- IO.Process.output { cmd := xylemBin.toString, args := #["emit-ll", (b3Dir / "src" / "Main.xy").toString, "-o", shLl.toString] }
+  if shEmit.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch3_shell_emit]: {shEmit.stderr}"
+  match <- compileLlvmIr tc shLl [("runtime/xylem_rt.c" : System.FilePath)] shAsan #["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] with
+  | .error err => throw <| IO.userError s!"FAIL [stage9_batch3_shell_asan_build]: {err}"
+  | .ok () => pure ()
+  let shAsanRun <- IO.Process.output { cmd := shAsan.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1"), ("ASAN_OPTIONS", some "detect_leaks=0")] }
+  if shAsanRun.exitCode != 0 || shAsanRun.stdout != "batch3_shell_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_batch3_shell_asan_run]: exit={shAsanRun.exitCode} stdout=`{shAsanRun.stdout}` stderr=`{shAsanRun.stderr}`"
+
+  -- 3. CompactSecondaryMap stale-generation set trap check (Core IR Eval + Native)
+  IO.FS.writeFile (b3Dir / "src" / "StaleTrap.xy")
+    ("core module StaleTrap exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let sm = CompactSlotMap.new ()\n" ++
+     "      id1 = CompactSlotMap.insert !sm 1\n" ++
+     "      csec = CompactSecondaryMap.new &sm\n" ++
+     "      _ = CompactSlotMap.remove !sm id1\n" ++
+     "      id2 = CompactSlotMap.insert !sm 2\n" ++
+     "      csec = CompactSecondaryMap.set csec id2 99\n" ++
+     "      csec = CompactSecondaryMap.set csec id1 77\n" ++
+     "  in CompactSlotMap.len &sm + CompactSecondaryMap.len &csec\n")
+  let tEval <- IO.Process.output { cmd := xylemBin.toString, args := #["eval", (b3Dir / "src" / "StaleTrap.xy").toString] }
+  if tEval.exitCode == 0 || !containsSubstr (tEval.stdout ++ tEval.stderr) "invalid" then
+    throw <| IO.userError s!"FAIL [stage9_batch3_csec_stale_trap_eval]: expected invalidHandle trap, got exit={tEval.exitCode} stdout=`{tEval.stdout}` stderr=`{tEval.stderr}`"
+  let tBin := b3Dir / "stale_trap"
+  let tBld <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (b3Dir / "src" / "StaleTrap.xy").toString, "-o", tBin.toString] }
+  if tBld.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_batch3_csec_stale_trap_build]: {tBld.stderr}"
+  let tRun <- IO.Process.output { cmd := tBin.toString, args := #[] }
+  if tRun.exitCode == 0 || !containsSubstr (tRun.stdout ++ tRun.stderr) "invalid handle" then
+    throw <| IO.userError s!"FAIL [stage9_batch3_csec_stale_trap_run]: expected trap on stale CompactSlotId set, got exit={tRun.exitCode} stderr=`{tRun.stderr}`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -10228,5 +10537,6 @@ def main : IO UInt32 := do
   testStage9ProbeFixesSuite tc
   testStage9Batch1GapsSuite tc
   testStage9Batch2HolGapsSuite
-  IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 110+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
+  testStage9Batch3GapsSuite tc
+  IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 275+ rejection + 115+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

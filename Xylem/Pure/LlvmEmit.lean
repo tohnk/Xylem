@@ -1904,6 +1904,14 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let (r, st) := freshReg "sec" st
     let st := emitLine s!"  {uid} = call i64 @xylem_slotmap_uid(ptr {aStr})" st
     .ok (r, emitLine s!"  {r} = call ptr @xylem_secmap_new(i64 {uid}, i64 {esz})" st)
+  | .compactSecMapNew => do
+    let valTy <- match resTy with | .secondaryMap _ v => .ok v | _ => .error "unexpected return type for CompactSecondaryMap.new"
+    let valLlvm <- llvmTyChecked prog valTy
+    let (esz, st) := emitSizeOf valLlvm st
+    let (uid, st) := freshReg "csecuid" st
+    let (r, st) := freshReg "csec" st
+    let st := emitLine s!"  {uid} = call i64 @xylem_cslotmap_uid(ptr {aStr})" st
+    .ok (r, emitLine s!"  {r} = call ptr @xylem_secmap_new(i64 {uid}, i64 {esz})" st)
   | .secMapLen =>
     let (r, st) := freshReg "seclen" st
     .ok (r, emitLine s!"  {r} = call i64 @xylem_secmap_len(ptr {aStr})" st)
@@ -3809,6 +3817,95 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitLine s!"  {okReg} = call zeroext i1 @xylem_secmap_remove_slot(ptr {secStr}, i64 {uid}, i32 {idx}, i32 {gen}, ptr {outSlot})" st
     let (mbVal, st) <- emitMaybeFromBoolSlot prog mbName okReg outSlot valLlvm st
     .ok (emitMakePair "ptr" secStr mbLlvm mbVal st)
+  | .compactSecMapSet, [secAtom, idAtom, valAtom] => do
+    let valTy <- match retTy with | .secondaryMap _ v => .ok v | _ => .error "unexpected return type for CompactSecondaryMap.set"
+    let valLlvm <- llvmTyChecked prog valTy
+    let secStr <- renderAtom vmap secAtom
+    let idStr <- renderAtom vmap idAtom
+    let valStr <- renderAtom vmap valAtom
+    let (uid, st) := freshReg "cssuid" st
+    let (gen64s, st) := freshReg "cssg64s" st
+    let (gen64, st) := freshReg "cssg64" st
+    let (gen, st) := freshReg "cssgen" st
+    let (idx64, st) := freshReg "cssi64" st
+    let (idx, st) := freshReg "cssidx" st
+    let (wasOccPtr, st) := emitEntryAlloca "csswop" "i8" st
+    let (slot, st) := freshReg "cssslot" st
+    let st := emitLine s!"  {uid} = lshr i64 {idStr}, 48" st
+    let st := emitLine s!"  {gen64s} = lshr i64 {idStr}, 24" st
+    let st := emitLine s!"  {gen64} = and i64 {gen64s}, 16777215" st
+    let st := emitLine s!"  {gen} = trunc i64 {gen64} to i32" st
+    let st := emitLine s!"  {idx64} = and i64 {idStr}, 16777215" st
+    let st := emitLine s!"  {idx} = trunc i64 {idx64} to i32" st
+    let st := emitLine s!"  {slot} = call ptr @xylem_secmap_prepare_set(ptr {secStr}, i64 {uid}, i32 {idx}, i32 {gen}, ptr {wasOccPtr})" st
+    let st :=
+      if tyOwnsHeap prog valTy then
+        let (wasOccB, s) := freshReg "csswob" st
+        let (wasOccI1, s) := freshReg "csswo1" s
+        let (dropLbl, s) := freshLbl "csec_set_drop" s
+        let (storeLbl, s) := freshLbl "csec_set_store" s
+        let (oldV, s) := freshReg "cssold" s
+        let s := emitLine s!"  {wasOccB} = load i8, ptr {wasOccPtr}" s
+        let s := emitLine s!"  {wasOccI1} = icmp ne i8 {wasOccB}, 0" s
+        let s := emitLine s!"  br i1 {wasOccI1}, label %{dropLbl}, label %{storeLbl}" s
+        let s := emitLabel dropLbl s
+        let s := emitLine s!"  {oldV} = load {valLlvm}, ptr {slot}" s
+        let s := emitLine s!"  call void {llvmDropName valTy}({valLlvm} {oldV})" s
+        let s := emitLine s!"  br label %{storeLbl}" s
+        emitLabel storeLbl s
+      else st
+    let st := emitLine s!"  store {valLlvm} {valStr}, ptr {slot}" st
+    .ok (secStr, st)
+  | .compactSecMapGet, [secAtom, idAtom] => do
+    let mbName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for CompactSecondaryMap.get"
+    let valTy <-
+      match secAtom.ty.unborrow with
+      | .secondaryMap _ v => .ok v
+      | _ => .error "CompactSecondaryMap.get target must be CompactSecondaryMap"
+    let valLlvm <- llvmTyChecked prog valTy
+    let secStr <- renderAtom vmap secAtom
+    let idStr <- renderAtom vmap idAtom
+    let (uid, st) := freshReg "csguid" st
+    let (gen64s, st) := freshReg "csgg64s" st
+    let (gen64, st) := freshReg "csgg64" st
+    let (gen, st) := freshReg "csggen" st
+    let (idx64, st) := freshReg "csgi64" st
+    let (idx, st) := freshReg "csgidx" st
+    let (slot, st) := freshReg "csgslot" st
+    let st := emitLine s!"  {uid} = lshr i64 {idStr}, 48" st
+    let st := emitLine s!"  {gen64s} = lshr i64 {idStr}, 24" st
+    let st := emitLine s!"  {gen64} = and i64 {gen64s}, 16777215" st
+    let st := emitLine s!"  {gen} = trunc i64 {gen64} to i32" st
+    let st := emitLine s!"  {idx64} = and i64 {idStr}, 16777215" st
+    let st := emitLine s!"  {idx} = trunc i64 {idx64} to i32" st
+    let st := emitLine s!"  {slot} = call ptr @xylem_secmap_try_slot_ptr(ptr {secStr}, i64 {uid}, i32 {idx}, i32 {gen})" st
+    emitMaybeFromNullableSlot prog mbName slot valLlvm st
+  | .compactSecMapRemove, [secAtom, idAtom] => do
+    let (valTy, mbName) <-
+      match retTy with
+      | .tuple [.secondaryMap _ v, .adt n] => .ok (v, n)
+      | _ => .error "unexpected return type for CompactSecondaryMap.remove"
+    let valLlvm <- llvmTyChecked prog valTy
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let secStr <- renderAtom vmap secAtom
+    let idStr <- renderAtom vmap idAtom
+    let (uid, st) := freshReg "csruid" st
+    let (gen64s, st) := freshReg "csrg64s" st
+    let (gen64, st) := freshReg "csrg64" st
+    let (gen, st) := freshReg "csrgen" st
+    let (idx64, st) := freshReg "csri64" st
+    let (idx, st) := freshReg "csridx" st
+    let (outSlot, st) := emitEntryAlloca "csrslot" valLlvm st
+    let (okReg, st) := freshReg "csrok" st
+    let st := emitLine s!"  {uid} = lshr i64 {idStr}, 48" st
+    let st := emitLine s!"  {gen64s} = lshr i64 {idStr}, 24" st
+    let st := emitLine s!"  {gen64} = and i64 {gen64s}, 16777215" st
+    let st := emitLine s!"  {gen} = trunc i64 {gen64} to i32" st
+    let st := emitLine s!"  {idx64} = and i64 {idStr}, 16777215" st
+    let st := emitLine s!"  {idx} = trunc i64 {idx64} to i32" st
+    let st := emitLine s!"  {okReg} = call zeroext i1 @xylem_secmap_remove_slot(ptr {secStr}, i64 {uid}, i32 {idx}, i32 {gen}, ptr {outSlot})" st
+    let (mbVal, st) <- emitMaybeFromBoolSlot prog mbName okReg outSlot valLlvm st
+    .ok (emitMakePair "ptr" secStr mbLlvm mbVal st)
   | .gcArenaSet, [gcAtom, idAtom, valAtom] => do
     let elemTy <- match retTy with | .gcArena e => .ok e | _ => .error "unexpected return type for GcArena.set"
     let elemLlvm <- llvmTyChecked prog elemTy
@@ -5479,6 +5576,7 @@ private def collectExprMeta (fuel : Nat) (acc : MetaAcc) (e : CoreExpr) : Except
     | .primCall .compactSlotMapUpdate [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
     | .primCall .compactSlotMapDrain [_, _, fnAtom] _ => .ok (acc.addDrop fnAtom.ty)
     | .primCall .secMapSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
+    | .primCall .compactSecMapSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
     | .primCall .gcArenaSet [_, _, valAtom] _ => .ok (acc.addDrop valAtom.ty)
     | .primCall .gcArenaCompact [_, _, chFnAtom, rmFnAtom] (.tuple [.gcArena eTy, _]) =>
       .ok ({ acc.addDrop eTy |>.addDrop chFnAtom.ty |>.addDrop rmFnAtom.ty with hasGcCompact := true })
@@ -6665,6 +6763,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_slotmap_clone_shell(ptr)"
        , "declare void @xylem_slotmap_free(ptr)"
        , "declare ptr @xylem_cslotmap_new(i64)"
+       , "declare i64 @xylem_cslotmap_uid(ptr)"
        , "declare i64 @xylem_cslotmap_len(ptr)"
        , "declare i64 @xylem_cslotmap_cap(ptr)"
        , "declare zeroext i1 @xylem_cslotmap_slot_occupied(ptr, i64)"

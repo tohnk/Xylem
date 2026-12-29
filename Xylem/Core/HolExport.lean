@@ -57,7 +57,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .stringByteAt | .stringSlice | .strSliceByteAt | .strSliceSub
   | .arrayGet | .arraySet | .arrayReplace | .arraySwap | .arrayReplicate | .arraySlice
   | .sliceGet | .sliceSub
-  | .arenaGet | .secMapSet | .gcArenaGet | .gcArenaSet | .gcArenaCompact => true
+  | .arenaGet | .secMapSet | .compactSecMapSet | .gcArenaGet | .gcArenaSet | .gcArenaCompact => true
   | .intConst _ _
   | .intWrapAdd _ | .intWrapSub _ | .intWrapMul _
   | .intBitAnd _ | .intBitOr _ | .intBitXor _ | .intBitNot _
@@ -81,6 +81,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapSet | .slotMapUpdate | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
   | .compactSlotMapNew | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapRemove | .compactSlotMapLen | .compactSlotMapDrain | .compactSlotIdCompare
   | .secMapNew | .secMapGet | .secMapRemove | .secMapClear | .secMapLen
+  | .compactSecMapNew | .compactSecMapGet | .compactSecMapRemove | .compactSecMapClear | .compactSecMapLen
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex | .gcIdCompare
   | .ordCompare | .hashHash
   | .parJoin | .parMap
@@ -118,7 +119,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .arrayLength | .arrayPop | .arrayAsSlice | .sliceLen | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaLen | .arenaIdIndex
-  | .slotMapNew | .slotMapLen | .compactSlotMapNew | .compactSlotMapLen | .secMapNew | .secMapClear | .secMapLen
+  | .slotMapNew | .slotMapLen | .compactSlotMapNew | .compactSlotMapLen | .secMapNew | .secMapClear | .secMapLen | .compactSecMapNew | .compactSecMapClear | .compactSecMapLen
   | .gcArenaNew | .gcArenaLen | .gcIdIndex | .hashHash
   | .consoleReadLine
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileReadText | .fileReadFileBytes | .fileClose
@@ -151,7 +152,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .arenaAlloc | .arenaGet | .arenaTryGet | .arenaIdCompare
   | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotIdCompare
   | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapRemove | .compactSlotIdCompare
-  | .secMapGet | .secMapRemove
+  | .secMapGet | .secMapRemove | .compactSecMapGet | .compactSecMapRemove
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet | .gcIdCompare
   | .ordCompare
   | .parJoin | .parMap
@@ -160,7 +161,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
   | .stringSlice | .stringTrySlice | .strSliceSub | .strSliceTrySub
-  | .slotMapSet | .slotMapUpdate | .slotMapDrain | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapDrain | .secMapSet | .gcArenaSet | .taskSpawn | .chanSelect2Timeout | .consoleReadLineCancel | .processWaitCancel => 3
+  | .slotMapSet | .slotMapUpdate | .slotMapDrain | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapDrain | .secMapSet | .compactSecMapSet | .gcArenaSet | .taskSpawn | .chanSelect2Timeout | .consoleReadLineCancel | .processWaitCancel => 3
   | .gcArenaCompact | .processRunCancel | .processSpawn | .processReadStdout | .processReadStderr => 4
   | .processRunBytes => 7
 
@@ -356,6 +357,12 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .secMapRemove => "SecondaryMap.remove"
   | .secMapClear => "SecondaryMap.clear"
   | .secMapLen => "SecondaryMap.len"
+  | .compactSecMapNew => "CompactSecondaryMap.new"
+  | .compactSecMapSet => "CompactSecondaryMap.set"
+  | .compactSecMapGet => "CompactSecondaryMap.get"
+  | .compactSecMapRemove => "CompactSecondaryMap.remove"
+  | .compactSecMapClear => "CompactSecondaryMap.clear"
+  | .compactSecMapLen => "CompactSecondaryMap.len"
   | .gcArenaNew => "GcArena.new"
   | .gcArenaAlloc => "GcArena.alloc"
   | .gcArenaGet => "GcArena.get"
@@ -497,6 +504,7 @@ def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
     | .compactSlotMap e => do .ok (.adt "CompactSlotMap" [<- inferTyToHol fuel' s e])
     | .compactSlotId e => do .ok (.adt "CompactSlotId" [<- inferTyToHol fuel' s e])
     | .secondaryMap k v => do .ok (.adt "SecondaryMap" [<- inferTyToHol fuel' s k, <- inferTyToHol fuel' s v])
+    | .compactSecondaryMap k v => do .ok (.adt "CompactSecondaryMap" [<- inferTyToHol fuel' s k, <- inferTyToHol fuel' s v])
     | .gcArena e => do .ok (.adt "GcArena" [<- inferTyToHol fuel' s e])
     | .gcId e => do .ok (.adt "GcId" [<- inferTyToHol fuel' s e])
     | .sender e => do .ok (.adt "Sender" [<- inferTyToHol fuel' s e])
@@ -594,7 +602,7 @@ private def collectConNamesInTy (fuel : Nat) (s : Subst) (t : InferTy) (acc : Li
     | .slotMap inner | .slotId inner | .compactSlotMap inner | .compactSlotId inner
     | .gcArena inner | .gcId inner | .sender inner | .receiver inner | .reply inner | .awaiter inner =>
       collectConNamesInTy fuel' s inner acc
-    | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
+    | .reqSender q r | .reqReceiver q r | .secondaryMap q r | .compactSecondaryMap q r =>
       collectConNamesInTy fuel' s r (collectConNamesInTy fuel' s q acc)
     | .tuple es => es.foldl (fun a e => collectConNamesInTy fuel' s e a) acc
     | .fn ps r _ =>

@@ -107,6 +107,7 @@ mutual
     | letIn (binds : List LetBind) (body : Expr) (span : Span)
     | caseOf (scrut : Expr) (arms : List CaseArm) (span : Span)
     | caseGuards (guards : List GuardBranch) (span : Span)
+    | tryExpr (inner : Expr) (span : Span)
     deriving Repr, BEq
 
   structure LetBind where
@@ -256,6 +257,7 @@ def Expr.span : Expr -> Span
   | .letIn _ _ s => s
   | .caseOf _ _ s => s
   | .caseGuards _ s => s
+  | .tryExpr _ s => s
 
 def Pat.span : Pat -> Span
   | .wild s => s

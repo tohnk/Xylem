@@ -1329,6 +1329,10 @@ int64_t xylem_cslotmap_len(const XyCompactSlotMap *sm) {
     return sm->len;
 }
 
+uint64_t xylem_cslotmap_uid(const XyCompactSlotMap *sm) {
+    return (uint64_t)sm->uid;
+}
+
 int64_t xylem_cslotmap_cap(const XyCompactSlotMap *sm) {
     return sm->cap;
 }

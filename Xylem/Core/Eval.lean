@@ -923,6 +923,10 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .secondaryMap uid slots _ =>
       .ok (.secondaryMap uid (slots.map (fun (g, _) => (g, none))) 0)
     | _ => .internalError "type error in Core IR secMapClear"
+  | .compactSecMapNew =>
+    match v with
+    | .compactSlotMap uid _ _ _ => .ok (.secondaryMap uid [] 0)
+    | _ => .internalError "type error in Core IR compactSecMapNew"
   | .gcArenaNew =>
     match v with
     | .int siteUid => .ok (.gcArena siteUid [])
@@ -2043,6 +2047,60 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           | _ =>
             .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
       | _ => .internalError "unexpected return type for SecondaryMap.remove"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .compactSecMapSet =>
+    match argVals with
+    | [.secondaryMap uid slots liveLen, .compactSlotId idUid idx gen, newVal] =>
+      if idUid != uid || idx < 0 then
+        .trap .invalidHandle
+      else
+        let i := idx.toNat
+        let padded :=
+          if slots.length >= i + 1 then slots
+          else slots ++ List.replicate (i + 1 - slots.length) (-1, none)
+        match padded[i]? with
+        | some (slotGen, oldOpt) =>
+          if gen < slotGen then
+            .trap .invalidHandle
+          else
+            let slots' := padded.set i (gen, some newVal)
+            let liveLen' := if oldOpt.isSome then liveLen else liveLen + 1
+            .ok (.secondaryMap uid slots' liveLen')
+        | none => .trap .invalidHandle
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .compactSecMapGet =>
+    match argVals with
+    | [.secondaryMap uid slots _, .compactSlotId idUid idx gen] =>
+      match retTy with
+      | .adt maybeName =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+          .ok (.ctor maybeName 0 [])
+        else
+          match slots[idx.toNat]? with
+          | some (slotGen, some v) =>
+            if slotGen == gen then .ok (.ctor maybeName 1 [v])
+            else .ok (.ctor maybeName 0 [])
+          | _ => .ok (.ctor maybeName 0 [])
+      | _ => .internalError "unexpected return type for CompactSecondaryMap.get"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .compactSecMapRemove =>
+    match argVals with
+    | [.secondaryMap uid slots liveLen, .compactSlotId idUid idx gen] =>
+      match retTy with
+      | .tuple [_, .adt maybeName] =>
+        if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
+          .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+        else
+          match slots[idx.toNat]? with
+          | some (slotGen, some v) =>
+            if slotGen == gen then
+              let slots' := slots.set idx.toNat (slotGen, none)
+              .ok (.tuple [.secondaryMap uid slots' (liveLen - 1), .ctor maybeName 1 [v]])
+            else
+              .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+          | _ =>
+            .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+      | _ => .internalError "unexpected return type for CompactSecondaryMap.remove"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .gcArenaTryGet =>
     match argVals with

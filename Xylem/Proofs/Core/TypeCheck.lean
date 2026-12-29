@@ -153,6 +153,7 @@ private theorem unifyLoop_preserves_rigid_and_extends
     · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR
     · exact ihList _ s s' h hR
+    · exact ihList _ s s' h hR
     · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR
     · exact ih _ _ s s' h hR
@@ -568,7 +569,7 @@ theorem hasIoCapType_stage4_7_caps_true (tenv : TypeEnv) (s : Subst) (t : InferT
 
 /-- All 15 non-`Eq`/non-`Hash` `InferTy` container, IO/concurrency capability, and function forms. -/
 def IsNonEqInferTy : InferTy -> Prop
-  | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .gcArena _
+  | .arena _ | .slotMap _ | .compactSlotMap _ | .secondaryMap _ _ | .compactSecondaryMap _ _ | .gcArena _
   | .console | .file | .scope
   | .sender _ | .receiver _ | .reply _ | .awaiter _ | .reqSender _ _ | .reqReceiver _ _
   | .fn _ _ _ => True

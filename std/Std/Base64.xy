@@ -1,0 +1,226 @@
+core module Std.Base64 exposing
+  ( Base64Err(..)
+  , encode
+  , encodeUrl
+  , decode
+  , decodeUrl
+  , test_base64_rfc4648
+  )
+
+-- Pure RFC 4648 standard and URL-safe Base64 encoder/decoder (zero traps, strict canonical decoding).
+
+data Base64Err
+  = InvalidLength
+  | InvalidChar Int
+  | InvalidPadding
+  | NonCanonicalBits
+  deriving (Eq, Debug)
+
+byteOfInt : Int -> Byte
+byteOfInt n =
+  case Byte.fromInt n of
+    Just b -> b
+    Nothing -> 0u8
+
+encChar : Int -> Bool -> Byte
+encChar idx urlSafe =
+  case
+    | idx >= 0 && idx < 26 -> byteOfInt (65 + idx)
+    | idx >= 26 && idx < 52 -> byteOfInt (97 + (idx - 26))
+    | idx >= 52 && idx < 62 -> byteOfInt (48 + (idx - 52))
+    | idx == 62 ->
+      case urlSafe of
+        True -> 45u8  -- '-'
+        False -> 43u8 -- '+'
+    | otherwise ->
+      case urlSafe of
+        True -> 95u8  -- '_'
+        False -> 47u8 -- '/'
+
+decChar : Int -> Bool -> Int
+decChar b urlSafe =
+  case
+    | b >= 65 && b <= 90 -> b - 65
+    | b >= 97 && b <= 122 -> b - 97 + 26
+    | b >= 48 && b <= 57 -> b - 48 + 52
+    | not urlSafe && b == 43 -> 62
+    | not urlSafe && b == 47 -> 63
+    | urlSafe && b == 45 -> 62
+    | urlSafe && b == 95 -> 63
+    | otherwise -> -1
+
+encodeLoop : &Array Byte -> Int -> Int -> Bool -> Bool -> Array Byte -> Array Byte
+encodeLoop bs i rem urlSafe pad acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let b0 = Byte.toInt (copy (Array.get bs i))
+      in case
+        | rem >= 3 ->
+          let b1 = Byte.toInt (copy (Array.get bs (i + 1)))
+              b2 = Byte.toInt (copy (Array.get bs (i + 2)))
+              c0 = b0 / 4
+              c1 = (b0 % 4) * 16 + (b1 / 16)
+              c2 = (b1 % 16) * 4 + (b2 / 64)
+              c3 = b2 % 64
+              acc = Array.push acc (encChar c0 urlSafe)
+              acc = Array.push acc (encChar c1 urlSafe)
+              acc = Array.push acc (encChar c2 urlSafe)
+              acc = Array.push acc (encChar c3 urlSafe)
+          in encodeLoop bs (i + 3) (rem - 3) urlSafe pad acc
+        | rem == 2 ->
+          let b1 = Byte.toInt (copy (Array.get bs (i + 1)))
+              c0 = b0 / 4
+              c1 = (b0 % 4) * 16 + (b1 / 16)
+              c2 = (b1 % 16) * 4
+              acc = Array.push acc (encChar c0 urlSafe)
+              acc = Array.push acc (encChar c1 urlSafe)
+              acc = Array.push acc (encChar c2 urlSafe)
+          in case pad of
+            True -> Array.push acc 61u8
+            False -> acc
+        | otherwise ->
+          let c0 = b0 / 4
+              c1 = (b0 % 4) * 16
+              acc = Array.push acc (encChar c0 urlSafe)
+              acc = Array.push acc (encChar c1 urlSafe)
+          in case pad of
+            True -> Array.push (Array.push acc 61u8) 61u8
+            False -> acc
+
+encode : &Array Byte -> String
+encode bs =
+  let out = encodeLoop bs 0 (Array.length bs) False True []
+  in case String.fromUtf8 out of
+    Ok s -> s
+    Err _ -> ""
+
+encodeUrl : &Array Byte -> String
+encodeUrl bs =
+  let out = encodeLoop bs 0 (Array.length bs) True False []
+  in case String.fromUtf8 out of
+    Ok s -> s
+    Err _ -> ""
+
+decodeLoop : StrSlice -> Int -> Int -> Int -> Bool -> Array Byte -> Result Base64Err (Array Byte)
+decodeLoop sv i totalLen rem urlSafe acc decreases rem =
+  case rem <= 0 of
+    True -> Ok acc
+    False ->
+      let v0 = decChar (Byte.toInt (StrSlice.byteAt sv i)) urlSafe
+          v1 = decChar (Byte.toInt (StrSlice.byteAt sv (i + 1))) urlSafe
+      in case
+        | v0 < 0 -> Err (InvalidChar i)
+        | v1 < 0 -> Err (InvalidChar (i + 1))
+        | rem == 2 ->
+          -- Unpadded 2-char final quantum (URL-safe)
+          case (v1 % 16) != 0 of
+            True -> Err NonCanonicalBits
+            False -> Ok (Array.push acc (byteOfInt (v0 * 4 + v1 / 16)))
+        | rem == 3 ->
+          -- Unpadded 3-char final quantum (URL-safe)
+          let v2 = decChar (Byte.toInt (StrSlice.byteAt sv (i + 2))) urlSafe
+          in case
+            | v2 < 0 -> Err (InvalidChar (i + 2))
+            | (v2 % 4) != 0 -> Err NonCanonicalBits
+            | otherwise ->
+              let acc = Array.push acc (byteOfInt (v0 * 4 + v1 / 16))
+              in Ok (Array.push acc (byteOfInt ((v1 % 16) * 16 + v2 / 4)))
+        | otherwise ->
+          let b2 = Byte.toInt (StrSlice.byteAt sv (i + 2))
+              b3 = Byte.toInt (StrSlice.byteAt sv (i + 3))
+              isLast = (i + 4 == totalLen)
+          in case
+            | b2 == 61 && b3 == 61 ->
+              case
+                | not isLast -> Err InvalidPadding
+                | (v1 % 16) != 0 -> Err NonCanonicalBits
+                | otherwise -> Ok (Array.push acc (byteOfInt (v0 * 4 + v1 / 16)))
+            | b2 == 61 -> Err InvalidPadding
+            | b3 == 61 ->
+              let v2 = decChar b2 urlSafe
+              in case
+                | not isLast -> Err InvalidPadding
+                | v2 < 0 -> Err (InvalidChar (i + 2))
+                | (v2 % 4) != 0 -> Err NonCanonicalBits
+                | otherwise ->
+                  let acc = Array.push acc (byteOfInt (v0 * 4 + v1 / 16))
+                  in Ok (Array.push acc (byteOfInt ((v1 % 16) * 16 + v2 / 4)))
+            | otherwise ->
+              let v2 = decChar b2 urlSafe
+                  v3 = decChar b3 urlSafe
+              in case
+                | v2 < 0 -> Err (InvalidChar (i + 2))
+                | v3 < 0 -> Err (InvalidChar (i + 3))
+                | otherwise ->
+                  let acc = Array.push acc (byteOfInt (v0 * 4 + v1 / 16))
+                      acc = Array.push acc (byteOfInt ((v1 % 16) * 16 + v2 / 4))
+                      acc = Array.push acc (byteOfInt ((v2 % 4) * 64 + v3))
+                  in decodeLoop sv (i + 4) totalLen (rem - 4) urlSafe acc
+
+decode : &String -> Result Base64Err (Array Byte)
+decode s =
+  let sv = String.asSlice s
+      n = StrSlice.len sv
+  in case n % 4 != 0 of
+    True -> Err InvalidLength
+    False -> decodeLoop sv 0 n n False []
+
+decodeUrl : &String -> Result Base64Err (Array Byte)
+decodeUrl s =
+  let sv = String.asSlice s
+      n = StrSlice.len sv
+  in case n % 4 == 1 of
+    True -> Err InvalidLength
+    False -> decodeLoop sv 0 n n True []
+
+strBytesLoop : StrSlice -> Int -> Int -> Array Byte -> Array Byte
+strBytesLoop sv i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False -> strBytesLoop sv (i + 1) (rem - 1) (Array.push acc (StrSlice.byteAt sv i))
+
+encodeStr : &String -> String
+encodeStr s =
+  let sv = String.asSlice s
+      bs = strBytesLoop sv 0 (StrSlice.len sv) []
+  in encode &bs
+
+decodeStr : &String -> String
+decodeStr s =
+  case decode s of
+    Err _ -> "!ERR!"
+    Ok bs ->
+      case String.fromUtf8 bs of
+        Ok out -> out
+        Err _ -> "!UTF8!"
+
+test_base64_rfc4648 : Unit -> Bool
+test_base64_rfc4648 () =
+  let okEnc = (encodeStr &"" == "")
+           && (encodeStr &"f" == "Zg==")
+           && (encodeStr &"fo" == "Zm8=")
+           && (encodeStr &"foo" == "Zm9v")
+           && (encodeStr &"foob" == "Zm9vYg==")
+           && (encodeStr &"fooba" == "Zm9vYmE=")
+           && (encodeStr &"foobar" == "Zm9vYmFy")
+      okDec = (decodeStr &"" == "")
+           && (decodeStr &"Zg==" == "f")
+           && (decodeStr &"Zm8=" == "fo")
+           && (decodeStr &"Zm9v" == "foo")
+           && (decodeStr &"Zm9vYg==" == "foob")
+           && (decodeStr &"Zm9vYmE=" == "fooba")
+           && (decodeStr &"Zm9vYmFy" == "foobar")
+      raw = [0u8, 255u8, 251u8, 239u8, 62u8]
+      encStd = encode &raw
+      encUrl = encodeUrl &raw
+      okUrl = (encStd == "AP/77z4=")
+           && (encUrl == "AP_77z4")
+           && (decode &encStd == Ok (copy &raw))
+           && (decodeUrl &encUrl == Ok (copy &raw))
+           && (decodeUrl &"AP_77z4=" == Ok raw)
+      okRej = (decode &"abc" == Err InvalidLength)
+           && (decode &"Zg=a" == Err InvalidPadding)
+           && (decode &"Zh==" == Err NonCanonicalBits)
+           && (decode &"Zm$v" == Err (InvalidChar 2))
+  in okEnc && okDec && okUrl && okRej

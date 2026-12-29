@@ -5029,6 +5029,45 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     , ("BlockBStdTest.xy", blockBMain) ]
     (.ok (.int 1010))
 
+  -- === Stage 9 Block 3 pure Xylem stdlib helpers (String find/replace/case, Sha256, Base64, Uuid, Date) ===
+  let stdSha256Src <- IO.FS.readFile "std/Std/Sha256.xy"
+  let stdBase64Src <- IO.FS.readFile "std/Std/Base64.xy"
+  let stdUuidSrc   <- IO.FS.readFile "std/Std/Uuid.xy"
+  let stdDateSrc   <- IO.FS.readFile "std/Std/Date.xy"
+  let block3StdMain :=
+    "core module Block3StdTest exposing (main)\n" ++
+    "import Std.String\n" ++
+    "import Std.Sha256\n" ++
+    "import Std.Base64\n" ++
+    "import Std.Uuid\n" ++
+    "import Std.Date\n\n" ++
+    "main : Int\n" ++
+    "main =\n" ++
+    "  let okStr = (String.find &\"hello world world\" &\"world\" == Just 6)\n" ++
+    "           && (String.indexOf &\"hello\" &\"\" == Just 0)\n" ++
+    "           && (String.find &\"hello\" &\"xyz\" == Nothing)\n" ++
+    "           && (String.replace &\"a-b-a-b\" &\"a\" &\"XYZ\" == \"XYZ-b-XYZ-b\")\n" ++
+    "           && (String.replace &\"hello\" &\"\" &\"!\" == \"hello\")\n" ++
+    "           && (String.replace &\"aaaa\" &\"aa\" &\"b\" == \"bb\")\n" ++
+    "           && (String.replace &\"ab😀cd\" &\"😀\" &\"!\" == \"ab!cd\")\n" ++
+    "           && (String.toLower &\"Hello, World! 123 café\" == \"hello, world! 123 café\")\n" ++
+    "           && (String.toUpper &\"Hello, World! 123 café\" == \"HELLO, WORLD! 123 CAFé\")\n" ++
+    "      okSha = Sha256.test_sha256_vectors ()\n" ++
+    "      okB64 = Base64.test_base64_rfc4648 ()\n" ++
+    "      okUid = Uuid.test_uuid_v4 ()\n" ++
+    "      okDat = Date.test_date_iso8601 ()\n" ++
+    "  in case okStr && okSha && okB64 && okUid && okDat of\n" ++
+    "    True -> 1111\n" ++
+    "    False -> -1\n"
+  runDifferentialModules tc "stage9_block3_pure_stdlib_helpers"
+    [ ("std/Std/String.xy", stdStringSrc)
+    , ("std/Std/Sha256.xy", stdSha256Src)
+    , ("std/Std/Base64.xy", stdBase64Src)
+    , ("std/Std/Uuid.xy", stdUuidSrc)
+    , ("std/Std/Date.xy", stdDateSrc)
+    , ("Block3StdTest.xy", block3StdMain) ]
+    (.ok (.int 1111))
+
   -- Discriminating regression test: `freshReg` digit-suffix prefix collision (`%ord1`+`6` vs `%ord`+`16`,
   -- `%tag32`+`101` vs `%tag`+`32101`) previously failed `opt -passes=verify` with `multiple definition of local value`!
   runDifferentialCase tc "llvm_reg_fresh_ssa_no_prefix_collision"

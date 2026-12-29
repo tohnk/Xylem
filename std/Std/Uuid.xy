@@ -1,0 +1,122 @@
+core module Std.Uuid exposing
+  ( UuidErr(..)
+  , fromRandomBytes
+  , formatBytes
+  , toBytes
+  , isValid
+  , test_uuid_v4
+  )
+
+-- Pure RFC 9562 / RFC 4122 UUID v4 formatter & parser (pairs directly with `Os.randomBytes 16`).
+
+data UuidErr
+  = InvalidByteLength Int
+  | InvalidUuidFormat
+  deriving (Eq, Debug)
+
+byteOfInt : Int -> Byte
+byteOfInt n =
+  case Byte.fromInt n of
+    Just b -> b
+    Nothing -> 0u8
+
+hexNib : Int -> Byte
+hexNib n =
+  case n < 10 of
+    True -> byteOfInt (48 + n)
+    False -> byteOfInt (87 + n)
+
+parseHexNib : Int -> Int
+parseHexNib b =
+  case
+    | b >= 48 && b <= 57 -> b - 48
+    | b >= 97 && b <= 102 -> b - 97 + 10
+    | b >= 65 && b <= 70 -> b - 65 + 10
+    | otherwise -> -1
+
+formatLoop : &Array Byte -> Int -> Int -> Array Byte -> Array Byte
+formatLoop bs i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let acc =
+            case i == 4 || i == 6 || i == 8 || i == 10 of
+              True -> Array.push acc 45u8 -- '-'
+              False -> acc
+          v = Byte.toInt (copy (Array.get bs i))
+          acc = Array.push acc (hexNib (v / 16))
+          acc = Array.push acc (hexNib (v % 16))
+      in formatLoop bs (i + 1) (rem - 1) acc
+
+formatBytes : &Array Byte -> Result UuidErr String
+formatBytes bs =
+  let n = Array.length bs
+  in case n != 16 of
+    True -> Err (InvalidByteLength n)
+    False ->
+      let out = formatLoop bs 0 16 []
+      in case String.fromUtf8 out of
+        Ok s -> Ok s
+        Err _ -> Err InvalidUuidFormat
+
+fromRandomBytes : &Array Byte -> Result UuidErr String
+fromRandomBytes raw =
+  let n = Array.length raw
+  in case n != 16 of
+    True -> Err (InvalidByteLength n)
+    False ->
+      let bs = copy raw
+          b6 = Byte.bitOr (Byte.bitAnd (copy (Array.get &bs 6)) 0x0Fu8) 0x40u8
+          b8 = Byte.bitOr (Byte.bitAnd (copy (Array.get &bs 8)) 0x3Fu8) 0x80u8
+          bs = Array.set bs 6 b6
+          bs = Array.set bs 8 b8
+      in formatBytes &bs
+
+parseLoop : StrSlice -> Int -> Int -> Array Byte -> Result UuidErr (Array Byte)
+parseLoop sv pos rem acc decreases rem =
+  case rem <= 0 of
+    True -> Ok acc
+    False ->
+      case pos == 8 || pos == 13 || pos == 18 || pos == 23 of
+        True ->
+          case StrSlice.byteAt sv pos == 45u8 of
+            False -> Err InvalidUuidFormat
+            True -> parseLoop sv (pos + 1) (rem - 1) acc
+        False ->
+          let hi = parseHexNib (Byte.toInt (StrSlice.byteAt sv pos))
+              lo = parseHexNib (Byte.toInt (StrSlice.byteAt sv (pos + 1)))
+          in case hi < 0 || lo < 0 of
+            True -> Err InvalidUuidFormat
+            False -> parseLoop sv (pos + 2) (rem - 2) (Array.push acc (byteOfInt (hi * 16 + lo)))
+
+toBytes : &String -> Result UuidErr (Array Byte)
+toBytes s =
+  let sv = String.asSlice s
+  in case StrSlice.len sv != 36 of
+    True -> Err InvalidUuidFormat
+    False -> parseLoop sv 0 36 []
+
+isValid : &String -> Bool
+isValid s =
+  case toBytes s of
+    Ok _ -> True
+    Err _ -> False
+
+test_uuid_v4 : Unit -> Bool
+test_uuid_v4 () =
+  let raw = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8,
+             0xfeu8, 0xdcu8, 0xbau8, 0x98u8, 0x76u8, 0x54u8, 0x32u8, 0x10u8]
+      okV4 = case fromRandomBytes &raw of
+        Err _ -> False
+        Ok u ->
+          (u == "01234567-89ab-4def-bedc-ba9876543210")
+          && isValid &u
+          && (case toBytes &u of
+                Err _ -> False
+                Ok bs -> formatBytes &bs == Ok u)
+      okUpper = isValid &"01234567-89AB-4DEF-BEDC-BA9876543210"
+      okBad = (not (isValid &"01234567-89ab-4def-bedc-ba987654321"))
+           && (not (isValid &"01234567x89ab-4def-bedc-ba9876543210"))
+           && (not (isValid &"01234567-89ab-4def-bedc-ba987654321g"))
+           && (fromRandomBytes &[1u8, 2u8] == Err (InvalidByteLength 2))
+  in okV4 && okUpper && okBad

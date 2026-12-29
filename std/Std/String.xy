@@ -2,11 +2,17 @@ core module Std.String exposing
   ( startsWithSlice
   , endsWithSlice
   , containsSlice
+  , indexOfSlice
   , stripPrefixSlice
   , stripSuffixSlice
   , startsWith
   , endsWith
   , contains
+  , indexOf
+  , find
+  , replace
+  , toLower
+  , toUpper
   , stripPrefix
   , stripSuffix
   , join
@@ -60,6 +66,103 @@ containsSlice hay needle =
     | nlen == 0 -> True
     | nlen > hlen -> False
     | otherwise -> containsSliceLoop hay needle 0 (hlen - nlen + 1) nlen
+
+indexOfSliceFrom : StrSlice -> StrSlice -> Int -> Int -> Int -> Maybe Int
+indexOfSliceFrom hay needle pos rem nlen decreases rem =
+  case rem <= 0 of
+    True -> Nothing
+    False ->
+      case bytesMatchAt hay needle pos 0 nlen of
+        True -> Just pos
+        False -> indexOfSliceFrom hay needle (pos + 1) (rem - 1) nlen
+
+indexOfSlice : StrSlice -> StrSlice -> Maybe Int
+indexOfSlice hay needle =
+  let hlen = StrSlice.len hay
+      nlen = StrSlice.len needle
+  in case
+    | nlen == 0 -> Just 0
+    | nlen > hlen -> Nothing
+    | otherwise -> indexOfSliceFrom hay needle 0 (hlen - nlen + 1) nlen
+
+indexOf : &String -> &String -> Maybe Int
+indexOf hay needle =
+  indexOfSlice (String.asSlice hay) (String.asSlice needle)
+
+find : &String -> &String -> Maybe Int
+find hay needle = indexOf hay needle
+
+replaceLoop : StrSlice -> StrSlice -> &String -> Int -> Int -> Int -> String -> String
+replaceLoop hay needle repl pos hlen rem acc decreases rem =
+  let nlen = StrSlice.len needle
+  in case
+    | rem <= 0 || pos >= hlen -> acc
+    | pos + nlen > hlen ->
+      String.append acc (StrSlice.toString (StrSlice.sub hay pos hlen))
+    | otherwise ->
+      let searchRem = hlen - nlen - pos + 1
+      in case indexOfSliceFrom hay needle pos searchRem nlen of
+        Nothing ->
+          String.append acc (StrSlice.toString (StrSlice.sub hay pos hlen))
+        Just idx ->
+          let acc =
+                case idx > pos of
+                  True -> String.append acc (StrSlice.toString (StrSlice.sub hay pos idx))
+                  False -> acc
+              acc = String.append acc (copy repl)
+          in replaceLoop hay needle repl (idx + nlen) hlen (rem - 1) acc
+
+replace : &String -> &String -> &String -> String
+replace hay needle repl =
+  let h = String.asSlice hay
+      n = String.asSlice needle
+      hlen = StrSlice.len h
+      nlen = StrSlice.len n
+  in case
+    | nlen == 0 || nlen > hlen -> copy hay
+    | otherwise -> replaceLoop h n repl 0 hlen (hlen + 1) ""
+
+asciiCaseLoop : StrSlice -> Int -> Int -> Bool -> Array Byte -> Array Byte
+asciiCaseLoop sv i rem toUp acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let b = StrSlice.byteAt sv i
+          bi = Byte.toInt b
+          outB = case toUp of
+            False ->
+              case bi >= 65 && bi <= 90 of
+                True ->
+                  case Byte.fromInt (bi + 32) of
+                    Just lb -> lb
+                    Nothing -> b
+                False -> b
+            True ->
+              case bi >= 97 && bi <= 122 of
+                True ->
+                  case Byte.fromInt (bi - 32) of
+                    Just ub -> ub
+                    Nothing -> b
+                False -> b
+      in asciiCaseLoop sv (i + 1) (rem - 1) toUp (Array.push acc outB)
+
+-- ASCII lowercase conversion (`A`-`Z` -> `a`-`z`), preserving all multi-byte UTF-8 sequences verbatim.
+toLower : &String -> String
+toLower s =
+  let sv = String.asSlice s
+      bs = asciiCaseLoop sv 0 (StrSlice.len sv) False []
+  in case String.fromUtf8 bs of
+    Ok out -> out
+    Err _ -> copy s
+
+-- ASCII uppercase conversion (`a`-`z` -> `A`-`Z`), preserving all multi-byte UTF-8 sequences verbatim.
+toUpper : &String -> String
+toUpper s =
+  let sv = String.asSlice s
+      bs = asciiCaseLoop sv 0 (StrSlice.len sv) True []
+  in case String.fromUtf8 bs of
+    Ok out -> out
+    Err _ -> copy s
 
 stripPrefixSlice : StrSlice 'a -> StrSlice -> Maybe (StrSlice 'a)
 stripPrefixSlice hay prefix =

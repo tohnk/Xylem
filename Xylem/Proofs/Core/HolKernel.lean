@@ -3234,23 +3234,65 @@ theorem refuteFormulaList_sound (M : HolArithModel) (branchFuel : Nat)
               exact ihX _ (fun e he => hXs e (List.Mem.tail _ he))
                 (addLeZero_preserves_sat M x0 st hS (hXs x0 (List.Mem.head _)))
           exact hFold nonNegs facts hAllNN hFacts
-      change (match splitIteInTerm? 64 cur with
+      have hEarlyClash : facts0.posAtoms.any (fun p => facts0.negAtoms.any (fun n => alphaEq 1024 p n)) = false := by
+        cases hEC : facts0.posAtoms.any (fun p => facts0.negAtoms.any (fun n => alphaEq 1024 p n)) with
+        | false => rfl
+        | true =>
+          rcases List.any_eq_true.mp hEC with ⟨p, hpMem, hpAny⟩
+          rcases List.any_eq_true.mp hpAny with ⟨n, hnMem, hAlpha⟩
+          exact absurd ((M.alpha_iff hAlpha).mp (hFacts0.2.2.2.1 p hpMem)) (hFacts0.2.2.2.2.1 n hnMem)
+      change (if facts0.posAtoms.any (fun p => facts0.negAtoms.any (fun n => alphaEq 1024 p n)) then true
+        else match splitIteInTerm? 64 cur with
         | some (c, onT, onF) =>
-          refuteFormulaList bf' (c :: onT :: rest) facts0 &&
-          refuteFormulaList bf' (.not c :: onF :: rest) facts0
+          if facts0.posAtoms.any (fun p => alphaEq 1024 p c) then
+            refuteFormulaList bf' (onT :: rest) facts0
+          else if facts0.negAtoms.any (fun n => alphaEq 1024 n c) then
+            refuteFormulaList bf' (onF :: rest) facts0
+          else
+            refuteFormulaList bf' (c :: onT :: rest) facts0 &&
+            refuteFormulaList bf' (.not c :: onF :: rest) facts0
         | none => _) = false
+      simp only [hEarlyClash, Bool.false_eq_true, ↓reduceIte]
       cases hSplit : splitIteInTerm? 64 cur with
       | some triple =>
         rcases triple with ⟨c, onT, onF⟩
         rcases M.splitIte_sound hSplit hCur with ⟨hC, hT⟩ | ⟨hNC, hF⟩
-        · have h1 := ih (c :: onT :: rest) facts0
-            (fun f hf => by cases hf with | head => exact hC | tail _ h2 => cases h2 with | head => exact hT | tail _ h3 => exact hRest f h3)
-            hFacts0
-          simp [h1]
-        · have h2 := ih (.not c :: onF :: rest) facts0
-            (fun f hf => by cases hf with | head => exact M.holds_not.mpr hNC | tail _ h2 => cases h2 with | head => exact hF | tail _ h3 => exact hRest f h3)
-            hFacts0
-          simp [h2]
+        · cases hPos : facts0.posAtoms.any (fun p => alphaEq 1024 p c) with
+          | true =>
+            simp only [hPos, ↓reduceIte]
+            exact ih (onT :: rest) facts0
+              (fun f hf => by cases hf with | head => exact hT | tail _ h2 => exact hRest f h2)
+              hFacts0
+          | false =>
+            have hNeg : facts0.negAtoms.any (fun n => alphaEq 1024 n c) = false := by
+              cases hN : facts0.negAtoms.any (fun n => alphaEq 1024 n c) with
+              | false => rfl
+              | true =>
+                rcases List.any_eq_true.mp hN with ⟨n, hnMem, hAlpha⟩
+                exact absurd ((M.alpha_iff hAlpha).mpr hC) (hFacts0.2.2.2.2.1 n hnMem)
+            simp only [hPos, hNeg, Bool.false_eq_true, ↓reduceIte]
+            have h1 := ih (c :: onT :: rest) facts0
+              (fun f hf => by cases hf with | head => exact hC | tail _ h2 => cases h2 with | head => exact hT | tail _ h3 => exact hRest f h3)
+              hFacts0
+            simp [h1]
+        · have hPos : facts0.posAtoms.any (fun p => alphaEq 1024 p c) = false := by
+            cases hP : facts0.posAtoms.any (fun p => alphaEq 1024 p c) with
+            | false => rfl
+            | true =>
+              rcases List.any_eq_true.mp hP with ⟨p, hpMem, hAlpha⟩
+              exact absurd ((M.alpha_iff hAlpha).mp (hFacts0.2.2.2.1 p hpMem)) hNC
+          cases hNeg : facts0.negAtoms.any (fun n => alphaEq 1024 n c) with
+          | true =>
+            simp only [hPos, hNeg, Bool.false_eq_true, ↓reduceIte]
+            exact ih (onF :: rest) facts0
+              (fun f hf => by cases hf with | head => exact hF | tail _ h2 => exact hRest f h2)
+              hFacts0
+          | false =>
+            simp only [hPos, hNeg, Bool.false_eq_true, ↓reduceIte]
+            have h2 := ih (.not c :: onF :: rest) facts0
+              (fun f hf => by cases hf with | head => exact M.holds_not.mpr hNC | tail _ h2 => cases h2 with | head => exact hF | tail _ h3 => exact hRest f h3)
+              hFacts0
+            simp [h2]
       | none =>
         simp only
         have hAddPos : ∀ (p : HolTerm) (st : ArithFacts), M.holds p -> FactsSat M st ->

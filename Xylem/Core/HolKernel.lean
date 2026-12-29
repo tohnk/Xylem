@@ -2256,10 +2256,19 @@ def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFac
           match collectNonNegAtomsChecked 128 cur with
           | .ok nonNegs => nonNegs.foldl (fun f e => addLeZero e f) facts
           | .error _ => facts
+        let earlyClash :=
+          facts0.posAtoms.any (fun p => facts0.negAtoms.any (fun n => alphaEq 1024 p n))
+        if earlyClash then true
+        else
         match splitIteInTerm? 64 cur with
         | some (c, onT, onF) =>
-          refuteFormulaList bf' (c :: onT :: rest) facts0
-          && refuteFormulaList bf' (.not c :: onF :: rest) facts0
+          if facts0.posAtoms.any (fun p => alphaEq 1024 p c) then
+            refuteFormulaList bf' (onT :: rest) facts0
+          else if facts0.negAtoms.any (fun n => alphaEq 1024 n c) then
+            refuteFormulaList bf' (onF :: rest) facts0
+          else
+            refuteFormulaList bf' (c :: onT :: rest) facts0
+            && refuteFormulaList bf' (.not c :: onF :: rest) facts0
         | none =>
         match cur with
         | .boolLit true => refuteFormulaList bf' rest facts0
@@ -3340,12 +3349,46 @@ private def findFirstIteCond (fuel : Nat) (t : HolTerm) : Option HolTerm :=
     and bounded quantifier/implication instantiations from `curHyps` and `extraThms`.
     Every returned theorem has ALL hypotheses in `curHyps` (or earlier returned theorems)! -/
 private def deriveContextThms (thy : HolTheory) (curHyps : List HolTerm) (extraThms : List Thm)
-    (curGoal : HolTerm) : List Thm :=
+    (curGoal : HolTerm) (fnNames : List String := []) : List Thm :=
   let hasFact (facts : List Thm) (p : HolTerm) : Bool :=
     curHyps.any (fun h => alphaEq 256 h p) || facts.any (fun th => alphaEq 256 th.concl p)
   let addFact (facts : List Thm) (th : Thm) : List Thm :=
     if facts.length >= 64 || hasFact facts th.concl then facts else facts ++ [th]
-  -- 1. Unpack `/\` hypotheses via `Thm.conjLeft` / `Thm.conjRight`
+  -- 0. Unfold requested definitions `fnNames` inside hypotheses via LCF `unfoldTermWithProof` + `reduceTermWithProof`
+  let f0 :=
+    if fnNames.isEmpty then []
+    else
+      curHyps.foldl (fun acc h =>
+        match Thm.assume h with
+        | .error _ => acc
+        | .ok thH =>
+          let step : Except String Thm := do
+            let (h1, thU1) <- unfoldTermWithProof 32 thy fnNames h
+            let (h2, thR1) <- reduceTermWithProof 32 thy h1
+            let th12 <- Thm.trans thU1 thR1
+            let (hFin, thEq) <-
+              match (do
+                let (h3, thU2) <- unfoldTermWithProof 32 thy fnNames h2
+                let (h4, thR2) <- reduceTermWithProof 32 thy h3
+                let th34 <- Thm.trans thU2 thR2
+                let thAll <- Thm.trans th12 th34
+                let thAllDisc <- dischargeExtraHyps curHyps thAll
+                .ok (h4, thAllDisc)) with
+              | .ok res => .ok res
+              | .error _ => do
+                let th12Disc <- dischargeExtraHyps curHyps th12
+                .ok (h2, th12Disc)
+            if alphaEq 1024 hFin h then .error "unchanged"
+            else do
+              let thRes <- Thm.eqMp thEq thH
+              if thRes.hyps.all (fun hyp => curHyps.any (fun ch => alphaEq 1024 ch hyp)) then
+                .ok thRes
+              else
+                .error "undischarged hypothesis"
+          match step with
+          | .ok thUnf => addFact acc thUnf
+          | .error _ => acc) []
+  -- 1. Unpack `/\` hypotheses (both original and unfolded) via `Thm.conjLeft` / `Thm.conjRight`
   let rec unpackConj (fuel : Nat) (th : Thm) (acc : List Thm) : List Thm :=
     match fuel with
     | 0 => acc
@@ -3360,13 +3403,14 @@ private def deriveContextThms (thy : HolTheory) (curHyps : List HolTerm) (extraT
         | .ok thR => unpackConj fuel' thR (addFact acc1 thR)
         | .error _ => acc1
       | _ => acc
-  let f1 :=
+  let f1a :=
     curHyps.foldl (fun acc h =>
       match Thm.assume h with
       | .ok thH => unpackConj 12 thH acc
-      | .error _ => acc) []
+      | .error _ => acc) f0
+  let f1 := f0.foldl (fun acc th => unpackConj 12 th acc) f1a
   -- 2. Add `0 <= Array.length a` for every `Array`-typed subterm via `Thm.arrLenNonneg`
-  let arrTerms := collectArraySubterms (curGoal :: curHyps)
+  let arrTerms := collectArraySubterms (curGoal :: curHyps ++ f1.map (·.concl))
   let f2 :=
     arrTerms.foldl (fun acc (ety, a) =>
       match Thm.arrLenNonneg ety a with
@@ -3499,7 +3543,7 @@ def tacticSimpWithThms (thy : HolTheory) (fnNames : List String) (extraThms : Li
         let thQ <- solve fuel' (curHyps ++ [p]) q
         Thm.impIntro p thQ
       | _ => do
-        let derived := deriveContextThms thy curHyps extraThms curGoal
+        let derived := deriveContextThms thy curHyps extraThms curGoal fnNames
         let extHyps := curHyps ++ derived.map (·.concl)
         let hypEqThms : List Thm :=
           extHyps.filterMap fun h =>
@@ -3633,7 +3677,7 @@ def tacticGrind (thy : HolTheory) (fnNames : List String) (extraThms : List Thm)
         let thQ <- solve fuel' splitBudget curHyps q
         Thm.conjIntro thP thQ
       | _ => do
-        let derived := deriveContextThms thy curHyps extraThms curGoal
+        let derived := deriveContextThms thy curHyps extraThms curGoal fnNames
         let extHyps := curHyps ++ derived.map (·.concl)
         -- Immediate contradiction check (e.g. from `ctorDistinct` or inconsistent linear hyps!)
         match Thm.arithDecide extHyps curGoal with
@@ -3676,7 +3720,7 @@ def tacticGrind (thy : HolTheory) (fnNames : List String) (extraThms : List Thm)
           let (gSimp, thFwd) <- simpRounds 6 curGoal thInit
           let thBack <- Thm.sym thFwd
           -- Re-derive facts after simplification (new subterms / array ops may have surfaced!)
-          let derived2 := deriveContextThms thy extHyps extraThms gSimp
+          let derived2 := deriveContextThms thy extHyps extraThms gSimp fnNames
           let extHyps2 := extHyps ++ derived2.map (·.concl)
           let finishFromSimp (thG : Thm) : Except String Thm := do
             let thRaw <- Thm.eqMp thBack thG

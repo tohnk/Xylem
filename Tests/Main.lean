@@ -9641,6 +9641,236 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
   if ioAsanRun.exitCode != 0 || ioAsanRun.stdout != "io_tco_1m_ok\n" then
     throw <| IO.userError s!"FAIL [stage9_io_tco_run_asan]: exit={ioAsanRun.exitCode} stdout=`{ioAsanRun.stdout}` stderr=`{ioAsanRun.stderr}`"
 
+private def testStage9ProbeFixesSuite (tc : Toolchain) : IO Unit := do
+  -- 1. Regression test for `defer`/`errdefer` disarm bug (`Xylem/Core/TypeCheck.lean`):
+  --    - `Copy` / `&String` borrow reuse across `try` must NEVER disarm `defer`/`errdefer` (exact LIFO on Ok & Err)
+  --    - Reading a `Copy` field (`h.id : Int`) on a linear record must NEVER disarm `defer closeHandle h`
+  --    - Calling a local affine closure (`cb &msg`) borrows `cb` and must NEVER disarm `defer cb &msg`
+  --    - `f = try reopenFile f p2` must keep `defer File.close f` armed on `Ok` and disarm it on `Err`
+  let deferRegSrc :=
+    "shell module DeferDisarmReg exposing (main)\n\n" ++
+    "linear record LinearHandle =\n" ++
+    "  { id : Int\n" ++
+    "  , file : File\n" ++
+    "  }\n\n" ++
+    "appendTag : &String -> &String -> Result IoError Unit\n" ++
+    "appendTag path tag =\n" ++
+    "  let f = try File.openAppend path\n" ++
+    "      defer File.close f\n" ++
+    "      try File.write !f tag\n" ++
+    "  in Ok ()\n\n" ++
+    "appendTagUnit : &String -> &String -> Unit\n" ++
+    "appendTagUnit path tag =\n" ++
+    "  case appendTag path tag of\n" ++
+    "    Ok () -> ()\n" ++
+    "    Err _ -> ()\n\n" ++
+    "readFileText : &String -> String\n" ++
+    "readFileText path =\n" ++
+    "  case File.openRead path of\n" ++
+    "    Ok f ->\n" ++
+    "      let r = File.readAll !f\n" ++
+    "          _ = File.close f\n" ++
+    "      in case r of\n" ++
+    "        Ok s -> s\n" ++
+    "        Err _ -> \"READ_ERR\"\n" ++
+    "    Err _ -> \"OPEN_ERR\"\n\n" ++
+    "runDeferLifo : &String -> Bool -> Result IoError Unit\n" ++
+    "runDeferLifo logPath shouldFail =\n" ++
+    "  let () = try appendTag logPath &\"enter,\"\n" ++
+    "      defer appendTagUnit logPath &\"defer1,\"\n" ++
+    "      errdefer appendTagUnit logPath &\"errdefer1,\"\n" ++
+    "      () = try appendTag logPath &\"mid,\"\n" ++
+    "      defer appendTagUnit logPath &\"defer2,\"\n" ++
+    "      errdefer appendTagUnit logPath &\"errdefer2,\"\n" ++
+    "      stepRes = case shouldFail of\n" ++
+    "        True -> Err (OsError 99)\n" ++
+    "        False -> Ok ()\n" ++
+    "      () = try stepRes\n" ++
+    "      () = try appendTag logPath &\"ok_end,\"\n" ++
+    "  in Ok ()\n\n" ++
+    "closeHandle : &String -> LinearHandle -> Unit\n" ++
+    "closeHandle logPath h =\n" ++
+    "  let LinearHandle { id = hid, file = hf } = h\n" ++
+    "      _ = File.close hf\n" ++
+    "      msg = String.append \"closed:\" (String.fromInt hid)\n" ++
+    "  in appendTagUnit logPath &msg\n\n" ++
+    "runFieldReadAndClosureDefer : &String -> &String -> Result IoError Int\n" ++
+    "runFieldReadAndClosureDefer logPath dataPath =\n" ++
+    "  let f = try File.openRead dataPath\n" ++
+    "      h = LinearHandle { id = 7, file = f }\n" ++
+    "      defer closeHandle logPath h\n" ++
+    "      prefix = copy logPath\n" ++
+    "      logCb = \\tag -> appendTagUnit &prefix tag\n" ++
+    "      defer logCb &\"cdefer,\"\n" ++
+    "      hid = h.id\n" ++
+    "      _ = logCb &\"cmid,\"\n" ++
+    "  in Ok hid\n\n" ++
+    "reopenFile : File -> &String -> Result IoError File\n" ++
+    "reopenFile old nextPath =\n" ++
+    "  let _ = File.close old\n" ++
+    "  in File.openRead nextPath\n\n" ++
+    "runTryRebind : &String -> &String -> Result IoError String\n" ++
+    "runTryRebind p1 p2 =\n" ++
+    "  let f = try File.openRead p1\n" ++
+    "      defer File.close f\n" ++
+    "      f = try reopenFile f p2\n" ++
+    "      txt = try File.readAll !f\n" ++
+    "  in Ok txt\n\n" ++
+    "main : Console -> Console\n" ++
+    "main c =\n" ++
+    "  let pOk = \"out/stage9_reg_defer_ok.log\"\n" ++
+    "      pErr = \"out/stage9_reg_defer_err.log\"\n" ++
+    "      pFc = \"out/stage9_reg_defer_fc.log\"\n" ++
+    "      pData1 = \"out/stage9_reg_defer_d1.txt\"\n" ++
+    "      pData2 = \"out/stage9_reg_defer_d2.txt\"\n" ++
+    "      pMissing = \"out/stage9_reg_defer_no_such_file.txt\"\n" ++
+    "      _ = File.remove &pOk\n" ++
+    "      _ = File.remove &pErr\n" ++
+    "      _ = File.remove &pFc\n" ++
+    "      _ = File.remove &pData1\n" ++
+    "      _ = File.remove &pData2\n" ++
+    "      _ = appendTagUnit &pData1 &\"first\"\n" ++
+    "      _ = appendTagUnit &pData2 &\"second\"\n" ++
+    "      r1 = runDeferLifo &pOk False\n" ++
+    "      r2 = runDeferLifo &pErr True\n" ++
+    "      r3 = runFieldReadAndClosureDefer &pFc &pData1\n" ++
+    "      r4 = runTryRebind &pData1 &pData2\n" ++
+    "      r5 = runTryRebind &pData1 &pMissing\n" ++
+    "      sOk = readFileText &pOk\n" ++
+    "      sErr = readFileText &pErr\n" ++
+    "      sFc = readFileText &pFc\n" ++
+    "      _ = File.remove &pOk\n" ++
+    "      _ = File.remove &pErr\n" ++
+    "      _ = File.remove &pFc\n" ++
+    "      _ = File.remove &pData1\n" ++
+    "      _ = File.remove &pData2\n" ++
+    "      r1Ok = case r1 of\n" ++
+    "        Ok () -> True\n" ++
+    "        Err _ -> False\n" ++
+    "      r2Ok = case r2 of\n" ++
+    "        Err (OsError 99) -> True\n" ++
+    "        _ -> False\n" ++
+    "      r3Ok = case r3 of\n" ++
+    "        Ok 7 -> True\n" ++
+    "        _ -> False\n" ++
+    "      ok1 = r1Ok && (sOk == \"enter,mid,ok_end,defer2,defer1,\")\n" ++
+    "      ok2 = r2Ok && (sErr == \"enter,mid,errdefer2,defer2,errdefer1,defer1,\")\n" ++
+    "      ok3 = r3Ok && (sFc == \"cmid,cdefer,closed:7\")\n" ++
+    "      ok4 = case r4 of\n" ++
+    "        Ok s -> s == \"second\"\n" ++
+    "        Err _ -> False\n" ++
+    "      ok5 = case r5 of\n" ++
+    "        Err NotFound -> True\n" ++
+    "        _ -> False\n" ++
+    "  in case ok1 && ok2 && ok3 && ok4 && ok5 of\n" ++
+    "    True -> Console.print c &\"defer_reg_ok\"\n" ++
+    "    False -> Console.print c &(String.append sOk (String.append \"|\" (String.append sErr (String.append \"|\" sFc))))\n"
+  runNativeCase tc "stage9_defer_errdefer_copy_borrow_field_closure_and_try_rebind"
+    [("DeferDisarmReg.xy", deferRegSrc)] []
+    "defer_reg_ok\n"
+
+  -- 2. Regression test for HOL hypothesis unfolding (`deriveContextThms`), exponential `ite`-pruning
+  --    in `refuteFormulaList`, and `HolExport` Bool-case path-guard deduplication.
+  let xylemBin : System.FilePath := ".lake/build/bin/xylem"
+  let holRegDir : System.FilePath := "out/stage9_hol_ite_reg"
+  IO.FS.createDirAll (holRegDir / "src" / "Core")
+  IO.FS.writeFile (holRegDir / "xylem.toml")
+    "[package]\nname = \"stage9_hol_ite_reg\"\nentry = \"src/Core/Ledger.xy\"\n\n[verify]\nno_traps_in_core = true\n"
+  IO.FS.writeFile (holRegDir / "src" / "Core" / "Ledger.xy")
+    ("core module Core.Ledger exposing (Account(..), Tx(..), isValidAccount, applyTx)\n\n" ++
+     "record Account =\n" ++
+     "  { balance : Int\n" ++
+     "  , limit : Int\n" ++
+     "  , txCount : Int\n" ++
+     "  }\n\n" ++
+     "data Tx\n" ++
+     "  = Deposit Int\n" ++
+     "  | Withdraw Int\n" ++
+     "  | ApplyFee Int Int\n\n" ++
+     "isValidAccount : &Account -> Bool\n" ++
+     "isValidAccount a =\n" ++
+     "  a.balance >= 0 && a.balance <= a.limit && a.limit <= 1000000 && a.txCount >= 0 && a.txCount <= 1000000\n\n" ++
+     "applyTx : Account -> &Tx -> Account\n" ++
+     "applyTx a tx =\n" ++
+     "  let nextCount = case a.txCount < 1000000 of\n" ++
+     "        True -> a.txCount + 1\n" ++
+     "        False -> 1000000\n" ++
+     "  in case tx of\n" ++
+     "    Deposit amt ->\n" ++
+     "      let clampedAmt = case\n" ++
+     "            | amt < 0 -> 0\n" ++
+     "            | amt > 1000000 -> 1000000\n" ++
+     "            | otherwise -> amt\n" ++
+     "          nextBal = case a.balance + clampedAmt > a.limit of\n" ++
+     "            True -> a.limit\n" ++
+     "            False -> a.balance + clampedAmt\n" ++
+     "      in Account { balance = nextBal, limit = a.limit, txCount = nextCount }\n" ++
+     "    Withdraw amt ->\n" ++
+     "      let clampedAmt = case\n" ++
+     "            | amt < 0 -> 0\n" ++
+     "            | amt > 1000000 -> 1000000\n" ++
+     "            | otherwise -> amt\n" ++
+     "          nextBal = case a.balance - clampedAmt < 0 of\n" ++
+     "            True -> 0\n" ++
+     "            False -> a.balance - clampedAmt\n" ++
+     "      in Account { balance = nextBal, limit = a.limit, txCount = nextCount }\n" ++
+     "    ApplyFee base pct ->\n" ++
+     "      let cBase = case\n" ++
+     "            | base < 0 -> 0\n" ++
+     "            | base > 10000 -> 10000\n" ++
+     "            | otherwise -> base\n" ++
+     "          cPct = case\n" ++
+     "            | pct < 0 -> 0\n" ++
+     "            | pct > 100 -> 100\n" ++
+     "            | otherwise -> pct\n" ++
+     "          rawFee = (cBase * cPct) / 100\n" ++
+     "          fee = case\n" ++
+     "            | rawFee < 0 -> 0\n" ++
+     "            | rawFee > 10000 -> 10000\n" ++
+     "            | otherwise -> rawFee\n" ++
+     "          nextBal = case a.balance - fee < 0 of\n" ++
+     "            True -> 0\n" ++
+     "            False -> a.balance - fee\n" ++
+     "      in Account { balance = nextBal, limit = a.limit, txCount = nextCount }\n")
+  IO.FS.writeFile (holRegDir / "src" / "Core" / "Ledger.hol")
+    ("proof Core.Ledger\n\n" ++
+     "requires applyTx (a : Account) (tx : Tx) : isValidAccount a = True\n\n" ++
+     "discharge_all by grind [isValidAccount]\n\n" ++
+     "theorem applyTx_preserves_valid : forall (a : Account). forall (tx : Tx). isValidAccount a = True -> isValidAccount (applyTx a tx) = True\n" ++
+     "proof\n" ++
+     "  induction a\n" ++
+     "    case Account (bal : Int) (lim : Int) (cnt : Int) =>\n" ++
+     "      induction tx\n" ++
+     "        case Deposit (amt : Int) =>\n" ++
+     "          assume h : isValidAccount (Account bal lim cnt) = True\n" ++
+     "          by grind [applyTx, isValidAccount]\n" ++
+     "        case Withdraw (amt : Int) =>\n" ++
+     "          assume h : isValidAccount (Account bal lim cnt) = True\n" ++
+     "          by grind [applyTx, isValidAccount]\n" ++
+     "        case ApplyFee (base : Int) (pct : Int) =>\n" ++
+     "          assume h : isValidAccount (Account bal lim cnt) = True\n" ++
+     "          by grind [applyTx, isValidAccount]\n" ++
+     "qed\n")
+  -- Check Bool-case guard deduplication in exported VCs
+  let holExp <- IO.Process.output { cmd := xylemBin.toString, args := #["export-hol", (holRegDir / "src" / "Core" / "Ledger.xy").toString] }
+  if holExp.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_hol_ite_reg_export]: exit={holExp.exitCode}\nstderr: {holExp.stderr}"
+  -- `applyTx_int_overflow_3` must NOT duplicate the `False`-arm negation guard
+  match (holExp.stdout.splitOn "obligation applyTx_int_overflow_3").drop 1 with
+  | blk :: _ =>
+    let vcLine := (blk.splitOn "obligation ").headD blk
+    if (vcLine.splitOn "~(((match a with Account _rf0 _rf1 _rf2 => _rf1) <").length > 2 then
+      throw <| IO.userError s!"FAIL [stage9_hol_ite_reg_dedup]: duplicate Bool-case guard in applyTx_int_overflow_3:\n{vcLine}"
+  | [] => throw <| IO.userError "FAIL [stage9_hol_ite_reg_export]: missing applyTx_int_overflow_3"
+  -- Verify end-to-end with strict latency assertion (< 5s; pre-fix took > 30m)
+  let t0 <- IO.monoMsNow
+  let holVer <- IO.Process.output { cmd := xylemBin.toString, args := #["verify", (holRegDir / "src" / "Core" / "Ledger.xy").toString] }
+  let dtMs := (<- IO.monoMsNow) - t0
+  if holVer.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_hol_ite_reg_verify]: exit={holVer.exitCode}\nstdout: {holVer.stdout}\nstderr: {holVer.stderr}"
+  if dtMs > 5000 then
+    throw <| IO.userError s!"FAIL [stage9_hol_ite_reg_perf]: verification took {dtMs}ms (expected < 5000ms)"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -9654,5 +9884,6 @@ def main : IO UInt32 := do
   testNativeShellAndFfiSuite tc
   testStage9SqliteSuite
   testStage9OpusFixesSuite tc
+  testStage9ProbeFixesSuite tc
   IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 110+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

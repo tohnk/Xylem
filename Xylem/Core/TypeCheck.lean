@@ -2327,69 +2327,159 @@ private structure ResolveCtx where
   typeLookupWithOrigin : String -> Option (String × Option (String × Option String))
   exposedValOrigin : List (String × String × String) -- `(canonName, modName, exName)` for exposed values
 
-private def astPatNames (fuel : Nat) (p : Pat) : List String :=
+private def isTPlaceExprLocal : TExpr -> Bool
+  | .localVar _ _ _ => true
+  | .fieldAccess t _ _ _ _ _ _ _ => isTPlaceExprLocal t
+  | _ => false
+
+private def collectTPatNamesLocal (fuel : Nat) (p : TPat) : List String :=
   match fuel with
   | 0 => []
   | fuel' + 1 =>
     match p with
-    | .var n _ => [n]
-    | .tuple ps _ | .ctor _ ps _ => ps.foldl (fun a sub => a ++ astPatNames fuel' sub) []
-    | .record _ fs _ _ => fs.foldl (fun a (_, sub) => a ++ astPatNames fuel' sub) []
-    | _ => []
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => []
+    | .var name _ _ => [name]
+    | .tuple elems _ _ => elems.foldl (fun acc e => acc ++ collectTPatNamesLocal fuel' e) []
+    | .ctor _ _ _ args _ _ => args.foldl (fun acc a => acc ++ collectTPatNamesLocal fuel' a) []
+    | .record _ _ fields _ _ _ => fields.foldl (fun acc (_, _, fp) => acc ++ collectTPatNamesLocal fuel' fp) []
 
-/-- Collect variable names referenced in move/value position (excluding `&v`, `copy v`, and `==`/`!=`
-    place operands) so `defer`/`errdefer` disarms when a resource is consumed without rebinding. -/
-private def collectExprMovedVars (fuel : Nat) (e : Expr) : List String :=
+private def collectTExprFreeVarsLocal (fuel : Nat) (bound : List String) (e : TExpr) : List String :=
   match fuel with
   | 0 => []
   | fuel' + 1 =>
     match e with
-    | .var n _ => [n]
-    | .borrow _ _ | .copyExpr _ _ => []
-    | .fieldAccess t _ _ => collectExprMovedVars fuel' t
-    | .recordUpdate b ups _ =>
-      collectExprMovedVars fuel' b ++ ups.foldl (fun acc (_, v) => acc ++ collectExprMovedVars fuel' v) []
-    | .recordLit _ fs _ => fs.foldl (fun acc (_, v) => acc ++ collectExprMovedVars fuel' v) []
-    | .tuple es _ | .arrayLit es _ => es.foldl (fun acc x => acc ++ collectExprMovedVars fuel' x) []
-    | .unary _ a _ => collectExprMovedVars fuel' a
-    | .binary .eq _ _ _ | .binary .neq _ _ _ => []
-    | .binary _ l r _ => collectExprMovedVars fuel' l ++ collectExprMovedVars fuel' r
-    | .app f a _ => collectExprMovedVars fuel' f ++ collectExprMovedVars fuel' a
-    | .lambda ps b _ =>
-      let bound := ps.foldl (fun acc p => acc ++ astPatNames 64 p) []
-      (collectExprMovedVars fuel' b).filter (fun v => !bound.contains v)
-    | .letIn bs b _ =>
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => []
+    | .localVar n _ _ => if bound.contains n then [] else [n]
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
+      args.foldl (fun acc a => acc ++ collectTExprFreeVarsLocal fuel' bound a) []
+    | .recordLit _ _ fields _ _ =>
+      fields.foldl (fun acc (_, v) => acc ++ collectTExprFreeVarsLocal fuel' bound v) []
+    | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ =>
+      collectTExprFreeVarsLocal fuel' bound t
+    | .recordUpdate base _ _ updates _ _ =>
+      let bvs := collectTExprFreeVarsLocal fuel' bound base
+      updates.foldl (fun acc (_, v) => acc ++ collectTExprFreeVarsLocal fuel' bound v) bvs
+    | .binary _ lhs rhs _ _ _ =>
+      collectTExprFreeVarsLocal fuel' bound lhs ++ collectTExprFreeVarsLocal fuel' bound rhs
+    | .call callee args _ _ =>
+      let cvs := collectTExprFreeVarsLocal fuel' bound callee
+      args.foldl (fun acc a => acc ++ collectTExprFreeVarsLocal fuel' bound a) cvs
+    | .lambda params body _ _ =>
+      let pns := params.foldl (fun acc (p, _) => acc ++ collectTPatNamesLocal 64 p) []
+      collectTExprFreeVarsLocal fuel' (pns ++ bound) body
+    | .letIn binds body _ _ =>
+      let (curB, acc) := binds.foldl (fun (b, vs) lb =>
+        let rvs := collectTExprFreeVarsLocal fuel' b lb.rhs
+        (collectTPatNamesLocal 64 lb.pat ++ b, vs ++ rvs)) (bound, [])
+      acc ++ collectTExprFreeVarsLocal fuel' curB body
+    | .caseOf scrut _ _ arms _ _ =>
+      let svs := collectTExprFreeVarsLocal fuel' bound scrut
+      arms.foldl (fun acc arm =>
+        let ab := collectTPatNamesLocal 64 arm.pat ++ bound
+        let gvs := arm.guards.foldl (fun ga g =>
+          let cvs := match g.cond with | some c => collectTExprFreeVarsLocal fuel' ab c | none => []
+          ga ++ cvs ++ collectTExprFreeVarsLocal fuel' ab g.body) []
+        let bvs := match arm.body with | some b => collectTExprFreeVarsLocal fuel' ab b | none => []
+        acc ++ gvs ++ bvs) svs
+    | .caseGuards guards _ _ =>
+      guards.foldl (fun acc g =>
+        let cvs := match g.cond with | some c => collectTExprFreeVarsLocal fuel' bound c | none => []
+        acc ++ cvs ++ collectTExprFreeVarsLocal fuel' bound g.body) []
+
+/-- Collect non-Copy local variable names referenced in genuine move position in a typed `TExpr`
+    (excluding `Copy` values, `&place`, `copy place`, `Copy`-field projections on places, place
+    operands of `==`/`!=`, place callees of calls, and borrowed `case` place scrutinees) so
+    `defer`/`errdefer` disarms ONLY when a tracked non-Copy resource is actually consumed. -/
+private def collectTExprMovedVars (fuel : Nat) (tenv : TypeEnv) (linVars : List Nat) (s : Subst)
+    (e : TExpr) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match e with
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => []
+    | .localVar n ty _ =>
+      if classifyOwnership tenv linVars s ty != .copy then [n] else []
+    | .borrow target _ _ =>
+      if isTPlaceExprLocal target then [] else collectTExprMovedVars fuel' tenv linVars s target
+    | .copyExpr target srcIsBorrow _ _ =>
+      if !srcIsBorrow && isTPlaceExprLocal target then []
+      else collectTExprMovedVars fuel' tenv linVars s target
+    | .fieldAccess target viaBorrow _ _ _ _ ty _ =>
+      if viaBorrow then
+        collectTExprMovedVars fuel' tenv linVars s target
+      else if classifyOwnership tenv linVars s ty == .copy && isTPlaceExprLocal target then
+        []
+      else
+        collectTExprMovedVars fuel' tenv linVars s target
+    | .recordUpdate base _ _ updates _ _ =>
+      collectTExprMovedVars fuel' tenv linVars s base ++
+        updates.foldl (fun acc (_, v) => acc ++ collectTExprMovedVars fuel' tenv linVars s v) []
+    | .recordLit _ _ fs _ _ =>
+      fs.foldl (fun acc (_, v) => acc ++ collectTExprMovedVars fuel' tenv linVars s v) []
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
+      args.foldl (fun acc a => acc ++ collectTExprMovedVars fuel' tenv linVars s a) []
+    | .unary _ a _ _ => collectTExprMovedVars fuel' tenv linVars s a
+    | .binary .eq l r _ _ _ | .binary .neq l r _ _ _ =>
+      (if isTPlaceExprLocal l then [] else collectTExprMovedVars fuel' tenv linVars s l) ++
+      (if isTPlaceExprLocal r then [] else collectTExprMovedVars fuel' tenv linVars s r)
+    | .binary _ l r _ _ _ =>
+      collectTExprMovedVars fuel' tenv linVars s l ++ collectTExprMovedVars fuel' tenv linVars s r
+    | .call callee args _ _ =>
+      let calMoved := if isTPlaceExprLocal callee then [] else collectTExprMovedVars fuel' tenv linVars s callee
+      args.foldl (fun acc a => acc ++ collectTExprMovedVars fuel' tenv linVars s a) calMoved
+    | .lambda params body _ _ =>
+      -- Closures move every captured outer non-Copy variable (`Ownership.lean`).
+      let bound := params.foldl (fun acc (p, _) => acc ++ collectTPatNamesLocal 64 p) []
+      collectTExprFreeVarsLocal 256 bound body
+    | .letIn bs b _ _ =>
       let (vs, bound) := bs.foldl (fun (accV, accB) lb =>
-        let rvs := (collectExprMovedVars fuel' lb.rhs).filter (fun v => !accB.contains v)
-        (accV ++ rvs, accB ++ astPatNames 64 lb.pat)) ([], [])
-      vs ++ (collectExprMovedVars fuel' b).filter (fun v => !bound.contains v)
-    | .caseOf s arms _ =>
-      collectExprMovedVars fuel' s ++ arms.foldl (fun acc arm =>
-        let bound := astPatNames 64 arm.pat
+        let rvs := (collectTExprMovedVars fuel' tenv linVars s lb.rhs).filter (fun v => !accB.contains v)
+        (accV ++ rvs, accB ++ collectTPatNamesLocal 64 lb.pat)) ([], [])
+      vs ++ (collectTExprMovedVars fuel' tenv linVars s b).filter (fun v => !bound.contains v)
+    | .caseOf scrut _ viaBorrow arms _ _ =>
+      let sMoved :=
+        if viaBorrow && isTPlaceExprLocal scrut then []
+        else collectTExprMovedVars fuel' tenv linVars s scrut
+      sMoved ++ arms.foldl (fun acc arm =>
+        let bound := collectTPatNamesLocal 64 arm.pat
         let bvs := match arm.body with
-          | some eb => collectExprMovedVars fuel' eb
-          | none => arm.guards.foldl (fun ga (g : GuardBranch) =>
-              ga ++ (match g.cond with | some c => collectExprMovedVars fuel' c | none => []) ++ collectExprMovedVars fuel' g.body) []
+          | some eb => collectTExprMovedVars fuel' tenv linVars s eb
+          | none => arm.guards.foldl (fun ga (g : TGuardBranch) =>
+              ga ++
+              (match g.cond with | some c => collectTExprMovedVars fuel' tenv linVars s c | none => []) ++
+              collectTExprMovedVars fuel' tenv linVars s g.body) []
         acc ++ bvs.filter (fun v => !bound.contains v)) []
-    | .caseGuards gs _ =>
-      gs.foldl (fun acc (g : GuardBranch) =>
-        acc ++ (match g.cond with | some c => collectExprMovedVars fuel' c | none => []) ++ collectExprMovedVars fuel' g.body) []
-    | _ => []
+    | .caseGuards gs _ _ =>
+      gs.foldl (fun acc (g : TGuardBranch) =>
+        acc ++
+        (match g.cond with | some c => collectTExprMovedVars fuel' tenv linVars s c | none => []) ++
+        collectTExprMovedVars fuel' tenv linVars s g.body) []
 
 mutual
 private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
     (locals : List LocalBinding) (added : List LocalBinding)
-    (activeDefers : List (Expr × Bool × List String × Span))
+    (activeDefers : List (Expr × Bool × List (String × InferTy) × Span))
     (remBinds : List LetBind) (body : Expr) (sp : Span) (st : TCState) :
     Except TypeError ((TExpr × InferTy) × TCState) := do
   match fuel with
   | 0 => throw { span := sp, message := "internal typechecker recursion limit exceeded" }
   | fuel' + 1 =>
-    let disarmDefers (defers : List (Expr × Bool × List String × Span))
-        (consumed : List String) (rebound : List String) : List (Expr × Bool × List String × Span) :=
+    let disarmDefers (curSt : TCState)
+        (defers : List (Expr × Bool × List (String × InferTy) × Span))
+        (consumed : List String) (rebound : List LocalBinding) :
+        List (Expr × Bool × List (String × InferTy) × Span) :=
       defers.filter fun (_, _, tracked, _) =>
-        !tracked.any (fun v => consumed.contains v && !rebound.contains v)
-    let emitDeferBinds (defers : List (Expr × Bool × List String × Span))
+        !tracked.any (fun (v, vty) =>
+          classifyOwnership ctx.tenv curSt.linearRigidVars curSt.subst vty != .copy &&
+          consumed.contains v &&
+          !rebound.any (fun pb =>
+            pb.name == v &&
+            classifyOwnership ctx.tenv curSt.linearRigidVars curSt.subst pb.ty != .copy))
+    let emitDeferBinds (defers : List (Expr × Bool × List (String × InferTy) × Span))
         (curLocals : List LocalBinding) (curSt : TCState) :
         Except TypeError (List TLetBind × TCState) := do
       let mut out : List TLetBind := []
@@ -2420,29 +2510,36 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
           let kw := if b.kind == .errdeferStmt then "errdefer" else "defer"
           throw { span := b.span, message := s!"`{kw}` is only permitted in Layer 3 `shell` modules" }
         -- Validate cleanup expression & non-linear return type up front even if no later `try` fires.
-        let ((_, cleanTy), st1) <- inferExpr fuel' ctx locals b.rhs st
+        let ((tclean, cleanTy), st1) <- inferExpr fuel' ctx locals b.rhs st
         let st2 := { st1 with affineChecks := { ty := cleanTy, span := b.span } :: st1.affineChecks }
-        let tracked := (collectExprMovedVars 128 b.rhs).filter (fun n => locals.any (fun lb => lb.name == n))
+        let rawTracked := collectTExprMovedVars 128 ctx.tenv st2.linearRigidVars st2.subst tclean
+        let tracked := rawTracked.filterMap fun n =>
+          match lookupLocal n locals with
+          | some lb =>
+            if classifyOwnership ctx.tenv st2.linearRigidVars st2.subst lb.ty != .copy then
+              some (n, lb.ty)
+            else none
+          | none => none
         let nextDefers := (b.rhs, b.kind == .errdeferStmt, tracked, b.span) :: activeDefers
         inferLetSeq fuel' ctx locals added nextDefers rest body sp st2
       | .normal =>
         let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx locals b.rhs st
         let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat rhsTy st1
         checkDuplicatePatVars patBinds
-        let consumed := collectExprMovedVars 128 b.rhs
-        let rebound := patBinds.map (·.name)
-        let nextDefers := disarmDefers activeDefers consumed rebound
+        let consumed := collectTExprMovedVars 128 ctx.tenv st2.linearRigidVars st2.subst trhs
+        let nextDefers := disarmDefers st2 activeDefers consumed patBinds
         let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) nextDefers rest body sp st2
         return ((.letIn [{ pat := tpat, patTy := rhsTy, rhs := trhs }] trest restTy sp, restTy), st3)
       | .tryBind =>
         let ((trhs, rhsTy), st1) <- inferExpr fuel' ctx locals b.rhs st
-        let consumed := collectExprMovedVars 128 b.rhs
-        let nextDefers := disarmDefers activeDefers consumed []
+        let consumed := collectTExprMovedVars 128 ctx.tenv st1.linearRigidVars st1.subst trhs
+        let errDefers := disarmDefers st1 activeDefers consumed []
         match applySubst st1.subst rhsTy with
         | .con "Result" [] [errTy, okTy] =>
           let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat okTy st1
           checkDuplicatePatVars patBinds
-          let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) nextDefers rest body sp st2
+          let okDefers := disarmDefers st2 activeDefers consumed patBinds
+          let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) okDefers rest body sp st2
           match applySubst st3.subst restTy with
           | .con "Maybe" _ _ =>
             throw { span := b.span, message := "cannot use `try` on `Result` inside an expression returning `Maybe` (convert explicitly instead of mixing `Result` and `Maybe`)" }
@@ -2455,7 +2552,7 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
             | .error ue =>
               throw { span := b.span, message := s!"`try` on `Result` requires enclosing `let` to return `Result` with matching error type: {ue.message}" }
           let st5 := { st4 with subst := sUnif }
-          let (errCleanBinds, st6) <- emitDeferBinds nextDefers locals st5
+          let (errCleanBinds, st6) <- emitDeferBinds errDefers locals st5
           let errVar := s!"tryErr${b.span.startPos.offset}_{st6.nextVar}"
           let st7 := { st6 with nextVar := st6.nextVar + 1 }
           let errVal : TExpr := .ctorVal "Err" "Result" [errTy, finalOkTy] [.localVar errVar errTy b.span] resFullTy b.span
@@ -2472,7 +2569,8 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
         | .con "Maybe" [] [okTy] =>
           let ((tpat, patBinds), st2) <- checkPat 64 ctx.tenv ctx.ctorLookup ctx.recLookup true none b.pat okTy st1
           checkDuplicatePatVars patBinds
-          let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) nextDefers rest body sp st2
+          let okDefers := disarmDefers st2 activeDefers consumed patBinds
+          let ((trest, restTy), st3) <- inferLetSeq fuel' ctx (patBinds ++ locals) (patBinds ++ added) okDefers rest body sp st2
           match applySubst st3.subst restTy with
           | .con "Result" _ _ =>
             throw { span := b.span, message := "cannot use `try` on `Maybe` inside an expression returning `Result` (convert explicitly instead of mixing `Maybe` and `Result`)" }
@@ -2485,7 +2583,7 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
             | .error ue =>
               throw { span := b.span, message := s!"`try` on `Maybe` requires enclosing `let` to return `Maybe`: {ue.message}" }
           let st5 := { st4 with subst := sUnif }
-          let (errCleanBinds, st6) <- emitDeferBinds nextDefers locals st5
+          let (errCleanBinds, st6) <- emitDeferBinds errDefers locals st5
           let nothVal : TExpr := .ctorVal "Nothing" "Maybe" [finalOkTy] [] mbFullTy b.span
           let nothBody : TExpr :=
             if errCleanBinds.isEmpty then nothVal
@@ -3534,67 +3632,6 @@ private def texprTyLocal : TExpr -> InferTy
   | .recordLit _ _ _ t _ | .fieldAccess _ _ _ _ _ _ t _ | .recordUpdate _ _ _ _ t _
   | .borrow _ t _ | .copyExpr _ _ t _ | .lambda _ _ t _ | .call _ _ t _ | .unary _ _ t _
   | .binary _ _ _ _ t _ | .letIn _ _ t _ | .caseOf _ _ _ _ t _ | .caseGuards _ t _ => t
-
-private def isTPlaceExprLocal : TExpr -> Bool
-  | .localVar _ _ _ => true
-  | .fieldAccess t _ _ _ _ _ _ _ => isTPlaceExprLocal t
-  | _ => false
-
-private def collectTPatNamesLocal (fuel : Nat) (p : TPat) : List String :=
-  match fuel with
-  | 0 => []
-  | fuel' + 1 =>
-    match p with
-    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => []
-    | .var name _ _ => [name]
-    | .tuple elems _ _ => elems.foldl (fun acc e => acc ++ collectTPatNamesLocal fuel' e) []
-    | .ctor _ _ _ args _ _ => args.foldl (fun acc a => acc ++ collectTPatNamesLocal fuel' a) []
-    | .record _ _ fields _ _ _ => fields.foldl (fun acc (_, _, fp) => acc ++ collectTPatNamesLocal fuel' fp) []
-
-private def collectTExprFreeVarsLocal (fuel : Nat) (bound : List String) (e : TExpr) : List String :=
-  match fuel with
-  | 0 => []
-  | fuel' + 1 =>
-    match e with
-    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
-    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .topRef _ _ _ _ | .foreignRef _ _ _ _ | .builtinRef _ _ _ _ | .derivedCompareRef _ _ _ _ | .derivedDebugRef _ _ _ _ => []
-    | .localVar n _ _ => if bound.contains n then [] else [n]
-    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ =>
-      args.foldl (fun acc a => acc ++ collectTExprFreeVarsLocal fuel' bound a) []
-    | .recordLit _ _ fields _ _ =>
-      fields.foldl (fun acc (_, v) => acc ++ collectTExprFreeVarsLocal fuel' bound v) []
-    | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ =>
-      collectTExprFreeVarsLocal fuel' bound t
-    | .recordUpdate base _ _ updates _ _ =>
-      let bvs := collectTExprFreeVarsLocal fuel' bound base
-      updates.foldl (fun acc (_, v) => acc ++ collectTExprFreeVarsLocal fuel' bound v) bvs
-    | .binary _ lhs rhs _ _ _ =>
-      collectTExprFreeVarsLocal fuel' bound lhs ++ collectTExprFreeVarsLocal fuel' bound rhs
-    | .call callee args _ _ =>
-      let cvs := collectTExprFreeVarsLocal fuel' bound callee
-      args.foldl (fun acc a => acc ++ collectTExprFreeVarsLocal fuel' bound a) cvs
-    | .lambda params body _ _ =>
-      let pns := params.foldl (fun acc (p, _) => acc ++ collectTPatNamesLocal 64 p) []
-      collectTExprFreeVarsLocal fuel' (pns ++ bound) body
-    | .letIn binds body _ _ =>
-      let (curB, acc) := binds.foldl (fun (b, vs) lb =>
-        let rvs := collectTExprFreeVarsLocal fuel' b lb.rhs
-        (collectTPatNamesLocal 64 lb.pat ++ b, vs ++ rvs)) (bound, [])
-      acc ++ collectTExprFreeVarsLocal fuel' curB body
-    | .caseOf scrut _ _ arms _ _ =>
-      let svs := collectTExprFreeVarsLocal fuel' bound scrut
-      arms.foldl (fun acc arm =>
-        let ab := collectTPatNamesLocal 64 arm.pat ++ bound
-        let gvs := arm.guards.foldl (fun ga g =>
-          let cvs := match g.cond with | some c => collectTExprFreeVarsLocal fuel' ab c | none => []
-          ga ++ cvs ++ collectTExprFreeVarsLocal fuel' ab g.body) []
-        let bvs := match arm.body with | some b => collectTExprFreeVarsLocal fuel' ab b | none => []
-        acc ++ gvs ++ bvs) svs
-    | .caseGuards guards _ _ =>
-      guards.foldl (fun acc g =>
-        let cvs := match g.cond with | some c => collectTExprFreeVarsLocal fuel' bound c | none => []
-        acc ++ cvs ++ collectTExprFreeVarsLocal fuel' bound g.body) []
 
 private def lookupLinSlot (name : String) : LinEnv -> Option LinSlot
   | [] => none

@@ -2023,7 +2023,8 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
                       if isLast then .ok ([], priorNegs, env)
                       else .error "HOL VC generation: wildcard pattern before final arm in scalar `case`"
                     | _ => .error "HOL VC generation: unsupported pattern in fixed-width scalar `case`"
-                  let curHyps := pathHyps ++ priorNegs ++ matchHyps
+                  let existingHyps := pathHyps ++ priorNegs
+                  let curHyps := existingHyps ++ matchHyps.filter (fun h => !existingHyps.any (alphaEq 1024 h))
                   let thisVCs <- walkArm armEnv allBinders extraBinders curHyps arm
                   .ok (vcsAcc ++ thisVCs, nextNegs))
                 ([], [])
@@ -2141,7 +2142,8 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
                     if isLast then .ok ([], priorNegs, env)
                     else .error "HOL VC generation: wildcard/unit pattern before final arm in scalar `case`"
                   | _ => .error "HOL VC generation: unsupported pattern in scalar `case`"
-                let curHyps := pathHyps ++ priorNegs ++ matchHyps
+                let existingHyps := pathHyps ++ priorNegs
+                let curHyps := existingHyps ++ matchHyps.filter (fun h => !existingHyps.any (alphaEq 1024 h))
                 let thisVCs <- walkArm armEnv allBinders extraBinders curHyps arm
                 .ok (vcsAcc ++ thisVCs, nextNegs))
               ([], [])

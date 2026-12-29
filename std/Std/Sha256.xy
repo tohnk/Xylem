@@ -125,12 +125,12 @@ loadWordBE msg msgLen totalLen bitLen off =
        (UInt32.bitOr (UInt32.shl b2 8) b3)
 
 initWLoop : &Array Byte -> Int -> Int -> UInt64 -> Int -> Int -> Int -> Array UInt32 -> Array UInt32
-initWLoop msg msgLen totalLen bitLen blockOff i rem acc decreases rem =
+initWLoop msg msgLen totalLen bitLen blockOff i rem ws decreases rem =
   case rem <= 0 of
-    True -> acc
+    True -> ws
     False ->
       let w = loadWordBE msg msgLen totalLen bitLen (blockOff + i * 4)
-      in initWLoop msg msgLen totalLen bitLen blockOff (i + 1) (rem - 1) (Array.push acc w)
+      in initWLoop msg msgLen totalLen bitLen blockOff (i + 1) (rem - 1) (Array.set ws i w)
 
 expandWLoop : Int -> Int -> Array UInt32 -> Array UInt32
 expandWLoop i rem ws decreases rem =
@@ -144,7 +144,7 @@ expandWLoop i rem ws decreases rem =
           s0 = UInt32.bitXor (UInt32.bitXor (UInt32.rotr w15 7) (UInt32.rotr w15 18)) (UInt32.lshr w15 3)
           s1 = UInt32.bitXor (UInt32.bitXor (UInt32.rotr w2 17) (UInt32.rotr w2 19)) (UInt32.lshr w2 10)
           wi = UInt32.wrappingAdd (UInt32.wrappingAdd w16 s0) (UInt32.wrappingAdd w7 s1)
-      in expandWLoop (i + 1) (rem - 1) (Array.push ws wi)
+      in expandWLoop (i + 1) (rem - 1) (Array.set ws i wi)
 
 compressLoop : &Array UInt32 -> Int -> Int -> ShaState -> ShaState
 compressLoop ws i rem st decreases rem =
@@ -172,12 +172,13 @@ compressLoop ws i rem st decreases rem =
             }
       in compressLoop ws (i + 1) (rem - 1) next
 
-blocksLoop : &Array Byte -> Int -> Int -> UInt64 -> Int -> Int -> ShaState -> ShaState
-blocksLoop msg msgLen totalLen bitLen blockOff remBlocks st decreases remBlocks =
+-- Reuses a single pre-allocated 64-word scratch buffer `ws` in place across all blocks (zero per-block heap allocs).
+blocksLoop : &Array Byte -> Int -> Int -> UInt64 -> Int -> Int -> Array UInt32 -> ShaState -> ShaState
+blocksLoop msg msgLen totalLen bitLen blockOff remBlocks ws st decreases remBlocks =
   case remBlocks <= 0 of
     True -> st
     False ->
-      let w16 = initWLoop msg msgLen totalLen bitLen blockOff 0 16 []
+      let w16 = initWLoop msg msgLen totalLen bitLen blockOff 0 16 ws
           w64 = expandWLoop 16 48 w16
           ShaState { h0 = a0, h1 = a1, h2 = a2, h3 = a3, h4 = a4, h5 = a5, h6 = a6, h7 = a7 } = st
           ShaState { h0 = b0, h1 = b1, h2 = b2, h3 = b3, h4 = b4, h5 = b5, h6 = b6, h7 = b7 } =
@@ -192,7 +193,7 @@ blocksLoop msg msgLen totalLen bitLen blockOff remBlocks st decreases remBlocks 
             , h6 = UInt32.wrappingAdd a6 b6
             , h7 = UInt32.wrappingAdd a7 b7
             }
-      in blocksLoop msg msgLen totalLen bitLen (blockOff + 64) (remBlocks - 1) st2
+      in blocksLoop msg msgLen totalLen bitLen (blockOff + 64) (remBlocks - 1) w64 st2
 
 pushWordBE : Array Byte -> UInt32 -> Array Byte
 pushWordBE acc w =
@@ -224,8 +225,9 @@ hashBytes msg =
         , h6 = 0x1f83d9abu32
         , h7 = 0x5be0cd19u32
         }
+      scratch = Array.replicate 64 0u32
       ShaState { h0, h1, h2, h3, h4, h5, h6, h7 } =
-        blocksLoop msg msgLen totalLen bitLen 0 numBlocks initSt
+        blocksLoop msg msgLen totalLen bitLen 0 numBlocks scratch initSt
       out = pushWordBE [] h0
       out = pushWordBE out h1
       out = pushWordBE out h2

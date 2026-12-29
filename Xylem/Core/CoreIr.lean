@@ -61,7 +61,38 @@ inductive Ty where
   | adt (monoName : String)
   | record (monoName : String)
   | fn (params : List Ty) (ret : Ty)
-  deriving Repr, BEq
+  deriving Repr
+
+mutual
+  def Ty.beqList : List Ty → List Ty → Bool
+    | [], [] => true
+    | a :: as, b :: bs => Ty.beq a b && Ty.beqList as bs
+    | _, _ => false
+
+  def Ty.beq : Ty → Ty → Bool
+    | .int, .int | .int32, .int32 | .uint32, .uint32 | .uint64, .uint64
+    | .byte, .byte | .float, .float | .float32, .float32
+    | .vec2, .vec2 | .vec3, .vec3 | .vec4, .vec4
+    | .bool, .bool | .char, .char | .string, .string | .unit, .unit
+    | .console, .console | .file, .file | .strSlice, .strSlice | .scope, .scope => true
+    | .array x, .array y | .slice x, .slice y | .box x, .box y
+    | .arena x, .arena y | .arenaId x, .arenaId y
+    | .slotMap x, .slotMap y | .slotId x, .slotId y
+    | .compactSlotMap x, .compactSlotMap y | .compactSlotId x, .compactSlotId y
+    | .gcArena x, .gcArena y | .gcId x, .gcId y
+    | .sender x, .sender y | .receiver x, .receiver y
+    | .reply x, .reply y | .awaiter x, .awaiter y | .borrow x, .borrow y => Ty.beq x y
+    | .secondaryMap x1 x2, .secondaryMap y1 y2
+    | .reqSender x1 x2, .reqSender y1 y2
+    | .reqReceiver x1 x2, .reqReceiver y1 y2 => Ty.beq x1 y1 && Ty.beq x2 y2
+    | .adt x, .adt y | .record x, .record y => x == y
+    | .tuple xs, .tuple ys => Ty.beqList xs ys
+    | .fn ps1 r1, .fn ps2 r2 => Ty.beqList ps1 ps2 && Ty.beq r1 r2
+    | _, _ => false
+end
+
+instance : BEq Ty where
+  beq := Ty.beq
 
 def Ty.unborrow : Ty -> Ty
   | .borrow inner => Ty.unborrow inner

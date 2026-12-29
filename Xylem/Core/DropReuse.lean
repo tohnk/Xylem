@@ -257,4 +257,355 @@ def insertProgramDropsChecked (prog : CoreProgram) : Except String CoreProgram :
     | none =>
       .ok (insertProgramDrops prog)
 
+/-! ### Early / Pre-Tail-Call Drop Hoisting (`hoistEarlyDropsProgram`)
+
+When a local owned variable `d` is only borrowed (never moved) inside a scope that ends in a
+tail call (such as a recursive loop), `insertDropsExpr`'s scope-exit `wrapDropsAtExit` emits:
+  `let _ret = <body ending in tail call>; let _drp = dropVal d; _ret`
+which both retains `d` on the heap until the loop returns AND breaks LLVM tail-call optimization.
+
+`hoistEarlyDropsProgram` pushes each deferred `dropVal d` down into `<body ...>` to the
+earliest point where neither `d` nor any variable transitively able to carry a borrow of `d`
+is referenced again, eliminating the `_ret` wrapper whenever all drops are placed so tail calls
+remain in true tail position with O(1) stack and O(1) heap! -/
+
+/-- Conservative, fail-closed check for whether a value of Core type `t` can hold a borrow/pointer. -/
+def tyMayCarryBorrow (prog : CoreProgram) (t : Ty) : Bool :=
+  let rec go (fuel : Nat) (visited : List String) (ty : Ty) : Bool :=
+    match fuel with
+    | 0 => true
+    | fuel' + 1 =>
+      match ty with
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+      | .vec2 | .vec3 | .vec4 | .bool | .char | .unit | .string
+      | .console | .file | .scope
+      | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => false
+      | .borrow _ | .slice _ | .strSlice | .fn _ _ => true
+      | .array e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e
+      | .sender e | .receiver e | .reply e | .awaiter e => go fuel' visited e
+      | .reqSender q r | .reqReceiver q r | .secondaryMap q r =>
+        go fuel' visited q || go fuel' visited r
+      | .tuple es => es.any (go fuel' visited)
+      | .record mn =>
+        if visited.contains mn then false
+        else
+          match prog.records.find? (fun r => r.monoName == mn) with
+          | some mrec => mrec.fields.any (fun (_, ft) => go fuel' (mn :: visited) ft)
+          | none => true
+      | .adt mn =>
+        if visited.contains mn then false
+        else
+          match prog.adts.find? (fun a => a.monoName == mn) with
+          | some madt =>
+            match madt.repr with
+            | .fieldlessEnum => false
+            | .unboxedWrapper inner => go fuel' (mn :: visited) inner
+            | .unboxedTagged => madt.ctors.any (fun c => c.fields.any (go fuel' (mn :: visited)))
+          | none => true
+  go 64 [] t
+
+/-- Conservative, fail-closed check for whether a Core type can contain a channel/sync endpoint,
+    task scope, or closure (a potential side-effect borrow sink via `Channel.send` / `Oneshot.send` /
+    closures capturing channels). -/
+def tyMayContainChannelOrFn (prog : CoreProgram) (t : Ty) : Bool :=
+  let rec go (fuel : Nat) (visited : List String) (ty : Ty) : Bool :=
+    match fuel with
+    | 0 => true
+    | fuel' + 1 =>
+      match ty with
+      | .int | .int32 | .uint32 | .uint64 | .byte | .float | .float32
+      | .vec2 | .vec3 | .vec4 | .bool | .char | .unit | .string
+      | .strSlice | .console | .file
+      | .arenaId _ | .slotId _ | .compactSlotId _ | .gcId _ => false
+      | .fn _ _ | .scope | .sender _ | .receiver _ | .reply _ | .awaiter _
+      | .reqSender _ _ | .reqReceiver _ _ => true
+      | .borrow e | .slice e | .array e | .box e | .arena e
+      | .slotMap e | .compactSlotMap e | .gcArena e => go fuel' visited e
+      | .secondaryMap q r => go fuel' visited q || go fuel' visited r
+      | .tuple es => es.any (go fuel' visited)
+      | .record mn =>
+        if visited.contains mn then false
+        else
+          match prog.records.find? (fun r => r.monoName == mn) with
+          | some mrec => mrec.fields.any (fun (_, ft) => go fuel' (mn :: visited) ft)
+          | none => true
+      | .adt mn =>
+        if visited.contains mn then false
+        else
+          match prog.adts.find? (fun a => a.monoName == mn) with
+          | some madt =>
+            match madt.repr with
+            | .fieldlessEnum => false
+            | .unboxedWrapper inner => go fuel' (mn :: visited) inner
+            | .unboxedTagged => madt.ctors.any (fun c => c.fields.any (go fuel' (mn :: visited)))
+          | none => true
+  go 64 [] t
+
+/-! Conservative check for whether `e` contains any call that could smuggle a borrowed reference
+    out via a channel/sync/task side-effect or closure capture without returning it in `e.ty`. -/
+mutual
+  def branchesHaveBorrowSink (prog : CoreProgram) : List (Int × CoreExpr) -> Bool
+    | [] => false
+    | (_, b) :: rest => exprHasBorrowSink prog b || branchesHaveBorrowSink prog rest
+
+  def exprHasBorrowSink (prog : CoreProgram) : CoreExpr -> Bool
+    | .unary _ a _ => tyMayContainChannelOrFn prog a.ty
+    | .binary op l r _ =>
+      op == .chanSend || op == .oneshotSend || op == .reqChanCall ||
+      tyMayContainChannelOrFn prog l.ty || tyMayContainChannelOrFn prog r.ty
+    | .callClosure _ _ _ => true
+    | .callDirect _ args _ | .callForeign _ args _ =>
+      args.any (fun a => tyMayContainChannelOrFn prog a.ty)
+    | .primCall op args _ =>
+      op == .taskSpawn || op == .taskScope || op == .taskScopeWith ||
+      args.any (fun a => tyMayContainChannelOrFn prog a.ty)
+    | .letVal _ _ rhs body => exprHasBorrowSink prog rhs || exprHasBorrowSink prog body
+    | .caseBool _ t f _ => exprHasBorrowSink prog t || exprHasBorrowSink prog f
+    | .caseInt _ brs defBr _ => branchesHaveBorrowSink prog brs || exprHasBorrowSink prog defBr
+    | _ => false
+end
+
+/-! Syntactic divergence predicate matching `insertDropsExpr`'s `div` flag:
+    `exprDiverges e = true` guarantees `evalExpr` can never produce `.ok v`, so a diverging branch
+    never reaches an outer scope-exit drop (and may have moved/dropped outer variables before trapping). -/
+mutual
+  def branchesDiverge : List (Int × CoreExpr) -> Bool
+    | [] => true
+    | (_, b) :: rest => exprDiverges b && branchesDiverge rest
+
+  def exprDiverges : CoreExpr -> Bool
+    | .trap _ _ => true
+    | .letVal _ _ rhs body => exprDiverges rhs || exprDiverges body
+    | .caseBool _ t f _ => exprDiverges t && exprDiverges f
+    | .caseInt _ brs defBr _ => branchesDiverge brs && exprDiverges defBr
+    | _ => false
+end
+
+def atomUsesAny (vars : List String) : Atom -> Bool
+  | .var n _ => vars.contains n
+  | _ => false
+
+mutual
+  def branchesUseAny (vars : List String) : List (Int × CoreExpr) -> Bool
+    | [] => false
+    | (_, b) :: rest => exprUsesAny vars b || branchesUseAny vars rest
+
+  def exprUsesAny (vars : List String) : CoreExpr -> Bool
+    | .atom a => atomUsesAny vars a
+    | .stringLit _ => false
+    | .unary _ a _ => atomUsesAny vars a
+    | .binary _ l r _ => atomUsesAny vars l || atomUsesAny vars r
+    | .callDirect _ args _ | .callForeign _ args _ | .primCall _ args _
+    | .makeClosure _ args _ | .makeTuple args _ | .makeRecord _ args _
+    | .makeCtor _ _ args _ | .makeArray args _ => args.any (atomUsesAny vars)
+    | .callClosure c args _ => atomUsesAny vars c || args.any (atomUsesAny vars)
+    | .tupleProj t _ _ | .recordProj t _ _ _ | .ctorTag t _ | .ctorProj t _ _ _ _
+    | .borrowVal t _ | .takeOwned t _ | .cloneVal t _ | .dropVal t _ | .freeShallow t =>
+      atomUsesAny vars t
+    | .recordSetInPlace t _ _ v _ => atomUsesAny vars t || atomUsesAny vars v
+    | .arraySet a i v _ => atomUsesAny vars a || atomUsesAny vars i || atomUsesAny vars v
+    | .arraySwap a i j _ => atomUsesAny vars a || atomUsesAny vars i || atomUsesAny vars j
+    | .trap _ _ => false
+    | .letVal v _ rhs body =>
+      exprUsesAny vars rhs || exprUsesAny (vars.filter (· != v)) body
+    | .caseBool s t f _ =>
+      atomUsesAny vars s || exprUsesAny vars t || exprUsesAny vars f
+    | .caseInt s brs d _ =>
+      atomUsesAny vars s || branchesUseAny vars brs || exprUsesAny vars d
+end
+
+def isDrpPrefix (s : String) : Bool :=
+  match s.toList with
+  | '_' :: 'd' :: 'r' :: 'p' :: '_' :: _ => true
+  | _ => false
+
+/-- Recognize a `wrapDropsAtExit`-shaped drop tail:
+    `let drp_1 = dropVal d_1; ...; let drp_k = dropVal d_k; (retName : retTy)`. -/
+def extractDropTail (retName : String) (retTy : Ty) : CoreExpr -> Option (List (String × String × Ty))
+  | .atom (.var v vty) => if v == retName && vty == retTy then some [] else none
+  | .letVal drpName .unit (.dropVal (.var d dty) dty') rest =>
+    if dty == dty' && d != retName && drpName != retName && isDrpPrefix drpName then
+      match extractDropTail retName retTy rest with
+      | some more => some ((drpName, d, dty) :: more)
+      | none => none
+    else none
+  | _ => none
+
+/-! True iff at least one non-diverging path in `e` reaches a point where `tainted` is completely
+    dead before a non-atom expression (so hoisting `dropVal` genuinely frees earlier / enables TCO). -/
+mutual
+  def branchesCanDropEarly (prog : CoreProgram) (d : String) (tainted : List String) :
+      List (Int × CoreExpr) -> Bool
+    | [] => false
+    | (_, b) :: rest => canDropEarly prog d tainted b || branchesCanDropEarly prog d tainted rest
+
+  def canDropEarly (prog : CoreProgram) (d : String) (tainted : List String) (e : CoreExpr) : Bool :=
+    if exprDiverges e then
+      false
+    else
+      match e with
+      | .letVal v vty rhs body =>
+        if !exprUsesAny tainted rhs && !exprUsesAny tainted body then
+          true
+        else if v == d then
+          false
+        else if exprUsesAny tainted rhs && exprHasBorrowSink prog rhs then
+          false
+        else
+          let tainted' :=
+            if exprUsesAny tainted rhs && tyMayCarryBorrow prog vty then v :: tainted
+            else tainted.filter (· != v)
+          canDropEarly prog d tainted' body
+      | .caseBool s t f _ =>
+        if atomUsesAny tainted s then false
+        else canDropEarly prog d tainted t || canDropEarly prog d tainted f
+      | .caseInt s brs defBr _ =>
+        if atomUsesAny tainted s then false
+        else branchesCanDropEarly prog d tainted brs || canDropEarly prog d tainted defBr
+      | .atom _ => false
+      | other => !exprUsesAny tainted other
+end
+
+/-! Push a single drop `(drpName, d, dty)` down into `e` to the earliest dead point on every
+    non-diverging path.
+    - On diverging (`exprDiverges`) sub-expressions, returns `some e` unchanged (matching
+      `wrapDropsAtExit`, where outer drops are never reached on a trapping path, preventing
+      double-free when a diverging branch already moved/dropped `d`).
+    - Refuses to push past any `letVal` whose RHS uses `tainted` and contains a borrow sink
+      (`Channel.send`, `Oneshot.send`, `Task.spawn`, closure call, etc.).
+    - When `tainted` is dead in `e`, inserts `dropVal d` immediately BEFORE `e` (stepping past
+      existing leading `dropVal` bindings to preserve reverse lexical order).
+    - When a `caseBool`/`caseInt` branch still uses `tainted` at its leaf while a sibling branch
+      drops early, wraps only that branch's leaf with `retName = s!"{drpName}_r"` (zero UAF!). -/
+mutual
+  def pushDropBranches (prog : CoreProgram) (drpName d : String) (dty : Ty) (tainted : List String) :
+      List (Int × CoreExpr) -> Option (List (Int × CoreExpr))
+    | [] => some []
+    | (k, b) :: rest => do
+      let b' <- pushSingleDrop prog drpName d dty tainted b
+      let rest' <- pushDropBranches prog drpName d dty tainted rest
+      some ((k, b') :: rest')
+
+  def pushSingleDrop (prog : CoreProgram) (drpName d : String) (dty : Ty)
+      (tainted : List String) (e : CoreExpr) : Option CoreExpr :=
+    if exprDiverges e then
+      some e
+    else
+      let wrapLeaf (leaf : CoreExpr) : CoreExpr :=
+        let leafRet := s!"{drpName}_r"
+        let resTy := leaf.ty
+        .letVal leafRet resTy leaf
+          (.letVal drpName .unit (.dropVal (.var d dty) dty) (.atom (.var leafRet resTy)))
+      match e with
+      | .letVal v .unit (.dropVal target targetTy) body =>
+        -- Preserve reverse lexical order by stepping past already-placed drops that don't shadow `d`.
+        if v == d || v == drpName then none
+        else
+          match pushSingleDrop prog drpName d dty (tainted.filter (· != v)) body with
+          | some body' => some (.letVal v .unit (.dropVal target targetTy) body')
+          | none => none
+      | .letVal v vty rhs body =>
+        if !exprUsesAny tainted rhs && !exprUsesAny tainted body then
+          some (.letVal drpName .unit (.dropVal (.var d dty) dty) (.letVal v vty rhs body))
+        else if v == d || v == drpName then
+          none
+        else if exprUsesAny tainted rhs && exprHasBorrowSink prog rhs then
+          none
+        else
+          let tainted' :=
+            if exprUsesAny tainted rhs && tyMayCarryBorrow prog vty then v :: tainted
+            else tainted.filter (· != v)
+          match pushSingleDrop prog drpName d dty tainted' body with
+          | some body' => some (.letVal v vty rhs body')
+          | none => none
+      | .caseBool s t f resTy =>
+        if atomUsesAny tainted s then
+          some (wrapLeaf e)
+        else if !exprUsesAny tainted t && !exprUsesAny tainted f then
+          some (.letVal drpName .unit (.dropVal (.var d dty) dty) e)
+        else do
+          let t' <- pushSingleDrop prog drpName d dty tainted t
+          let f' <- pushSingleDrop prog drpName d dty tainted f
+          some (.caseBool s t' f' resTy)
+      | .caseInt s brs defBr resTy =>
+        if atomUsesAny tainted s then
+          some (wrapLeaf e)
+        else if !branchesUseAny tainted brs && !exprUsesAny tainted defBr then
+          some (.letVal drpName .unit (.dropVal (.var d dty) dty) e)
+        else do
+          let brs' <- pushDropBranches prog drpName d dty tainted brs
+          let defBr' <- pushSingleDrop prog drpName d dty tainted defBr
+          some (.caseInt s brs' defBr' resTy)
+      | .atom a =>
+        if atomUsesAny tainted a then some (wrapLeaf e)
+        else some (.letVal drpName .unit (.dropVal (.var d dty) dty) e)
+      | other =>
+        if exprUsesAny tainted other then some (wrapLeaf other)
+        else some (.letVal drpName .unit (.dropVal (.var d dty) dty) other)
+end
+
+/-- Try hoisting every drop in `drops` into `rhs`; returns `(newRhs, unhoistedDrops)`. -/
+def hoistDropList (prog : CoreProgram) (rhs : CoreExpr) :
+    List (String × String × Ty) -> CoreExpr × List (String × String × Ty)
+  | [] => (rhs, [])
+  | (drpName, d, dty) :: rest =>
+    let leafRet := s!"{drpName}_r"
+    let canHoist :=
+      d != drpName && d != leafRet &&
+      !exprUsesAny [drpName, leafRet] rhs &&
+      canDropEarly prog d [d] rhs
+    match if canHoist then pushSingleDrop prog drpName d dty [d] rhs else none with
+    | some rhs' => hoistDropList prog rhs' rest
+    | none =>
+      let (rhsFinal, rem) := hoistDropList prog rhs rest
+      (rhsFinal, (drpName, d, dty) :: rem)
+
+def rebuildDropTail (retName : String) (retTy : Ty) : List (String × String × Ty) -> CoreExpr
+  | [] => .atom (.var retName retTy)
+  | (drpName, d, dty) :: rest =>
+    .letVal drpName .unit (.dropVal (.var d dty) dty) (rebuildDropTail retName retTy rest)
+
+/-! Bottom-up early / pre-tail-call drop hoisting pass over a `CoreExpr`. -/
+mutual
+  def hoistEarlyDropsBranches (prog : CoreProgram) : List (Int × CoreExpr) -> List (Int × CoreExpr)
+    | [] => []
+    | (k, b) :: rest => (k, hoistEarlyDropsExpr prog b) :: hoistEarlyDropsBranches prog rest
+
+  def hoistEarlyDropsExpr (prog : CoreProgram) : CoreExpr -> CoreExpr
+    | .letVal name ty rhs body =>
+      let rhs' := hoistEarlyDropsExpr prog rhs
+      let body' := hoistEarlyDropsExpr prog body
+      match extractDropTail name ty body' with
+      | some drops =>
+        if drops.isEmpty || rhs'.ty != ty then
+          .letVal name ty rhs' body'
+        else
+          let (rhsHoisted, remDrops) := hoistDropList prog rhs' drops
+          if remDrops.isEmpty then
+            rhsHoisted
+          else
+            .letVal name ty rhsHoisted (rebuildDropTail name ty remDrops)
+      | none =>
+        .letVal name ty rhs' body'
+    | .caseBool s t f resTy =>
+      .caseBool s (hoistEarlyDropsExpr prog t) (hoistEarlyDropsExpr prog f) resTy
+    | .caseInt s brs defBr resTy =>
+      .caseInt s (hoistEarlyDropsBranches prog brs) (hoistEarlyDropsExpr prog defBr) resTy
+    | other => other
+end
+
+def hoistEarlyDropsFn (prog : CoreProgram) (fn : CoreFn) : CoreFn :=
+  if fn.isCompilerGenerated then fn
+  else { fn with body := hoistEarlyDropsExpr prog fn.body }
+
+def hoistEarlyDropsClo (prog : CoreProgram) (clo : CoreClosureFn) : CoreClosureFn :=
+  { clo with body := hoistEarlyDropsExpr prog clo.body }
+
+/-- Run early / pre-tail-call drop hoisting across all user functions and closures. -/
+def hoistEarlyDropsProgram (prog : CoreProgram) : CoreProgram :=
+  { prog with
+    functions := prog.functions.map (hoistEarlyDropsFn prog)
+    closures := prog.closures.map (hoistEarlyDropsClo prog)
+  }
+
 end Xylem.Core

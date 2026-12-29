@@ -96,9 +96,9 @@ def compileModulesToCore (sources : List (String × String)) : Except CompileErr
     | .ok p => pure p
     | .error e => throw { file := "<lowering>", span := e.span, message := e.message }
 
-  -- 5. Fail-closed deterministic scope/branch-exit affine drop insertion
+  -- 5. Fail-closed deterministic affine drop insertion + early / pre-tail-call drop hoisting
   match insertProgramDropsChecked rawProg with
-  | .ok p => return p
+  | .ok p => return hoistEarlyDropsProgram p
   | .error msg => throw { file := "<drop-reuse>", span := Span.point { offset := 0, line := 1, col := 1 }, message := msg }
 
 def compileToCore (source : String) : Except CompileError CoreProgram :=

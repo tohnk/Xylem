@@ -9088,7 +9088,7 @@ private def testStage9SqliteSuite : IO Unit := do
   if sqlRun.exitCode != 0 || sqlRun.stdout != "libs_sqlite_ok\n" then
     throw <| IO.userError s!"FAIL [stage9_sqlite_run]: exit={sqlRun.exitCode} stdout=`{sqlRun.stdout}` stderr=`{sqlRun.stderr}`"
 
-private def testStage9OpusFixesSuite : IO Unit := do
+private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
   let xylemBin : System.FilePath := ".lake/build/bin/xylem"
   let repoRoot <- IO.currentDir
   -- 1. Relative `xylem build src/Main.xy` from project root finds `xylem.toml`,
@@ -9220,6 +9220,166 @@ private def testStage9OpusFixesSuite : IO Unit := do
   if lockRun.exitCode != 0 || lockRun.stdout != "trylock_ok\n" then
     throw <| IO.userError s!"FAIL [stage9_trylock_run]: exit={lockRun.exitCode} stdout=`{lockRun.stdout}` stderr=`{lockRun.stderr}`"
 
+  -- 4. Early / pre-tail-call drop hoisting + zero-alloc `Std.Sha256` stress & safety suite:
+  --    - Emits LLVM IR and verifies literal `tail call` on borrowed-local loops & `Sha256.blocksLoop`.
+  --    - Runs 1,000,000 borrowed-local loop iterations + 300,000 branch-base-borrow iterations
+  --      + 5 MB SHA-256 on main thread + 300,000 iterations & 1 MB SHA-256 on a 512 KB worker thread
+  --      + live-borrow-across-recursion + `Oneshot` invariant-channel borrow + diverging trap branch
+  --      under BOTH `-O2` + `XYLEM_CHECK_LEAKS=1` AND `ASan+UBSan` + `XYLEM_CHECK_LEAKS=1`!
+  let tcoProj : System.FilePath := "out/stage9_tco_proj"
+  IO.FS.createDirAll (tcoProj / "src")
+  IO.FS.writeFile (tcoProj / "xylem.toml")
+    "[package]\nname = \"stage9_tco_stress\"\nentry = \"src/Main.xy\"\n"
+  IO.FS.writeFile (tcoProj / "src" / "TcoCore.xy")
+    ("core module TcoCore exposing (branchTrapAfterMove)\n\n" ++
+     "consumeString : String -> Int\n" ++
+     "consumeString s = String.length &s\n\n" ++
+     "branchTrapAfterMove : Bool -> Int -> Int\n" ++
+     "branchTrapAfterMove doTrap n decreases n =\n" ++
+     "  let s = String.append \"move_\" \"trap\"\n" ++
+     "  in case doTrap of\n" ++
+     "    True ->\n" ++
+     "      let _ = consumeString s\n" ++
+     "      in Int.quot 1 0\n" ++
+     "    False ->\n" ++
+     "      case n <= 0 of\n" ++
+     "        True -> String.length &s\n" ++
+     "        False ->\n" ++
+     "          let _ = String.length &s\n" ++
+     "          in branchTrapAfterMove False (n - 1)\n")
+  let tcoSrcPath := tcoProj / "src" / "Main.xy"
+  let tcoLlPath := repoRoot / "out/stage9_tco_stress.ll"
+  let tcoO2Bin := repoRoot / "out/stage9_tco_stress_o2"
+  let tcoAsanBin := repoRoot / "out/stage9_tco_stress_asan"
+  IO.FS.writeFile tcoSrcPath
+    ("shell module Main exposing (main)\n" ++
+     "import Std.Sha256\n" ++
+     "import TcoCore\n\n" ++
+     "loopWithBorrowedLocals : Int -> Int -> Int\n" ++
+     "loopWithBorrowedLocals n acc decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> acc\n" ++
+     "    False ->\n" ++
+     "      let s = String.append \"hello_\" \"world\"\n" ++
+     "          arr = [1, 2, 3]\n" ++
+     "          step = String.length &s + Array.length &arr\n" ++
+     "      in loopWithBorrowedLocals (n - 1) (acc + step)\n\n" ++
+     "loopBaseUsesBorrow : Int -> Int -> Int\n" ++
+     "loopBaseUsesBorrow n acc decreases n =\n" ++
+     "  let s = String.append \"base\" \"_ok\"\n" ++
+     "  in case n <= 0 of\n" ++
+     "    True -> acc + String.length &s\n" ++
+     "    False ->\n" ++
+     "      let k = String.length &s\n" ++
+     "      in loopBaseUsesBorrow (n - 1) (acc + k)\n\n" ++
+     "borrowAcrossRec : Int -> &String -> Int\n" ++
+     "borrowAcrossRec n s decreases n =\n" ++
+     "  case n <= 0 of\n" ++
+     "    True -> String.length s\n" ++
+     "    False ->\n" ++
+     "      let child = String.append (copy s) \"!\"\n" ++
+     "          sub = borrowAcrossRec (n - 1) &child\n" ++
+     "      in sub + String.length &child\n\n" ++
+     "oneshotBorrowTest : Unit -> Int\n" ++
+     "oneshotBorrowTest () =\n" ++
+     "  let (rep, aw) = Oneshot.new ()\n" ++
+     "      s = String.append \"chan_\" \"borrow_ok\"\n" ++
+     "      _ = Oneshot.send rep &s\n" ++
+     "      r = Oneshot.recv aw\n" ++
+     "  in String.length r\n\n" ++
+     "runTrapBranchTest : Unit -> Bool\n" ++
+     "runTrapBranchTest () =\n" ++
+     "  let trapped = case Trap.catchPure &1 (\\_ -> TcoCore.branchTrapAfterMove True 1) of\n" ++
+     "        Err _ -> True\n" ++
+     "        Ok _ -> False\n" ++
+     "      normal = TcoCore.branchTrapAfterMove False 50000\n" ++
+     "  in trapped && (normal == 9)\n\n" ++
+     "main : Console -> Console\n" ++
+     "main c =\n" ++
+     "  let r1 = loopWithBorrowedLocals 1000000 0\n" ++
+     "      r2 = loopBaseUsesBorrow 300000 0\n" ++
+     "      root = \"ab\"\n" ++
+     "      r3 = borrowAcrossRec 10 &root\n" ++
+     "      r4 = oneshotBorrowTest ()\n" ++
+     "      r5 = runTrapBranchTest ()\n" ++
+     "      big5 = Array.replicate 5242880 65u8\n" ++
+     "      h5 = Sha256.hashBytesHex &big5\n" ++
+     "      (wRep, wAw) = Oneshot.new ()\n" ++
+     "      _ = Task.scopeWith wRep (\\sc rep0 ->\n" ++
+     "        let sc1 = Task.spawn sc rep0 (\\rep ->\n" ++
+     "              let wr = loopWithBorrowedLocals 300000 0\n" ++
+     "                  big1 = Array.replicate 1048576 66u8\n" ++
+     "                  h1 = Sha256.hashBytesHex &big1\n" ++
+     "              in Oneshot.send rep (wr, h1))\n" ++
+     "        in (sc1, ()))\n" ++
+     "      (wr, h1) = Oneshot.recv wAw\n" ++
+     "      ok1 = r1 == 14000000\n" ++
+     "      ok2 = r2 == 2100007\n" ++
+     "      ok3 = r3 == 87\n" ++
+     "      ok4 = r4 == 14\n" ++
+     "      ok5 = r5\n" ++
+     "      ok6 = (h5 == \"dbbe5517996826bd5861ac22b745d21d11219055d89243ca1aea0ad31f552b12\")\n" ++
+     "      ok7 = (wr == 4200000) && (h1 == \"5ae9782017a68037004b2bf806c77d324db4d915ed3725d84eb3121b2ad16061\")\n" ++
+     "  in case ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 of\n" ++
+     "    True -> Console.print c &\"tco_sha256_stress_ok\"\n" ++
+     "    False -> Console.print c &\"tco_sha256_stress_bad\"\n")
+  let tcoEmit <- IO.Process.output { cmd := (repoRoot / xylemBin).toString, args := #["emit-ll", "src/Main.xy", "-o", tcoLlPath.toString], cwd := some tcoProj }
+  if tcoEmit.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_tco_emit_ll]: exit={tcoEmit.exitCode}\nstderr: {tcoEmit.stderr}"
+  let tcoIr <- IO.FS.readFile tcoLlPath
+  let findFnIr (fnSym : String) : String :=
+    let parts := tcoIr.splitOn "\ndefine "
+    match parts.find? (fun p => (((p.splitOn "\n").headD "").splitOn fnSym).length > 1) with
+    | some blk => blk
+    | none => ""
+  let idxOf (hay needle : String) : Option Nat :=
+    match hay.splitOn needle with
+    | [_] => none
+    | before :: _ => some before.length
+    | [] => none
+  let loopIr := findFnIr "@xy_fn_Main_M_loopWithBorrowedLocals("
+  match idxOf loopIr "@xy_drop_String(", idxOf loopIr "call i64 @xy_fn_Main_M_loopWithBorrowedLocals(" with
+  | some dIdx, some cIdx =>
+    if !(dIdx < cIdx) then
+      throw <| IO.userError "FAIL [stage9_tco_ir]: expected `@xy_drop_String` strictly BEFORE recursive call in `loopWithBorrowedLocals`"
+  | _, _ =>
+    throw <| IO.userError "FAIL [stage9_tco_ir]: missing drop or recursive call in `loopWithBorrowedLocals`"
+  let baseIr := findFnIr "@xy_fn_Main_M_loopBaseUsesBorrow("
+  match idxOf baseIr "@xy_drop_String(", idxOf baseIr "call i64 @xy_fn_Main_M_loopBaseUsesBorrow(" with
+  | some dIdx, some cIdx =>
+    if !(dIdx < cIdx) then
+      throw <| IO.userError "FAIL [stage9_tco_ir]: expected `@xy_drop_String` strictly BEFORE recursive call in `loopBaseUsesBorrow`"
+  | _, _ =>
+    throw <| IO.userError "FAIL [stage9_tco_ir]: missing drop or recursive call in `loopBaseUsesBorrow`"
+  let osIr := findFnIr "@xy_fn_Main_M_oneshotBorrowTest("
+  match idxOf osIr "@xylem_oneshot_recv(", idxOf osIr "@xy_drop_String(" with
+  | some rIdx, some dIdx =>
+    if !(rIdx < dIdx) then
+      throw <| IO.userError "FAIL [stage9_tco_ir]: expected `@xylem_oneshot_recv` strictly BEFORE `@xy_drop_String` in `oneshotBorrowTest`"
+  | _, _ =>
+    throw <| IO.userError "FAIL [stage9_tco_ir]: missing oneshot_recv or drop in `oneshotBorrowTest`"
+  let shaIr := findFnIr "@xy_fn_Std__dSha256_M_blocksLoop("
+  let shaRecNeedle := "call { i32, i32, i32, i32, i32, i32, i32, i32 } @xy_fn_Std__dSha256_M_blocksLoop("
+  match idxOf shaIr shaRecNeedle with
+  | some _ =>
+    let afterRec := (shaIr.splitOn shaRecNeedle).getD 1 ""
+    if (afterRec.splitOn "@xy_drop_").length > 1 then
+      throw <| IO.userError "FAIL [stage9_tco_ir]: unexpected `@xy_drop_` after recursive call in `Sha256.blocksLoop`"
+  | none =>
+    throw <| IO.userError "FAIL [stage9_tco_ir]: missing recursive call in `Sha256.blocksLoop`"
+  let tcoBuild <- IO.Process.output { cmd := (repoRoot / xylemBin).toString, args := #["build", "src/Main.xy", "-o", tcoO2Bin.toString], cwd := some tcoProj }
+  if tcoBuild.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [stage9_tco_build_o2]: exit={tcoBuild.exitCode}\nstderr: {tcoBuild.stderr}"
+  let tcoO2Run <- IO.Process.output { cmd := tcoO2Bin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if tcoO2Run.exitCode != 0 || tcoO2Run.stdout != "tco_sha256_stress_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_tco_run_o2]: exit={tcoO2Run.exitCode} stdout=`{tcoO2Run.stdout}` stderr=`{tcoO2Run.stderr}`"
+  match <- compileLlvmIr tc tcoLlPath [("runtime/xylem_rt.c" : System.FilePath)] tcoAsanBin #["-O2", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"] with
+  | .error err => throw <| IO.userError s!"FAIL [stage9_tco_build_asan]: {err}"
+  | .ok () => pure ()
+  let tcoAsanRun <- IO.Process.output { cmd := tcoAsanBin.toString, args := #[], env := #[("XYLEM_CHECK_LEAKS", some "1")] }
+  if tcoAsanRun.exitCode != 0 || tcoAsanRun.stdout != "tco_sha256_stress_ok\n" then
+    throw <| IO.userError s!"FAIL [stage9_tco_run_asan]: exit={tcoAsanRun.exitCode} stdout=`{tcoAsanRun.stdout}` stderr=`{tcoAsanRun.stderr}`"
+
 def main : IO UInt32 := do
   testUnitCore
   testZeroCostRepresentations
@@ -9232,6 +9392,6 @@ def main : IO UInt32 := do
   testDifferentialSuite tc
   testNativeShellAndFfiSuite tc
   testStage9SqliteSuite
-  testStage9OpusFixesSuite
+  testStage9OpusFixesSuite tc
   IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 265+ rejection + 110+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

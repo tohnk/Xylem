@@ -12,6 +12,7 @@ import Xylem.Shell.Toolchain
 import Xylem.Shell.Hammer
 import Tests.Ownership
 import Tests.RecordUpdate
+import Tests.Numbers
 import Tests.SlotMap
 import Tests.Arena
 import Tests.Identity
@@ -5054,7 +5055,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     "             && (Float.parse (String.asSlice &fBad7) == Nothing)\n" ++
     "             && (String.fromFloat 1.5 == \"1.5\")\n" ++
     "             && (String.fromFloat 0.0 == \"0.0\")\n" ++
-    "             && (String.fromFloat (-0.0) == \"-0.0\")\n" ++
+    "             && (String.fromFloat (-0.0) == \"0.0\")\n" ++
     "             && (String.fromFloat 0.1 == \"0.1\")\n" ++
     "             && (String.fromFloat 0.3 == \"0.3\")\n" ++
     "             && (String.fromFloat 32000.0 == \"32000.0\")\n" ++
@@ -11175,6 +11176,13 @@ def testRecordUpdateSuite (tc : Toolchain) : IO Unit := do
   | .ok theory => expect "vector update: exported theory" (containsSubstr theory.render Xylem.Tests.vecUpdateTheory)
   | .error e => throw <| IO.userError s!"FAIL [vector update: exported theory]: {e.message}"
 
+/-- What proofs assume about numbers holds at run time. -/
+def testNumberProofsSuite (tc : Toolchain) : IO Unit := do
+  runDifferentialCase tc "zeros" Xylem.Tests.zeros (.ok (.string Xylem.Tests.zerosExpected))
+  match verifyModulesWithProof [("String.xy", Xylem.Tests.builtinNamedModule)] "String.hol" "proof String\n" with
+  | .ok _ => throw <| IO.userError "FAIL [number proofs]: verified a module named like a built-in"
+  | .error e => expect "number proofs: built-in module name" (containsSubstr e "has the name of a built-in")
+
 /-- Looping over a `SlotMap` or `CompactSlotMap` without consuming it. -/
 def testSlotMapLoopsSuite (tc : Toolchain) : IO Unit := do
   for (label, rename) in
@@ -11390,6 +11398,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("tuplecase", testTupleCaseVerificationSuite)
   , ("ownership", testOwnershipSuite)
   , ("updates", testRecordUpdateSuite)
+  , ("numbers", testNumberProofsSuite)
   , ("slotmap", testSlotMapLoopsSuite)
   , ("arena", testArenaLoopsSuite)
   , ("identity", testContainerIdentitySuite)

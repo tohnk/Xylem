@@ -51,8 +51,8 @@ inductive Val where
 
 /-- Shortest round-trip IEEE 754 binary64 decimal formatter (Dragon4 / Burger–Dybvig).
     Matches `xy_format_finite_double` in `runtime/xylem_rt.c` bit-for-bit on every finite `Float`,
-    always emitting valid float syntax (contains `.` or `e`) that round-trips bit-exactly through
-    `Float.parse` / `strtod`. -/
+    always emitting valid float syntax (contains `.` or `e`) that round-trips through `Float.parse` /
+    `strtod`: bit-exactly, except that `-0.0` is written like the `0.0` it is equal to. -/
 def formatFiniteFloat (f : Float) : String :=
   let bits : UInt64 := f.toBits
   let sign : Bool := (bits >>> 63) != 0
@@ -61,7 +61,7 @@ def formatFiniteFloat (f : Float) : String :=
   if expBits == 0x7FF then
     if mantBits != 0 then "NaN" else if sign then "-Inf" else "Inf"
   else if expBits == 0 && mantBits == 0 then
-    if sign then "-0.0" else "0.0"
+    "0.0"
   else
     let (m, e2, lowerCloser) : Nat × Int × Bool :=
       if expBits == 0 then
@@ -290,10 +290,12 @@ def evalFloatMathUn32 (op : FloatMathUnOp) (f : Float32) : EvalResult :=
     | .log => f.log
   checkFiniteFloat32 r
 
+/-- `-0.0 == 0.0`, so `atan2` and `toBits` add `0.0` to turn `-0.0` into `0.0`: no operation may tell equal
+    values apart, or a proof that replaces equals by equals would be wrong at run time. -/
 def evalFloatMathBin64 (op : FloatMathBinOp) (a b : Float) : EvalResult :=
   let r :=
     match op with
-    | .atan2 => Float.atan2 a b
+    | .atan2 => Float.atan2 (a + 0.0) (b + 0.0)
     | .min => if a <= b then a else b
     | .max => if a >= b then a else b
     | .pow => Float.pow a b
@@ -302,7 +304,7 @@ def evalFloatMathBin64 (op : FloatMathBinOp) (a b : Float) : EvalResult :=
 def evalFloatMathBin32 (op : FloatMathBinOp) (a b : Float32) : EvalResult :=
   let r :=
     match op with
-    | .atan2 => Float32.atan2 a b
+    | .atan2 => Float32.atan2 (a + 0.0) (b + 0.0)
     | .min => if a <= b then a else b
     | .max => if a >= b then a else b
     | .pow => Float32.pow a b
@@ -590,7 +592,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | _ => .internalError "type error in Core IR floatToInt"
   | .floatToBits =>
     match v with
-    | .float f => .ok (.uint64 f.toBits.toNat)
+    | .float f => .ok (.uint64 (f + 0.0).toBits.toNat)
     | _ => .internalError "type error in Core IR floatToBits"
   | .floatFromBits =>
     let mName := match resTy with | .adt n => n | _ => "Maybe$$1_Float"
@@ -633,7 +635,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | _ => .internalError "type error in Core IR float32ToInt"
   | .float32ToBits =>
     match v with
-    | .float32 f => .ok (.uint32 f.toBits.toNat)
+    | .float32 f => .ok (.uint32 (f + 0.0).toBits.toNat)
     | _ => .internalError "type error in Core IR float32ToBits"
   | .float32FromBits =>
     let mName := match resTy with | .adt n => n | _ => "Maybe$$1_Float32"

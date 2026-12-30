@@ -82,6 +82,10 @@ def alwaysInScopeTypeNames : List String :=
 def alwaysInScopeNamespaces : List String :=
   alwaysInScopeTypeNames ++ ["Ord", "Hash"]
 
+/-- Every namespace that built-in functions can be called through, imported or not. -/
+def builtinNamespaceNames : List String :=
+  alwaysInScopeNamespaces ++ builtinModules.flatMap (fun b => b.ns :: b.types.map Prod.fst)
+
 /-- `.xy` modules that extend an always-in-scope namespace, with the layer each one lives in. -/
 def preludeExtensions : List (String × String × Layer) := -- `(namespace, moduleName, layer)`
   [ ("Array", "Std.Array", .core), ("String", "Std.String", .core), ("StrSlice", "Std.StrSlice", .core)

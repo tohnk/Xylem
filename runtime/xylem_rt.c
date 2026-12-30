@@ -346,7 +346,8 @@ double xylem_f64_ceil(double x) { return ceil(x); }
 double xylem_f64_round(double x) { return round(x); }
 double xylem_f64_exp(double x) { return exp(x); }
 double xylem_f64_log(double x) { return log(x); }
-double xylem_f64_atan2(double y, double x) { return atan2(y, x); }
+/* `-0.0 == 0.0`, so no operation may tell them apart: adding 0.0 turns -0.0 into 0.0. */
+double xylem_f64_atan2(double y, double x) { return atan2(y + 0.0, x + 0.0); }
 double xylem_f64_pow(double a, double b) { return pow(a, b); }
 
 float xylem_f32_sin(float x) { return sinf(x); }
@@ -359,7 +360,7 @@ float xylem_f32_ceil(float x) { return ceilf(x); }
 float xylem_f32_round(float x) { return roundf(x); }
 float xylem_f32_exp(float x) { return expf(x); }
 float xylem_f32_log(float x) { return logf(x); }
-float xylem_f32_atan2(float y, float x) { return atan2f(y, x); }
+float xylem_f32_atan2(float y, float x) { return atan2f(y + 0.0f, x + 0.0f); }
 float xylem_f32_pow(float a, float b) { return powf(a, b); }
 
 void xylem_print_bool(bool val) {
@@ -3302,10 +3303,8 @@ static int64_t xy_format_finite_double(double v, char out[64]) {
         return (int64_t)n;
     }
     if (exp_bits == 0 && mant_bits == 0) {
-        const char *s = sign ? "-0.0" : "0.0";
-        size_t n = strlen(s);
-        memcpy(out, s, n + 1);
-        return (int64_t)n;
+        memcpy(out, "0.0", 4);
+        return 3;
     }
     uint64_t m;
     int e2;

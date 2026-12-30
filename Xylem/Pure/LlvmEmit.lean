@@ -1323,8 +1323,11 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {phiR} = phi {mbLlvm} [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
     .ok (phiR, st)
   | .floatToBits =>
+    -- `-0.0 == 0.0`, so both must give the same bits: adding 0.0 turns -0.0 into 0.0.
+    let (z, st) := freshReg "f2bitsz" st
+    let st := emitLine s!"  {z} = fadd double {aStr}, 0.0" st
     let (r, st) := freshReg "f2bits" st
-    .ok (r, emitLine s!"  {r} = bitcast double {aStr} to i64" st)
+    .ok (r, emitLine s!"  {r} = bitcast double {z} to i64" st)
   | .floatFromBits => do
     let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Float.fromBits"
     let mbLlvm <- llvmTyChecked prog (.adt mbName)
@@ -1405,8 +1408,10 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {phiR} = phi {mbLlvm} [ {jPtr}, %{justEnd} ], [ {nPtr}, %{nothEnd} ]" st
     .ok (phiR, st)
   | .float32ToBits =>
+    let (z, st) := freshReg "f32bitsz" st
+    let st := emitLine s!"  {z} = fadd float {aStr}, 0.0" st
     let (r, st) := freshReg "f32bits" st
-    .ok (r, emitLine s!"  {r} = bitcast float {aStr} to i32" st)
+    .ok (r, emitLine s!"  {r} = bitcast float {z} to i32" st)
   | .float32FromBits => do
     let mbName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for Float32.fromBits"
     let mbLlvm <- llvmTyChecked prog (.adt mbName)

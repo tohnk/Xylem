@@ -235,11 +235,18 @@ private theorem foldlM_except_all {α β ε : Type}
       simp only [hStep] at hOk
       exact foldlM_except_all step P hPres xs mid fin (hPres init x mid hInit hStep) hOk
 
+private theorem of_ite_error {c : Prop} [Decidable c] {ε α : Type} {m : ε} {x : Except ε α} {y : α}
+    (h : (if c then .error m else x) = .ok y) : x = .ok y := by
+  by_cases hc : c
+  · simp [hc] at h
+  · simpa [hc] using h
+
 private theorem exportMarkedModule_obligations_closed (tm : TModule) (preconds : List FnPrecond)
     (exp : HolModuleExport) (hOk : exportMarkedModule tm preconds {} = .ok exp) :
     ∀ vc ∈ exp.obligations, freeVarNamesChecked 1024 vc.goal = .ok [] := by
   unfold exportMarkedModule at hOk
   simp only [bind, Except.bind] at hOk
+  replace hOk := of_ite_error hOk
   split at hOk
   · cases hOk
   · split at hOk
@@ -331,14 +338,16 @@ private theorem exportMarkedModule_non_core_no_obligations (tm : TModule) (preco
     · split at hOk
       · cases hOk
       · split at hOk
-        · simp at hOk
+        · cases hOk
         · split at hOk
           · simp at hOk
           · split at hOk
             · simp at hOk
-            · simp only [Except.ok.injEq] at hOk
-              subst hOk
-              rfl
+            · split at hOk
+              · simp at hOk
+              · simp only [Except.ok.injEq] at hOk
+                subst hOk
+                rfl
 
 /-- Layer 2 (`format`) modules export with zero mandatory obligations. -/
 theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : List FnPrecond)

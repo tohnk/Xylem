@@ -2680,7 +2680,10 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
   let allCtorNames :=
     (visibleAdts.flatMap (fun a => a.ctors.map (·.name))) ++ visibleRecs.map RecordInfo.displayName
   let allFnDisplayNames := tm.functions.map (·.displayName)
-  if hasDupStrings allTypeDisplayNames then
+  -- HOL names an imported function `Mod.fn`, which for these modules is also the name of a built-in function.
+  if builtinNamespaceNames.contains tm.name then
+    .error s!"HOL export: module `{tm.name}` has the name of a built-in, and proofs could not tell their functions apart; rename the module"
+  else if hasDupStrings allTypeDisplayNames then
     .error "HOL export: ambiguous colliding ADT/record display name across local and imported types"
   else if hasDupStrings allCtorNames then
     .error "HOL export: ambiguous colliding constructor/record name across local and imported types"

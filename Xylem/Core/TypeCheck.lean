@@ -412,7 +412,7 @@ inductive BuiltinOp where
   | arrayAsSlice | arraySlice | arrayTrySlice
   | sliceLen | sliceGet | sliceTryGet | sliceSub | sliceTrySub | sliceToArray
   | boxNew | boxUnbox | boxGet
-  | arenaNew | arenaAlloc | arenaGet | arenaTryGet | arenaLen | arenaIdIndex | arenaIdCompare
+  | arenaNew | arenaAlloc | arenaGet | arenaTryGet | arenaNext | arenaLen | arenaIdIndex | arenaIdCompare
   | slotMapNew | slotMapInsert | slotMapGet | slotMapNext | slotMapSet | slotMapUpdate | slotMapRemove | slotMapLen | slotMapDrain | slotIdCompare
   | compactSlotMapNew | compactSlotMapInsert | compactSlotMapGet | compactSlotMapNext | compactSlotMapSet | compactSlotMapUpdate | compactSlotMapRemove | compactSlotMapLen | compactSlotMapDrain | compactSlotIdCompare
   | secMapNew | secMapSet | secMapGet | secMapRemove | secMapClear | secMapLen
@@ -1110,6 +1110,9 @@ def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
     some (.arenaGet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.borrow "a" (.arena (.tVar 0)), .arenaId (.tVar 0)] (.borrow "a" (.tVar 0)) })
   | "Arena", "tryGet" =>
     some (.arenaTryGet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.borrow "a" (.arena (.tVar 0)), .arenaId (.tVar 0)] (.con "Maybe" [] [.borrow "a" (.tVar 0)]) })
+  | "Arena", "next" =>
+    some (.arenaNext, { quantVars := [0], linearVars := [], eqVars := []
+                      , ty := .fn [.borrow "_elid0" (.arena (.tVar 0)), .con "Maybe" [] [.arenaId (.tVar 0)]] (.con "Maybe" [] [.arenaId (.tVar 0)]) })
   | "Arena", "len" =>
     some (.arenaLen, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.borrow "_elid0" (.arena (.tVar 0))] .int })
   | "ArenaId", "index" =>

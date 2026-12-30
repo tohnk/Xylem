@@ -88,7 +88,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .arrayLength | .arrayPush | .arrayPop | .arrayAppend | .arrayAppendSlice | .arrayAsSlice | .arrayTrySlice
   | .sliceLen | .sliceTryGet | .sliceTrySub | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
-  | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex | .arenaIdCompare
+  | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaNext | .arenaLen | .arenaIdIndex | .arenaIdCompare
   | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapNext | .slotMapSet | .slotMapUpdate | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
   | .compactSlotMapNew | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapNext | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapRemove | .compactSlotMapLen | .compactSlotMapDrain | .compactSlotIdCompare
   | .secMapNew | .secMapGet | .secMapRemove | .secMapClear | .secMapLen
@@ -157,7 +157,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .strSliceByteAt | .strSliceCharAt | .strSliceCompare
   | .arrayGet | .arrayPush | .arrayAppend | .arrayAppendSlice | .arrayReplicate
   | .sliceGet | .sliceTryGet
-  | .arenaAlloc | .arenaGet | .arenaTryGet | .arenaIdCompare
+  | .arenaAlloc | .arenaGet | .arenaTryGet | .arenaNext | .arenaIdCompare
   | .slotMapInsert | .slotMapGet | .slotMapNext | .slotMapRemove | .slotIdCompare
   | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapNext | .compactSlotMapRemove | .compactSlotIdCompare
   | .secMapGet | .secMapRemove | .compactSecMapGet | .compactSecMapRemove
@@ -317,6 +317,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .arenaAlloc => "Arena.alloc"
   | .arenaGet => "Arena.get"
   | .arenaTryGet => "Arena.tryGet"
+  | .arenaNext => "Arena.next"
   | .arenaLen => "Arena.len"
   | .arenaIdIndex => "ArenaId.index"
   | .arenaIdCompare => "ArenaId.compare"

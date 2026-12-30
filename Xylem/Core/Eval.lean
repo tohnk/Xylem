@@ -1806,6 +1806,21 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           | none => .ok (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for Arena.tryGet"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .arenaNext =>
+    match argVals with
+    | [.arena uid es, .ctor _ _ prev] =>
+      match retTy with
+      | .adt maybeName =>
+        -- Nothing ever leaves an arena, so the item after `prev` is simply the next index.
+        let start? : Option Nat :=
+          match prev with
+          | [.arenaId idUid idx] => if idUid != uid then none else some (idx.toNat + 1)
+          | _ => some 0
+        match start?.filter (· < es.length) with
+        | some idx => .ok (.ctor maybeName 1 [.arenaId uid (Int.ofNat idx)])
+        | none => .ok (.ctor maybeName 0 [])
+      | _ => .internalError "unexpected return type for Arena.next"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .slotMapGet =>
     match argVals with
     | [.slotMap uid slots _ _, .slotId idUid idx gen] =>

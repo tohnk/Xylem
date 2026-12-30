@@ -465,6 +465,7 @@ inductive CoreBinOp where
 
 inductive CorePrimOp where
   | arenaTryGet
+  | arenaNext
   | slotMapGet
   | slotMapNext
   | slotMapSet

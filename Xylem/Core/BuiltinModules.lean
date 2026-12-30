@@ -28,7 +28,8 @@ structure BuiltinModule where
   deriving Repr
 
 def builtinModules : List BuiltinModule :=
-  [ { moduleName := "Std.Arena", ns := "Arena", layer := .core, types := [("Arena", false), ("ArenaId", false)] }
+  [ { moduleName := "Std.Arena", ns := "Arena", layer := .core, types := [("Arena", false), ("ArenaId", false)]
+    , hasLibrary := true }
   , { moduleName := "Std.SlotMap", ns := "SlotMap", layer := .core, types := [("SlotMap", false), ("SlotId", false)]
     , hasLibrary := true }
   , { moduleName := "Std.CompactSlotMap", ns := "CompactSlotMap", layer := .core
@@ -36,7 +37,8 @@ def builtinModules : List BuiltinModule :=
   , { moduleName := "Std.SecondaryMap", ns := "SecondaryMap", layer := .core, types := [("SecondaryMap", false)] }
   , { moduleName := "Std.CompactSecondaryMap", ns := "CompactSecondaryMap", layer := .core
     , types := [("CompactSecondaryMap", false)] }
-  , { moduleName := "Std.GcArena", ns := "GcArena", layer := .core, types := [("GcArena", false), ("GcId", false)] }
+  , { moduleName := "Std.GcArena", ns := "GcArena", layer := .core, types := [("GcArena", false), ("GcId", false)]
+    , hasLibrary := true }
   , { moduleName := "Std.Par", ns := "Par", layer := .core }
   , { moduleName := "Std.Task", ns := "Task", layer := .shell, types := [("Scope", false)] }
   , { moduleName := "Std.Channel", ns := "Channel", layer := .shell

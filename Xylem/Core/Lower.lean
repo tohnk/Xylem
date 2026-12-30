@@ -1996,6 +1996,9 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .arenaTryGet =>
     match args with | [a, id] => return (.primCall .arenaTryGet [a, id] retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Arena.tryGet" }
+  | .arenaNext =>
+    match args with | [a, prev] => return (.primCall .arenaNext [a, prev] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for Arena.next" }
   | .arenaLen =>
     match args with | [a] => return (.unary .arenaLen a .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Arena.len" }

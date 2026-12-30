@@ -1,0 +1,62 @@
+core module Std.GcArena exposing
+  ( foldReachable
+  , test_gcarena_loops
+  )
+
+-- The compiler implements `new`, `alloc`, `get`, `compact` and the rest of `GcArena`. There is no loop
+-- over every item: unreachable ones stay in the arena until `compact`, so its result would change when
+-- `compact` runs. `foldReachable` visits exactly the items that `compact` keeps, in the same order.
+
+-- Append the `ids` that are not in `seen` yet. `GcArena.get` traps on an ID that is not in `gc`.
+enqueue : &GcArena a -> &Array (GcId a) -> Int -> Int -> Array Bool -> Array (GcId a) -> (Array Bool, Array (GcId a))
+enqueue gc ids i rem seen queue decreases rem =
+  case rem <= 0 of
+    True -> (seen, queue)
+    False ->
+      let id = copy (Array.get ids i)
+          _ = GcArena.get gc id
+          at = GcId.index id
+      in case copy (Array.get &seen at) of
+        True -> enqueue gc ids (i + 1) (rem - 1) seen queue
+        False -> enqueue gc ids (i + 1) (rem - 1) (Array.set seen at True) (Array.push queue id)
+
+-- `queue` never repeats an ID, so `rem` starting at the arena's length reaches all of it.
+visitLoop : &GcArena a -> (&a -> Array (GcId a)) -> linear b -> (linear b -> GcId a -> &a -> linear b) -> Array Bool -> Array (GcId a) -> Int -> Int -> linear b
+visitLoop gc children acc f seen queue i rem decreases rem =
+  case rem <= 0 || i >= Array.length &queue of
+    True -> acc
+    False ->
+      let id = copy (Array.get &queue i)
+          node = GcArena.get gc id
+          next = children node
+          (seen, queue) = enqueue gc &next 0 (Array.length &next) seen queue
+      in visitLoop gc children (f acc id node) f seen queue (i + 1) (rem - 1)
+
+-- Visit each item reachable from `roots` once, cycles included, nearest first.
+foldReachable : &GcArena a -> &Array (GcId a) -> (&a -> Array (GcId a)) -> linear b -> (linear b -> GcId a -> &a -> linear b) -> linear b
+foldReachable gc roots children init f =
+  let n = GcArena.len gc
+      (seen, queue) = enqueue gc roots 0 (Array.length roots) (Array.replicate n False) []
+  in visitLoop gc children init f seen queue 0 n
+
+record Node = { value : Int, edges : Array (GcId Node) }
+
+edgesOf : &Node -> Array (GcId Node)
+edgesOf n = copy n.edges
+
+-- The values visited, as digits.
+digits : &GcArena Node -> &Array (GcId Node) -> Int
+digits gc roots = foldReachable gc roots edgesOf 0 (\acc _ n -> acc * 10 + n.value)
+
+test_gcarena_loops : Unit -> Bool
+test_gcarena_loops () =
+  let gc = GcArena.new ()
+      okEmpty = digits &gc &[] == 0
+      (gc, d) = GcArena.alloc gc (Node { value = 4, edges = [] })
+      (gc, _) = GcArena.alloc gc (Node { value = 9, edges = [d] })
+      (gc, b) = GcArena.alloc gc (Node { value = 2, edges = [d] })
+      (gc, e) = GcArena.alloc gc (Node { value = 3, edges = [d, b] })
+      (gc, a) = GcArena.alloc gc (Node { value = 1, edges = [b, e, b] })
+      gc = GcArena.set gc d (Node { value = 4, edges = [a, d] })
+      okWalk = digits &gc &[a] == 1234 && digits &gc &[e, e, a] == 3142
+  in okEmpty && okWalk && digits &gc &[] == 0

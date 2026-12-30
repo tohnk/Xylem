@@ -58,7 +58,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
   - `assert : Bool -> Unit` and the structural operations `Ord.compare` and `Hash.hash`.
   - The sum types `Ordering` (`LT`, `EQ`, `GT`), `Maybe` (`Nothing`, `Just`), `Result` (`Ok`, `Err`), and `IoError`, and, in `shell` modules, the linear types `Console` and `File` plus the `FileStat` record.
   - **Library extensions of those namespaces:** `Std.Array`, `Std.String`, `Std.StrSlice`, `Std.Maybe`, `Std.Result`, `Std.Char`, `Std.Int`, and (in `shell`) `Std.File` are ordinary `.xy` modules, imported implicitly the first time a module uses one of their functions. `Array.push` (compiler-implemented) and `Array.map` (library) are therefore both available without an import. An explicit `import Std.Array` stays legal, and is still needed for `as` or `exposing`.
-- **Compiler-implemented modules that need an import:** heap containers, parallelism, concurrency, and OS services are built into the compiler, but their namespaces and type names are only in scope after an ordinary import (`import Std.Channel exposing (Sender, TryRecv(..))`, then `Channel.send`). The compiler names the missing import in its error. Until then, user code may define its own `Scope`, `Child`, `Arena`, and so on. `Std.SlotMap` and `Std.CompactSlotMap` also have a library file of the same name (`std/Std/SlotMap.xy`), so one import gives both the compiler's `SlotMap.get` and the library's `SlotMap.fold`; the layer rules apply to both halves.
+- **Compiler-implemented modules that need an import:** heap containers, parallelism, concurrency, and OS services are built into the compiler, but their namespaces and type names are only in scope after an ordinary import (`import Std.Channel exposing (Sender, TryRecv(..))`, then `Channel.send`). The compiler names the missing import in its error. Until then, user code may define its own `Scope`, `Child`, `Arena`, and so on. `Std.Arena`, `Std.GcArena`, `Std.SlotMap`, and `Std.CompactSlotMap` also have a library file of the same name (`std/Std/SlotMap.xy`), so one import gives both the compiler's `SlotMap.get` and the library's `SlotMap.fold`; the layer rules apply to both halves.
   | Layer | Modules (types) |
   | :--- | :--- |
   | `core` | `Std.Arena` (`Arena`, `ArenaId`), `Std.SlotMap` (`SlotMap`, `SlotId`), `Std.CompactSlotMap` (`CompactSlotMap`, `CompactSlotId`), `Std.SecondaryMap`, `Std.CompactSecondaryMap`, `Std.GcArena` (`GcArena`, `GcId`), `Std.Par` |
@@ -202,8 +202,10 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
     - `Arena.alloc : Arena a -> a -> (Arena a, ArenaId a)`
     - `Arena.get : &'a Arena a -> ArenaId a -> &'a a` *(traps `.invalidHandle` on wrong-arena or out-of-range ID)*
     - `Arena.tryGet : &'a Arena a -> ArenaId a -> Maybe (&'a a)` *(returns `Nothing` on wrong-arena or out-of-range ID)*
+    - `Arena.next : &Arena a -> Maybe (ArenaId a) -> Maybe (ArenaId a)` *(the item added right after the given one; `Nothing` as argument starts at the first. Returns `Nothing` after the last item and for an ID from another arena. Items added during a loop are visited too)*
     - `Arena.len : &Arena a -> Int`
     - `ArenaId.index : ArenaId a -> Int`
+    - **Library loops (`std/Std/Arena.xy`), in the order the items were added:** `Arena.{fold, ids, find, findId, any, all, isEmpty}`, with `Arena.fold : &Arena a -> linear b -> (linear b -> ArenaId a -> &a -> linear b) -> linear b`. `arenaNext_item` and `arenaNext_done` prove that a loop built on `next` skips no item. All of them are proven free of traps, so strict `core` code can use them.
   - **`SlotMap a` / `SlotId a` (opaque) & `SecondaryMap a b`** *(generational freelist pool with ABA protection, safe dynamic deletion, full support for **linear** element types — `SlotMap File`, `SlotMap (Sender a)`, etc. are linear and must be drained before exit, while affine `SlotMap`s drop automatically — and an opaque `SlotId` with no raw `.index` escape hatch so side tables use `SecondaryMap` safely)*:
     - `SlotMap.new : Unit -> SlotMap (linear a)`
     - `SlotMap.insert : SlotMap (linear a) -> linear a -> (SlotMap (linear a), SlotId (linear a))`
@@ -237,6 +239,10 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
     - `GcArena.len : &GcArena a -> Int`
     - `GcId.index : GcId a -> Int`
     - `GcArena.compact : GcArena a -> Array (GcId a) -> (&a -> Array (GcId a)) -> (a -> (GcId a -> GcId a) -> a) -> (GcArena a, Array (GcId a))` *(BFS-traces reachable nodes from `roots`, remaps every live handle via the user `remap` callback, drops unreachable garbage, and mints a fresh arena UID so old pre-compaction `GcId`s fail cleanly)*
+    - **Library loop (`std/Std/GcArena.xy`):** `GcArena.foldReachable : &GcArena a -> &Array (GcId a) -> (&a -> Array (GcId a)) -> linear b -> (linear b -> GcId a -> &a -> linear b) -> linear b` *(`foldReachable gc roots children init f` visits everything reachable from `roots` once, cycles included, nearest first. Traps `.invalidHandle` if a root or child ID is not in `gc`, as `compact` does)*
+      - It visits exactly the items `compact` keeps, in the order `compact` lays them out, so running `compact` changes nothing but the IDs passed to `f`.
+      - There is deliberately no loop over every item. Unreachable items stay in the arena until `compact`, so its result would silently depend on when `compact` last ran.
+      - Each call allocates one `Bool` per item in the arena.
 
 ### 4.5 Linear Resources (`linear data` / `linear record`)
 - Values of `linear data` and `linear record` types (`File`, `Console`, `Scope`, `Sender`, `Receiver`, `Reply`, `Awaiter`, `ReqSender`, `ReqReceiver`, `Tx`, etc.) **cannot** be implicitly dropped or duplicated.

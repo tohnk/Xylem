@@ -499,6 +499,7 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
 def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
   | .vecNew dim => some (.vecNew dim)
   | .arenaTryGet => some .arenaTryGet
+  | .arenaNext => some .arenaNext
   | .slotMapGet => some .slotMapGet
   | .slotMapNext => some .slotMapNext
   | .slotMapSet => some .slotMapSet
@@ -567,6 +568,7 @@ theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
   cases pop with
   | vecNew dim => exact ⟨.vecNew dim, rfl⟩
   | arenaTryGet => exact ⟨.arenaTryGet, rfl⟩
+  | arenaNext => exact ⟨.arenaNext, rfl⟩
   | slotMapGet => exact ⟨.slotMapGet, rfl⟩
   | slotMapNext => exact ⟨.slotMapNext, rfl⟩
   | slotMapSet => exact ⟨.slotMapSet, rfl⟩

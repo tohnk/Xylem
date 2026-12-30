@@ -939,9 +939,9 @@ private def emitMaybeFromNullableSlot (prog : CoreProgram) (mbName slotPtr elemL
   let st := emitLine s!"  {isOk} = icmp ne ptr {slotPtr}, null" st
   emitMaybeFromBoolSlot prog mbName isOk slotPtr elemLlvm st
 
-/-- Emit `SlotMap.next` / `CompactSlotMap.next`: `rtFn` receives the previous ID by pointer (null for
+/-- Emit `Arena.next` / `SlotMap.next` / `CompactSlotMap.next`: `rtFn` receives the previous ID by pointer (null for
     `Nothing`) and writes the ID it finds to an out-slot. -/
-private def emitSlotMapNext (prog : CoreProgram) (vmap : VarMap) (rtFn idLlvm : String)
+private def emitContainerNext (prog : CoreProgram) (vmap : VarMap) (rtFn idLlvm : String)
     (smAtom prevAtom : Atom) (retTy : Ty) (st : EmitState) : Except String (String × EmitState) := do
   let mbName <-
     match retTy, prevAtom.ty.unborrow with
@@ -3428,8 +3428,10 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitLine s!"  {idx} = extractvalue \{ i64, i32, i32 } {idStr}, 2" st
     let st := emitLine s!"  {slot} = call ptr @xylem_slotmap_try_slot_ptr(ptr {smStr}, i64 {uid}, i32 {idx}, i32 {gen})" st
     emitMaybeFromNullableSlot prog mbName slot elemLlvm st
+  | .arenaNext, [aAtom, prevAtom] =>
+    emitContainerNext prog vmap "xylem_arena_next" "i64" aAtom prevAtom retTy st
   | .slotMapNext, [smAtom, prevAtom] =>
-    emitSlotMapNext prog vmap "xylem_slotmap_next" "{ i64, i32, i32 }" smAtom prevAtom retTy st
+    emitContainerNext prog vmap "xylem_slotmap_next" "{ i64, i32, i32 }" smAtom prevAtom retTy st
   | .slotMapSet, [smAtom, idAtom, valAtom] => do
     let elemTy <-
       match retTy with
@@ -3602,7 +3604,7 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitLine s!"  {slot} = call ptr @xylem_cslotmap_try_slot_ptr(ptr {smStr}, i64 {idStr})" st
     emitMaybeFromNullableSlot prog mbName slot elemLlvm st
   | .compactSlotMapNext, [smAtom, prevAtom] =>
-    emitSlotMapNext prog vmap "xylem_cslotmap_next" "i64" smAtom prevAtom retTy st
+    emitContainerNext prog vmap "xylem_cslotmap_next" "i64" smAtom prevAtom retTy st
   | .compactSlotMapSet, [smAtom, idAtom, valAtom] => do
     let elemTy <-
       match retTy with
@@ -6777,6 +6779,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_arena_slot_ptr(ptr, i64)"
        , "declare ptr @xylem_arena_slot_ptr_checked(ptr, i64)"
        , "declare ptr @xylem_arena_try_slot_ptr(ptr, i64)"
+       , "declare zeroext i1 @xylem_arena_next(ptr, ptr, ptr)"
        , "declare void @xylem_arena_free(ptr)"
        , "declare ptr @xylem_slotmap_new(i64)"
        , "declare i64 @xylem_slotmap_uid(ptr)"

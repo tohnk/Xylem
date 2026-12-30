@@ -370,7 +370,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     (h : evalPrimCall prog step1 op argVals retTy = res) :
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
-  | vecNew _ | arenaTryGet | slotMapGet | slotMapNext | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapNext | compactSlotMapSet | compactSlotMapRemove
+  | vecNew _ | arenaTryGet | arenaNext | slotMapGet | slotMapNext | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapNext | compactSlotMapSet | compactSlotMapRemove
   | secMapSet | secMapGet | secMapRemove | compactSecMapSet | compactSecMapGet | compactSecMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | dirCwd | fileIsDir | fileStat | fileSeek | fileTryLock | envAll | trapCatchPure
   | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub
   | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub | strSliceCharAt =>
@@ -3037,6 +3037,9 @@ def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (r
       stripBorrows t1 = .arena e1 ∧ stripBorrows t2 = .arenaId e2 ∧
       retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
       stripBorrows tOut = stripBorrows e1
+  | .arenaNext =>
+    ∃ e1 e2 t1 mn tId, argTys = [t1, .adt mn] ∧ stripBorrows t1 = .arena e1 ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tId] ∧ stripBorrows tId = .arenaId e2
   | .slotMapGet =>
     ∃ e1 e2 t1 t2 mn tOut, argTys = [t1, t2] ∧
       stripBorrows t1 = .slotMap e1 ∧ stripBorrows t2 = .slotId e2 ∧
@@ -3778,6 +3781,18 @@ theorem evalPrimCall_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr 
         | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
         | some v =>
           exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ hEs v (List.mem_of_getElem? hGet)) .nil)
+  | arenaNext =>
+    rcases hOp with ⟨e1, e2, t1, mn, tId, rfl, h1, rfl, hC0, hC1, hId⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1
+    cases hv1 with | arena uid es _ _ =>
+      cases hv2 with
+      | ctorUnboxed _ madt inner _ hF hRepr _ => exact absurd hRepr ((hC0 madt hF).1 inner)
+      | ctorRegistered _ _ _ _ prev _ _ _ _ _ | ctorBuiltin _ _ prev _ =>
+        simp only [evalPrimCall]
+        split
+        · exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hId.symm ▸ ValHasTyCore.arenaId _ _ _) .nil)
+        · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
   | slotMapGet =>
     rcases hOp with ⟨e1, e2, t1, t2, mn, tOut, rfl, h1, h2, rfl, hC0, hC1, hOut⟩
     rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
@@ -5364,6 +5379,43 @@ theorem slotMapRemove_then_get_nothing {prog : CoreProgram} {step : ValEnv -> Co
             unfold evalPrimCall; dsimp only
             simp [List.getElem?_set_self hIdxLt]
         · cases hRem
+
+/-! ### `Arena.next`: looping visits every item once -/
+
+/-- **`Arena.next` returns the item right after `prev`** (the first one without `prev`), and `Arena.get`
+    on the returned ID succeeds. -/
+theorem arenaNext_item {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid : Int} {es : List Val} {pn mn : String} {tag : Nat} {prev : List Val} {start : Nat} {id : Val}
+    (hStart : (prev = [] ∧ start = 0) ∨ ∃ idx, prev = [.arenaId uid idx] ∧ start = idx.toNat + 1)
+    (hNext : evalPrimCall prog step .arenaNext [.arena uid es, .ctor pn tag prev] (.adt mn) = .ok (.ctor mn 1 [id])) :
+    ∃ v, id = .arenaId uid (Int.ofNat start) ∧ es[start]? = some v ∧
+      evalBinary .arenaGet (.arena uid es) id = .ok v := by
+  have hId : start < es.length ∧ id = .arenaId uid (Int.ofNat start) := by
+    rcases hStart with ⟨rfl, rfl⟩ | ⟨idx, rfl, rfl⟩ <;>
+    · simp only [evalPrimCall, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hNext
+      split at hNext
+      · rename_i j hj
+        simp only [Option.filter_eq_some_iff, Option.some.injEq, decide_eq_true_eq] at hj
+        simp only [EvalResult.ok.injEq, Val.ctor.injEq, List.cons.injEq, and_true, true_and] at hNext
+        rcases hj with ⟨rfl, hLt⟩
+        exact ⟨hLt, hNext.symm⟩
+      · simp at hNext
+  rcases hId with ⟨hLt, rfl⟩
+  refine ⟨es[start], rfl, List.getElem?_eq_getElem hLt, ?_⟩
+  simp [evalBinary, hLt]
+
+/-- **`Arena.next` ends only after the last item:** `Nothing` means there is no item at or after the start. -/
+theorem arenaNext_done {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid : Int} {es : List Val} {pn mn : String} {tag : Nat} {prev : List Val} {start : Nat}
+    (hStart : (prev = [] ∧ start = 0) ∨ ∃ idx, prev = [.arenaId uid idx] ∧ start = idx.toNat + 1)
+    (hNext : evalPrimCall prog step .arenaNext [.arena uid es, .ctor pn tag prev] (.adt mn) = .ok (.ctor mn 0 [])) :
+    es.length ≤ start := by
+  rcases hStart with ⟨rfl, rfl⟩ | ⟨idx, rfl, rfl⟩ <;>
+  · simp only [evalPrimCall, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hNext
+    split at hNext
+    · simp at hNext
+    · rename_i hNone
+      simpa [Option.filter_eq_none_iff] using hNone
 
 /-! ### `SlotMap.next`: looping visits every live slot once -/
 

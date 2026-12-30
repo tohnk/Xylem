@@ -12,6 +12,7 @@ import Xylem.Shell.Toolchain
 import Xylem.Shell.Hammer
 import Tests.Ownership
 import Tests.SlotMap
+import Tests.Arena
 import Tests.Identity
 import Tests.Generics
 import Tests.Strict
@@ -11156,6 +11157,24 @@ def testSlotMapLoopsSuite (tc : Toolchain) : IO Unit := do
     for (what, needle, files) in Xylem.Tests.slotMapRejected do
       assertRejectModules s!"{label} rejects: {what}" (files.map fun (f, src) => (rename f, rename src)) (rename needle)
 
+/-- Looping over an `Arena`, and over what is reachable in a `GcArena`. -/
+def testArenaLoopsSuite (tc : Toolchain) : IO Unit := do
+  for (label, modName) in [("arena", "Arena"), ("gcarena", "GcArena")] do
+    runDifferentialCase tc s!"{label}_library_self_test"
+      s!"core module Self exposing (main)\n\nimport Std.{modName}\n\nmain : Bool\nmain = {modName}.test_{label}_loops ()\n" (.ok (.bool true))
+  runDifferentialCase tc "arena_next_edges" Xylem.Tests.arenaNextEdges (.ok (.bool true))
+  runDifferentialCase tc "gcarena_walk" Xylem.Tests.gcWalk (.ok (.int Xylem.Tests.gcWalkExpected))
+  for (what, roots, edges, traps) in Xylem.Tests.gcWalkIds do
+    runDifferentialCase tc s!"gcarena_walk_{what}" (Xylem.Tests.gcWalkIdsProgram roots edges)
+      (if traps then .trap .invalidHandle else .ok (.int 3))
+  runNativeCase tc "arena_owned_items" [("Owned.xy", Xylem.Tests.arenaOwnedItems)] [] "alice\nbob\nhead\ntail\nbob tailhead\n"
+  for (what, needle, src) in Xylem.Tests.arenaRejected do
+    assertRejectModules s!"arena rejects: {what}" [("Bad.xy", src)] needle
+  for (what, src, needle) in Xylem.Tests.arenaStrictCalls do
+    match verifyProjectModules (<- withStdSources [("V.xy", src)]) [] true ["V.xy"] with
+    | .ok _ => expect s!"arena strict: {what} is refused" needle.isEmpty
+    | .error e => expect s!"arena strict: {what}, got: {e}" (!needle.isEmpty && containsSubstr e needle)
+
 /-- The prover must not take two containers for one: each claim here is false when compiled. -/
 def testContainerIdentitySuite (tc : Toolchain) : IO Unit := do
   let claims := Xylem.Tests.falseIdentityClaims.map fun (name, exports, unfolds, body) =>
@@ -11339,6 +11358,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("tuplecase", testTupleCaseVerificationSuite)
   , ("ownership", testOwnershipSuite)
   , ("slotmap", testSlotMapLoopsSuite)
+  , ("arena", testArenaLoopsSuite)
   , ("identity", testContainerIdentitySuite)
   , ("generics", testGenericProofSuite)
   , ("strict", testStrictLibrarySuite)

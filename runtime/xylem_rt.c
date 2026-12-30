@@ -1080,6 +1080,20 @@ void *xylem_arena_try_slot_ptr(const XyArena *a, uint64_t packed_id) {
     return (void *)(a->slabs[slab_idx] + (size_t)offset * (size_t)a->elem_size);
 }
 
+/* The item after `prev`, or the first one when `prev` is NULL. Nothing ever leaves an arena, so that is
+ * simply the next index. An ID from another arena finds nothing. */
+bool xylem_arena_next(const XyArena *a, const uint64_t *prev, uint64_t *out) {
+    if (prev != NULL && (uint32_t)(*prev >> 32) != a->uid) {
+        return false;
+    }
+    int64_t idx = prev == NULL ? 0 : (int64_t)(*prev & 0xFFFFFFFFULL) + 1;
+    if (idx >= a->len) {
+        return false;
+    }
+    *out = ((uint64_t)a->uid << 32) | (uint64_t)idx;
+    return true;
+}
+
 void xylem_arena_free(XyArena *a) {
     if (a == NULL) {
         return;

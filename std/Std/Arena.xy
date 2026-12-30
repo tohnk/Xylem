@@ -1,0 +1,84 @@
+core module Std.Arena exposing
+  ( isEmpty
+  , fold
+  , ids
+  , find
+  , findId
+  , any
+  , all
+  , test_arena_loops
+  )
+
+-- The compiler implements `new`, `alloc`, `get`, `next` and the rest of `Arena`; this file adds loops
+-- built on `next`. Every loop visits items in the order they were added.
+
+isEmpty : &Arena a -> Bool
+isEmpty arn = Arena.len arn == 0
+
+foldLoop : &Arena a -> linear b -> (linear b -> ArenaId a -> &a -> linear b) -> Maybe (ArenaId a) -> Int -> linear b
+foldLoop arn acc f prev rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      case Arena.next arn prev of
+        Nothing -> acc
+        Just id ->
+          case Arena.tryGet arn id of
+            Nothing -> acc
+            Just v -> foldLoop arn (f acc id v) f (Just id) (rem - 1)
+
+fold : &Arena a -> linear b -> (linear b -> ArenaId a -> &a -> linear b) -> linear b
+fold arn init f = foldLoop arn init f Nothing (Arena.len arn)
+
+ids : &Arena a -> Array (ArenaId a)
+ids arn = fold arn [] (\acc id _ -> Array.push acc id)
+
+findIdLoop : &Arena a -> (&a -> Bool) -> Maybe (ArenaId a) -> Int -> Maybe (ArenaId a)
+findIdLoop arn pred prev rem decreases rem =
+  case rem <= 0 of
+    True -> Nothing
+    False ->
+      case Arena.next arn prev of
+        Nothing -> Nothing
+        Just id ->
+          case Arena.tryGet arn id of
+            Nothing -> Nothing
+            Just v ->
+              case pred v of
+                True -> Just id
+                False -> findIdLoop arn pred (Just id) (rem - 1)
+
+findId : &Arena a -> (&a -> Bool) -> Maybe (ArenaId a)
+findId arn pred = findIdLoop arn pred Nothing (Arena.len arn)
+
+find : &'a Arena a -> (&a -> Bool) -> Maybe (&'a a)
+find arn pred =
+  case findId arn pred of
+    Just id -> Arena.tryGet arn id
+    Nothing -> Nothing
+
+any : &Arena a -> (&a -> Bool) -> Bool
+any arn pred =
+  case findId arn pred of
+    Just _ -> True
+    Nothing -> False
+
+all : &Arena a -> (&a -> Bool) -> Bool
+all arn pred = not (any arn (\v -> not (pred v)))
+
+test_arena_loops : Unit -> Bool
+test_arena_loops () =
+  let arn = Arena.new ()
+      okEmpty = isEmpty &arn && Array.isEmpty &(ids &arn) && all &arn (\v -> v == &0) && not (any &arn (\v -> v == &0))
+      (arn, a) = Arena.alloc arn 10
+      (arn, b) = Arena.alloc arn 20
+      (arn, d) = Arena.alloc arn 30
+      okIds = ids &arn == [a, b, d] && not (isEmpty &arn)
+      okFold = fold &arn 0 (\acc _ v -> acc * 100 + copy v) == 102030
+      okFind = findId &arn (\v -> copy v > 10) == Just b && findId &arn (\v -> copy v > 30) == Nothing
+      okGet =
+        case find &arn (\v -> copy v > 20) of
+          Just v -> v == &30
+          Nothing -> False
+      okAll = all &arn (\v -> copy v >= 10) && not (all &arn (\v -> copy v > 10))
+  in okEmpty && okIds && okFold && okFind && okGet && okAll

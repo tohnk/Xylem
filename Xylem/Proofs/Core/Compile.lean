@@ -125,6 +125,9 @@ theorem verifyProjectModules_verifies_every_module (sources : List (String × St
         rep.moduleName = tm.name := by
       intro tm pf? psrc? nt ifaces chk auto rep iface hV
       unfold verifyModuleWithInterface at hV
+      split at hV
+      · cases hV
+      unfold verifyModuleBody at hV
       simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hV
       repeat (any_goals first | rfl | cases hV | split at hV)
     have hNames := foldlM_verify_names _

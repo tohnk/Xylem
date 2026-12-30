@@ -12,6 +12,7 @@ import Xylem.Shell.Toolchain
 import Xylem.Shell.Hammer
 import Tests.Ownership
 import Tests.SlotMap
+import Tests.Identity
 
 open Xylem.Core
 open Xylem.Pure
@@ -11153,6 +11154,51 @@ def testSlotMapLoopsSuite (tc : Toolchain) : IO Unit := do
     for (what, needle, files) in Xylem.Tests.slotMapRejected do
       assertRejectModules s!"{label} rejects: {what}" (files.map fun (f, src) => (rename f, rename src)) (rename needle)
 
+/-- The prover must not take two containers for one: each claim here is false when compiled. -/
+def testContainerIdentitySuite (tc : Toolchain) : IO Unit := do
+  let claims := Xylem.Tests.falseIdentityClaims.map fun (name, exports, unfolds, body) =>
+    let modName := "Id" ++ String.join ((name.splitOn "_").map String.capitalize)
+    (name, modName, unfolds, s!"core module {modName} exposing (p, {exports})\n\n{body}")
+  -- Compiled, every `p 5` is `False`.
+  let calls := claims.map fun (_, m, _, _) => s!"String.fromBool ({m}.p 5)"
+  let main := "shell module Main exposing (main)\n\n" ++ String.join (claims.map fun (_, m, _, _) => s!"import {m}\n") ++
+    "\nmain : Console -> Console\nmain c = Console.print c &(String.concat &[" ++ String.intercalate ", " calls ++ "])\n"
+  runNativeCase tc "container_identity_claims" ((claims.map fun (_, m, _, src) => (m ++ ".xy", src)) ++ [("Main.xy", main)]) []
+    (String.join (claims.map fun _ => "False") ++ "\n")
+  for (name, m, unfolds, src) in claims do
+    let sources <- withStdSources [(m ++ ".xy", src)]
+    let fns := String.intercalate ", " unfolds
+    let steps := String.join (unfolds.map fun f => s!"  unfold {f}\n")
+    for tactic in [s!"by simp [{fns}]", s!"by grind [{fns}]", s!"\nproof\n  fix v : Int\n{steps}  by simp\nqed"] do
+      let hol := s!"proof {m}\n\ntheorem same : forall (v : Int). p v = True {tactic}\n"
+      match verifyProjectModules sources [(m ++ ".xy", m ++ ".hol", hol)] false [m ++ ".xy"] with
+      | .ok _ => throw <| IO.userError s!"FAIL [container_identity {name}]: verified a false statement with `{tactic}`"
+      | .error e =>
+        expect s!"container_identity {name} fails in the prover, got: {e}" (containsSubstr e "failed to discharge goal" || containsSubstr e "grind")
+  -- A maker named without its arguments would freeze one identity.
+  match claims.find? (fun (n, _) => n == "passed_function") with
+  | none => throw <| IO.userError "FAIL [container_identity]: missing case `passed_function`"
+  | some (_, m, _, src) =>
+    let hol := s!"proof {m}\n\ntheorem same : forall (v : Int). twice mk v = True by simp [twice]\n"
+    match verifyProjectModules [(m ++ ".xy", src)] [(m ++ ".xy", m ++ ".hol", hol)] false [m ++ ".xy"] with
+    | .ok _ => throw <| IO.userError "FAIL [container_identity partial_maker]: verified a false statement"
+    | .error e => expect s!"container_identity partial_maker message, got: {e}" (containsSubstr e "only mention it with all its arguments")
+  match verifyProjectModules (<- withStdSources [("Same.xy", Xylem.Tests.soundIdentityClaims)])
+      [("Same.xy", "Same.hol", Xylem.Tests.soundIdentityProof)] false ["Same.xy"] with
+  | .ok _ => pure ()
+  | .error e => throw <| IO.userError s!"FAIL [container_identity sound claims]: {e}"
+  for (what, needle, files) in Xylem.Tests.strictIdentityRejected do
+    match verifyProjectModules (<- withStdSources files) [] true (files.map Prod.fst) with
+    | .ok _ => throw <| IO.userError s!"FAIL [container_identity strict: {what}]: verified"
+    | .error e => expect s!"container_identity strict: {what}, got: {e}" (containsSubstr e needle)
+  -- `xylem eval` says when it cannot tell two containers apart.
+  for (src, expected) in
+      [ ("core module E exposing (main)\n\nimport Std.SlotMap\n\nmain : Int\nmain =\n  let (sm, _) = SlotMap.insert (SlotMap.new ()) 1\n  in SlotMap.len &sm\n", false)
+      , ("core module E exposing (main)\n\nimport Std.SlotMap\n\nsize : Int -> Int\nsize v =\n  let (sm, _) = SlotMap.insert (SlotMap.new ()) v\n  in SlotMap.len &sm\n\nmain : Int\nmain = size 1 + size 2\n", true) ] do
+    match compileModulesToCore (<- withStdSources [("E.xy", src)]) with
+    | .error e => throw <| IO.userError s!"FAIL [container_identity eval note]: {e.message}"
+    | .ok prog => expect s!"mayRepeatContainerIds = {expected}" (mayRepeatContainerIds prog == expected)
+
 /-- Every suite by name. `xylem_test` runs them all; `xylem_test <name>...` runs only those, so
     independent suites can be run as parallel processes (each suite owns its `out/` paths). -/
 def suites : List (String × (Toolchain -> IO Unit)) :=
@@ -11175,6 +11221,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("tuplecase", testTupleCaseVerificationSuite)
   , ("ownership", testOwnershipSuite)
   , ("slotmap", testSlotMapLoopsSuite)
+  , ("identity", testContainerIdentitySuite)
   ]
 
 def main (args : List String) : IO UInt32 := do

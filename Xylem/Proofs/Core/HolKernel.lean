@@ -880,6 +880,16 @@ theorem fmLoop_sound (val : String -> Int) (neqs : List HolLin) (vars : List Str
 
 /-! ### 4. Opaque LCF Kernel Primitive Rule Invariants -/
 
+/-- `Thm.forallIntro` adds no hypotheses. -/
+theorem Thm.forallIntro_hyps {v : String} {vty : HolTy} {th thOut : Thm}
+    (h : Thm.forallIntro v vty th = .ok thOut) : thOut.hyps = th.hyps := by
+  unfold Thm.forallIntro at h
+  simp only [bind, Except.bind] at h
+  repeat' split at h
+  all_goals first
+    | cases h; done
+    | (injection h with h; subst h; rfl)
+
 theorem Thm.forallIntro_sideCondition {v : String} {vty : HolTy} {th thOut : Thm}
     (h : Thm.forallIntro v vty th = .ok thOut) :
     holTermWellTyped none (.forall v vty th.concl) = .ok .bool ∧

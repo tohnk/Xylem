@@ -2499,6 +2499,44 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
       | .internalError m => .internalError m
     | .trap reason _ => .trap reason
 
+/-! ### Container IDs in the interpreter
+
+The interpreter numbers containers by the source position that creates them, while compiled code gives
+each new container a fresh number. The two agree unless one position creates several containers. -/
+
+/-- Functions called and closures created in `e`, and whether it creates a container itself. -/
+def CoreExpr.uses : Nat -> CoreExpr -> List String × Bool
+  | 0, _ => ([], true)
+  | fuel' + 1, e =>
+    let both (a b : List String × Bool) : List String × Bool := (a.1 ++ b.1, a.2 || b.2)
+    match e with
+    | .letVal _ _ rhs body => both (rhs.uses fuel') (body.uses fuel')
+    | .caseBool _ onTrue onFalse _ => both (onTrue.uses fuel') (onFalse.uses fuel')
+    | .caseInt _ branches dflt _ =>
+      branches.foldl (fun acc (_, b) => both acc (b.uses fuel')) (dflt.uses fuel')
+    | .callDirect fnName _ _ => ([fnName], false)
+    | .makeClosure cloFnName _ _ => ([cloFnName], false)
+    | .unary op _ _ =>
+      ([], op == .arenaNew || op == .slotMapNew || op == .compactSlotMapNew || op == .gcArenaNew)
+    | .primCall .gcArenaCompact _ _ => ([], true)
+    | _ => ([], false)
+
+/-- May one source position create several containers in a run of `prog`? True when a function that
+    creates one is reached from two call sites, from itself, or from a closure. -/
+def mayRepeatContainerIds (prog : CoreProgram) : Bool :=
+  let bodies : List (String × (List String × Bool)) :=
+    prog.functions.map (fun f => (f.name, f.body.uses 4096)) ++ prog.closures.map (fun c => (c.name, c.body.uses 4096))
+  let sites := bodies.flatMap (fun (_, called, _) => called)
+  let start := prog.closures.map (·.name) ++ (prog.functions.map (·.name)).filter (fun n => sites.count n > 1)
+  let rec grow : Nat -> List String -> List String
+    | 0, many => many
+    | n + 1, many =>
+      let next := bodies.foldl (fun acc (name, called, _) =>
+        if acc.contains name then called.foldl (fun acc g => if acc.contains g then acc else g :: acc) acc else acc) many
+      if next.length == many.length then many else grow n next
+  let many := grow bodies.length start
+  bodies.any fun (name, _, creates) => creates && many.contains name
+
 def evalMain (prog : CoreProgram) (budget : Nat := 300000) : EvalResult :=
   match lookupFn "main" prog.functions with
   | none => .internalError "program has no `main` function"

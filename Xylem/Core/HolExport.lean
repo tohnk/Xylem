@@ -1172,6 +1172,135 @@ private def checkScalarCaseExhaustive (hScrutTy : HolTy) (arms : List TCaseArm) 
     | _ =>
       .error "HOL export: scalar `case` must terminate with a wildcard or variable arm (or cover both `True`/`False`)"
 
+/-! ### Container identity
+
+At run time every new container gets its own hidden ID, which its handles carry, so two calls of
+`mk () = Arena.new ()` give containers that reject each other's handles. HOL functions are
+mathematical: `mk () = mk ()` is true by reflexivity, and "proves" that the handles match.
+
+So a function that creates containers (a *maker*) takes a hidden first parameter `$id`, and each call
+to a maker passes an identity built from its own source position. Terms for two different creations are
+then different terms, about whose equality nothing is known. A container bound once and used twice
+keeps one identity.
+
+A maker used as a function value (or a lambda containing one) has no HOL counterpart: applying it twice
+to the same argument is one HOL term but two containers. Passed straight to a call, it makes the result
+of that call an unknown value; anywhere else, the export refuses it. -/
+
+def identityTy : HolTy := .adt "$Identity" []
+
+def identityParam : String := "$id"
+
+/-- Compiler-implemented functions whose result carries a freshly minted container ID. -/
+def BuiltinOp.createsContainer : BuiltinOp -> Bool
+  | .arenaNew | .slotMapNew | .compactSlotMapNew | .gcArenaNew | .gcArenaCompact => true
+  | _ => false
+
+/-- Source positions where `e` mentions a maker. Running out of fuel reports one position twice, which
+    every caller treats as a failure. -/
+def TExpr.makerSites (makers : List String) : Nat -> TExpr -> List Span
+  | 0, _ =>
+    let sp := Span.point { offset := 0, line := 0, col := 0 }
+    [sp, sp]
+  | fuel' + 1, e =>
+    let go := TExpr.makerSites makers fuel'
+    match e with
+    | .topRef fnName _ _ sp => if makers.contains fnName then [sp] else []
+    | .builtinRef op _ _ sp => if op.createsContainer then [sp] else []
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => args.flatMap go
+    | .recordLit _ _ fs _ _ => fs.flatMap (fun (_, v) => go v)
+    | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _
+    | .lambda _ t _ _ => go t
+    | .recordUpdate b _ _ us _ _ => go b ++ us.flatMap (fun (_, v) => go v)
+    | .call callee args _ _ => go callee ++ args.flatMap go
+    | .binary _ l r _ _ _ => go l ++ go r
+    | .letIn bs body _ _ => bs.flatMap (fun b => go b.rhs) ++ go body
+    | .caseOf s _ _ arms _ _ =>
+      go s ++ arms.flatMap fun a =>
+        (a.body.map go).getD [] ++ a.guards.flatMap (fun g => (g.cond.map go).getD [] ++ go g.body)
+    | .caseGuards gs _ _ => gs.flatMap (fun g => (g.cond.map go).getD [] ++ go g.body)
+    | _ => []
+
+/-- Record which functions create containers, directly or through a call. `upstream` lists imported ones. -/
+def TModule.withContainerMakers (tm : TModule) (upstream : List String) : TModule :=
+  let step (known : List String) : List String :=
+    tm.functions.foldl (fun acc f =>
+      if acc.contains f.name || (f.body.makerSites acc 512).isEmpty then acc else f.name :: acc) known
+  let rec grow : Nat -> List String -> List String
+    | 0, known => known
+    | n + 1, known =>
+      let next := step known
+      if next.length == known.length then known else grow n next
+  { tm with containerMakers := grow (tm.functions.length + 1) upstream }
+
+/-- The container makers defined in `tm` itself. -/
+def TModule.ownContainerMakers (tm : TModule) (upstream : List String) : List String :=
+  ((tm.withContainerMakers upstream).containerMakers).filter (fun n => !upstream.contains n)
+
+/-- Identity of the container created by the maker mentioned at `sp`. -/
+def siteIdentity (sp : Span) : HolTerm :=
+  .app (.const s!"$at{sp.startPos.line}_{sp.startPos.col}" (.arrow identityTy identityTy))
+    (.var identityParam identityTy)
+
+/-- `t`, a term for a new container (or a tuple holding one), marked with its identity. -/
+def withIdentity (sp : Span) (ty : HolTy) (t : HolTerm) : HolTerm :=
+  .app (.app (.const "$fresh" (.arrow identityTy (.arrow ty ty))) (siteIdentity sp)) t
+
+/-- Does this definition take the hidden identity parameter? -/
+def HolFnDef.isContainerMaker (d : HolFnDef) : Bool :=
+  d.params.head?.any (fun (n, _) => n == identityParam)
+
+/-- First function value in `e` that creates containers. One passed straight to a compiler-implemented
+    function (`Task.scope`, `Par.map`) is fine here: no verified code calls it. -/
+def TExpr.findMakerValue (makers : List String) (fnSpan : Span) : Nat -> TExpr -> Option Span
+  | 0, _ => some fnSpan
+  | fuel' + 1, e =>
+    let go := TExpr.findMakerValue makers fnSpan fuel'
+    match e with
+    | .topRef fnName _ _ sp => if makers.contains fnName then some sp else none
+    | .builtinRef op _ _ sp => if op.createsContainer then some sp else none
+    | .lambda _ body _ sp => if (body.makerSites makers 512).isEmpty then none else some sp
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => args.findSome? go
+    | .recordLit _ _ fs _ _ => fs.findSome? (fun (_, v) => go v)
+    | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ => go t
+    | .recordUpdate b _ _ us _ _ => (go b).orElse fun _ => us.findSome? (fun (_, v) => go v)
+    | .call callee args _ _ =>
+      let goCallee : Option Span := match callee with | .topRef .. | .builtinRef .. => none | _ => go callee
+      let goArg (a : TExpr) : Option Span :=
+        match callee, a with
+        | .builtinRef .., .topRef .. | .builtinRef .., .builtinRef .. => none
+        | .builtinRef .., .lambda _ body _ _ => go body
+        | _, _ => go a
+      goCallee.orElse fun _ => args.findSome? goArg
+    | .binary _ l r _ _ _ => (go l).orElse fun _ => go r
+    | .letIn bs body _ _ => (bs.findSome? (fun b => go b.rhs)).orElse fun _ => go body
+    | .caseOf s _ _ arms _ _ =>
+      (go s).orElse fun _ => arms.findSome? fun a =>
+        (a.body.bind go).orElse fun _ => a.guards.findSome? fun g => (g.cond.bind go).orElse fun _ => go g.body
+    | .caseGuards gs _ _ => gs.findSome? fun g => (g.cond.bind go).orElse fun _ => go g.body
+    | _ => none
+
+def findMakerValue (makers : List String) (tm : TModule) : Option Span :=
+  tm.functions.findSome? (fun f => f.body.findMakerValue makers f.span 512)
+
+/-- If `e` is a function value that creates containers: its position and type. -/
+def TExpr.makerValue? (makers : List String) : TExpr -> Option (Span × InferTy)
+  | .borrow t _ _ => t.makerValue? makers
+  | .topRef fnName _ ty sp => if makers.contains fnName then some (sp, ty) else none
+  | .builtinRef op _ ty sp => if op.createsContainer then some (sp, ty) else none
+  | .lambda _ body ty sp => if (body.makerSites makers 512).isEmpty then none else some (sp, ty)
+  | _ => none
+
+/-- The result of a call that was handed a container-creating function at `sp`: nothing is known of it. -/
+def unknownResult (sp : Span) (ty : HolTy) : HolTerm :=
+  .app (.const s!"$unknown{sp.startPos.line}_{sp.startPos.col}" (.arrow identityTy ty)) (.var identityParam identityTy)
+
+def makerValueMessage : String :=
+  "a function that creates a new container can only be verified when it is passed straight to a call, because each use of it makes a different container"
+
+def strictMakerValueMessage : String :=
+  "`no_traps_in_core` cannot cover library or `core` code that is given a function creating a new container, because each use of it makes a different container (create the containers first, or write the loop out)"
+
 /-- Translate a `TExpr` into a pure functional, lifetime-erased `HolTerm` (fail-closed!).
     `used` tracks all active outer binder names so every newly introduced inner binder
     is alpha-renamed fresh and can NEVER capture free variables inside `env`. -/
@@ -1219,6 +1348,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
         let hty <- inferTyToHol 64 tm.subst ty
         .ok (.var name hty)
     | .topRef fnName _ ty _ => do
+      if tm.containerMakers.contains fnName then .error s!"HOL export: {makerValueMessage}"
       let hty <- inferTyToHol 64 tm.subst ty
       .ok (.const (findFnDisplay tm fnName) hty)
     | .foreignRef fnName _ _ _ =>
@@ -1228,6 +1358,8 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
     | .builtinRef op _ ty _ => do
       if op.requiresShellLayer then
         .error s!"HOL export: shell IO builtin `{repr op}` cannot appear in HOL export"
+      else if op.createsContainer then
+        .error s!"HOL export: {makerValueMessage}"
       else do
         let hty <- inferTyToHol 64 tm.subst ty
         .ok (.const op.holName hty)
@@ -1290,6 +1422,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
           let usedAvoid := used ++ freeVarNames 1024 acc ++ freeVarNames 1024 vH
           applyRecordUpdateStepsHol tm acc rty steps vH usedAvoid) bH
     | .lambda params body ty _ => do
+      if !(body.makerSites tm.containerMakers 256).isEmpty then .error s!"HOL export: {makerValueMessage}"
       -- Capture-avoiding parameter translation via foldlM + wrapper list (structural recursion on fuel).
       let lamTy <- inferTyToHol 64 tm.subst ty
       let bodyTy :=
@@ -1458,10 +1591,12 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
           .ok (.app (.app (.const s!"{pfx}.ge" (.arrow hty (.arrow hty .bool))) lH) rH)
     | .call callee args retTy _ => do
+      let hCallTy <- inferTyToHol 64 tm.subst retTy
+      if let some (sp, _) := args.findSome? (·.makerValue? tm.containerMakers) then
+        return unknownResult sp hCallTy
       let argHs <- args.mapM (texprToHol fuel' tm env used)
-      let _ <- inferTyToHol 64 tm.subst retTy
       match callee with
-      | .builtinRef op _ _ _ =>
+      | .builtinRef op _ opTy opSp =>
         if op.requiresShellLayer then
           .error s!"HOL export: shell IO builtin `{repr op}` cannot appear in HOL export"
         else if args.length != op.arity then
@@ -1499,11 +1634,16 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             let hRetTy <- inferTyToHol 64 tm.subst retTy
             .ok (.ctorApp "_Tuple" "_Tuple" [.app f (.const "()" .unit), .app g (.const "()" .unit)] hRetTy)
           | _, _ => do
-            let cH <- texprToHol fuel' tm env used callee
-            .ok (HolTerm.mkAppChain cH argHs)
-      | .topRef fnName _ fnTy _ => do
+            let hOpTy <- inferTyToHol 64 tm.subst opTy
+            let t := HolTerm.mkAppChain (.const op.holName hOpTy) argHs
+            .ok (if op.createsContainer then withIdentity opSp hCallTy t else t)
+      | .topRef fnName _ fnTy fnSp => do
         let hFnTy <- inferTyToHol 64 tm.subst fnTy
-        .ok (HolTerm.mkAppChain (.const (findFnDisplay tm fnName) hFnTy) argHs)
+        let name := findFnDisplay tm fnName
+        if tm.containerMakers.contains fnName then
+          .ok (HolTerm.mkAppChain (.const name (.arrow identityTy hFnTy)) (siteIdentity fnSp :: argHs))
+        else
+          .ok (HolTerm.mkAppChain (.const name hFnTy) argHs)
       | _ => do
         let cH <- texprToHol fuel' tm env used callee
         .ok (HolTerm.mkAppChain cH argHs)
@@ -1693,6 +1833,7 @@ structure HolExportOpts where
   emitDecreasesVcs : Bool := true
   upstreamPreconds : List (String × FnPrecond) := [] -- keyed by canonical `Mod$fn`
   upstreamVerifiedFns : List String := []            -- canonical `Mod$fn` names from verified upstream modules
+  upstreamMakers : List String := []                 -- canonical `Mod$fn` names of imported container makers
   deriving Repr
 
 /-- Collect VCs across a `TExpr` under `HolExportOpts`:
@@ -1907,7 +2048,12 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
         .ok (lVCs ++ rVCs ++ here)
     | .call callee args _ sp => do
       let argVCs <- walkList args
-      let argHs <- args.mapM toH
+      let makerArg? := args.findSome? (·.makerValue? tm.containerMakers)
+      -- Stands in for a container-creating function; no condition may mention it (checked below).
+      let argHs <- args.mapM fun a =>
+        match a.makerValue? tm.containerMakers with
+        | some (_, ty) => do .ok (.const "$makerValue" (<- inferTyToHol 64 tm.subst ty))
+        | none => toH a
       let callVCs <-
         match callee with
         | .builtinRef op _ _ _ =>
@@ -2031,7 +2177,8 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
           | none =>
             match opts.upstreamPreconds.find? (fun (cn, _) => cn == fnName) with
             | some (_, pc) =>
-              if pc.params.length != argHs.length then
+              if makerArg?.isSome then .error s!"HOL VC generation: {makerValueMessage}, and `{pc.fnName}` has a `requires` condition"
+              else if pc.params.length != argHs.length then
                 .error s!"HOL VC generation: `requires {pc.fnName}` arity mismatch at call site"
               else do
                 let bindings := (pc.params.map Prod.fst).zip argHs
@@ -2050,7 +2197,8 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
                 match preconds.find? (fun p => p.fnName == disp) with
                 | none => .ok []
                 | some pc =>
-                  if pc.params.length != argHs.length then
+                  if makerArg?.isSome then .error s!"HOL VC generation: {makerValueMessage}, and `{disp}` has a `requires` condition"
+                  else if pc.params.length != argHs.length then
                     .error s!"HOL VC generation: `requires {disp}` arity mismatch at call site"
                   else do
                     let bindings := (pc.params.map Prod.fst).zip argHs
@@ -2300,12 +2448,27 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
     (pathHyps : List HolTerm) (e : TExpr) : Except String (List RawVC) :=
   collectExprVCsAux {} fuel tm caller callerDecH preconds env allBinders extraBinders pathHyps e
 
+/-- A container maker takes the hidden identity as its first parameter. -/
+def addIdentityParam (tm : TModule) (f : TFn) (params : List (String × HolTy)) : List (String × HolTy) :=
+  if tm.containerMakers.contains f.name then (identityParam, identityTy) :: params else params
+
+/-- Creations are told apart by source position, so two of them must not share one. -/
+def checkMakerSites (tm : TModule) (f : TFn) : Except String Unit :=
+  let sites := f.body.makerSites tm.containerMakers 512
+  let positions := sites.map fun sp => s!"{sp.startPos.line}:{sp.startPos.col}"
+  if hasDupStrings positions then
+    .error s!"HOL export: internal invariant failure — two container creations in `{f.displayName}` share a source position"
+  else if f.decreases.any (fun d => !(d.makerSites tm.containerMakers 512).isEmpty) then
+    .error s!"HOL export: the `decreases` measure of `{f.displayName}` cannot create a container"
+  else .ok ()
+
 /-- Translate a top-level function's parameters & body into a closed `HolFnDef`
     (supporting flat var/wild/tuple/record destructuring parameters, fail-closed otherwise).
     If `f` is recursive with `decreases` AND has a `requires` precondition in `preconds`,
     attaches the instantiated precondition to `HolFnDef.precond?` so `Thm.defUnfold` cannot
     unfold `f` outside its proven terminating domain! -/
 def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Except String HolFnDef := do
+  checkMakerSites tm f
   let hRet <- inferTyToHol 64 tm.subst f.retTy
   let initUsed := f.params.foldl (fun acc (p, _) => acc ++ collectFlatPatVarNames p) []
   let (hParams, wrapsRev, finalEnv, finalUsed) <-
@@ -2338,7 +2501,8 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
       ([], [], [], initUsed)
   let rawBody <- texprToHol 256 tm finalEnv finalUsed f.body
   let hBody := wrapsRev.foldl (fun acc w => w acc) rawBody
-  let paramNames := hParams.map Prod.fst
+  let defParams := addIdentityParam tm f hParams
+  let paramNames := defParams.map Prod.fst
   if hasDupStrings paramNames then
     .error s!"HOL export: duplicate parameter name in function `{f.displayName}`"
   else do
@@ -2359,11 +2523,10 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
               let instPre <- substManyChecked 1024 bindings pc.prop
               .ok (some instPre)
         else .ok none
-      .ok { name := f.displayName, params := hParams, retTy := hRet, body := hBody, precond? := guard? }
+      .ok { name := f.displayName, params := defParams, retTy := hRet, body := hBody, precond? := guard? }
 
-/-- Export a typechecked `TModule` to `HolModuleExport` under `HolExportOpts` (Stage 8 modular
-    verification & opt-in `[verify] no_traps_in_core`). -/
-def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
+/-- `exportModuleToHolWithOpts` for a module whose `containerMakers` are already filled in. -/
+def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
     (opts : HolExportOpts := {}) : Except String HolModuleExport := do
   -- Reject colliding visible ADT/record display names (plus any actually referenced opaque external
   -- types), visible constructor names, or local function names (fail-closed!).
@@ -2463,7 +2626,9 @@ def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
             let numbered <-
               ((List.range rawVCs.length).zip rawVCs).mapM fun (idx, rvc) => do
                 let vcName := s!"{f.displayName}_{rvc.kind}_{idx + 1}"
-                let closedGoal := HolTerm.mkForalls (hParams ++ rvc.extraBinders) (HolTerm.mkImps rvc.hyps rvc.prop)
+                let openGoal := HolTerm.mkForalls (hParams ++ rvc.extraBinders) (HolTerm.mkImps rvc.hyps rvc.prop)
+                -- The function's own identity is arbitrary, so it is a constant nothing is known about.
+                let closedGoal <- substTermChecked 1024 identityParam (.const identityParam identityTy) openGoal
                 let strayFvs <- freeVarNamesChecked 1024 closedGoal
                 if !strayFvs.isEmpty then
                   .error s!"HOL VC generation: internal invariant failure — unclosed VC `{vcName}` has free vars {strayFvs}"
@@ -2475,6 +2640,12 @@ def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
         , layer := tm.layer
         , theory := { adts := holAdts, defs := holDefs }
         , obligations := obligations }
+
+/-- Export a typechecked `TModule` to `HolModuleExport` under `HolExportOpts` (Stage 8 modular
+    verification & opt-in `[verify] no_traps_in_core`). -/
+def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
+    (opts : HolExportOpts := {}) : Except String HolModuleExport :=
+  exportMarkedModule (tm.withContainerMakers opts.upstreamMakers) preconds opts
 
 /-- Export a typechecked `TModule` to `HolModuleExport` (`HolTheory` + automatic `ProofObligation`s).
     **Fail-closed:** returns `.error` if any construct cannot be soundly translated or verified.

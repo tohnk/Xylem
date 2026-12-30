@@ -465,6 +465,8 @@ private def runEval (filePaths : List String) : IO UInt32 := do
     IO.eprintln msg
     return 1
   | .ok (prog, _, _) =>
+    if mayRepeatContainerIds prog then
+      IO.eprintln "note: this program creates containers in code that can run more than once, and `xylem eval` gives them the same ID. If it compares IDs from different containers, or uses an ID with the wrong one, the compiled program can give a different answer; check with `xylem run`."
     match evalMain prog with
     | .ok v =>
       IO.println v.render

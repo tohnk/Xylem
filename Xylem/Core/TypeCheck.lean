@@ -561,6 +561,9 @@ structure TModule where
   functions : List TFn
   foreigns : List TForeignFn
   subst : Subst
+  /-- Canonical names of functions that create containers, including imported ones. Filled in by
+      `TModule.withContainerMakers` for HOL export; empty before that. -/
+  containerMakers : List String := []
   deriving Repr
 
 /-- Exported public interface of a typechecked module for downstream importers. -/

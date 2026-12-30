@@ -173,21 +173,23 @@ theorem exportFnDef_body_closed (tm : TModule) (preconds : List FnPrecond) (f : 
         · simp at hOk
         · split at hOk
           · simp at hOk
-          · rename_i _ _ _ _ _ _ _ _ _ _ fvs hFvs
-            split at hOk
+          · split at hOk
             · simp at hOk
-            · rename_i hFind
-              all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
-              all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
-              all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
-              all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
-              all_goals
-                simp only [Except.ok.injEq] at hOk
-                subst hOk
-                refine ⟨fvs, hFvs, ?_⟩
-                intro v hv
-                have hFalse := List.find?_eq_none.mp hFind v hv
-                simpa using hFalse
+            · rename_i _ _ _ _ _ _ _ _ _ _ _ _ fvs hFvs
+              split at hOk
+              · simp at hOk
+              · rename_i hFind
+                all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
+                all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
+                all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
+                all_goals try (split at hOk <;> first | (simp at hOk; done) | skip)
+                all_goals
+                  simp only [Except.ok.injEq] at hOk
+                  subst hOk
+                  refine ⟨fvs, hFvs, ?_⟩
+                  intro v hv
+                  have hFalse := List.find?_eq_none.mp hFind v hv
+                  simpa using hFalse
 
 /-- Helper: if `mapM` succeeds and every item satisfies `P`, then every output satisfies `P`. -/
 private theorem mapM_except_all {α β ε : Type} (f : α -> Except ε β) (P : β -> Prop)
@@ -233,12 +235,10 @@ private theorem foldlM_except_all {α β ε : Type}
       simp only [hStep] at hOk
       exact foldlM_except_all step P hPres xs mid fin (hPres init x mid hInit hStep) hOk
 
-/-- Every proof obligation emitted by `exportModuleToHol` is completely closed
-    (zero unbound free variables in `vc.goal`). -/
-theorem exportModuleToHol_obligations_closed (tm : TModule) (preconds : List FnPrecond)
-    (exp : HolModuleExport) (hOk : exportModuleToHol tm preconds = .ok exp) :
+private theorem exportMarkedModule_obligations_closed (tm : TModule) (preconds : List FnPrecond)
+    (exp : HolModuleExport) (hOk : exportMarkedModule tm preconds {} = .ok exp) :
     ∀ vc ∈ exp.obligations, freeVarNamesChecked 1024 vc.goal = .ok [] := by
-  unfold exportModuleToHol exportModuleToHolWithOpts at hOk
+  unfold exportMarkedModule at hOk
   simp only [bind, Except.bind] at hOk
   split at hOk
   · cases hOk
@@ -287,6 +287,8 @@ theorem exportModuleToHol_obligations_closed (tm : TModule) (preconds : List FnP
                       try simp only [bind, Except.bind] at hItem
                       split at hItem
                       · cases hItem
+                      split at hItem
+                      · cases hItem
                       · rename_i strayFvs hFvs
                         split at hItem
                         · cases hItem
@@ -303,12 +305,18 @@ theorem exportModuleToHol_obligations_closed (tm : TModule) (preconds : List FnP
                     · exact hAcc vc hLeft
                     · exact hNumClosed vc hRight
 
-/-- Layer 2 (`format`) modules export with zero mandatory obligations. -/
-theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : List FnPrecond)
+/-- Every proof obligation emitted by `exportModuleToHol` is completely closed
+    (zero unbound free variables in `vc.goal`). -/
+theorem exportModuleToHol_obligations_closed (tm : TModule) (preconds : List FnPrecond)
+    (exp : HolModuleExport) (hOk : exportModuleToHol tm preconds = .ok exp) :
+    ∀ vc ∈ exp.obligations, freeVarNamesChecked 1024 vc.goal = .ok [] :=
+  exportMarkedModule_obligations_closed (tm.withContainerMakers []) preconds exp hOk
+
+private theorem exportMarkedModule_non_core_no_obligations (tm : TModule) (preconds : List FnPrecond)
     (exp : HolModuleExport) (hLayer : tm.layer ≠ .core)
-    (hOk : exportModuleToHol tm preconds = .ok exp) :
+    (hOk : exportMarkedModule tm preconds {} = .ok exp) :
     exp.obligations = [] := by
-  unfold exportModuleToHol exportModuleToHolWithOpts at hOk
+  unfold exportMarkedModule at hOk
   have hNe : (tm.layer != .core) = true := by
     cases h : tm.layer
     · exact absurd h hLayer
@@ -331,6 +339,13 @@ theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : Lis
             · simp only [Except.ok.injEq] at hOk
               subst hOk
               rfl
+
+/-- Layer 2 (`format`) modules export with zero mandatory obligations. -/
+theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : List FnPrecond)
+    (exp : HolModuleExport) (hLayer : tm.layer ≠ .core)
+    (hOk : exportModuleToHol tm preconds = .ok exp) :
+    exp.obligations = [] :=
+  exportMarkedModule_non_core_no_obligations (tm.withContainerMakers []) preconds exp hLayer hOk
 
 /-- Fail-closed `requires` boundary walk: at fuel 0, `findRequiresBoundaryViolationExpr`
     returns a boundary violation rather than failing open (`none`). -/

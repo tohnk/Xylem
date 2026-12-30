@@ -2365,6 +2365,14 @@ private def collectAppSpine : Expr -> List Expr -> Expr × List Expr
   | .app f a _, acc => collectAppSpine f (a :: acc)
   | head, acc => (head, acc)
 
+/-- The size of the vector whose component a field step reads or replaces, if it is not a record field. -/
+def vecDim? (recName : String) : Option Nat :=
+  match recName with
+  | "$Vec2" => some 2
+  | "$Vec3" => some 3
+  | "$Vec4" => some 4
+  | _ => none
+
 private def resolveRecordField (tenv : TypeEnv) (linearVars : List Nat) (sp : Span)
     (targetTy : InferTy) (fieldName : String) (s : Subst) :
     Except TypeError (Bool × ResolvedFieldStep) := do
@@ -3165,6 +3173,9 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
               throw { span := base.span, message := s!"cannot update opaque record `{rinfo.displayName}`" }
             pure (rn, rargs)
           | none => throw { span := base.span, message := s!"cannot update non-record type `{rn}`" }
+        | .vec2 => pure ("$Vec2", [])
+        | .vec3 => pure ("$Vec3", [])
+        | .vec4 => pure ("$Vec4", [])
         | other => throw { span := base.span, message := s!"cannot update non-record type `{other.render}`" }
       let mut curSt := st1
       let mut resolvedUpdates : List (List ResolvedFieldStep × TExpr) := []

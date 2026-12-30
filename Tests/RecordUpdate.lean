@@ -1,6 +1,6 @@
 /-!
-Record updates that use up the field they replace, such as `{ e | name = String.append e.name "!" }`, checked by
-`testRecordUpdateSuite`.
+Record updates that use up the field they replace, such as `{ e | name = String.append e.name "!" }`, and updates of
+one component of a vector, such as `{ p | at.x = 0.0f32 }`, checked by `testRecordUpdateSuite`.
 -/
 
 namespace Xylem.Tests
@@ -174,5 +174,105 @@ def fieldUpdateProved : String :=
 def fieldUpdateProof (newName : String) : String :=
   "proof Fields\n\ntheorem swaps : forall (e : Ent). (swap e).name = " ++ newName ++ " /\\ (swap e).title = e.name /\\ (swap e).hp = e.hp\n" ++
   "proof\n  induction e\n  case Ent (n : String) (t : String) (h : Int) =>\n    by simp [swap]\nqed\n"
+
+/-- Updates of single vector components: directly, in nested records, several at once, and next to a field that is
+    taken. The expected text is from a separate model. -/
+def vecUpdates : String :=
+  r#"core module Vecs exposing (main)
+
+record Pos = { at : Vec2, label : String }
+
+record Body = { pos : Vec3, vel : Vec3, tint : Vec4, name : String, hp : Int }
+
+record World = { hero : Body, spot : Pos, turn : Int }
+
+data Shape = Dot Vec2 | Line Vec2 Vec2
+
+num : Float32 -> String
+num x = String.fromFloat (Float32.toFloat x)
+
+v2 : &Vec2 -> String
+v2 v = String.join &[num v.x, num v.y] &","
+
+v3 : &Vec3 -> String
+v3 v = String.join &[num v.x, num v.y, num v.z] &","
+
+v4 : &Vec4 -> String
+v4 v = String.join &[num v.x, num v.y, num v.z, num v.w] &","
+
+showPos : &Pos -> String
+showPos p = String.concat &[v2 &p.at, "/", copy p.label]
+
+showBody : &Body -> String
+showBody b = String.concat &[v3 &b.pos, "/", v3 &b.vel, "/", v4 &b.tint, "/", copy b.name, String.fromInt b.hp]
+
+right : Pos -> Pos
+right p = { p | at.x = p.at.x + 1.0f32 }
+
+swapXY : Vec2 -> Vec2
+swapXY v = { v | x = v.y, y = v.x }
+
+fall : Body -> Float32 -> Body
+fall b dt = { b | vel.y = b.vel.y - 10.0f32 * dt, pos.y = b.pos.y + b.vel.y * dt }
+
+every : Body -> Body
+every b = { b | tint.w = b.tint.x, name = String.append b.name "!", tint.x = b.tint.y, hp = b.hp + 1, tint.y = b.tint.z, tint.z = b.tint.w }
+
+deep : World -> World
+deep w = { w | hero.pos.z = w.spot.at.x, spot.at.y = w.hero.pos.z, spot.label = String.append w.spot.label w.hero.name, hero.name = "gone", turn = w.turn * 2 }
+
+-- The lambda needs only `vel`, not the whole record.
+tagged : Body -> Array Int -> String
+tagged b ns =
+  let b = { b | name = String.join &(Array.map &ns (\n -> String.concat &[num b.vel.x, String.fromInt (copy n)])) &b.name, vel.x = b.vel.x + b.pos.x }
+  in showBody &b
+
+mixed : Shape -> Shape
+mixed s = case s of
+  Dot v -> Line ({ v | x = 0.0f32 }) ({ v | y = 0.0f32 })
+  Line a b -> Dot ({ a + b | y = a.y })
+
+main : String
+main =
+  let p = right (Pos { at = Vec2.new 1.0f32 2.0f32, label = "p" })
+      b = Body { pos = Vec3.new 1.0f32 2.0f32 3.0f32, vel = Vec3.new 4.0f32 5.0f32 6.0f32, tint = Vec4.new 0.25f32 0.5f32 0.75f32 1.5f32, name = "b", hp = 7 }
+      b = every (fall b 0.5f32)
+      bs = showBody &b
+      b2 = copy b
+      w = deep (World { hero = b, spot = p, turn = 4 })
+      u = { swapXY (Vec2.new 8.0f32 9.0f32) | x = 3.5f32 }
+      m = case mixed (Dot (Vec2.new 6.0f32 7.0f32)) of
+        Line a c -> String.join &[v2 &a, v2 &c] &"/"
+        Dot a -> v2 &a
+      k = case mixed (Line (Vec2.new 6.0f32 7.0f32) (Vec2.new 1.0f32 1.0f32)) of
+        Line a c -> String.join &[v2 &a, v2 &c] &"/"
+        Dot a -> v2 &a
+  in String.concat &[bs, " ", showBody &w.hero, " ", showPos &w.spot, " ", v2 &u, " ", m, " ", k, " ", tagged b2 [1, 2]]
+"#
+
+def vecUpdatesExpected : String :=
+  "1.0,4.5,3.0/4.0,0.0,6.0/0.5,0.75,1.5,0.25/b!8 1.0,4.5,2.0/4.0,0.0,6.0/0.5,0.75,1.5,0.25/gone8 2.0,3.0/pb! 3.5,8.0 0.0,7.0/6.0,0.0 7.0,7.0 1.0,4.5,3.0/5.0,0.0,6.0/0.5,0.75,1.5,0.25/4.01b!4.028"
+
+/-- Vector updates that must be refused: `(what, expected message, type of p, update)`. -/
+def vecUpdateRejected : List (String × String × String × String) :=
+  [ ("no such component", "`Vec2` has no field `z`", "Pos", "{ p | at.z = 1.0f32 }")
+  , ("wrong number type", "expected `Float32`, got `Float`", "Pos", "{ p | at.x = 1.0 }")
+  , ("a component and its vector", "overlapping record update path `at`", "Pos", "{ p | at.x = 1.0f32, at = Vec2.new 0.0f32 0.0f32 }")
+  , ("a component twice", "duplicate field update path `y`", "Vec2", "{ p | x = 0.0f32, y = 1.0f32, y = 2.0f32 }")
+  , ("part of a component", "cannot access field `.y` on non-record type `Float32`", "Pos", "{ p | at.x.y = 1.0f32 }")
+  , ("a borrowed vector", "cannot update a borrowed record", "&Vec2", "{ p | x = 1.0f32 }")
+  , ("a vector behind a borrow", "cannot update field `x` through a read-only borrow", "Ref 'a", "{ p | far.x = 1.0f32 }")
+  , ("the record is used afterwards", "cannot borrow moved value `p`", "Pos", "let q = { p | at.x = 1.0f32 } in { q | at.y = p.at.y }") ]
+
+def vecUpdateRejectedProgram (ty update : String) : String :=
+  "core module Vecs exposing (f)\n\nrecord Pos = { at : Vec2, label : String }\n\nrecord Ref 'a = { far : &'a Vec2, n : Int }\n\n" ++
+  s!"f : {ty} -> {if ty.startsWith "&" then "Vec2" else ty}\nf p = {update}\n"
+
+/-- What proofs see of a component update: a new vector that keeps the other components. -/
+def vecUpdateExported : String :=
+  "core module Vecs exposing (setY)\n\nrecord Pos = { at : Vec3, n : Int }\n\nsetY : Pos -> Float32 -> Pos\nsetY p v = { p | at.y = v }\n"
+
+def vecUpdateTheory : String :=
+  "(match p with Pos _rf0 _rf1 => (Pos (((Vec3.new (Vec3.x _rf0)) v) (Vec3.z _rf0)) _rf1))"
 
 end Xylem.Tests

@@ -744,6 +744,12 @@ private def applyRecordUpdateStepsHol (tm : TModule) (acc : HolTerm) (accTy : Ho
   match steps with
   | [] => .ok vH
   | step :: rest => do
+    if let some dim := vecDim? step.recName then
+      let compTy <- inferTyToHol 64 tm.subst step.fieldTy
+      let comps := (["x", "y", "z", "w"].take dim).map fun c =>
+        if c == step.fieldName then vH else .app (.const s!"Vec{dim}.{c}" (.arrow accTy compTy)) acc
+      let newTy := (List.range dim).foldl (fun t _ => HolTy.arrow compTy t) accTy
+      return HolTerm.mkAppChain (.const s!"Vec{dim}.new" newTy) comps
     let (rinfo, instFields) <- instantiateRecordFieldsHol tm step.recName step.recArgs
     let (binders, nextUsed) := allocFreshFieldBinders instFields used
     match binders[step.fieldIdx]? with

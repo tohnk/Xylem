@@ -115,7 +115,11 @@ private def takeApart (fuel : Nat) (tenv : TypeEnv) (sp : Span) (path : List Str
         match deeper with
         | [] => some old
         | [([], v)] => some (old.1, TExpr.localVar v fty sp, old.2.2)
-        | (next :: _, _) :: _ => takeApart fuel' tenv sp here next.recName next.recArgs fty deeper
+        | (next :: _, _) :: _ =>
+          if (vecDim? next.recName).isSome then
+            let new := deeper.map fun (steps, v) => (steps, TExpr.localVar v .float32 sp)
+            some (old.1, .recordUpdate old.2.1 next.recName [] new fty sp, old.2.2)
+          else takeApart fuel' tenv sp here next.recName next.recArgs fty deeper
         | _ => none
       some ((f, i, pat), (f, value), bound)
     some (.record recName recArgs (parts.map (·.1)) [] ty sp, .recordLit recName recArgs (parts.map (·.2.1)) ty sp,

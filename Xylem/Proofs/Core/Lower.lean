@@ -20,6 +20,8 @@ CompCert-Style Extrinsic Lean 4 Lowering Soundness & Semantic Preservation Proof
 - **Direct Surface-to-Core Operational Simulation (`lowerExpr_*`, `lowerSingleRecordUpdate_leaf_preserves_eval`, `lowerBuiltinCall_*`):**
   literals (Stage 1–2), locals, short-circuit `&&`/`||`, in-place leaf record updates (including
   old-field heap drops), and Stage 2–7 builtins preserve exact operational semantics under `Eval`.
+- **Vector Component Updates (`lowerSingleRecordUpdate_vec_preserves_eval`):**
+  replacing one component of a `Vec2`/`Vec3`/`Vec4` keeps the others and never traps.
 - **Total Structural Mangler Injectivity (`mangleTy_injective`, `mangleInst_injective_args`, `mangleInst_injective_full`):**
   proves that `mangleTy` is globally injective across ALL 41 `Ty` constructors at arbitrary depth
   (zero fuel truncation) via an explicit prefix parser roundtrip, and that `mangleInst` is
@@ -561,6 +563,7 @@ theorem lowerExpr_or_shortcircuit_true (fuel : Nat) (pctx : ProgramCtx) (fnSubst
 theorem lowerSingleRecordUpdate_leaf_preserves_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     (tyMap : List (Nat × Ty)) (baseAtom valAtom : Atom) (step : ResolvedFieldStep) (sp : Span)
     (st st0 : MonoState) (monoName : String) (mrec : MonoRecord)
+    (hRec : vecDim? step.recName = none)
     (hRes : resolveConcreteTy 64 pctx fnSubst tyMap sp (.con step.recName [] step.recArgs) st = .ok (.record monoName, st0))
     (hFind : findMonoRecord st0 monoName = some mrec)
     (prog : CoreProgram) (venv : ValEnv) (vals : List Val) (oldVal newVal : Val)
@@ -574,7 +577,7 @@ theorem lowerSingleRecordUpdate_leaf_preserves_eval (fuel : Nat) (pctx : Program
       lowerSingleRecordUpdate (fuel + 1) pctx fnSubst tyMap baseAtom [step] valAtom sp st = .ok (ce, st') ∧
       evalExpr b prog venv ce = .ok (.record monoName (vals.set step.fieldIdx newVal)) := by
   unfold lowerSingleRecordUpdate
-  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, hRes, hFind]
+  simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, hRec, hRes, hFind]
   have hNotGe : ¬(step.fieldIdx ≥ vals.length) := Nat.not_le.mpr hLt
   have hHelper : ∀ (ft : Ty),
       ∃ ce st' b,
@@ -1780,5 +1783,156 @@ theorem lowerBuiltinCall_arraySwap_oob_trap (pctx : ProgramCtx) (arr ai aj : Ato
     · simp only [decide_eq_true h, Bool.or_true, Bool.true_or]
     · simp only [decide_eq_true h, Bool.or_true]
   simp only [evalExpr, harr, hi, hj, hCond, ↓reduceIte]
+
+/-! ### Vector component updates -/
+
+private theorem freshVec_injective {a b : Nat} (h : s!"_vc_{a}" = s!"_vc_{b}") : a = b := by
+  have hNum : (toString a).toList = (toString b).toList := by
+    have hList := congrArg String.toList h
+    simpa [String.toList_append, toString] using hList
+  have ha := parseMangleNat_toString a '_' [] rfl
+  rw [hNum, parseMangleNat_toString b '_' [] rfl] at ha
+  exact (Prod.mk.inj ha).1.symm
+
+/-- `a` uses none of the temporaries that `lowerVecUpdate` will allocate from `n` on. -/
+def NoFreshVec (n : Nat) (a : Atom) : Prop :=
+  AtomVars (fun s => ∀ m, n ≤ m → s ≠ s!"_vc_{m}") a
+
+private theorem NoFreshVec.succ {n : Nat} {a : Atom} (h : NoFreshVec n a) : NoFreshVec (n + 1) a := by
+  cases a <;> first | trivial | exact fun m hm => h m (Nat.le_of_succ_le hm)
+
+private theorem NoFreshVec.evalAtom_cons {n : Nat} {a : Atom} (h : NoFreshVec n a) (v : Val) (env : ValEnv) :
+    evalAtom ((s!"_vc_{n}", v) :: env) a = evalAtom env a := by
+  cases a <;> try rfl
+  rename_i name ty
+  have hNe : (s!"_vc_{n}" == name) = false := beq_false_of_ne (Ne.symm (h n (Nat.le_refl n)))
+  simp only [evalAtom, lookupVal, hNe]
+  rfl
+
+private theorem evalAtoms_snoc (env : ValEnv) (a : Atom) (v : Val) (ha : evalAtom env a = .ok v) :
+    ∀ (as : List Atom) (acc vals : List Val), evalAtoms env as acc = .ok vals →
+      evalAtoms env (as ++ [a]) acc = .ok (vals ++ [v]) := by
+  intro as
+  induction as with
+  | nil => intro acc vals h; simp only [evalAtoms, Except.ok.injEq] at h; simp [evalAtoms, ha, ← h]
+  | cons b rest ih =>
+    intro acc vals h
+    simp only [List.cons_append, evalAtoms] at h ⊢
+    cases hb : evalAtom env b <;> simp only [hb] at h ⊢ <;> first | exact ih _ _ h | cases h
+
+private theorem evalAtoms_cons_fresh {n : Nat} (v : Val) (env : ValEnv) :
+    ∀ (as : List Atom) (acc : List Val), (∀ a ∈ as, NoFreshVec n a) →
+      evalAtoms ((s!"_vc_{n}", v) :: env) as acc = evalAtoms env as acc := by
+  intro as
+  induction as with
+  | nil => intro acc _; rfl
+  | cons b rest ih =>
+    intro acc h
+    simp only [evalAtoms, (h b (by simp)).evalAtom_cons v env]
+    cases evalAtom env b <;> first | rfl | exact ih _ (fun a ha => h a (by simp [ha]))
+
+/-- `lowerVecUpdate` builds the vector from `new` at `idx` and the old components everywhere else. -/
+theorem lowerVecUpdate_eval (prog : CoreProgram) (dim idx : Nat) (vec val : Atom) (v new : Val) (comp : Nat → Val) :
+    ∀ (todo : List Nat) (done : List Atom) (st : MonoState) (env : ValEnv) (vals : List Val),
+      (∀ i ∈ todo, evalUnary (.vecProj dim i) v .float32 = .ok (comp i)) →
+      evalAtom env vec = .ok v → evalAtom env val = .ok new →
+      NoFreshVec st.nextTemp vec → NoFreshVec st.nextTemp val → (∀ a ∈ done, NoFreshVec st.nextTemp a) →
+      evalAtoms env done.reverse [] = .ok vals →
+      ∃ b step, evalExpr (b + 1) prog env (lowerVecUpdate dim idx vec val todo done st).1 =
+        evalPrimCall prog step (.vecNew dim) (vals ++ todo.map fun i => if i == idx then new else comp i) vec.ty := by
+  intro todo
+  induction todo with
+  | nil =>
+    intro done st env vals _ _ _ _ _ _ hDone
+    exact ⟨0, evalExpr 0 prog, by simp [lowerVecUpdate, evalExpr, hDone]⟩
+  | cons i rest ih =>
+    intro done st env vals hProj hVec hVal hfVec hfVal hfDone hDone
+    have hProj' : ∀ j ∈ rest, evalUnary (.vecProj dim j) v .float32 = .ok (comp j) := fun j hj => hProj j (by simp [hj])
+    unfold lowerVecUpdate
+    cases hi : i == idx with
+    | true =>
+      simp only [↓reduceIte, List.map_cons, hi]
+      obtain ⟨b, step, h⟩ := ih (val :: done) st env (vals ++ [new]) hProj' hVec hVal hfVec hfVal
+        (List.forall_mem_cons.mpr ⟨hfVal, hfDone⟩)
+        (by rw [List.reverse_cons]; exact evalAtoms_snoc env val new hVal _ _ _ hDone)
+      exact ⟨b, step, by rw [h]; simp⟩
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte, List.map_cons, hi, freshName]
+      let name := s!"_vc_{st.nextTemp}"
+      have hNew : NoFreshVec (st.nextTemp + 1) (.var name .float32) := by
+        intro m hm hEq
+        have := freshVec_injective hEq
+        omega
+      have hLook : evalAtom ((name, comp i) :: env) (.var name .float32) = .ok (comp i) := by
+        simp [evalAtom, lookupVal]
+      obtain ⟨b, step, h⟩ := ih (.var name .float32 :: done) { st with nextTemp := st.nextTemp + 1 }
+        ((name, comp i) :: env) (vals ++ [comp i]) hProj'
+        (by rw [hfVec.evalAtom_cons]; exact hVec) (by rw [hfVal.evalAtom_cons]; exact hVal) hfVec.succ hfVal.succ
+        (List.forall_mem_cons.mpr ⟨hNew, fun a ha => (hfDone a ha).succ⟩)
+        (by
+          rw [List.reverse_cons]
+          refine evalAtoms_snoc _ _ _ hLook _ _ _ ?_
+          rw [evalAtoms_cons_fresh _ _ _ _ (fun a ha => hfDone a (List.mem_reverse.mp ha))]
+          exact hDone)
+      have hName : toString "_vc" ++ toString "_" ++ toString st.nextTemp = name := by simp [name]; rfl
+      have hRhs : evalExpr (b + 1) prog env (.unary (.vecProj dim i) vec .float32) = .ok (comp i) := by
+        simp [evalExpr, hVec, hProj i (by simp)]
+      refine ⟨b + 1, step, ?_⟩
+      rw [evalExpr, hRhs]
+      dsimp only
+      rw [hName, h, List.append_assoc]
+      rfl
+
+/-- The vector with these components. -/
+def vecOf : List Float32 → Option Val
+  | [x, y] => some (.vec2 x y)
+  | [x, y, z] => some (.vec3 x y z)
+  | [x, y, z, w] => some (.vec4 x y z w)
+  | _ => none
+
+/-- **Vector Component Update Semantic Preservation (`lowerSingleRecordUpdate_vec_preserves_eval`):**
+    Lowering `{ v | x = new }` evaluates to the vector with that component replaced and every other
+    component unchanged. It cannot trap: all components of a vector are finite, and so is `new`. -/
+theorem lowerSingleRecordUpdate_vec_preserves_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
+    (tyMap : List (Nat × Ty)) (vec val : Atom) (step : ResolvedFieldStep) (sp : Span) (st : MonoState)
+    (prog : CoreProgram) (venv : ValEnv) (comps : List Float32) (v : Val) (new : Float32)
+    (hDim : vecDim? step.recName = some comps.length) (hIdx : step.fieldIdx < comps.length)
+    (hOf : vecOf comps = some v) (hVec : evalAtom venv vec = .ok v) (hVal : evalAtom venv val = .ok (.float32 new))
+    (hFin : ∀ c ∈ new :: comps, c.isNaN = false ∧ c.isInf = false)
+    (hFreshVec : NoFreshVec st.nextTemp vec) (hFreshVal : NoFreshVec st.nextTemp val) :
+    ∃ ce st' b v',
+      lowerSingleRecordUpdate (fuel + 1) pctx fnSubst tyMap vec [step] val sp st = .ok (ce, st') ∧
+      evalExpr b prog venv ce = .ok v' ∧ vecOf (comps.set step.fieldIdx new) = some v' := by
+  have hProj : ∀ i ∈ List.range comps.length,
+      evalUnary (.vecProj comps.length i) v .float32 = .ok (.float32 (comps.getD i 0)) := by
+    intro i hi
+    have hi := List.mem_range.mp hi
+    unfold vecOf at hOf
+    split at hOf <;> cases hOf <;> simp only [List.length_cons, List.length_nil] at hi ⊢
+    · match i, hi with | 0, _ | 1, _ => rfl
+    · match i, hi with | 0, _ | 1, _ | 2, _ => rfl
+    · match i, hi with | 0, _ | 1, _ | 2, _ | 3, _ => rfl
+  obtain ⟨b, evalStep, h⟩ := lowerVecUpdate_eval prog comps.length step.fieldIdx vec val v (.float32 new)
+    (fun i => .float32 (comps.getD i 0)) (List.range comps.length) [] st venv [] hProj hVec hVal hFreshVec hFreshVal
+    (by simp) rfl
+  have hLower : lowerSingleRecordUpdate (fuel + 1) pctx fnSubst tyMap vec [step] val sp st =
+      .ok (lowerVecUpdate comps.length step.fieldIdx vec val (List.range comps.length) [] st) := by
+    unfold lowerSingleRecordUpdate
+    simp only [hDim]
+    rfl
+  suffices hRes : ∃ v', evalPrimCall prog evalStep (.vecNew comps.length)
+      ((List.range comps.length).map fun i => if i == step.fieldIdx then .float32 new else .float32 (comps.getD i 0)) vec.ty = .ok v' ∧
+      vecOf (comps.set step.fieldIdx new) = some v' by
+    obtain ⟨v', hEval, hOf'⟩ := hRes
+    exact ⟨_, _, b + 1, v', hLower, by rw [h]; simpa using hEval, hOf'⟩
+  generalize step.fieldIdx = idx at hIdx ⊢
+  unfold vecOf at hOf
+  split at hOf <;> cases hOf <;> simp only [List.length_cons, List.length_nil] at hIdx ⊢
+  · match idx, hIdx with
+    | 0, _ | 1, _ => simp_all [List.range, List.range.loop, evalPrimCall, checkFiniteVec2, vecOf]
+  · match idx, hIdx with
+    | 0, _ | 1, _ | 2, _ => simp_all [List.range, List.range.loop, evalPrimCall, checkFiniteVec3, vecOf]
+  · match idx, hIdx with
+    | 0, _ | 1, _ | 2, _ | 3, _ => simp_all [List.range, List.range.loop, evalPrimCall, checkFiniteVec4, vecOf]
 
 end Xylem.Core

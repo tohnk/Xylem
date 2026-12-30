@@ -1530,6 +1530,7 @@ private def applyRecordUpdatesRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
   match fuel with
   | 0 => throw { file := ctx.file, span := sp, message := "region-flow nested record update exceeded maximum depth" }
   | fuel' + 1 =>
+    if (vecDim? curRecName).isSome then return .scalar
     let newRTy <- freshRTy 256 ctx sp curTy
     match curRTy, newRTy with
     | .con rn1 lts1 args1 caps1, .con rn2 lts2 args2 caps2 =>
@@ -1561,6 +1562,9 @@ private def applyRecordUpdatesRTy (fuel : Nat) (ctx : OwnCtx) (sp : Span)
             let subRecName <-
               match applySubst ctx.subst subTy with
               | .con srn _ _ => pure srn
+              | .vec2 => pure "$Vec2"
+              | .vec3 => pure "$Vec3"
+              | .vec4 => pure "$Vec4"
               | _ => throw { file := ctx.file, span := sp, message := s!"internal region-flow nested record update expected record field `{fname}`" }
             let subUpds := matching.filterMap (fun (steps, v) =>
               match steps with | _ :: rest => if rest.isEmpty then none else some (rest, v) | [] => none)

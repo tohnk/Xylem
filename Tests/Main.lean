@@ -11151,7 +11151,8 @@ def testOwnershipSuite (tc : Toolchain) : IO Unit := do
     | .error e => throw <| IO.userError s!"FAIL [lambda ownership: {what}, with the suggested fix]: {e.message}"
   runNativeCase tc "ownership_generic_copies" [("Run1.xy", Xylem.Tests.ownershipNative)] [] "ada!|a|fallback|10|deep\nada!\n"
 
-/-- `{ e | name = f e.name }` moves the old field into the new value. -/
+/-- `{ e | name = f e.name }` moves the old field into the new value, and `{ p | at.x = v }` replaces one
+    component of a vector. -/
 def testRecordUpdateSuite (tc : Toolchain) : IO Unit := do
   runDifferentialCase tc "field_updates" Xylem.Tests.fieldUpdates (.ok (.string Xylem.Tests.fieldUpdatesExpected))
   for (name, src, expected) in Xylem.Tests.fieldUpdateMore do
@@ -11167,6 +11168,12 @@ def testRecordUpdateSuite (tc : Toolchain) : IO Unit := do
   match verify "e.name" with
   | .ok _ => throw <| IO.userError "FAIL [field update theorem]: verified a false statement"
   | .error _ => pure ()
+  runDifferentialCase tc "vector_updates" Xylem.Tests.vecUpdates (.ok (.string Xylem.Tests.vecUpdatesExpected))
+  for (what, needle, ty, update) in Xylem.Tests.vecUpdateRejected do
+    assertRejectModules s!"vector update: {what}" [("Vecs.xy", Xylem.Tests.vecUpdateRejectedProgram ty update)] needle
+  match exportModulesToHol [("Vecs.xy", Xylem.Tests.vecUpdateExported)] with
+  | .ok theory => expect "vector update: exported theory" (containsSubstr theory.render Xylem.Tests.vecUpdateTheory)
+  | .error e => throw <| IO.userError s!"FAIL [vector update: exported theory]: {e.message}"
 
 /-- Looping over a `SlotMap` or `CompactSlotMap` without consuming it. -/
 def testSlotMapLoopsSuite (tc : Toolchain) : IO Unit := do

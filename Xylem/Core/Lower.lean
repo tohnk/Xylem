@@ -2867,6 +2867,20 @@ private def testPatList (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
             return (.letVal tagV .int (.ctorTag scrut monoName)
               (.caseInt (.var tagV .int) [(Int.ofNat ctorInfo.tag, argsMatched)] onFail resTy), st2)
 
+/-- `vec` with component `idx` replaced by `val`. A vector is a plain value, so this builds a new one from
+    `val` and the other components. `todo` holds the components still to be read, `done` the ones that
+    are ready, last first. -/
+def lowerVecUpdate (dim idx : Nat) (vec val : Atom) (todo : List Nat) (done : List Atom) (st : MonoState) :
+    CoreExpr × MonoState :=
+  match todo with
+  | [] => (.primCall (.vecNew dim) done.reverse vec.ty, st)
+  | i :: rest =>
+    if i == idx then lowerVecUpdate dim idx vec val rest (val :: done) st
+    else
+      let (c, s1) := freshName "_vc" st
+      let (body, s2) := lowerVecUpdate dim idx vec val rest (.var c .float32 :: done) s1
+      (.letVal c .float32 (.unary (.vecProj dim i) vec .float32) body, s2)
+
 mutual
   /-- Monomorphize a top-level function `fnName` at concrete `concreteArgs`, rejecting polymorphic recursion. -/
   def specializeFn (fuel : Nat) (pctx : ProgramCtx) (fnName : String)
@@ -2948,6 +2962,8 @@ mutual
       match steps with
       | [] => return (.atom valAtom, st)
       | step :: rest =>
+        if let some dim := vecDim? step.recName then
+          return lowerVecUpdate dim step.fieldIdx baseAtom valAtom (List.range dim) [] st
         let (recTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp (.con step.recName [] step.recArgs) st
         let monoName := match recTy with | .record n => n | _ => ""
         let mrec <-
@@ -2969,7 +2985,17 @@ mutual
               s2)
           else
             return (.recordSetInPlace baseAtom monoName step.fieldIdx valAtom recTy, st0)
-        | _ =>
+        | next :: _ =>
+          if (vecDim? next.recName).isSome then
+            let (oldVec, s1) := freshName "_vec" st0
+            let (newVec, s2) := freshName "_upd" s1
+            let (updExpr, s3) <-
+              lowerSingleRecordUpdate fuel' pctx fnSubst tyMap (.var oldVec fieldTy) rest valAtom sp s2
+            return (
+              .letVal oldVec fieldTy (.recordProj baseAtom monoName step.fieldIdx fieldTy)
+                (.letVal newVec fieldTy updExpr
+                  (.recordSetInPlace baseAtom monoName step.fieldIdx (.var newVec fieldTy) recTy)),
+              s3)
           -- Intermediate nested record step: take ownership of sub-record (recording parent slot consumed!),
           -- mutate sub-record in place, then write updated pointer back into parent slot (`C2-S1-6`).
           let subRefTy := Ty.borrow fieldTy

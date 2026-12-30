@@ -1,6 +1,6 @@
 proof Core.Rules
 
-discharge_all by simp [clampScore]
+discharge_all by simp [clampScore, Std.Int.clamp]
 
 theorem turnDir_blocks_left_right : turnDir DirLeft DirRight = DirLeft by simp [turnDir, isOpposite]
 
@@ -11,6 +11,7 @@ proof
   fix s : Int
   unfold stepScore
   unfold clampScore
+  unfold Std.Int.clamp
   by arith
 qed
 
@@ -20,6 +21,7 @@ proof
   fix b : Int
   unfold maxScore
   unfold clampScore
+  unfold Std.Int.clamp
   by arith
 qed
 

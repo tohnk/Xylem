@@ -4,6 +4,8 @@ format module Format.Graph exposing
   , runAstAndGraphPipeline
   )
 
+import Std.Arena exposing (Arena)
+import Std.GcArena exposing (GcId)
 import Core.Ast exposing (Expr(..))
 import Core.Eval
 import Std.HashSet

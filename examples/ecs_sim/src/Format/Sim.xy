@@ -8,7 +8,9 @@ format module Format.Sim exposing
   , summarizeFrame
   )
 
-import Std.Array
+import Std.SlotMap
+import Std.SecondaryMap
+import Std.Par
 import Core.Rules
 
 record Body =

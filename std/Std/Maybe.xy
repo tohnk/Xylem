@@ -23,50 +23,50 @@ isNothing m =
     Just _ -> False
     Nothing -> True
 
-map : (linear a -> linear b) -> Maybe (linear a) -> Maybe (linear b)
-map f m =
+map : Maybe (linear a) -> (linear a -> linear b) -> Maybe (linear b)
+map m f =
   case m of
     Just v -> Just (f v)
     Nothing -> Nothing
 
-andThen : (linear a -> Maybe (linear b)) -> Maybe (linear a) -> Maybe (linear b)
-andThen f m =
+andThen : Maybe (linear a) -> (linear a -> Maybe (linear b)) -> Maybe (linear b)
+andThen m f =
   case m of
     Just v -> f v
     Nothing -> Nothing
 
-unwrapOr : a -> Maybe a -> a
-unwrapOr fallback m =
+unwrapOr : Maybe a -> a -> a
+unwrapOr m fallback =
   case m of
     Just v -> v
     Nothing -> fallback
 
-unwrapOrElse : (Unit -> linear a) -> Maybe (linear a) -> linear a
-unwrapOrElse f m =
+unwrapOrElse : Maybe (linear a) -> (Unit -> linear a) -> linear a
+unwrapOrElse m f =
   case m of
     Just v -> v
     Nothing -> f ()
 
-orElse : (Unit -> Maybe (linear a)) -> Maybe (linear a) -> Maybe (linear a)
-orElse f m =
+orElse : Maybe (linear a) -> (Unit -> Maybe (linear a)) -> Maybe (linear a)
+orElse m f =
   case m of
     Just v -> Just v
     Nothing -> f ()
 
-okOr : e -> Maybe (linear a) -> Result e (linear a)
-okOr err m =
+okOr : Maybe (linear a) -> e -> Result e (linear a)
+okOr m err =
   case m of
     Just v -> Ok v
     Nothing -> Err err
 
-okOrElse : (Unit -> linear e) -> Maybe (linear a) -> Result (linear e) (linear a)
-okOrElse f m =
+okOrElse : Maybe (linear a) -> (Unit -> linear e) -> Result (linear e) (linear a)
+okOrElse m f =
   case m of
     Just v -> Ok v
     Nothing -> Err (f ())
 
-filter : (&a -> Bool) -> Maybe a -> Maybe a
-filter pred m =
+filter : Maybe a -> (&a -> Bool) -> Maybe a
+filter m pred =
   case m of
     Just v ->
       case pred &v of

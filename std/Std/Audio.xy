@@ -79,17 +79,17 @@ synthSineLoop sr freq gain i rem acc decreases rem =
   case rem <= 0 of
     True -> acc
     False ->
-      let t = Float32.div (Float32.fromInt i) (Float32.fromInt sr)
-          phase = Float32.mul (Math.tau ()) (Float32.mul freq t)
-          s = Float32.mul (Float32.sin phase) gain
+      let t = Float32.fromInt i / Float32.fromInt sr
+          phase = Math.tau () * (freq * t)
+          s = Float32.sin phase * gain
       in synthSineLoop sr freq gain (i + 1) (rem - 1) (Array.push acc s)
 
 synthSine : Int -> Float32 -> Float32 -> Float32 -> Wave
 synthSine sampleRate freqHz durationSec gain =
-  case sampleRate <= 0 || Float32.le durationSec 0.0f32 of
+  case sampleRate <= 0 || durationSec <= 0.0f32 of
     True -> Wave { sampleRate = 44100, channels = 1, samples = [] }
     False ->
-      let count = case Float32.toInt (Float32.round (Float32.mul (Float32.fromInt sampleRate) durationSec)) of
+      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec)) of
             Just n ->
               case n < 0 of
                 True -> 0
@@ -106,19 +106,19 @@ synthSquareLoop sr freq gain i rem acc decreases rem =
   case rem <= 0 of
     True -> acc
     False ->
-      let t = Float32.div (Float32.fromInt i) (Float32.fromInt sr)
-          phase = Float32.mul (Math.tau ()) (Float32.mul freq t)
-          s = case Float32.ge (Float32.sin phase) 0.0f32 of
+      let t = Float32.fromInt i / Float32.fromInt sr
+          phase = Math.tau () * (freq * t)
+          s = case Float32.sin phase >= 0.0f32 of
             True -> gain
-            False -> Float32.neg gain
+            False -> -gain
       in synthSquareLoop sr freq gain (i + 1) (rem - 1) (Array.push acc s)
 
 synthSquare : Int -> Float32 -> Float32 -> Float32 -> Wave
 synthSquare sampleRate freqHz durationSec gain =
-  case sampleRate <= 0 || Float32.le durationSec 0.0f32 of
+  case sampleRate <= 0 || durationSec <= 0.0f32 of
     True -> Wave { sampleRate = 44100, channels = 1, samples = [] }
     False ->
-      let count = case Float32.toInt (Float32.round (Float32.mul (Float32.fromInt sampleRate) durationSec)) of
+      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec)) of
             Just n ->
               case n < 0 of
                 True -> 0
@@ -136,21 +136,21 @@ synthBeepLoop sr freq gain total i rem acc decreases rem =
   case rem <= 0 of
     True -> acc
     False ->
-      let u = Float32.div (Float32.fromInt i) (Float32.fromInt total)
-          env = case Float32.lt u 0.1f32 of
-            True -> Float32.div u 0.1f32
-            False -> Float32.div (Float32.sub 1.0f32 u) 0.9f32
-          t = Float32.div (Float32.fromInt i) (Float32.fromInt sr)
-          phase = Float32.mul (Math.tau ()) (Float32.mul freq t)
-          s = Float32.mul (Float32.sin phase) (Float32.mul gain env)
+      let u = Float32.fromInt i / Float32.fromInt total
+          env = case u < 0.1f32 of
+            True -> u / 0.1f32
+            False -> (1.0f32 - u) / 0.9f32
+          t = Float32.fromInt i / Float32.fromInt sr
+          phase = Math.tau () * (freq * t)
+          s = Float32.sin phase * (gain * env)
       in synthBeepLoop sr freq gain total (i + 1) (rem - 1) (Array.push acc s)
 
 synthBeepEnvelope : Int -> Float32 -> Float32 -> Float32 -> Wave
 synthBeepEnvelope sampleRate freqHz durationSec gain =
-  case sampleRate <= 0 || Float32.le durationSec 0.0f32 of
+  case sampleRate <= 0 || durationSec <= 0.0f32 of
     True -> Wave { sampleRate = 44100, channels = 1, samples = [] }
     False ->
-      let count = case Float32.toInt (Float32.round (Float32.mul (Float32.fromInt sampleRate) durationSec)) of
+      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec)) of
             Just n ->
               case n < 1 of
                 True -> 0
@@ -176,8 +176,8 @@ mixLoop dst voice offset gain i rem decreases rem =
         True -> mixLoop dst voice offset gain (i + 1) (rem - 1)
         False ->
           let cur = copy (Array.get &dst dstIdx)
-              add = Float32.mul (copy (Array.get voice i)) gain
-              sum = Math.clampF32 (Float32.add cur add) (-1.0f32) 1.0f32
+              add = copy (Array.get voice i) * gain
+              sum = Math.clampF32 (cur + add) (-1.0f32) 1.0f32
               dst = Array.set dst dstIdx sum
           in mixLoop dst voice offset gain (i + 1) (rem - 1)
 
@@ -193,7 +193,7 @@ encodePcm16Loop samples i rem out decreases rem =
     True -> out
     False ->
       let s = Math.clampF32 (copy (Array.get samples i)) (-1.0f32) 1.0f32
-          scaled = Float32.round (Float32.mul s 32767.0f32)
+          scaled = Float32.round (s * 32767.0f32)
           pcm = case Float32.toInt scaled of
             Just n ->
               case
@@ -238,7 +238,7 @@ decodePcm16Loop bs off rem acc decreases rem =
     True -> acc
     False ->
       let pcm = readLe16S bs off
-          f = Math.clampF32 (Float32.div (Float32.fromInt pcm) 32767.0f32) (-1.0f32) 1.0f32
+          f = Math.clampF32 (Float32.fromInt pcm / 32767.0f32) (-1.0f32) 1.0f32
       in decodePcm16Loop bs (off + 2) (rem - 1) (Array.push acc f)
 
 scanWavChunks :
@@ -313,7 +313,7 @@ test_audio_wav_and_mixer () =
                 && Array.length &decoded.samples == 80
               s0 = copy (Array.get &mixed.samples 10)
               d0 = copy (Array.get &decoded.samples 10)
-              okErr = Float32.lt (Float32.abs (Float32.sub s0 d0)) 0.001f32
+              okErr = Float32.abs (s0 - d0) < 0.001f32
               -- Discriminating fuzz regressions:
               -- 1. Out-of-range sampleRate (7,121,988 Hz, caught by libFuzzer) must be rejected by decodeWav
               badSrWav = Array.set wavBytes 26 108u8

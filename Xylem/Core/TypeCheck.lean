@@ -1,4 +1,5 @@
 import Xylem.Core.Ast
+import Xylem.Core.BuiltinModules
 import Xylem.Core.Int64
 import Xylem.Core.Maranget
 import Xylem.Core.ModuleGraph
@@ -392,21 +393,21 @@ inductive BuiltinOp where
   | int32FromInt | int32ToInt | int32WrapFromInt | int32FromUInt32 | int32Quot | int32Rem | int32Compare
   | uint32FromInt | uint32ToInt | uint32WrapFromInt | uint32FromInt32 | uint32Compare
   | uint64FromInt | uint64ToInt | uint64WrapFromInt | uint64WrapToInt | uint64Compare
-  | floatAdd | floatSub | floatMul | floatDiv | floatNeg | floatAbs | floatSqrt
-  | floatLt | floatLe | floatGt | floatGe | floatCompare | floatFromInt | floatToFloat32 | floatToInt | floatToBits | floatFromBits
-  | float32Add | float32Sub | float32Mul | float32Div | float32Neg | float32Abs | float32Sqrt
-  | float32Lt | float32Le | float32Gt | float32Ge | float32Compare | float32FromInt | float32FromFloat | float32ToFloat | float32ToInt | float32ToBits | float32FromBits
+  | floatAbs | floatSqrt
+  | floatCompare | floatFromInt | floatToFloat32 | floatToInt | floatToBits | floatFromBits
+  | float32Abs | float32Sqrt
+  | float32Compare | float32FromInt | float32FromFloat | float32ToFloat | float32ToInt | float32ToBits | float32FromBits
   | floatMathUn (isF32 : Bool) (op : FloatMathUnOp)
   | floatMathBin (isF32 : Bool) (op : FloatMathBinOp)
   | vecNew (dim : Nat) | vecScale (dim : Nat) | vecDot (dim : Nat) | vecLength (dim : Nat) | vec3Cross
-  | byteFromInt | byteToInt | byteWrapFromInt | byteAdd | byteSub | byteCompare
+  | byteFromInt | byteToInt | byteWrapFromInt | byteCompare
   | charFromInt | charToInt | charCompare
   | intQuot | intRem | intCompare
-  | boolCompare | boolDebug | unitCompare
+  | boolCompare | unitCompare
   -- Milestone 3 String / Array / Arena / Linear IO
-  | stringLength | stringAppend | stringFromInt | stringFromFloat | stringFromBool | floatParse | stringCompare | stringByteAt | stringFromUtf8 | stringFromUtf8Lossy
+  | stringLength | stringAppend | stringAppendSlice | stringPushChar | stringFromInt | stringFromFloat | stringFromBool | floatParse | stringCompare | stringByteAt | stringFromUtf8 | stringFromUtf8Lossy
   | stringAsSlice | stringSlice | stringTrySlice | stringAsBytes | stringToBytes
-  | strSliceLen | strSliceByteAt | strSliceSub | strSliceTrySub | strSliceToString | strSliceTrim | strSliceSplit | strSliceCompare | strSliceAsBytes | strSliceToBytes
+  | strSliceLen | strSliceByteAt | strSliceCharAt | strSliceSub | strSliceTrySub | strSliceToString | strSliceCompare | strSliceAsBytes | strSliceToBytes
   | arrayLength | arrayGet | arraySet | arrayPush | arrayPop | arrayReplace | arraySwap | arrayAppend | arrayExtend | arrayAppendSlice | arrayReplicate
   | arrayAsSlice | arraySlice | arrayTrySlice
   | sliceLen | sliceGet | sliceTryGet | sliceSub | sliceTrySub | sliceToArray
@@ -419,9 +420,8 @@ inductive BuiltinOp where
   | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcIdCompare | gcArenaCompact
   | ordCompare | hashHash
   | parJoin | parMap
-  | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt | consoleReadLine | consoleReadLineCancel
+  | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consoleReadLine | consoleReadLineCancel
   | fileOpenWrite | fileOpenAppend | fileOpenRead | fileWrite | fileWriteBytes | fileReadAll | fileReadBytes | fileClose
-  | fileReadText | fileWriteText | fileReadFileBytes | fileWriteFileBytes
   | fileExists | fileRemove | fileRename | fileSync | fileSize | fileReadChunk | fileChmod | fileLock | fileTryLock | fileUnlock | fileIsDir | fileStat | fileSeek | dirList | dirCreateAll | dirRemoveAll | dirCwd
   | processArgs | processRun | processRunCancel | processRunBytes
   | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose
@@ -436,9 +436,8 @@ inductive BuiltinOp where
   deriving Repr, BEq, DecidableEq
 
 def BuiltinOp.requiresShellLayer : BuiltinOp -> Bool
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileReadText | .fileWriteText | .fileReadFileBytes | .fileWriteFileBytes
   | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirRemoveAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
@@ -819,7 +818,11 @@ def preludeTypeEnv : TypeEnv :=
     }
   { adts := [ordering, maybe, result, ioError, tryRecv, recvTimeout, select2, cancelTrigger, cancelToken, trapError, crashSnapshot, childAdt], records := [fileStatRec] }
 
-private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
+/-- Prelude ADTs whose constructors are visible without an import (`Ordering`, `Maybe`, `Result`, `IoError`). -/
+private def alwaysInScopeAdts : List AdtInfo :=
+  preludeTypeEnv.adts.filter (fun a => alwaysInScopeTypeNames.contains a.name)
+
+def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
   let ordTy := InferTy.con "Ordering" [] []
   let ioErrTy := InferTy.con "IoError" [] []
   let maybeByte := InferTy.con "Maybe" [] [.byte]
@@ -841,17 +844,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   let resIoUnit := InferTy.con "Result" [] [ioErrTy, .unit]
   let mono (t : InferTy) : Scheme := { quantVars := [], linearVars := [], eqVars := [], ty := t }
   match modName, member with
-  | "Float", "add" => some (.floatAdd, mono (.fn [.float, .float] .float))
-  | "Float", "sub" => some (.floatSub, mono (.fn [.float, .float] .float))
-  | "Float", "mul" => some (.floatMul, mono (.fn [.float, .float] .float))
-  | "Float", "div" => some (.floatDiv, mono (.fn [.float, .float] .float))
-  | "Float", "neg" => some (.floatNeg, mono (.fn [.float] .float))
   | "Float", "abs" => some (.floatAbs, mono (.fn [.float] .float))
   | "Float", "sqrt" => some (.floatSqrt, mono (.fn [.float] .float))
-  | "Float", "lt" => some (.floatLt, mono (.fn [.float, .float] .bool))
-  | "Float", "le" => some (.floatLe, mono (.fn [.float, .float] .bool))
-  | "Float", "gt" => some (.floatGt, mono (.fn [.float, .float] .bool))
-  | "Float", "ge" => some (.floatGe, mono (.fn [.float, .float] .bool))
   | "Float", "compare" => some (.floatCompare, mono (.fn [.borrow "_elid0" .float, .borrow "_elid1" .float] ordTy))
   | "Float", "fromInt" => some (.floatFromInt, mono (.fn [.int] .float))
   | "Float", "toFloat32" => some (.floatToFloat32, mono (.fn [.float] .float32))
@@ -873,17 +867,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Float", "min" => some (.floatMathBin false .min, mono (.fn [.float, .float] .float))
   | "Float", "max" => some (.floatMathBin false .max, mono (.fn [.float, .float] .float))
   | "Float", "pow" => some (.floatMathBin false .pow, mono (.fn [.float, .float] .float))
-  | "Float32", "add" => some (.float32Add, mono (.fn [.float32, .float32] .float32))
-  | "Float32", "sub" => some (.float32Sub, mono (.fn [.float32, .float32] .float32))
-  | "Float32", "mul" => some (.float32Mul, mono (.fn [.float32, .float32] .float32))
-  | "Float32", "div" => some (.float32Div, mono (.fn [.float32, .float32] .float32))
-  | "Float32", "neg" => some (.float32Neg, mono (.fn [.float32] .float32))
   | "Float32", "abs" => some (.float32Abs, mono (.fn [.float32] .float32))
   | "Float32", "sqrt" => some (.float32Sqrt, mono (.fn [.float32] .float32))
-  | "Float32", "lt" => some (.float32Lt, mono (.fn [.float32, .float32] .bool))
-  | "Float32", "le" => some (.float32Le, mono (.fn [.float32, .float32] .bool))
-  | "Float32", "gt" => some (.float32Gt, mono (.fn [.float32, .float32] .bool))
-  | "Float32", "ge" => some (.float32Ge, mono (.fn [.float32, .float32] .bool))
   | "Float32", "compare" => some (.float32Compare, mono (.fn [.borrow "_elid0" .float32, .borrow "_elid1" .float32] ordTy))
   | "Float32", "fromInt" => some (.float32FromInt, mono (.fn [.int] .float32))
   | "Float32", "fromFloat" => some (.float32FromFloat, mono (.fn [.float] .float32))
@@ -918,13 +903,11 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Vec4", "scale" => some (.vecScale 4, mono (.fn [.vec4, .float32] .vec4))
   | "Vec4", "dot" => some (.vecDot 4, mono (.fn [.vec4, .vec4] .float32))
   | "Vec4", "length" => some (.vecLength 4, mono (.fn [.vec4] .float32))
-  | "Byte", "min" => some (.intConst .u8 false, mono .byte)
-  | "Byte", "max" => some (.intConst .u8 true, mono .byte)
+  | "Byte", "minValue" => some (.intConst .u8 false, mono .byte)
+  | "Byte", "maxValue" => some (.intConst .u8 true, mono .byte)
   | "Byte", "fromInt" => some (.byteFromInt, mono (.fn [.int] maybeByte))
   | "Byte", "toInt" => some (.byteToInt, mono (.fn [.byte] .int))
   | "Byte", "wrappingFromInt" => some (.byteWrapFromInt, mono (.fn [.int] .byte))
-  | "Byte", "add" => some (.byteAdd, mono (.fn [.byte, .byte] .byte))
-  | "Byte", "sub" => some (.byteSub, mono (.fn [.byte, .byte] .byte))
   | "Byte", "wrappingAdd" => some (.intWrapAdd .u8, mono (.fn [.byte, .byte] .byte))
   | "Byte", "wrappingSub" => some (.intWrapSub .u8, mono (.fn [.byte, .byte] .byte))
   | "Byte", "wrappingMul" => some (.intWrapMul .u8, mono (.fn [.byte, .byte] .byte))
@@ -943,8 +926,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Char", "fromInt" => some (.charFromInt, mono (.fn [.int] maybeChar))
   | "Char", "toInt" => some (.charToInt, mono (.fn [.char] .int))
   | "Char", "compare" => some (.charCompare, mono (.fn [.borrow "_elid0" .char, .borrow "_elid1" .char] ordTy))
-  | "Int", "min" => some (.intConst .i64 false, mono .int)
-  | "Int", "max" => some (.intConst .i64 true, mono .int)
+  | "Int", "minValue" => some (.intConst .i64 false, mono .int)
+  | "Int", "maxValue" => some (.intConst .i64 true, mono .int)
   | "Int", "quot" => some (.intQuot, mono (.fn [.int, .int] .int))
   | "Int", "rem" => some (.intRem, mono (.fn [.int, .int] .int))
   | "Int", "wrappingAdd" => some (.intWrapAdd .i64, mono (.fn [.int, .int] .int))
@@ -963,8 +946,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Int", "leadingZeros" => some (.intLeadingZeros .i64, mono (.fn [.int] .int))
   | "Int", "trailingZeros" => some (.intTrailingZeros .i64, mono (.fn [.int] .int))
   | "Int", "compare" => some (.intCompare, mono (.fn [.borrow "_elid0" .int, .borrow "_elid1" .int] ordTy))
-  | "Int32", "min" => some (.intConst .i32 false, mono .int32)
-  | "Int32", "max" => some (.intConst .i32 true, mono .int32)
+  | "Int32", "minValue" => some (.intConst .i32 false, mono .int32)
+  | "Int32", "maxValue" => some (.intConst .i32 true, mono .int32)
   | "Int32", "fromInt" => some (.int32FromInt, mono (.fn [.int] maybeI32))
   | "Int32", "toInt" => some (.int32ToInt, mono (.fn [.int32] .int))
   | "Int32", "wrappingFromInt" => some (.int32WrapFromInt, mono (.fn [.int] .int32))
@@ -987,8 +970,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Int32", "leadingZeros" => some (.intLeadingZeros .i32, mono (.fn [.int32] .int))
   | "Int32", "trailingZeros" => some (.intTrailingZeros .i32, mono (.fn [.int32] .int))
   | "Int32", "compare" => some (.int32Compare, mono (.fn [.borrow "_elid0" .int32, .borrow "_elid1" .int32] ordTy))
-  | "UInt32", "min" => some (.intConst .u32 false, mono .uint32)
-  | "UInt32", "max" => some (.intConst .u32 true, mono .uint32)
+  | "UInt32", "minValue" => some (.intConst .u32 false, mono .uint32)
+  | "UInt32", "maxValue" => some (.intConst .u32 true, mono .uint32)
   | "UInt32", "fromInt" => some (.uint32FromInt, mono (.fn [.int] maybeU32))
   | "UInt32", "toInt" => some (.uint32ToInt, mono (.fn [.uint32] .int))
   | "UInt32", "wrappingFromInt" => some (.uint32WrapFromInt, mono (.fn [.int] .uint32))
@@ -1008,8 +991,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "UInt32", "leadingZeros" => some (.intLeadingZeros .u32, mono (.fn [.uint32] .int))
   | "UInt32", "trailingZeros" => some (.intTrailingZeros .u32, mono (.fn [.uint32] .int))
   | "UInt32", "compare" => some (.uint32Compare, mono (.fn [.borrow "_elid0" .uint32, .borrow "_elid1" .uint32] ordTy))
-  | "UInt64", "min" => some (.intConst .u64 false, mono .uint64)
-  | "UInt64", "max" => some (.intConst .u64 true, mono .uint64)
+  | "UInt64", "minValue" => some (.intConst .u64 false, mono .uint64)
+  | "UInt64", "maxValue" => some (.intConst .u64 true, mono .uint64)
   | "UInt64", "fromInt" => some (.uint64FromInt, mono (.fn [.int] maybeU64))
   | "UInt64", "toInt" => some (.uint64ToInt, mono (.fn [.uint64] maybeInt))
   | "UInt64", "wrappingFromInt" => some (.uint64WrapFromInt, mono (.fn [.int] .uint64))
@@ -1030,7 +1013,6 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "UInt64", "trailingZeros" => some (.intTrailingZeros .u64, mono (.fn [.uint64] .int))
   | "UInt64", "compare" => some (.uint64Compare, mono (.fn [.borrow "_elid0" .uint64, .borrow "_elid1" .uint64] ordTy))
   | "Bool", "compare" => some (.boolCompare, mono (.fn [.borrow "_elid0" .bool, .borrow "_elid1" .bool] ordTy))
-  | "Bool", "debug" => some (.boolDebug, mono (.fn [.borrow "_elid0" .bool] .string))
   | "Unit", "compare" => some (.unitCompare, mono (.fn [.borrow "_elid0" .unit, .borrow "_elid1" .unit] ordTy))
   -- Stage 7: Built-in polymorphic `Ord.compare` & `Hash.hash`
   | "Ord", "compare" =>
@@ -1042,6 +1024,8 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   -- String
   | "String", "length" => some (.stringLength, mono (.fn [.borrow "_elid0" .string] .int))
   | "String", "append" => some (.stringAppend, mono (.fn [.string, .string] .string))
+  | "String", "appendSlice" => some (.stringAppendSlice, mono (.fn [.string, .strSlice "_elid0"] .string))
+  | "String", "pushChar" => some (.stringPushChar, mono (.fn [.string, .char] .string))
   | "String", "fromInt" => some (.stringFromInt, mono (.fn [.int] .string))
   | "String", "fromFloat" => some (.stringFromFloat, mono (.fn [.float] .string))
   | "String", "fromBool" => some (.stringFromBool, mono (.fn [.bool] .string))
@@ -1057,11 +1041,10 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   -- Stage 6: Zero-copy `StrSlice 'a`
   | "StrSlice", "len" => some (.strSliceLen, mono (.fn [.strSlice "_elid0"] .int))
   | "StrSlice", "byteAt" => some (.strSliceByteAt, mono (.fn [.strSlice "_elid0", .int] .byte))
+  | "StrSlice", "charAt" => some (.strSliceCharAt, mono (.fn [.strSlice "_elid0", .int] maybeChar))
   | "StrSlice", "sub" => some (.strSliceSub, mono (.fn [.strSlice "a", .int, .int] (.strSlice "a")))
   | "StrSlice", "trySub" => some (.strSliceTrySub, mono (.fn [.strSlice "a", .int, .int] (.con "Maybe" [] [.strSlice "a"])))
   | "StrSlice", "toString" => some (.strSliceToString, mono (.fn [.strSlice "_elid0"] .string))
-  | "StrSlice", "trim" => some (.strSliceTrim, mono (.fn [.strSlice "a"] (.strSlice "a")))
-  | "StrSlice", "split" => some (.strSliceSplit, mono (.fn [.strSlice "a", .char] (.array (.strSlice "a"))))
   | "StrSlice", "compare" => some (.strSliceCompare, mono (.fn [.borrow "_elid0" (.strSlice "_elid2"), .borrow "_elid1" (.strSlice "_elid3")] ordTy))
   | "StrSlice", "asBytes" => some (.strSliceAsBytes, mono (.fn [.strSlice "a"] (.slice "a" .byte)))
   | "StrSlice", "toBytes" => some (.strSliceToBytes, mono (.fn [.strSlice "_elid0"] (.array .byte)))
@@ -1243,7 +1226,6 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "Console", "printRaw" => some (.consolePrintRaw, mono (.fn [.console, .borrow "_elid0" .string] .console))
   | "Console", "eprint" => some (.consoleEprint, mono (.fn [.console, .borrow "_elid0" .string] .console))
   | "Console", "eprintRaw" => some (.consoleEprintRaw, mono (.fn [.console, .borrow "_elid0" .string] .console))
-  | "Console", "printInt" => some (.consolePrintInt, mono (.fn [.console, .int] .console))
   | "Console", "readLine" => some (.consoleReadLine, mono (.fn [.console] (.tuple [.console, resIoStr])))
   | "Console", "readLineCancel" =>
     some (.consoleReadLineCancel, mono (.fn [.console, .borrow "_elid0" (.con "CancelToken" [] []), .int] (.tuple [.console, resIoStr])))
@@ -1255,10 +1237,6 @@ private def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Sche
   | "File", "readAll" => some (.fileReadAll, mono (.fn [.file] (.tuple [.file, resIoStr])))
   | "File", "readBytes" => some (.fileReadBytes, mono (.fn [.file] (.tuple [.file, resIoBytes])))
   | "File", "close" => some (.fileClose, mono (.fn [.file] resIoUnit))
-  | "File", "readText" => some (.fileReadText, mono (.fn [.borrow "_elid0" .string] resIoStr))
-  | "File", "writeText" => some (.fileWriteText, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" .string] resIoUnit))
-  | "File", "readFileBytes" => some (.fileReadFileBytes, mono (.fn [.borrow "_elid0" .string] resIoBytes))
-  | "File", "writeFileBytes" => some (.fileWriteFileBytes, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" (.array .byte)] resIoUnit))
   | "File", "exists" => some (.fileExists, mono (.fn [.borrow "_elid0" .string] .bool))
   | "File", "remove" => some (.fileRemove, mono (.fn [.borrow "_elid0" .string] resIoUnit))
   | "File", "rename" => some (.fileRename, mono (.fn [.borrow "_elid0" .string, .borrow "_elid1" .string] resIoUnit))
@@ -1472,6 +1450,22 @@ private def collectInferOuterBorrows (t : InferTy) : List String :=
     | _ => []
   go t
 
+/-- Rewrite a visible reference to an import-gated type (`Sender`, `Channel.Sender`) to its internal
+    name, and reject one whose module is not imported. User types with the same name pass through. -/
+private def resolveGatedTypeName (typeLookup : String -> Option String) (te : TyExpr) :
+    Except TypeError TyExpr :=
+  match te with
+  | .con name lts args sp =>
+    match typeLookup name with
+    | some canon =>
+      .ok (if canon.startsWith gatedPrimTypePrefix then .con canon lts args sp else te)
+    | none =>
+      match builtinModuleOfType? name with
+      | some b =>
+        .error { span := sp, message := s!"unknown type `{name}` (add `import {b.moduleName} exposing ({name})`)" }
+      | none => .ok te
+  | _ => .ok te
+
 private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option String)
     (tvMap : List (String × Nat)) (allowedLifetimes : Option (List String))
     (defaultReturnLt? : Option String) (t : TyExpr)
@@ -1515,6 +1509,7 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
     match fuel with
     | 0 => throw { span := te.span, message := "type expression nesting too deep" }
     | fuel' + 1 =>
+      let te <- resolveGatedTypeName typeLookup te
       match te with
       | .unit _ => return (.unit, elidIdx)
       | .paren inner _ => go fuel' elidIdx allowedLts retLt? isReturnPos isTopFn inScopeLts inner
@@ -1552,7 +1547,7 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
       | .con "Unit" [] [] _ => return (.unit, elidIdx)
       | .con "Console" [] [] _ => return (.console, elidIdx)
       | .con "File" [] [] _ => return (.file, elidIdx)
-      | .con "Scope" [] [] _ => return (.scope, elidIdx)
+      | .con "%Scope" [] [] _ => return (.scope, elidIdx)
       | .con "Array" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.array ce, idx')
@@ -1578,89 +1573,89 @@ private def parseTyExprToInfer (tenv : TypeEnv) (typeLookup : String -> Option S
         return (.box ce, idx')
       | .con "Box" _ args sp =>
         throw { span := sp, message := s!"`Box` expects 1 type argument, got {args.length}" }
-      | .con "Arena" [] [elem] _ =>
+      | .con "%Arena" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.arena ce, idx')
-      | .con "Arena" _ args sp =>
+      | .con "%Arena" _ args sp =>
         throw { span := sp, message := s!"`Arena` expects 1 type argument, got {args.length}" }
-      | .con "ArenaId" [] [elem] _ =>
+      | .con "%ArenaId" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.arenaId ce, idx')
-      | .con "ArenaId" _ args sp =>
+      | .con "%ArenaId" _ args sp =>
         throw { span := sp, message := s!"`ArenaId` expects 1 type argument, got {args.length}" }
-      | .con "SlotMap" [] [elem] _ =>
+      | .con "%SlotMap" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.slotMap ce, idx')
-      | .con "SlotMap" _ args sp =>
+      | .con "%SlotMap" _ args sp =>
         throw { span := sp, message := s!"`SlotMap` expects 1 type argument, got {args.length}" }
-      | .con "SlotId" [] [elem] _ =>
+      | .con "%SlotId" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.slotId ce, idx')
-      | .con "SlotId" _ args sp =>
+      | .con "%SlotId" _ args sp =>
         throw { span := sp, message := s!"`SlotId` expects 1 type argument, got {args.length}" }
-      | .con "CompactSlotMap" [] [elem] _ =>
+      | .con "%CompactSlotMap" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.compactSlotMap ce, idx')
-      | .con "CompactSlotMap" _ args sp =>
+      | .con "%CompactSlotMap" _ args sp =>
         throw { span := sp, message := s!"`CompactSlotMap` expects 1 type argument, got {args.length}" }
-      | .con "CompactSlotId" [] [elem] _ =>
+      | .con "%CompactSlotId" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.compactSlotId ce, idx')
-      | .con "CompactSlotId" _ args sp =>
+      | .con "%CompactSlotId" _ args sp =>
         throw { span := sp, message := s!"`CompactSlotId` expects 1 type argument, got {args.length}" }
-      | .con "SecondaryMap" [] [keyT, valT] _ =>
+      | .con "%SecondaryMap" [] [keyT, valT] _ =>
         let (ck, idx1) <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts keyT
         let (cv, idx2) <- go fuel' idx1 allowedLts retLt? isReturnPos false inScopeLts valT
         return (.secondaryMap ck cv, idx2)
-      | .con "SecondaryMap" _ args sp =>
+      | .con "%SecondaryMap" _ args sp =>
         throw { span := sp, message := s!"`SecondaryMap` expects 2 type arguments, got {args.length}" }
-      | .con "CompactSecondaryMap" [] [keyT, valT] _ =>
+      | .con "%CompactSecondaryMap" [] [keyT, valT] _ =>
         let (ck, idx1) <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts keyT
         let (cv, idx2) <- go fuel' idx1 allowedLts retLt? isReturnPos false inScopeLts valT
         return (.compactSecondaryMap ck cv, idx2)
-      | .con "CompactSecondaryMap" _ args sp =>
+      | .con "%CompactSecondaryMap" _ args sp =>
         throw { span := sp, message := s!"`CompactSecondaryMap` expects 2 type arguments, got {args.length}" }
-      | .con "GcArena" [] [elem] _ =>
+      | .con "%GcArena" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.gcArena ce, idx')
-      | .con "GcArena" _ args sp =>
+      | .con "%GcArena" _ args sp =>
         throw { span := sp, message := s!"`GcArena` expects 1 type argument, got {args.length}" }
-      | .con "GcId" [] [elem] _ =>
+      | .con "%GcId" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.gcId ce, idx')
-      | .con "GcId" _ args sp =>
+      | .con "%GcId" _ args sp =>
         throw { span := sp, message := s!"`GcId` expects 1 type argument, got {args.length}" }
-      | .con "Sender" [] [elem] _ =>
+      | .con "%Sender" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.sender ce, idx')
-      | .con "Sender" _ args sp =>
+      | .con "%Sender" _ args sp =>
         throw { span := sp, message := s!"`Sender` expects 1 type argument, got {args.length}" }
-      | .con "Receiver" [] [elem] _ =>
+      | .con "%Receiver" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.receiver ce, idx')
-      | .con "Receiver" _ args sp =>
+      | .con "%Receiver" _ args sp =>
         throw { span := sp, message := s!"`Receiver` expects 1 type argument, got {args.length}" }
-      | .con "Reply" [] [elem] _ =>
+      | .con "%Reply" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.reply ce, idx')
-      | .con "Reply" _ args sp =>
+      | .con "%Reply" _ args sp =>
         throw { span := sp, message := s!"`Reply` expects 1 type argument, got {args.length}" }
-      | .con "Awaiter" [] [elem] _ =>
+      | .con "%Awaiter" [] [elem] _ =>
         let (ce, idx') <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts elem
         return (.awaiter ce, idx')
-      | .con "Awaiter" _ args sp =>
+      | .con "%Awaiter" _ args sp =>
         throw { span := sp, message := s!"`Awaiter` expects 1 type argument, got {args.length}" }
-      | .con "ReqSender" [] [reqT, respT] _ =>
+      | .con "%ReqSender" [] [reqT, respT] _ =>
         let (cq, idx1) <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts reqT
         let (cr, idx2) <- go fuel' idx1 allowedLts retLt? isReturnPos false inScopeLts respT
         return (.reqSender cq cr, idx2)
-      | .con "ReqSender" _ args sp =>
+      | .con "%ReqSender" _ args sp =>
         throw { span := sp, message := s!"`ReqSender` expects 2 type arguments, got {args.length}" }
-      | .con "ReqReceiver" [] [reqT, respT] _ =>
+      | .con "%ReqReceiver" [] [reqT, respT] _ =>
         let (cq, idx1) <- go fuel' elidIdx allowedLts retLt? isReturnPos false inScopeLts reqT
         let (cr, idx2) <- go fuel' idx1 allowedLts retLt? isReturnPos false inScopeLts respT
         return (.reqReceiver cq cr, idx2)
-      | .con "ReqReceiver" _ args sp =>
+      | .con "%ReqReceiver" _ args sp =>
         throw { span := sp, message := s!"`ReqReceiver` expects 2 type arguments, got {args.length}" }
       | .con name lts args sp =>
         let canonName := match typeLookup name with | some c => c | none => name
@@ -1816,6 +1811,24 @@ private structure ImportScope where
   modName : String
   iface : ModuleInterface
   exposingItems : List ExportItem
+  builtin? : Option BuiltinModule := none -- set for compiler-implemented modules (`Std.Channel`)
+
+/-- Interface of a compiler-implemented module. Its functions are resolved by `lookupBuiltin?`. -/
+private def builtinModuleInterface (b : BuiltinModule) (sp : Span) : ModuleInterface :=
+  { name := b.moduleName
+  , layer := b.layer
+  , exports := b.types.map (fun (n, isOpen) =>
+      { name := n, kind := if isOpen then .openType else .opaqueType, span := sp })
+  , adts := preludeTypeEnv.adts.filter (fun a => b.types.any (fun (n, _) => n == a.name))
+  , records := []
+  , fnSchemes := [] }
+
+/-- Canonical name for a type provided by a compiler-implemented module: its prelude ADT name when it
+    is an ADT (`TryRecv`), otherwise the internal name of its dedicated `InferTy` constructor. -/
+private def builtinModuleTypeCanon? (b : BuiltinModule) (tyName : String) : Option String :=
+  if !b.types.any (fun (n, _) => n == tyName) then none
+  else if (preludeTypeEnv.findAdt tyName).isSome then some tyName
+  else some (gatedPrimTypePrefix ++ tyName)
 
 private structure TCState where
   nextVar : Nat
@@ -2062,6 +2075,12 @@ private def recordOriginUse (orig? : Option (String × Option String)) (st : TCS
   | none => st
   | some (mn, none) => markImportUsed mn st
   | some (mn, some exn) => markExposedUsed mn exn st
+
+private def checkBuiltinLayer (curLayer : Layer) (op : BuiltinOp) (ns member : String) (sp : Span) :
+    Except TypeError Unit :=
+  if op.requiresShellLayer && !curLayer.allowsLinearIoAndPartial then
+    .error { span := sp, message := s!"linear IO operation `{ns}.{member}` is only permitted in a `shell` module (found in `{curLayer.name}` module)" }
+  else .ok ()
 
 private def checkPat (fuel : Nat) (tenv : TypeEnv)
     (ctorLookup : String -> Option (AdtInfo × CtorInfo × Option (String × Option String)))
@@ -2879,7 +2898,17 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
             | some (_, mn, exn) => markExposedUsed mn exn st
             | none => st
           let ((instTy, instArgs), st1) := instantiateScheme sp sc stM
-          if sc.isForeign then
+          if canonName.startsWith gatedPrimTypePrefix then
+            -- `import Std.Time exposing (nowMs)`: the canonical name is `%Time.nowMs`.
+            match (canonName.drop 1).toString.splitOn "." with
+            | [ns, member] =>
+              match lookupBuiltin? ns member with
+              | some (op, _) =>
+                checkBuiltinLayer ctx.curLayer op ns member sp
+                return ((.builtinRef op instArgs instTy sp, instTy), st1)
+              | none => throw { span := sp, message := s!"unbound identifier `{name}`" }
+            | _ => throw { span := sp, message := s!"unbound identifier `{name}`" }
+          else if sc.isForeign then
             return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st1)
           else
             match instTy with
@@ -2894,50 +2923,57 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
           else
             throw { span := sp, message := s!"unbound identifier `{name}`" }
     | .qualVar modName member sp =>
-      -- 1. Check imported module aliases first
-      match ctx.imports.find? (fun imp => imp.aliasName == modName) with
+      -- 1. Values exported by an imported module
+      let imp? := ctx.imports.find? (fun imp => imp.aliasName == modName)
+      let exportedBy? := imp?.filter (fun imp => imp.iface.exports.any (fun ex => ex.kind == .value && ex.name == member))
+      match exportedBy? with
       | some imp =>
-        let isExportedVal := imp.iface.exports.any (fun ex => ex.kind == .value && ex.name == member)
-        if isExportedVal then
-          let stM := markImportUsed imp.modName st
-          match imp.iface.fnSchemes.find? (fun (surf, _, _) => surf == member) with
-          | some (_, canonName, sc) =>
-            let ((instTy, instArgs), st1) := instantiateScheme sp sc stM
-            if sc.isForeign then
-              return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st1)
-            else
-              match instTy with
-              | .fn _ _ _ => return ((.topRef canonName instArgs instTy sp, instTy), st1)
-              | _ => return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st1)
-          | none =>
-            throw { span := sp, message := s!"unknown value `{member}` in module `{imp.modName}`" }
-        else
-          -- Allow `import Std.Array` etc. to coexist seamlessly with built-in `Array.*` operations!
-          match lookupBuiltin? modName member with
-          | some (op, sc) =>
-            if op.requiresShellLayer && !ctx.curLayer.allowsLinearIoAndPartial then
-              throw { span := sp, message := s!"linear IO operation `{modName}.{member}` is only permitted in a `shell` module (found in `{ctx.curLayer.name}` module)" }
-            let ((instTy, instArgs), st1) := instantiateScheme sp sc st
-            return ((.builtinRef op instArgs instTy sp, instTy), st1)
-          | none =>
-            throw { span := sp, message := s!"module `{imp.modName}` does not export `{member}`" }
+        let stM := markImportUsed imp.modName st
+        match imp.iface.fnSchemes.find? (fun (surf, _, _) => surf == member) with
+        | some (_, canonName, sc) =>
+          let ((instTy, instArgs), st1) := instantiateScheme sp sc stM
+          if sc.isForeign then
+            return ((.foreignRef canonName sc.cSymbol instTy sp, instTy), st1)
+          else
+            match instTy with
+            | .fn _ _ _ => return ((.topRef canonName instArgs instTy sp, instTy), st1)
+            | _ => return ((.call (.topRef canonName instArgs (.fn [] instTy) sp) [] instTy sp, instTy), st1)
+        | none =>
+          throw { span := sp, message := s!"unknown value `{member}` in module `{imp.modName}`" }
       | none =>
-        -- 2. Check built-in module functions (`Float.*`, `String.*`, `Array.*`, `Ord.*`, `Hash.*`, `Arena.*`, `Console.*`, `File.*`, ...)
-        match lookupBuiltin? modName member with
-        | some (op, sc) =>
-          if op.requiresShellLayer && !ctx.curLayer.allowsLinearIoAndPartial then
-            throw { span := sp, message := s!"linear IO operation `{modName}.{member}` is only permitted in a `shell` module (found in `{ctx.curLayer.name}` module)" }
-          let ((instTy, instArgs), st1) := instantiateScheme sp sc st
+        -- 2. Compiler-implemented functions: an imported builtin module (under any alias), an
+        --    always-in-scope namespace (also when a prelude extension such as `Std.Array` shares it),
+        --    or the namespace of an exposed builtin type (`SlotId.compare`).
+        let isExtension := imp?.any (fun imp => isPreludeExtension imp.modName imp.aliasName)
+        let builtinNs? : Option (String × Option (String × Option String)) :=
+          match imp? with
+          | some imp =>
+            match imp.builtin? with
+            | some b => some (b.ns, some (imp.modName, none))
+            | none => if isExtension then some (modName, none) else none
+          | none =>
+            if alwaysInScopeNamespaces.contains modName then some (modName, none)
+            else
+              match ctx.typeLookupWithOrigin modName with
+              | some (canon, orig?) =>
+                if canon == gatedPrimTypePrefix ++ modName then some (modName, orig?) else none
+              | none => none
+        let builtin? := builtinNs?.bind fun (ns, orig?) =>
+          (lookupBuiltin? ns member).map (fun (op, sc) => (op, sc, orig?))
+        match builtin? with
+        | some (op, sc, orig?) =>
+          checkBuiltinLayer ctx.curLayer op modName member sp
+          let ((instTy, instArgs), st1) := instantiateScheme sp sc (recordOriginUse orig? st)
           return ((.builtinRef op instArgs instTy sp, instTy), st1)
         | none =>
           -- 3. Check `Type.compare` (`deriving (Ord)`) & `Type.debug` (`deriving (Debug)`) on visible local/exposed/prelude types ONLY
-          if member == "compare" || member == "debug" then
+          if (imp?.isNone || isExtension) && (member == "compare" || member == "debug") then
             let ordTy := InferTy.con "Ordering" [] []
             let canonAndOrig? : Option (String × Option (String × Option String)) :=
               match ctx.typeLookupWithOrigin modName with
               | some res => some res
               | none =>
-                if ["Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2", "TrapError", "FileStat"].contains modName then some (modName, none) else none
+                if ["Ordering", "Maybe", "Result", "IoError", "FileStat"].contains modName then some (modName, none) else none
             match canonAndOrig? with
             | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
             | some (canonT, orig?) =>
@@ -2982,7 +3018,24 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
                 | none =>
                   throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
           else
-            throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
+            match imp? with
+            | some imp => throw { span := sp, message := s!"module `{imp.modName}` does not export `{member}`" }
+            | none =>
+              match builtinModuleOfNamespace? modName with
+              | some b =>
+                match lookupBuiltin? modName member with
+                | some (op, _) =>
+                  checkBuiltinLayer ctx.curLayer op modName member sp
+                  if b.ns == modName then
+                    throw { span := sp, message := s!"`{modName}.{member}` needs `import {b.moduleName}`" }
+                  else
+                    throw { span := sp, message := s!"`{modName}.{member}` needs `import {b.moduleName} exposing ({modName})`" }
+                | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
+              | none =>
+                match preludeExtensions.find? (fun (ns, _, l) => ns == modName && !Layer.canImport ctx.curLayer l) with
+                | some (_, _, l) =>
+                  throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}` (functions beyond the compiler built-ins on `{modName}` are only available in a `{l.name}` module)" }
+                | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
     | .ctor cname sp =>
       match ctx.ctorLookup cname with
       | none => throw { span := sp, message := s!"unknown constructor `{cname}` (or its type is exported opaquely)" }
@@ -2998,7 +3051,11 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
     | .qualCtor modName cname sp =>
       match ctx.imports.find? (fun imp => imp.aliasName == modName) with
       | none =>
-        throw { span := sp, message := s!"unknown module alias `{modName}` in qualified constructor `{modName}.{cname}`" }
+        let qualName := s!"{modName}.{cname}"
+        if (ctx.ctorLookup qualName).isSome then
+          inferExpr fuel' ctx locals (.ctor qualName sp) st
+        else
+          throw { span := sp, message := s!"unknown module alias `{modName}` in qualified constructor `{modName}.{cname}`" }
       | some imp =>
         let stM := markImportUsed imp.modName st
         let found? := imp.iface.adts.findSome? fun a =>
@@ -3178,7 +3235,11 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
       | .qualCtor modName cname csp =>
         match ctx.imports.find? (fun imp => imp.aliasName == modName) with
         | none =>
-          throw { span := csp, message := s!"unknown module alias `{modName}` in qualified constructor `{modName}.{cname}`" }
+          let qualName := s!"{modName}.{cname}"
+          if (ctx.ctorLookup qualName).isSome then
+            inferExpr fuel' ctx locals (args.foldl (fun f a => .app f a sp) (.ctor qualName csp)) st
+          else
+            throw { span := csp, message := s!"unknown module alias `{modName}` in qualified constructor `{modName}.{cname}`" }
         | some imp =>
           let stM := markImportUsed imp.modName st
           let found? := imp.iface.adts.findSome? fun a =>
@@ -4164,28 +4225,20 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
   let mut exposedOpenAdts : List (AdtInfo × String × String) := [] -- `(adt, modName, exName)`
   let mut exposedOpenRecs : List (RecordInfo × String × String) := [] -- `(rec, modName, exName)`
 
-  let builtinModNames :=
-    ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
-     "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box", "Ord", "Hash",
-     "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "CompactSecondaryMap", "GcArena", "GcId",
-     "Par", "Task", "Channel", "Oneshot", "ReqChannel", "Cancel", "Trap", "CrashSnapshot", "Signal", "Os",
-     "Unit", "Console", "File", "Dir", "Process", "Env", "Time", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "TrapError", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut seenExposedOpenCtors : List String := []
   for imp in m.imports do
-    let isStdExtension :=
-      (imp.moduleName == "Std.Array" && imp.aliasName == "Array") ||
-      (imp.moduleName == "Std.String" && imp.aliasName == "String") ||
-      (imp.moduleName == "Std.Result" && imp.aliasName == "Result") ||
-      (imp.moduleName == "Std.Maybe" && imp.aliasName == "Maybe") ||
-      (imp.moduleName == "Std.Char" && imp.aliasName == "Char")
-    if builtinModNames.contains imp.aliasName && !isStdExtension then
+    if alwaysInScopeNamespaces.contains imp.aliasName && !isPreludeExtension imp.moduleName imp.aliasName then
       throw { file := file, span := imp.span, message := s!"import alias `{imp.aliasName}` cannot shadow built-in module `{imp.aliasName}`" }
+    let builtin? := findBuiltinModule? imp.moduleName
     let iface <-
-      match upstreamIfaces.find? (fun i => i.name == imp.moduleName) with
-      | some i => pure i
-      | none => throw { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
-    impScopes := impScopes ++ [{ aliasName := imp.aliasName, modName := imp.moduleName, iface := iface, exposingItems := imp.exposingItems }]
+      match builtin? with
+      | some b => pure (builtinModuleInterface b imp.span)
+      | none =>
+        match upstreamIfaces.find? (fun i => i.name == imp.moduleName) with
+        | some i => pure i
+        | none => throw { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
+    impScopes := impScopes ++ [{ aliasName := imp.aliasName, modName := imp.moduleName, iface := iface
+                               , exposingItems := imp.exposingItems, builtin? := builtin? }]
 
     -- Add all upstream ADTs/records to `tenv` with proper opacity flags
     for adt in iface.adts do
@@ -4202,9 +4255,17 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     -- Process `exposing (...)` items (reject duplicate exposed values/types/open ctors across imports!)
     for ex in imp.exposingItems do
       let modEx? := iface.exports.find? (fun me => me.name == ex.name)
+      let builtinVal? := if ex.kind == .value then builtin?.bind (fun b => (lookupBuiltin? b.ns ex.name).map (fun (_, sc) => (b.ns, sc))) else none
       match modEx? with
       | none =>
-        throw { file := file, span := ex.span, message := s!"module `{imp.moduleName}` does not export `{ex.name}`" }
+        match builtinVal? with
+        | none => throw { file := file, span := ex.span, message := s!"module `{imp.moduleName}` does not export `{ex.name}`" }
+        | some (ns, sc) =>
+          if exposedValSchemes.any (fun (s, _, _) => s == ex.name) then
+            throw { file := file, span := ex.span, message := s!"ambiguous duplicate exposed value `{ex.name}` from multiple imports" }
+          let canon := s!"{gatedPrimTypePrefix}{ns}.{ex.name}"
+          exposedValSchemes := exposedValSchemes ++ [(ex.name, canon, sc)]
+          exposedValOrigin := (canon, imp.moduleName, ex.name) :: exposedValOrigin
       | some modEx =>
         match ex.kind with
         | .value =>
@@ -4228,7 +4289,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
             | none =>
               match iface.records.find? (fun (r : RecordInfo) => r.displayName == ex.name) with
               | some r => some r.name
-              | none => none
+              | none => builtin?.bind (fun b => builtinModuleTypeCanon? b ex.name)
           match canon? with
           | some cn =>
             exposedTypeMap := (ex.name, cn, imp.moduleName, ex.name) :: exposedTypeMap
@@ -4265,17 +4326,11 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
         importedRecs := importedRecs ++ [{ rinfo with isOpaqueExternal := true }]
 
   -- 3. Register local type names (placeholders first for recursive/mutually recursive types).
-  let builtinTypeNames :=
-    ["Int", "Int32", "UInt32", "UInt64", "Byte", "Float", "Float32", "Vec2", "Vec3", "Vec4",
-     "Bool", "Char", "String", "StrSlice", "Array", "Slice", "Box",
-     "Arena", "ArenaId", "SlotMap", "SlotId", "CompactSlotMap", "CompactSlotId", "SecondaryMap", "CompactSecondaryMap", "GcArena", "GcId",
-     "Unit", "Console", "File", "Scope", "Sender", "Receiver", "Reply", "Awaiter",
-     "ReqSender", "ReqReceiver", "CancelTrigger", "CancelToken", "TrapError", "CrashSnapshot", "Child", "FileStat", "Ordering", "Maybe", "Result", "IoError", "TryRecv", "RecvTimeout", "Select2"]
   let mut localTypeMap : List (String × String) := []
   let mut tenv : TypeEnv := { adts := preludeTypeEnv.adts ++ importedAdts, records := preludeTypeEnv.records ++ importedRecs }
 
   for dd in dataDecls do
-    if builtinTypeNames.contains dd.name then
+    if alwaysInScopeTypeNames.contains dd.name then
       throw { file := file, span := dd.span, message := s!"cannot redefine built-in type `{dd.name}`" }
     if hasDupList dd.typeParams then
       throw { file := file, span := dd.span, message := s!"duplicate type parameter in `data {dd.name}`" }
@@ -4291,7 +4346,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       isBuiltin := false, isOpaqueExternal := false
     }] }
   for rd in recordDecls do
-    if builtinTypeNames.contains rd.name then
+    if alwaysInScopeTypeNames.contains rd.name then
       throw { file := file, span := rd.span, message := s!"cannot redefine built-in type `{rd.name}`" }
     if hasDupList rd.typeParams then
       throw { file := file, span := rd.span, message := s!"duplicate type parameter in `record {rd.name}`" }
@@ -4325,7 +4380,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
           | none =>
             match imp.iface.records.find? (fun r => r.displayName == tname) with
             | some r => some (r.name, some (imp.modName, none))
-            | none => none
+            | none =>
+              (imp.builtin?.bind (fun b => builtinModuleTypeCanon? b tname)).map (fun c => (c, some (imp.modName, none)))
     | none =>
       match localTypeMap.find? (fun (s, _) => s == surf) with
       | some (_, c) => some (c, none)
@@ -4338,6 +4394,7 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     (typeLookupWithOrigin surf).map Prod.fst
 
   -- 4. Resolve local ADT constructors & Record fields.
+  -- `Ordering`/`Maybe`/`Result` constructors stay reserved: `try`, `compare`, and `deriving` desugar to them by name.
   let mut seenCtors : List String := ["LT", "EQ", "GT", "Nothing", "Just", "Err", "Ok"]
   let mut localAdts : List AdtInfo := []
   for dd in dataDecls do
@@ -4786,7 +4843,11 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     match splitQual cname with
     | some (modAlias, member) =>
       match impScopes.find? (fun imp => imp.aliasName == modAlias) with
-      | none => none
+      | none =>
+        -- `IoError.Eof` names a prelude constructor explicitly, even where a local `Eof` shadows it.
+        alwaysInScopeAdts.findSome? fun a =>
+          if a.displayName != modAlias then none
+          else (a.ctors.find? (fun c => c.name == member)).map (fun ci => (a, ci, none))
       | some imp =>
         imp.iface.adts.findSome? fun a =>
           if !imp.iface.exports.any (fun ex => ex.kind != .value && ex.name == a.displayName) then none
@@ -4797,18 +4858,17 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
               some ({ a with isOpaqueExternal := !isOpen }, ci, some (imp.modName, none))
             | none => none
     | none =>
-      let localOrPrelude :=
-        (preludeTypeEnv.adts ++ localAdts).findSome? fun a =>
-          match a.ctors.find? (fun c => c.name == cname) with
-          | some ci => some (a, ci, none)
-          | none => none
-      match localOrPrelude with
+      -- Nearest scope wins: local declarations, then `exposing (T(..))`, then the prelude.
+      let findIn (adts : List AdtInfo) : Option (AdtInfo × CtorInfo × Option (String × Option String)) :=
+        adts.findSome? fun a => (a.ctors.find? (fun c => c.name == cname)).map (fun ci => (a, ci, none))
+      match findIn localAdts with
       | some hit => some hit
       | none =>
-        exposedOpenAdts.findSome? fun (a, mn, exn) =>
-          match a.ctors.find? (fun c => c.name == cname) with
-          | some ci => some (a, ci, some (mn, some exn))
-          | none => none
+        let exposed? := exposedOpenAdts.findSome? fun (a, mn, exn) =>
+          (a.ctors.find? (fun c => c.name == cname)).map (fun ci => (a, ci, some (mn, some exn)))
+        match exposed? with
+        | some hit => some hit
+        | none => findIn alwaysInScopeAdts
 
   let recLookup (rname : String) : Option (RecordInfo × Option (String × Option String)) :=
     match splitQual rname with

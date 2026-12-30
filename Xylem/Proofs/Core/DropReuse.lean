@@ -762,7 +762,7 @@ private theorem evalPrimCall_sim (prog prog2 : CoreProgram) (b' : Nat)
     ∃ bOut, evalPrimCall prog2 (evalExpr bOut prog2) op argVals retTy = res := by
   cases op with
   | vecNew _ | arenaTryGet | slotMapGet | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapSet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | compactSecMapSet | compactSecMapGet | compactSecMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | dirCwd | fileIsDir | fileStat | fileSeek | fileTryLock | envAll | trapCatchPure
-  | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
+  | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub | strSliceCharAt =>
     exact ⟨0, h⟩
   | slotMapUpdate =>
     unfold evalPrimCall at h ⊢

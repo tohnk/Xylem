@@ -35,8 +35,8 @@ pushBoardCols verts y x rem colA colB decreases rem =
     True -> verts
     False ->
       let cs = cellSize ()
-          px = Float32.add (boardX ()) (Float32.mul (Float32.fromInt x) cs)
-          py = Float32.add (boardY ()) (Float32.mul (Float32.fromInt y) cs)
+          px = boardX () + Float32.fromInt x * cs
+          py = boardY () + Float32.fromInt y * cs
           col = case (x + y) % 2 == 0 of
             True -> colA
             False -> colB
@@ -60,10 +60,10 @@ pushSnakeEyes verts hx hy dir =
         Rules.DirLeft  -> (5.0f32, 5.0f32, 5.0f32, 14.0f32)
         Rules.DirUp    -> (5.0f32, 5.0f32, 14.0f32, 5.0f32)
         Rules.DirDown  -> (5.0f32, 14.0f32, 14.0f32, 14.0f32)
-      verts = Types.pushQuad2d verts (Float32.add hx e1x) (Float32.add hy e1y) 5.0f32 5.0f32 &white 0u32
-      verts = Types.pushQuad2d verts (Float32.add hx e2x) (Float32.add hy e2y) 5.0f32 5.0f32 &white 0u32
-      verts = Types.pushQuad2d verts (Float32.add hx (Float32.add e1x 1.5f32)) (Float32.add hy (Float32.add e1y 1.5f32)) 2.5f32 2.5f32 &pupil 0u32
-  in Types.pushQuad2d verts (Float32.add hx (Float32.add e2x 1.5f32)) (Float32.add hy (Float32.add e2y 1.5f32)) 2.5f32 2.5f32 &pupil 0u32
+      verts = Types.pushQuad2d verts (hx + e1x) (hy + e1y) 5.0f32 5.0f32 &white 0u32
+      verts = Types.pushQuad2d verts (hx + e2x) (hy + e2y) 5.0f32 5.0f32 &white 0u32
+      verts = Types.pushQuad2d verts (hx + (e1x + 1.5f32)) (hy + (e1y + 1.5f32)) 2.5f32 2.5f32 &pupil 0u32
+  in Types.pushQuad2d verts (hx + (e2x + 1.5f32)) (hy + (e2y + 1.5f32)) 2.5f32 2.5f32 &pupil 0u32
 
 pushSnakeLoop : Array Types.Vertex -> &Array Game.Cell -> Rules.Dir -> Int -> Int -> Int -> Array Types.Vertex
 pushSnakeLoop verts body dir total i rem decreases rem =
@@ -72,10 +72,10 @@ pushSnakeLoop verts body dir total i rem decreases rem =
     False ->
       let seg = Array.get body i
           cs = cellSize ()
-          px = Float32.add (boardX ()) (Float32.mul (Float32.fromInt seg.x) cs)
-          py = Float32.add (boardY ()) (Float32.mul (Float32.fromInt seg.y) cs)
+          px = boardX () + Float32.fromInt seg.x * cs
+          py = boardY () + Float32.fromInt seg.y * cs
           t = case total > 1 of
-            True -> Float32.div (Float32.fromInt i) (Float32.fromInt (total - 1))
+            True -> Float32.fromInt i / Float32.fromInt (total - 1)
             False -> 0.0f32
           headCol = Math.colorRgba 0.25f32 0.94f32 0.56f32 1.0f32
           tailCol = Math.colorRgba 0.10f32 0.52f32 0.36f32 1.0f32
@@ -83,8 +83,8 @@ pushSnakeLoop verts body dir total i rem decreases rem =
           pad = case i == 0 of
             True -> 1.0f32
             False -> 2.0f32
-          sz = Float32.sub cs (Float32.mul pad 2.0f32)
-          verts = Types.pushQuad2d verts (Float32.add px pad) (Float32.add py pad) sz sz &segCol 0u32
+          sz = cs - pad * 2.0f32
+          verts = Types.pushQuad2d verts (px + pad) (py + pad) sz sz &segCol 0u32
           verts = case i == 0 of
             True -> pushSnakeEyes verts px py dir
             False -> verts
@@ -98,23 +98,23 @@ buildFrame st uiIn =
       tileB = Math.colorRgba 0.10f32 0.14f32 0.20f32 1.0f32
       titleCol = Math.colorRgba 0.36f32 0.92f32 0.62f32 1.0f32
       cs = cellSize ()
-      bw = Float32.mul (Float32.fromInt (Rules.gridWidth ())) cs
-      bh = Float32.mul (Float32.fromInt (Rules.gridHeight ())) cs
+      bw = Float32.fromInt (Rules.gridWidth ()) * cs
+      bh = Float32.fromInt (Rules.gridHeight ()) * cs
       -- Top title bar
       verts = Font.pushText [] 16.0f32 14.0f32 3.0f32 &titleCol &"XYLEM SNAKE"
       -- Playfield border & checkerboard
-      verts = Types.pushQuad2d verts (Float32.sub (boardX ()) 3.0f32) (Float32.sub (boardY ()) 3.0f32)
-                (Float32.add bw 6.0f32) (Float32.add bh 6.0f32) &borderCol 0u32
+      verts = Types.pushQuad2d verts (boardX () - 3.0f32) (boardY () - 3.0f32)
+                (bw + 6.0f32) (bh + 6.0f32) &borderCol 0u32
       verts = pushBoardRows verts 0 (Rules.gridHeight ()) &tileA &tileB
       -- Food apple + tiny stem
-      fx = Float32.add (boardX ()) (Float32.mul (Float32.fromInt st.food.x) cs)
-      fy = Float32.add (boardY ()) (Float32.mul (Float32.fromInt st.food.y) cs)
+      fx = boardX () + Float32.fromInt st.food.x * cs
+      fy = boardY () + Float32.fromInt st.food.y * cs
       appleCol = Math.colorRgba 0.96f32 0.24f32 0.28f32 1.0f32
       shineCol = Math.colorRgba 1.0f32 0.72f32 0.72f32 1.0f32
       leafCol = Math.colorRgba 0.34f32 0.88f32 0.38f32 1.0f32
-      verts = Types.pushQuad2d verts (Float32.add fx 4.0f32) (Float32.add fy 5.0f32) 16.0f32 15.0f32 &appleCol 0u32
-      verts = Types.pushQuad2d verts (Float32.add fx 7.0f32) (Float32.add fy 7.0f32) 4.0f32 4.0f32 &shineCol 0u32
-      verts = Types.pushQuad2d verts (Float32.add fx 11.0f32) (Float32.add fy 2.0f32) 4.0f32 4.0f32 &leafCol 0u32
+      verts = Types.pushQuad2d verts (fx + 4.0f32) (fy + 5.0f32) 16.0f32 15.0f32 &appleCol 0u32
+      verts = Types.pushQuad2d verts (fx + 7.0f32) (fy + 7.0f32) 4.0f32 4.0f32 &shineCol 0u32
+      verts = Types.pushQuad2d verts (fx + 11.0f32) (fy + 2.0f32) 4.0f32 4.0f32 &leafCol 0u32
       -- Snake body & head
       snLen = Array.length &st.body
       verts = pushSnakeLoop verts &st.body st.dir snLen 0 snLen
@@ -144,7 +144,7 @@ buildFrame st uiIn =
       ctx = Widgets.label ctx &bestLbl 2.0f32
       ctx = Widgets.label ctx &lenLbl 2.0f32
       ms = Rules.tickIntervalMs st.score
-      spdRatio = Float32.div (Float32.fromInt (140 - ms)) 75.0f32
+      spdRatio = Float32.fromInt (140 - ms) / 75.0f32
       ctx = Widgets.progressBar ctx &"SPEED" spdRatio 12.0f32
       pauseLbl = case st.status of
         Rules.Paused -> "PLAY"

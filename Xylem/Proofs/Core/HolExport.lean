@@ -360,7 +360,6 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .uint64ToInt => some .uint64ToInt
   | .uint64WrapFromInt => some .uint64WrapFromInt
   | .uint64WrapToInt => some .uint64WrapToInt
-  | .floatNeg => some .floatNeg
   | .floatAbs => some .floatAbs
   | .floatSqrt => some .floatSqrt
   | .floatFromInt => some .floatFromInt
@@ -368,7 +367,6 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .floatToInt => some .floatToInt
   | .floatToBits => some .floatToBits
   | .floatFromBits => some .floatFromBits
-  | .float32Neg => some .float32Neg
   | .float32Abs => some .float32Abs
   | .float32Sqrt => some .float32Sqrt
   | .float32FromInt => some .float32FromInt
@@ -384,7 +382,6 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .byteWrapFromInt => some .byteWrapFromInt
   | .charFromInt => some .charFromInt
   | .charToInt => some .charToInt
-  | .boolDebug => some .debugScalar
   | .stringLength => some .stringLength
   | .stringFromInt => some .stringFromInt
   | .stringFromFloat => some .stringFromFloat
@@ -397,7 +394,6 @@ def builtinToCoreUnOp? : BuiltinOp -> Option CoreUnOp
   | .stringToBytes => some .stringToBytes
   | .strSliceLen => some .strSliceLen
   | .strSliceToString => some .strSliceToString
-  | .strSliceTrim => some .strSliceTrim
   | .strSliceAsBytes => some .strSliceAsBytes
   | .strSliceToBytes => some .strSliceToBytes
   | .arrayLength => some .arrayLength
@@ -443,30 +439,12 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .int32Compare => some (.fixedCompare .i32)
   | .uint32Compare => some (.fixedCompare .u32)
   | .uint64Compare => some (.fixedCompare .u64)
-  | .floatAdd => some .floatAdd
-  | .floatSub => some .floatSub
-  | .floatMul => some .floatMul
-  | .floatDiv => some .floatDiv
-  | .floatLt => some .floatLt
-  | .floatLe => some .floatLe
-  | .floatGt => some .floatGt
-  | .floatGe => some .floatGe
   | .floatCompare => some .floatCompare
-  | .float32Add => some .float32Add
-  | .float32Sub => some .float32Sub
-  | .float32Mul => some .float32Mul
-  | .float32Div => some .float32Div
-  | .float32Lt => some .float32Lt
-  | .float32Le => some .float32Le
-  | .float32Gt => some .float32Gt
-  | .float32Ge => some .float32Ge
   | .float32Compare => some .float32Compare
   | .floatMathBin isF32 mop => some (.floatMathBin isF32 mop)
   | .vecScale dim => some (.vecScale dim)
   | .vecDot dim => some (.vecDot dim)
   | .vec3Cross => some .vec3Cross
-  | .byteAdd => some .byteAdd
-  | .byteSub => some .byteSub
   | .byteCompare => some .byteCompare
   | .charCompare => some .charCompare
   | .intQuot => some .intQuot
@@ -475,10 +453,11 @@ def builtinToCoreBinOp? : BuiltinOp -> Option CoreBinOp
   | .boolCompare => some .boolCompare
   | .unitCompare => some .unitCompare
   | .stringAppend => some .stringAppend
+  | .stringAppendSlice => some .stringAppendSlice
+  | .stringPushChar => some .stringPushChar
   | .stringCompare => some .stringCompare
   | .stringByteAt => some .stringByteAt
   | .strSliceByteAt => some .strSliceByteAt
-  | .strSliceSplit => some .strSliceSplit
   | .strSliceCompare => some .strSliceCompare
   | .arrayGet => some .arrayGet
   | .arrayPush => some .arrayPush
@@ -557,6 +536,7 @@ def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
   | .stringTrySlice => some .stringTrySlice
   | .strSliceSub => some .strSliceSub
   | .strSliceTrySub => some .strSliceTrySub
+  | .strSliceCharAt => some .strSliceCharAt
   | _ => none
 
 /-- **100% `CorePrimOp` Coverage:** Every single constructor of `CorePrimOp` is covered by
@@ -622,6 +602,7 @@ theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
   | stringTrySlice => exact ⟨.stringTrySlice, rfl⟩
   | strSliceSub => exact ⟨.strSliceSub, rfl⟩
   | strSliceTrySub => exact ⟨.strSliceTrySub, rfl⟩
+  | strSliceCharAt => exact ⟨.strSliceCharAt, rfl⟩
 
 /-- Machine 64-bit container-length and handle-index bound matching `runtime/xylem_rt.c:151,453`:
     - `String`: `utf8ByteSize < i64Max.toNat` (`≤ INT64_MAX - 1`, leaving room for the C NUL terminator),

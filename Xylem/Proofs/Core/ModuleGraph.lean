@@ -155,8 +155,10 @@ theorem checkNoDupAndConstructs_nodup {seen : List String} {mods : List (String 
 theorem checkModuleImports_sound {allMods : List (String × Module)} {file : String} {m : Module}
     {seenAliases : List String} {imps : List ImportDecl}
     (h : checkModuleImports allMods file m seenAliases imps = .ok ()) :
-    ∀ imp ∈ imps, ∃ tf, tf ∈ allMods ∧ tf.2.name = imp.moduleName ∧
-      Layer.canImport m.layer tf.2.layer = true := by
+    ∀ imp ∈ imps,
+      (∃ b, findBuiltinModule? imp.moduleName = some b ∧ Layer.canImport m.layer b.layer = true) ∨
+      (∃ tf, tf ∈ allMods ∧ tf.2.name = imp.moduleName ∧
+        Layer.canImport m.layer tf.2.layer = true) := by
   induction imps generalizing seenAliases with
   | nil =>
     intro imp hin; cases hin
@@ -165,29 +167,43 @@ theorem checkModuleImports_sound {allMods : List (String × Module)} {file : Str
     by_cases halias : imp0.aliasName ∈ seenAliases
     · simp [halias] at h
     · simp only [List.contains_iff_mem, halias, ↓reduceIte] at h
-      cases hfind : allMods.find? (fun fm => fm.2.name == imp0.moduleName) with
-      | none => simp [hfind] at h
-      | some target =>
-        simp only [hfind] at h
-        cases hcan : Layer.canImport m.layer target.2.layer with
+      cases hb : findBuiltinModule? imp0.moduleName with
+      | some b =>
+        simp only [hb] at h
+        cases hcan : Layer.canImport m.layer b.layer with
         | false => simp [hcan] at h
         | true =>
           simp only [hcan, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
           intro imp hin
           cases hin with
-          | head =>
-            have hmem : target ∈ allMods := List.mem_of_find?_eq_some hfind
-            have hpred := List.find?_some hfind
-            have hname : target.2.name = imp0.moduleName := beq_iff_eq.mp hpred
-            exact ⟨target, hmem, hname, hcan⟩
-          | tail _ hrest =>
-            exact ih h imp hrest
+          | head => exact .inl ⟨b, hb, hcan⟩
+          | tail _ hrest => exact ih h imp hrest
+      | none =>
+        simp only [hb] at h
+        cases hfind : allMods.find? (fun fm => fm.2.name == imp0.moduleName) with
+        | none => simp [hfind] at h
+        | some target =>
+          simp only [hfind] at h
+          cases hcan : Layer.canImport m.layer target.2.layer with
+          | false => simp [hcan] at h
+          | true =>
+            simp only [hcan, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
+            intro imp hin
+            cases hin with
+            | head =>
+              have hmem : target ∈ allMods := List.mem_of_find?_eq_some hfind
+              have hpred := List.find?_some hfind
+              have hname : target.2.name = imp0.moduleName := beq_iff_eq.mp hpred
+              exact .inr ⟨target, hmem, hname, hcan⟩
+            | tail _ hrest =>
+              exact ih h imp hrest
 
 theorem checkAllImports_sound {allMods subset : List (String × Module)}
     (h : checkAllImports allMods subset = .ok ()) :
     ∀ fm ∈ subset, ∀ imp ∈ fm.2.imports,
-      ∃ tf, tf ∈ allMods ∧ tf.2.name = imp.moduleName ∧
-        Layer.canImport fm.2.layer tf.2.layer = true := by
+      (∃ b, findBuiltinModule? imp.moduleName = some b ∧ Layer.canImport fm.2.layer b.layer = true) ∨
+      (∃ tf, tf ∈ allMods ∧ tf.2.name = imp.moduleName ∧
+        Layer.canImport fm.2.layer tf.2.layer = true) := by
   induction subset with
   | nil =>
     intro fm hmem; cases hmem
@@ -203,10 +219,12 @@ theorem checkAllImports_sound {allMods subset : List (String × Module)}
       | head => exact checkModuleImports_sound h0
       | tail _ hrest => exact ih h fm hrest
 
-/-- Strict topological dependency order: every imported module appears at a strictly smaller index. -/
+/-- Strict topological dependency order: every imported module appears at a strictly smaller index,
+    except compiler-implemented modules, which have no source file to order. -/
 def TopoOrdered (xs : List (String × Module)) : Prop :=
   ∀ (i : Nat) (hi : i < xs.length) (imp : ImportDecl),
     imp ∈ (xs[i]).2.imports →
+    (findBuiltinModule? imp.moduleName).isSome = true ∨
     ∃ (j : Nat) (_ : j < i), (xs[j]).2.name = imp.moduleName
 
 private theorem list_partition_perm {α : Type} (p : α -> Bool) (xs : List α) :
@@ -229,15 +247,17 @@ private theorem list_partition_perm {α : Type} (p : α -> Bool) (xs : List α) 
 private theorem topoOrdered_append_ready {sorted ready : List (String × Module)}
     (hSorted : TopoOrdered sorted)
     (hReady : ∀ fm ∈ ready, ∀ imp ∈ fm.2.imports,
+      (findBuiltinModule? imp.moduleName).isSome = true ∨
       imp.moduleName ∈ sorted.map (fun x => x.2.name)) :
     TopoOrdered (sorted ++ ready) := by
   intro i hi imp himp
   by_cases hlt : i < sorted.length
   · have hget : (sorted ++ ready)[i] = sorted[i] := List.getElem_append_left hlt
     rw [hget] at himp
-    rcases hSorted i hlt imp himp with ⟨j, hj, hname⟩
+    rcases hSorted i hlt imp himp with hb | ⟨j, hj, hname⟩
+    · exact .inl hb
     have hjLen : j < sorted.length := Nat.lt_trans hj hlt
-    refine ⟨j, hj, ?_⟩
+    refine .inr ⟨j, hj, ?_⟩
     rw [List.getElem_append_left hjLen]
     exact hname
   · have hge : sorted.length ≤ i := Nat.le_of_not_lt hlt
@@ -248,10 +268,11 @@ private theorem topoOrdered_append_ready {sorted ready : List (String × Module)
     have hmemReady : ready[i - sorted.length]'(by
         have := List.length_append (as := sorted) (bs := ready)
         omega) ∈ ready := List.getElem_mem _
-    have hinMap := hReady _ hmemReady imp himp
+    rcases hReady _ hmemReady imp himp with hb | hinMap
+    · exact .inl hb
     rcases List.mem_map.mp hinMap with ⟨target, hmemSorted, htargetName⟩
     rcases List.getElem_of_mem hmemSorted with ⟨j, hjLen, hjEq⟩
-    refine ⟨j, Nat.lt_of_lt_of_le hjLen hge, ?_⟩
+    refine .inr ⟨j, Nat.lt_of_lt_of_le hjLen hge, ?_⟩
     rw [List.getElem_append_left hjLen, hjEq]
     exact htargetName
 
@@ -277,7 +298,7 @@ theorem kahnSortLoop_perm {fuel : Nat} {rem sorted out : List (String × Module)
     | cons r0 rrest =>
       dsimp only at h
       generalize hpart :
-        (r0 :: rrest).partition (fun fm => fm.2.imports.all (fun imp => done.contains imp.moduleName)) = pair at h
+        (r0 :: rrest).partition (fun fm => fm.2.imports.all (importReady done)) = pair at h
       rcases pair with ⟨ready, waiting⟩
       cases ready with
       | nil =>
@@ -286,7 +307,7 @@ theorem kahnSortLoop_perm {fuel : Nat} {rem sorted out : List (String × Module)
           simp at h
           subst h
           have hp := list_partition_perm
-            (fun fm : String × Module => fm.2.imports.all (fun imp => done.contains imp.moduleName))
+            (fun fm : String × Module => fm.2.imports.all (importReady done))
             (r0 :: rrest)
           rw [hpart] at hp
           simp at hp
@@ -294,7 +315,7 @@ theorem kahnSortLoop_perm {fuel : Nat} {rem sorted out : List (String × Module)
       | cons rd0 rdrest =>
         have hih := ih h
         have hp := list_partition_perm
-          (fun fm : String × Module => fm.2.imports.all (fun imp => done.contains imp.moduleName))
+          (fun fm : String × Module => fm.2.imports.all (importReady done))
           (r0 :: rrest)
         rw [hpart] at hp
         dsimp only at hp
@@ -321,7 +342,7 @@ theorem kahnSortLoop_topo {fuel : Nat} {rem sorted out : List (String × Module)
     | cons r0 rrest =>
       dsimp only at h
       generalize hpart :
-        (r0 :: rrest).partition (fun fm => fm.2.imports.all (fun imp => done.contains imp.moduleName)) = pair at h
+        (r0 :: rrest).partition (fun fm => fm.2.imports.all (importReady done)) = pair at h
       rcases pair with ⟨ready, waiting⟩
       cases ready with
       | nil =>
@@ -330,18 +351,21 @@ theorem kahnSortLoop_topo {fuel : Nat} {rem sorted out : List (String × Module)
         | cons _ _ => simp at h
       | cons rd0 rdrest =>
         have hReadyAll : ∀ fm ∈ (rd0 :: rdrest),
-            ∀ imp ∈ fm.2.imports, imp.moduleName ∈ sorted.map (fun x => x.2.name) := by
+            ∀ imp ∈ fm.2.imports, (findBuiltinModule? imp.moduleName).isSome = true ∨
+              imp.moduleName ∈ sorted.map (fun x => x.2.name) := by
           intro fm hmem imp himp
           have hfilt : (rd0 :: rdrest) =
-              (r0 :: rrest).filter (fun fm => fm.2.imports.all (fun imp => done.contains imp.moduleName)) := by
+              (r0 :: rrest).filter (fun fm => fm.2.imports.all (importReady done)) := by
             have := congrArg Prod.fst hpart
             rw [List.partition_eq_filter_filter] at this
             exact this.symm
           rw [hfilt, List.mem_filter] at hmem
           have hall := List.all_eq_true.mp hmem.2 imp himp
-          have hmemDone := List.contains_iff_mem.mp hall
-          rw [hDone] at hmemDone
-          exact hmemDone
+          rcases Bool.or_eq_true _ _ ▸ hall with hdone | hb
+          · have hmemDone := List.contains_iff_mem.mp hdone
+            rw [hDone] at hmemDone
+            exact .inr hmemDone
+          · exact .inl hb
         have hTopoNext := topoOrdered_append_ready hTopo hReadyAll
         have hDoneNext : done ++ (rd0 :: rdrest).map (fun fm => fm.2.name) =
             (sorted ++ (rd0 :: rdrest)).map (fun fm => fm.2.name) := by
@@ -357,6 +381,10 @@ private theorem validateAndSortModules_decompose {modules out : List (String × 
     kahnSortLoop (modules.length + 1) modules [] [] = .ok out := by
   unfold validateAndSortModules at h
   simp only [bind, Except.bind] at h
+  cases h0 : checkReservedNames modules with
+  | error e => simp [h0] at h
+  | ok u0 =>
+  simp only [h0] at h
   cases h1 : checkNoDupAndConstructs [] modules with
   | error e => simp [h1] at h
   | ok u1 =>
@@ -384,18 +412,21 @@ theorem validateAndSortModules_nodup_names {modules out : List (String × Module
   have ⟨hModNd, _⟩ := checkNoDupAndConstructs_nodup hnd
   exact (hp.map (fun fm => fm.2.name)).nodup_iff.mpr hModNd
 
-/-- Every import in every validated module resolves to a module in `out` permitted by `Layer.canImport`. -/
+/-- Every import in every validated module resolves to a compiler-implemented module or a module in `out`,
+    and `Layer.canImport` permits it either way. -/
 theorem validateAndSortModules_layers_valid {modules out : List (String × Module)}
     (h : validateAndSortModules modules = .ok out) :
     ∀ fm ∈ out, ∀ imp ∈ fm.2.imports,
-      ∃ tf, tf ∈ out ∧ tf.2.name = imp.moduleName ∧
-        Layer.canImport fm.2.layer tf.2.layer = true := by
+      (∃ b, findBuiltinModule? imp.moduleName = some b ∧ Layer.canImport fm.2.layer b.layer = true) ∨
+      (∃ tf, tf ∈ out ∧ tf.2.name = imp.moduleName ∧
+        Layer.canImport fm.2.layer tf.2.layer = true) := by
   have ⟨_, himps, hkahn⟩ := validateAndSortModules_decompose h
   have hp : out.Perm modules := by simpa using kahnSortLoop_perm hkahn
   intro fm hmem imp himp
   have hmemIn : fm ∈ modules := hp.mem_iff.mp hmem
-  rcases checkAllImports_sound himps fm hmemIn imp himp with ⟨tf, htfIn, hname, hcan⟩
-  exact ⟨tf, hp.mem_iff.mpr htfIn, hname, hcan⟩
+  rcases checkAllImports_sound himps fm hmemIn imp himp with hb | ⟨tf, htfIn, hname, hcan⟩
+  · exact .inl hb
+  · exact .inr ⟨tf, hp.mem_iff.mpr htfIn, hname, hcan⟩
 
 /-- Every `ffi` module in a validated unit is a strict leaf (zero imports, `foreign` declarations
     or flat C-layout `record` declarations only, each passing `checkFfiSignature` / `checkFfiFlatRecord`). -/

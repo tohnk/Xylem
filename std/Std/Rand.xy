@@ -68,7 +68,7 @@ nextFloat32 : Rng -> (Rng, Float32)
 nextFloat32 rng =
   let (rng, v64) = nextUInt64 rng
       top24 = UInt64.wrappingToInt (UInt64.lshr v64 40)
-      f = Float32.div (Float32.fromInt top24) 16777216.0f32
+      f = Float32.fromInt top24 / 16777216.0f32
   in (rng, f)
 
 -- Uniform Float (f64) in `[0.0, 1.0)` using top 53 bits.
@@ -76,7 +76,7 @@ nextFloat : Rng -> (Rng, Float)
 nextFloat rng =
   let (rng, v64) = nextUInt64 rng
       top53 = UInt64.wrappingToInt (UInt64.lshr v64 11)
-      f = Float.div (Float.fromInt top53) 9007199254740992.0
+      f = Float.fromInt top53 / 9007199254740992.0
   in (rng, f)
 
 nextBool : Rng -> (Rng, Bool)
@@ -110,6 +110,6 @@ test_rand_determinism () =
       _ = r2
       _ = u32
   in (a1 == a2) && (b1 == b2) && (a1 != b1)
-    && Float32.ge f32 0.0f32 && Float32.lt f32 1.0f32
-    && Float.ge f64 0.0 && Float.lt f64 1.0
+    && f32 >= 0.0f32 && f32 < 1.0f32
+    && f64 >= 0.0 && f64 < 1.0
     && inRange

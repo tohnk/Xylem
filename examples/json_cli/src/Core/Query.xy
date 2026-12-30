@@ -7,7 +7,6 @@ core module Core.Query exposing
   )
 
 import Std.Json
-import Std.String
 
 record JsonStats =
   { nodes : Int

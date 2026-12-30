@@ -13,8 +13,6 @@ core module Std.Path exposing
   , test_path_ops
   )
 
-import Std.String
-
 -- Pure lexical POSIX path manipulation (`/` separator, zero traps, zero OS calls).
 
 isAbsolute : &String -> Bool

@@ -14,7 +14,6 @@ core module Core.Protocol exposing
   , test_protocol_summarize
   )
 
-import Std.Array
 import Std.HashMap
 import Std.BTreeMap
 

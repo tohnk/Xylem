@@ -181,7 +181,7 @@ scanDigits sv pos rem decreases rem =
         False -> pos
 
 -- Exact signed 64-bit integer parser for pre-validated JSON integer tokens (optional `-`, digits only).
--- Accumulates negatively (`acc <= 0`) so `Int.min` (`-9223372036854775808`) never overflows intermediate bounds.
+-- Accumulates negatively (`acc <= 0`) so `Int.minValue` (`-9223372036854775808`) never overflows intermediate bounds.
 parseJsonIntNeg : StrSlice -> Int -> Int -> Int -> Bool -> Maybe Int
 parseJsonIntNeg sv i rem acc isNeg decreases rem =
   case rem <= 0 of
@@ -189,7 +189,7 @@ parseJsonIntNeg sv i rem acc isNeg decreases rem =
       case isNeg of
         True -> Just acc
         False ->
-          case acc == Int.min of
+          case acc == Int.minValue of
             True -> Nothing
             False -> Just (-acc)
     False ->
@@ -568,10 +568,10 @@ test_json_roundtrip () =
             Err _ -> False
           okIntBounds =
             (case parse &"9223372036854775807" of
-              Ok v -> v == JsonInt Int.max && stringify &v == "9223372036854775807"
+              Ok v -> v == JsonInt Int.maxValue && stringify &v == "9223372036854775807"
               Err _ -> False)
             && (case parse &"-9223372036854775808" of
-              Ok v -> v == JsonInt Int.min && stringify &v == "-9223372036854775808"
+              Ok v -> v == JsonInt Int.minValue && stringify &v == "-9223372036854775808"
               Err _ -> False)
             && (case parse &"9223372036854775808" of
               Ok (JsonNum _) -> True

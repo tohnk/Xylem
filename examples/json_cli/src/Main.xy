@@ -1,20 +1,14 @@
 shell module Main exposing (main)
 
+import Std.Process
+import Std.Dir
 import Std.Args
 import Std.Json
-import Std.String
 import Core.Query
-
-readTextFile : &String -> Result IoError String
-readTextFile path =
-  let f = try File.openRead path
-      defer File.close f
-      content = try File.readAll !f
-  in Ok content
 
 cmdStats : Console -> &String -> (Console, Int)
 cmdStats c path =
-  case readTextFile path of
+  case File.readText path of
     Err err ->
       let c = Console.eprint c &(String.append "io error: " (IoError.debug &err))
       in (c, 1)
@@ -31,7 +25,7 @@ cmdStats c path =
 
 cmdQuery : Console -> &String -> &String -> (Console, Int)
 cmdQuery c path keyPath =
-  case readTextFile path of
+  case File.readText path of
     Err err ->
       let c = Console.eprint c &(String.append "io error: " (IoError.debug &err))
       in (c, 1)
@@ -60,7 +54,7 @@ scanLoop dir entries i rem valid invalid decreases rem =
         False -> scanLoop dir entries (i + 1) (rem - 1) valid invalid
         True ->
           let full = String.append (copy dir) (String.append "/" (copy name))
-              isValid = case readTextFile &full of
+              isValid = case File.readText &full of
                 Err _ -> False
                 Ok raw ->
                   case Json.parse &raw of

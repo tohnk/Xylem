@@ -33,6 +33,7 @@ core module Std.String exposing
   , padLeft
   , padRight
   , fromChar
+  , chars
   , parseIntSlice
   , parseInt
   , parseFloatSlice
@@ -118,18 +119,18 @@ replaceLoop hay needle repl pos hlen rem acc decreases rem =
   in case
     | rem <= 0 || pos >= hlen -> acc
     | pos + nlen > hlen ->
-      String.append acc (StrSlice.toString (StrSlice.sub hay pos hlen))
+      String.appendSlice acc (StrSlice.sub hay pos hlen)
     | otherwise ->
       let searchRem = hlen - nlen - pos + 1
       in case indexOfSliceFrom hay needle pos searchRem nlen of
         Nothing ->
-          String.append acc (StrSlice.toString (StrSlice.sub hay pos hlen))
+          String.appendSlice acc (StrSlice.sub hay pos hlen)
         Just idx ->
           let acc =
                 case idx > pos of
-                  True -> String.append acc (StrSlice.toString (StrSlice.sub hay pos idx))
+                  True -> String.appendSlice acc (StrSlice.sub hay pos idx)
                   False -> acc
-              acc = String.append acc (copy repl)
+              acc = String.appendSlice acc (String.asSlice repl)
           in replaceLoop hay needle repl (idx + nlen) hlen (rem - 1) acc
 
 replace : &String -> &String -> &String -> String
@@ -228,8 +229,8 @@ joinLoop xs sep i rem acc decreases rem =
       let acc =
             case i == 0 of
               True -> acc
-              False -> String.append acc (copy sep)
-          acc = String.append acc (copy (Array.get xs i))
+              False -> String.appendSlice acc (String.asSlice sep)
+          acc = String.appendSlice acc (String.asSlice (Array.get xs i))
       in joinLoop xs sep (i + 1) (rem - 1) acc
 
 join : &Array String -> &String -> String
@@ -244,8 +245,8 @@ joinSlicesLoop xs sep i rem acc decreases rem =
       let acc =
             case i == 0 of
               True -> acc
-              False -> String.append acc (copy sep)
-          acc = String.append acc (StrSlice.toString (copy (Array.get xs i)))
+              False -> String.appendSlice acc (String.asSlice sep)
+          acc = String.appendSlice acc (copy (Array.get xs i))
       in joinSlicesLoop xs sep (i + 1) (rem - 1) acc
 
 joinSlices : &Array (StrSlice 'a) -> &String -> String
@@ -263,7 +264,7 @@ repeatPowLoop chunk rem acc decreases rem =
     False ->
       let acc =
             case rem % 2 == 1 of
-              True -> String.append acc (copy &chunk)
+              True -> String.appendSlice acc (String.asSlice &chunk)
               False -> acc
           half = rem / 2
       in case half <= 0 of
@@ -278,7 +279,7 @@ repeat s n =
     True -> ""
     False -> repeatPowLoop (copy s) n ""
 
--- Exact signed 64-bit integer parser (handles full `[Int.min, Int.max]` without overflow traps!).
+-- Exact signed 64-bit integer parser (handles full `[Int.minValue, Int.maxValue]` without overflow traps!).
 -- Accumulates negatively (`acc <= 0`) so `-9223372036854775808` never overflows intermediate bounds.
 parseNegDigits : StrSlice -> Int -> Int -> Int -> Bool -> Maybe Int
 parseNegDigits sv i rem acc isNeg decreases rem =
@@ -287,7 +288,7 @@ parseNegDigits sv i rem acc isNeg decreases rem =
       case isNeg of
         True -> Just acc
         False ->
-          case acc == Int.min of
+          case acc == Int.minValue of
             True -> Nothing
             False -> Just (-acc)
     False ->
@@ -296,7 +297,7 @@ parseNegDigits sv i rem acc isNeg decreases rem =
         False -> Nothing
         True ->
           let d = b - 48
-              -- Check `acc * 10 - d >= Int.min` safely via quotient/remainder against `Int.min = -9223372036854775808`
+              -- Check `acc * 10 - d >= Int.minValue` safely via quotient/remainder against `Int.minValue = -9223372036854775808`
               minDiv10 = -922337203685477580
           in case
             | acc < minDiv10 -> Nothing
@@ -378,66 +379,18 @@ parseFloat s = Float.parse (String.asSlice s)
 concat : &Array String -> String
 concat xs = join xs &""
 
--- Exact RFC 3629 UTF-8 encoding of any Unicode scalar `Char` into a 1..4 byte `String`.
 fromChar : Char -> String
-fromChar c =
-  let cp = Char.toInt c
-      bs = case
-        | cp <= 0x7F ->
-          [Byte.wrappingFromInt cp]
-        | cp <= 0x7FF ->
-          [ Byte.wrappingFromInt (0xC0 + (cp / 64))
-          , Byte.wrappingFromInt (0x80 + (cp % 64))
-          ]
-        | cp <= 0xFFFF ->
-          [ Byte.wrappingFromInt (0xE0 + (cp / 4096))
-          , Byte.wrappingFromInt (0x80 + ((cp / 64) % 64))
-          , Byte.wrappingFromInt (0x80 + (cp % 64))
-          ]
-        | otherwise ->
-          [ Byte.wrappingFromInt (0xF0 + (cp / 262144))
-          , Byte.wrappingFromInt (0x80 + ((cp / 4096) % 64))
-          , Byte.wrappingFromInt (0x80 + ((cp / 64) % 64))
-          , Byte.wrappingFromInt (0x80 + (cp % 64))
-          ]
-  in case String.fromUtf8 bs of
-    Ok s -> s
-    Err _ -> ""
+fromChar c = String.pushChar "" c
 
-isWsByte : Byte -> Bool
-isWsByte b =
-  let bi = Byte.toInt b
-  in bi == 32 || bi == 9 || bi == 10 || bi == 13
-
-trimStartLoop : StrSlice 'a -> Int -> Int -> Int
-trimStartLoop sv idx rem decreases rem =
-  case rem <= 0 || idx >= StrSlice.len sv of
-    True -> idx
-    False ->
-      case isWsByte (StrSlice.byteAt sv idx) of
-        True -> trimStartLoop sv (idx + 1) (rem - 1)
-        False -> idx
+-- Every character of `s`, in order.
+chars : &String -> Array Char
+chars s = StrSlice.chars (String.asSlice s)
 
 trimStartSlice : StrSlice 'a -> StrSlice 'a
-trimStartSlice sv =
-  let n = StrSlice.len sv
-      start = trimStartLoop sv 0 n
-  in StrSlice.sub sv start n
-
-trimEndLoop : StrSlice 'a -> Int -> Int -> Int
-trimEndLoop sv endIdx rem decreases rem =
-  case rem <= 0 || endIdx <= 0 of
-    True -> endIdx
-    False ->
-      case isWsByte (StrSlice.byteAt sv (endIdx - 1)) of
-        True -> trimEndLoop sv (endIdx - 1) (rem - 1)
-        False -> endIdx
+trimStartSlice sv = StrSlice.trimStart sv
 
 trimEndSlice : StrSlice 'a -> StrSlice 'a
-trimEndSlice sv =
-  let n = StrSlice.len sv
-      endIdx = trimEndLoop sv n n
-  in StrSlice.sub sv 0 endIdx
+trimEndSlice sv = StrSlice.trimEnd sv
 
 trimStart : &String -> String
 trimStart s = StrSlice.toString (trimStartSlice (String.asSlice s))
@@ -452,7 +405,7 @@ padLeft s width ch =
     True -> copy s
     False ->
       let p = fromChar ch
-      in String.append (repeat &p need) (copy s)
+      in String.appendSlice (repeat &p need) (String.asSlice s)
 
 padRight : &String -> Int -> Char -> String
 padRight s width ch =

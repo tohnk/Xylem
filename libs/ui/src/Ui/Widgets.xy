@@ -80,19 +80,19 @@ panel (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) x y w
       _ = contentW
       border = 2.0f32
       titleH = 26.0f32
-      verts = Types.pushQuad2d verts (Float32.sub x border) (Float32.sub y border)
-                (Float32.add w (Float32.mul border 2.0f32))
-                (Float32.add h (Float32.mul border 2.0f32)) &theme.panelBorder 0u32
+      verts = Types.pushQuad2d verts (x - border) (y - border)
+                (w + border * 2.0f32)
+                (h + border * 2.0f32) &theme.panelBorder 0u32
       verts = Types.pushQuad2d verts x y w h &theme.panelBg 0u32
       verts = Types.pushQuad2d verts x y w titleH &theme.titleBg 0u32
-      verts = Font.pushText verts (Float32.add x 8.0f32) (Float32.add y 6.0f32) 2.0f32 &theme.textColor title
+      verts = Font.pushText verts (x + 8.0f32) (y + 6.0f32) 2.0f32 &theme.textColor title
       pad = 10.0f32
   in UiCtx
     { input = input
     , theme = theme
-    , cursorX = Float32.add x pad
-    , cursorY = Float32.add (Float32.add y titleH) pad
-    , contentW = Math.maxF32 20.0f32 (Float32.sub w (Float32.mul pad 2.0f32))
+    , cursorX = x + pad
+    , cursorY = y + titleH + pad
+    , contentW = Math.maxF32 20.0f32 (w - pad * 2.0f32)
     , spacing = spacing
     , verts = verts
     }
@@ -100,12 +100,12 @@ panel (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) x y w
 label : UiCtx -> &String -> Float32 -> UiCtx
 label (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text scale =
   let verts = Font.pushText verts cursorX cursorY scale &theme.textColor text
-      lineH = Float32.add (Float32.mul 7.0f32 scale) spacing
+      lineH = 7.0f32 * scale + spacing
   in UiCtx
     { input = input
     , theme = theme
     , cursorX = cursorX
-    , cursorY = Float32.add cursorY lineH
+    , cursorY = cursorY + lineH
     , contentW = contentW
     , spacing = spacing
     , verts = verts
@@ -126,14 +126,14 @@ button (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text
       verts = Types.pushQuad2d verts cursorX cursorY contentW height &bg 0u32
       textScale = 2.0f32
       tw = Font.measureTextWidth text textScale
-      tx = Float32.add cursorX (Math.maxF32 6.0f32 (Float32.mul (Float32.sub contentW tw) 0.5f32))
-      ty = Float32.add cursorY (Math.maxF32 4.0f32 (Float32.mul (Float32.sub height 14.0f32) 0.5f32))
+      tx = cursorX + Math.maxF32 6.0f32 ((contentW - tw) * 0.5f32)
+      ty = cursorY + Math.maxF32 4.0f32 ((height - 14.0f32) * 0.5f32)
       verts = Font.pushText verts tx ty textScale &theme.textColor text
       nextCtx = UiCtx
         { input = input
         , theme = theme
         , cursorX = cursorX
-        , cursorY = Float32.add (Float32.add cursorY height) spacing
+        , cursorY = cursorY + height + spacing
         , contentW = contentW
         , spacing = spacing
         , verts = verts
@@ -144,17 +144,17 @@ progressBar : UiCtx -> &String -> Float32 -> Float32 -> UiCtx
 progressBar (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text ratio height =
   let r = Math.clampF32 ratio 0.0f32 1.0f32
       verts = Font.pushText verts cursorX cursorY 1.5f32 &theme.textColor text
-      barY = Float32.add cursorY 14.0f32
+      barY = cursorY + 14.0f32
       verts = Types.pushQuad2d verts cursorX barY contentW height &theme.barBg 0u32
-      fillW = Float32.mul contentW r
-      verts = case Float32.gt fillW 0.5f32 of
+      fillW = contentW * r
+      verts = case fillW > 0.5f32 of
         True -> Types.pushQuad2d verts cursorX barY fillW height &theme.accent 0u32
         False -> verts
   in UiCtx
     { input = input
     , theme = theme
     , cursorX = cursorX
-    , cursorY = Float32.add (Float32.add barY height) spacing
+    , cursorY = barY + height + spacing
     , contentW = contentW
     , spacing = spacing
     , verts = verts
@@ -162,33 +162,33 @@ progressBar (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts })
 
 slider : UiCtx -> &String -> Float32 -> Float32 -> Float32 -> Float32 -> (UiCtx, Float32)
 slider (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text val minVal maxVal height =
-  let span = Float32.sub maxVal minVal
+  let span = maxVal - minVal
       clamped = Math.clampF32 val minVal maxVal
       verts = Font.pushText verts cursorX cursorY 1.5f32 &theme.textColor text
-      trackY = Float32.add cursorY 14.0f32
+      trackY = cursorY + 14.0f32
       rect = Math.Rect { x = cursorX, y = trackY, w = contentW, h = height }
       hovered = Math.rectContains &rect input.mouseX input.mouseY
-      nextVal = case hovered && (input.mouseDown || input.mouseClicked) && Float32.gt contentW 1.0f32 of
+      nextVal = case hovered && (input.mouseDown || input.mouseClicked) && contentW > 1.0f32 of
         False -> clamped
         True ->
-          let t = Math.clampF32 (Float32.div (Float32.sub input.mouseX cursorX) contentW) 0.0f32 1.0f32
+          let t = Math.clampF32 ((input.mouseX - cursorX) / contentW) 0.0f32 1.0f32
           in Math.lerpF32 minVal maxVal t
-      ratio = case Float32.le (Float32.abs span) 0.000001f32 of
+      ratio = case Float32.abs span <= 0.000001f32 of
         True -> 0.0f32
-        False -> Math.clampF32 (Float32.div (Float32.sub nextVal minVal) span) 0.0f32 1.0f32
+        False -> Math.clampF32 ((nextVal - minVal) / span) 0.0f32 1.0f32
       verts = Types.pushQuad2d verts cursorX trackY contentW height &theme.barBg 0u32
-      fillW = Float32.mul contentW ratio
-      verts = case Float32.gt fillW 0.5f32 of
+      fillW = contentW * ratio
+      verts = case fillW > 0.5f32 of
         True -> Types.pushQuad2d verts cursorX trackY fillW height &theme.btnActive 0u32
         False -> verts
       knobW = 8.0f32
-      knobX = Float32.sub (Float32.add cursorX fillW) (Float32.mul knobW 0.5f32)
-      verts = Types.pushQuad2d verts knobX (Float32.sub trackY 2.0f32) knobW (Float32.add height 4.0f32) &theme.textColor 0u32
+      knobX = cursorX + fillW - knobW * 0.5f32
+      verts = Types.pushQuad2d verts knobX (trackY - 2.0f32) knobW (height + 4.0f32) &theme.textColor 0u32
       nextCtx = UiCtx
         { input = input
         , theme = theme
         , cursorX = cursorX
-        , cursorY = Float32.add (Float32.add trackY height) spacing
+        , cursorY = trackY + height + spacing
         , contentW = contentW
         , spacing = spacing
         , verts = verts
@@ -227,7 +227,7 @@ test_ui_widgets () =
       (ctx2, slVal2) = slider ctx2 &"SPD" 5.0f32 0.0f32 10.0f32 12.0f32
       _ = finish ctx2
   in clicked1 && not clicked2
-    && Float32.lt (Float32.abs (Float32.sub slVal 5.0f32)) 0.01f32
-    && Float32.gt slVal2 4.5f32 && Float32.lt slVal2 5.5f32
+    && Float32.abs (slVal - 5.0f32) < 0.01f32
+    && slVal2 > 4.5f32 && slVal2 < 5.5f32
     && Array.length &verts > 120
     && (Array.length &verts % 6 == 0)

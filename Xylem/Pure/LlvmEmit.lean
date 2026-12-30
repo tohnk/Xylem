@@ -1622,19 +1622,6 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {lR} = extractvalue \{ ptr, i64 } {aStr}, 1" st
     let st := emitLine s!"  {r} = call ptr @xylem_strslice_to_string(ptr {pR}, i64 {lR})" st
     .ok (r, st)
-  | .strSliceTrim =>
-    let (pR, st) := freshReg "trp" st
-    let (lR, st) := freshReg "trl" st
-    let (opSlot, st) := emitEntryAlloca "trop" "ptr" st
-    let (olSlot, st) := emitEntryAlloca "trol" "i64" st
-    let (op, st) := freshReg "trnp" st
-    let (ol, st) := freshReg "trnl" st
-    let st := emitLine s!"  {pR} = extractvalue \{ ptr, i64 } {aStr}, 0" st
-    let st := emitLine s!"  {lR} = extractvalue \{ ptr, i64 } {aStr}, 1" st
-    let st := emitLine s!"  call void @xylem_strslice_trim(ptr {pR}, i64 {lR}, ptr {opSlot}, ptr {olSlot})" st
-    let st := emitLine s!"  {op} = load ptr, ptr {opSlot}" st
-    let st := emitLine s!"  {ol} = load i64, ptr {olSlot}" st
-    .ok (emitMakePair "ptr" op "i64" ol st)
   | .hashScalar =>
     let fnvOff := "-3750763034362895579"
     match argTy.unborrow with
@@ -2205,22 +2192,6 @@ private def emitUnaryOp (prog : CoreProgram) (op : CoreUnOp) (aStr : String) (ar
     let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
     let (resVal, st) <- emitResultPtrNonNull prog resName arrPtr errVal true st
     .ok (emitMakePair "ptr" aStr resLlvm resVal st)
-  | .fileReadText => do
-    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.readText"
-    let (errSlot, st) := emitEntryAlloca "rterrp" "i64" st
-    let (sPtr, st) := freshReg "rtstr" st
-    let (errVal, st) := freshReg "rterr" st
-    let st := emitLine s!"  {sPtr} = call ptr @xylem_file_read_text_path(ptr {aStr}, ptr {errSlot})" st
-    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
-    emitResultPtrNonNull prog resName sPtr errVal true st
-  | .fileReadFileBytes => do
-    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.readFileBytes"
-    let (errSlot, st) := emitEntryAlloca "rfberrp" "i64" st
-    let (arrPtr, st) := freshReg "rfbarr" st
-    let (errVal, st) := freshReg "rfberr" st
-    let st := emitLine s!"  {arrPtr} = call ptr @xylem_file_read_bytes_path(ptr {aStr}, ptr {errSlot})" st
-    let st := emitLine s!"  {errVal} = load i64, ptr {errSlot}" st
-    emitResultPtrNonNull prog resName arrPtr errVal true st
   | .fileClose => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.close"
     let (errVal, st) := freshReg "cerr" st
@@ -2867,6 +2838,16 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
   | .stringAppend =>
     let (r, st) := freshReg "sapp" st
     .ok (r, emitLine s!"  {r} = call ptr @xylem_str_append(ptr {lhs}, ptr {rhs})" st)
+  | .stringAppendSlice =>
+    let (sPtr, st) := freshReg "sasp" st
+    let (sLen, st) := freshReg "sasl" st
+    let (r, st) := freshReg "sas" st
+    let st := emitLine s!"  {sPtr} = extractvalue \{ ptr, i64 } {rhs}, 0" st
+    let st := emitLine s!"  {sLen} = extractvalue \{ ptr, i64 } {rhs}, 1" st
+    .ok (r, emitLine s!"  {r} = call ptr @xylem_str_append_slice(ptr {lhs}, ptr {sPtr}, i64 {sLen})" st)
+  | .stringPushChar =>
+    let (r, st) := freshReg "spc" st
+    .ok (r, emitLine s!"  {r} = call ptr @xylem_str_push_char(ptr {lhs}, i32 {rhs})" st)
   | .stringCompare =>
     let (r, st) := freshReg "scmp" st
     .ok (r, emitLine s!"  {r} = call i32 @xylem_str_cmp(ptr {lhs}, ptr {rhs})" st)
@@ -3022,14 +3003,6 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let st := emitLine s!"  {slot} = getelementptr inbounds i8, ptr {sPtr}, i64 {rhs}" st
     let st := emitLine s!"  {val} = load i8, ptr {slot}" st
     .ok (val, st)
-  | .strSliceSplit =>
-    let (sPtr, st) := freshReg "sp_p" st
-    let (sLen, st) := freshReg "sp_l" st
-    let (arr, st) := freshReg "sp_r" st
-    let st := emitLine s!"  {sPtr} = extractvalue \{ ptr, i64 } {lhs}, 0" st
-    let st := emitLine s!"  {sLen} = extractvalue \{ ptr, i64 } {lhs}, 1" st
-    let st := emitLine s!"  {arr} = call ptr @xylem_strslice_split(ptr {sPtr}, i64 {sLen}, i32 {rhs})" st
-    .ok (arr, st)
   | .eqStrSlice =>
     let (p1, st) := freshReg "ssp1" st
     let (l1, st) := freshReg "ssl1" st
@@ -3199,9 +3172,6 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
   | .consoleEprintRaw =>
     let st := emitLine s!"  call void @xylem_console_eprint_raw(ptr {rhs})" st
     .ok (lhs, st)
-  | .consolePrintInt =>
-    let st := emitLine s!"  call void @xylem_console_print_int(i64 {rhs})" st
-    .ok (lhs, st)
   | .fileWrite => do
     let (errVal, st) := freshReg "werr" st
     let st := emitLine s!"  {errVal} = call i64 @xylem_file_write(ptr {lhs}, ptr {rhs})" st
@@ -3216,16 +3186,6 @@ private def emitBinOp (prog : CoreProgram) (op : CoreBinOp) (lhs rhs : String)
     let resLlvm <- llvmTyChecked prog (.adt resName)
     let (resVal, st) <- emitResultUnitFromErr prog resName errVal true st
     .ok (emitMakePair "ptr" lhs resLlvm resVal st)
-  | .fileWriteText => do
-    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.writeText"
-    let (errVal, st) := freshReg "wterr" st
-    let st := emitLine s!"  {errVal} = call i64 @xylem_file_write_text_path(ptr {lhs}, ptr {rhs})" st
-    emitResultUnitFromErr prog resName errVal true st
-  | .fileWriteFileBytes => do
-    let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.writeFileBytes"
-    let (errVal, st) := freshReg "wfberr" st
-    let st := emitLine s!"  {errVal} = call i64 @xylem_file_write_bytes_path(ptr {lhs}, ptr {rhs})" st
-    emitResultUnitFromErr prog resName errVal true st
   | .fileRename => do
     let resName <- match resTy with | .adt n => .ok n | _ => .error "unexpected return type for File.rename"
     let (errVal, st) := freshReg "rnerr" st
@@ -5065,6 +5025,34 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitLabel mergeLbl st
     let (phiR, st) := freshReg "sttsubm" st
     .ok (phiR, emitLine s!"  {phiR} = phi {mbLlvm} [ {jVal}, %{justEnd} ], [ {nVal}, %{nothEnd} ]" st)
+  | .strSliceCharAt, [slAtom, idxAtom] => do
+    let mbName <- match retTy with | .adt n => .ok n | _ => .error "unexpected return type for StrSlice.charAt"
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let slStr <- renderAtom vmap slAtom
+    let iStr <- renderAtom vmap idxAtom
+    let (basePtr, st) := freshReg "stcap" st
+    let (baseLen, st) := freshReg "stcal" st
+    let (cp, st) := freshReg "stcac" st
+    let (ok, st) := freshReg "stcao" st
+    let (justLbl, st) := freshLbl "stca_just" st
+    let (nothLbl, st) := freshLbl "stca_noth" st
+    let (mergeLbl, st) := freshLbl "stca_merge" st
+    let st := emitLine s!"  {basePtr} = extractvalue \{ ptr, i64 } {slStr}, 0" st
+    let st := emitLine s!"  {baseLen} = extractvalue \{ ptr, i64 } {slStr}, 1" st
+    let st := emitLine s!"  {cp} = call i32 @xylem_strslice_char_at(ptr {basePtr}, i64 {baseLen}, i64 {iStr})" st
+    let st := emitLine s!"  {ok} = icmp sge i32 {cp}, 0" st
+    let st := emitLine s!"  br i1 {ok}, label %{justLbl}, label %{nothLbl}" st
+    let st := emitLabel justLbl st
+    let (jVal, st) <- emitMakeCtor prog mbName 1 [("i32", cp)] st
+    let justEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel nothLbl st
+    let (nVal, st) <- emitMakeCtor prog mbName 0 [] st
+    let nothEnd := st.currentBlock
+    let st := emitLine s!"  br label %{mergeLbl}" st
+    let st := emitLabel mergeLbl st
+    let (phiR, st) := freshReg "stcam" st
+    .ok (phiR, emitLine s!"  {phiR} = phi {mbLlvm} [ {jVal}, %{justEnd} ], [ {nVal}, %{nothEnd} ]" st)
   | _, _ => .error "arity/type mismatch in Core IR primCall LLVM emission"
 
 private structure TailCtx where
@@ -6705,6 +6693,9 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare void @xylem_str_free(ptr)"
        , "declare i64 @xylem_str_len(ptr)"
        , "declare ptr @xylem_str_append(ptr, ptr)"
+       , "declare ptr @xylem_str_append_slice(ptr, ptr, i64)"
+       , "declare ptr @xylem_str_push_char(ptr, i32)"
+       , "declare i32 @xylem_strslice_char_at(ptr, i64, i64)"
        , "declare ptr @xylem_str_from_int(i64)"
        , "declare zeroext i1 @xylem_str_eq(ptr, ptr)"
        , "declare i32 @xylem_str_cmp(ptr, ptr)"
@@ -6732,8 +6723,6 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare zeroext i1 @xylem_strslice_eq(ptr, i64, ptr, i64)"
        , "declare i32 @xylem_strslice_cmp(ptr, i64, ptr, i64)"
        , "declare ptr @xylem_strslice_to_string(ptr, i64)"
-       , "declare void @xylem_strslice_trim(ptr, i64, ptr, ptr)"
-       , "declare ptr @xylem_strslice_split(ptr, i64, i32)"
        , "declare i64 @xylem_hash_bytes(ptr, i64)"
        , "declare i64 @xylem_hash_str(ptr)"
        , "declare ptr @xylem_debug_const(i64)"
@@ -6833,7 +6822,6 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare void @xylem_console_print_raw(ptr)"
        , "declare void @xylem_console_eprint(ptr)"
        , "declare void @xylem_console_eprint_raw(ptr)"
-       , "declare void @xylem_console_print_int(i64)"
        , "declare ptr @xylem_console_read_line(ptr)"
        , "declare ptr @xylem_console_read_line_cancel(i64, i64, ptr)"
        , "declare ptr @xylem_file_open_write(ptr, ptr)"
@@ -6843,10 +6831,6 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare i64 @xylem_file_write_bytes(ptr, ptr)"
        , "declare ptr @xylem_file_read_all(ptr, ptr)"
        , "declare ptr @xylem_file_read_bytes(ptr, ptr)"
-       , "declare ptr @xylem_file_read_text_path(ptr, ptr)"
-       , "declare i64 @xylem_file_write_text_path(ptr, ptr)"
-       , "declare ptr @xylem_file_read_bytes_path(ptr, ptr)"
-       , "declare i64 @xylem_file_write_bytes_path(ptr, ptr)"
        , "declare i64 @xylem_file_close(ptr)"
        , "declare zeroext i1 @xylem_file_exists(ptr)"
        , "declare i64 @xylem_file_remove(ptr)"

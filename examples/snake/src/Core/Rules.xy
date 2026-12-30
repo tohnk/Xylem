@@ -87,11 +87,7 @@ nextHeadY y dir =
         _ -> y
 
 clampScore : Int -> Int
-clampScore s =
-  case
-    | s < 0 -> 0
-    | s > 1000000 -> 1000000
-    | otherwise -> s
+clampScore s = Int.clamp s 0 1000000
 
 stepScore : Int -> Int
 stepScore s = clampScore (clampScore s + 10)

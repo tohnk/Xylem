@@ -206,7 +206,7 @@ def resolveImportedSources (initialSources : List (String × String))
     let p : System.FilePath := fp
     if let some par := p.parent then
       searchDirs := appendUniquePath searchDirs par
-    match parse src with
+    match parseModule src with
     | .ok m =>
       loadedModNames := m.name :: loadedModNames
       for imp in m.imports do
@@ -236,7 +236,7 @@ def resolveImportedSources (initialSources : List (String × String))
         let fpStr := foundPath.toString
         loaded := loaded ++ [(fpStr, src)]
         loadedModNames := modName :: loadedModNames
-        match parse src with
+        match parseModule src with
         | .ok m =>
           for imp in m.imports do
             if !loadedModNames.contains imp.moduleName && !pendingImports.contains imp.moduleName then
@@ -686,7 +686,7 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
   let mut modAliasList : List (String × String) := []
   let mut aliasIdx : Nat := 0
   for (fp, src) in initSources do
-    match parse src with
+    match parseModule src with
     | .error e =>
       let d : Diag := { severity := .error, file := fp, span := e.span, message := e.message }
       return .error d.format

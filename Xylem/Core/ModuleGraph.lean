@@ -1,4 +1,5 @@
 import Xylem.Core.Ast
+import Xylem.Core.BuiltinModules
 
 namespace Xylem.Core
 
@@ -249,20 +250,29 @@ def checkModuleImports (allModules : List (String × Module)) (file : String) (m
     if seenAliases.contains imp.aliasName then
       .error { file := file, span := imp.span, message := s!"duplicate import alias `{imp.aliasName}` in module `{m.name}`" }
     else
-      match allModules.find? (fun (_, tm) => tm.name == imp.moduleName) with
+      let layerViolation (target : Layer) : ModuleError :=
+        { file := file, span := imp.span, message := s!"layer violation: `{m.layer.name}` module `{m.name}` cannot import `{target.name}` module `{imp.moduleName}`" }
+      match findBuiltinModule? imp.moduleName with
+      | some b =>
+        if !Layer.canImport m.layer b.layer then .error (layerViolation b.layer)
+        else checkModuleImports allModules file m (imp.aliasName :: seenAliases) rest
       | none =>
-        .error { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
-      | some (_, target) =>
-        if !Layer.canImport m.layer target.layer then
-          .error { file := file, span := imp.span, message := s!"layer violation: `{m.layer.name}` module `{m.name}` cannot import `{target.layer.name}` module `{target.name}`" }
-        else
-          checkModuleImports allModules file m (imp.aliasName :: seenAliases) rest
+        match allModules.find? (fun (_, tm) => tm.name == imp.moduleName) with
+        | none =>
+          .error { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
+        | some (_, target) =>
+          if !Layer.canImport m.layer target.layer then .error (layerViolation target.layer)
+          else checkModuleImports allModules file m (imp.aliasName :: seenAliases) rest
 
 def checkAllImports (allModules : List (String × Module)) : List (String × Module) -> Except ModuleError Unit
   | [] => .ok ()
   | (file, m) :: rest => do
     checkModuleImports allModules file m [] m.imports
     checkAllImports allModules rest
+
+/-- An import can be compiled against once its module is sorted; compiler-implemented modules always can. -/
+def importReady (doneNames : List String) (imp : ImportDecl) : Bool :=
+  doneNames.contains imp.moduleName || (findBuiltinModule? imp.moduleName).isSome
 
 def kahnSortLoop (fuel : Nat) (remaining sorted : List (String × Module)) (doneNames : List String) :
     Except ModuleError (List (String × Module)) :=
@@ -278,7 +288,7 @@ def kahnSortLoop (fuel : Nat) (remaining sorted : List (String × Module)) (done
     | _ :: _ =>
       let (ready, waiting) :=
         remaining.partition fun (_, m) =>
-          m.imports.all (fun imp => doneNames.contains imp.moduleName)
+          m.imports.all (importReady doneNames)
       match ready with
       | [] =>
         match waiting with
@@ -288,10 +298,19 @@ def kahnSortLoop (fuel : Nat) (remaining sorted : List (String × Module)) (done
       | _ :: _ =>
         kahnSortLoop fuel' waiting (sorted ++ ready) (doneNames ++ ready.map (fun (_, m) => m.name))
 
+/-- Source files cannot take the name of a compiler-implemented module: an import of it would never reach them. -/
+def checkReservedNames : List (String × Module) -> Except ModuleError Unit
+  | [] => .ok ()
+  | (file, m) :: rest =>
+    if (findBuiltinModule? m.name).isSome then
+      .error { file := file, span := m.span, message := s!"module name `{m.name}` is reserved for a compiler-implemented module" }
+    else checkReservedNames rest
+
 /-- Validate 4-layer boundaries, construct permissions, and acyclicity across a module set,
     returning `(filePath, Module)` pairs sorted in topological dependency order. -/
 def validateAndSortModules (modules : List (String × Module)) :
     Except ModuleError (List (String × Module)) := do
+  checkReservedNames modules
   checkNoDupAndConstructs [] modules
   checkAllImports modules modules
   kahnSortLoop (modules.length + 1) modules [] []

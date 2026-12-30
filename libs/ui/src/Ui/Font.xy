@@ -95,7 +95,7 @@ pushGlyphColLoop verts gx gy scale col rowMask c rem decreases rem =
       let verts = case bitSet5 rowMask c of
             False -> verts
             True ->
-              let px = Float32.add gx (Float32.mul (Float32.fromInt c) scale)
+              let px = gx + Float32.fromInt c * scale
               in Types.pushQuad2d verts px gy scale scale col 0u32
       in pushGlyphColLoop verts gx gy scale col rowMask (c + 1) (rem - 1)
 
@@ -106,7 +106,7 @@ pushGlyphRowLoop verts gx gy scale col rows r rem decreases rem =
   case rem <= 0 of
     True -> verts
     False ->
-      let py = Float32.add gy (Float32.mul (Float32.fromInt r) scale)
+      let py = gy + Float32.fromInt r * scale
           mask = rowAt (copy rows) r
           verts = pushGlyphColLoop verts gx py scale col mask 0 5
       in pushGlyphRowLoop verts gx gy scale col rows (r + 1) (rem - 1)
@@ -120,7 +120,7 @@ pushTextLoop verts x y scale col sv i rem decreases rem =
     False ->
       let b = Byte.toInt (StrSlice.byteAt sv i)
           rows = glyphRows b
-          gx = Float32.add x (Float32.mul (Float32.fromInt (i * 6)) scale)
+          gx = x + Float32.fromInt (i * 6) * scale
           verts = pushGlyphRowLoop verts gx y scale col rows 0 7
       in pushTextLoop verts x y scale col sv (i + 1) (rem - 1)
 
@@ -129,7 +129,7 @@ measureTextWidth s scale =
   let n = String.length s
   in case n <= 0 of
     True -> 0.0f32
-    False -> Float32.mul (Float32.fromInt (n * 6 - 1)) scale
+    False -> Float32.fromInt (n * 6 - 1) * scale
 
 pushText : Array Types.Vertex -> Float32 -> Float32 -> Float32 -> &Math.Color -> &String -> Array Types.Vertex
 pushText verts x y scale col text =
@@ -143,4 +143,4 @@ test_ui_font () =
       w = measureTextWidth &"HI 42" 2.0f32
   in Array.length &vs > 60
     && (Array.length &vs % 6 == 0)
-    && Float32.gt w 50.0f32
+    && w > 50.0f32

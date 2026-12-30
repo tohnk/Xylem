@@ -405,6 +405,7 @@ void xylem_print_unit(void) {
 typedef struct XyString {
     int64_t len;
     uint8_t *data; /* Always NUL-terminated at data[len] */
+    int64_t cap;   /* Content bytes `data` can hold, excluding the NUL (`cap >= len`) */
 } XyString;
 
 XyString *xylem_str_from_lit(const uint8_t *bytes, int64_t len) {
@@ -419,6 +420,7 @@ XyString *xylem_str_from_lit(const uint8_t *bytes, int64_t len) {
     buf[len] = '\0';
     s->len = len;
     s->data = buf;
+    s->cap = len;
     return s;
 }
 
@@ -438,25 +440,94 @@ int64_t xylem_str_len(const XyString *s) {
     return s->len;
 }
 
-XyString *xylem_str_append(XyString *a, XyString *b) {
-    if (a->len > INT64_MAX - b->len - 1) {
+/* Append `n` bytes to the uniquely owned `a` in place, growing geometrically so that repeated
+   appends cost amortized O(n). `src` must not point into `a`. */
+static void xylem_str_push_bytes(XyString *a, const uint8_t *src, int64_t n) {
+    if (n <= 0) {
+        return;
+    }
+    if (a->len > INT64_MAX - n - 1) {
         xylem_trap("string length overflow");
     }
-    int64_t total = a->len + b->len;
-    XyString *out = (XyString *)xylem_alloc((int64_t)sizeof(XyString));
-    uint8_t *buf = (uint8_t *)xylem_alloc(total + 1);
-    if (a->len > 0) {
-        memcpy(buf, a->data, (size_t)a->len);
+    int64_t total = a->len + n;
+    if (total > a->cap) {
+        int64_t new_cap = (a->cap > (INT64_MAX - 1) / 2) ? total : a->cap * 2;
+        if (new_cap < total) {
+            new_cap = total;
+        }
+        if (new_cap < 16) {
+            new_cap = 16;
+        }
+        uint8_t *buf = (uint8_t *)xylem_alloc(new_cap + 1);
+        if (a->len > 0) {
+            memcpy(buf, a->data, (size_t)a->len);
+        }
+        xylem_free(a->data);
+        a->data = buf;
+        a->cap = new_cap;
     }
-    if (b->len > 0) {
-        memcpy(buf + a->len, b->data, (size_t)b->len);
-    }
-    buf[total] = '\0';
-    out->len = total;
-    out->data = buf;
-    xylem_str_free(a);
+    memcpy(a->data + a->len, src, (size_t)n);
+    a->data[total] = '\0';
+    a->len = total;
+}
+
+XyString *xylem_str_append(XyString *a, XyString *b) {
+    xylem_str_push_bytes(a, b->data, b->len);
     xylem_str_free(b);
-    return out;
+    return a;
+}
+
+XyString *xylem_str_append_slice(XyString *a, const uint8_t *ptr, int64_t len) {
+    xylem_str_push_bytes(a, ptr, len);
+    return a;
+}
+
+/* `cp` is a valid Unicode scalar (guaranteed by the `Char` type), so the encoding is valid UTF-8. */
+XyString *xylem_str_push_char(XyString *a, uint32_t cp) {
+    uint8_t b[4];
+    int64_t n;
+    if (cp <= 0x7FU) {
+        b[0] = (uint8_t)cp;
+        n = 1;
+    } else if (cp <= 0x7FFU) {
+        b[0] = (uint8_t)(0xC0U | (cp >> 6));
+        b[1] = (uint8_t)(0x80U | (cp & 0x3FU));
+        n = 2;
+    } else if (cp <= 0xFFFFU) {
+        b[0] = (uint8_t)(0xE0U | (cp >> 12));
+        b[1] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+        b[2] = (uint8_t)(0x80U | (cp & 0x3FU));
+        n = 3;
+    } else {
+        b[0] = (uint8_t)(0xF0U | (cp >> 18));
+        b[1] = (uint8_t)(0x80U | ((cp >> 12) & 0x3FU));
+        b[2] = (uint8_t)(0x80U | ((cp >> 6) & 0x3FU));
+        b[3] = (uint8_t)(0x80U | (cp & 0x3FU));
+        n = 4;
+    }
+    xylem_str_push_bytes(a, b, n);
+    return a;
+}
+
+/* Decode the character starting at byte `off` of a valid UTF-8 view. Returns -1 when `off` is out of
+   range or falls inside a multi-byte character. */
+int32_t xylem_strslice_char_at(const uint8_t *p, int64_t len, int64_t off) {
+    if (off < 0 || off >= len) {
+        return -1;
+    }
+    uint32_t b0 = p[off];
+    if (b0 < 0x80U) {
+        return (int32_t)b0;
+    }
+    int64_t n = (b0 >= 0xF0U) ? 4 : (b0 >= 0xE0U) ? 3 : (b0 >= 0xC0U) ? 2 : 0;
+    if (n == 0 || n > len - off) {
+        return -1;
+    }
+    uint32_t cp = b0 & (0xFFU >> (n + 1));
+    for (int64_t i = 1; i < n; i++) {
+        cp = (cp << 6) | (p[off + i] & 0x3FU);
+    }
+    return (int32_t)cp;
 }
 
 __attribute__((format(printf, 1, 2)))
@@ -751,73 +822,6 @@ int32_t xylem_strslice_cmp(const uint8_t *p1, int64_t l1, const uint8_t *p2, int
 
 XyString *xylem_strslice_to_string(const uint8_t *ptr, int64_t len) {
     return xylem_str_from_lit(ptr, len);
-}
-
-void xylem_strslice_trim(const uint8_t *ptr, int64_t len, const uint8_t **out_ptr, int64_t *out_len) {
-    int64_t s = 0;
-    int64_t e = len;
-    while (s < e) {
-        uint8_t b = ptr[s];
-        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
-            s += 1;
-        } else {
-            break;
-        }
-    }
-    while (e > s) {
-        uint8_t b = ptr[e - 1];
-        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
-            e -= 1;
-        } else {
-            break;
-        }
-    }
-    *out_len = e - s;
-    *out_ptr = (e > s) ? (ptr + s) : xylem_empty_buf_sentinel;
-}
-
-XyArray *xylem_strslice_split(const uint8_t *ptr, int64_t len, uint32_t delim_cp) {
-    uint8_t d[4];
-    int64_t dlen = 0;
-    if (delim_cp <= 0x7FU) {
-        d[0] = (uint8_t)delim_cp;
-        dlen = 1;
-    } else if (delim_cp <= 0x7FFU) {
-        d[0] = (uint8_t)(0xC0U | (delim_cp >> 6));
-        d[1] = (uint8_t)(0x80U | (delim_cp & 0x3FU));
-        dlen = 2;
-    } else if (delim_cp <= 0xFFFFU) {
-        d[0] = (uint8_t)(0xE0U | (delim_cp >> 12));
-        d[1] = (uint8_t)(0x80U | ((delim_cp >> 6) & 0x3FU));
-        d[2] = (uint8_t)(0x80U | (delim_cp & 0x3FU));
-        dlen = 3;
-    } else {
-        d[0] = (uint8_t)(0xF0U | (delim_cp >> 18));
-        d[1] = (uint8_t)(0x80U | ((delim_cp >> 12) & 0x3FU));
-        d[2] = (uint8_t)(0x80U | ((delim_cp >> 6) & 0x3FU));
-        d[3] = (uint8_t)(0x80U | (delim_cp & 0x3FU));
-        dlen = 4;
-    }
-    XyArray *arr = xylem_arr_new((int64_t)sizeof(XySliceView), 4);
-    int64_t seg_start = 0;
-    int64_t pos = 0;
-    while (pos < len) {
-        if (pos + dlen <= len && memcmp(ptr + pos, d, (size_t)dlen) == 0) {
-            XySliceView *slot = (XySliceView *)xylem_arr_push_slot(arr);
-            int64_t slen = pos - seg_start;
-            slot->ptr = (slen > 0) ? (void *)(ptr + seg_start) : (void *)xylem_empty_buf_sentinel;
-            slot->len = slen;
-            pos += dlen;
-            seg_start = pos;
-        } else {
-            pos += 1;
-        }
-    }
-    XySliceView *last = (XySliceView *)xylem_arr_push_slot(arr);
-    int64_t slen = len - seg_start;
-    last->ptr = (slen > 0) ? (void *)(ptr + seg_start) : (void *)xylem_empty_buf_sentinel;
-    last->len = slen;
-    return arr;
 }
 
 XyArray *xylem_arr_append(XyArray *dst, XyArray *src) {
@@ -2736,10 +2740,6 @@ void xylem_console_print(const XyString *s) {
     xylem_print_str(s);
 }
 
-void xylem_console_print_int(int64_t n) {
-    xylem_print_i64(n);
-}
-
 /* Shared raw-FD stdin line buffer (Console is linear so single-owner access).
  * Using raw read(STDIN_FILENO) avoids stdio FILE buffering mismatch with poll(). */
 static uint8_t g_stdin_buf[4096];
@@ -3642,74 +3642,6 @@ int64_t xylem_file_write_bytes(void *fp_raw, const XyArray *bytes) {
         return (errno > 0) ? (int64_t)errno : 1;
     }
     return 0;
-}
-
-XyString *xylem_file_read_text_path(const XyString *path, int64_t *out_err) {
-    int64_t open_err = 0;
-    void *fp = xylem_file_open_read(path, &open_err);
-    if (fp == NULL) {
-        *out_err = open_err;
-        return NULL;
-    }
-    int64_t read_err = 0;
-    XyString *s = xylem_file_read_all(fp, &read_err);
-    int64_t close_err = xylem_file_close(fp);
-    if (s == NULL) {
-        *out_err = read_err;
-        return NULL;
-    }
-    if (close_err != 0) {
-        xylem_str_free(s);
-        *out_err = close_err;
-        return NULL;
-    }
-    *out_err = 0;
-    return s;
-}
-
-int64_t xylem_file_write_text_path(const XyString *path, const XyString *data) {
-    int64_t open_err = 0;
-    void *fp = xylem_file_open_write(path, &open_err);
-    if (fp == NULL) {
-        return open_err;
-    }
-    int64_t w_err = xylem_file_write(fp, data);
-    int64_t c_err = xylem_file_close(fp);
-    return (w_err != 0) ? w_err : c_err;
-}
-
-XyArray *xylem_file_read_bytes_path(const XyString *path, int64_t *out_err) {
-    int64_t open_err = 0;
-    void *fp = xylem_file_open_read(path, &open_err);
-    if (fp == NULL) {
-        *out_err = open_err;
-        return NULL;
-    }
-    int64_t read_err = 0;
-    XyArray *arr = xylem_file_read_bytes(fp, &read_err);
-    int64_t close_err = xylem_file_close(fp);
-    if (arr == NULL) {
-        *out_err = read_err;
-        return NULL;
-    }
-    if (close_err != 0) {
-        xylem_arr_free(arr);
-        *out_err = close_err;
-        return NULL;
-    }
-    *out_err = 0;
-    return arr;
-}
-
-int64_t xylem_file_write_bytes_path(const XyString *path, const XyArray *bytes) {
-    int64_t open_err = 0;
-    void *fp = xylem_file_open_write(path, &open_err);
-    if (fp == NULL) {
-        return open_err;
-    }
-    int64_t w_err = xylem_file_write_bytes(fp, bytes);
-    int64_t c_err = xylem_file_close(fp);
-    return (w_err != 0) ? w_err : c_err;
 }
 
 bool xylem_file_exists(const XyString *path) {

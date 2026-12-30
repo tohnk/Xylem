@@ -1,5 +1,6 @@
 import Xylem.Core.Span
 import Xylem.Core.Layer
+import Xylem.Core.BuiltinModules
 import Xylem.Core.Int64
 import Xylem.Core.Ast
 import Xylem.Core.CoreIr
@@ -10,6 +11,7 @@ import Xylem.Core.Manifest
 import Xylem.Core.ModuleGraph
 import Xylem.Core.Maranget
 import Xylem.Core.TypeCheck
+import Xylem.Core.Prelude
 import Xylem.Core.Ownership
 import Xylem.Core.Totality
 import Xylem.Core.HolKernel

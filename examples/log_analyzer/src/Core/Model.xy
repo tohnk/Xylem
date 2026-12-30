@@ -14,8 +14,6 @@ core module Core.Model exposing
   , test_analyze_log
   )
 
-import Std.Array
-import Std.String
 import Std.HashMap
 import Std.BTreeSet
 
@@ -101,12 +99,6 @@ parseLine raw =
             True -> Err (BadFieldCount 2)
             False -> Ok (LogEntry { sev = sev, service = svc, latencyMs = lat })
 
-maxInt : Int -> Int -> Int
-maxInt a b =
-  case a >= b of
-    True -> a
-    False -> b
-
 recordEntry :
   HashMap.HashMap String ServiceStats ->
   BTreeSet.BTreeSet String ->
@@ -134,7 +126,7 @@ recordEntry statsMap svcSet (LogEntry { sev, service, latencyMs }) =
               , total = prev.total + 1
               , errors = prev.errors + isErr
               , totalLatencyMs = prev.totalLatencyMs + latencyMs
-              , maxLatencyMs = maxInt prev.maxLatencyMs latencyMs
+              , maxLatencyMs = Int.max prev.maxLatencyMs latencyMs
               }
       statsMap = HashMap.insert statsMap key updated
   in (statsMap, svcSet)

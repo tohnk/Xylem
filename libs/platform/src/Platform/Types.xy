@@ -42,8 +42,8 @@ vertex3d p col uv texId =
 -- Append a 2-triangle (6-vertex) screen-space quad for rectangle `(x, y, w, h)`.
 pushQuad2d : Array Vertex -> Float32 -> Float32 -> Float32 -> Float32 -> &Math.Color -> UInt32 -> Array Vertex
 pushQuad2d verts x y w h col texId =
-  let x1 = Float32.add x w
-      y1 = Float32.add y h
+  let x1 = x + w
+      y1 = y + h
       v00 = vertex2d x y col 0.0f32 0.0f32 texId
       v10 = vertex2d x1 y col 1.0f32 0.0f32 texId
       v11 = vertex2d x1 y1 col 1.0f32 1.0f32 texId

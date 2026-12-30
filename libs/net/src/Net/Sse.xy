@@ -8,8 +8,6 @@ core module Net.Sse exposing
   , test_sse_parser
   )
 
-import Std.String
-
 -- Pure incremental WHATWG Server-Sent Events (`text/event-stream`) parser.
 -- Buffers raw bytes up to LF (`\n`), handling CRLF, multi-line `data:`, comments,
 -- and UTF-8 sequences split across arbitrary `Http.readChunk` boundaries.

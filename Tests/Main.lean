@@ -307,8 +307,19 @@ private def testUnitCore : IO Unit := do
      | .error err => containsSubstr err.message "cannot return borrow referencing local value"
      | .ok () => false)
 
+/-- Add the `Std.*` source files a program imports, explicitly or through the prelude, but does not list. -/
+private partial def withStdSources (files : List (String × String)) : IO (List (String × String)) := do
+  let mods := files.filterMap fun (_, src) => (parseModule src).toOption
+  let missing? := (mods.flatMap (·.imports)).find? fun imp =>
+    imp.moduleName.startsWith "Std." && (findBuiltinModule? imp.moduleName).isNone && !mods.any (·.name == imp.moduleName)
+  match missing? with
+  | none => return files
+  | some imp =>
+    let path := s!"std/{imp.moduleName.replace "." "/"}.xy"
+    withStdSources (files ++ [(path, <- IO.FS.readFile path)])
+
 private def assertReject (name : String) (src : String) (expectedSubstr : String) : IO Unit := do
-  match compileToCore src with
+  match compileModulesToCore (<- withStdSources [("<input>", src)]) with
   | .ok _ =>
     throw <| IO.userError s!"FAIL [{name}]: expected compile error containing `{expectedSubstr}`, but succeeded"
   | .error e =>
@@ -317,15 +328,39 @@ private def assertReject (name : String) (src : String) (expectedSubstr : String
 
 private def assertRejectModules (name : String) (files : List (String × String))
     (expectedSubstr : String) : IO Unit := do
-  match compileModulesToCore files with
+  match compileModulesToCore (<- withStdSources files) with
   | .ok _ =>
     throw <| IO.userError s!"FAIL [{name}]: expected compile error containing `{expectedSubstr}`, but succeeded"
   | .error e =>
     if !containsSubstr e.message expectedSubstr then
       throw <| IO.userError s!"FAIL [{name}]: expected error containing `{expectedSubstr}`, got:\n  {e.message}"
 
+/-- Count of differential cases this process ran, reported so shard totals can be checked. -/
+initialize differentialCasesRun : IO.Ref Nat <- IO.mkRef 0
+
+/-- `XYLEM_TEST_SHARD=i/n` keeps every n-th differential case, starting at the i-th (0-based). Cases
+    are independent, so running all n shards in parallel covers exactly the unsharded suite. -/
+initialize differentialCaseIndex : IO.Ref Nat <- IO.mkRef 0
+
+private def inShard : IO Bool := do
+  let idx <- differentialCaseIndex.modifyGet (fun i => (i, i + 1))
+  let selected <-
+    match (<- IO.getEnv "XYLEM_TEST_SHARD").map (·.splitOn "/") with
+    | none => pure true
+    | some [i, n] =>
+      match i.toNat?, n.toNat? with
+      | some i, some n =>
+        if n == 0 || i >= n then throw <| IO.userError s!"invalid XYLEM_TEST_SHARD `{i}/{n}`"
+        pure (idx % n == i)
+      | _, _ => throw <| IO.userError "invalid XYLEM_TEST_SHARD (expected `i/n`)"
+    | some _ => throw <| IO.userError "invalid XYLEM_TEST_SHARD (expected `i/n`)"
+  if selected then differentialCasesRun.modify (· + 1)
+  return selected
+
 private def runDifferentialModules (tc : Toolchain) (name : String)
     (files : List (String × String)) (expectedEval : EvalResult) : IO Unit := do
+  if !(<- inShard) then return ()
+  let files <- withStdSources files
   let prog <-
     match compileModulesToCore files with
     | .ok p => pure p
@@ -384,6 +419,7 @@ private def runDifferentialCase (tc : Toolchain) (name : String) (src : String)
 
 private def runNativeCase (tc : Toolchain) (name : String) (files : List (String × String))
     (cShims : List System.FilePath) (expectedStdout : String) : IO Unit := do
+  let files <- withStdSources files
   let prog <-
     match compileModulesToCore files with
     | .ok p => pure p
@@ -423,6 +459,7 @@ private def runNativeCase (tc : Toolchain) (name : String) (files : List (String
 
 private def runNativeCaseWithStdin (tc : Toolchain) (name : String) (files : List (String × String))
     (cShims : List System.FilePath) (stdinBytes : ByteArray) (expectedStdout : String) : IO Unit := do
+  let files <- withStdSources files
   let prog <-
     match compileModulesToCore files with
     | .ok p => pure p
@@ -562,7 +599,7 @@ private def testZeroCostRepresentations : IO Unit := do
   -- 3b. Stage 5: Bit-packed handle LLVM layouts (8B ArenaId/GcId/CompactSlotId, 16B SlotId)
   let srcHandles :=
     "format module HandleLayout exposing (idA, idG, idS, idC)\n\n" ++
-    "idA : ArenaId Int -> ArenaId Int\nidA h = h\n" ++
+    "import Std.Arena exposing (ArenaId)\nimport Std.SlotMap exposing (SlotId)\nimport Std.CompactSlotMap exposing (CompactSlotId)\nimport Std.GcArena exposing (GcId)\n\nidA : ArenaId Int -> ArenaId Int\nidA h = h\n" ++
     "idG : GcId Int -> GcId Int\nidG h = h\n" ++
     "idS : SlotId Int -> SlotId Int\nidS h = h\n" ++
     "idC : CompactSlotId Int -> CompactSlotId Int\nidC h = h\n"
@@ -806,7 +843,7 @@ private def testZeroCostRepresentations : IO Unit := do
     "      n2 = ViewIr.uploadSlice (Array.asSlice &vs)\n" ++
     "      s = \"hi\"\n" ++
     "      n3 = ViewIr.checkStr (String.asSlice &s)\n" ++
-    "  in Console.printInt c (n1 + n2 + n3)\n"
+    "  in Console.print c &(String.fromInt (n1 + n2 + n3))\n"
   let progS6FfiIr <-
     match compileModulesToCore [("FfiViewIr.xy", srcStage6FfiIr), ("Main.xy", srcStage6ShellIr)] with
     | .ok p => pure p
@@ -826,7 +863,7 @@ private def testZeroCostRepresentations : IO Unit := do
   -- emit direct `load`/`icmp uge`/`getelementptr inbounds` with zero `@xylem_arr_len`/`@xylem_arr_slot_ptr` calls!
   let srcInlineArr :=
     "core module InlineArrIr exposing (main)\n\n" ++
-    "main : Int\n" ++
+    "import Std.Par\n\nmain : Int\n" ++
     "main =\n" ++
     "  let xs = [10, 20, 30, 40]\n" ++
     "      n = Array.length &xs\n" ++
@@ -1332,7 +1369,7 @@ private def testRejections : IO Unit := do
   assertRejectModules "m5_b3_conflicting_ffi_csymbol_sigs"
     [ ("F1.xy", "ffi module F1 exposing (a)\nforeign a \"shared_sym\" : Int -> Int\n")
     , ("F2.xy", "ffi module F2 exposing (b)\nforeign b \"shared_sym\" : Int -> Int -> Int\n")
-    , ("App.xy", "shell module App exposing (main)\nimport F1\nimport F2\nmain : Console -> Console\nmain c = Console.printInt c (F1.a 1 + F2.b 1 2)\n")
+    , ("App.xy", "shell module App exposing (main)\nimport F1\nimport F2\nmain : Console -> Console\nmain c = Console.print c &(String.fromInt (F1.a 1 + F2.b 1 2))\n")
     ]
     "conflicting `foreign` signatures for C symbol `shared_sym`"
 
@@ -1706,12 +1743,12 @@ private def testRejections : IO Unit := do
     "does not match declared return lifetime position"
   assertReject "reg_s1r2_3_reject_swapped_par_join"
     ("format module SwapParJoin exposing (bad, main)\n\n" ++
-     "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "import Std.Par\n\nbad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "bad a b = Par.join (\\_u -> b) (\\_u -> a)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   match compileToCore
       ("format module ValidHigherOrderLt exposing (useFn, useBorrowFn, useLocalClos, useParJoin, main)\n\n" ++
-       "useFn : (Int -> (&'a String, &'b String)) -> (&'a String, &'b String)\n" ++
+       "import Std.Par\n\nuseFn : (Int -> (&'a String, &'b String)) -> (&'a String, &'b String)\n" ++
        "useFn f = f 0\n\n" ++
        "useBorrowFn : &'r (Int -> (&'a String, &'b String)) -> (&'a String, &'b String)\n" ++
        "useBorrowFn f = f 0\n\n" ++
@@ -1758,12 +1795,12 @@ private def testRejections : IO Unit := do
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_1_arena_get_swap"
     ("format module ArenaSwap exposing (bad, main)\n\n" ++
-     "bad : &'a (Arena (&'b String, &'a String)) -> ArenaId (&'b String, &'a String) -> (&'a String, &'b String)\n" ++
+     "import Std.Arena exposing (Arena, ArenaId)\n\nbad : &'a (Arena (&'b String, &'a String)) -> ArenaId (&'b String, &'a String) -> (&'a String, &'b String)\n" ++
      "bad ar id = copy (Arena.get ar id)\n\nmain : Int\nmain = 0\n")
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_1_slotmap_get_swap"
     ("format module SlotMapSwap exposing (bad, main)\n\n" ++
-     "bad : &'a (SlotMap (&'b String, &'a String)) -> SlotId (&'b String, &'a String) -> Maybe (&'a String, &'b String)\n" ++
+     "import Std.SlotMap exposing (SlotMap, SlotId)\n\nbad : &'a (SlotMap (&'b String, &'a String)) -> SlotId (&'b String, &'a String) -> Maybe (&'a String, &'b String)\n" ++
      "bad sm id =\n" ++
      "  case SlotMap.get sm id of\n" ++
      "    Just p -> Just (copy p)\n" ++
@@ -1771,7 +1808,7 @@ private def testRejections : IO Unit := do
     "does not match declared return lifetime position"
   assertReject "reg_s1r3_1_gcarena_tryget_swap"
     ("format module GcArenaSwap exposing (bad, main)\n\n" ++
-     "bad : &'a (GcArena (&'b String, &'a String)) -> GcId (&'b String, &'a String) -> Maybe (&'a String, &'b String)\n" ++
+     "import Std.GcArena exposing (GcArena, GcId)\n\nbad : &'a (GcArena (&'b String, &'a String)) -> GcId (&'b String, &'a String) -> Maybe (&'a String, &'b String)\n" ++
      "bad gc id =\n" ++
      "  case GcArena.tryGet gc id of\n" ++
      "    Just p -> Just (copy p)\n" ++
@@ -1812,7 +1849,7 @@ private def testRejections : IO Unit := do
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r3_3_par_map_callback_capture"
     ("format module ParMapCap exposing (bad, main)\n\n" ++
-     "bad : &'a (Array String) -> (&'a (Array String), Array (Int -> Int))\n" ++
+     "import Std.Par\n\nbad : &'a (Array String) -> (&'a (Array String), Array (Int -> Int))\n" ++
      "bad xs = (xs, Par.map xs (\\x -> \\_n -> String.length x))\n\nmain : Int\nmain = 0\n")
     "returned closure captures borrow lifetime"
   -- REG-S1R3-4: multi-segment nested `recordUpdate` swaps & nested closure-field captures
@@ -1862,7 +1899,7 @@ private def testRejections : IO Unit := do
     "returned closure captures borrow lifetime"
   assertReject "reg_s1r3_channel_invariant_swap"
     ("shell module ChanSwap exposing (bad, main)\n\n" ++
-     "bad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
+     "import Std.Channel\n\nbad : &'a String -> &'b String -> (&'a String, &'b String)\n" ++
      "bad a b =\n" ++
      "  let (tx, rx) = Channel.new ()\n" ++
      "      (tx, _) = Channel.send tx (b, a)\n" ++
@@ -1879,7 +1916,7 @@ private def testRejections : IO Unit := do
   -- local `case` borrow join!
   match compileToCore
       ("shell module ValidRegionFlow exposing (Pair(..), Dual(..), selectFirst, pairClos, applyWithPair, okSelect, okParJoin, okPairClos, okTaskScope, okDual, okFixSwap, okApply, okLocalJoin, main)\n\n" ++
-       "record Pair 'a 'b = { x : &'a String, y : &'b String }\n" ++
+       "import Std.Par\nimport Std.Task\n\nrecord Pair 'a 'b = { x : &'a String, y : &'b String }\n" ++
        "record Dual 'a = { f : Int -> Int, g : Int -> &'a String }\n\n" ++
        "selectFirst : &'a String -> t -> &'a String\n" ++
        "selectFirst x _y = x\n\n" ++
@@ -1923,7 +1960,7 @@ private def testRejections : IO Unit := do
        "      tot = String.length r1 + String.length r2 + f2 0 + String.length r3 + f3 0 +\n" ++
        "            String.length r4 + f4 0 + (d.f) 0 + String.length ((d.g) 0) +\n" ++
        "            String.length p.x + String.length p.y + String.length a5 + String.length b5 + lj\n" ++
-       "  in Console.printInt c tot\n") with
+       "  in Console.print c &(String.fromInt tot)\n") with
   | .error e => throw <| IO.userError s!"FAIL [reg_s1r3_valid_region_flow]: {e.message}"
   | .ok _ => pure ()
 
@@ -1968,7 +2005,7 @@ private def testRejections : IO Unit := do
   -- === Stage 2 rejections: typed heap handles prevent cross-type handle confusion ===
   assertReject "stage2_arena_id_type_mismatch"
     ("format module M exposing (main)\n\n" ++
-     "main : Int\nmain =\n" ++
+     "import Std.Arena\n\nmain : Int\nmain =\n" ++
      "  let (a1, id1) = Arena.alloc (Arena.new ()) 42\n" ++
      "      (a2, _id2) = Arena.alloc (Arena.new ()) \"hi\"\n" ++
      "      _ = a1\n" ++
@@ -1976,7 +2013,7 @@ private def testRejections : IO Unit := do
     "type mismatch"
   assertReject "stage2_slot_id_type_mismatch"
     ("format module M exposing (main)\n\n" ++
-     "main : Int\nmain =\n" ++
+     "import Std.SlotMap\n\nmain : Int\nmain =\n" ++
      "  let (m1, id1) = SlotMap.insert (SlotMap.new ()) 42\n" ++
      "      (m2, _id2) = SlotMap.insert (SlotMap.new ()) \"hi\"\n" ++
      "      _ = m1\n" ++
@@ -1986,7 +2023,7 @@ private def testRejections : IO Unit := do
     "type mismatch"
   assertReject "stage2_gc_id_type_mismatch"
     ("format module M exposing (main)\n\n" ++
-     "main : Int\nmain =\n" ++
+     "import Std.GcArena\n\nmain : Int\nmain =\n" ++
      "  let (g1, id1) = GcArena.alloc (GcArena.new ()) 42\n" ++
      "      (g2, _id2) = GcArena.alloc (GcArena.new ()) \"hi\"\n" ++
      "      _ = g1\n" ++
@@ -2022,7 +2059,7 @@ private def testRejections : IO Unit := do
     "only permitted in a `shell` module"
   assertReject "stage3_linear_sender_undischarged"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (_tx, rx) = Channel.new ()\n" ++
      "      (rx, _m) = Channel.tryRecv rx\n" ++
      "      _ = Channel.closeReceiver rx\n" ++
@@ -2030,7 +2067,7 @@ private def testRejections : IO Unit := do
     "linear value"
   assertReject "stage3_linear_receiver_undischarged"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, _rx) = Channel.new ()\n" ++
      "      (tx, _ok) = Channel.send tx 1\n" ++
      "      _ = Channel.closeSender tx\n" ++
@@ -2038,7 +2075,7 @@ private def testRejections : IO Unit := do
     "linear value"
   assertReject "stage3_linear_sender_double_close"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, rx) = Channel.new ()\n" ++
      "      (tx, _ok) = Channel.send tx 1\n" ++
      "      _ = Channel.closeSender tx\n" ++
@@ -2048,21 +2085,21 @@ private def testRejections : IO Unit := do
     "use of moved value `tx`"
   assertReject "stage3_linear_reply_undischarged"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Oneshot\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (_rep, aw) = Oneshot.new ()\n" ++
      "      n = Oneshot.recv aw\n" ++
-     "  in Console.printInt c n\n")
+     "  in Console.print c &(String.fromInt n)\n")
     "linear value"
   assertReject "stage3_linear_awaiter_undischarged"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Oneshot\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (rep, _aw) = Oneshot.new ()\n" ++
      "      _ = Oneshot.send rep 1\n" ++
      "  in c\n")
     "linear value"
   assertReject "stage3_linear_req_sender_undischarged"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.ReqChannel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (_tx, rx) = ReqChannel.new ()\n" ++
      "      (rx, _m) = ReqChannel.accept rx\n" ++
      "      _ = ReqChannel.closeReceiver rx\n" ++
@@ -2070,33 +2107,33 @@ private def testRejections : IO Unit := do
     "linear value"
   assertReject "stage3_linear_scope_undischarged"
     ("shell module M exposing (main)\n\n" ++
-     "bad : Scope -> Int\nbad _sc = 1\n\n" ++
+     "import Std.Task exposing (Scope)\n\nbad : Scope -> Int\nbad _sc = 1\n\n" ++
      "main : Console -> Console\nmain c = c\n")
     "linear value"
   assertReject "stage3_spawn_borrow_inner_local_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Task\n\nmain : Console -> Console\nmain c =\n" ++
      "  let n = Task.scope (\\sc ->\n" ++
      "    let inner = \"dangling\"\n" ++
      "        r = &inner\n" ++
      "        sc = Task.spawn sc () (\\_u -> let _ = String.length r in ())\n" ++
      "    in (sc, 1))\n" ++
-     "  in Console.printInt c n\n")
+     "  in Console.print c &(String.fromInt n)\n")
     "spawned task cannot borrow local variable `inner` declared inside `Task.scope`"
   assertReject "stage3_spawn_via_helper_borrow_inner_local_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "spawnReader : Scope -> &'a String -> Scope\n" ++
+     "import Std.Task exposing (Scope)\n\nspawnReader : Scope -> &'a String -> Scope\n" ++
      "spawnReader sc s = Task.spawn sc () (\\_u -> let _ = String.length s in ())\n\n" ++
      "main : Console -> Console\nmain c =\n" ++
      "  let n = Task.scope (\\sc ->\n" ++
      "    let inner = \"dangling_via_helper\"\n" ++
      "        sc = spawnReader sc &inner\n" ++
      "    in (sc, 1))\n" ++
-     "  in Console.printInt c n\n")
+     "  in Console.print c &(String.fromInt n)\n")
     "spawned task cannot borrow local variable `inner` declared inside `Task.scope`"
   assertReject "stage3_spawn_helper_borrows_own_local_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "badHelper : Scope -> Scope\n" ++
+     "import Std.Task exposing (Scope)\n\nbadHelper : Scope -> Scope\n" ++
      "badHelper sc =\n" ++
      "  let local = \"boom\"\n" ++
      "      r = &local\n" ++
@@ -2105,7 +2142,7 @@ private def testRejections : IO Unit := do
     "spawned task cannot borrow local variable `local` inside a `Scope`-receiving function"
   assertReject "stage3_spawn_helper_borrows_owned_param_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "badHelperParam : Scope -> String -> Scope\n" ++
+     "import Std.Task exposing (Scope)\n\nbadHelperParam : Scope -> String -> Scope\n" ++
      "badHelperParam sc ownedStr =\n" ++
      "  let r = &ownedStr\n" ++
      "  in Task.spawn sc () (\\_u -> let _ = String.length r in ())\n\n" ++
@@ -2113,7 +2150,7 @@ private def testRejections : IO Unit := do
     "spawned task cannot borrow local variable `ownedStr` inside a `Scope`-receiving function"
   assertReject "stage3_closure_cannot_capture_linear_sender"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Task\nimport Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, rx) = Channel.new ()\n" ++
      "      _ = Task.scope (\\sc ->\n" ++
      "        let sc = Task.spawn sc () (\\_u -> Channel.closeSender tx)\n" ++
@@ -2145,7 +2182,7 @@ private def testRejections : IO Unit := do
     "only permitted in a `shell` module"
   assertReject "stage3_chan_select2_same_receiver_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, rx) = Channel.new ()\n" ++
      "      (tx, _ok) = Channel.send tx 1\n" ++
      "      (rx1, rx2, _s) = Channel.select2 rx rx\n" ++
@@ -2156,7 +2193,7 @@ private def testRejections : IO Unit := do
     "use of moved value `rx`"
   assertReject "stage3_reqchan_accept_timeout_linear_reply_undischarged"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Channel exposing (RecvTimeout(..))\nimport Std.ReqChannel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, rx) = ReqChannel.new ()\n" ++
      "      (rx, res) = ReqChannel.acceptTimeout rx 5\n" ++
      "      _ = case res of\n" ++
@@ -2177,21 +2214,21 @@ private def testRejections : IO Unit := do
     "only permitted in a `shell` module"
   assertReject "stage3_cancel_trigger_undischarged"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Cancel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (_trig, tok) = Cancel.new ()\n" ++
      "      _ = Cancel.closeToken tok\n" ++
      "  in c\n")
     "linear"
   assertReject "stage3_cancel_token_undischarged"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Cancel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (trig, _tok) = Cancel.new ()\n" ++
      "      _ = Cancel.closeTrigger trig\n" ++
      "  in c\n")
     "linear"
   assertReject "stage3_cancel_trigger_double_fire"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Cancel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (trig, tok) = Cancel.new ()\n" ++
      "      _ = Cancel.trigger trig\n" ++
      "      _ = Cancel.trigger trig\n" ++
@@ -2200,7 +2237,7 @@ private def testRejections : IO Unit := do
     "use of moved value `trig`"
   assertReject "stage3_scope_with_borrow_env_param_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Task\n\nmain : Console -> Console\nmain c =\n" ++
      "  let owned = \"moved_in\"\n" ++
      "      _ = Task.scopeWith owned (\\sc s ->\n" ++
      "        let r = &s\n" ++
@@ -2217,20 +2254,20 @@ private def testRejections : IO Unit := do
     "only permitted in a `shell` module"
   assertReject "stage9_trap_catch_pure_rejects_shell_io"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Trap\n\nmain : Console -> Console\nmain c =\n" ++
      "  let _ = Trap.catchPure &1 (\\_x -> File.exists &\"/tmp\")\n" ++
      "  in c\n")
     "`Trap.catchPure` callback cannot invoke Layer 3 `shell`"
   assertReject "stage9_trap_catch_pure_rejects_shell_fn"
     ("shell module M exposing (main)\n\n" ++
-     "helper : &Int -> Int\nhelper x = copy x + 1\n\n" ++
+     "import Std.Trap\n\nhelper : &Int -> Int\nhelper x = copy x + 1\n\n" ++
      "main : Console -> Console\nmain c =\n" ++
      "  let _ = Trap.catchPure &1 helper\n" ++
      "  in c\n")
     "`Trap.catchPure` callback must be a `core`/`format` function"
   assertReject "stage9_trap_catch_pure_rejects_affine_capture"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Trap\n\nmain : Console -> Console\nmain c =\n" ++
      "  let owned = \"affine_val\"\n" ++
      "      _ = Trap.catchPure &1 (\\_x ->\n" ++
      "        let s2 = String.append owned \"!\"\n" ++
@@ -2239,7 +2276,7 @@ private def testRejections : IO Unit := do
     "`Trap.catchPure` callback cannot capture owned affine value `owned` by move"
   assertReject "stage9_trap_catch_pure_rejects_fn_env"
     ("shell module M exposing (main)\n\n" ++
-     "record BadEnv = { cb : Int -> Bool }\n\n" ++
+     "import Std.Trap\n\nrecord BadEnv = { cb : Int -> Bool }\n\n" ++
      "main : Console -> Console\nmain c =\n" ++
      "  let env = BadEnv { cb = \\_n -> File.exists &\"/tmp\" }\n" ++
      "      _ = Trap.catchPure &env (\\e -> (e.cb) 1)\n" ++
@@ -2247,14 +2284,14 @@ private def testRejections : IO Unit := do
     "`Trap.catchPure` environment cannot contain function values"
   assertReject "stage9_trap_catch_pure_rejects_bare_ref"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Trap\n\nmain : Console -> Console\nmain c =\n" ++
      "  let f = Trap.catchPure\n" ++
      "      _ = f &1 (\\_x -> File.exists &\"/tmp\")\n" ++
      "  in c\n")
     "`Trap.catchPure` must be called directly"
   assertReject "stage9_crash_snapshot_undischarged_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.CrashSnapshot\n\nmain : Console -> Console\nmain c =\n" ++
      "  let _ = case CrashSnapshot.open &\"out/unused.snap\" of\n" ++
      "        Ok _snap -> 1\n" ++
      "        Err _ -> 0\n" ++
@@ -2262,7 +2299,7 @@ private def testRejections : IO Unit := do
     "linear"
   assertReject "stage9_process_child_undischarged_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.Process\n\nmain : Console -> Console\nmain c =\n" ++
      "  let _ = case Process.spawn &\"true\" &[] &\"\" &[] of\n" ++
      "        Ok _ch -> 1\n" ++
      "        Err _ -> 0\n" ++
@@ -2283,7 +2320,7 @@ private def testRejections : IO Unit := do
   -- Stage 2 (linear SlotMap + SlotMap.drain) rejections
   assertReject "stage2_linear_slotmap_undischarged_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.SlotMap\nimport Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, rx) = Channel.new ()\n" ++
      "      (sm, _id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
      "      _ = SlotMap.len &sm\n" ++
@@ -2292,7 +2329,7 @@ private def testRejections : IO Unit := do
     "linear"
   assertReject "stage2_linear_slotmap_underscore_ignore_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.SlotMap\nimport Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, rx) = Channel.new ()\n" ++
      "      (_sm, _id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
      "      _ = Channel.closeReceiver rx\n" ++
@@ -2300,7 +2337,7 @@ private def testRejections : IO Unit := do
     "linear"
   assertReject "stage2_linear_slotmap_copy_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.SlotMap\nimport Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, rx) = Channel.new ()\n" ++
      "      (sm, _id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
      "      sm2 = copy sm\n" ++
@@ -2311,7 +2348,7 @@ private def testRejections : IO Unit := do
     "cannot `copy` linear type"
   assertReject "stage2_linear_slotmap_drain_drops_elem_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.SlotMap\nimport Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, rx) = Channel.new ()\n" ++
      "      (sm, _id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
      "      _ = SlotMap.drain sm () (\\_u _s -> ())\n" ++
@@ -2320,7 +2357,7 @@ private def testRejections : IO Unit := do
     "linear"
   assertReject "stage2_linear_slotmap_remove_drops_maybe_linear_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.SlotMap\nimport Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (tx, rx) = Channel.new ()\n" ++
      "      (sm, id) = SlotMap.insert (SlotMap.new ()) tx\n" ++
      "      (sm, _mb) = SlotMap.remove sm id\n" ++
@@ -2330,20 +2367,20 @@ private def testRejections : IO Unit := do
     "linear"
   assertReject "stage2_linear_slotmap_borrow_during_drain_rejected"
     ("format module M exposing (main)\n\n" ++
-     "main : Int\nmain =\n" ++
+     "import Std.SlotMap\n\nmain : Int\nmain =\n" ++
      "  let (sm, _id) = SlotMap.insert (SlotMap.new ()) 42\n" ++
      "      r = &sm\n" ++
      "  in SlotMap.drain sm 0 (\\acc x -> acc + x + SlotMap.len r)\n")
     "while borrow"
   assertReject "stage2_slotid_index_removed_opaque"
     ("format module M exposing (main)\n\n" ++
-     "main : Int\nmain =\n" ++
+     "import Std.SlotMap exposing (SlotId)\n\nmain : Int\nmain =\n" ++
      "  let (_sm, id) = SlotMap.insert (SlotMap.new ()) 42\n" ++
      "  in SlotId.index id\n")
     "unknown qualified identifier `SlotId.index`"
   assertReject "stage2_secmap_key_type_mismatch_rejected"
     ("format module M exposing (main)\n\n" ++
-     "main : Int\nmain =\n" ++
+     "import Std.SlotMap\nimport Std.SecondaryMap\n\nmain : Int\nmain =\n" ++
      "  let (sm1, _id1) = SlotMap.insert (SlotMap.new ()) 42\n" ++
      "      (_sm2, id2) = SlotMap.insert (SlotMap.new ()) \"hi\"\n" ++
      "      sec = SecondaryMap.new &sm1\n" ++
@@ -2353,7 +2390,7 @@ private def testRejections : IO Unit := do
     "type mismatch"
   assertReject "stage2_secmap_linear_value_rejected"
     ("shell module M exposing (main)\n\n" ++
-     "main : Console -> Console\nmain c =\n" ++
+     "import Std.SlotMap\nimport Std.SecondaryMap\nimport Std.Channel\n\nmain : Console -> Console\nmain c =\n" ++
      "  let (sm, id) = SlotMap.insert (SlotMap.new ()) 1\n" ++
      "      (tx, rx) = Channel.new ()\n" ++
      "      sec = SecondaryMap.set (SecondaryMap.new &sm) id tx\n" ++
@@ -2526,7 +2563,7 @@ private def testRejections : IO Unit := do
     "format module M exposing (main)\n\nlinear data Tx = Tx Int\n\nmain : Int\nmain =\n  let _b = Box.new (Tx 1)\n  in 0\n"
     "linear"
   assertReject "stage5_reject_linear_compact_slotmap_dropped"
-    "format module M exposing (main)\n\nlinear data Tx = Tx Int\n\nmain : Int\nmain =\n  let (sm, _id) = CompactSlotMap.insert (CompactSlotMap.new ()) (Tx 1)\n  in CompactSlotMap.len &sm\n"
+    "format module M exposing (main)\n\nimport Std.CompactSlotMap\n\nlinear data Tx = Tx Int\n\nmain : Int\nmain =\n  let (sm, _id) = CompactSlotMap.insert (CompactSlotMap.new ()) (Tx 1)\n  in CompactSlotMap.len &sm\n"
     "linear"
   assertReject "stage5_reject_redefine_builtin_box"
     "format module M exposing (main)\n\ndata Box = MkBox Int\n\nmain : Int\nmain = 0\n"
@@ -2628,7 +2665,7 @@ private def testRejections : IO Unit := do
     "higher-ranked lifetime"
   assertReject "stage6_reject_hrtb_escape_to_channel"
     ("shell module M exposing (main)\n\n" ++
-     "withLocal : Sender r -> (forall 'a. Sender r -> &'a String -> Unit) -> Unit\n" ++
+     "import Std.Channel exposing (Sender)\n\nwithLocal : Sender r -> (forall 'a. Sender r -> &'a String -> Unit) -> Unit\n" ++
      "withLocal tx f =\n" ++
      "  let loc = \"dead\"\n" ++
      "  in f tx &loc\n\n" ++
@@ -2641,7 +2678,7 @@ private def testRejections : IO Unit := do
      "      n = case m of\n" ++
      "        Just s -> String.length s\n" ++
      "        Nothing -> 0\n" ++
-     "  in Console.printInt c n\n")
+     "  in Console.print c &(String.fromInt n)\n")
     "higher-ranked lifetime"
   assertReject "stage6_reject_ffi_nonflat_record"
     ("ffi module Ffi.Bad exposing (BadRec(..))\n\n" ++
@@ -2806,7 +2843,7 @@ private def testRejections : IO Unit := do
     "core module M exposing (f)\n\nf : Bool -> Result Int Int -> Maybe Int -> Result Int Int\nf flag r m =\n  let x = case flag of\n        True -> try r\n        False -> try m\n  in Ok x\n"
     "cannot use `try` on `Result` inside an expression returning `Maybe`"
   assertReject "stage9_b3_reject_compact_secmap_wrong_id_type"
-    "core module M exposing (f)\n\nf : &CompactSecondaryMap Int Int -> SlotId Int -> Maybe (&Int)\nf m id = CompactSecondaryMap.get m id\n"
+    "core module M exposing (f)\n\nimport Std.SlotMap exposing (SlotId)\nimport Std.CompactSecondaryMap exposing (CompactSecondaryMap)\n\nf : &CompactSecondaryMap Int Int -> SlotId Int -> Maybe (&Int)\nf m id = CompactSecondaryMap.get m id\n"
     "type mismatch"
   assertReject "stage9_b3_reject_tuple_nll_move_still_borrowed_snd"
     "core module M exposing (f)\n\nf : String -> String -> Int\nf s1 s2 =\n  let (_, b) = (&s1, &s2)\n      s2Next = String.append s2 \"!\"\n  in String.length &s2Next + String.length b\n"
@@ -2859,7 +2896,7 @@ private def testRejections : IO Unit := do
   -- === Block 6 Stress-Test Compiler Bugfix Regressions ===
   -- 1. `copyExpr` outer-borrow precision: copying `StrSlice 'a` out of `Array (StrSlice 'a)` or local place preserves `'a`
   --    while STILL rejecting escaping inner borrows to local `String`!
-  match compileModulesToCore
+  match compileModulesToCore <| <- withStdSources
       [("CopyOk.xy",
         "core module CopyOk exposing (firstField, dupSlice)\n\n" ++
         "firstField : StrSlice 'a -> StrSlice 'a\n" ++
@@ -2944,13 +2981,13 @@ private def testRejections : IO Unit := do
     "Format.Sub.Thing"
   assertReject "slotmap_set_rejects_linear_elem"
     ("core module SmLinSet exposing (Tok(..), bad)\n\n" ++
-     "linear record Tok = { n : Int }\n" ++
+     "import Std.SlotMap exposing (SlotMap, SlotId)\n\nlinear record Tok = { n : Int }\n" ++
      "bad : SlotMap Tok -> SlotId Tok -> Tok -> (SlotMap Tok, Bool)\n" ++
      "bad sm id t = SlotMap.set sm id t\n")
     "linear"
   assertReject "compact_slotmap_set_rejects_linear_elem"
     ("core module CsmLinSet exposing (Tok(..), bad)\n\n" ++
-     "linear record Tok = { n : Int }\n" ++
+     "import Std.CompactSlotMap exposing (CompactSlotMap, CompactSlotId)\n\nlinear record Tok = { n : Int }\n" ++
      "bad : CompactSlotMap Tok -> CompactSlotId Tok -> Tok -> (CompactSlotMap Tok, Bool)\n" ++
      "bad sm id t = CompactSlotMap.set sm id t\n")
     "linear"
@@ -3157,16 +3194,16 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     ("core module FloatOps exposing (main)\n\n" ++
      "main : Bool\n" ++
      "main =\n" ++
-     "  let a = Float.add 1.5 2.5\n" ++
-     "      b = Float.mul a (Float.fromInt 4)\n" ++
+     "  let a = 1.5 + 2.5\n" ++
+     "      b = a * Float.fromInt 4\n" ++
      "      c = Float.sqrt b\n" ++
-     "      d = Float.div (Float.sub c 1.0) 3.0\n" ++
-     "      negZ = Float.neg 0.0\n" ++
+     "      d = (c - 1.0) / 3.0\n" ++
+     "      negZ = -0.0\n" ++
      "      qOk = (Int.quot (-7) 2 == -3) && (Int.rem (-7) 2 == -1)\n" ++
      "  in (c == 4.0)\n" ++
      "    && (d == 1.0)\n" ++
      "    && (negZ == 0.0)\n" ++
-     "    && Float.lt (-2.5) 1.0\n" ++
+     "    && (-2.5) < 1.0\n" ++
      "    && (Float.compare &2.0 &3.0 == LT)\n" ++
      "    && (Float.abs (-3.25) == 3.25)\n" ++
      "    && qOk\n")
@@ -3189,7 +3226,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "main =\n" ++
      "  let bSum =\n" ++
      "        case (Byte.fromInt 200, Byte.fromInt 50) of\n" ++
-     "          (Just x, Just y) -> Byte.toInt (Byte.sub (Byte.add x y) x)\n" ++
+     "          (Just x, Just y) -> Byte.toInt (x + y - x)\n" ++
      "          _ -> 0\n" ++
      "      bOob = unwrapByte (Byte.fromInt 256) + unwrapByte (Byte.fromInt (-1))\n" ++
      "      cOk = charScore (Char.fromInt 65)\n" ++
@@ -3264,7 +3301,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- M3.3: Slab-backed `Arena a` (crossing 64-element slab boundary!) with typed `ArenaId Node`, `&'a` borrows & heap-owning nodes
   runDifferentialCase tc "m3_arena_dag_borrows"
     ("format module ArenaTest exposing (main)\n\n" ++
-     "record Node = { label : String, weight : Int, next : Maybe (ArenaId Node) }\n\n" ++
+     "import Std.Arena exposing (Arena, ArenaId)\n\nrecord Node = { label : String, weight : Int, next : Maybe (ArenaId Node) }\n\n" ++
      "fillArena : Arena Node -> Int -> Maybe (ArenaId Node) -> (Arena Node, Maybe (ArenaId Node))\n" ++
      "fillArena arn n prev decreases n =\n" ++
      "  case n <= 0 of\n" ++
@@ -3476,9 +3513,9 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      d = Float.fromInt (-9223372036854775808)\n" ++
      "  in (a == Float.fromInt 9007199254740992)\n" ++
      "    && (b == Float.fromInt (-9007199254740992))\n" ++
-     "    && Float.gt c 0.0\n" ++
-     "    && Float.lt d 0.0\n" ++
-     "    && (Float.add c d == 0.0)\n")
+     "    && c > 0.0\n" ++
+     "    && d < 0.0\n" ++
+     "    && (c + d == 0.0)\n")
     (.ok (.bool true))
 
   -- M5 Batch 4: Non-ASCII Char UTF-8 parity (`C4-1-16`), parser borrow/not/copy/trailing-comma/multiline-exposing
@@ -3659,11 +3696,11 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .intOverflow)
 
   runDifferentialCase tc "trap_float_nan_div"
-    "format module F1 exposing (main)\n\nmain : Float\nmain = Float.div 0.0 0.0\n"
+    "format module F1 exposing (main)\n\nmain : Float\nmain = 0.0 / 0.0\n"
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "trap_float_inf_div"
-    "format module F2 exposing (main)\n\nmain : Float\nmain = Float.div 1.0 0.0\n"
+    "format module F2 exposing (main)\n\nmain : Float\nmain = 1.0 / 0.0\n"
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "trap_float_sqrt_neg"
@@ -3671,15 +3708,15 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "trap_float_mul_overflow"
-    "format module F4 exposing (main)\n\nmain : Float\nmain = Float.mul 1.0e308 10.0\n"
+    "format module F4 exposing (main)\n\nmain : Float\nmain = 1.0e308 * 10.0\n"
     (.trap .nonFiniteFloat)
 
   runDifferentialCase tc "trap_byte_add_overflow"
-    "format module B1 exposing (main)\n\nmain : Int\nmain =\n  case (Byte.fromInt 200, Byte.fromInt 100) of\n    (Just a, Just b) -> Byte.toInt (Byte.add a b)\n    _ -> 0\n"
+    "format module B1 exposing (main)\n\nmain : Int\nmain =\n  case (Byte.fromInt 200, Byte.fromInt 100) of\n    (Just a, Just b) -> Byte.toInt (a + b)\n    _ -> 0\n"
     (.trap .byteOverflow)
 
   runDifferentialCase tc "trap_byte_sub_underflow"
-    "format module B2 exposing (main)\n\nmain : Int\nmain =\n  case (Byte.fromInt 10, Byte.fromInt 20) of\n    (Just a, Just b) -> Byte.toInt (Byte.sub a b)\n    _ -> 0\n"
+    "format module B2 exposing (main)\n\nmain : Int\nmain =\n  case (Byte.fromInt 10, Byte.fromInt 20) of\n    (Just a, Just b) -> Byte.toInt (a - b)\n    _ -> 0\n"
     (.trap .byteOverflow)
 
   runDifferentialCase tc "trap_array_oob"
@@ -3688,7 +3725,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "trap_arena_wrong_arena_handle"
     ("format module O2 exposing (main)\n\n" ++
-     "main : Int\n" ++
+     "import Std.Arena\n\nmain : Int\n" ++
      "main =\n" ++
      "  let (a1, id1) = Arena.alloc (Arena.new ()) 7\n" ++
      "      (a2, _id2) = Arena.alloc (Arena.new ()) 9\n" ++
@@ -3792,7 +3829,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Stage 2 differential suite: runtime-tagged Arena, generational SlotMap, compacting GcArena ===
   runDifferentialCase tc "stage2_arena_typed_handles_and_tryget"
     ("format module Stage2Arena exposing (main)\n\n" ++
-     "main : Int\n" ++
+     "import Std.Arena exposing (ArenaId)\n\nmain : Int\n" ++
      "main =\n" ++
      "  let (a1, id1) = Arena.alloc (Arena.new ()) \"alpha\"\n" ++
      "      (a1, id2) = Arena.alloc a1 \"beta\"\n" ++
@@ -3817,7 +3854,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "stage2_slotmap_generational_aba_and_strings"
     ("format module Stage2SlotMap exposing (main)\n\n" ++
-     "main : Int\n" ++
+     "import Std.SlotMap exposing (SlotId)\n\nmain : Int\n" ++
      "main =\n" ++
      "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) \"first\"\n" ++
      "      (sm, id1) = SlotMap.insert sm \"second\"\n" ++
@@ -3870,7 +3907,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "stage2_slotmap_drain_affine_strings_and_order"
     ("format module Stage2SlotMapDrain exposing (main)\n\n" ++
-     "main : Int\n" ++
+     "import Std.SlotMap\n\nmain : Int\n" ++
      "main =\n" ++
      "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) \"aa\"\n" ++
      "      (sm, id1) = SlotMap.insert sm \"bbbb\"\n" ++
@@ -3889,7 +3926,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "stage2_secondary_map_aba_clear_copy_strings"
     ("format module Stage2SecMap exposing (Entry(..), main)\n\n" ++
-     "record Entry = { id : SlotId String, rank : Int } deriving (Ord)\n\n" ++
+     "import Std.SlotMap exposing (SlotId)\nimport Std.SecondaryMap\n\nrecord Entry = { id : SlotId String, rank : Int } deriving (Ord)\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) \"node0\"\n" ++
@@ -3945,7 +3982,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "trap_secmap_wrong_map_set"
     ("format module TrapSecWrongMap exposing (main)\n\n" ++
-     "main : Int\n" ++
+     "import Std.SlotMap\nimport Std.SecondaryMap\n\nmain : Int\n" ++
      "main =\n" ++
      "  let (sm1, _id1) = SlotMap.insert (SlotMap.new ()) 1\n" ++
      "      (_sm2, id2) = SlotMap.insert (SlotMap.new ()) 2\n" ++
@@ -3956,7 +3993,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "trap_secmap_stale_gen_set"
     ("format module TrapSecStaleGen exposing (main)\n\n" ++
-     "main : Int\n" ++
+     "import Std.SlotMap\nimport Std.SecondaryMap\n\nmain : Int\n" ++
      "main =\n" ++
      "  let (sm, id0) = SlotMap.insert (SlotMap.new ()) 1\n" ++
      "      sec = SecondaryMap.new &sm\n" ++
@@ -3969,7 +4006,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "bang_token_threading_pure_and_pipes"
     ("format module BangSugar exposing (main)\n\n" ++
-     "swap : Int -> Int -> (Int, Int)\n" ++
+     "import Std.SlotMap\nimport Std.SecondaryMap\n\nswap : Int -> Int -> (Int, Int)\n" ++
      "swap a b = (b, a)\n\n" ++
      "addAndSwap : Int -> Int -> (Int, Int, Int)\n" ++
      "addAndSwap a b = (b, a, a + b)\n\n" ++
@@ -4000,7 +4037,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "stage2_gcarena_cyclic_graph_and_compaction"
     ("format module Stage2GcArena exposing (main)\n\n" ++
-     "record Node = { label : String, weight : Int, next : Maybe (GcId Node) }\n\n" ++
+     "import Std.GcArena exposing (GcId)\n\nrecord Node = { label : String, weight : Int, next : Maybe (GcId Node) }\n\n" ++
      "nodeChildren : &Node -> Array (GcId Node)\n" ++
      "nodeChildren n =\n" ++
      "  case n.next of\n" ++
@@ -4051,7 +4088,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "stage2_gcarena_stale_id_traps"
     ("format module Stage2GcTrap1 exposing (main)\n\n" ++
-     "main : Int\n" ++
+     "import Std.GcArena\n\nmain : Int\n" ++
      "main =\n" ++
      "  let (gc, id0) = GcArena.alloc (GcArena.new ()) 42\n" ++
      "      (gc1, _roots) = GcArena.compact gc [id0] (\\_n -> []) (\\n _r -> n)\n" ++
@@ -4060,7 +4097,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "stage2_gcarena_wrong_arena_set_traps"
     ("format module Stage2GcTrap2 exposing (main)\n\n" ++
-     "main : Int\n" ++
+     "import Std.GcArena\n\nmain : Int\n" ++
      "main =\n" ++
      "  let (gc1, id1) = GcArena.alloc (GcArena.new ()) 1\n" ++
      "      (gc2, _id2) = GcArena.alloc (GcArena.new ()) 2\n" ++
@@ -4072,7 +4109,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Stage 3 (Layers 1 & 2) differential suite: deterministic scoped fork-join `Par.join` & `Par.map` ===
   runDifferentialCase tc "stage3_par_join_and_par_map_borrows"
     ("format module Stage3Par exposing (main)\n\n" ++
-     "buildRange : Array Int -> Int -> Int -> Array Int\n" ++
+     "import Std.Par\n\nbuildRange : Array Int -> Int -> Int -> Array Int\n" ++
      "buildRange acc cur n decreases n =\n" ++
      "  case n <= 0 of\n" ++
      "    True -> acc\n" ++
@@ -4116,17 +4153,17 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "main : Int\n" ++
      "main =\n" ++
      "  let () = assert True\n" ++
-     "      () = assert (Int.min < Int.max)\n" ++
-     "      () = assert (Int.wrappingAdd Int.max 1 == Int.min)\n" ++
-     "      () = assert (Int32.toInt Int32.min == -2147483648)\n" ++
-     "      () = assert (Int32.toInt Int32.max == 2147483647)\n" ++
-     "      () = assert (UInt32.toInt UInt32.min == 0)\n" ++
-     "      () = assert (UInt32.toInt UInt32.max == 4294967295)\n" ++
-     "      () = assert (UInt64.wrappingToInt UInt64.min == 0)\n" ++
-     "      () = assert (UInt64.wrappingToInt UInt64.max == -1)\n" ++
-     "      () = assert (Byte.toInt Byte.min == 0)\n" ++
-     "      () = assert (Byte.toInt Byte.max == 255)\n" ++
-     "  in Byte.toInt Byte.max + 1\n")
+     "      () = assert (Int.minValue < Int.maxValue)\n" ++
+     "      () = assert (Int.wrappingAdd Int.maxValue 1 == Int.minValue)\n" ++
+     "      () = assert (Int32.toInt Int32.minValue == -2147483648)\n" ++
+     "      () = assert (Int32.toInt Int32.maxValue == 2147483647)\n" ++
+     "      () = assert (UInt32.toInt UInt32.minValue == 0)\n" ++
+     "      () = assert (UInt32.toInt UInt32.maxValue == 4294967295)\n" ++
+     "      () = assert (UInt64.wrappingToInt UInt64.minValue == 0)\n" ++
+     "      () = assert (UInt64.wrappingToInt UInt64.maxValue == -1)\n" ++
+     "      () = assert (Byte.toInt Byte.minValue == 0)\n" ++
+     "      () = assert (Byte.toInt Byte.maxValue == 255)\n" ++
+     "  in Byte.toInt Byte.maxValue + 1\n")
     (.ok (.int 256))
 
   runDifferentialCase tc "v1_assert_false_traps"
@@ -4143,19 +4180,19 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "u32 : Int -> UInt32\n" ++
      "u32 n = case UInt32.fromInt n of\n" ++
      "  Just x -> x\n" ++
-     "  Nothing -> UInt32.min\n\n" ++
+     "  Nothing -> UInt32.minValue\n\n" ++
      "i32 : Int -> Int32\n" ++
      "i32 n = case Int32.fromInt n of\n" ++
      "  Just x -> x\n" ++
-     "  Nothing -> Int32.min\n\n" ++
+     "  Nothing -> Int32.minValue\n\n" ++
      "u64 : Int -> UInt64\n" ++
      "u64 n = case UInt64.fromInt n of\n" ++
      "  Just x -> x\n" ++
-     "  Nothing -> UInt64.min\n\n" ++
+     "  Nothing -> UInt64.minValue\n\n" ++
      "b8 : Int -> Byte\n" ++
      "b8 n = case Byte.fromInt n of\n" ++
      "  Just x -> x\n" ++
-     "  Nothing -> Byte.min\n\n" ++
+     "  Nothing -> Byte.minValue\n\n" ++
      "isNothing : Maybe a -> Bool\n" ++
      "isNothing m = case m of\n" ++
      "  Nothing -> True\n" ++
@@ -4178,7 +4215,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      () = assert (Int32.toInt (Int32.rem x32 y32) == -1)\n" ++
      "      () = assert (Int32.toInt (-x32) == 7)\n" ++
      "      () = assert (x32 < y32 && x32 <= y32 && y32 > x32 && y32 >= x32)\n" ++
-     "      () = assert (Int32.wrappingAdd Int32.max (i32 1) == Int32.min)\n" ++
+     "      () = assert (Int32.wrappingAdd Int32.maxValue (i32 1) == Int32.minValue)\n" ++
      "      () = assert (Int32.bitAnd (i32 0xF0) (i32 0x3C) == i32 0x30)\n" ++
      "      () = assert (Int32.bitOr (i32 0xA0) (i32 0x05) == i32 0xA5)\n" ++
      "      () = assert (Int32.bitXor (i32 0xFF) (i32 0x0F) == i32 0xF0)\n" ++
@@ -4192,8 +4229,8 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      () = assert (UInt32.toInt (a32 * b32) == 3000)\n" ++
      "      () = assert (UInt32.toInt (a32 / b32) == 3)\n" ++
      "      () = assert (UInt32.toInt (a32 % b32) == 10)\n" ++
-     "      () = assert (b32 < a32 && UInt32.wrappingSub UInt32.min (u32 1) == UInt32.max)\n" ++
-     "      () = assert (UInt32.bitNot UInt32.min == UInt32.max)\n" ++
+     "      () = assert (b32 < a32 && UInt32.wrappingSub UInt32.minValue (u32 1) == UInt32.maxValue)\n" ++
+     "      () = assert (UInt32.bitNot UInt32.minValue == UInt32.maxValue)\n" ++
      "      () = assert (isNothing (UInt32.fromInt (-1)))\n" ++
      "      -- UInt64 built-in operators, conversions, wrapping, bitwise\n" ++
      "      a64 = u64 1000\n" ++
@@ -4201,11 +4238,11 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      () = assert (unwrapOr (-1) (UInt64.toInt (a64 + b64)) == 1300)\n" ++
      "      () = assert (unwrapOr (-1) (UInt64.toInt (a64 / b64)) == 3)\n" ++
      "      () = assert (unwrapOr (-1) (UInt64.toInt (a64 % b64)) == 100)\n" ++
-     "      () = assert (UInt64.wrappingFromInt (-1) == UInt64.max)\n" ++
-     "      () = assert (isNothing (UInt64.toInt UInt64.max))\n" ++
-     "      () = assert (UInt64.wrappingAdd UInt64.max (u64 1) == UInt64.min)\n" ++
-     "      () = assert (UInt64.bitNot UInt64.min == UInt64.max)\n" ++
-     "      () = assert (b64 < UInt64.max)\n" ++
+     "      () = assert (UInt64.wrappingFromInt (-1) == UInt64.maxValue)\n" ++
+     "      () = assert (isNothing (UInt64.toInt UInt64.maxValue))\n" ++
+     "      () = assert (UInt64.wrappingAdd UInt64.maxValue (u64 1) == UInt64.minValue)\n" ++
+     "      () = assert (UInt64.bitNot UInt64.minValue == UInt64.maxValue)\n" ++
+     "      () = assert (b64 < UInt64.maxValue)\n" ++
      "      -- Byte built-in operators, wrapping, bitwise\n" ++
      "      () = assert (Byte.toInt (b8 20 * b8 5 / b8 3) == 33)\n" ++
      "      () = assert (Byte.toInt (b8 20 % b8 6) == 2)\n" ++
@@ -4228,8 +4265,8 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "main =\n" ++
      "  let one = case Int32.fromInt 1 of\n" ++
      "        Just x -> x\n" ++
-     "        Nothing -> Int32.min\n" ++
-     "  in Int32.max + one\n")
+     "        Nothing -> Int32.minValue\n" ++
+     "  in Int32.maxValue + one\n")
     (.trap .intOverflow)
 
   runDifferentialCase tc "odin_zig_uint32_underflow_traps"
@@ -4238,8 +4275,8 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "main =\n" ++
      "  let one = case UInt32.fromInt 1 of\n" ++
      "        Just x -> x\n" ++
-     "        Nothing -> UInt32.min\n" ++
-     "  in UInt32.min - one\n")
+     "        Nothing -> UInt32.minValue\n" ++
+     "  in UInt32.minValue - one\n")
     (.trap .intOverflow)
 
   runDifferentialCase tc "odin_zig_float_and_float32_operators_and_math"
@@ -4378,8 +4415,8 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      f = 1.5f32\n" ++
      "      g = -2.5f32\n" ++
      "      h = 42f32\n" ++
-     "      () = assert (a == Int32.min && b == Int32.max)\n" ++
-     "      () = assert (c == UInt32.max && d == UInt64.max && e == Byte.max)\n" ++
+     "      () = assert (a == Int32.minValue && b == Int32.maxValue)\n" ++
+     "      () = assert (c == UInt32.maxValue && d == UInt64.maxValue && e == Byte.maxValue)\n" ++
      "      () = assert (f + g == -1.0f32 && h - 0.5f32 == 41.5f32)\n" ++
      "      v = Vec3.new 1.5f32 2.0f32 (-3.5f32)\n" ++
      "      () = assert (Vec3.dot v (Vec3.new 2.0f32 3.0f32 2.0f32) == 2.0f32)\n" ++
@@ -4392,24 +4429,24 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "main : Int\n" ++
      "main =\n" ++
      "  -- Int (64-bit signed)\n" ++
-     "  let () = assert (Int.shl 1 63 == Int.min)\n" ++
+     "  let () = assert (Int.shl 1 63 == Int.minValue)\n" ++
      "      () = assert (Int.shl 42 0 == 42)\n" ++
-     "      () = assert (Int.lshr (-1) 1 == Int.max)\n" ++
+     "      () = assert (Int.lshr (-1) 1 == Int.maxValue)\n" ++
      "      () = assert (Int.ashr (-8) 2 == -2)\n" ++
-     "      () = assert (Int.ashr Int.min 63 == -1)\n" ++
+     "      () = assert (Int.ashr Int.minValue 63 == -1)\n" ++
      "      () = assert (Int.ashr 128 3 == 16)\n" ++
-     "      () = assert (Int.rotl Int.min 1 == 1)\n" ++
-     "      () = assert (Int.rotr 1 1 == Int.min)\n" ++
+     "      () = assert (Int.rotl Int.minValue 1 == 1)\n" ++
+     "      () = assert (Int.rotr 1 1 == Int.minValue)\n" ++
      "      () = assert (Int.rotl 12345 0 == 12345 && Int.rotr 12345 0 == 12345)\n" ++
      "      () = assert (Int.countOnes (-1) == 64 && Int.countOnes 0 == 0 && Int.countOnes 0xA5 == 4)\n" ++
-     "      () = assert (Int.leadingZeros 0 == 64 && Int.leadingZeros Int.min == 0 && Int.leadingZeros 1 == 63)\n" ++
-     "      () = assert (Int.trailingZeros 0 == 64 && Int.trailingZeros 8 == 3 && Int.trailingZeros Int.min == 63)\n" ++
+     "      () = assert (Int.leadingZeros 0 == 64 && Int.leadingZeros Int.minValue == 0 && Int.leadingZeros 1 == 63)\n" ++
+     "      () = assert (Int.trailingZeros 0 == 64 && Int.trailingZeros 8 == 3 && Int.trailingZeros Int.minValue == 63)\n" ++
      "      -- Int32 (32-bit signed)\n" ++
-     "      () = assert (Int32.shl 1i32 31 == Int32.min)\n" ++
-     "      () = assert (Int32.lshr (-1i32) 1 == Int32.max)\n" ++
+     "      () = assert (Int32.shl 1i32 31 == Int32.minValue)\n" ++
+     "      () = assert (Int32.lshr (-1i32) 1 == Int32.maxValue)\n" ++
      "      () = assert (Int32.ashr (-128i32) 3 == -16i32)\n" ++
-     "      () = assert (Int32.ashr Int32.min 31 == -1i32)\n" ++
-     "      () = assert (Int32.rotl Int32.min 1 == 1i32 && Int32.rotr 1i32 1 == Int32.min)\n" ++
+     "      () = assert (Int32.ashr Int32.minValue 31 == -1i32)\n" ++
+     "      () = assert (Int32.rotl Int32.minValue 1 == 1i32 && Int32.rotr 1i32 1 == Int32.minValue)\n" ++
      "      () = assert (Int32.countOnes (-1i32) == 32 && Int32.leadingZeros 0i32 == 32 && Int32.trailingZeros 0i32 == 32)\n" ++
      "      -- UInt32 (32-bit unsigned)\n" ++
      "      () = assert (UInt32.shl 1u32 31 == 0x80000000u32)\n" ++
@@ -4420,7 +4457,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      () = assert (UInt64.shl 1u64 63 == 0x8000000000000000u64)\n" ++
      "      () = assert (UInt64.lshr 0x8000000000000000u64 63 == 1u64)\n" ++
      "      () = assert (UInt64.rotl 0x8000000000000001u64 1 == 3u64 && UInt64.rotr 3u64 1 == 0x8000000000000001u64)\n" ++
-     "      () = assert (UInt64.countOnes UInt64.max == 64 && UInt64.leadingZeros 0u64 == 64 && UInt64.trailingZeros 0u64 == 64)\n" ++
+     "      () = assert (UInt64.countOnes UInt64.maxValue == 64 && UInt64.leadingZeros 0u64 == 64 && UInt64.trailingZeros 0u64 == 64)\n" ++
      "      -- Byte (8-bit unsigned)\n" ++
      "      () = assert (Byte.shl 1u8 7 == 0x80u8 && Byte.lshr 0x80u8 7 == 1u8)\n" ++
      "      () = assert (Byte.rotl 0x81u8 1 == 3u8 && Byte.rotr 1u8 1 == 0x80u8 && Byte.rotl 0x81u8 0 == 0x81u8)\n" ++
@@ -4519,7 +4556,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   runDifferentialCase tc "stage5_packed_handles_fifo_and_compact_slotmap"
     ("format module Stage5Handles exposing (main)\n\n" ++
-     "linear data LinRes = LinRes Int\n\n" ++
+     "import Std.SlotMap exposing (SlotId)\nimport Std.CompactSlotMap exposing (CompactSlotId)\n\nlinear data LinRes = LinRes Int\n\n" ++
      "isNoneStr : Maybe (&String) -> Bool\n" ++
      "isNoneStr m = case m of\n" ++
      "  Nothing -> True\n" ++
@@ -4704,7 +4741,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- === Stage 7 differential tests: Ord/Hash constraints, unified &T -> &T -> Ordering, deriving (Hash, Debug), Array.pop/replace, stdlib ===
   runDifferentialCase tc "stage7_ord_hash_debug_and_array_pop_replace"
     ("core module Stage7Core exposing (main)\n\n" ++
-     "record Entry a = { key : String, val : a } deriving (Eq, Ord, Hash, Debug)\n\n" ++
+     "import Std.Arena exposing (ArenaId)\nimport Std.GcArena exposing (GcId)\n\nrecord Entry a = { key : String, val : a } deriving (Eq, Ord, Hash, Debug)\n\n" ++
      "data Tree a = Leaf | Node a (Box (Tree a)) (Box (Tree a)) deriving (Eq, Ord, Hash, Debug)\n\n" ++
      "data Token = Token Int String\n\n" ++
      "isSortedPair : Ord a => &a -> &a -> Bool\n" ++
@@ -4730,7 +4767,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
      "      s1Slice = String.asSlice &s1\n" ++
      "      arr1 = [1, 2, 3]\n" ++
      "      arrSlice = Array.asSlice &arr1\n" ++
-     "      nz = Float.neg 0.0\n" ++
+     "      nz = -0.0\n" ++
      "      pz = 0.0\n" ++
      "      okOrd = isSortedPair &e1 &e2 && inferredLess &t1 &t2\n" ++
      "           && (Int.compare &3 &7 == LT) && (ArenaId.compare &aid0 &aid1 == LT)\n" ++
@@ -4974,8 +5011,8 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     "      okInt = (String.parseInt &\"0\" == Just 0)\n" ++
     "           && (String.parseInt &\"-42\" == Just (-42))\n" ++
     "           && (String.parseInt &\"+12345\" == Just 12345)\n" ++
-    "           && (String.parseInt &\"9223372036854775807\" == Just Int.max)\n" ++
-    "           && (String.parseInt &\"-9223372036854775808\" == Just Int.min)\n" ++
+    "           && (String.parseInt &\"9223372036854775807\" == Just Int.maxValue)\n" ++
+    "           && (String.parseInt &\"-9223372036854775808\" == Just Int.minValue)\n" ++
     "           && (String.parseInt &\"9223372036854775808\" == Nothing)\n" ++
     "           && (String.parseInt &\"-9223372036854775809\" == Nothing)\n" ++
     "           && (String.parseInt &\"\" == Nothing)\n" ++
@@ -5005,7 +5042,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     "             && (Float.parse (String.asSlice &fBad7) == Nothing)\n" ++
     "             && (String.fromFloat 1.5 == \"1.5\")\n" ++
     "             && (String.fromFloat 0.0 == \"0.0\")\n" ++
-    "             && (String.fromFloat (Float.neg 0.0) == \"-0.0\")\n" ++
+    "             && (String.fromFloat (-0.0) == \"-0.0\")\n" ++
     "             && (String.fromFloat 0.1 == \"0.1\")\n" ++
     "             && (String.fromFloat 0.3 == \"0.3\")\n" ++
     "             && (String.fromFloat 32000.0 == \"32000.0\")\n" ++
@@ -5067,7 +5104,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     "      view = Math.mat4LookAt (Vec3.new 0.0f32 0.0f32 5.0f32) (Vec3.new 0.0f32 0.0f32 0.0f32) (Vec3.new 0.0f32 1.0f32 0.0f32)\n" ++
     "      vp = Math.mat4Mul &proj &view\n" ++
     "      pt = Math.mat4TransformPoint &vp (Vec3.new 0.0f32 0.0f32 0.0f32)\n" ++
-    "      ok3d = Float32.lt (Float32.abs pt.x) 0.001f32 && Float32.lt (Float32.abs pt.y) 0.001f32\n" ++
+    "      ok3d = Float32.abs pt.x < 0.001f32 && Float32.abs pt.y < 0.001f32\n" ++
     "  in case okRand && okMath && okArgs && okJson && okImg && okAud && okJsonExtra && ok3d of\n" ++
     "    True -> 1010\n" ++
     "    False -> -1\n"
@@ -5177,7 +5214,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- zero-clone in-place updates, stale/wrong-map handle rejection, & zero leaks under ASan+UBSan!)
   runDifferentialCase tc "slotmap_set_and_update_affine_and_stale"
     ("core module SlotMapMutTest exposing (Entity(..), main)\n\n" ++
-     "record Entity = { hp : Int, name : String, bag : Array Int }\n\n" ++
+     "import Std.SlotMap\nimport Std.CompactSlotMap\n\nrecord Entity = { hp : Int, name : String, bag : Array Int }\n\n" ++
      "main : Int\n" ++
      "main =\n" ++
      "  let sm = SlotMap.new ()\n" ++
@@ -5229,7 +5266,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
   -- Persistent Par worker pool: repeated dispatches + nested Par.map/Par.join (deadlock-free!)
   runDifferentialCase tc "par_pool_nested_and_repeated_reuse"
     ("core module ParPoolTest exposing (sumArr, main)\n\n" ++
-     "sumArr : &(Array Int) -> Int -> Int -> Int\n" ++
+     "import Std.Par\n\nsumArr : &(Array Int) -> Int -> Int -> Int\n" ++
      "sumArr xs i acc decreases Array.length xs - i =\n" ++
      "  case i >= Array.length xs of\n" ++
      "    True -> acc\n" ++
@@ -5267,7 +5304,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      c = Console.print c &\"writing file\"\n" ++
     "      c =\n" ++
     "        case File.openWrite &path of\n" ++
-    "          Err err -> Console.printInt c (ioCode err)\n" ++
+    "          Err err -> Console.print c &(String.fromInt (ioCode err))\n" ++
     "          Ok f ->\n" ++
     "            let (f, wRes) = File.write f &\"hello from xylem\"\n" ++
     "                _ = wRes\n" ++
@@ -5275,12 +5312,12 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "            in Console.print c &\"write ok\"\n" ++
     "      c =\n" ++
     "        case File.openRead &path of\n" ++
-    "          Err err -> Console.printInt c (ioCode err)\n" ++
+    "          Err err -> Console.print c &(String.fromInt (ioCode err))\n" ++
     "          Ok f ->\n" ++
     "            let (f, rRes) = File.readAll f\n" ++
     "                _ = File.close f\n" ++
     "            in case rRes of\n" ++
-    "              Err err -> Console.printInt c (ioCode err)\n" ++
+    "              Err err -> Console.print c &(String.fromInt (ioCode err))\n" ++
     "              Ok text -> Console.print c &text\n" ++
     "  in c\n"
   runNativeCase tc "m3_shell_console_and_file_io" [("ShellIo.xy", ioSrc)] []
@@ -5324,7 +5361,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      b = Logic.bonus (Math.isEven 42)\n" ++
     "      fb = Math.firstByte &\"Zebra\"\n" ++
     "      s = countDown 5 0\n" ++
-    "  in Console.printInt c (v + b + fb + s)\n"
+    "  in Console.print c &(String.fromInt (v + b + fb + s))\n"
   runNativeCase tc "m3_shell_partial_and_ffi"
     [("FfiMath.xy", ffiMod), ("CoreLogic.xy", coreMod), ("Main.xy", shellMod)]
     [cShimPath]
@@ -5361,25 +5398,25 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      c = case File.openWrite &nulPath of\n" ++
     "        Err (OsError code) ->\n" ++
     "          case code > 0 of\n" ++
-    "            True -> Console.printInt c 1\n" ++
-    "            False -> Console.printInt c 0\n" ++
-    "        Err _ -> Console.printInt c 0\n" ++
+    "            True -> Console.print c &(String.fromInt 1)\n" ++
+    "            False -> Console.print c &(String.fromInt 0)\n" ++
+    "        Err _ -> Console.print c &(String.fromInt 0)\n" ++
     "        Ok f ->\n" ++
     "          let _ = File.close f\n" ++
-    "          in Console.printInt c 0\n" ++
+    "          in Console.print c &(String.fromInt 0)\n" ++
     "      c = case File.openRead &\"out/m5_b4_bad_utf8.bin\" of\n" ++
-    "        Err _ -> Console.printInt c 0\n" ++
+    "        Err _ -> Console.print c &(String.fromInt 0)\n" ++
     "        Ok f ->\n" ++
     "          let (f, res) = File.readAll f\n" ++
     "              _ = File.close f\n" ++
     "          in case res of\n" ++
-    "            Err (InvalidUtf8 off) -> Console.printInt c (-(off + 1))\n" ++
-    "            Err _ -> Console.printInt c 888\n" ++
-    "            Ok _ -> Console.printInt c 999\n" ++
+    "            Err (InvalidUtf8 off) -> Console.print c &(String.fromInt (-(off + 1)))\n" ++
+    "            Err _ -> Console.print c &(String.fromInt 888)\n" ++
+    "            Ok _ -> Console.print c &(String.fromInt 999)\n" ++
     "      bOut = case Byte.fromInt 41 of\n" ++
     "        Just b -> Byte.toInt (Boundary.byteInc b)\n" ++
     "        Nothing -> 0\n" ++
-    "  in Console.printInt c bOut\n"
+    "  in Console.print c &(String.fromInt bOut)\n"
   runNativeCase tc "m5_b4_runtime_and_ffi_byte_ok"
     [("FfiBoundary.xy", bFfiMod), ("Main.xy", bSafeShell)]
     [boundaryShimPath]
@@ -5415,8 +5452,8 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
      "main c =\n" ++
      "  let x = Boundary.retNan 0\n" ++
      "  in case x == x of\n" ++
-     "    True -> Console.printInt c 1\n" ++
-     "    False -> Console.printInt c 0\n")
+     "    True -> Console.print c &(String.fromInt 1)\n" ++
+     "    False -> Console.print c &(String.fromInt 0)\n")
     "xylem trap: non-finite float"
 
   runFfiTrap "m5_b4_ffi_surrogate_char_traps"
@@ -5424,7 +5461,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
      "main : Console -> Console\n" ++
      "main c =\n" ++
      "  let ch = Boundary.retSurrogate 0\n" ++
-     "  in Console.printInt c (Char.toInt ch)\n")
+     "  in Console.print c &(String.fromInt (Char.toInt ch))\n")
     "xylem trap: invalid unicode scalar"
 
   -- 4. Deep S1 Batch S1-4 CLI & Toolchain hardening (`C4-S1-5`, `C4-S1-7`):
@@ -5451,7 +5488,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   --    + MPSC `Channel String` + drain on early `Channel.closeReceiver` + zero alloc/sync leaks!
   let stage3ChanSrc :=
     "shell module Stage3Chan exposing (main)\n\n" ++
-    "drainChan : Receiver String -> Int -> Int -> (Receiver String, Int, Int)\n" ++
+    "import Std.Task\nimport Std.Channel exposing (Receiver, TryRecv(..))\n\ndrainChan : Receiver String -> Int -> Int -> (Receiver String, Int, Int)\n" ++
     "partial drainChan rx cnt tot =\n" ++
     "  let (rx, msg) = Channel.recv rx\n" ++
     "  in case msg of\n" ++
@@ -5497,10 +5534,10 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      flagsOk = okEmptyBefore && ok1 && ok2 && not okAfterClose && (String.length &shared == 7)\n" ++
     "  in case flagsOk of\n" ++
     "    True ->\n" ++
-    "      let c = Console.printInt c cnt\n" ++
-    "          c = Console.printInt c tot\n" ++
-    "      in Console.printInt c peekLen\n" ++
-    "    False -> Console.printInt c (-1)\n"
+    "      let c = Console.print c &(String.fromInt cnt)\n" ++
+    "          c = Console.print c &(String.fromInt tot)\n" ++
+    "      in Console.print c &(String.fromInt peekLen)\n" ++
+    "    False -> Console.print c &(String.fromInt (-1))\n"
   -- 4 messages: "prefix:w0a"(10) + "prefix:w0b"(10) + "prefix:w1"(9) + "prefix:w222"(11) = 40; peekLen = 32
   runNativeCase tc "stage3_shell_scope_channel_mpsc_and_borrows"
     [("Stage3Chan.xy", stage3ChanSrc)] []
@@ -5509,7 +5546,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 5b. Channel 3-way `tryRecv`, `recvTimeout`, `select2`, `select2Timeout`, and `ReqChannel.acceptTimeout`!
   let chanTimeoutSelectSrc :=
     "shell module ChanTimeoutSelect exposing (main)\n\n" ++
-    "sendIntsLoop : Sender Int -> Int -> Int -> Unit\n" ++
+    "import Std.Task\nimport Std.Channel exposing (Sender, Receiver, TryRecv(..), RecvTimeout(..), Select2(..))\nimport Std.Oneshot\nimport Std.ReqChannel\nimport Std.Time\n\nsendIntsLoop : Sender Int -> Int -> Int -> Unit\n" ++
     "partial sendIntsLoop tx i n =\n" ++
     "  case i >= n of\n" ++
     "    True -> Channel.closeSender tx\n" ++
@@ -5687,7 +5724,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 6. Stage 3 Layer 3 Linear `Oneshot` + Typed `ReqChannel` Single-Owner Actor Service + Safe Shutdown!
   let stage3ActorSrc :=
     "shell module Stage3Actor exposing (main)\n\n" ++
-    "serveLoop : ReqReceiver String Int -> Int -> (ReqReceiver String Int, Int)\n" ++
+    "import Std.Task\nimport Std.Oneshot\nimport Std.ReqChannel exposing (ReqReceiver)\n\nserveLoop : ReqReceiver String Int -> Int -> (ReqReceiver String Int, Int)\n" ++
     "partial serveLoop rx handled =\n" ++
     "  let (rx, reqOpt) = ReqChannel.accept rx\n" ++
     "  in case reqOpt of\n" ++
@@ -5743,10 +5780,10 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      closedOk = case closedResp of\n" ++
     "        Nothing -> 1\n" ++
     "        Just n -> n - n\n" ++
-    "      c = Console.printInt c osLen\n" ++
-    "      c = Console.printInt c sumAns\n" ++
-    "      c = Console.printInt c handledCnt\n" ++
-    "  in Console.printInt c closedOk\n"
+    "      c = Console.print c &(String.fromInt osLen)\n" ++
+    "      c = Console.print c &(String.fromInt sumAns)\n" ++
+    "      c = Console.print c &(String.fromInt handledCnt)\n" ++
+    "  in Console.print c &(String.fromInt closedOk)\n"
   -- osLen=10; v1=21, v2=51, v3=31 => sumAns=103; handledCnt=3; closedOk=1
   runNativeCase tc "stage3_shell_oneshot_and_reqchannel_actor"
     [("Stage3Actor.xy", stage3ActorSrc)] []
@@ -5755,7 +5792,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 6. Stage 2+3: Linear `SlotMap File` & `SlotMap (Sender String)` pools + `SlotMap.drain` with linear `Console` accumulator!
   let linearPoolSrc :=
     "shell module LinearSlotMapPool exposing (main)\n\n" ++
-    "openOrTrap : &String -> File\n" ++
+    "import Std.SlotMap\nimport Std.SecondaryMap\nimport Std.Channel exposing (Receiver)\n\nopenOrTrap : &String -> File\n" ++
     "partial openOrTrap path =\n" ++
     "  case File.openWrite path of\n" ++
     "    Ok f -> f\n" ++
@@ -5820,12 +5857,12 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "          False -> cnt)\n" ++
     "      (rx, totalChars) = drainAllRecv rx 0\n" ++
     "      _ = Channel.closeReceiver rx\n" ++
-    "      c = Console.printInt c hasId3\n" ++
-    "      c = Console.printInt c label3Len\n" ++
-    "      c = Console.printInt c removedOk\n" ++
-    "      c = Console.printInt c remLen\n" ++
-    "      c = Console.printInt c sentPooled\n" ++
-    "  in Console.printInt c totalChars\n"
+    "      c = Console.print c &(String.fromInt hasId3)\n" ++
+    "      c = Console.print c &(String.fromInt label3Len)\n" ++
+    "      c = Console.print c &(String.fromInt removedOk)\n" ++
+    "      c = Console.print c &(String.fromInt remLen)\n" ++
+    "      c = Console.print c &(String.fromInt sentPooled)\n" ++
+    "  in Console.print c &(String.fromInt totalChars)\n"
   -- 2 "closed" lines + hasId3=1, label3Len=10, removedOk=1, remLen=2, sentPooled=2, totalChars=7+6+6=19
   runNativeCase tc "stage2_shell_linear_slotmap_files_and_senders_pool"
     [("LinearSlotMapPool.xy", linearPoolSrc)] []
@@ -5834,7 +5871,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 7. `!token` linear threading sugar across `Console`, `File`, `Task.scope`, and `Channel`!
   let bangShellSrc :=
     "shell module BangShell exposing (main)\n\n" ++
-    "main : Console -> Console\n" ++
+    "import Std.Task\nimport Std.Channel\n\nmain : Console -> Console\n" ++
     "main c =\n" ++
     "  let path = \"out/bang_sugar_io.txt\"\n" ++
     "      Console.print !c &\"start\"\n" ++
@@ -5876,9 +5913,9 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "printLineRes : Console -> Result IoError String -> Console\n" ++
     "printLineRes c res = case res of\n" ++
     "  Ok s -> Console.print c &s\n" ++
-    "  Err Eof -> Console.printInt c 0\n" ++
-    "  Err (InvalidUtf8 off) -> Console.printInt c (-(off + 1))\n" ++
-    "  Err _ -> Console.printInt c 999\n\n" ++
+    "  Err Eof -> Console.print c &(String.fromInt 0)\n" ++
+    "  Err (InvalidUtf8 off) -> Console.print c &(String.fromInt (-(off + 1)))\n" ++
+    "  Err _ -> Console.print c &(String.fromInt 999)\n\n" ++
     "main : Console -> Console\n" ++
     "main c =\n" ++
     "  let r1 = Console.readLine !c\n" ++
@@ -5901,7 +5938,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   --     + `Console.readLineCancel` (normal read + pre-cancelled)!
   let cancelProcSrc :=
     "shell module CancelProcTest exposing (main)\n\n" ++
-    "main : Console -> Console\n" ++
+    "import Std.Task\nimport Std.Cancel\nimport Std.Process\nimport Std.Time\n\nmain : Console -> Console\n" ++
     "main c =\n" ++
     "  let (trA, tkA) = Cancel.new ()\n" ++
     "      tkA2 = Cancel.cloneToken &tkA\n" ++
@@ -5961,7 +5998,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- 8c. Live open-pipe `Console.readLineCancel` timeout + mid-read `Cancel.trigger` inside `Task.scope` (-O3 & ASan+UBSan)!
   let cancelStdinSrc :=
     "shell module CancelStdinPipe exposing (main)\n\n" ++
-    "main : Console -> Console\n" ++
+    "import Std.Task\nimport Std.Cancel\nimport Std.Time\n\nmain : Console -> Console\n" ++
     "main c =\n" ++
     "  let (tr, tk) = Cancel.new ()\n" ++
     "      tkRef = &tk\n" ++
@@ -6027,7 +6064,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   --     `Signal` (real SIGINT capture), and `Os.randomBytes`!
   let trapCoreSrc :=
     "core module PureStep exposing (AppState(..), step)\n\n" ++
-    "record AppState = { label : String, nums : Array Int }\n\n" ++
+    "import Std.Par\n\nrecord AppState = { label : String, nums : Array Int }\n\n" ++
     "step : &AppState -> Int -> String\n" ++
     "step st mode =\n" ++
     "  let tmp1 = String.append (copy st.label) \"_working\"\n" ++
@@ -6038,7 +6075,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      mapped = Par.map st.nums (\\n -> copy n * 2)\n" ++
     "  in case\n" ++
     "    | mode == 0 -> String.append tmp1 (String.fromInt (pA + pB + Array.length &mapped))\n" ++
-    "    | mode == 1 -> String.fromInt (Int.max + 1)\n" ++
+    "    | mode == 1 -> String.fromInt (Int.maxValue + 1)\n" ++
     "    | mode == 2 -> String.fromInt (100 / 0)\n" ++
     "    | mode == 3 -> String.fromInt (copy (Array.get &tmpArr 99))\n" ++
     "    | otherwise ->\n" ++
@@ -6046,7 +6083,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      in tmp1\n"
   let trapShellSrc :=
     "shell module TrapRecoveryMain exposing (main)\n" ++
-    "import PureStep\n\n" ++
+    "import Std.Trap exposing (TrapError(..))\nimport Std.CrashSnapshot\nimport PureStep\n\n" ++
     "isTrapErr : Result TrapError String -> Bool\n" ++
     "isTrapErr r = case r of\n" ++
     "  Err (TrapError msg) -> String.length &msg > 0\n" ++
@@ -6083,7 +6120,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   if <- fatalSnapPath.pathExists then IO.FS.removeFile fatalSnapPath
   let fatalSnapSrc :=
     "shell module FatalSnapMain exposing (main)\n\n" ++
-    "main : Console -> Console\n" ++
+    "import Std.CrashSnapshot\n\nmain : Console -> Console\n" ++
     "main c =\n" ++
     "  case CrashSnapshot.open &\"out/stage9_fatal_snap.bin\" of\n" ++
     "    Err _ -> Console.print c &\"open_err\"\n" ++
@@ -6119,7 +6156,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- Files (rename, sync, size, readChunk, chmod, lock/unlock), Signal (real SIGINT), and Os.randomBytes!
   let filesSigRandSrc :=
     "shell module FilesSigRand exposing (main)\n\n" ++
-    "runChecks : Unit -> Result IoError Bool\n" ++
+    "import Std.Process\nimport Std.Signal\nimport Std.Os\n\nrunChecks : Unit -> Result IoError Bool\n" ++
     "runChecks () =\n" ++
     "  let tmpP = \"out/stage9_fs_tmp.dat\"\n" ++
     "      dstP = \"out/stage9_fs_dst.dat\"\n" ++
@@ -6172,7 +6209,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   --     and linear two-way piped `Process.spawn` (writeStdin/closeStdin/readStdout/readStderr/kill/waitCancel/close).
   let procBlock2Src :=
     "shell module ProcBlock2 exposing (main)\n" ++
-    "import Std.String\n\n" ++
+    "import Std.Cancel exposing (CancelToken)\nimport Std.Process exposing (Child)\nimport Std.Time\nimport Std.String\n\n" ++
     "drainOutLoop : &Child -> &CancelToken -> Array Byte -> Int -> Result IoError (Array Byte)\n" ++
     "drainOutLoop ch tok acc rem decreases rem =\n" ++
     "  case rem <= 0 of\n" ++
@@ -6258,7 +6295,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   --     `File.seek` (forward/backward/negative EINVAL), and `Env.all`.
   let osExtraSrc :=
     "shell module OsExtra exposing (main)\n" ++
-    "import Std.String\n\n" ++
+    "import Std.Process\nimport Std.Dir\nimport Std.Env\nimport Std.String\n\n" ++
     "hasEnvKey : &Array (String, String) -> &String -> Int -> Int -> Bool\n" ++
     "hasEnvKey pairs key i rem decreases rem =\n" ++
     "  case rem <= 0 of\n" ++
@@ -6344,27 +6381,27 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "i32 : Int -> Int32\n" ++
     "i32 n = case Int32.fromInt n of\n" ++
     "  Just x -> x\n" ++
-    "  Nothing -> Int32.min\n\n" ++
+    "  Nothing -> Int32.minValue\n\n" ++
     "u32 : Int -> UInt32\n" ++
     "u32 n = case UInt32.fromInt n of\n" ++
     "  Just x -> x\n" ++
-    "  Nothing -> UInt32.min\n\n" ++
+    "  Nothing -> UInt32.minValue\n\n" ++
     "main : Console -> Console\n" ++
     "main c =\n" ++
     "  let a = i32 (-10)\n" ++
     "      b = i32 52\n" ++
-    "      Console.printInt !c (Int32.toInt (Fixed.i32Add a b))\n" ++
+    "      Console.print !c &(String.fromInt (Int32.toInt (Fixed.i32Add a b)))\n" ++
     "      u1 = u32 6\n" ++
     "      u2 = u32 7\n" ++
-    "      Console.printInt !c (UInt32.toInt (Fixed.u32Mul u1 u2))\n" ++
+    "      Console.print !c &(String.fromInt (UInt32.toInt (Fixed.u32Mul u1 u2)))\n" ++
     "      k1 = UInt64.wrappingFromInt 0xF0\n" ++
     "      k2 = UInt64.wrappingFromInt 0x0F\n" ++
-    "      Console.printInt !c (UInt64.wrappingToInt (Fixed.u64Xor k1 k2))\n" ++
+    "      Console.print !c &(String.fromInt (UInt64.wrappingToInt (Fixed.u64Xor k1 k2)))\n" ++
     "      f = Fixed.f32Scale (Float32.fromInt 3) (Float32.fromInt 4)\n" ++
     "      fi = case Float32.toInt f of\n" ++
     "        Just n -> n\n" ++
     "        Nothing -> -1\n" ++
-    "      Console.printInt !c fi\n" ++
+    "      Console.print !c &(String.fromInt fi)\n" ++
     "  in c\n"
   runNativeCase tc "v1_ffi_fixed_width_and_float32"
     [("FfiFixed.xy", fixedFfiMod), ("Main.xy", fixedFfiShell)]
@@ -6376,7 +6413,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "main : Console -> Console\n" ++
     "main c =\n" ++
     "  let _x = Fixed.retNanF32 0\n" ++
-    "  in Console.printInt c 0\n"
+    "  in Console.print c &(String.fromInt 0)\n"
   let progF32Nan <-
     match compileModulesToCore [("FfiFixed.xy", fixedFfiMod), ("Main.xy", f32NanTrapShell)] with
     | .ok p => pure p
@@ -6468,21 +6505,21 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "  let v0 = Views.Vertex { pos = Vec3.new 1.0f32 2.0f32 3.0f32, uv = Vec2.new 4.0f32 5.0f32, color = 10u32 }\n" ++
     "      v1 = Views.Vertex { pos = Vec3.new 10.0f32 20.0f32 30.0f32, uv = Vec2.new 40.0f32 50.0f32, color = 100u32 }\n" ++
     "      verts = [v0, v1]\n" ++
-    "      Console.printInt !c (Views.sumVertsArr &verts)\n" ++
-    "      Console.printInt !c (Views.sumVertsSlice (Array.slice &verts 1 2))\n" ++
+    "      Console.print !c &(String.fromInt (Views.sumVertsArr &verts))\n" ++
+    "      Console.print !c &(String.fromInt (Views.sumVertsSlice (Array.slice &verts 1 2)))\n" ++
     "      emptyArr = Array.replicate 0 0\n" ++
-    "      Console.printInt !c (Views.checkEmptyArr &emptyArr + Views.checkEmptySlice (Array.asSlice &emptyArr))\n" ++
+    "      Console.print !c &(String.fromInt (Views.checkEmptyArr &emptyArr + Views.checkEmptySlice (Array.asSlice &emptyArr)))\n" ++
     "      txt = \"  ABC  \"\n" ++
-    "      Console.printInt !c (Views.strSum (StrSlice.trim (String.asSlice &txt)))\n" ++
+    "      Console.print !c &(String.fromInt (Views.strSum (StrSlice.trim (String.asSlice &txt))))\n" ++
     "      fbuf = Array.replicate 3 0.0\n" ++
     "      fbuf = Views.fillFloats fbuf 10.0\n" ++
     "      fsum = case Float.toInt (copy (Array.get &fbuf 0) + copy (Array.get &fbuf 1) + copy (Array.get &fbuf 2)) of\n" ++
     "        Just n -> n\n" ++
     "        Nothing -> -1\n" ++
-    "      Console.printInt !c fsum\n" ++
+    "      Console.print !c &(String.fromInt fsum)\n" ++
     "      bbuf = Array.replicate 4 0u8\n" ++
     "      nwritten = Views.fillBytes !bbuf\n" ++
-    "      Console.printInt !c (nwritten * 1000 + Byte.toInt (copy (Array.get &bbuf 0)) + Byte.toInt (copy (Array.get &bbuf 2)))\n" ++
+    "      Console.print !c &(String.fromInt (nwritten * 1000 + Byte.toInt (copy (Array.get &bbuf 0)) + Byte.toInt (copy (Array.get &bbuf 2))))\n" ++
     "  in c\n"
   runNativeCase tc "stage6_ffi_decoupled_views_and_owned_fill"
     [("FfiViews.xy", s6FfiMod), ("Main.xy", s6FfiShell)]
@@ -6496,7 +6533,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "main c =\n" ++
     "  let buf = Array.replicate 2 1.0\n" ++
     "      buf = Views.fillNan buf\n" ++
-    "  in Console.printInt c (Array.length &buf)\n"
+    "  in Console.print c &(String.fromInt (Array.length &buf))\n"
   let progS6Nan <-
     match compileModulesToCore [("FfiViews.xy", s6FfiMod), ("Main.xy", s6NanShell)] with
     | .ok p => pure p
@@ -6549,7 +6586,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
      "main c =\n" ++
      "  let m = Stats.median [40, 10, 30, 20, 50]\n" ++
      "      sorted = Array.sort [3, 1, 2]\n" ++
-     "  in Console.printInt c (m * 10 + copy (Array.get &sorted 0))\n")
+     "  in Console.print c &(String.fromInt (m * 10 + copy (Array.get &sorted 0)))\n")
   let xylemBin : System.FilePath := ".lake/build/bin/xylem"
   let projBin : System.FilePath := projDir / "demo_bin"
   let buildProjOut <- IO.Process.output { cmd := xylemBin.toString, args := #["build", (projDir / "src" / "Main.xy").toString, "-o", projBin.toString] }
@@ -6603,19 +6640,19 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "          in ()\n" ++
     "        Err _ -> ()\n" ++
     "      c = case copyFile &srcPath &dstPath of\n" ++
-    "        Ok n -> Console.printInt c n\n" ++
-    "        Err _ -> Console.printInt c (-1)\n" ++
+    "        Ok n -> Console.print c &(String.fromInt n)\n" ++
+    "        Err _ -> Console.print c &(String.fromInt (-1))\n" ++
     "      -- Missing source -> NotFound (0 leaks)\n" ++
     "      c = case copyFile &missPath &dstPath of\n" ++
     "        Err NotFound -> Console.print c &\"not-found\"\n" ++
     "        _ -> Console.print c &\"bad\"\n" ++
     "      -- Bad UTF-8 triggers `errdefer File.close f` on `try File.readAll !f` (0 FD leaks!)\n" ++
     "      c = case openAndCheck &badUtf8Path of\n" ++
-    "        Err (InvalidUtf8 off) -> Console.printInt c off\n" ++
+    "        Err (InvalidUtf8 off) -> Console.print c &(String.fromInt off)\n" ++
     "        Ok (f, _) ->\n" ++
     "          let _ = File.close f\n" ++
-    "          in Console.printInt c (-2)\n" ++
-    "        Err _ -> Console.printInt c (-3)\n" ++
+    "          in Console.print c &(String.fromInt (-2))\n" ++
+    "        Err _ -> Console.print c &(String.fromInt (-3))\n" ++
     "      -- Normal `Ok (f, text)` disarms `errdefer` so caller receives live `f` cleanly\n" ++
     "      c = case openAndCheck &dstPath of\n" ++
     "        Ok (f, text) ->\n" ++
@@ -6650,7 +6687,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     ("shell module Main exposing (main)\n" ++
      "import Core.Calc\n\n" ++
      "main : Console -> Console\n" ++
-     "main c = Console.printInt c (Calc.guardedDiv 42 6)\n")
+     "main c = Console.print c &(String.fromInt (Calc.guardedDiv 42 6))\n")
   -- 1. With `no_traps_in_core = false` (default): `xylem verify` passes (0 auto trap VCs) AND `xylem build` succeeds!
   IO.FS.writeFile (s8Proj / "xylem.toml")
     ("[package]\nname = \"s8_demo\"\nentry = \"src/Main.xy\"\n\n[verify]\nno_traps_in_core = false\n")
@@ -6764,7 +6801,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- === CLI OS Shell Primitives Native Suite (`Process.args`, `Env.get`, `Console.{printRaw,eprint,eprintRaw}`, `File.{openAppend,readBytes,writeBytes,exists,remove}`, `Dir.{createAll,list}`, `Process.run`, `Time`, & `Console -> (Console, Int)` exit code) ===
   let cliOsSrc :=
     "shell module CliOsTest exposing (main)\n" ++
-    "import Std.String\n\n" ++
+    "import Std.Process\nimport Std.Dir\nimport Std.Env\nimport Std.Time\nimport Std.String\n\n" ++
     "runFsAndProc : &String -> Result IoError String\n" ++
     "runFsAndProc baseDir =\n" ++
     "  let subDir = String.append (copy baseDir) \"/sub\"\n" ++
@@ -6929,7 +6966,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
      "[dependencies]\ndeplib = \"../block_a_dep_lib\"\n")
   IO.FS.writeFile (appRoot / "src" / "Main.xy")
     ("shell module Main exposing (main)\n" ++
-     "import DepLib.Api\n" ++
+     "import Std.Time\nimport DepLib.Api\n" ++
      "import DepLib.Pure\n\n" ++
      "main : Console -> Console\n" ++
      "main c =\n" ++
@@ -6941,8 +6978,8 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
      "      () = Time.sleepMs 5\n" ++
      "      t2 = Time.monotonicNs ()\n" ++
      "      okTime = (t2 > t1) && ((t2 - t1) >= 1000000)\n" ++
-     "      c = Console.printInt c objcLen\n" ++
-     "      c = Console.printInt c p\n" ++
+     "      c = Console.print c &(String.fromInt objcLen)\n" ++
+     "      c = Console.print c &(String.fromInt p)\n" ++
      "      c = case okTime of\n" ++
      "        True -> Console.print c &\"time_ok\"\n" ++
      "        False -> Console.print c &\"time_bad\"\n" ++
@@ -7036,7 +7073,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
      "[dependencies]\nnet = \"../../libs/net\"\n")
   IO.FS.writeFile (netTestRoot / "src" / "Main.xy")
     ("shell module Main exposing (main)\n" ++
-     "import Std.String\n" ++
+     "import Std.Task\nimport Std.Cancel exposing (CancelToken)\nimport Std.Process\nimport Std.Time\nimport Std.String\n" ++
      "import Net.Http\n\n" ++
      "findHeader : &Array (String, String) -> &String -> Int -> Int -> Maybe String\n" ++
      "findHeader hs key i rem decreases rem =\n" ++
@@ -7196,7 +7233,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
      "[dependencies]\nnet = \"../../libs/net\"\n")
   IO.FS.writeFile (tlsTestRoot / "src" / "Main.xy")
     ("shell module Main exposing (main)\n" ++
-     "import Net.Http\n" ++
+     "import Std.Cancel exposing (CancelToken)\nimport Std.Process\nimport Net.Http\n" ++
      "import Net.Sse\n\n" ++
      "streamSseLoop : &Http.HttpStream -> &CancelToken -> Sse.SseParser -> Array Sse.SseEvent -> Result Http.HttpError (Array Sse.SseEvent)\n" ++
      "partial streamSseLoop st tok parser acc =\n" ++
@@ -7421,7 +7458,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- to C `qsort` instead of `xylem_str_cmp(sa, sb) - 1` (-1/0/+1), breaking `Dir.list` alphabetical sort.
   let dirSortSrc :=
     "shell module FuzzRegDirSort exposing (main)\n\n" ++
-    "touchFile : &String -> &String -> Result IoError Unit\n" ++
+    "import Std.Dir\n\ntouchFile : &String -> &String -> Result IoError Unit\n" ++
     "touchFile dir name =\n" ++
     "  let p = String.append (copy dir) (String.append \"/\" (copy name))\n" ++
     "      f = try File.openWrite &p\n" ++
@@ -7486,7 +7523,7 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   -- Linear `SlotMap.update` & `CompactSlotMap.update` native test (-O3 + ASan/UBSan + zero leaks)
   let linearUpdSrc :=
     "shell module LinearSlotMapUpd exposing (Ticket(..), main)\n\n" ++
-    "linear record Ticket = { id : Int, tag : String }\n\n" ++
+    "import Std.SlotMap\nimport Std.CompactSlotMap\n\nlinear record Ticket = { id : Int, tag : String }\n\n" ++
     "bumpTicket : Ticket -> Ticket\n" ++
     "bumpTicket t =\n" ++
     "  let Ticket { id, tag } = t\n" ++
@@ -7505,9 +7542,9 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     "      (csm, cid1) = CompactSlotMap.insert csm (Ticket { id = 9, tag = \"ok\" })\n" ++
     "      (csm, ok2) = CompactSlotMap.update csm cid1 bumpTicket\n" ++
     "      total2 = CompactSlotMap.drain csm 0 consumeTicket\n" ++
-    "      c = Console.printInt c (case ok1 && ok2 of\n" ++
+    "      c = Console.print c &(String.fromInt (case ok1 && ok2 of\n" ++
     "            True -> total1 * 1000 + total2\n" ++
-    "            False -> -1)\n" ++
+    "            False -> -1))\n" ++
     "  in c\n"
   runNativeCase tc "slotmap_update_linear_elements"
     [("LinearSlotMapUpd.xy", linearUpdSrc)] []
@@ -7585,7 +7622,7 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "safeSqrt : Float -> Float\n" ++
     "safeSqrt x = Float.sqrt x\n\n" ++
     "safeNeg : Float -> Float\n" ++
-    "safeNeg x = Float.neg x\n\n" ++
+    "safeNeg x = -x\n\n" ++
     "safeGet : &(Array Int) -> Int -> Int\n" ++
     "safeGet arr idx = copy (Array.get arr idx)\n\n" ++
     "safeByteAt : &String -> Int -> Byte\n" ++
@@ -7802,9 +7839,9 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "core module FcArrGet exposing (bad)\n\nbad : &(Array Int) -> Int\nbad a =\n  let f = Array.get\n  in copy (f a 99)\n"
     "proof FcArrGet\ndischarge_all by arith\n"
     "trapping builtin"
-  assertVerifyReject "m5_reject_first_class_byte_add"
-    "core module FcByteAdd exposing (bad)\n\nbad : Byte -> Byte -> Byte\nbad a b =\n  let f = Byte.add\n  in f a b\n"
-    "proof FcByteAdd\ndischarge_all by arith\n"
+  assertVerifyReject "m5_reject_first_class_float_sqrt"
+    "core module FcSqrt exposing (bad)\n\nbad : Float -> Float\nbad a =\n  let f = Float.sqrt\n  in f a\n"
+    "proof FcSqrt\ndischarge_all by arith\n"
     "trapping builtin"
 
   -- R15 (HOL-0-3): Constructor pattern binder shadowing MUST NOT capture outer `let` or outer `requires`!
@@ -7866,15 +7903,15 @@ private def testMilestone4VerificationSuite : IO Unit := do
   let byteArithXy :=
     "core module SafeByte exposing (safeByteAdd, safeByteSub)\n\n" ++
     "safeByteAdd : Byte -> Byte -> Byte\n" ++
-    "safeByteAdd a b = Byte.add a b\n\n" ++
+    "safeByteAdd a b = a + b\n\n" ++
     "safeByteSub : Byte -> Byte -> Byte\n" ++
-    "safeByteSub a b = Byte.sub a b\n"
+    "safeByteSub a b = a - b\n"
   assertVerifyOk "m5_verify_byte_add_sub"
     byteArithXy
     "proof SafeByte\nrequires safeByteAdd (a : Byte) (b : Byte) : Byte.toInt a + Byte.toInt b <= 255\nrequires safeByteSub (a : Byte) (b : Byte) : Byte.toInt b <= Byte.toInt a\ndischarge_all by arith\n"
     2 2
   assertVerifyReject "m5_reject_unguarded_byte_add"
-    "core module BadByte exposing (badAdd)\n\nbadAdd : Byte -> Byte -> Byte\nbadAdd a b = Byte.add a b\n"
+    "core module BadByte exposing (badAdd)\n\nbadAdd : Byte -> Byte -> Byte\nbadAdd a b = a + b\n"
     "proof BadByte\ndischarge_all by arith\n"
     "failed to discharge `badAdd_byte_overflow_1`"
 
@@ -8233,14 +8270,14 @@ private def testMilestone4VerificationSuite : IO Unit := do
   -- Stage 3: Layer 1 `core` `Par.join` verified end-to-end by built-in LCF HOL/Isar verifier!
   assertVerifyOk "stage3_hol_par_join_core_verified"
     ("core module ParHol exposing (bothInc)\n\n" ++
-     "bothInc : Int -> (Int, Int)\n" ++
+     "import Std.Par\n\nbothInc : Int -> (Int, Int)\n" ++
      "bothInc x = Par.join (\\_u -> x + 1) (\\_u -> x + 2)\n")
     ("proof ParHol\n" ++
      "requires bothInc (x : Int) : -1000 <= x /\\ x <= 1000\n" ++
      "discharge_all by arith\n")
     2 2
 
-  -- Layer 1 `core` `assert` VC + `Int.min`/`Int.max` constants discharged by `arith`!
+  -- Layer 1 `core` `assert` VC + `Int.minValue`/`Int.maxValue` constants discharged by `arith`!
   assertVerifyOk "v1_hol_assert_and_int_bounds_verified"
     ("core module AssertHol exposing (checkedPos, boundsOk)\n\n" ++
      "checkedPos : Int -> Int\n" ++
@@ -8249,8 +8286,8 @@ private def testMilestone4VerificationSuite : IO Unit := do
      "  in x + 1\n\n" ++
      "boundsOk : Int -> Bool\n" ++
      "boundsOk x =\n" ++
-     "  let () = assert (Int.min < Int.max)\n" ++
-     "  in x >= Int.min\n")
+     "  let () = assert (Int.minValue < Int.maxValue)\n" ++
+     "  in x >= Int.minValue\n")
     ("proof AssertHol\n" ++
      "requires checkedPos (x : Int) : 0 <= x /\\ x <= 1000\n" ++
      "discharge_all by arith\n")
@@ -8511,7 +8548,7 @@ private def testMilestone4VerificationSuite : IO Unit := do
   let s8BadShellXy :=
     "shell module Main exposing (main)\n" ++
     "import Core.Base\n\n" ++
-    "main : Console -> Console\nmain c = Console.printInt c (Base.safeDiv 10 0)\n"
+    "main : Console -> Console\nmain c = Console.print c &(String.fromInt (Base.safeDiv 10 0))\n"
   match verifyProjectModules
       [("Core/Base.xy", s8BaseXy), ("Main.xy", s8BadShellXy)]
       [("Core/Base.xy", "Core/Base.hol", s8BaseHol)]
@@ -9065,7 +9102,7 @@ private def testStage9SqliteSuite : IO Unit := do
      "      () = try Db.exec &db &\"CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER, f REAL, s TEXT UNIQUE, b BLOB);\"\n" ++
      "      ins = try Db.prepare &db &\"INSERT INTO items (n, f, s, b) VALUES (?, ?, ?, ?);\"\n" ++
      "      defer Db.finalize ins\n" ++
-     "      () = try Db.bindAll &ins &[Db.SqlInt Int.max, Db.SqlFloat 3.25, Db.SqlText \"'; DROP TABLE items; -- 😀\", Db.SqlBlob [0u8, 255u8, 1u8]]\n" ++
+     "      () = try Db.bindAll &ins &[Db.SqlInt Int.maxValue, Db.SqlFloat 3.25, Db.SqlText \"'; DROP TABLE items; -- 😀\", Db.SqlBlob [0u8, 255u8, 1u8]]\n" ++
      "      _ = try Db.step &ins\n" ++
      "      id1 = Db.lastInsertRowId &db\n" ++
      "      ch1 = Db.changes &db\n" ++
@@ -9104,7 +9141,7 @@ private def testStage9SqliteSuite : IO Unit := do
      "          in False\n" ++
      "      _ = Db.close rdb\n" ++
      "      okRows = (Array.length &rows == 3)\n" ++
-     "            && (copy (Array.get &rows 0) == [Db.SqlInt 1, Db.SqlInt Int.max, Db.SqlFloat 3.25, Db.SqlText \"'; DROP TABLE items; -- 😀\", Db.SqlBlob [0u8, 255u8, 1u8]])\n" ++
+     "            && (copy (Array.get &rows 0) == [Db.SqlInt 1, Db.SqlInt Int.maxValue, Db.SqlFloat 3.25, Db.SqlText \"'; DROP TABLE items; -- 😀\", Db.SqlBlob [0u8, 255u8, 1u8]])\n" ++
      "            && (copy (Array.get &rows 1) == [Db.SqlInt 2, Db.SqlInt (-9223372036854775807), Db.SqlNull, Db.SqlText \"\", Db.SqlBlob []])\n" ++
      "            && (copy (Array.get &rows 2) == [Db.SqlInt 3, Db.SqlInt 42, Db.SqlFloat 0.5, Db.SqlText \"committed\", Db.SqlNull])\n" ++
      "      mdb = try Db.openMemory ()\n" ++
@@ -9150,7 +9187,7 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
     s!"[package]\nname = \"stage9_rel_redir\"\nentry = \"src/Main.xy\"\n\n[dependencies]\nnet = \"{repoRoot}/libs/net\"\n"
   IO.FS.writeFile (relRoot / "src" / "Main.xy")
     ("shell module Main exposing (main)\n" ++
-     "import Std.String\n" ++
+     "import Std.Cancel\nimport Std.Process\nimport Std.Time\nimport Std.String\n" ++
      "import Net.Http\n\n" ++
      "main : Console -> Console\n" ++
      "main c =\n" ++
@@ -9240,7 +9277,7 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
   let lockBinPath : System.FilePath := "out/stage9_trylock_bin"
   IO.FS.writeFile lockSrcPath
     ("shell module TryLockTest exposing (main)\n\n" ++
-     "runLock : Unit -> Result IoError Bool\n" ++
+     "import Std.Time\n\nrunLock : Unit -> Result IoError Bool\n" ++
      "runLock () =\n" ++
      "  let p = \"out/stage9_trylock_file.dat\"\n" ++
      "      f1 = try File.openWrite &p\n" ++
@@ -9304,7 +9341,7 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
   let tcoAsanBin := repoRoot / "out/stage9_tco_stress_asan"
   IO.FS.writeFile tcoSrcPath
     ("shell module Main exposing (main)\n" ++
-     "import Std.Sha256\n" ++
+     "import Std.Task\nimport Std.Oneshot\nimport Std.Trap\nimport Std.Sha256\n" ++
      "import TcoCore\n\n" ++
      "loopWithBorrowedLocals : Int -> Int -> Int\n" ++
      "loopWithBorrowedLocals n acc decreases n =\n" ++
@@ -9485,7 +9522,7 @@ private def testStage9OpusFixesSuite (tc : Toolchain) : IO Unit := do
   let ioAsanBin := repoRoot / "out/stage9_io_tco_1m_asan"
   IO.FS.writeFile ioSrcPath
     ("shell module Main exposing (main)\n\n" ++
-     "sendLoop : Sender Int -> Int -> Sender Int\n" ++
+     "import Std.Task\nimport Std.Channel exposing (Sender, Receiver)\nimport Std.Oneshot\nimport Std.ReqChannel exposing (ReqSender, ReqReceiver)\nimport Std.Cancel exposing (CancelToken)\nimport Std.Process exposing (Child)\n\nsendLoop : Sender Int -> Int -> Sender Int\n" ++
      "sendLoop tx n decreases n =\n" ++
      "  case n <= 0 of\n" ++
      "    True -> tx\n" ++
@@ -10021,26 +10058,26 @@ private def testStage9Batch1GapsSuite (tc : Toolchain) : IO Unit := do
      "      rOk = case True of\n" ++
      "        True -> Ok 10\n" ++
      "        False -> Err \"x\"\n" ++
-     "      rMapped = Result.andThen (\\x -> Ok (x * 3)) (Result.map (\\x -> x + 2) rOk)\n" ++
+     "      rMapped = rOk |> Result.map (\\x -> x + 2) |> Result.andThen (\\x -> Ok (x * 3))\n" ++
      "      rErr = case True of\n" ++
      "        True -> Err 7\n" ++
      "        False -> Ok 0\n" ++
-     "      rErr2 = Result.mapErr (\\e -> e + 1) rErr\n" ++
-     "      m1 = Maybe.filter (\\x -> copy x > 5) (Just 9)\n" ++
-     "      m2 = Maybe.filter (\\x -> copy x > 5) (Just 2)\n" ++
+     "      rErr2 = Result.mapErr rErr (\\e -> e + 1)\n" ++
+     "      m1 = Maybe.filter (Just 9) (\\x -> copy x > 5)\n" ++
+     "      m2 = Just 2 |> Maybe.filter (\\x -> copy x > 5)\n" ++
      "      noInt = case True of\n" ++
      "        True -> Nothing\n" ++
      "        False -> Just 0\n" ++
-     "      okG2 = (Result.unwrapOr 0 rMapped == 36)\n" ++
+     "      okG2 = (Result.unwrapOr rMapped 0 == 36)\n" ++
      "          && (Result.errToMaybe rErr2 == Just 8)\n" ++
-     "          && (Maybe.unwrapOr 0 m1 == 9) && Maybe.isNothing &m2\n" ++
-     "          && (Maybe.okOr \"nope\" (Just 42) == Ok 42)\n" ++
-     "          && (Maybe.okOr \"nope\" noInt == Err \"nope\")\n" ++
-     "      -- G9: String.fromBool & Bool.debug\n" ++
+     "          && (Maybe.unwrapOr m1 0 == 9) && Maybe.isNothing &m2\n" ++
+     "          && (Maybe.okOr (Just 42) \"nope\" == Ok 42)\n" ++
+     "          && (Maybe.okOr noInt \"nope\" == Err \"nope\")\n" ++
+     "      -- G9: String.fromBool\n" ++
      "      tFlag = True\n" ++
      "      fFlag = False\n" ++
      "      okG9 = (String.fromBool True == \"True\") && (String.fromBool False == \"False\")\n" ++
-     "          && (Bool.debug &tFlag == \"True\") && (Bool.debug &fFlag == \"False\")\n" ++
+     "          && (String.fromBool tFlag == \"True\") && (String.fromBool fFlag == \"False\")\n" ++
      "  in case okG1 && okCasts && okBits && okBytes && okHex && okG6 && okG2 && okG9 of\n" ++
      "    True -> 1\n" ++
      "    False -> 0\n")
@@ -10074,11 +10111,11 @@ private def testStage9Batch1GapsSuite (tc : Toolchain) : IO Unit := do
      "data AppErr = AppIo IoError | AppMissing\n\n" ++
      "openLinearViaMapErr : &String -> Result AppErr String\n" ++
      "openLinearViaMapErr p =\n" ++
-     "  let f = try Result.mapErr (\\e -> AppIo e) (File.openRead p)\n" ++
-     "      f = try Maybe.okOr AppMissing (Just f)\n" ++
+     "  let f = try Result.mapErr (File.openRead p) (\\e -> AppIo e)\n" ++
+     "      f = try Maybe.okOr (Just f) AppMissing\n" ++
      "      defer File.close f\n" ++
      "      r = File.readAll !f\n" ++
-     "      txt = try Result.mapErr (\\e -> AppIo e) r\n" ++
+     "      txt = try Result.mapErr r (\\e -> AppIo e)\n" ++
      "  in Ok txt\n\n" ++
      "runShellChecks : Unit -> Result IoError Bool\n" ++
      "runShellChecks () =\n" ++
@@ -10274,7 +10311,7 @@ private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
   --    G8(b) nested !var wrapper, G8(c) expression try & case-arm try, G11(a) CompactSecondaryMap, G11(b) per-element tuple NLL
   IO.FS.writeFile (b3Dir / "src" / "PureChecks.xy")
     ("core module PureChecks exposing (main)\n" ++
-     "import Std.Maybe\n\n" ++
+     "import Std.CompactSlotMap\nimport Std.CompactSecondaryMap\nimport Std.Maybe\n\n" ++
      "parsePos : Int -> Result String Int\n" ++
      "parsePos n = case n > 0 of\n" ++
      "  True -> Ok n\n" ++
@@ -10355,7 +10392,7 @@ private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
      "         && (CompactSecondaryMap.get &csec id1 == Just &\"alpha2\")\n" ++
      "         && (CompactSecondaryMap.get &csecClone id2 == Just &\"beta\")\n" ++
      "      -- Nested !var in pure wrapper call (G8b)\n" ++
-     "      remVal = Maybe.unwrapOr 0 (CompactSlotMap.remove !sm id1)\n" ++
+     "      remVal = Maybe.unwrapOr (CompactSlotMap.remove !sm id1) 0\n" ++
      "      id1New = CompactSlotMap.insert !sm 30\n" ++
      "      -- ABA check: id1 is stale after slot reuse; setting id1New overwrites slot with new gen\n" ++
      "      csec = CompactSecondaryMap.set csec id1New \"gamma\"\n" ++
@@ -10417,13 +10454,13 @@ private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
      "failApp : Unit -> Result AppErr Unit\n" ++
      "failApp () = Err AppBad\n\n" ++
      "mapIo : Result IoError (linear a) -> Result AppErr (linear a)\n" ++
-     "mapIo r = Result.mapErr (\\e -> AppIo e) r\n\n" ++
+     "mapIo r = Result.mapErr r (\\e -> AppIo e)\n\n" ++
      "nestedBangLockAndRead : &String -> Result AppErr String\n" ++
      "nestedBangLockAndRead p =\n" ++
-     "  let f = try Result.mapErr (\\e -> AppIo e) (File.openRead p)\n" ++
+     "  let f = try Result.mapErr (File.openRead p) (\\e -> AppIo e)\n" ++
      "      defer File.close f\n" ++
-     "      locked = try Result.mapErr (\\e -> AppIo e) (File.tryLock !f)\n" ++
-     "      txt = try Result.mapErr (\\e -> AppIo e) (File.readAll !f)\n" ++
+     "      locked = try Result.mapErr (File.tryLock !f) (\\e -> AppIo e)\n" ++
+     "      txt = try Result.mapErr (File.readAll !f) (\\e -> AppIo e)\n" ++
      "      _ = try (File.seek !f 0) |> mapIo\n" ++
      "      txt2 = try (File.readAll !f) |> mapIo\n" ++
      "  in case locked && (txt == txt2) of\n" ++
@@ -10431,7 +10468,7 @@ private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
      "    False -> Err AppBad\n\n" ++
      "errdeferAcrossCaseTry : &String -> Bool -> Result AppErr File\n" ++
      "errdeferAcrossCaseTry p failFlag =\n" ++
-     "  let f = try Result.mapErr (\\e -> AppIo e) (File.openRead p)\n" ++
+     "  let f = try Result.mapErr (File.openRead p) (\\e -> AppIo e)\n" ++
      "      errdefer File.close f\n" ++
      "  in case failFlag of\n" ++
      "    True ->\n" ++
@@ -10440,7 +10477,7 @@ private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
      "    False -> Ok f\n\n" ++
      "deferAcrossLetCaseTry : &String -> Bool -> Result AppErr Int\n" ++
      "deferAcrossLetCaseTry p failFlag =\n" ++
-     "  let f = try Result.mapErr (\\e -> AppIo e) (File.openRead p)\n" ++
+     "  let f = try Result.mapErr (File.openRead p) (\\e -> AppIo e)\n" ++
      "      defer File.close f\n" ++
      "      n = case failFlag of\n" ++
      "        True ->\n" ++
@@ -10502,7 +10539,7 @@ private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
   -- 3. CompactSecondaryMap stale-generation set trap check (Core IR Eval + Native)
   IO.FS.writeFile (b3Dir / "src" / "StaleTrap.xy")
     ("core module StaleTrap exposing (main)\n\n" ++
-     "main : Int\n" ++
+     "import Std.CompactSlotMap\nimport Std.CompactSecondaryMap\n\nmain : Int\n" ++
      "main =\n" ++
      "  let sm = CompactSlotMap.new ()\n" ++
      "      id1 = CompactSlotMap.insert !sm 1\n" ++
@@ -10525,8 +10562,8 @@ private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
 
 def testRound2BugFixesSuite : IO Unit := do
   -- 1. Bug 2: `entryParamTypeHypsFor` provides `0 <= Array.length xs <= i64Max` for entry params
-  --    so `i < Array.length xs` proves `i + 1 <= i64Max` WITHOUT needing `|| i >= Int.max`,
-  --    while NOT leaking onto `case` bindings (so `Array.push` on `Array.length xs == Int.max` stays consistent!).
+  --    so `i < Array.length xs` proves `i + 1 <= i64Max` WITHOUT needing `|| i >= Int.maxValue`,
+  --    while NOT leaking onto `case` bindings (so `Array.push` on `Array.length xs == Int.maxValue` stays consistent!).
   let arrLoopXy :=
     "core module ArrLoopOk exposing (sumIdx)\n\n" ++
     "sumIdx : &Array Int -> Int -> Int -> Int -> Int\n" ++
@@ -10546,12 +10583,12 @@ def testRound2BugFixesSuite : IO Unit := do
     if rep.obligationsTotal == 0 then
       throw <| IO.userError "FAIL [r2_bug2_arr_len_i64max]: expected non-zero trap VCs"
 
-  -- Soundness check: `Array.push` when `Array.length xs == Int.max` MUST NOT prove `False` to discharge `1 / 0`!
+  -- Soundness check: `Array.push` when `Array.length xs == Int.maxValue` MUST NOT prove `False` to discharge `1 / 0`!
   let arrPushSoundXy :=
     "core module ArrPushSound exposing (bad)\n\n" ++
     "bad : Array Int -> Int\n" ++
     "bad xs =\n" ++
-    "  case Array.length &xs == Int.max of\n" ++
+    "  case Array.length &xs == Int.maxValue of\n" ++
     "    False -> 0\n" ++
     "    True ->\n" ++
     "      case Just (Array.push xs 1) of\n" ++
@@ -10647,7 +10684,7 @@ def testRound2BugFixesSuite : IO Unit := do
     "  case n <= 0 of\n" ++
     "    True -> 0\n" ++
     "    False -> f (n - 1)\n\n" ++
-    "main : Console -> Console\nmain c = Console.printInt c (f 3)\n"
+    "main : Console -> Console\nmain c = Console.print c &(String.fromInt (f 3))\n"
   match compileModulesToCore [("ShellNonLin.xy", shellNonLinSrc)] with
   | .ok _ => throw <| IO.userError "FAIL [r2_bug5_shell_msg]: expected non-linear measure error"
   | .error e =>
@@ -10664,7 +10701,7 @@ def testRound2BugFixesSuite : IO Unit := do
   let mainHelperSrc :=
     "shell module Main exposing (main)\n" ++
     "import BadHelper\n\n" ++
-    "main : Console -> Console\nmain c = Console.printInt c (BadHelper.ambig 1)\n"
+    "main : Console -> Console\nmain c = Console.print c &(String.fromInt (BadHelper.ambig 1))\n"
   match compileModulesToCore [("src/BadHelper.xy", badHelperSrc), ("src/Main.xy", mainHelperSrc)] with
   | .ok _ => throw <| IO.userError "FAIL [r2_bug6_lower_file]: expected unresolved type var error"
   | .error e =>
@@ -10689,7 +10726,7 @@ def testRound2StdlibSuite (tc : Toolchain) : IO Unit := do
   IO.FS.writeFile (dir / "xylem.toml") "[package]\nname = \"r2_stdlib\"\nentry = \"src/Main.xy\"\n"
   IO.FS.writeFile (dir / "src" / "Main.xy")
     ("shell module Main exposing (main)\n\n" ++
-     "import Std.Path\n" ++
+     "import Std.Process\nimport Std.Dir\nimport Std.Path\n" ++
      "import Std.String\n" ++
      "import Std.Char\n" ++
      "import Std.Math\n" ++
@@ -10703,8 +10740,8 @@ def testRound2StdlibSuite (tc : Toolchain) : IO Unit := do
      "  let okPath = Path.test_path_ops ()\n" ++
      "      okStr = String.test_string_helpers ()\n" ++
      "      okChar = Char.test_char_ops ()\n" ++
-     "      okMath = Math.absInt (-42) == 42 && Math.minInt 3 9 == 3 && Math.maxInt 3 9 == 9\n" ++
-     "        && Math.clampInt (-5) 0 10 == 0 && Math.clampInt 15 0 10 == 10\n" ++
+     "      okMath = Int.abs (-42) == 42 && Int.min 3 9 == 3 && Int.max 3 9 == 9\n" ++
+     "        && Int.clamp (-5) 0 10 == 0 && Int.clamp 15 0 10 == 10\n" ++
      "        && Math.absF64 (-2.5) == 2.5 && Math.minF64 1.5 2.5 == 1.5 && Math.maxF64 1.5 2.5 == 2.5\n" ++
      "        && Math.clampF64 3.0 0.0 1.0 == 1.0 && Math.lerpF64 10.0 20.0 0.25 == 12.5\n" ++
      "        && Math.smoothstepF64 0.0 1.0 0.5 == 0.5\n" ++
@@ -10779,24 +10816,246 @@ def testRound2StdlibSuite (tc : Toolchain) : IO Unit := do
   if rAsan.exitCode != 0 || rAsan.stdout != "r2_stdlib_ok\n" then
     throw <| IO.userError s!"FAIL [r2_stdlib_asan]: exit={rAsan.exitCode} stdout=`{rAsan.stdout}` stderr=`{rAsan.stderr}`"
 
-def main : IO UInt32 := do
-  testUnitCore
-  testZeroCostRepresentations
-  testRejections
-  testMilestone4VerificationSuite
-  testProofKernelAndHammerSuite
+/-- Prelude, import-gating, and string-builtin regressions. -/
+def testPreludeAndBuiltinsSuite (tc : Toolchain) : IO Unit := do
+  -- Nearest-scope constructors win over the prelude, and `IoError.Eof` still names the prelude one.
+  runNativeCase tc "prelude_ctor_shadowing"
+    [ ("src/Core/Token.xy",
+        "core module Core.Token exposing (Token(..), classify)\n\n" ++
+        "data Token = Ident Int | Eof | NotFound\n\n" ++
+        "classify : Token -> Int\n" ++
+        "classify t =\n" ++
+        "  case t of\n" ++
+        "    Eof -> 0\n" ++
+        "    NotFound -> 1\n" ++
+        "    Ident n -> n\n")
+    , ("src/Main.xy",
+        "shell module Main exposing (main)\n\n" ++
+        "import Core.Token exposing (Token(..), classify)\n\n" ++
+        "describe : IoError -> String\n" ++
+        "describe e =\n" ++
+        "  case e of\n" ++
+        "    IoError.Eof -> \"io-eof\"\n" ++
+        "    IoError.OsError n -> String.fromInt n\n" ++
+        "    _ -> \"io-other\"\n\n" ++
+        "main : Console -> Console\n" ++
+        "main c =\n" ++
+        "  let total = classify Eof * 100 + classify NotFound * 10 + classify (Ident 7)\n" ++
+        "      c = Console.print c &(String.fromInt total)\n" ++
+        "      c = Console.print c &(describe IoError.Eof)\n" ++
+        "      c = Console.print c &(describe (IoError.OsError 5))\n" ++
+        "  in Console.print c &(describe TimedOut)\n") ]
+    [] "17\nio-eof\n5\nio-other\n"
+  -- A verified `core` module may reuse a prelude constructor name.
+  match verifyModulesWithProof
+      [("Token.xy",
+        "core module Token exposing (Token(..), classify)\n\n" ++
+        "data Token = Ident Int | Eof\n\n" ++
+        "classify : Token -> Int\n" ++
+        "classify t =\n" ++
+        "  case t of\n" ++
+        "    Eof -> 0\n" ++
+        "    Ident n -> n\n")]
+      "Token.hol" "proof Token\n\ntheorem classify_eof : classify Eof = 0 by simp [classify]\n" with
+  | .ok _ => pure ()
+  | .error e => throw <| IO.userError s!"FAIL [prelude_ctor_shadowing_verify]: {e}"
+  -- `String.append` reuses the uniquely owned left operand, so 400k appends stay far under a second
+  -- (the old copy-per-append runtime needed several).
+  runNativeCase tc "string_append_amortized"
+    [ ("src/Main.xy",
+        "shell module Main exposing (main)\n\n" ++
+        "import Std.Time\n\nbuild : String -> Int -> String\n" ++
+        "build acc rem decreases rem =\n" ++
+        "  case rem <= 0 of\n" ++
+        "    True -> acc\n" ++
+        "    False -> build (String.append acc \"ab\") (rem - 1)\n\n" ++
+        "main : Console -> Console\n" ++
+        "main c =\n" ++
+        "  let t0 = Time.monotonicMs ()\n" ++
+        "      s = build \"\" 400000\n" ++
+        "      elapsed = Time.monotonicMs () - t0\n" ++
+        "      kept = String.append (copy s) \"!\"\n" ++
+        "      c = Console.print c &(String.fromInt (String.length &s + String.length &kept))\n" ++
+        "  in case elapsed < 2000 of\n" ++
+        "    True -> Console.print c &\"fast\"\n" ++
+        "    False -> Console.print c &(String.append \"slow ms=\" (String.fromInt elapsed))\n") ]
+    [] "1600001\nfast\n"
+
+/-- Import gating, the implicit prelude, and the builtins and library functions added with them. -/
+def testImportsAndStdAdditionsSuite (tc : Toolchain) : IO Unit := do
+  let rejects (name : String) (src : String) (needle : String) : IO Unit := do
+    match compileModulesToCore (<- withStdSources [(s!"{name}.xy", src)]) with
+    | .ok _ => throw <| IO.userError s!"FAIL [{name}]: expected a compile error containing `{needle}`"
+    | .error e =>
+      if !containsSubstr e.message needle then
+        throw <| IO.userError s!"FAIL [{name}]: expected error containing `{needle}`, got `{e.message}`"
+
+  -- Gated namespaces and types name the import they need.
+  rejects "gate_namespace"
+    "core module M exposing (f)\n\nf : Array Int -> Array Int\nf xs = Par.map &xs (\\x -> copy x)\n"
+    "`Par.map` needs `import Std.Par`"
+  rejects "gate_type"
+    "core module M exposing (f)\n\nf : ArenaId Int -> ArenaId Int\nf i = i\n"
+    "add `import Std.Arena exposing (ArenaId)`"
+  rejects "gate_type_namespace"
+    ("core module M exposing (f)\n\nimport Std.Arena\n\n" ++
+     "f : Arena.ArenaId Int -> Int\nf i = ArenaId.index i\n")
+    "`ArenaId.index` needs `import Std.Arena exposing (ArenaId)`"
+  rejects "gate_layer"
+    "core module M exposing (f)\n\nimport Std.Time\n\nf : Unit -> Int\nf () = Time.nowMs ()\n"
+    "`core` module `M` cannot import `shell` module `Std.Time`"
+  rejects "gate_unused"
+    "core module M exposing (f)\n\nimport Std.Par\n\nf : Int -> Int\nf x = x\n"
+    "unused import `Std.Par`"
+  rejects "gate_unknown_member"
+    "core module M exposing (f)\n\nimport Std.Par\n\nf : Int -> Int\nf x = Par.nope x\n"
+    "module `Std.Par` does not export `nope`"
+  rejects "gate_reserved_module_name"
+    "core module Std.Par exposing (f)\n\nf : Int -> Int\nf x = x\n"
+    "reserved for a compiler-implemented module"
+  rejects "prelude_shell_extension_in_core"
+    "core module M exposing (f)\n\nf : &String -> Int\nf p =\n  case File.readText p of\n    Ok s -> String.length &s\n    Err _ -> 0\n"
+    "only available in a `shell` module"
+  rejects "prelude_unknown_extension_member"
+    "core module M exposing (f)\n\nf : Array Int -> Int\nf xs = Array.nope xs\n"
+    "module `Std.Array` does not export `nope`"
+
+  -- Qualified, aliased, and exposed uses of gated modules, next to user types that reuse their names.
+  runNativeCase tc "gated_imports_and_user_names"
+    [ ("src/Core/Names.xy",
+        "core module Core.Names exposing (Scope(..), Arena(..), TrapError(..), describe)\n\n" ++
+        "data Scope = Global | Local Int\n\n" ++
+        "record Arena = { name : String, seats : Int }\n\n" ++
+        "data TrapError = Loose | TryOk Int\n\n" ++
+        "describe : &Scope -> &Arena -> &TrapError -> Int\n" ++
+        "describe s a t =\n" ++
+        "  let depth = case s of\n" ++
+        "        Global -> 0\n" ++
+        "        Local n -> copy n\n" ++
+        "      extra = case t of\n" ++
+        "        Loose -> 0\n" ++
+        "        TryOk n -> copy n\n" ++
+        "  in depth + a.seats + extra\n")
+    , ("src/Main.xy",
+        "shell module Main exposing (main)\n\n" ++
+        "import Core.Names as Names\n" ++
+        "import Std.Channel as Chan exposing (TryRecv(..))\n" ++
+        "import Std.SlotMap exposing (SlotId)\n" ++
+        "import Std.Time exposing (monotonicMs)\n" ++
+        "import Std.Par\n\n" ++
+        "poll : Chan.Receiver Int -> (Chan.Receiver Int, Int)\n" ++
+        "poll rx =\n" ++
+        "  let (rx, got) = Chan.tryRecv rx\n" ++
+        "  in case got of\n" ++
+        "    TryOk n -> (rx, n)\n" ++
+        "    TryEmpty -> (rx, -1)\n" ++
+        "    TryClosed -> (rx, -2)\n\n" ++
+        "sameId : SlotId Int -> SlotId Int -> Bool\n" ++
+        "sameId a b = SlotId.compare &a &b == EQ\n\n" ++
+        "main : Console -> Console\n" ++
+        "main c =\n" ++
+        "  let (tx, rx) = Chan.new ()\n" ++
+        "      (rx, before) = poll rx\n" ++
+        "      (tx, sent) = Chan.send tx 41\n" ++
+        "      (rx, after) = poll rx\n" ++
+        "      () = Chan.closeSender tx\n" ++
+        "      () = Chan.closeReceiver rx\n" ++
+        "      (sm, a) = SlotMap.insert (SlotMap.new ()) 1\n" ++
+        "      (sm, b) = SlotMap.insert sm 2\n" ++
+        "      okIds = sameId a a && not (sameId a b) && SlotMap.len &sm == 2\n" ++
+        "      total = Array.fold &(Par.map &[1, 2, 3] (\\x -> copy x * 2)) 0 (\\acc x -> acc + copy x)\n" ++
+        "      n = Names.describe &(Names.Local 3) &(Names.Arena { name = \"x\", seats = 4 }) &(Names.TryOk 5)\n" ++
+        "      ok = before == -1 && sent && after == 41 && okIds && total == 12 && n == 12 && monotonicMs () >= 0\n" ++
+        "  in case ok of\n" ++
+        "    True -> Console.print c &\"ok\"\n" ++
+        "    False -> Console.print c &\"bad\"\n") ]
+    [] "ok\n"
+
+  -- Prelude extensions need no import, coexist with an explicit one, and leave derived `compare`/`debug` usable.
+  runDifferentialCase tc "implicit_prelude_extensions"
+    ("core module P exposing (main)\n\n" ++
+     "main : Int\n" ++
+     "main =\n" ++
+     "  let ys = Array.map &[3, 1, 2] (\\x -> copy x * 10)\n" ++
+     "      m = String.parseInt &\" 42\" |> Maybe.orElse (\\() -> String.parseInt &\"42\") |> Maybe.map (\\x -> x + 1)\n" ++
+     "      r = Err 7 |> Result.mapErr (\\e -> e + 1) |> Result.unwrapOrElse (\\e -> e * 100)\n" ++
+     "      okDerived = Maybe.compare &(Just 1) &Nothing == GT && Maybe.debug &(Just 1) == \"Just(1)\"\n" ++
+     "      okChar = Char.isDigit '7' && Int.clamp 99 0 10 == 10 && Int.max (Int.min 3 9) (Int.abs (-4)) == 4\n" ++
+     "  in case okDerived && okChar of\n" ++
+     "    True -> Array.fold &ys 0 (\\a x -> a + copy x) * 10000 + Maybe.unwrapOr m 0 * 10 + r / 100\n" ++
+     "    False -> -1\n")
+    (.ok (.int (60 * 10000 + 43 * 10 + 8)))
+
+  -- String builtins agree between the reference evaluator and native code, including every UTF-8 width.
+  runDifferentialCase tc "string_append_slice_push_char_char_at"
+    ("core module S exposing (main)\n\n" ++
+     "at : StrSlice -> Int -> Int\n" ++
+     "at sv i =\n" ++
+     "  case StrSlice.charAt sv i of\n" ++
+     "    Just c -> Char.toInt c\n" ++
+     "    Nothing -> -1\n\n" ++
+     "main : Bool\n" ++
+     "main =\n" ++
+     "  let s = String.pushChar (String.pushChar (String.pushChar (String.pushChar \"\" 'a') 'é') '☃') '😀'\n" ++
+     "      sv = String.asSlice &s\n" ++
+     "      okPush = s == \"aé☃😀\" && String.length &s == 10\n" ++
+     "      okAt = at sv 0 == 97 && at sv 1 == 233 && at sv 3 == 9731 && at sv 6 == 128512\n" ++
+     "      okNone = at sv 2 == -1 && at sv 4 == -1 && at sv 7 == -1 && at sv 9 == -1 && at sv 10 == -1 && at sv (-1) == -1\n" ++
+     "      joined = String.appendSlice (String.appendSlice \"<\" (StrSlice.sub sv 1 6)) (String.asSlice &\"\")\n" ++
+     "      okAppend = joined == \"<é☃\"\n" ++
+     "  in okPush && okAt && okNone && okAppend\n")
+    (.ok (.bool true))
+
+  -- `StrSlice.trim`/`split` moved from C to Xylem; these run the library self-tests under both backends.
+  runDifferentialCase tc "std_strslice_and_int_self_tests"
+    ("core module T exposing (main)\n\nimport Std.StrSlice\nimport Std.Int\nimport Std.String\nimport Std.Char\n\n" ++
+     "main : Bool\n" ++
+     "main = StrSlice.test_strslice_ops () && Int.test_int_ops () && String.test_string_helpers () && Char.test_char_ops ()\n")
+    (.ok (.bool true))
+
+  -- Library code is transparent to proofs, so `Int.clamp` bounds follow by unfolding.
+  let clampXy :=
+    "core module C exposing (level)\n\nlevel : Int -> Int\nlevel n = Int.clamp n 0 9\n"
+  let clampHol :=
+    "proof C\n\ntheorem level_bounded : forall (n : Int). 0 <= level n /\\ level n <= 9\n" ++
+    "proof\n  fix n : Int\n  unfold level\n  unfold Std.Int.clamp\n  by arith\nqed\n"
+  match verifyProjectModules (<- withStdSources [("C.xy", clampXy)]) [("C.xy", "C.hol", clampHol)] true ["C.xy"] with
+  | .ok _ => pure ()
+  | .error e => throw <| IO.userError s!"FAIL [int_clamp_proof]: {e}"
+
+/-- Every suite by name. `xylem_test` runs them all; `xylem_test <name>...` runs only those, so
+    independent suites can be run as parallel processes (each suite owns its `out/` paths). -/
+def suites : List (String × (Toolchain -> IO Unit)) :=
+  [ ("unit", fun _ => do testUnitCore; testZeroCostRepresentations)
+  , ("rejections", fun _ => testRejections)
+  , ("verification", fun _ => testMilestone4VerificationSuite)
+  , ("kernel", fun _ => testProofKernelAndHammerSuite)
+  , ("differential", testDifferentialSuite)
+  , ("native", testNativeShellAndFfiSuite)
+  , ("sqlite", fun _ => testStage9SqliteSuite)
+  , ("opus", testStage9OpusFixesSuite)
+  , ("probe", testStage9ProbeFixesSuite)
+  , ("batch1", testStage9Batch1GapsSuite)
+  , ("batch2", fun _ => testStage9Batch2HolGapsSuite)
+  , ("batch3", testStage9Batch3GapsSuite)
+  , ("round2", fun _ => testRound2BugFixesSuite)
+  , ("stdlib", testRound2StdlibSuite)
+  , ("prelude", testPreludeAndBuiltinsSuite)
+  , ("imports", testImportsAndStdAdditionsSuite)
+  ]
+
+def main (args : List String) : IO UInt32 := do
+  for a in args do
+    if !suites.any (fun (n, _) => n == a) then
+      throw <| IO.userError s!"unknown test suite `{a}` (expected one of: {String.intercalate ", " (suites.map Prod.fst)})"
   let tc <- match <- discoverToolchain with
     | .ok tc => pure tc
     | .error err => throw <| IO.userError s!"toolchain discovery failed: {err}"
-  testDifferentialSuite tc
-  testNativeShellAndFfiSuite tc
-  testStage9SqliteSuite
-  testStage9OpusFixesSuite tc
-  testStage9ProbeFixesSuite tc
-  testStage9Batch1GapsSuite tc
-  testStage9Batch2HolGapsSuite
-  testStage9Batch3GapsSuite tc
-  testRound2BugFixesSuite
-  testRound2StdlibSuite tc
+  for (name, run) in suites do
+    if args.isEmpty || args.contains name then
+      run tc
+  if !args.isEmpty then
+    IO.println s!"Selected suites passed: {String.intercalate ", " args} (differential cases run: {<- differentialCasesRun.get})"
+    return 0
   IO.println "All Milestone 4+5 + Stages 1-8 + Proof Kernel/Hammer + Stress Tests passed (unit + zero-cost/unboxed/slice/FFI-view IR checks + 275+ rejection + 115+ HOL/Isar/modular/Array/Hammer/adversarial verification & soundness + 102 differential + stdlib + CLI/project/test/verify + 13 native shell/FFI/concurrency/try/defer/IoError + 4 FFI trap + 4 4-layer stress apps x [-O3, ASan+UBSan, XYLEM_CHECK_LEAKS=1])."
   return 0

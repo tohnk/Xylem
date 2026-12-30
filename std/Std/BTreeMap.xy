@@ -48,15 +48,9 @@ nodeHeight n =
     Empty -> 0
     Branch h _ _ _ _ -> h
 
-maxInt : Int -> Int -> Int
-maxInt a b =
-  case a >= b of
-    True -> a
-    False -> b
-
 mkBranch : k -> v -> Node k v -> Node k v -> Node k v
 mkBranch k v l r =
-  let h = 1 + maxInt (nodeHeight &l) (nodeHeight &r)
+  let h = 1 + Int.max (nodeHeight &l) (nodeHeight &r)
   in Branch h k v (Box.new l) (Box.new r)
 
 balanceFactor : &Node k v -> Int

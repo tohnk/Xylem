@@ -46,13 +46,10 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .assertCond
   | .int32Quot | .int32Rem
   | .intShl _ | .intLshr _ | .intAshr _ | .intRotl _ | .intRotr _
-  | .floatAdd | .floatSub | .floatMul | .floatDiv
-  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt | .floatToFloat32
-  | .float32Add | .float32Sub | .float32Mul | .float32Div
-  | .float32Neg | .float32Abs | .float32Sqrt | .float32FromInt | .float32FromFloat | .float32ToFloat
+  | .floatAbs | .floatSqrt | .floatFromInt | .floatToFloat32
+  | .float32Abs | .float32Sqrt | .float32FromInt | .float32FromFloat | .float32ToFloat
   | .floatMathUn _ _ | .floatMathBin _ _
   | .vecScale _ | .vecDot _ | .vecLength _ | .vec3Cross
-  | .byteAdd | .byteSub
   | .intQuot | .intRem
   | .stringByteAt | .stringSlice | .strSliceByteAt | .strSliceSub
   | .arrayGet | .arraySet | .arrayReplace | .arraySwap | .arrayReplicate | .arraySlice
@@ -65,15 +62,15 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .int32FromInt | .int32ToInt | .int32WrapFromInt | .int32FromUInt32 | .int32Compare
   | .uint32FromInt | .uint32ToInt | .uint32WrapFromInt | .uint32FromInt32 | .uint32Compare
   | .uint64FromInt | .uint64ToInt | .uint64WrapFromInt | .uint64WrapToInt | .uint64Compare
-  | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare | .floatToInt | .floatToBits | .floatFromBits
-  | .float32Lt | .float32Le | .float32Gt | .float32Ge | .float32Compare | .float32ToInt | .float32ToBits | .float32FromBits
+  | .floatCompare | .floatToInt | .floatToBits | .floatFromBits
+  | .float32Compare | .float32ToInt | .float32ToBits | .float32FromBits
   | .vecNew _
   | .byteFromInt | .byteToInt | .byteWrapFromInt | .byteCompare
   | .charFromInt | .charToInt | .charCompare
-  | .intCompare | .boolCompare | .boolDebug | .unitCompare
-  | .stringLength | .stringAppend | .stringFromInt | .stringFromFloat | .stringFromBool | .floatParse | .stringCompare | .stringFromUtf8 | .stringFromUtf8Lossy
+  | .intCompare | .boolCompare | .unitCompare
+  | .stringLength | .stringAppend | .stringAppendSlice | .stringPushChar | .stringFromInt | .stringFromFloat | .stringFromBool | .floatParse | .stringCompare | .stringFromUtf8 | .stringFromUtf8Lossy
   | .stringAsSlice | .stringTrySlice | .stringAsBytes | .stringToBytes
-  | .strSliceLen | .strSliceTrySub | .strSliceToString | .strSliceTrim | .strSliceSplit | .strSliceCompare | .strSliceAsBytes | .strSliceToBytes
+  | .strSliceLen | .strSliceCharAt | .strSliceTrySub | .strSliceToString | .strSliceCompare | .strSliceAsBytes | .strSliceToBytes
   | .arrayLength | .arrayPush | .arrayPop | .arrayAppend | .arrayExtend | .arrayAppendSlice | .arrayAsSlice | .arrayTrySlice
   | .sliceLen | .sliceTryGet | .sliceTrySub | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
@@ -85,9 +82,8 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex | .gcIdCompare
   | .ordCompare | .hashHash
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .consoleReadLine | .consoleReadLineCancel
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consoleReadLine | .consoleReadLineCancel
   | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileWrite | .fileWriteBytes | .fileReadAll | .fileReadBytes | .fileClose
-  | .fileReadText | .fileWriteText | .fileReadFileBytes | .fileWriteFileBytes
   | .fileExists | .fileRemove | .fileRename | .fileSync | .fileSize | .fileReadChunk | .fileChmod | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .fileSeek | .dirList | .dirCreateAll | .dirRemoveAll | .dirCwd
   | .processArgs | .processRun | .processRunCancel | .processRunBytes
   | .processSpawn | .processWriteStdin | .processCloseStdin | .processReadStdout | .processReadStderr | .processKill | .processWaitCancel | .processClose
@@ -109,20 +105,20 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .int32FromInt | .int32ToInt | .int32WrapFromInt | .int32FromUInt32
   | .uint32FromInt | .uint32ToInt | .uint32WrapFromInt | .uint32FromInt32
   | .uint64FromInt | .uint64ToInt | .uint64WrapFromInt | .uint64WrapToInt
-  | .floatNeg | .floatAbs | .floatSqrt | .floatFromInt | .floatToFloat32 | .floatToInt | .floatToBits | .floatFromBits
-  | .float32Neg | .float32Abs | .float32Sqrt | .float32FromInt | .float32FromFloat | .float32ToFloat | .float32ToInt | .float32ToBits | .float32FromBits
+  | .floatAbs | .floatSqrt | .floatFromInt | .floatToFloat32 | .floatToInt | .floatToBits | .floatFromBits
+  | .float32Abs | .float32Sqrt | .float32FromInt | .float32FromFloat | .float32ToFloat | .float32ToInt | .float32ToBits | .float32FromBits
   | .floatMathUn _ _
   | .vecLength _
-  | .byteFromInt | .byteToInt | .byteWrapFromInt | .charFromInt | .charToInt | .boolDebug
+  | .byteFromInt | .byteToInt | .byteWrapFromInt | .charFromInt | .charToInt
   | .stringLength | .stringFromInt | .stringFromFloat | .stringFromBool | .floatParse | .stringFromUtf8 | .stringFromUtf8Lossy | .stringAsSlice | .stringAsBytes | .stringToBytes
-  | .strSliceLen | .strSliceToString | .strSliceTrim | .strSliceAsBytes | .strSliceToBytes
+  | .strSliceLen | .strSliceToString | .strSliceAsBytes | .strSliceToBytes
   | .arrayLength | .arrayPop | .arrayAsSlice | .sliceLen | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaLen | .arenaIdIndex
   | .slotMapNew | .slotMapLen | .compactSlotMapNew | .compactSlotMapLen | .secMapNew | .secMapClear | .secMapLen | .compactSecMapNew | .compactSecMapClear | .compactSecMapLen
   | .gcArenaNew | .gcArenaLen | .gcIdIndex | .hashHash
   | .consoleReadLine
-  | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileReadText | .fileReadFileBytes | .fileClose
+  | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileTryLock | .fileUnlock | .fileIsDir | .fileStat | .dirList | .dirCreateAll | .dirRemoveAll | .dirCwd
   | .processArgs | .processCloseStdin | .processKill | .processClose | .envGet | .envAll | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .taskScope
@@ -137,16 +133,14 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .intShl _ | .intLshr _ | .intAshr _ | .intRotl _ | .intRotr _
   | .int32Quot | .int32Rem | .int32Compare
   | .uint32Compare | .uint64Compare
-  | .floatAdd | .floatSub | .floatMul | .floatDiv
-  | .floatLt | .floatLe | .floatGt | .floatGe | .floatCompare
-  | .float32Add | .float32Sub | .float32Mul | .float32Div
-  | .float32Lt | .float32Le | .float32Gt | .float32Ge | .float32Compare
+  | .floatCompare
+  | .float32Compare
   | .floatMathBin _ _
   | .vecScale _ | .vecDot _ | .vec3Cross
-  | .byteAdd | .byteSub | .byteCompare | .charCompare
+  | .byteCompare | .charCompare
   | .intQuot | .intRem | .intCompare | .boolCompare | .unitCompare
-  | .stringAppend | .stringCompare | .stringByteAt
-  | .strSliceByteAt | .strSliceSplit | .strSliceCompare
+  | .stringAppend | .stringAppendSlice | .stringPushChar | .stringCompare | .stringByteAt
+  | .strSliceByteAt | .strSliceCharAt | .strSliceCompare
   | .arrayGet | .arrayPush | .arrayAppend | .arrayExtend | .arrayAppendSlice | .arrayReplicate
   | .sliceGet | .sliceTryGet
   | .arenaAlloc | .arenaGet | .arenaTryGet | .arenaIdCompare
@@ -156,7 +150,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet | .gcIdCompare
   | .ordCompare
   | .parJoin | .parMap
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt | .fileWrite | .fileWriteBytes | .fileWriteText | .fileWriteFileBytes | .fileRename | .fileReadChunk | .fileChmod | .fileSeek | .crashSnapCommit | .processRun | .processWriteStdin
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .fileSeek | .crashSnapCommit | .processRun | .processWriteStdin
   | .chanSend | .chanRecvTimeout | .chanSelect2 | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout | .taskScopeWith | .trapCatchPure => 2
   | .vecNew dim => dim
   | .arraySet | .arrayReplace | .arraySwap | .arraySlice | .arrayTrySlice | .sliceSub | .sliceTrySub
@@ -188,7 +182,7 @@ def stripCanonPrefix (canon : String) : String :=
     Lean `repr` strings and unifies direct calls with first-class builtin references). -/
 def BuiltinOp.holName : BuiltinOp -> String
   | .assertCond => "assert"
-  | .intConst w isMax => s!"{intWidthPrefix w}.{if isMax then "max" else "min"}"
+  | .intConst w isMax => s!"{intWidthPrefix w}.{if isMax then "maxValue" else "minValue"}"
   | .intWrapAdd w => s!"{intWidthPrefix w}.wrappingAdd"
   | .intWrapSub w => s!"{intWidthPrefix w}.wrappingSub"
   | .intWrapMul w => s!"{intWidthPrefix w}.wrappingMul"
@@ -225,22 +219,14 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .intRem => "Int.rem"
   | .intCompare => "Int.compare"
   | .boolCompare => "Bool.compare"
-  | .boolDebug => "Bool.debug"
   | .unitCompare => "Unit.compare"
   | .byteFromInt => "Byte.fromInt"
   | .byteToInt => "Byte.toInt"
   | .byteWrapFromInt => "Byte.wrappingFromInt"
-  | .byteAdd => "Byte.add"
-  | .byteSub => "Byte.sub"
   | .byteCompare => "Byte.compare"
   | .charFromInt => "Char.fromInt"
   | .charToInt => "Char.toInt"
   | .charCompare => "Char.compare"
-  | .floatAdd => "Float.add"
-  | .floatSub => "Float.sub"
-  | .floatMul => "Float.mul"
-  | .floatDiv => "Float.div"
-  | .floatNeg => "Float.neg"
   | .floatAbs => "Float.abs"
   | .floatSqrt => "Float.sqrt"
   | .floatFromInt => "Float.fromInt"
@@ -248,22 +234,9 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .floatToInt => "Float.toInt"
   | .floatToBits => "Float.toBits"
   | .floatFromBits => "Float.fromBits"
-  | .floatLt => "Float.lt"
-  | .floatLe => "Float.le"
-  | .floatGt => "Float.gt"
-  | .floatGe => "Float.ge"
   | .floatCompare => "Float.compare"
-  | .float32Add => "Float32.add"
-  | .float32Sub => "Float32.sub"
-  | .float32Mul => "Float32.mul"
-  | .float32Div => "Float32.div"
-  | .float32Neg => "Float32.neg"
   | .float32Abs => "Float32.abs"
   | .float32Sqrt => "Float32.sqrt"
-  | .float32Lt => "Float32.lt"
-  | .float32Le => "Float32.le"
-  | .float32Gt => "Float32.gt"
-  | .float32Ge => "Float32.ge"
   | .float32Compare => "Float32.compare"
   | .float32FromInt => "Float32.fromInt"
   | .float32FromFloat => "Float32.fromFloat"
@@ -281,6 +254,8 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .stringLength => "String.length"
   | .stringByteAt => "String.byteAt"
   | .stringAppend => "String.append"
+  | .stringAppendSlice => "String.appendSlice"
+  | .stringPushChar => "String.pushChar"
   | .stringFromInt => "String.fromInt"
   | .stringFromFloat => "String.fromFloat"
   | .stringFromBool => "String.fromBool"
@@ -295,11 +270,10 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .stringToBytes => "String.toBytes"
   | .strSliceLen => "StrSlice.len"
   | .strSliceByteAt => "StrSlice.byteAt"
+  | .strSliceCharAt => "StrSlice.charAt"
   | .strSliceSub => "StrSlice.sub"
   | .strSliceTrySub => "StrSlice.trySub"
   | .strSliceToString => "StrSlice.toString"
-  | .strSliceTrim => "StrSlice.trim"
-  | .strSliceSplit => "StrSlice.split"
   | .strSliceCompare => "StrSlice.compare"
   | .strSliceAsBytes => "StrSlice.asBytes"
   | .strSliceToBytes => "StrSlice.toBytes"
@@ -380,7 +354,6 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .consolePrintRaw => "Console.printRaw"
   | .consoleEprint => "Console.eprint"
   | .consoleEprintRaw => "Console.eprintRaw"
-  | .consolePrintInt => "Console.printInt"
   | .consoleReadLine => "Console.readLine"
   | .consoleReadLineCancel => "Console.readLineCancel"
   | .fileOpenWrite => "File.openWrite"
@@ -391,10 +364,6 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .fileReadAll => "File.readAll"
   | .fileReadBytes => "File.readBytes"
   | .fileClose => "File.close"
-  | .fileReadText => "File.readText"
-  | .fileWriteText => "File.writeText"
-  | .fileReadFileBytes => "File.readFileBytes"
-  | .fileWriteFileBytes => "File.writeFileBytes"
   | .fileExists => "File.exists"
   | .fileRemove => "File.remove"
   | .fileRename => "File.rename"
@@ -1344,23 +1313,12 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
           .error s!"HOL export: arity mismatch calling builtin `{repr op}`"
         else
           match op, argHs with
-          | .floatAdd, [a, b] => .ok (.floatAdd a b)
-          | .floatSub, [a, b] => .ok (.floatSub a b)
-          | .floatMul, [a, b] => .ok (.floatMul a b)
-          | .floatDiv, [a, b] => .ok (.floatDiv a b)
-          | .floatNeg, [a] => .ok (.floatNeg a)
           | .floatAbs, [a] => .ok (.floatAbs a)
           | .floatSqrt, [a] => .ok (.floatSqrt a)
           | .floatFromInt, [a] => .ok (.floatFromInt a)
-          | .floatLt, [a, b] => .ok (.floatLt a b)
-          | .floatLe, [a, b] => .ok (.floatLe a b)
-          | .floatGt, [a, b] => .ok (.floatLt b a)
-          | .floatGe, [a, b] => .ok (.floatLe b a)
           | .intQuot, [a, b] => .ok (.app (.app (.const "Int.quot" (.arrow .int (.arrow .int .int))) a) b)
           | .intRem, [a, b] => .ok (.app (.app (.const "Int.rem" (.arrow .int (.arrow .int .int))) a) b)
           | .byteToInt, [a] => .ok (.byteToInt a)
-          | .byteAdd, [a, b] => .ok (.app (.app (.const "Byte.add" (.arrow .byte (.arrow .byte .byte))) a) b)
-          | .byteSub, [a, b] => .ok (.app (.app (.const "Byte.sub" (.arrow .byte (.arrow .byte .byte))) a) b)
           | .stringLength, [a] | .strSliceLen, [a] => .ok (.strLen a)
           | .stringByteAt, [a, b] | .strSliceByteAt, [a, b] => .ok (.app (.app (.const "String.byteAt" (.arrow .string (.arrow .int .byte))) a) b)
           | .stringAsSlice, [x] | .strSliceToString, [x]
@@ -1810,19 +1768,7 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
               .ok [mk "div_by_zero" sp (.app (.app (.const "Int32.divSafe" (.arrow i32Ty (.arrow i32Ty .bool))) a) b)]
             | .floatToFloat32, [a] | .float32FromFloat, [a] =>
               .ok [mk "float_finite" sp (.app (.const "Float32.fromFloatFinite" (.arrow .float .bool)) a)]
-            | .float32Add, [a, b] =>
-              let f32Ty := HolTy.adt "Float32" []
-              .ok [mk "float_finite" sp (.app (.app (.const "Float32.addSafe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
-            | .float32Sub, [a, b] =>
-              let f32Ty := HolTy.adt "Float32" []
-              .ok [mk "float_finite" sp (.app (.app (.const "Float32.subSafe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
-            | .float32Mul, [a, b] =>
-              let f32Ty := HolTy.adt "Float32" []
-              .ok [mk "float_finite" sp (.app (.app (.const "Float32.mulSafe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
-            | .float32Div, [a, b] =>
-              let f32Ty := HolTy.adt "Float32" []
-              .ok [mk "float_finite" sp (.app (.app (.const "Float32.divSafe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
-            | .float32Neg, [a] | .float32Abs, [a] | .float32Sqrt, [a] | .float32ToFloat, [a] =>
+            | .float32Abs, [a] | .float32Sqrt, [a] | .float32ToFloat, [a] =>
               let f32Ty := HolTy.adt "Float32" []
               .ok [mk "float_finite" sp (.app (.const s!"{op.holName}.safe" (.arrow f32Ty .bool)) a)]
             | .float32FromInt, [a] =>
@@ -1857,16 +1803,6 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
             | .intShl w, [_, n] | .intLshr w, [_, n] | .intAshr w, [_, n]
             | .intRotl w, [_, n] | .intRotr w, [_, n] =>
               .ok [mk "invalid_shift" sp (.and (.le (.intLit 0) n) (.lt n (.intLit (Int.ofNat w.bitWidth))))]
-            | .byteAdd, [a, b] =>
-              .ok [mk "byte_overflow" sp (.le (.add (.byteToInt a) (.byteToInt b)) (.intLit 255))]
-            | .byteSub, [a, b] =>
-              .ok [mk "byte_overflow" sp (.le (.byteToInt b) (.byteToInt a))]
-            | .floatAdd, [a, b] => .ok [mk "float_finite" sp (.isFinite (.floatAdd a b))]
-            | .floatSub, [a, b] => .ok [mk "float_finite" sp (.isFinite (.floatSub a b))]
-            | .floatMul, [a, b] => .ok [mk "float_finite" sp (.isFinite (.floatMul a b))]
-            | .floatDiv, [a, b] =>
-              .ok [mk "float_finite" sp (.and (.neq b (.floatLit "0.0" 0.0)) (.isFinite (.floatDiv a b)))]
-            | .floatNeg, [a] => .ok [mk "float_finite" sp (.isFinite (.floatNeg a))]
             | .floatAbs, [a] => .ok [mk "float_finite" sp (.isFinite (.floatAbs a))]
             | .floatSqrt, [a] =>
               .ok [mk "float_finite" sp (.and (.floatLe (.floatLit "0.0" 0.0) a) (.isFinite (.floatSqrt a)))]
@@ -2273,8 +2209,18 @@ def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
   -- types), visible constructor names, or local function names (fail-closed!).
   -- Opaque external types (`isOpaqueExternal = true`) never leak their private constructors/fields
   -- into `HolTheory` and never trigger false collisions on unexported internal types (`Slot`/`Node`).
-  let visibleAdts := tm.adts.filter (fun a => !a.isOpaqueExternal)
+  let visibleAdts0 := tm.adts.filter (fun a => !a.isOpaqueExternal)
   let visibleRecs := tm.records.filter (fun r => !r.isOpaqueExternal)
+  -- A user type may reuse a prelude constructor name (`data Token = Ident Int | Eof` next to `IoError.Eof`).
+  -- HOL terms name constructors without a scope, so drop a shadowed prelude ADT the module never mentions;
+  -- if the module uses both, the collision check below still fails closed.
+  let userAdts := visibleAdts0.filter (fun a => !a.isBuiltin)
+  let userRefs := collectReferencedConNames tm userAdts visibleRecs
+  let userCtorNames := userAdts.flatMap (fun a => a.ctors.map (·.name)) ++ visibleRecs.map RecordInfo.displayName
+  let userTypeNames := userAdts.map AdtInfo.displayName ++ visibleRecs.map RecordInfo.displayName
+  let visibleAdts := visibleAdts0.filter fun a =>
+    !a.isBuiltin || userRefs.contains a.name ||
+      !(userTypeNames.contains a.displayName || a.ctors.any (fun c => userCtorNames.contains c.name))
   let visCanonNames := visibleAdts.map AdtInfo.name ++ visibleRecs.map RecordInfo.name
   let refConNames := collectReferencedConNames tm visibleAdts visibleRecs
   let extraOpaqueNames := refConNames.filter (fun cn => !visCanonNames.contains cn)

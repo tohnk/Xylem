@@ -16,6 +16,9 @@ core module Core.Rules exposing
   , test_registry_handles
   )
 
+import Std.SlotMap
+import Std.CompactSlotMap
+
 data EntityKind = Player | Enemy | Prop deriving (Eq, Ord, Hash, Debug)
 
 record EntityRecord =

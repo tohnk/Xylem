@@ -11,8 +11,6 @@ core module Std.Args exposing
   )
 
 import Std.HashMap
-import Std.String
-import Std.Array
 
 -- Parsed CLI arguments separated into program name, boolean flags, key=value options, and positionals.
 record ParsedArgs =

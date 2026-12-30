@@ -1,6 +1,7 @@
 import Xylem.Core.Parser
 import Xylem.Core.ModuleGraph
 import Xylem.Core.TypeCheck
+import Xylem.Core.Prelude
 import Xylem.Core.Ownership
 import Xylem.Core.Totality
 import Xylem.Core.HolExport
@@ -32,7 +33,7 @@ def typeCheckModules (sources : List (String × String)) : Except CompileError (
   let parsed <-
     sources.foldlM (fun (acc : List (String × Module)) (item : String × String) =>
       let (file, src) := item
-      match parse src with
+      match parseModule src with
       | .ok m => .ok (acc ++ [(file, m)])
       | .error e => .error { file := file, span := e.span, message := e.message }) []
 

@@ -266,8 +266,6 @@ inductive CoreUnOp where
   | fileOpenRead
   | fileReadAll
   | fileReadBytes
-  | fileReadText
-  | fileReadFileBytes
   | fileClose
   | fileExists
   | fileRemove
@@ -317,7 +315,6 @@ inductive CoreUnOp where
   | stringToBytes
   | strSliceLen
   | strSliceToString
-  | strSliceTrim
   | strSliceAsBytes
   | strSliceToBytes
   | hashScalar
@@ -428,6 +425,8 @@ inductive CoreBinOp where
   | gt
   | ge
   | stringAppend
+  | stringAppendSlice
+  | stringPushChar
   | stringCompare
   | stringByteAt
   | arrayGet
@@ -437,7 +436,6 @@ inductive CoreBinOp where
   | arrayReplicate
   | sliceGet
   | strSliceByteAt
-  | strSliceSplit
   | eqStrSlice
   | neqStrSlice
   | strSliceCompare
@@ -451,11 +449,8 @@ inductive CoreBinOp where
   | consolePrintRaw
   | consoleEprint
   | consoleEprintRaw
-  | consolePrintInt
   | fileWrite
   | fileWriteBytes
-  | fileWriteText
-  | fileWriteFileBytes
   | fileRename
   | fileReadChunk
   | fileChmod
@@ -526,6 +521,7 @@ inductive CorePrimOp where
   | stringTrySlice
   | strSliceSub
   | strSliceTrySub
+  | strSliceCharAt
   deriving Repr, BEq, DecidableEq
 
 /-- Pure atomic scalar/variable values (no heap allocation, no traps). -/

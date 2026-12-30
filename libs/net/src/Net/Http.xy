@@ -17,8 +17,9 @@ shell module Net.Http exposing
   , errorToString
   )
 
+import Std.Cancel exposing (CancelToken)
+import Std.Time
 import Ffi.Net
-import Std.String
 
 data HttpError
   = HttpInvalidRequest String

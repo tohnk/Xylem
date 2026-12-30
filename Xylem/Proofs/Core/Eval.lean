@@ -373,7 +373,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
   | vecNew _ | arenaTryGet | slotMapGet | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapSet | compactSlotMapRemove
   | secMapSet | secMapGet | secMapRemove | compactSecMapSet | compactSecMapGet | compactSecMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | dirCwd | fileIsDir | fileStat | fileSeek | fileTryLock | envAll | trapCatchPure
   | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub
-  | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub =>
+  | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub | strSliceCharAt =>
     unfold evalPrimCall at h ⊢
     exact h
   | slotMapUpdate =>
@@ -1552,7 +1552,6 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .stringToBytes => stripBorrows argTy = .string ∧ ∃ e, stripBorrows resTy = .array e ∧ stripBorrows e = .byte
   | .strSliceLen => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .int
   | .strSliceToString => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .string
-  | .strSliceTrim => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .strSlice
   | .strSliceAsBytes => stripBorrows argTy = .strSlice ∧ ∃ e, stripBorrows resTy = .slice e ∧ stripBorrows e = .byte
   | .strSliceToBytes => stripBorrows argTy = .strSlice ∧ ∃ e, stripBorrows resTy = .array e ∧ stripBorrows e = .byte
   | .boxNew => ∃ e, stripBorrows argTy = stripBorrows e ∧ stripBorrows resTy = .box e
@@ -1583,7 +1582,7 @@ def PureUnOpHasTy (prog : CoreProgram) (op : CoreUnOp) (argTy resTy : Ty) : Prop
   | .hashString => stripBorrows argTy = .string ∧ stripBorrows resTy = .uint64
   | .hashStrSlice => stripBorrows argTy = .strSlice ∧ stripBorrows resTy = .uint64
   | .debugScalar => stripBorrows resTy = .string
-  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileReadText | .fileReadFileBytes | .fileClose
+  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll | .dirRemoveAll
   | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
@@ -2038,10 +2037,6 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
     rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
     | strSlice s =>
       simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .string s
-  | strSliceTrim =>
-    rcases hOp with ⟨hA, hR⟩; rw [hA] at hv; cases hv with
-    | strSlice s =>
-      simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hR]; exact .strSlice _
   | strSliceAsBytes =>
     rcases hOp with ⟨hA, e, hR, hE⟩; rw [hA] at hv; cases hv with
     | strSlice s =>
@@ -2150,7 +2145,7 @@ theorem evalUnary_type_sound {prog : CoreProgram} {op : CoreUnOp} {v : Val} {arg
       exact .uint64 _ (hFold s.toUTF8.toList 14695981039346656037 (by decide))
   | debugScalar =>
     cases v <;> (try cases ‹Bool›) <;> (simp only [evalUnary, resultHasTy_ok]; unfold ValHasTy; rw [hOp]; exact .string _)
-  | consoleReadLine | fileOpenWrite | fileOpenAppend | fileOpenRead | fileReadAll | fileReadBytes | fileReadText | fileReadFileBytes | fileClose
+  | consoleReadLine | fileOpenWrite | fileOpenAppend | fileOpenRead | fileReadAll | fileReadBytes | fileClose
   | fileExists | fileRemove | fileSync | fileSize | fileLock | fileUnlock | dirList | dirCreateAll | dirRemoveAll
   | processArgs | envGet | timeNowMs | timeMonotonicMs | timeMonotonicNs | timeSleepMs
   | chanNew | chanCloneSender | chanCloseSender | chanRecv | chanTryRecv | chanCloseReceiver
@@ -2262,6 +2257,10 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
     stripBorrows lhsTy = .uint64 ∧ stripBorrows rhsTy = .uint64 ∧ stripBorrows resTy = .uint64
   | .stringAppend =>
     stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .string ∧ stripBorrows resTy = .string
+  | .stringAppendSlice =>
+    stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .strSlice ∧ stripBorrows resTy = .string
+  | .stringPushChar =>
+    stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .char ∧ stripBorrows resTy = .string
   | .stringCompare =>
     stripBorrows lhsTy = .string ∧ stripBorrows rhsTy = .string ∧
     stripBorrows resTy = .adt "Ordering" ∧ OrderingValid prog
@@ -2283,8 +2282,6 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
     ∃ e, stripBorrows lhsTy = .slice e ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = stripBorrows e
   | .strSliceByteAt =>
     stripBorrows lhsTy = .strSlice ∧ stripBorrows rhsTy = .int ∧ stripBorrows resTy = .byte
-  | .strSliceSplit =>
-    stripBorrows lhsTy = .strSlice ∧ stripBorrows rhsTy = .char ∧ stripBorrows resTy = .array .strSlice
   | .eqStrSlice | .neqStrSlice =>
     stripBorrows lhsTy = .strSlice ∧ stripBorrows rhsTy = .strSlice ∧ stripBorrows resTy = .bool
   | .strSliceCompare =>
@@ -2306,8 +2303,8 @@ def PureBinOpHasTy (prog : CoreProgram) (op : CoreBinOp) (lhsTy rhsTy resTy : Ty
       stripBorrows resTy = .tuple [.gcArena e, .gcId e]
   | .gcArenaGet =>
     ∃ e1 e2, stripBorrows lhsTy = .gcArena e1 ∧ stripBorrows rhsTy = .gcId e2 ∧ stripBorrows resTy = stripBorrows e1
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
-  | .fileWrite | .fileWriteBytes | .fileWriteText | .fileWriteFileBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw
+  | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
   | .chanSend | .chanRecvTimeout | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout => False
 
 theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val}
@@ -2701,6 +2698,14 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
     rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR
     exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .string _
+  | stringAppendSlice =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .string _
+  | stringPushChar =>
+    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
+    cases hL; cases hR
+    exact by simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]; exact .string _
   | stringCompare =>
     rcases hOp with ⟨hLt, hRt, hRes, hOrd⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR
@@ -2798,36 +2803,6 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
         have hLt : b.toNat < 256 := UInt8.toNat_lt b
         exact .byte b.toNat (by omega)
       · trivial
-  | strSliceSplit =>
-    rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
-    cases hL with
-    | strSlice s =>
-      cases hR with
-      | char delim =>
-        simp only [evalBinary, resultHasTy_ok]; unfold ValHasTy; rw [hRes]
-        apply ValHasTyCore.array
-        have hGo : ∀ fuel pos segStart acc,
-            (∀ v ∈ acc, ValHasTyCore prog v (stripBorrows .strSlice)) ->
-            ∀ v ∈ evalStrSliceSplitLoop s.toUTF8 (String.singleton delim).toUTF8 fuel pos segStart acc,
-              ValHasTyCore prog v (stripBorrows .strSlice) := by
-          intro fuel
-          induction fuel with
-          | zero => intro _ _ acc hAcc v hv; exact hAcc v hv
-          | succ fuel' ih =>
-            intro pos segStart acc hAcc v hv
-            unfold evalStrSliceSplitLoop at hv
-            dsimp only at hv
-            split at hv
-            · rcases List.mem_append.mp hv with hm | hm
-              · exact hAcc v hm
-              · simp only [List.mem_singleton] at hm; subst hm; exact .strSlice _
-            · split at hv
-              · exact ih _ _ _ (fun w hw => by
-                  rcases List.mem_append.mp hw with hm | hm
-                  · exact hAcc w hm
-                  · simp only [List.mem_singleton] at hm; subst hm; exact .strSlice _) v hv
-              · exact ih _ _ _ hAcc v hv
-        exact hGo _ 0 0 [] (fun _ h => by cases h)
   | eqStrSlice | neqStrSlice =>
     rcases hOp with ⟨hLt, hRt, hRes⟩; rw [hLt] at hL; rw [hRt] at hR
     cases hL; cases hR
@@ -2977,8 +2952,8 @@ theorem evalBinary_type_sound {prog : CoreProgram} {op : CoreBinOp} {lv rv : Val
           | some v =>
             simp only [resultHasTy_ok]; unfold ValHasTy; rw [hRes]
             exact hElems v (List.mem_of_getElem? hget)
-  | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw | consolePrintInt
-  | fileWrite | fileWriteBytes | fileWriteText | fileWriteFileBytes | fileRename | fileReadChunk | fileChmod | crashSnapCommit | processRun
+  | consolePrint | consolePrintRaw | consoleEprint | consoleEprintRaw
+  | fileWrite | fileWriteBytes | fileRename | fileReadChunk | fileChmod | crashSnapCommit | processRun
   | chanSend | chanRecvTimeout | oneshotSend | reqChanCall | reqChanAcceptTimeout => exact False.elim hOp
 
 /-- Tag refinement context tracking proven ADT tags from `ctorTag` + `caseInt` branches. -/
@@ -3218,6 +3193,10 @@ def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (r
       stripBorrows t1 = .strSlice ∧ stripBorrows t2 = .int ∧ stripBorrows t3 = .int ∧
       retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
       stripBorrows tOut = .strSlice
+  | .strSliceCharAt =>
+    ∃ t1 t2 mn, argTys = [t1, t2] ∧
+      stripBorrows t1 = .strSlice ∧ stripBorrows t2 = .int ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [.char]
 
 /-! Exhaustive static typing judgment for pure Core IR expressions (excludes Layer 3 IO & Layer 4 FFI). -/
 inductive PureExprHasTy (prog : CoreProgram) : TyEnv -> TagCtx -> CoreExpr -> Ty -> Prop where
@@ -4549,6 +4528,17 @@ theorem evalPrimCall_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr 
       · cases String.fromUTF8? (s.toUTF8.extract st.toNat en.toNat) with
         | none => exact valHasTy_ctor_of_adtHasCtor hC0 .nil
         | some sub => exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hOut.symm ▸ ValHasTyCore.strSlice sub) .nil)
+  | strSliceCharAt =>
+    rcases hOp with ⟨t1, t2, mn, rfl, h1, h2, rfl, hC0, hC1⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1; rw [h2] at hv2
+    cases hv1 with | strSlice s => cases hv2 with | int idx _ =>
+      simp only [evalPrimCall]
+      split
+      · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+      · split
+        · exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (.char _) .nil)
+        · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
 
 /-- **Core IR Type Soundness (`evalExpr_type_sound`):**
     Under a pure well-typed `CoreProgram`, evaluating any well-typed `CoreExpr` NEVER produces
@@ -5549,44 +5539,5 @@ theorem secMapRemove_liveInv {prog : CoreProgram} {step : ValEnv -> CoreExpr -> 
           rw [countLiveSlots_set_some_to_none hGet, hLen]
         · simp only [EvalResult.ok.injEq, Val.tuple.injEq, List.cons.injEq, Val.secondaryMap.injEq] at hEq
           rcases hEq with ⟨⟨_, rfl, rfl⟩, _⟩; exact hLen
-
-/-- **`evalStrSliceSplitLoop` Fuel Sufficiency:**
-    For any non-empty delimiter (`dbs.size ≥ 1`), any fuel `≥ bs.size - pos + 1` reaches the
-    exact same result without ever truncating at `fuel = 0` (discharging `bs.size + 2` in
-    `evalBinary .strSliceSplit`). -/
-theorem evalStrSliceSplitLoop_fuel_sufficient (bs dbs : ByteArray) (hd : 0 < dbs.size) :
-    ∀ (rem : Nat) (pos segStart fuel1 fuel2 : Nat) (acc : List Val),
-      bs.size - pos ≤ rem ->
-      rem + 1 ≤ fuel1 ->
-      rem + 1 ≤ fuel2 ->
-      evalStrSliceSplitLoop bs dbs fuel1 pos segStart acc =
-      evalStrSliceSplitLoop bs dbs fuel2 pos segStart acc := by
-  intro rem
-  induction rem with
-  | zero =>
-    intro pos segStart fuel1 fuel2 acc hRem hf1 hf2
-    cases fuel1 with
-    | zero => omega
-    | succ f1 =>
-      cases fuel2 with
-      | zero => omega
-      | succ f2 =>
-        have hGe : pos ≥ bs.size := by omega
-        simp [evalStrSliceSplitLoop, hGe]
-  | succ r ih =>
-    intro pos segStart fuel1 fuel2 acc hRem hf1 hf2
-    cases fuel1 with
-    | zero => omega
-    | succ f1 =>
-      cases fuel2 with
-      | zero => omega
-      | succ f2 =>
-        unfold evalStrSliceSplitLoop
-        dsimp only
-        split
-        · rfl
-        · split
-          · exact ih (pos + dbs.size) (pos + dbs.size) f1 f2 _ (by omega) (by omega) (by omega)
-          · exact ih (pos + 1) segStart f1 f2 _ (by omega) (by omega) (by omega)
 
 end Xylem.Core

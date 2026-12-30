@@ -1722,39 +1722,12 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (mbTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Maybe" [] [.float]) curSt false
     match args with | [a] => return (.unary .floatFromBits a mbTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Float.fromBits" }
-  | .float32Add =>
-    match args with | [a, b] => return (.binary .float32Add a b .float32, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float32.add" }
-  | .float32Sub =>
-    match args with | [a, b] => return (.binary .float32Sub a b .float32, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float32.sub" }
-  | .float32Mul =>
-    match args with | [a, b] => return (.binary .float32Mul a b .float32, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float32.mul" }
-  | .float32Div =>
-    match args with | [a, b] => return (.binary .float32Div a b .float32, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float32.div" }
-  | .float32Neg =>
-    match args with | [a] => return (.unary .float32Neg a .float32, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float32.neg" }
   | .float32Abs =>
     match args with | [a] => return (.unary .float32Abs a .float32, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Float32.abs" }
   | .float32Sqrt =>
     match args with | [a] => return (.unary .float32Sqrt a .float32, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Float32.sqrt" }
-  | .float32Lt =>
-    match args with | [a, b] => return (.binary .float32Lt a b .bool, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float32.lt" }
-  | .float32Le =>
-    match args with | [a, b] => return (.binary .float32Le a b .bool, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float32.le" }
-  | .float32Gt =>
-    match args with | [a, b] => return (.binary .float32Gt a b .bool, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float32.gt" }
-  | .float32Ge =>
-    match args with | [a, b] => return (.binary .float32Ge a b .bool, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float32.ge" }
   | .float32Compare =>
     let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .float32Compare a b ordTy, s')
@@ -1798,39 +1771,12 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .vec3Cross =>
     match args with | [a, b] => return (.binary .vec3Cross a b .vec3, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Vec3.cross" }
-  | .floatAdd =>
-    match args with | [a, b] => return (.binary .floatAdd a b .float, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float.add" }
-  | .floatSub =>
-    match args with | [a, b] => return (.binary .floatSub a b .float, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float.sub" }
-  | .floatMul =>
-    match args with | [a, b] => return (.binary .floatMul a b .float, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float.mul" }
-  | .floatDiv =>
-    match args with | [a, b] => return (.binary .floatDiv a b .float, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float.div" }
-  | .floatNeg =>
-    match args with | [a] => return (.unary .floatNeg a .float, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float.neg" }
   | .floatAbs =>
     match args with | [a] => return (.unary .floatAbs a .float, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Float.abs" }
   | .floatSqrt =>
     match args with | [a] => return (.unary .floatSqrt a .float, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Float.sqrt" }
-  | .floatLt =>
-    match args with | [a, b] => return (.binary .floatLt a b .bool, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float.lt" }
-  | .floatLe =>
-    match args with | [a, b] => return (.binary .floatLe a b .bool, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float.le" }
-  | .floatGt =>
-    match args with | [a, b] => return (.binary .floatGt a b .bool, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float.gt" }
-  | .floatGe =>
-    match args with | [a, b] => return (.binary .floatGe a b .bool, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Float.ge" }
   | .floatCompare =>
     let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .floatCompare a b ordTy, s')
@@ -1848,12 +1794,6 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .byteWrapFromInt =>
     match args with | [a] => return (.unary .byteWrapFromInt a .byte, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Byte.wrappingFromInt" }
-  | .byteAdd =>
-    match args with | [a, b] => return (.binary .byteAdd a b .byte, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Byte.add" }
-  | .byteSub =>
-    match args with | [a, b] => return (.binary .byteSub a b .byte, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Byte.sub" }
   | .byteCompare =>
     let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .byteCompare a b ordTy, s')
@@ -1883,7 +1823,7 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .boolCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for Bool.compare" }
-  | .boolDebug | .stringFromBool =>
+  | .stringFromBool =>
     match args with | [a] => return (.unary .debugScalar a .string, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Bool.debug / String.fromBool" }
   | .unitCompare =>
@@ -1897,6 +1837,12 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .stringAppend =>
     match args with | [a, b] => return (.binary .stringAppend a b .string, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for String.append" }
+  | .stringAppendSlice =>
+    match args with | [a, b] => return (.binary .stringAppendSlice a b .string, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.appendSlice" }
+  | .stringPushChar =>
+    match args with | [a, c] => return (.binary .stringPushChar a c .string, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for String.pushChar" }
   | .stringFromInt =>
     match args with | [a] => return (.unary .stringFromInt a .string, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for String.fromInt" }
@@ -1942,6 +1888,9 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .strSliceByteAt =>
     match args with | [s, i] => return (.binary .strSliceByteAt s i .byte, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for StrSlice.byteAt" }
+  | .strSliceCharAt =>
+    match args with | [s, i] => return (.primCall .strSliceCharAt [s, i] retTy, curSt)
+                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.charAt" }
   | .strSliceSub =>
     match args with | [s, a, b] => return (.primCall .strSliceSub [s, a, b] .strSlice, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for StrSlice.sub" }
@@ -1951,12 +1900,6 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .strSliceToString =>
     match args with | [s] => return (.unary .strSliceToString s .string, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for StrSlice.toString" }
-  | .strSliceTrim =>
-    match args with | [s] => return (.unary .strSliceTrim s .strSlice, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.trim" }
-  | .strSliceSplit =>
-    match args with | [s, d] => return (.binary .strSliceSplit s d (.array .strSlice), curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for StrSlice.split" }
   | .strSliceCompare =>
     let (ordTy, s') <- ensureOrdering pctx sp curSt
     match args with | [a, b] => return (.binary .strSliceCompare a b ordTy, s')
@@ -2226,9 +2169,6 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .consoleEprintRaw =>
     match args with | [c, s] => return (.binary .consoleEprintRaw c s .console, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Console.eprintRaw" }
-  | .consolePrintInt =>
-    match args with | [c, n] => return (.binary .consolePrintInt c n .console, curSt)
-                    | _ => throw { span := sp, message := "arity mismatch for Console.printInt" }
   | .consoleReadLine =>
     let (_, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .string]) curSt false
     match args with | [c] => return (.unary .consoleReadLine c retTy, s')
@@ -2269,22 +2209,6 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
     match args with | [f] => return (.unary .fileClose f resTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for File.close" }
-  | .fileReadText =>
-    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .string]) curSt false
-    match args with | [p] => return (.unary .fileReadText p resTy, s')
-                    | _ => throw { span := sp, message := "arity mismatch for File.readText" }
-  | .fileWriteText =>
-    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
-    match args with | [p, s] => return (.binary .fileWriteText p s resTy, s')
-                    | _ => throw { span := sp, message := "arity mismatch for File.writeText" }
-  | .fileReadFileBytes =>
-    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .array .byte]) curSt false
-    match args with | [p] => return (.unary .fileReadFileBytes p resTy, s')
-                    | _ => throw { span := sp, message := "arity mismatch for File.readFileBytes" }
-  | .fileWriteFileBytes =>
-    let (resTy, s') <- resolveConcreteTy 64 pctx [] [] sp (.con "Result" [] [.con "IoError" [] [], .unit]) curSt false
-    match args with | [p, bs] => return (.binary .fileWriteFileBytes p bs resTy, s')
-                    | _ => throw { span := sp, message := "arity mismatch for File.writeFileBytes" }
   | .fileExists =>
     match args with | [p] => return (.unary .fileExists p .bool, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for File.exists" }

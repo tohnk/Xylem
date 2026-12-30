@@ -1,5 +1,7 @@
 shell module Main exposing (main)
 
+import Std.Process
+import Std.Time
 import Std.Args
 import Std.Math
 import Std.Image
@@ -11,13 +13,6 @@ import Platform.Audio as PlatAudio
 import Ui.Widgets
 import Core.Game
 import Format.Scene
-
-writeBytesFile : &String -> &Array Byte -> Result IoError Unit
-writeBytesFile path bytes =
-  let f = try File.openWrite path
-      defer File.close f
-      try File.writeBytes !f bytes
-  in Ok ()
 
 headlessTicksLoop : Game.GameState -> Int -> (Game.GameState, Array Types.Vertex)
 headlessTicksLoop st rem decreases rem =
@@ -74,8 +69,8 @@ runHeadless c =
                   okWavRt = case Audio.decodeWav &wavBytes of
                     Ok w2 -> w2.sampleRate == chime.sampleRate && Array.length &w2.samples == Array.length &chime.samples
                     Err _ -> False
-                  _ = writeBytesFile &"out/gui_game_frame.qoi" &qoiBytes
-                  _ = writeBytesFile &"out/gui_game_sfx.wav" &wavBytes
+                  _ = File.writeFileBytes &"out/gui_game_frame.qoi" &qoiBytes
+                  _ = File.writeFileBytes &"out/gui_game_sfx.wav" &wavBytes
                   bTag = case backend of
                     Gfx.MetalGpu -> "metal"
                     Gfx.CpuFallback -> "cpu"
@@ -135,14 +130,14 @@ partial interactiveLoop win audio chime st mx my mDown =
           let w = Window.width win
               h = Window.height win
               scaleX = case w > 0 of
-                True -> Float32.div 320.0f32 (Float32.fromInt w)
+                True -> 320.0f32 / Float32.fromInt w
                 False -> 1.0f32
               scaleY = case h > 0 of
-                True -> Float32.div 240.0f32 (Float32.fromInt h)
+                True -> 240.0f32 / Float32.fromInt h
                 False -> 1.0f32
               uiIn = Widgets.UiInput
-                { mouseX = Float32.mul mx scaleX
-                , mouseY = Float32.mul my scaleY
+                { mouseX = mx * scaleX
+                , mouseY = my * scaleY
                 , mouseDown = mDown
                 , mouseClicked = mClick
                 }

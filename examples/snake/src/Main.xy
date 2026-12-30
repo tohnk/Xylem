@@ -1,5 +1,7 @@
 shell module Main exposing (main)
 
+import Std.Process
+import Std.Time
 import Std.Args
 import Std.Math
 import Std.Image
@@ -12,13 +14,6 @@ import Ui.Widgets
 import Core.Rules
 import Format.Game
 import Format.Render
-
-writeBytesFile : &String -> &Array Byte -> Result IoError Unit
-writeBytesFile path bytes =
-  let f = try File.openWrite path
-      defer File.close f
-      try File.writeBytes !f bytes
-  in Ok ()
 
 runHeadless : Console -> (Console, Int)
 runHeadless c =
@@ -47,7 +42,7 @@ runHeadless c =
           okQoi = case Image.encodeQoi &img of
             Err _ -> False
             Ok qoiBytes ->
-              let _ = writeBytesFile &"out/snake_frame.qoi" &qoiBytes
+              let _ = File.writeFileBytes &"out/snake_frame.qoi" &qoiBytes
               in case Image.decodeQoi &qoiBytes of
                 Ok img2 -> img == img2
                 Err _ -> False
@@ -123,14 +118,14 @@ partial playLoop win audio eatSfx crashSfx st lastTickNs accumMs mx my mDown =
           let w = Window.width win
               h = Window.height win
               scaleX = case w > 0 of
-                True -> Float32.div 640.0f32 (Float32.fromInt w)
+                True -> 640.0f32 / Float32.fromInt w
                 False -> 1.0f32
               scaleY = case h > 0 of
-                True -> Float32.div 480.0f32 (Float32.fromInt h)
+                True -> 480.0f32 / Float32.fromInt h
                 False -> 1.0f32
               uiIn = Widgets.UiInput
-                { mouseX = Float32.mul mx scaleX
-                , mouseY = Float32.mul my scaleY
+                { mouseX = mx * scaleX
+                , mouseY = my * scaleY
                 , mouseDown = mDown
                 , mouseClicked = mClick
                 }

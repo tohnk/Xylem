@@ -11,6 +11,7 @@ core module Std.Char exposing
   , toUpper
   , toDigit
   , toHexDigit
+  , utf8Length
   , toString
   , test_char_ops
   )
@@ -87,31 +88,18 @@ toHexDigit c =
     | cp >= 97 && cp <= 102 -> Just (cp - 87)
     | otherwise -> Nothing
 
--- Exact RFC 3629 UTF-8 encoding of any Unicode scalar `Char` into a 1..4 byte `String`.
-toString : Char -> String
-toString c =
+-- Number of bytes `c` occupies in UTF-8 (1 to 4).
+utf8Length : Char -> Int
+utf8Length c =
   let cp = Char.toInt c
-      bs = case
-        | cp <= 0x7F ->
-          [Byte.wrappingFromInt cp]
-        | cp <= 0x7FF ->
-          [ Byte.wrappingFromInt (0xC0 + (cp / 64))
-          , Byte.wrappingFromInt (0x80 + (cp % 64))
-          ]
-        | cp <= 0xFFFF ->
-          [ Byte.wrappingFromInt (0xE0 + (cp / 4096))
-          , Byte.wrappingFromInt (0x80 + ((cp / 64) % 64))
-          , Byte.wrappingFromInt (0x80 + (cp % 64))
-          ]
-        | otherwise ->
-          [ Byte.wrappingFromInt (0xF0 + (cp / 262144))
-          , Byte.wrappingFromInt (0x80 + ((cp / 4096) % 64))
-          , Byte.wrappingFromInt (0x80 + ((cp / 64) % 64))
-          , Byte.wrappingFromInt (0x80 + (cp % 64))
-          ]
-  in case String.fromUtf8 bs of
-    Ok s -> s
-    Err _ -> ""
+  in case
+    | cp <= 0x7F -> 1
+    | cp <= 0x7FF -> 2
+    | cp <= 0xFFFF -> 3
+    | otherwise -> 4
+
+toString : Char -> String
+toString c = String.pushChar "" c
 
 test_char_ops : Unit -> Bool
 test_char_ops () =
@@ -134,4 +122,5 @@ test_char_ops () =
         Just ch -> toString ch
         Nothing -> ""
       okStr = toString 'A' == "A" && c2 == "é" && c3 == "☃" && c4 == "😀"
-  in okPred && okCase && okDig && okStr
+      okLen = utf8Length 'A' == 1 && utf8Length 'é' == 2 && utf8Length '☃' == 3 && utf8Length '😀' == 4
+  in okPred && okCase && okDig && okStr && okLen

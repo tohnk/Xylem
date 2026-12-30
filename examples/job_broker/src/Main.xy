@@ -1,5 +1,10 @@
 shell module Main exposing (main)
 
+import Std.SlotMap
+import Std.Task
+import Std.Channel exposing (Receiver)
+import Std.Oneshot
+import Std.ReqChannel exposing (ReqSender, ReqReceiver)
 import Core.Protocol
 import Format.Metrics
 

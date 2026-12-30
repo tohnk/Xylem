@@ -51,15 +51,15 @@ buildFrame st uiIn =
       verts = pushStarsLoop verts rng 6 &starCol
       px = Float32.fromInt st.playerX
       py = Float32.fromInt st.playerY
-      verts = Types.pushQuad2d verts (Float32.sub px 8.0f32) (Float32.sub py 6.0f32) 20.0f32 20.0f32 &shadowCol 0u32
-      verts = Types.pushQuad2d verts (Float32.sub px 10.0f32) (Float32.sub py 10.0f32) 20.0f32 20.0f32 &playerCol 0u32
+      verts = Types.pushQuad2d verts (px - 8.0f32) (py - 6.0f32) 20.0f32 20.0f32 &shadowCol 0u32
+      verts = Types.pushQuad2d verts (px - 10.0f32) (py - 10.0f32) 20.0f32 20.0f32 &playerCol 0u32
       -- Build immediate-mode UI panel on the left side: `(8, 8, 116, 224)`
       ctx = Widgets.begin uiIn (Widgets.defaultTheme ()) 8.0f32 8.0f32 116.0f32
       ctx = Widgets.panel ctx 8.0f32 8.0f32 116.0f32 224.0f32 &"ARENA"
       scoreLbl = String.append "PTS:" (String.fromInt st.score)
       ctx = Widgets.label ctx &scoreLbl 2.0f32
       hpRatio = case st.maxHealth > 0 of
-        True -> Float32.div (Float32.fromInt st.health) (Float32.fromInt st.maxHealth)
+        True -> Float32.fromInt st.health / Float32.fromInt st.maxHealth
         False -> 0.0f32
       ctx = Widgets.progressBar ctx &"HP" hpRatio 10.0f32
       (ctx, boostClicked) = Widgets.button ctx &"BOOST" 26.0f32

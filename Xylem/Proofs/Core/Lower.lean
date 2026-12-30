@@ -625,14 +625,17 @@ theorem lowerSingleRecordUpdate_leaf_preserves_eval (fuel : Nat) (pctx : Program
   | some p => exact hHelper p.2
 
 /-- Pure builtin call lowering preserves exact `Eval` semantics for trapping/checked operations. -/
-theorem lowerBuiltinCall_byteAdd_eval (pctx : ProgramCtx) (a b : Atom) (retTy : Ty) (sp : Span)
-    (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (va vb : Nat) (fuel : Nat)
-    (ha : evalAtom venv a = .ok (.byte va)) (hb : evalAtom venv b = .ok (.byte vb)) :
-    ∃ ce, lowerBuiltinCall pctx .byteAdd [a, b] retTy sp st = .ok (ce, st) ∧
+theorem lowerBuiltinCall_arrayGet_eval (pctx : ProgramCtx) (a i : Atom) (retTy : Ty) (sp : Span)
+    (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (es : List Val) (idx : Int) (fuel : Nat)
+    (ha : evalAtom venv a = .ok (.array es)) (hi : evalAtom venv i = .ok (.int idx)) :
+    ∃ ce, lowerBuiltinCall pctx .arrayGet [a, i] retTy sp st = .ok (ce, st) ∧
           evalExpr (fuel + 1) prog venv ce =
-            (if va + vb ≤ 255 then .ok (.byte (va + vb)) else .trap .byteOverflow) := by
-  refine ⟨.binary .byteAdd a b .byte, rfl, ?_⟩
-  simp [evalExpr, ha, hb, evalBinary]
+            (if idx < 0 || idx >= Int.ofNat es.length then .trap .indexOutOfBounds
+             else match es[idx.toNat]? with
+               | some v => .ok v
+               | none => .trap .indexOutOfBounds) := by
+  refine ⟨.binary .arrayGet a i retTy, rfl, ?_⟩
+  rw [evalExpr, ha, hi]; rfl
 
 theorem lowerBuiltinCall_arrayPush_eval (pctx : ProgramCtx) (arr val : Atom) (retTy : Ty) (sp : Span)
     (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (es : List Val) (v : Val) (fuel : Nat)

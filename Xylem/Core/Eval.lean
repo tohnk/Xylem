@@ -858,25 +858,6 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .strSlice s => .ok (.array (s.toUTF8.toList.map (fun b => Val.byte b.toNat)))
     | _ => .internalError "type error in Core IR strSliceToBytes"
-  | .strSliceTrim =>
-    match v with
-    | .strSlice s =>
-      let bs := s.toUTF8
-      let isWs (b : UInt8) : Bool := b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A
-      let rec findStart (fuel i : Nat) : Nat :=
-        match fuel with
-        | 0 => i
-        | fuel' + 1 =>
-          if i < bs.size && isWs (bs.get! i) then findStart fuel' (i + 1) else i
-      let rec findEnd (fuel j start : Nat) : Nat :=
-        match fuel with
-        | 0 => j
-        | fuel' + 1 =>
-          if j > start && isWs (bs.get! (j - 1)) then findEnd fuel' (j - 1) start else j
-      let stIdx := findStart bs.size 0
-      let enIdx := findEnd bs.size bs.size stIdx
-      .ok (.strSlice ((String.fromUTF8? (bs.extract stIdx enIdx)).getD ""))
-    | _ => .internalError "type error in Core IR strSliceTrim"
   | .boxNew => .ok (.box v)
   | .boxUnbox | .boxGet =>
     match v with
@@ -1024,7 +1005,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     | .gcArena _ _ => .ok (.string "<GcArena>")
     | .closure _ _ | .gcRemapFn _ _ _ => .ok (.string "<fn>")
     | _ => .ok (.string "<opaque>")
-  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileReadText | .fileReadFileBytes | .fileClose
+  | .consoleReadLine | .fileOpenWrite | .fileOpenAppend | .fileOpenRead | .fileReadAll | .fileReadBytes | .fileClose
   | .fileExists | .fileRemove | .fileSync | .fileSize | .fileLock | .fileUnlock | .dirList | .dirCreateAll | .dirRemoveAll
   | .processArgs | .envGet | .timeNowMs | .timeMonotonicMs | .timeMonotonicNs | .timeSleepMs
   | .chanNew | .chanCloneSender | .chanCloseSender | .chanRecv | .chanTryRecv | .chanCloseReceiver
@@ -1034,20 +1015,6 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
   | .crashSnapOpen | .crashSnapClose
   | .signalInstallInterrupt | .signalWasInterrupted | .signalClearInterrupt | .osRandomBytes =>
     .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
-
-def evalStrSliceSplitLoop (bs dbs : ByteArray) (fuel pos segStart : Nat) (acc : List Val) : List Val :=
-  match fuel with
-  | 0 => acc
-  | fuel' + 1 =>
-    let dlen := dbs.size
-    if pos >= bs.size then
-      acc ++ [.strSlice ((String.fromUTF8? (bs.extract segStart bs.size)).getD "")]
-    else if dlen != 0 && pos + dlen <= bs.size &&
-            (List.range dlen).all (fun k => bs.get! (pos + k) == dbs.get! k) then
-      let seg := (String.fromUTF8? (bs.extract segStart pos)).getD ""
-      evalStrSliceSplitLoop bs dbs fuel' (pos + dlen) (pos + dlen) (acc ++ [.strSlice seg])
-    else
-      evalStrSliceSplitLoop bs dbs fuel' (pos + 1) segStart acc
 
 def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
   match op with
@@ -1531,6 +1498,14 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
     match lhs, rhs with
     | .string a, .string b => .ok (.string (a ++ b))
     | _, _ => .internalError "type error in stringAppend"
+  | .stringAppendSlice =>
+    match lhs, rhs with
+    | .string a, .strSlice b => .ok (.string (a ++ b))
+    | _, _ => .internalError "type error in stringAppendSlice"
+  | .stringPushChar =>
+    match lhs, rhs with
+    | .string a, .char c => .ok (.string (a.push c))
+    | _, _ => .internalError "type error in stringPushChar"
   | .stringCompare =>
     match lhs, rhs with
     | .string a, .string b =>
@@ -1592,13 +1567,6 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
         | some b => .ok (.byte b.toNat)
         | none => .trap .indexOutOfBounds
     | _, _ => .internalError "type error in strSliceByteAt"
-  | .strSliceSplit =>
-    match lhs, rhs with
-    | .strSlice s, .char delim =>
-      let bs := s.toUTF8
-      let dbs := (String.singleton delim).toUTF8
-      .ok (.array (evalStrSliceSplitLoop bs dbs (bs.size + 2) 0 0 []))
-    | _, _ => .internalError "type error in strSliceSplit"
   | .eqStrSlice =>
     match lhs, rhs with
     | .strSlice a, .strSlice b => .ok (.bool (a == b))
@@ -1692,8 +1660,8 @@ def evalBinary (op : CoreBinOp) (lhs rhs : Val) : EvalResult :=
         | some v => .ok v
         | none => .trap .invalidHandle
     | _, _ => .internalError "type error in gcArenaGet"
-  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw | .consolePrintInt
-  | .fileWrite | .fileWriteBytes | .fileWriteText | .fileWriteFileBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
+  | .consolePrint | .consolePrintRaw | .consoleEprint | .consoleEprintRaw
+  | .fileWrite | .fileWriteBytes | .fileRename | .fileReadChunk | .fileChmod | .crashSnapCommit | .processRun
   | .chanSend | .chanRecvTimeout | .oneshotSend | .reqChanCall | .reqChanAcceptTimeout =>
     .internalError "Layer 3 IO/concurrency operations are not supported in the pure Core IR interpreter (compile and run natively)"
 
@@ -2279,6 +2247,17 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
         | some sub => .ok (.ctor maybeName 1 [.strSlice sub])
         | none => .ok (.ctor maybeName 0 [])
     | _, _ => .internalError "type/arity mismatch in Core IR strSliceTrySub"
+  | .strSliceCharAt =>
+    match argVals, retTy with
+    | [.strSlice s, .int idx], .adt maybeName =>
+      let bs := s.toUTF8
+      if idx < 0 || idx >= Int.ofNat bs.size then .ok (.ctor maybeName 0 [])
+      else
+        -- A suffix starting inside a multi-byte character is not valid UTF-8, so it yields `Nothing`.
+        match (String.fromUTF8? (bs.extract idx.toNat bs.size)).bind (fun rest => rest.toList.head?) with
+        | some c => .ok (.ctor maybeName 1 [.char c])
+        | none => .ok (.ctor maybeName 0 [])
+    | _, _ => .internalError "type/arity mismatch in Core IR strSliceCharAt"
 
 def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr) : EvalResult :=
   match budget with

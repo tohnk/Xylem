@@ -1,0 +1,115 @@
+core module Std.StrSlice exposing
+  ( trim
+  , trimStart
+  , trimEnd
+  , split
+  , nextChar
+  , chars
+  , test_strslice_ops
+  )
+
+-- Zero-copy `StrSlice` helpers beyond the compiler built-ins, in plain Xylem so proofs can unfold them.
+
+isWsByte : Byte -> Bool
+isWsByte b = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+
+trimStartLoop : StrSlice -> Int -> Int -> Int
+trimStartLoop sv idx rem decreases rem =
+  case rem <= 0 of
+    True -> idx
+    False ->
+      case isWsByte (StrSlice.byteAt sv idx) of
+        True -> trimStartLoop sv (idx + 1) (rem - 1)
+        False -> idx
+
+-- Drop leading ASCII spaces, tabs, and line breaks.
+trimStart : StrSlice 'a -> StrSlice 'a
+trimStart sv =
+  let n = StrSlice.len sv
+  in StrSlice.sub sv (trimStartLoop sv 0 n) n
+
+trimEndLoop : StrSlice -> Int -> Int
+trimEndLoop sv endIdx decreases endIdx =
+  case endIdx <= 0 of
+    True -> 0
+    False ->
+      case isWsByte (StrSlice.byteAt sv (endIdx - 1)) of
+        True -> trimEndLoop sv (endIdx - 1)
+        False -> endIdx
+
+-- Drop trailing ASCII spaces, tabs, and line breaks.
+trimEnd : StrSlice 'a -> StrSlice 'a
+trimEnd sv = StrSlice.sub sv 0 (trimEndLoop sv (StrSlice.len sv))
+
+trim : StrSlice 'a -> StrSlice 'a
+trim sv = trimEnd (trimStart sv)
+
+matchesAt : StrSlice -> StrSlice -> Int -> Int -> Int -> Bool
+matchesAt sv needle pos i rem decreases rem =
+  case rem <= 0 of
+    True -> True
+    False ->
+      case StrSlice.byteAt sv (pos + i) == StrSlice.byteAt needle i of
+        True -> matchesAt sv needle pos (i + 1) (rem - 1)
+        False -> False
+
+splitLoop : StrSlice 'a -> StrSlice -> Int -> Int -> Int -> Array (StrSlice 'a) -> Array (StrSlice 'a)
+splitLoop sv delim segStart pos rem acc decreases rem =
+  let n = StrSlice.len sv
+      dlen = StrSlice.len delim
+  in case
+    | rem <= 0 || pos + dlen > n -> Array.push acc (StrSlice.sub sv segStart n)
+    | matchesAt sv delim pos 0 dlen ->
+      let next = pos + dlen
+      in splitLoop sv delim next next (rem - 1) (Array.push acc (StrSlice.sub sv segStart pos))
+    | otherwise -> splitLoop sv delim segStart (pos + 1) (rem - 1) acc
+
+-- Split on every occurrence of `delim`. Always returns at least one piece; adjacent delimiters give empty pieces.
+split : StrSlice 'a -> Char -> Array (StrSlice 'a)
+split sv delim =
+  let needle = String.pushChar "" delim
+  in splitLoop sv (String.asSlice &needle) 0 0 (StrSlice.len sv + 1) []
+
+-- The first character and the rest of the view, or `Nothing` at the end.
+nextChar : StrSlice 'a -> Maybe (Char, StrSlice 'a)
+nextChar sv =
+  case StrSlice.charAt sv 0 of
+    Nothing -> Nothing
+    Just c -> Just (c, StrSlice.sub sv (Char.utf8Length c) (StrSlice.len sv))
+
+charsLoop : StrSlice -> Int -> Int -> Array Char -> Array Char
+charsLoop sv pos rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      case StrSlice.charAt sv pos of
+        Nothing -> acc
+        Just c -> charsLoop sv (pos + Char.utf8Length c) (rem - 1) (Array.push acc c)
+
+chars : StrSlice -> Array Char
+chars sv = charsLoop sv 0 (StrSlice.len sv) []
+
+test_strslice_ops : Unit -> Bool
+test_strslice_ops () =
+  let src = " \t café 🚀\r\n"
+      sv = String.asSlice &src
+      okTrim = StrSlice.toString (trim sv) == "café 🚀"
+        && StrSlice.toString (trimStart sv) == "café 🚀\r\n"
+        && StrSlice.toString (trimEnd sv) == " \t café 🚀"
+        && StrSlice.len (trim (String.asSlice &" \n ")) == 0 && StrSlice.len (trim (String.asSlice &"")) == 0
+      okChars = chars (trim sv) == ['c', 'a', 'f', 'é', ' ', '🚀'] && Array.length &(chars (String.asSlice &"")) == 0
+      okCharAt = StrSlice.charAt (trim sv) 3 == Just 'é' && StrSlice.charAt (trim sv) 4 == Nothing
+        && StrSlice.charAt (trim sv) 10 == Nothing && StrSlice.charAt (trim sv) (-1) == Nothing
+      okNext = case nextChar (String.asSlice &"🚀x") of
+        Just (c, rest) -> c == '🚀' && StrSlice.toString rest == "x"
+        Nothing -> False
+      csv = ",a,,b,"
+      parts = split (String.asSlice &csv) ','
+      okSplit = Array.length &parts == 5
+        && StrSlice.toString (copy (Array.get &parts 1)) == "a" && StrSlice.len (copy (Array.get &parts 2)) == 0
+        && StrSlice.toString (copy (Array.get &parts 3)) == "b" && StrSlice.len (copy (Array.get &parts 4)) == 0
+      wide = "xéyé"
+      wideParts = split (String.asSlice &wide) 'é'
+      okWide = Array.length &wideParts == 3 && StrSlice.toString (copy (Array.get &wideParts 1)) == "y"
+        && Array.length &(split (String.asSlice &"") ',') == 1
+  in okTrim && okChars && okCharAt && okNext && okSplit && okWide

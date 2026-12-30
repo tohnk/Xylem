@@ -1,0 +1,44 @@
+core module Std.Int exposing
+  ( min
+  , max
+  , abs
+  , clamp
+  , test_int_ops
+  )
+
+-- `Int` helpers written in plain Xylem so proofs can unfold them. Bounds are `Int.minValue`/`Int.maxValue`.
+
+min : Int -> Int -> Int
+min a b =
+  case a <= b of
+    True -> a
+    False -> b
+
+max : Int -> Int -> Int
+max a b =
+  case a >= b of
+    True -> a
+    False -> b
+
+-- Traps on `Int.minValue`, whose magnitude does not fit in `Int`.
+abs : Int -> Int
+abs x =
+  case x < 0 of
+    True -> -x
+    False -> x
+
+-- Restrict `x` to `[lo, hi]` (expects `lo <= hi`).
+clamp : Int -> Int -> Int -> Int
+clamp x lo hi =
+  case
+    | x < lo -> lo
+    | x > hi -> hi
+    | otherwise -> x
+
+test_int_ops : Unit -> Bool
+test_int_ops () =
+  let okMinMax = min 3 9 == 3 && min 9 3 == 3 && max 3 9 == 9 && max (-3) (-9) == -3
+      okAbs = abs (-42) == 42 && abs 42 == 42 && abs 0 == 0 && abs Int.maxValue == Int.maxValue
+      okClamp = clamp (-5) 0 10 == 0 && clamp 15 0 10 == 10 && clamp 7 0 10 == 7
+      okBounds = min Int.minValue 0 == Int.minValue && max Int.maxValue 0 == Int.maxValue
+  in okMinMax && okAbs && okClamp && okBounds

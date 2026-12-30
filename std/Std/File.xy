@@ -1,0 +1,43 @@
+shell module Std.File exposing
+  ( readText
+  , writeText
+  , readFileBytes
+  , writeFileBytes
+  )
+
+-- Whole-file helpers over the linear `File` built-ins. Each one closes its handle on every path and
+-- reports a failed close, which is where a full disk can surface.
+
+closeWith : File -> Result IoError a -> Result IoError a
+closeWith f res =
+  let closed = File.close f
+  in case res of
+    Err e -> Err e
+    Ok v ->
+      case closed of
+        Err e -> Err e
+        Ok () -> Ok v
+
+readText : &String -> Result IoError String
+readText path =
+  let f = try File.openRead path
+      res = File.readAll !f
+  in closeWith f res
+
+writeText : &String -> &String -> Result IoError Unit
+writeText path text =
+  let f = try File.openWrite path
+      res = File.write !f text
+  in closeWith f res
+
+readFileBytes : &String -> Result IoError (Array Byte)
+readFileBytes path =
+  let f = try File.openRead path
+      res = File.readBytes !f
+  in closeWith f res
+
+writeFileBytes : &String -> &Array Byte -> Result IoError Unit
+writeFileBytes path bytes =
+  let f = try File.openWrite path
+      res = File.writeBytes !f bytes
+  in closeWith f res

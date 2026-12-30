@@ -22,6 +22,9 @@ Termination / Precondition Verification Condition (VC) Generator (SPEC.md Sectio
 
 structure FnPrecond where
   fnName : String
+  /-- Declared with `traps_unless`: breaking the condition stops the program instead of giving a wrong
+      answer, so only callers checked for trap-freedom have to prove it. -/
+  trapOnly : Bool := false
   params : List (String × HolTy)
   prop : HolTerm
   deriving Repr
@@ -1208,23 +1211,87 @@ def BuiltinOp.createsContainer : BuiltinOp -> Bool
   | .arenaNew | .slotMapNew | .compactSlotMapNew | .gcArenaNew | .gcArenaCompact => true
   | _ => false
 
-/-- Source positions where `e` mentions a maker. Running out of fuel reports one position twice, which
-    every caller treats as a failure. -/
-def TExpr.makerSites (makers : List String) : Nat -> TExpr -> List Span
-  | 0, _ =>
-    let sp := Span.point { offset := 0, line := 0, col := 0 }
-    [sp, sp]
+/-- Can two equal calls of `op` give different results? Besides new containers, that covers everything
+    that looks outside the program: clocks, files, random bytes, channels. -/
+def BuiltinOp.variesPerCall (op : BuiltinOp) : Bool := op.createsContainer || op.requiresShellLayer
+
+/-- Position of a mention of a function. No two mentions start at the same place. -/
+def Span.refLabel (sp : Span) : String := s!"{sp.startPos.line}_{sp.startPos.col}"
+
+/-- Position of a call. Nested calls can share a start but not an end as well. -/
+def Span.callLabel (sp : Span) : String :=
+  s!"call{sp.refLabel}_{sp.endPos.line}_{sp.endPos.col}"
+
+/-- Can a value of type `t` hold a function, directly or inside a record, constructor, or container?
+    `varAnswer` decides for a type variable of the function being checked. Unknown types count as
+    holding one. `visited` lists types being expanded. -/
+def TModule.mayHoldFunction (tm : TModule) (varAnswer : Bool) (fuel : Nat) (visited : List String) (t : InferTy) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    let go := tm.mayHoldFunction varAnswer fuel' visited
+    match applySubst tm.subst t with
+    | .fn _ _ _ => true
+    -- Inside a type definition, a variable stands for an argument, which is checked where it is given.
+    | .tVar _ => visited.isEmpty && varAnswer
+    | .array e | .slice _ e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e | .borrow _ e
+    | .sender e | .receiver e | .reply e | .awaiter e => go e
+    | .secondaryMap k v | .compactSecondaryMap k v | .reqSender k v | .reqReceiver k v => go k || go v
+    | .tuple es => es.any go
+    | .con name _ args =>
+      args.any go ||
+        (!visited.contains name &&
+          let fields? : Option (List InferTy) :=
+            match tm.adts.find? (fun a => a.name == name) with
+            | some a => some (a.ctors.flatMap (·.fieldTys))
+            | none => (tm.records.find? (fun r => r.name == name)).map (fun r => r.fields.map Prod.snd)
+          match fields? with
+          | some tys => tys.any (tm.mayHoldFunction varAnswer fuel' (name :: visited))
+          | none => true)
+    | _ => false
+
+/-- If `e` is a function value that creates containers: its position and type. `sites` finds the
+    creations in a lambda body. -/
+def TExpr.makerValueWith? (tm : TModule) (sites : TExpr -> List String) : TExpr -> Option (Span × InferTy)
+  | .borrow t _ _ => t.makerValueWith? tm sites
+  | .topRef fnName _ ty sp => if tm.containerMakers.contains fnName then some (sp, ty) else none
+  | .builtinRef op _ ty sp => if op.variesPerCall then some (sp, ty) else none
+  | .lambda _ body ty sp => if (sites body).isEmpty then none else some (sp, ty)
+  | _ => none
+
+/-- Label for a call whose result is unknown because of the functions involved: it is given one that
+    creates containers, or, under `unknownCallbacks`, it runs or passes on a function that came from
+    outside. A type variable never hides such a function, since generic code cannot call it. -/
+def TModule.unknownCallWith? (tm : TModule) (sites : TExpr -> List String) (callee : TExpr) (args : List TExpr)
+    (sp : Span) : Option String :=
+  match args.findSome? (·.makerValueWith? tm sites) with
+  | some (argSp, _) => some s!"given{argSp.refLabel}"
+  | none =>
+    if !tm.unknownCallbacks then none
+    else
+      let knownCallee := match callee with | .topRef .. | .builtinRef .. | .lambda .. => true | _ => false
+      let rec knownArg : TExpr -> Bool
+        | .borrow t _ _ => knownArg t
+        | .topRef .. | .builtinRef .. | .lambda .. => true -- the ones that create containers were found above
+        | a => !tm.mayHoldFunction false 64 [] a.ty
+      if knownCallee && args.all knownArg then none else some sp.callLabel
+
+/-- Labels of the places in `e` that create a container, look outside the program, or give an unknown result. Running out of fuel
+    reports one label twice, which every caller treats as a failure. -/
+def TExpr.makerSites (tm : TModule) : Nat -> TExpr -> List String
+  | 0, _ => ["?", "?"]
   | fuel' + 1, e =>
-    let go := TExpr.makerSites makers fuel'
+    let go := TExpr.makerSites tm fuel'
     match e with
-    | .topRef fnName _ _ sp => if makers.contains fnName then [sp] else []
-    | .builtinRef op _ _ sp => if op.createsContainer then [sp] else []
+    | .topRef fnName _ _ sp => if tm.containerMakers.contains fnName then [sp.refLabel] else []
+    | .builtinRef op _ _ sp => if op.variesPerCall then [sp.refLabel] else []
+    | .foreignRef _ _ _ sp => [sp.refLabel]
     | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => args.flatMap go
     | .recordLit _ _ fs _ _ => fs.flatMap (fun (_, v) => go v)
     | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _
     | .lambda _ t _ _ => go t
     | .recordUpdate b _ _ us _ _ => go b ++ us.flatMap (fun (_, v) => go v)
-    | .call callee args _ _ => go callee ++ args.flatMap go
+    | .call callee args _ sp => (tm.unknownCallWith? go callee args sp).toList ++ go callee ++ args.flatMap go
     | .binary _ l r _ _ _ => go l ++ go r
     | .letIn bs body _ _ => bs.flatMap (fun b => go b.rhs) ++ go body
     | .caseOf s _ _ arms _ _ =>
@@ -1233,11 +1300,19 @@ def TExpr.makerSites (makers : List String) : Nat -> TExpr -> List Span
     | .caseGuards gs _ _ => gs.flatMap (fun g => (g.cond.map go).getD [] ++ go g.body)
     | _ => []
 
-/-- Record which functions create containers, directly or through a call. `upstream` lists imported ones. -/
+def TExpr.makerValue? (tm : TModule) (e : TExpr) : Option (Span × InferTy) :=
+  e.makerValueWith? tm (·.makerSites tm 512)
+
+def TModule.unknownCall? (tm : TModule) (callee : TExpr) (args : List TExpr) (sp : Span) : Option String :=
+  tm.unknownCallWith? (·.makerSites tm 512) callee args sp
+
+/-- Record which functions create containers (or, in `shell`, look outside the program), directly or
+    through a call. `upstream` lists imported ones. -/
 def TModule.withContainerMakers (tm : TModule) (upstream : List String) : TModule :=
   let step (known : List String) : List String :=
     tm.functions.foldl (fun acc f =>
-      if acc.contains f.name || (f.body.makerSites acc 512).isEmpty then acc else f.name :: acc) known
+      if acc.contains f.name || (f.body.makerSites { tm with containerMakers := acc } 512).isEmpty then acc
+      else f.name :: acc) known
   let rec grow : Nat -> List String -> List String
     | 0, known => known
     | n + 1, known =>
@@ -1251,8 +1326,7 @@ def TModule.ownContainerMakers (tm : TModule) (upstream : List String) : List St
 
 /-- Identity of the container created by the maker mentioned at `sp`. -/
 def siteIdentity (sp : Span) : HolTerm :=
-  .app (.const s!"$at{sp.startPos.line}_{sp.startPos.col}" (.arrow identityTy identityTy))
-    (.var identityParam identityTy)
+  .app (.const s!"$at{sp.refLabel}" (.arrow identityTy identityTy)) (.var identityParam identityTy)
 
 /-- `t`, a term for a new container (or a tuple holding one), marked with its identity. -/
 def withIdentity (sp : Span) (ty : HolTy) (t : HolTerm) : HolTerm :=
@@ -1262,28 +1336,27 @@ def withIdentity (sp : Span) (ty : HolTy) (t : HolTerm) : HolTerm :=
 def HolFnDef.isContainerMaker (d : HolFnDef) : Bool :=
   d.params.head?.any (fun (n, _) => n == identityParam)
 
-/-- First function value in `e` that creates containers. One passed straight to a compiler-implemented
-    function (`Task.scope`, `Par.map`) is fine here: no verified code calls it. -/
-def TExpr.findMakerValue (makers : List String) (fnSpan : Span) : Nat -> TExpr -> Option Span
+/-- First function value in `e` that creates containers, unless it is passed straight to a
+    compiler-implemented function (`Task.scope`, `Par.map`) or to one that `accepts` says copes with it. -/
+def TExpr.findMakerValue (tm : TModule) (accepts : String -> Bool) (fnSpan : Span) : Nat -> TExpr -> Option Span
   | 0, _ => some fnSpan
   | fuel' + 1, e =>
-    let go := TExpr.findMakerValue makers fnSpan fuel'
+    let go := TExpr.findMakerValue tm accepts fnSpan fuel'
     match e with
-    | .topRef fnName _ _ sp => if makers.contains fnName then some sp else none
-    | .builtinRef op _ _ sp => if op.createsContainer then some sp else none
-    | .lambda _ body _ sp => if (body.makerSites makers 512).isEmpty then none else some sp
+    | .topRef .. | .builtinRef .. | .lambda .. => (e.makerValue? tm).map Prod.fst
     | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => args.findSome? go
     | .recordLit _ _ fs _ _ => fs.findSome? (fun (_, v) => go v)
     | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ => go t
     | .recordUpdate b _ _ us _ _ => (go b).orElse fun _ => us.findSome? (fun (_, v) => go v)
     | .call callee args _ _ =>
       let goCallee : Option Span := match callee with | .topRef .. | .builtinRef .. => none | _ => go callee
-      let goArg (a : TExpr) : Option Span :=
-        match callee, a with
-        | .builtinRef .., .topRef .. | .builtinRef .., .builtinRef .. => none
-        | .builtinRef .., .lambda _ body _ _ => go body
-        | _, _ => go a
-      goCallee.orElse fun _ => args.findSome? goArg
+      let copes : Bool := match callee with | .builtinRef .. => true | .topRef fnName .. => accepts fnName | _ => false
+      let rec goArg : TExpr -> Option Span
+        | .borrow t _ _ => goArg t
+        | .topRef .. | .builtinRef .. => none
+        | .lambda _ body _ _ => go body
+        | a => go a
+      goCallee.orElse fun _ => args.findSome? (if copes then goArg else go)
     | .binary _ l r _ _ _ => (go l).orElse fun _ => go r
     | .letIn bs body _ _ => (bs.findSome? (fun b => go b.rhs)).orElse fun _ => go body
     | .caseOf s _ _ arms _ _ =>
@@ -1292,47 +1365,49 @@ def TExpr.findMakerValue (makers : List String) (fnSpan : Span) : Nat -> TExpr -
     | .caseGuards gs _ _ => gs.findSome? fun g => (g.cond.bind go).orElse fun _ => go g.body
     | _ => none
 
-def findMakerValue (makers : List String) (tm : TModule) : Option Span :=
-  tm.functions.findSome? (fun f => f.body.findMakerValue makers f.span 512)
+/-- For code outside `core`: the first place in `e` that hands one of the `fragile` functions something
+    not known to give the same result every time, or lets one escape as a value. -/
+def TExpr.unsteadyHandoff (tm : TModule) (fragile : List String) (fnSpan : Span) : Nat -> TExpr -> Option Span
+  | 0, _ => some fnSpan
+  | fuel' + 1, e =>
+    let go := TExpr.unsteadyHandoff tm fragile fnSpan fuel'
+    let rec steady : TExpr -> Bool
+      | .borrow t _ _ => steady t
+      | a =>
+        match a with
+        | .topRef .. | .builtinRef .. | .lambda .. => (a.makerValue? tm).isNone
+        | _ => !tm.mayHoldFunction false 64 [] a.ty
+    match e with
+    | .topRef fnName _ _ sp => if fragile.contains fnName then some sp else none
+    | .call callee args _ sp =>
+      let here : Option Span :=
+        match callee with
+        | .topRef fnName .. => if fragile.contains fnName && !args.all steady then some sp else none
+        | _ => go callee
+      here.orElse fun _ => args.findSome? go
+    | .ctorVal _ _ _ args _ _ | .tupleLit args _ _ | .arrayLit args _ _ _ => args.findSome? go
+    | .recordLit _ _ fs _ _ => fs.findSome? (fun (_, v) => go v)
+    | .fieldAccess t _ _ _ _ _ _ _ | .borrow t _ _ | .copyExpr t _ _ _ | .unary _ t _ _ | .lambda _ t _ _ => go t
+    | .recordUpdate b _ _ us _ _ => (go b).orElse fun _ => us.findSome? (fun (_, v) => go v)
+    | .binary _ l r _ _ _ => (go l).orElse fun _ => go r
+    | .letIn bs body _ _ => (bs.findSome? (fun b => go b.rhs)).orElse fun _ => go body
+    | .caseOf s _ _ arms _ _ =>
+      (go s).orElse fun _ => arms.findSome? fun a =>
+        (a.body.bind go).orElse fun _ => a.guards.findSome? fun g => (g.cond.bind go).orElse fun _ => go g.body
+    | .caseGuards gs _ _ => gs.findSome? fun g => (g.cond.bind go).orElse fun _ => go g.body
+    | _ => none
 
-/-- If `e` is a function value that creates containers: its position and type. -/
-def TExpr.makerValue? (makers : List String) : TExpr -> Option (Span × InferTy)
-  | .borrow t _ _ => t.makerValue? makers
-  | .topRef fnName _ ty sp => if makers.contains fnName then some (sp, ty) else none
-  | .builtinRef op _ ty sp => if op.createsContainer then some (sp, ty) else none
-  | .lambda _ body ty sp => if (body.makerSites makers 512).isEmpty then none else some (sp, ty)
-  | _ => none
+/-- `tm` needs its `containerMakers` filled in. -/
+def TModule.findMakerValue (tm : TModule) (accepts : String -> Bool) : Option Span :=
+  tm.functions.findSome? (fun f => f.body.findMakerValue tm accepts f.span 512)
 
-/-- Can a value of type `t` hold a function, directly or inside a record, constructor, or container?
-    `visited` lists types being expanded. Unknown types count as holding one. -/
-def TModule.mayHoldFunction (tm : TModule) (fuel : Nat) (visited : List String) (t : InferTy) : Bool :=
-  match fuel with
-  | 0 => true
-  | fuel' + 1 =>
-    let go := tm.mayHoldFunction fuel' visited
-    match applySubst tm.subst t with
-    | .fn _ _ _ => true
-    -- Inside a type definition, a variable stands for an argument, which is checked where it is given.
-    | .tVar _ => visited.isEmpty
-    | .array e | .slice _ e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e | .borrow _ e
-    | .sender e | .receiver e | .reply e | .awaiter e => go e
-    | .secondaryMap k v | .compactSecondaryMap k v | .reqSender k v | .reqReceiver k v => go k || go v
-    | .tuple es => es.any go
-    | .con name _ args =>
-      args.any go ||
-        (!visited.contains name &&
-          let fields? : Option (List InferTy) :=
-            match tm.adts.find? (fun a => a.name == name) with
-            | some a => some (a.ctors.flatMap (·.fieldTys))
-            | none => (tm.records.find? (fun r => r.name == name)).map (fun r => r.fields.map Prod.snd)
-          match fields? with
-          | some tys => tys.any (tm.mayHoldFunction fuel' (name :: visited))
-          | none => true)
-    | _ => false
+/-- The result of the call labelled `label`: nothing is known of it. -/
+def unknownResult (label : String) (ty : HolTy) : HolTerm :=
+  .app (.const s!"$unknown{label}" (.arrow identityTy ty)) (.var identityParam identityTy)
 
-/-- The result of a call that was handed a container-creating function at `sp`: nothing is known of it. -/
-def unknownResult (sp : Span) (ty : HolTy) : HolTerm :=
-  .app (.const s!"$unknown{sp.startPos.line}_{sp.startPos.col}" (.arrow identityTy ty)) (.var identityParam identityTy)
+/-- Stands for a function that has no HOL counterpart. Under `unknownCallbacks` every use of a function
+    held in a variable gives an unknown result, so nothing can be concluded from this constant. -/
+def unknownFunction (sp : Span) (ty : HolTy) : HolTerm := .const s!"$function{sp.refLabel}" ty
 
 def makerValueMessage : String :=
   "a function that creates a new container can only be verified when it is passed straight to a call, because each use of it makes a different container"
@@ -1341,7 +1416,7 @@ def makerResultMessage : String :=
   "the result of this call can hold a function, and the call is given one that creates a new container, so using the result could create a different container each time; `xylem verify` cannot follow that (create the container first and pass it in)"
 
 def strictMakerValueMessage : String :=
-  "`no_traps_in_core` cannot cover library or `core` code that is given a function creating a new container, because each use of it makes a different container (create the containers first, or write the loop out)"
+  "`no_traps_in_core` does not allow handing over a function that can return something different on each call (it creates a container, or looks outside the program) when the receiving code was only proved free of traps for functions that always return the same result (do that work first and pass the result in)"
 
 /-- Translate a `TExpr` into a pure functional, lifetime-erased `HolTerm` (fail-closed!).
     `used` tracks all active outer binder names so every newly introduced inner binder
@@ -1389,22 +1464,23 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
       | none => do
         let hty <- inferTyToHol 64 tm.subst ty
         .ok (.var name hty)
-    | .topRef fnName _ ty _ => do
-      if tm.containerMakers.contains fnName then .error s!"HOL export: {makerValueMessage}"
+    | .topRef fnName _ ty refSp => do
       let hty <- inferTyToHol 64 tm.subst ty
-      .ok (.const (findFnDisplay tm fnName) hty)
+      if !tm.containerMakers.contains fnName then .ok (.const (findFnDisplay tm fnName) hty)
+      else if tm.unknownCallbacks then .ok (unknownFunction refSp hty)
+      else .error s!"HOL export: {makerValueMessage}"
     | .foreignRef fnName _ _ _ =>
       .error s!"HOL export: foreign function `{stripCanonPrefix fnName}` cannot appear in HOL export"
     | .builtinRef (.intConst .i64 false) _ _ _ => .ok (.intLit i64Min)
     | .builtinRef (.intConst .i64 true) _ _ _ => .ok (.intLit i64Max)
-    | .builtinRef op _ ty _ => do
+    | .builtinRef op _ ty opSp => do
       if op.requiresShellLayer then
         .error s!"HOL export: shell IO builtin `{repr op}` cannot appear in HOL export"
-      else if op.createsContainer then
+      else if op.createsContainer && !tm.unknownCallbacks then
         .error s!"HOL export: {makerValueMessage}"
       else do
         let hty <- inferTyToHol 64 tm.subst ty
-        .ok (.const op.holName hty)
+        .ok (if op.createsContainer then unknownFunction opSp hty else .const op.holName hty)
     | .derivedCompareRef tname _ ty _ => do
       let hty <- inferTyToHol 64 tm.subst ty
       .ok (.const s!"{stripCanonPrefix tname}.compare" hty)
@@ -1463,8 +1539,10 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
           let vH <- texprToHol fuel' tm env used ve
           let usedAvoid := used ++ freeVarNames 1024 acc ++ freeVarNames 1024 vH
           applyRecordUpdateStepsHol tm acc rty steps vH usedAvoid) bH
-    | .lambda params body ty _ => do
-      if !(body.makerSites tm.containerMakers 256).isEmpty then .error s!"HOL export: {makerValueMessage}"
+    | .lambda params body ty lamSp => do
+      if !(body.makerSites tm 512).isEmpty then
+        if tm.unknownCallbacks then return unknownFunction lamSp (<- inferTyToHol 64 tm.subst ty)
+        .error s!"HOL export: {makerValueMessage}"
       -- Capture-avoiding parameter translation via foldlM + wrapper list (structural recursion on fuel).
       let lamTy <- inferTyToHol 64 tm.subst ty
       let bodyTy :=
@@ -1632,11 +1710,11 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
           let pfx := match other with
             | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
           .ok (.app (.app (.const s!"{pfx}.ge" (.arrow hty (.arrow hty .bool))) lH) rH)
-    | .call callee args retTy _ => do
+    | .call callee args retTy callSp => do
       let hCallTy <- inferTyToHol 64 tm.subst retTy
-      if let some (sp, _) := args.findSome? (·.makerValue? tm.containerMakers) then
-        if tm.mayHoldFunction 64 [] retTy then .error s!"HOL export: {makerResultMessage}"
-        return unknownResult sp hCallTy
+      if let some label := tm.unknownCall? callee args callSp then
+        if !tm.unknownCallbacks && tm.mayHoldFunction true 64 [] retTy then .error s!"HOL export: {makerResultMessage}"
+        return unknownResult label hCallTy
       let argHs <- args.mapM (texprToHol fuel' tm env used)
       match callee with
       | .builtinRef op _ opTy opSp =>
@@ -1877,6 +1955,7 @@ structure HolExportOpts where
   upstreamPreconds : List (String × FnPrecond) := [] -- keyed by canonical `Mod$fn`
   upstreamVerifiedFns : List String := []            -- canonical `Mod$fn` names from verified upstream modules
   upstreamMakers : List String := []                 -- canonical `Mod$fn` names of imported container makers
+  unknownCallbacks : Bool := false                   -- see `TModule.unknownCallbacks`
   deriving Repr
 
 /-- Collect VCs across a `TExpr` under `HolExportOpts`:
@@ -2091,12 +2170,18 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
         .ok (lVCs ++ rVCs ++ here)
     | .call callee args _ sp => do
       let argVCs <- walkList args
-      let makerArg? := args.findSome? (·.makerValue? tm.containerMakers)
-      -- Stands in for a container-creating function; no condition may mention it (checked below).
+      -- A function that creates containers has no HOL term, so no condition may depend on it.
       let argHs <- args.mapM fun a =>
-        match a.makerValue? tm.containerMakers with
-        | some (_, ty) => do .ok (.const "$makerValue" (<- inferTyToHol 64 tm.subst ty))
+        match a.makerValue? tm with
+        | some (sp, ty) => do .ok (unknownFunction sp (<- inferTyToHol 64 tm.subst ty))
         | none => toH a
+      let conditionFor (pc : FnPrecond) : Except String HolTerm := do
+        let used <- freeVarNamesChecked 1024 pc.prop
+        let opaqueArg (a : TExpr) : Bool :=
+          (a.makerValue? tm).isSome || (tm.unknownCallbacks && tm.mayHoldFunction false 64 [] a.ty)
+        if (pc.params.zip args).any (fun ((n, _), a) => used.contains n && opaqueArg a) then
+          .error s!"HOL VC generation: the condition on `{pc.fnName}` depends on a function that can return something different on each call"
+        pc.instantiate argHs
       let callVCs <-
         match callee with
         | .builtinRef op _ _ _ =>
@@ -2220,11 +2305,10 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
           | none =>
             match opts.upstreamPreconds.find? (fun (cn, _) => cn == fnName) with
             | some (_, pc) =>
-              if makerArg?.isSome then .error s!"HOL VC generation: {makerValueMessage}, and `{pc.fnName}` has a `requires` condition"
-              else if pc.params.length != argHs.length then
+              if pc.params.length != argHs.length then
                 .error s!"HOL VC generation: `requires {pc.fnName}` arity mismatch at call site"
               else do
-                let instPre <- pc.instantiate argHs
+                let instPre <- conditionFor pc
                 .ok [mk s!"precondition_{pc.fnName}" sp instPre]
             | none =>
               if opts.upstreamVerifiedFns.contains fnName then .ok []
@@ -2239,11 +2323,10 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
                 match preconds.find? (fun p => p.fnName == disp) with
                 | none => .ok []
                 | some pc =>
-                  if makerArg?.isSome then .error s!"HOL VC generation: {makerValueMessage}, and `{disp}` has a `requires` condition"
-                  else if pc.params.length != argHs.length then
+                  if pc.params.length != argHs.length then
                     .error s!"HOL VC generation: `requires {disp}` arity mismatch at call site"
                   else do
-                    let instPre <- pc.instantiate argHs
+                    let instPre <- conditionFor pc
                     .ok [mk s!"precondition_{disp}" sp instPre]
               let decVCs <-
                 if !opts.emitDecreasesVcs then .ok []
@@ -2495,12 +2578,10 @@ def addIdentityParam (tm : TModule) (f : TFn) (params : List (String × HolTy)) 
 
 /-- Creations are told apart by source position, so two of them must not share one. -/
 def checkMakerSites (tm : TModule) (f : TFn) : Except String Unit :=
-  let sites := f.body.makerSites tm.containerMakers 512
-  let positions := sites.map fun sp => s!"{sp.startPos.line}:{sp.startPos.col}"
-  if hasDupStrings positions then
+  if hasDupStrings (f.body.makerSites tm 512) then
     .error s!"HOL export: internal invariant failure — two container creations in `{f.displayName}` share a source position"
-  else if f.decreases.any (fun d => !(d.makerSites tm.containerMakers 512).isEmpty) then
-    .error s!"HOL export: the `decreases` measure of `{f.displayName}` cannot create a container"
+  else if f.decreases.any (fun d => !(d.makerSites tm 512).isEmpty) then
+    .error s!"HOL export: the `decreases` measure of `{f.displayName}` cannot create a container or call a function it is given"
   else .ok ()
 
 /-- Translate a top-level function's parameters & body into a closed `HolFnDef`
@@ -2684,7 +2765,7 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
     verification & opt-in `[verify] no_traps_in_core`). -/
 def exportModuleToHolWithOpts (tm : TModule) (preconds : List FnPrecond := [])
     (opts : HolExportOpts := {}) : Except String HolModuleExport :=
-  exportMarkedModule (tm.withContainerMakers opts.upstreamMakers) preconds opts
+  exportMarkedModule ({ tm with unknownCallbacks := opts.unknownCallbacks }.withContainerMakers opts.upstreamMakers) preconds opts
 
 /-- Export a typechecked `TModule` to `HolModuleExport` (`HolTheory` + automatic `ProofObligation`s).
     **Fail-closed:** returns `.error` if any construct cannot be soundly translated or verified.

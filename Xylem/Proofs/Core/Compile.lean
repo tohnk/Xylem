@@ -130,6 +130,20 @@ theorem verifyProjectModules_verifies_every_module (sources : List (String × St
       unfold verifyModuleBody at hV
       simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hV
       repeat (any_goals first | rfl | cases hV | split at hV)
+    have hStepName : ∀ (judged : List String) (ifaces : List VerifiedInterface) (tm : TModule)
+        (rep : VerifiedModuleReport) (iface : VerifiedInterface),
+        verifyProjectModule proofs noTrapsInCore explicitFiles judged ifaces tm = .ok (rep, iface) ->
+        rep.moduleName = tm.name := by
+      intro judged ifaces tm rep iface hV
+      unfold verifyProjectModule at hV
+      simp only [bind, Except.bind, pure, Except.pure] at hV
+      split at hV
+      · cases hV
+      · rename_i res hBody
+        rcases res with ⟨rep', iface'⟩
+        simp only [Except.ok.injEq, Prod.mk.injEq] at hV
+        rw [← hV.1]
+        exact hModName tm _ _ _ _ _ _ rep' iface' hBody
     have hNames := foldlM_verify_names _
       (by
         intro ⟨accReps, accIfaces⟩ tm reps' ifaces' hSt
@@ -140,7 +154,7 @@ theorem verifyProjectModules_verifies_every_module (sources : List (String × St
           simp only [Except.ok.injEq] at hSt
           rcases Prod.mk.inj hSt with ⟨h1, _⟩
           subst h1
-          simp [hModName tm _ _ _ _ _ _ rep iface hV])
+          simp [hStepName _ _ tm rep iface hV])
       tms ([], []) (finReps, finIfaces) hFold
     simp at hNames
     refine ⟨hNames, ?_⟩

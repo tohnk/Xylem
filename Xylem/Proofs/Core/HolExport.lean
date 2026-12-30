@@ -310,7 +310,7 @@ private theorem exportMarkedModule_obligations_closed (tm : TModule) (preconds :
 theorem exportModuleToHol_obligations_closed (tm : TModule) (preconds : List FnPrecond)
     (exp : HolModuleExport) (hOk : exportModuleToHol tm preconds = .ok exp) :
     ∀ vc ∈ exp.obligations, freeVarNamesChecked 1024 vc.goal = .ok [] :=
-  exportMarkedModule_obligations_closed (tm.withContainerMakers []) preconds exp hOk
+  exportMarkedModule_obligations_closed _ preconds exp hOk
 
 private theorem exportMarkedModule_non_core_no_obligations (tm : TModule) (preconds : List FnPrecond)
     (exp : HolModuleExport) (hLayer : tm.layer ≠ .core)
@@ -344,8 +344,11 @@ private theorem exportMarkedModule_non_core_no_obligations (tm : TModule) (preco
 theorem exportModuleToHol_non_core_no_obligations (tm : TModule) (preconds : List FnPrecond)
     (exp : HolModuleExport) (hLayer : tm.layer ≠ .core)
     (hOk : exportModuleToHol tm preconds = .ok exp) :
-    exp.obligations = [] :=
-  exportMarkedModule_non_core_no_obligations (tm.withContainerMakers []) preconds exp hLayer hOk
+    exp.obligations = [] := by
+  unfold exportModuleToHol exportModuleToHolWithOpts at hOk
+  refine exportMarkedModule_non_core_no_obligations _ preconds exp ?_ hOk
+  unfold TModule.withContainerMakers
+  exact hLayer
 
 /-- Fail-closed `requires` boundary walk: at fuel 0, `findRequiresBoundaryViolationExpr`
     returns a boundary violation rather than failing open (`none`). -/

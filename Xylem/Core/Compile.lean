@@ -211,14 +211,55 @@ def verifyModulesWithProof (sources : List (String × String)) (proofFile : Stri
   | .ok rep => .ok rep
   | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
 
+/-- A library module, as opposed to one of the files being verified. -/
+def isLibraryModule (explicitFiles : List String) (tm : TModule) : Bool :=
+  tm.name.startsWith "Std." && !explicitFiles.contains tm.file
+
+/-- Library modules that the project's own `core` modules reach, directly or through other library
+    modules. `no_traps_in_core` judges the functions of these. `tms` lists dependencies first. -/
+def libraryModulesToJudge (explicitFiles : List String) (tms : List TModule) : List String :=
+  tms.reverse.foldl (fun reached tm =>
+    if tm.layer == .core && (!isLibraryModule explicitFiles tm || reached.contains tm.name) then
+      reached ++ ((tms.filter fun dep =>
+        dep.layer == .core && dep.name != tm.name && isLibraryModule explicitFiles dep && !reached.contains dep.name &&
+          tm.functions.any (fun f => (f.firstMention? (dep.functions.map (·.name))).isSome)).map (·.name))
+    else reached) []
+
+/-- The proof file for `tm`: the one next to its source, or one whose header names it. -/
+def proofFor? (proofs : List (String × String × String)) (tm : TModule) : Option String × Option String :=
+  let found? : Option (String × String) :=
+    match proofs.find? (fun (xyFp, _, _) => xyFp == tm.file) with
+    | some (_, pf, psrc) => some (pf, psrc)
+    | none =>
+      proofs.findSome? fun (_, pf, psrc) =>
+        match extractProofHeaderName psrc with
+        | some hdr => if hdr == tm.name then some (pf, psrc) else none
+        | none => none
+  (found?.map Prod.fst, found?.map Prod.snd)
+
+/-- Verify one module of a project. Its own `core` modules must prove every trap check under
+    `noTrapsInCore`; a library module only gets its functions judged, if `judged` lists it. -/
+def verifyProjectModule (proofs : List (String × String × String)) (noTrapsInCore : Bool)
+    (explicitFiles judged : List String) (ifaces : List VerifiedInterface) (tm : TModule) :
+    Except VerifyError (VerifiedModuleReport × VerifiedInterface) := do
+  let (pf?, psrc?) := proofFor? proofs tm
+  let isLibrary := isLibraryModule explicitFiles tm
+  let mustProve := noTrapsInCore && !isLibrary
+  let (rep, iface) <- verifyModuleWithInterface tm pf? psrc? mustProve ifaces mustProve mustProve
+  let trapStatus? :=
+    if noTrapsInCore && tm.layer == .core && (!isLibrary || judged.contains tm.name) then
+      some (analyzeTrapSafety tm pf? psrc? ifaces (verified := !isLibrary))
+    else none
+  return (rep, { iface with trapStatus? := trapStatus? })
+
 /-- Bottom-up multi-module project verification across the full topological DAG (Stage 8, SPEC.md Section 7):
     - `proofs` maps each `.xy` source file path (or module name via header) to `(proofFilePath, proofSrc)`.
     - Verifies every module in topological order, threading `VerifiedInterface`s bottom-up.
     - Respects `noTrapsInCore` (`false`: zero auto trap VCs; `true`: exhaustive `core` trap VCs with
       automatic LCF kernel proving of routine obligations, failing on unproven trap sites).
     - Enforces strict `requires` boundaries on unverified `format`/`shell` callers.
-    - Auto-resolved `Std.*` stdlib modules without a `.hol` file export their verified interfaces
-      without blocking user projects' `no_traps_in_core = true` builds. -/
+    - Under `noTrapsInCore`, a project `core` module may only call library functions that are proven not
+      to trap (`libraryModulesToJudge`, `analyzeTrapSafety`). The rest of the library does not block it. -/
 def verifyProjectModules (sources : List (String × String))
     (proofs : List (String × String × String)) -- `(xyFilePath, proofFilePath, proofSrc)`
     (noTrapsInCore : Bool := false)
@@ -229,26 +270,12 @@ def verifyProjectModules (sources : List (String × String))
     | .ok tms => .ok tms
     | .error e =>
       .error s!"{e.file}:{e.span.startPos.line}:{e.span.startPos.col}: error: {e.message}"
+  let judged := if noTrapsInCore then libraryModulesToJudge explicitFiles orderedTMods else []
   let (reports, _) <-
     orderedTMods.foldlM
-      (fun (acc : List VerifiedModuleReport × List VerifiedInterface) tm => do
+      (fun (acc : List VerifiedModuleReport × List VerifiedInterface) tm =>
         let (reps, ifaces) := acc
-        let matchedProof? :=
-          match proofs.find? (fun (xyFp, _, _) => xyFp == tm.file) with
-          | some (_, pf, psrc) => some (pf, psrc)
-          | none =>
-            proofs.findSome? fun (_, pf, psrc) =>
-              match extractProofHeaderName psrc with
-              | some hdr => if hdr == tm.name then some (pf, psrc) else none
-              | none => none
-        let isAutoStd :=
-          tm.name.startsWith "Std." && matchedProof?.isNone && !explicitFiles.contains tm.file
-        let modNoTraps := if isAutoStd then false else noTrapsInCore
-        let (pf?, psrc?) :=
-          match matchedProof? with
-          | some (pf, ps) => (some pf, some ps)
-          | none => (none, none)
-        match verifyModuleWithInterface tm pf? psrc? modNoTraps ifaces noTrapsInCore modNoTraps with
+        match verifyProjectModule proofs noTrapsInCore explicitFiles judged ifaces tm with
         | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
         | .ok (rep, iface) => .ok (reps ++ [rep], ifaces ++ [iface]))
       ([], [])
@@ -266,31 +293,19 @@ def collectProjectHammerTargets (sources : List (String × String))
     | .ok tms => .ok tms
     | .error e =>
       .error s!"{e.file}:{e.span.startPos.line}:{e.span.startPos.col}: error: {e.message}"
+  let judged := if noTrapsInCore then libraryModulesToJudge explicitFiles orderedTMods else []
   let (targets, _) <-
     orderedTMods.foldlM
       (fun (acc : List HammerTarget × List VerifiedInterface) tm => do
         let (accT, ifaces) := acc
-        let matchedProof? :=
-          match proofs.find? (fun (xyFp, _, _) => xyFp == tm.file) with
-          | some (_, pf, psrc) => some (pf, psrc)
-          | none =>
-            proofs.findSome? fun (_, pf, psrc) =>
-              match extractProofHeaderName psrc with
-              | some hdr => if hdr == tm.name then some (pf, psrc) else none
-              | none => none
-        let isAutoStd :=
-          tm.name.startsWith "Std." && matchedProof?.isNone && !explicitFiles.contains tm.file
-        let modNoTraps := if isAutoStd then false else noTrapsInCore
-        let (pf?, psrc?) :=
-          match matchedProof? with
-          | some (pf, ps) => (some pf, some ps)
-          | none => (none, none)
+        let (pf?, psrc?) := proofFor? proofs tm
+        let mustProve := noTrapsInCore && !isLibraryModule explicitFiles tm
         let modTargets <-
-          match collectHammerTargets tm pf? psrc? modNoTraps ifaces with
+          match collectHammerTargets tm pf? psrc? mustProve ifaces with
           | .ok ts => .ok ts
           | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
         let nextIfaces :=
-          match verifyModuleWithInterface tm pf? psrc? modNoTraps ifaces noTrapsInCore modNoTraps with
+          match verifyProjectModule proofs noTrapsInCore explicitFiles judged ifaces tm with
           | .ok (_, iface) => ifaces ++ [iface]
           | .error _ => ifaces
         .ok (accT ++ modTargets, nextIfaces))

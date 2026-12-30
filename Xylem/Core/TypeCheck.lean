@@ -564,6 +564,9 @@ structure TModule where
   /-- Canonical names of functions that create containers, including imported ones. Filled in by
       `TModule.withContainerMakers` for HOL export; empty before that. -/
   containerMakers : List String := []
+  /-- HOL export assumes nothing about functions this module is handed, not even that two equal calls
+      agree. Set for the second trap check in `analyzeTrapSafety`. -/
+  unknownCallbacks : Bool := false
   deriving Repr
 
 /-- Exported public interface of a typechecked module for downstream importers. -/
@@ -3965,7 +3968,8 @@ private def rewriteSccTopRefs (fuel : Nat) (sccMap : List (String × List InferT
 private abbrev LinSlot := String × Nat × Bool × Bool -- `(name, scopeId, isLinear, isMoved)`
 private abbrev LinEnv := List LinSlot
 
-private def texprTyLocal : TExpr -> InferTy
+/-- The type the checker gave `e`. -/
+def TExpr.ty : TExpr -> InferTy
   | .intLit _ _ => .int
   | .int32Lit _ _ => .int32
   | .uint32Lit _ _ => .uint32
@@ -4063,7 +4067,7 @@ private def checkLinExpr (fuel : Nat) (tenv : TypeEnv) (linVars : List Nat) (s :
     | .borrow target _ _ =>
       if isTPlaceExprLocal target then some env
       else
-        if classifyOwnership tenv linVars s (texprTyLocal target) == .linear then none
+        if classifyOwnership tenv linVars s (TExpr.ty target) == .linear then none
         else checkLinExpr fuel' tenv linVars s scopeId env target
     | .copyExpr target srcIsBorrow ty _ =>
       if classifyOwnership tenv linVars s ty == .linear then none
@@ -4103,10 +4107,10 @@ private def checkLinExpr (fuel : Nat) (tenv : TypeEnv) (linVars : List Nat) (s :
     | .binary .eq lhs rhs _ _ _ | .binary .neq lhs rhs _ _ _ => do
       let env1 <-
         if isTPlaceExprLocal lhs then some env
-        else if classifyOwnership tenv linVars s (texprTyLocal lhs) == .linear then none
+        else if classifyOwnership tenv linVars s (TExpr.ty lhs) == .linear then none
         else checkLinExpr fuel' tenv linVars s scopeId env lhs
       if isTPlaceExprLocal rhs then some env1
-      else if classifyOwnership tenv linVars s (texprTyLocal rhs) == .linear then none
+      else if classifyOwnership tenv linVars s (TExpr.ty rhs) == .linear then none
       else checkLinExpr fuel' tenv linVars s scopeId env1 rhs
     | .binary _ lhs rhs _ _ _ => do
       let env1 <- checkLinExpr fuel' tenv linVars s scopeId env lhs

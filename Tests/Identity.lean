@@ -233,16 +233,17 @@ f v =
     True -> 1
     False -> 10 / 0
 "#)])
-  , ("`core` code given a container-creating function", "`no_traps_in_core` cannot cover", [("V.xy", r#"core module V exposing (f)
+  , ("`core` code given a container-creating function", "always return the same result", [("V.xy", r#"core module V exposing (f)
 
 import Std.SlotMap exposing (SlotId)
 
 f : (Int -> SlotId Int) -> Int
 f g =
   let a = g 1
-  in case a == a of
+      b = g 1
+  in case a == b of
     True -> 1
-    False -> 2
+    False -> 10 / 0
 "#), ("Main.xy", r#"shell module Main exposing (main)
 
 import V

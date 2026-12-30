@@ -14,6 +14,7 @@ import Tests.Ownership
 import Tests.SlotMap
 import Tests.Identity
 import Tests.Generics
+import Tests.Strict
 
 open Xylem.Core
 open Xylem.Pure
@@ -11253,6 +11254,46 @@ def testGenericProofSuite (_ : Toolchain) : IO Unit := do
   expect "a definition cannot be used at a type that does not fit"
     (match unfoldDefAt thy "same" (.arrow .int (.arrow .bool .bool)) [.intLit 1, .boolLit true] with | .error _ => true | .ok _ => false)
 
+/-- `no_traps_in_core` judges library functions one by one instead of skipping them. -/
+def testStrictLibrarySuite (_ : Toolchain) : IO Unit := do
+  let check (what : String) (res : Except String (List VerifiedModuleReport)) (needle : String) : IO Unit :=
+    match res with
+    | .ok _ => if needle.isEmpty then pure () else throw <| IO.userError s!"FAIL [strict: {what}]: verified"
+    | .error e =>
+      if needle.isEmpty then throw <| IO.userError s!"FAIL [strict: {what}]: {e}"
+      else expect s!"strict: {what}, got: {e}" (containsSubstr e needle)
+  let library := ("Std/Demo.xy", Xylem.Tests.strictLibrary)
+  let libraryProof := ("Std/Demo.xy", "Std/Demo.hol", Xylem.Tests.strictLibraryProof)
+  for (what, proved, body, needle) in Xylem.Tests.strictCalls do
+    let files := [library, ("V.xy", "core module V exposing (g)\n\nimport Std.Demo as Demo\n\n" ++ body)]
+    let proofs := if proved then [libraryProof] else []
+    check what (verifyProjectModules files proofs true ["V.xy"]) needle
+    check s!"{what}, without no_traps_in_core" (verifyProjectModules files proofs false ["V.xy"]) ""
+    -- `shell` code may call any library function; its traps stay checked at run time.
+    let asShell := [library, ("Main.xy", "shell module Main exposing (main)\n\nimport Std.Demo as Demo\n\nmain : Console -> Console\n" ++
+      "main c = Console.print c &(String.fromInt (Demo.negate 3 + Demo.viaNegate 4 + Demo.total &[1]))\n")]
+    check s!"{what}, shell caller" (verifyProjectModules asShell proofs true ["Main.xy"]) ""
+  -- `traps_unless` binds strict `core` callers only; `requires` also keeps `shell` code out.
+  let kinds (called : String) (strict : Bool) := verifyProjectModules (Xylem.Tests.strictConditionKinds called)
+    [("V.xy", "V.hol", Xylem.Tests.strictConditionKindsProof)] strict ["V.xy", "Main.xy"]
+  check "shell calls a `traps_unless` function" (kinds "soft" true) ""
+  check "shell calls a `requires` function" (kinds "hard" true) "cannot call `requires`-guarded"
+  check "shell calls a `requires` function, not strict" (kinds "hard" false) "cannot call `requires`-guarded"
+
+  -- Functions handed over from outside.
+  let maker := "\\v -> V.mk v"
+  let steady := "\\_v -> k"
+  let strict (files : List (String × String)) := do
+    return verifyProjectModules (<- withStdSources files) [] true (files.map Prod.fst)
+  for (name, defs) in Xylem.Tests.fragileFunctions do
+    check s!"{name}, given one that creates containers" (<- strict (Xylem.Tests.handoverFiles name defs maker)) "always return the same result"
+    check s!"{name}, given one that does not" (<- strict (Xylem.Tests.handoverFiles name defs steady)) ""
+  for (name, defs) in Xylem.Tests.sturdyFunctions do
+    check s!"{name}, given one that creates containers" (<- strict (Xylem.Tests.handoverFiles name defs maker)) ""
+  for (what, main, fine) in Xylem.Tests.steadyCallers do
+    check s!"handing over {what}" (<- strict [("V.xy", Xylem.Tests.steadyModule), ("Main.xy", main)])
+      (if fine then "" else "always return the same result")
+
 /-- Every suite by name. `xylem_test` runs them all; `xylem_test <name>...` runs only those, so
     independent suites can be run as parallel processes (each suite owns its `out/` paths). -/
 def suites : List (String × (Toolchain -> IO Unit)) :=
@@ -11277,6 +11318,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("slotmap", testSlotMapLoopsSuite)
   , ("identity", testContainerIdentitySuite)
   , ("generics", testGenericProofSuite)
+  , ("strict", testStrictLibrarySuite)
   ]
 
 def main (args : List String) : IO UInt32 := do

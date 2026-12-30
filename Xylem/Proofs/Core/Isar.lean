@@ -34,7 +34,7 @@ private theorem verifyModuleBody_enforces_requires_boundary
     (upstreamIfaces : List VerifiedInterface) (checkExplicitDecreases autoDischarge : Bool)
     (v : String × Span)
     (hLayer : tm.layer = .format ∨ tm.layer = .shell)
-    (hViol : findRequiresBoundaryViolation tm (upstreamIfaces.flatMap (·.preconds)) = some v) :
+    (hViol : findRequiresBoundaryViolation tm (activePreconds false upstreamIfaces) = some v) :
     ∃ err,
       verifyModuleBody tm proofFile? proofSrc? noTrapsInCore upstreamIfaces
         checkExplicitDecreases autoDischarge = .error err := by
@@ -52,14 +52,14 @@ theorem verifyModuleWithInterface_enforces_requires_boundary
     (upstreamIfaces : List VerifiedInterface) (checkExplicitDecreases autoDischarge : Bool)
     (v : String × Span)
     (hLayer : tm.layer = .format ∨ tm.layer = .shell)
-    (hViol : findRequiresBoundaryViolation tm (upstreamIfaces.flatMap (·.preconds)) = some v) :
+    (hViol : findRequiresBoundaryViolation tm (activePreconds false upstreamIfaces) = some v) :
     ∃ err,
       verifyModuleWithInterface tm proofFile? proofSrc? noTrapsInCore upstreamIfaces
         checkExplicitDecreases autoDischarge = .error err := by
   unfold verifyModuleWithInterface
-  cases checkStrictMakerValues tm noTrapsInCore upstreamIfaces with
-  | error e => exact ⟨e, rfl⟩
-  | ok _ => exact verifyModuleBody_enforces_requires_boundary _ _ _ _ _ _ _ v hLayer hViol
+  split
+  · exact ⟨_, rfl⟩
+  · exact verifyModuleBody_enforces_requires_boundary _ _ _ _ _ _ _ v hLayer hViol
 
 private theorem verifyModuleBody_rejects_shell_ffi_proof
     (tm : TModule) (pf : String) (proofSrc? : Option String) (noTrapsInCore : Bool)
@@ -71,7 +71,7 @@ private theorem verifyModuleBody_rejects_shell_ffi_proof
   unfold verifyModuleBody
   rcases hLayer with hShell | hFfi
   · simp only [hShell]
-    cases hViol : findRequiresBoundaryViolation tm (upstreamIfaces.flatMap (·.preconds)) with
+    cases hViol : findRequiresBoundaryViolation tm (activePreconds false upstreamIfaces) with
     | some _ => exact ⟨_, rfl⟩
     | none => exact ⟨_, rfl⟩
   · simp only [hFfi]
@@ -87,9 +87,9 @@ theorem verifyModuleWithInterface_rejects_shell_ffi_proof
       verifyModuleWithInterface tm (some pf) proofSrc? noTrapsInCore upstreamIfaces
         checkExplicitDecreases autoDischarge = .error err := by
   unfold verifyModuleWithInterface
-  cases checkStrictMakerValues tm noTrapsInCore upstreamIfaces with
-  | error e => exact ⟨e, rfl⟩
-  | ok _ => exact verifyModuleBody_rejects_shell_ffi_proof _ _ _ _ _ _ _ hLayer
+  split
+  · exact ⟨_, rfl⟩
+  · exact verifyModuleBody_rejects_shell_ffi_proof _ _ _ _ _ _ _ hLayer
 
 /-! ### 2. Fixed-Point Taint-Closure Soundness (`closeTaintLoop` & `stripTaintedTheory`) -/
 
@@ -634,7 +634,7 @@ theorem runIsarDecls_theorems_closed (tm : TModule) (proofFile : String) (thy : 
     (fun _ h => by cases h) ?_ hOk
   intro ⟨dv, dt, ut⟩ d ⟨dv', dt', ut'⟩ _ hAcc hStep
   cases d with
-  | requiresDecl _ _ _ _ =>
+  | requiresDecl _ _ _ _ _ =>
     injection hStep with hP
     have h2 := (Prod.mk.inj (Prod.mk.inj hP).2).1; subst h2; exact hAcc
   | obligationDecl vcName pr ln =>
@@ -907,9 +907,9 @@ theorem verifyModuleWithInterface_theoremsProved_closed
       checkExplicitDecreases autoDischarge = .ok (rep, iface)) :
     ∀ item ∈ rep.theoremsProved, item.2.hyps = [] := by
   unfold verifyModuleWithInterface at hOk
-  cases hStrict : checkStrictMakerValues tm noTrapsInCore upstreamIfaces with
-  | error e => simp [hStrict] at hOk
-  | ok _ => exact verifyModuleBody_theoremsProved_closed _ _ _ _ _ _ _ rep iface (by simpa [hStrict] using hOk)
+  split at hOk
+  · cases hOk
+  · exact verifyModuleBody_theoremsProved_closed _ _ _ _ _ _ _ rep iface hOk
 
 private theorem verifyModuleBody_core_rejects_undischarged_vc
     (tm : TModule) (proofFile? : Option String) (noTrapsInCore : Bool)
@@ -919,7 +919,7 @@ private theorem verifyModuleBody_core_rejects_undischarged_vc
     (hExp : exportModuleToHolWithOpts tm []
       { emitTrapVcs := noTrapsInCore
       , emitDecreasesVcs := noTrapsInCore
-      , upstreamPreconds := upstreamIfaces.flatMap (·.preconds)
+      , upstreamPreconds := activePreconds noTrapsInCore upstreamIfaces
       , upstreamVerifiedFns := upstreamIfaces.flatMap (·.exportedFns)
       , upstreamMakers := upstreamIfaces.flatMap (·.containerMakers) } = .ok exp)
     (hNonEmpty : exp.obligations ≠ []) :
@@ -939,7 +939,7 @@ private theorem verifyModuleBody_core_rejects_undischarged_vc
   simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw,
     hCF, hCS, hCI, hCC, Option.isSome_none, Option.isNone_none,
     Bool.false_and, Bool.or_false, Bool.false_eq_true, ↓reduceIte,
-    hExp, hValNil, hRunNil, hAutoF]
+    List.filter_nil, hExp, hValNil, hRunNil, hAutoF]
   cases hObs : exp.obligations with
   | nil => exact absurd hObs hNonEmpty
   | cons vc rest =>
@@ -957,7 +957,7 @@ theorem verifyModuleWithInterface_core_rejects_undischarged_vc
     (hExp : exportModuleToHolWithOpts tm []
       { emitTrapVcs := noTrapsInCore
       , emitDecreasesVcs := noTrapsInCore
-      , upstreamPreconds := upstreamIfaces.flatMap (·.preconds)
+      , upstreamPreconds := activePreconds noTrapsInCore upstreamIfaces
       , upstreamVerifiedFns := upstreamIfaces.flatMap (·.exportedFns)
       , upstreamMakers := upstreamIfaces.flatMap (·.containerMakers) } = .ok exp)
     (hNonEmpty : exp.obligations ≠ []) :
@@ -965,8 +965,27 @@ theorem verifyModuleWithInterface_core_rejects_undischarged_vc
       verifyModuleWithInterface tm proofFile? none noTrapsInCore upstreamIfaces
         checkExplicitDecreases false = .error err := by
   unfold verifyModuleWithInterface
-  cases checkStrictMakerValues tm noTrapsInCore upstreamIfaces with
-  | error e => exact ⟨e, rfl⟩
-  | ok _ => exact verifyModuleBody_core_rejects_undischarged_vc _ _ _ _ _ exp hCore hExp hNonEmpty
+  split
+  · exact ⟨_, rfl⟩
+  · exact verifyModuleBody_core_rejects_undischarged_vc _ _ _ _ _ exp hCore hExp hNonEmpty
+
+/-- **No unproven library calls:** under `no_traps_in_core`, a `core` module that mentions an imported
+    function not proven free of traps is ALWAYS rejected. -/
+theorem verifyModuleWithInterface_rejects_unproven_import
+    (tm : TModule) (proofFile? proofSrc? : Option String) (upstreamIfaces : List VerifiedInterface)
+    (checkExplicitDecreases autoDischarge : Bool) (f : TFn) (m : String × Span)
+    (hCore : tm.layer = .core) (hMem : f ∈ tm.functions)
+    (hMention : f.firstMention? ((upstreamFailures upstreamIfaces (·.proven)).map Prod.fst) = some m) :
+    ∃ err,
+      verifyModuleWithInterface tm proofFile? proofSrc? true upstreamIfaces
+        checkExplicitDecreases autoDischarge = .error err := by
+  have hFound : ∃ m', tm.functions.findSome?
+      (fun f => f.firstMention? ((upstreamFailures upstreamIfaces (·.proven)).map Prod.fst)) = some m' :=
+    Option.isSome_iff_exists.mp (List.findSome?_isSome_iff.mpr ⟨f, hMem, by simp [hMention]⟩)
+  rcases hFound with ⟨⟨callee, sp⟩, hFound⟩
+  have hNe : (tm.layer != .core) = false := by rw [hCore]; rfl
+  unfold verifyModuleWithInterface checkStrictCalls
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hNe, hFound]
+  exact ⟨_, rfl⟩
 
 end Xylem.Proofs.Core.Isar

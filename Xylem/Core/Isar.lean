@@ -287,7 +287,7 @@ mutual
 end
 
 inductive IsarDecl where
-  | requiresDecl (fnName : String) (params : List (String × HolTy)) (prop : HolTerm) (line : Nat)
+  | requiresDecl (fnName : String) (params : List (String × HolTy)) (prop : HolTerm) (line : Nat) (trapOnly : Bool)
   | obligationDecl (vcName : String) (proof : IsarProof) (line : Nat)
   | dischargeAllDecl (tac : IsarTactic) (line : Nat)
   | theoremDecl (name : String) (goal : HolTerm) (proof : IsarProof) (line : Nat)
@@ -341,7 +341,7 @@ private def peekKw (kw : String) (st : IPState) : Bool :=
 private def isIsarKeyword (s : String) : Bool :=
   ["proof", "qed", "by", "fix", "assume", "have", "unfold", "rewrite", "obtain",
    "cases", "cases_or", "case", "induction", "induct_int", "show", "theorem",
-   "obligation", "requires", "discharge_all", "then", "else", "forall", "exists", "if"].contains s
+   "obligation", "requires", "traps_unless", "discharge_all", "then", "else", "forall", "exists", "if"].contains s
 
 /-- Normalize a module-qualified `.hol` type name (e.g. `Core.Wallet.Account` → `Account`)
     to match the unique short display name emitted by `HolExport` (`stripCanonPrefix`). -/
@@ -565,7 +565,7 @@ private def isTermStart (st : IPState) : Bool :=
   | .ident s =>
     !(["proof", "qed", "by", "fix", "assume", "have", "unfold", "rewrite", "obtain",
        "cases", "cases_or", "case", "induction", "induct_int", "show", "theorem",
-       "obligation", "requires", "discharge_all", "then", "else", "from", "with"].contains s)
+       "obligation", "requires", "traps_unless", "discharge_all", "then", "else", "from", "with"].contains s)
   | _ => false
 
 /-- A mention of a generic function, at the types of the arguments it is given. Type variables that only
@@ -1116,12 +1116,13 @@ private def parseIsarDecls (fuel : Nat) (thy : HolTheory) (st : IPState) (acc : 
   | fuel' + 1 =>
     let ln := st.peek.line
     if st.peek.kind == .eof then .ok (acc.reverse, st)
-    else if peekKw "requires" st then do
-      let (fnName, s1) <- expectIdent "function name after `requires`" st.advance
+    else if peekKw "requires" st || peekKw "traps_unless" st then do
+      let trapOnly := peekKw "traps_unless" st
+      let (fnName, s1) <- expectIdent "function name after `requires` or `traps_unless`" st.advance
       let (params, s2) <- parseBinders 16 s1 []
       let (_, s3) <- expectKind .colon "`:`" s2
       let (prop, s4) <- parseHolTerm 64 thy params.reverse s3
-      parseIsarDecls fuel' thy s4 (.requiresDecl fnName params prop ln :: acc)
+      parseIsarDecls fuel' thy s4 (.requiresDecl fnName params prop ln trapOnly :: acc)
     else if peekKw "obligation" st then do
       let (vcName, s1) <- expectIdent "obligation name" st.advance
       let (_, s2) <- expectKind .colon "`:`" s1
@@ -1138,7 +1139,7 @@ private def parseIsarDecls (fuel : Nat) (thy : HolTheory) (st : IPState) (acc : 
       let (pr, s4) <- parseIsarProof 64 thy [] s3
       parseIsarDecls fuel' thy s4 (.theoremDecl tname goal pr ln :: acc)
     else
-      .error { file := st.file, line := ln, message := "expected `requires`, `obligation`, `discharge_all`, or `theorem`" }
+      .error { file := st.file, line := ln, message := "expected `requires`, `traps_unless`, `obligation`, `discharge_all`, or `theorem`" }
 
 def parseIsarFile (file : String) (thy : HolTheory) (src : String) :
     Except VerifyError IsarFile := do
@@ -1511,6 +1512,17 @@ structure VerifiedModuleReport where
   theoremsProved : List (String × Thm)
   deriving Repr
 
+/-- What is known about traps in the functions of a `core` module, by canonical name. -/
+structure TrapStatus where
+  /-- Never trap, given their `traps_unless` or `requires` condition. -/
+  proven : List String := []
+  /-- The proven ones that stay trap-free even if every function they are given can return something
+      different on each call, as one that creates containers does. -/
+  survivesAny : List String := []
+  /-- The rest, with the first check that could not be proved. -/
+  unproven : List (String × String) := []
+  deriving Repr
+
 /-- Bottom-up verified interface exported across module boundaries (Stage 8, SPEC.md Section 7).
     Carries verified exported function names, transparent `exposedDefs` (respecting opaque exports
     and private helpers), `requires` preconditions (keyed by canonical `Mod$fn`), and LCF-proved
@@ -1524,7 +1536,12 @@ structure VerifiedInterface where
   preconds : List (String × FnPrecond)        -- `(canonFnName, qualifiedPrecond)`
   theorems : List (String × Thm)              -- `(Mod.thmName, qualifiedThm)`
   containerMakers : List String := []         -- canonical `Mod$fn` that create containers (all layers)
+  trapStatus? : Option TrapStatus := none     -- `core` modules under `no_traps_in_core`, once checked
   deriving Repr
+
+/-- Conditions a caller has to prove. `traps_unless` ones only bind callers checked for trap-freedom. -/
+def activePreconds (checkTraps : Bool) (ifaces : List VerifiedInterface) : List (String × FnPrecond) :=
+  (ifaces.flatMap (·.preconds)).filter (fun (_, pc) => checkTraps || !pc.trapOnly)
 
 /-- Fail-closed check for whether `t` references any private function in `privateFnNames`
     or hidden constructor in `hiddenCtors` (returns `true` at fuel 0 so depth-exceeded terms
@@ -1714,7 +1731,7 @@ def validateIsarPreconds (tm : TModule) (proofFile : String) (baseTheory : HolTh
     (decls : List IsarDecl) : Except VerifyError (List FnPrecond) :=
   decls.foldlM (fun (acc : List FnPrecond) d =>
     match d with
-    | .requiresDecl fnName params prop ln =>
+    | .requiresDecl fnName params prop ln trapOnly =>
       if tm.layer != .core then
         .error { file := proofFile, line := ln
                , message := "`requires` preconditions are only supported on Layer 1 `core` modules (where caller precondition VCs are enforced)" }
@@ -1753,7 +1770,7 @@ def validateIsarPreconds (tm : TModule) (proofFile : String) (baseTheory : HolTh
                 .error { file := proofFile, line := ln
                        , message := s!"`requires {fnName}` contains unbound variable `{badV}`" }
               | none =>
-                .ok (acc ++ [{ fnName := fnName, params := params, prop := prop }])
+                .ok (acc ++ [{ fnName := fnName, trapOnly := trapOnly, params := params, prop := prop }])
     | _ => .ok acc) []
 
 /-- `th` proves `goal` for arbitrary container identities (its free variables of type `identityTy`), so
@@ -1776,7 +1793,7 @@ def runIsarDecls (tm : TModule) (proofFile : String) (thy : HolTheory)
       let (doneVCs, doneThms, uThms) := state
       let availThms := doneThms ++ upstreamThms
       match d with
-      | .requiresDecl _ _ _ _ => .ok state
+      | .requiresDecl _ _ _ _ _ => .ok state
       | .obligationDecl vcName pr ln =>
         if doneVCs.any (fun (n, _) => n == vcName) then
           .error { file := proofFile, line := ln, message := s!"duplicate `obligation` proof for `{vcName}`" }
@@ -1863,8 +1880,7 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
     (noTrapsInCore : Bool := false) (upstreamIfaces : List VerifiedInterface := [])
     (checkExplicitDecreases : Bool := true) (autoDischarge : Bool := false) :
     Except VerifyError (VerifiedModuleReport × VerifiedInterface) := do
-  let upstreamPreconds : List (String × FnPrecond) :=
-    upstreamIfaces.flatMap (·.preconds)
+  let upstreamPreconds : List (String × FnPrecond) := activePreconds noTrapsInCore upstreamIfaces
   let upstreamVerifiedFns : List String :=
     upstreamIfaces.flatMap (·.exportedFns)
   let upstreamDefs : List HolFnDef :=
@@ -1879,7 +1895,7 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
 
   -- Strict `requires` boundary on unverified Layer 2 (`format`) and Layer 3 (`shell`) modules!
   if tm.layer == .format || tm.layer == .shell then
-    if let some (reqFn, sp) := findRequiresBoundaryViolation tm upstreamPreconds then
+    if let some (reqFn, sp) := findRequiresBoundaryViolation tm (activePreconds false upstreamIfaces) then
       throw { file := tm.file, line := sp.startPos.line
             , message := s!"unverified `{tm.layer.name}` module `{tm.name}` cannot call `requires`-guarded `core` function `{reqFn}` (wrap it in a precondition-free `core` entry point)" }
   -- Layer 3 (`shell`) and Layer 4 (`ffi`) do not run HOL export; once `requires` boundary passes, done!
@@ -1929,7 +1945,8 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
     | none => pure { moduleName := tm.name, decls := [] : IsarFile }
 
   -- Collect and validate all `requires` preconditions against `baseExport.theory.defs`.
-  let preconds <- validateIsarPreconds tm proofFile baseExport.theory isar.decls
+  let allPreconds <- validateIsarPreconds tm proofFile baseExport.theory isar.decls
+  let preconds := allPreconds.filter (fun pc => noTrapsInCore || !pc.trapOnly)
 
   -- Second pass: export with validated preconditions to produce ALL VCs.
   let fullExport <-
@@ -1956,7 +1973,7 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
             , message := s!"undischarged Layer 1 `core` proof obligation `{missing.name}` [{missing.kind}] at {tm.file}:{missing.span.startPos.line}:{missing.span.startPos.col}:\n  {missing.goal.render}" }
     | none => pure ()
 
-  let iface0 <- buildVerifiedInterface tm fullExport.theory preconds userTheorems
+  let iface0 <- buildVerifiedInterface tm fullExport.theory allPreconds userTheorems
   let iface := { iface0 with containerMakers := ownMakers }
   let rep : VerifiedModuleReport :=
     { moduleName := tm.name
@@ -1966,23 +1983,161 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
     , theoremsProved := finalProvedThms }
   return (rep, iface)
 
-/-- Under `no_traps_in_core`, trap checks in `core` code assume the functions it is given are
-    mathematical ones, so no module may hand it one that creates a new container on each call. -/
-def checkStrictMakerValues (tm : TModule) (noTrapsInCore : Bool) (upstreamIfaces : List VerifiedInterface) :
-    Except VerifyError Unit :=
-  let upstreamMakers := upstreamIfaces.flatMap (·.containerMakers)
+/-! ### Judging trap-freedom function by function
+
+`no_traps_in_core` promises that no `core` code of a project can trap. Its own modules must prove every
+trap check. Library modules cannot yet, so instead each library function is judged, and strict code may
+only call the ones that are proven. -/
+
+/-- Trap checks of `tm` that neither its proof file nor the automatic prover settles. With
+    `unknownCallbacks`, nothing is assumed about functions the module is handed. -/
+def openTrapChecks (tm : TModule) (proofFile : String) (proofSrc? : Option String)
+    (upstreamIfaces : List VerifiedInterface) (unknownCallbacks : Bool) : Except String (List ProofObligation) := do
+  let opts : HolExportOpts :=
+    { emitTrapVcs := true, emitDecreasesVcs := true
+    , upstreamPreconds := activePreconds true upstreamIfaces
+    , upstreamVerifiedFns := upstreamIfaces.flatMap (·.exportedFns)
+    , upstreamMakers := upstreamIfaces.flatMap (·.containerMakers)
+    , unknownCallbacks := unknownCallbacks }
+  let upstreamDefs := upstreamIfaces.flatMap (·.exposedDefs)
+  let base <- exportModuleToHolWithOpts tm [] opts
+  let decls <-
+    match proofSrc? with
+    | none => pure []
+    | some src =>
+      let parseThy := { base.theory with
+        defs := base.theory.defs ++ upstreamDefs ++ upstreamIfaces.flatMap (·.opaqueSigStubs) }
+      ((parseIsarFile proofFile parseThy src).mapError (·.message)).map (·.decls)
+  let preconds <- (validateIsarPreconds tm proofFile base.theory decls).mapError (·.message)
+  let full <- exportModuleToHolWithOpts tm preconds opts
+  let thy : HolTheory := { full.theory with defs := full.theory.defs ++ upstreamDefs }
+  -- Proofs written for the ordinary checks need not fit the `unknownCallbacks` ones.
+  let start :=
+    match runIsarDecls tm proofFile thy full.obligations (upstreamIfaces.flatMap (·.theorems)) decls with
+    | .ok (vcs, thms, _) => (vcs, thms)
+    | .error _ => ([], [])
+  let (done, _) <- (runAutoDischargeVCs tm thy full.obligations true start).mapError (·.message)
+  return full.obligations.filter (fun vc => !done.any (fun (n, _) => n == vc.name))
+
+/-- First function in `names` that `f` mentions. -/
+def TFn.firstMention? (f : TFn) (names : List String) : Option (String × Span) :=
+  findRequiresBoundaryViolationExpr f.span
+    (names.map fun n => (n, { fnName := n, params := [], prop := .boolLit true })) 512 f.body
+
+/-- Functions of `tm` with an open check of their own or reached through a call, each with the reason.
+    `upstreamBad` lists the imported functions that are not good enough. -/
+def trapFailures (tm : TModule) (openChecks : Except String (List ProofObligation))
+    (upstreamBad : List (String × String)) : List (String × String) :=
+  match openChecks with
+  | .error msg => tm.functions.map fun f => (f.name, msg)
+  | .ok vcs =>
+    let own := tm.functions.filterMap fun f =>
+      (vcs.find? (fun vc => vc.fnName == f.displayName)).map fun vc =>
+        (f.name, s!"{vc.kind} check at {tm.file}:{vc.span.startPos.line}")
+    let step (bad : List (String × String)) : List (String × String) :=
+      tm.functions.foldl (fun bad f =>
+        if bad.any (·.1 == f.name) then bad
+        else
+          match f.firstMention? (bad.map Prod.fst) with
+          | none => bad
+          | some (callee, _) =>
+            (f.name, ((bad.find? (·.1 == callee)).map Prod.snd).getD "") :: bad) bad
+    let rec grow : Nat -> List (String × String) -> List (String × String)
+      | 0, bad => bad
+      | n + 1, bad =>
+        let next := step bad
+        if next.length == bad.length then bad else grow n next
+    let ownNames := tm.functions.map (·.name)
+    (grow (tm.functions.length + 1) (own ++ upstreamBad)).filter (fun (n, _) => ownNames.contains n)
+
+/-- Exported functions of imported `core` modules that fail `good`, with the reason. -/
+def upstreamFailures (upstreamIfaces : List VerifiedInterface) (good : TrapStatus -> List String) :
+    List (String × String) :=
+  (upstreamIfaces.filter (·.layer == .core)).flatMap fun i =>
+    match i.trapStatus? with
+    | none => i.exportedFns.map (fun n => (n, "it has not been checked"))
+    | some st =>
+      (i.exportedFns.filter (fun n => !(good st).contains n)).map fun n =>
+        (n, ((st.unproven.find? (·.1 == n)).map Prod.snd).getD
+          "it relies on the functions it is given returning the same result every time")
+
+/-- Judge every function of the `core` module `tm`. `verified` says that all its checks are already proved. -/
+def analyzeTrapSafety (tm : TModule) (proofFile? : Option String) (proofSrc? : Option String)
+    (upstreamIfaces : List VerifiedInterface) (verified : Bool) : TrapStatus :=
+  let proofFile := proofFile?.getD tm.file
+  let unproven :=
+    if verified then []
+    else trapFailures tm (openTrapChecks tm proofFile proofSrc? upstreamIfaces false)
+      (upstreamFailures upstreamIfaces (·.proven))
+  let proven := (tm.functions.map (·.name)).filter (fun n => !unproven.any (·.1 == n))
+  -- Generic code cannot call a value whose type is a variable, so only visible function types count.
+  let givenFunctions := (tm.functions.filter fun f =>
+    f.params.any (fun (_, ty) => tm.mayHoldFunction false 64 [] ty)).map (·.name)
+  let fragile :=
+    if (proven.filter givenFunctions.contains).isEmpty then []
+    else trapFailures tm (openTrapChecks tm proofFile proofSrc? upstreamIfaces true)
+      (upstreamFailures upstreamIfaces (·.survivesAny))
+  { proven := proven
+  , survivesAny := proven.filter (fun n => !(givenFunctions.contains n && fragile.any (·.1 == n)))
+  , unproven := unproven }
+
+/-- `Std.Int.abs` for the canonical name of `abs` exported by one of `ifaces`. -/
+def surfaceName (ifaces : List VerifiedInterface) (canon : String) : String :=
+  match ifaces.find? (·.exportedFns.contains canon) with
+  | some i => s!"{i.moduleName}.{stripCanonPrefix canon}"
+  | none => stripCanonPrefix canon
+
+/-- Under `no_traps_in_core`: a `core` module may only call imported functions that are proven not to trap.
+    And if the trap checks of a function assumed that the functions it is given return the same result
+    every time, nothing may hand it one that does not. `ownSurvivors` are the functions of `tm` that
+    cope with any. -/
+def checkStrictCalls (tm : TModule) (noTrapsInCore : Bool) (upstreamIfaces : List VerifiedInterface)
+    (ownSurvivors : List String) : Except VerifyError Unit :=
   if !noTrapsInCore then .ok ()
   else
-    match findMakerValue (upstreamMakers ++ tm.ownContainerMakers upstreamMakers) tm with
-    | some sp => .error { file := tm.file, line := sp.startPos.line, message := strictMakerValueMessage }
-    | none => .ok ()
+    let fail (sp : Span) (msg : String) : Except VerifyError Unit :=
+      .error { file := tm.file, line := sp.startPos.line, message := msg }
+    let unproven := upstreamFailures upstreamIfaces (·.proven)
+    let badCall? :=
+      if tm.layer != .core then none
+      else tm.functions.findSome? (fun f => f.firstMention? (unproven.map Prod.fst))
+    match badCall? with
+    | some (callee, sp) =>
+      let reason := ((unproven.find? (·.1 == callee)).map Prod.snd).getD ""
+      fail sp s!"`no_traps_in_core` does not allow `{surfaceName upstreamIfaces callee}` here, because it is not proven to be free of traps yet ({reason})"
+    | none =>
+      let marked := tm.withContainerMakers (upstreamIfaces.flatMap (·.containerMakers))
+      let fragile := (upstreamFailures upstreamIfaces (·.survivesAny)).map Prod.fst
+      let handoff? :=
+        if tm.layer == .core then
+          -- A `core` function that passes on what it is given is itself judged by `analyzeTrapSafety`.
+          let coreFns := (upstreamIfaces.filter (·.layer == .core)).flatMap (·.exportedFns)
+          marked.findMakerValue (fun callee =>
+            ownSurvivors.contains callee || (coreFns.contains callee && !fragile.contains callee))
+        else
+          -- An unproven function promises nothing here, so there is nothing to break.
+          let promised := fragile.filter (fun n => !unproven.any (·.1 == n))
+          if promised.isEmpty then none
+          else marked.functions.findSome? (fun f => f.body.unsteadyHandoff marked promised f.span 512)
+      match handoff? with
+      | some sp => fail sp strictMakerValueMessage
+      | none => .ok ()
 
-/-- `verifyModuleBody` behind `checkStrictMakerValues`. -/
+/-- The `ownSurvivors` that `checkStrictCalls` needs, computed only if `tm` hands out such a function. -/
+def strictSurvivors (tm : TModule) (proofFile? proofSrc? : Option String) (noTrapsInCore : Bool)
+    (upstreamIfaces : List VerifiedInterface) : List String :=
+  let marked := tm.withContainerMakers (upstreamIfaces.flatMap (·.containerMakers))
+  if noTrapsInCore && tm.layer == .core && (marked.findMakerValue (fun _ => false)).isSome then
+    (analyzeTrapSafety tm proofFile? proofSrc? upstreamIfaces true).survivesAny
+  else []
+
+/-- `verifyModuleBody` behind `checkStrictCalls`. -/
 def verifyModuleWithInterface (tm : TModule) (proofFile? : Option String) (proofSrc? : Option String)
     (noTrapsInCore : Bool := false) (upstreamIfaces : List VerifiedInterface := [])
     (checkExplicitDecreases : Bool := true) (autoDischarge : Bool := false) :
     Except VerifyError (VerifiedModuleReport × VerifiedInterface) :=
-  match checkStrictMakerValues tm noTrapsInCore upstreamIfaces with
+  match checkStrictCalls tm noTrapsInCore upstreamIfaces
+      (strictSurvivors tm proofFile? proofSrc? noTrapsInCore upstreamIfaces) with
   | .error e => .error e
   | .ok () => verifyModuleBody tm proofFile? proofSrc? noTrapsInCore upstreamIfaces checkExplicitDecreases autoDischarge
 
@@ -2132,7 +2287,7 @@ def collectHammerTargets (tm : TModule) (proofFile? : Option String) (proofSrc? 
     (noTrapsInCore : Bool := false) (upstreamIfaces : List VerifiedInterface := []) :
     Except VerifyError (List HammerTarget) := do
   if tm.layer == .shell || tm.layer == .ffi then return []
-  let upstreamPreconds := upstreamIfaces.flatMap (·.preconds)
+  let upstreamPreconds := activePreconds noTrapsInCore upstreamIfaces
   let upstreamVerifiedFns := upstreamIfaces.flatMap (·.exportedFns)
   let upstreamDefs := upstreamIfaces.flatMap (·.exposedDefs)
   let upstreamOpaqueStubs := upstreamIfaces.flatMap (·.opaqueSigStubs)
@@ -2157,7 +2312,9 @@ def collectHammerTargets (tm : TModule) (proofFile? : Option String) (proofSrc? 
   let preconds : List FnPrecond :=
     isar.decls.filterMap fun d =>
       match d with
-      | .requiresDecl fnName params prop _ => some { fnName := fnName, params := params, prop := prop }
+      | .requiresDecl fnName params prop _ trapOnly =>
+        if trapOnly && !noTrapsInCore then none
+        else some { fnName := fnName, trapOnly := trapOnly, params := params, prop := prop }
       | _ => none
   let fullExport <-
     match exportModuleToHolWithOpts tm preconds optsBase with
@@ -2170,7 +2327,7 @@ def collectHammerTargets (tm : TModule) (proofFile? : Option String) (proofSrc? 
         let (accT, dVCs, dThms) := st
         let availThms := dThms ++ upstreamThms
         match d with
-        | .requiresDecl _ _ _ _ => st
+        | .requiresDecl _ _ _ _ _ => st
         | .obligationDecl vcName pr _ =>
           match fullExport.obligations.find? (fun vc => vc.name == vcName) with
           | none => st

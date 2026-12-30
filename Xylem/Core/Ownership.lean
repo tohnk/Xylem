@@ -314,40 +314,6 @@ private def collectPatNamesChecked (fuel : Nat) (file : String) (sp : Span) (p :
     | .record _ _ fs _ _ _ =>
       fs.foldlM (fun a (_, _, sub) => do .ok (a ++ (<- collectPatNamesChecked fuel' file sp sub))) []
 
-/-- Extract the inferred `InferTy` of a `TExpr` (used to map callee parameter lifetimes to return lifetimes). -/
-private def texprTy : TExpr -> InferTy
-  | .intLit _ _ => .int
-  | .int32Lit _ _ => .int32
-  | .uint32Lit _ _ => .uint32
-  | .uint64Lit _ _ => .uint64
-  | .byteLit _ _ => .byte
-  | .floatLit _ _ => .float
-  | .float32Lit _ _ => .float32
-  | .boolLit _ _ => .bool
-  | .charLit _ _ => .char
-  | .stringLit _ _ => .string
-  | .unitLit _ => .unit
-  | .localVar _ ty _ => ty
-  | .topRef _ _ ty _ => ty
-  | .foreignRef _ _ ty _ => ty
-  | .builtinRef _ _ ty _ => ty
-  | .derivedCompareRef _ _ ty _ | .derivedDebugRef _ _ ty _ => ty
-  | .ctorVal _ _ _ _ ty _ => ty
-  | .tupleLit _ ty _ => ty
-  | .arrayLit _ _ ty _ => ty
-  | .recordLit _ _ _ ty _ => ty
-  | .fieldAccess _ _ _ _ _ _ ty _ => ty
-  | .recordUpdate _ _ _ _ ty _ => ty
-  | .borrow _ ty _ => ty
-  | .copyExpr _ _ ty _ => ty
-  | .lambda _ _ ty _ => ty
-  | .call _ _ retTy _ => retTy
-  | .unary _ _ ty _ => ty
-  | .binary _ _ _ _ resTy _ => resTy
-  | .letIn _ _ ty _ => ty
-  | .caseOf _ _ _ _ ty _ => ty
-  | .caseGuards _ ty _ => ty
-
 private def texprSpan : TExpr -> Span
   | .intLit _ sp | .int32Lit _ sp | .uint32Lit _ sp | .uint64Lit _ sp | .byteLit _ sp
   | .floatLit _ sp | .float32Lit _ sp | .boolLit _ sp | .charLit _ sp | .stringLit _ sp
@@ -1714,7 +1680,7 @@ mutual
     | 0 => throw { file := ctx.file, span := sp, message := "borrow place recursion depth exceeded" }
     | fuel' + 1 =>
       let targetRTy <- readPlace fuel' ctx env target
-      if isBorrowTy ctx (texprTy target) then
+      if isBorrowTy ctx (TExpr.ty target) then
         pure targetRTy
       else
         let r <- freshRegion
@@ -1737,7 +1703,7 @@ mutual
         | none => throw { file := ctx.file, span := sp, message := s!"internal ownership error: `{name}` is not in scope" }
         | some slot => if isBorrowTy ctx ty then dependOn slot.rty else addOrigin r slot.loan
       | .fieldAccess target _ _ _ _ _ _ _ =>
-        if isBorrowTy ctx (texprTy target) then dependOn (<- readPlace fuel' ctx env target)
+        if isBorrowTy ctx (TExpr.ty target) then dependOn (<- readPlace fuel' ctx env target)
         else lendPlace fuel' ctx env target r
       | .borrow target _ _ => lendPlace fuel' ctx env target r
       | _ => throw { file := ctx.file, span := texprSpan place, message := "internal ownership error: expected a place expression" }
@@ -1876,7 +1842,7 @@ private def walkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Lis
         return (env, <- borrowPlace fuel' ctx env target sp)
       else
         let (env1, targetRTy) <- walkExpr fuel' ctx env liveAfter held target
-        if isBorrowTy ctx (texprTy target) then return (env1, targetRTy)
+        if isBorrowTy ctx (TExpr.ty target) then return (env1, targetRTy)
         else
           let r <- freshRegion
           addOrigin r (.localOwner "_temp" ctx.nextScope sp)
@@ -1994,14 +1960,14 @@ private def walkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Lis
         | _ => ctx
       if let .builtinRef .trapCatchPure _ _ _ := callee then
         if let envArg :: _ := args then
-          if tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst (texprTy envArg) then
+          if tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst (TExpr.ty envArg) then
             throw { file := ctx.file, span := sp, message := "`Trap.catchPure` environment cannot contain function values or opaque type variables (could smuggle `shell` effects)" }
       let (env1, argRTys) <- walkOperands (walkExpr fuel' argCtx) ctx sp env0 liveAfter (held ++ [calRTy]) args
       -- Structured concurrency safety: spawned tasks join when `Task.scope` exits, so
       -- `Task.spawn` (and any helper receiving a `Scope` handle) may NEVER borrow locals
       -- declared inside the scope (or any local inside a separate `Scope`-taking helper).
       let isSpawn := match callee with | .builtinRef .taskSpawn _ _ _ => true | _ => false
-      let passesScope := !isScopeCall && args.any (fun a => tyContainsScope 64 ctx.file sp ctx.tenv [] ctx.subst (texprTy a))
+      let passesScope := !isScopeCall && args.any (fun a => tyContainsScope 64 ctx.file sp ctx.tenv [] ctx.subst (TExpr.ty a))
       let (_, fnRTy) := peelRTyBorrows 64 calRTy
       if isSpawn || passesScope then
         forbidTaskBorrows ctx sp (fnRTy :: argRTys)

@@ -243,6 +243,11 @@ def checkNoDupAndConstructs (seen : List String) : List (String × Module) -> Ex
       | .error e => .error e
       | .ok () => checkNoDupAndConstructs (m.name :: seen) rest
 
+/-- Layers of everything `name` refers to: a compiler-implemented module, a source file, or both. -/
+def importLayers (allModules : List (String × Module)) (name : String) : List Layer :=
+  ((findBuiltinModule? name).map (·.layer)).toList ++
+    (allModules.filter (fun (_, tm) => tm.name == name)).map (fun (_, tm) => tm.layer)
+
 def checkModuleImports (allModules : List (String × Module)) (file : String) (m : Module)
     (seenAliases : List String) : List ImportDecl -> Except ModuleError Unit
   | [] => .ok ()
@@ -252,17 +257,13 @@ def checkModuleImports (allModules : List (String × Module)) (file : String) (m
     else
       let layerViolation (target : Layer) : ModuleError :=
         { file := file, span := imp.span, message := s!"layer violation: `{m.layer.name}` module `{m.name}` cannot import `{target.name}` module `{imp.moduleName}`" }
-      match findBuiltinModule? imp.moduleName with
-      | some b =>
-        if !Layer.canImport m.layer b.layer then .error (layerViolation b.layer)
-        else checkModuleImports allModules file m (imp.aliasName :: seenAliases) rest
-      | none =>
-        match allModules.find? (fun (_, tm) => tm.name == imp.moduleName) with
-        | none =>
-          .error { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
-        | some (_, target) =>
-          if !Layer.canImport m.layer target.layer then .error (layerViolation target.layer)
-          else checkModuleImports allModules file m (imp.aliasName :: seenAliases) rest
+      match importLayers allModules imp.moduleName with
+      | [] =>
+        .error { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
+      | layers =>
+        match layers.find? (fun l => !Layer.canImport m.layer l) with
+        | some l => .error (layerViolation l)
+        | none => checkModuleImports allModules file m (imp.aliasName :: seenAliases) rest
 
 def checkAllImports (allModules : List (String × Module)) : List (String × Module) -> Except ModuleError Unit
   | [] => .ok ()
@@ -270,11 +271,14 @@ def checkAllImports (allModules : List (String × Module)) : List (String × Mod
     checkModuleImports allModules file m [] m.imports
     checkAllImports allModules rest
 
-/-- An import can be compiled against once its module is sorted; compiler-implemented modules always can. -/
-def importReady (doneNames : List String) (imp : ImportDecl) : Bool :=
-  doneNames.contains imp.moduleName || (findBuiltinModule? imp.moduleName).isSome
+/-- `m` can be compiled once the module behind each import is sorted. A compiler-implemented module
+    needs no sorting unless it has a library file here, and that file may use the compiler's half. -/
+def importReady (allNames doneNames : List String) (m : Module) (imp : ImportDecl) : Bool :=
+  doneNames.contains imp.moduleName ||
+    ((findBuiltinModule? imp.moduleName).isSome &&
+      (imp.moduleName == m.name || !allNames.contains imp.moduleName))
 
-def kahnSortLoop (fuel : Nat) (remaining sorted : List (String × Module)) (doneNames : List String) :
+def kahnSortLoop (allNames : List String) (fuel : Nat) (remaining sorted : List (String × Module)) (doneNames : List String) :
     Except ModuleError (List (String × Module)) :=
   match fuel with
   | 0 =>
@@ -288,7 +292,7 @@ def kahnSortLoop (fuel : Nat) (remaining sorted : List (String × Module)) (done
     | _ :: _ =>
       let (ready, waiting) :=
         remaining.partition fun (_, m) =>
-          m.imports.all (importReady doneNames)
+          m.imports.all (importReady allNames doneNames m)
       match ready with
       | [] =>
         match waiting with
@@ -296,13 +300,13 @@ def kahnSortLoop (fuel : Nat) (remaining sorted : List (String × Module)) (done
           .error { file := file, span := m.span, message := s!"cyclic module import detected involving `{m.name}`" }
         | [] => .ok sorted
       | _ :: _ =>
-        kahnSortLoop fuel' waiting (sorted ++ ready) (doneNames ++ ready.map (fun (_, m) => m.name))
+        kahnSortLoop allNames fuel' waiting (sorted ++ ready) (doneNames ++ ready.map (fun (_, m) => m.name))
 
-/-- Source files cannot take the name of a compiler-implemented module: an import of it would never reach them. -/
+/-- Source files cannot take the name of a compiler-implemented module, except as its library file. -/
 def checkReservedNames : List (String × Module) -> Except ModuleError Unit
   | [] => .ok ()
   | (file, m) :: rest =>
-    if (findBuiltinModule? m.name).isSome then
+    if (findBuiltinModule? m.name).any (fun b => !b.hasLibrary) then
       .error { file := file, span := m.span, message := s!"module name `{m.name}` is reserved for a compiler-implemented module" }
     else checkReservedNames rest
 
@@ -313,6 +317,6 @@ def validateAndSortModules (modules : List (String × Module)) :
   checkReservedNames modules
   checkNoDupAndConstructs [] modules
   checkAllImports modules modules
-  kahnSortLoop (modules.length + 1) modules [] []
+  kahnSortLoop (modules.map (fun (_, m) => m.name)) (modules.length + 1) modules [] []
 
 end Xylem.Core

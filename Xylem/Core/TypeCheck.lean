@@ -413,8 +413,8 @@ inductive BuiltinOp where
   | sliceLen | sliceGet | sliceTryGet | sliceSub | sliceTrySub | sliceToArray
   | boxNew | boxUnbox | boxGet
   | arenaNew | arenaAlloc | arenaGet | arenaTryGet | arenaLen | arenaIdIndex | arenaIdCompare
-  | slotMapNew | slotMapInsert | slotMapGet | slotMapSet | slotMapUpdate | slotMapRemove | slotMapLen | slotMapDrain | slotIdCompare
-  | compactSlotMapNew | compactSlotMapInsert | compactSlotMapGet | compactSlotMapSet | compactSlotMapUpdate | compactSlotMapRemove | compactSlotMapLen | compactSlotMapDrain | compactSlotIdCompare
+  | slotMapNew | slotMapInsert | slotMapGet | slotMapNext | slotMapSet | slotMapUpdate | slotMapRemove | slotMapLen | slotMapDrain | slotIdCompare
+  | compactSlotMapNew | compactSlotMapInsert | compactSlotMapGet | compactSlotMapNext | compactSlotMapSet | compactSlotMapUpdate | compactSlotMapRemove | compactSlotMapLen | compactSlotMapDrain | compactSlotIdCompare
   | secMapNew | secMapSet | secMapGet | secMapRemove | secMapClear | secMapLen
   | compactSecMapNew | compactSecMapSet | compactSecMapGet | compactSecMapRemove | compactSecMapClear | compactSecMapLen
   | gcArenaNew | gcArenaAlloc | gcArenaGet | gcArenaTryGet | gcArenaSet | gcArenaLen | gcIdIndex | gcIdCompare | gcArenaCompact
@@ -1117,6 +1117,9 @@ def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
     some (.slotMapInsert, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.slotMap (.tVar 0), .tVar 0] (.tuple [.slotMap (.tVar 0), .slotId (.tVar 0)]) })
   | "SlotMap", "get" =>
     some (.slotMapGet, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "a" (.slotMap (.tVar 0)), .slotId (.tVar 0)] (.con "Maybe" [] [.borrow "a" (.tVar 0)]) })
+  | "SlotMap", "next" =>
+    some (.slotMapNext, { quantVars := [0], linearVars := [0], eqVars := []
+                        , ty := .fn [.borrow "_elid0" (.slotMap (.tVar 0)), .con "Maybe" [] [.slotId (.tVar 0)]] (.con "Maybe" [] [.slotId (.tVar 0)]) })
   | "SlotMap", "set" =>
     some (.slotMapSet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.slotMap (.tVar 0), .slotId (.tVar 0), .tVar 0] (.tuple [.slotMap (.tVar 0), .bool]) })
   | "SlotMap", "update" =>
@@ -1138,6 +1141,9 @@ def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
     some (.compactSlotMapInsert, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.compactSlotMap (.tVar 0), .tVar 0] (.tuple [.compactSlotMap (.tVar 0), .compactSlotId (.tVar 0)]) })
   | "CompactSlotMap", "get" =>
     some (.compactSlotMapGet, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.borrow "a" (.compactSlotMap (.tVar 0)), .compactSlotId (.tVar 0)] (.con "Maybe" [] [.borrow "a" (.tVar 0)]) })
+  | "CompactSlotMap", "next" =>
+    some (.compactSlotMapNext, { quantVars := [0], linearVars := [0], eqVars := []
+                               , ty := .fn [.borrow "_elid0" (.compactSlotMap (.tVar 0)), .con "Maybe" [] [.compactSlotId (.tVar 0)]] (.con "Maybe" [] [.compactSlotId (.tVar 0)]) })
   | "CompactSlotMap", "set" =>
     some (.compactSlotMapSet, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.compactSlotMap (.tVar 0), .compactSlotId (.tVar 0), .tVar 0] (.tuple [.compactSlotMap (.tVar 0), .bool]) })
   | "CompactSlotMap", "update" =>
@@ -1820,6 +1826,14 @@ private def builtinModuleInterface (b : BuiltinModule) (sp : Span) : ModuleInter
   , adts := preludeTypeEnv.adts.filter (fun a => b.types.any (fun (n, _) => n == a.name))
   , records := []
   , fnSchemes := [] }
+
+/-- Join a compiler-implemented module with the interface of its library file. -/
+private def ModuleInterface.withLibrary (b lib : ModuleInterface) : ModuleInterface :=
+  { b with
+    exports := b.exports ++ lib.exports, adts := b.adts ++ lib.adts, records := b.records ++ lib.records
+    fnSchemes := b.fnSchemes ++ lib.fnSchemes
+    transitiveAdts := b.transitiveAdts ++ lib.transitiveAdts
+    transitiveRecords := b.transitiveRecords ++ lib.transitiveRecords }
 
 /-- Canonical name for a type provided by a compiler-implemented module: its prelude ADT name when it
     is an ADT (`TryRecv`), otherwise the internal name of its dedicated `InferTy` constructor. -/
@@ -3028,7 +3042,10 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
                     throw { span := sp, message := s!"`{modName}.{member}` needs `import {b.moduleName}`" }
                   else
                     throw { span := sp, message := s!"`{modName}.{member}` needs `import {b.moduleName} exposing ({modName})`" }
-                | none => throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
+                | none =>
+                  if b.hasLibrary && b.ns == modName then
+                    throw { span := sp, message := s!"`{modName}.{member}` needs `import {b.moduleName}`" }
+                  throw { span := sp, message := s!"unknown qualified identifier `{modName}.{member}`" }
               | none =>
                 match preludeExtensions.find? (fun (ns, _, l) => ns == modName && !Layer.canImport ctx.curLayer l) with
                 | some (_, _, l) =>
@@ -4228,13 +4245,13 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
     if alwaysInScopeNamespaces.contains imp.aliasName && !isPreludeExtension imp.moduleName imp.aliasName then
       throw { file := file, span := imp.span, message := s!"import alias `{imp.aliasName}` cannot shadow built-in module `{imp.aliasName}`" }
     let builtin? := findBuiltinModule? imp.moduleName
+    let source? := upstreamIfaces.find? (fun i => i.name == imp.moduleName)
     let iface <-
-      match builtin? with
-      | some b => pure (builtinModuleInterface b imp.span)
-      | none =>
-        match upstreamIfaces.find? (fun i => i.name == imp.moduleName) with
-        | some i => pure i
-        | none => throw { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
+      match builtin?.map (builtinModuleInterface · imp.span), source? with
+      | some b, some lib => pure (b.withLibrary lib)
+      | some b, none => pure b
+      | none, some i => pure i
+      | none, none => throw { file := file, span := imp.span, message := s!"unknown imported module `{imp.moduleName}`" }
     impScopes := impScopes ++ [{ aliasName := imp.aliasName, modName := imp.moduleName, iface := iface
                                , exposingItems := imp.exposingItems, builtin? := builtin? }]
 

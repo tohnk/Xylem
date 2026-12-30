@@ -939,6 +939,35 @@ private def emitMaybeFromNullableSlot (prog : CoreProgram) (mbName slotPtr elemL
   let st := emitLine s!"  {isOk} = icmp ne ptr {slotPtr}, null" st
   emitMaybeFromBoolSlot prog mbName isOk slotPtr elemLlvm st
 
+/-- Emit `SlotMap.next` / `CompactSlotMap.next`: `rtFn` receives the previous ID by pointer (null for
+    `Nothing`) and writes the ID it finds to an out-slot. -/
+private def emitSlotMapNext (prog : CoreProgram) (vmap : VarMap) (rtFn idLlvm : String)
+    (smAtom prevAtom : Atom) (retTy : Ty) (st : EmitState) : Except String (String × EmitState) := do
+  let mbName <-
+    match retTy, prevAtom.ty.unborrow with
+    | .adt n, .adt p => if n == p then .ok n else .error s!"`{rtFn}` takes and returns the same `Maybe` type"
+    | _, _ => .error s!"unexpected types for `{rtFn}`"
+  match findMonoAdt prog mbName with
+  | some { repr := .unboxedTagged, ctors := [_, _], .. } =>
+    let mbLlvm <- llvmTyChecked prog (.adt mbName)
+    let smStr <- renderAtom vmap smAtom
+    let prevStr <- renderAtom vmap prevAtom
+    let (prevSlot, st) := emitEntryAlloca "nxprev" mbLlvm st
+    let (outSlot, st) := emitEntryAlloca "nxout" idLlvm st
+    let (tag, st) := freshReg "nxtag" st
+    let (hasPrev, st) := freshReg "nxhas" st
+    let (payPtr, st) := freshReg "nxpay" st
+    let (idPtr, st) := freshReg "nxid" st
+    let (okReg, st) := freshReg "nxok" st
+    let st := emitLine s!"  store {mbLlvm} {prevStr}, ptr {prevSlot}" st
+    let st := emitLine s!"  {tag} = extractvalue {mbLlvm} {prevStr}, 0" st
+    let st := emitLine s!"  {hasPrev} = icmp eq i32 {tag}, 1" st
+    let st := emitLine s!"  {payPtr} = getelementptr inbounds {mbLlvm}, ptr {prevSlot}, i32 0, i32 1" st
+    let st := emitLine s!"  {idPtr} = select i1 {hasPrev}, ptr {payPtr}, ptr null" st
+    let st := emitLine s!"  {okReg} = call zeroext i1 @{rtFn}(ptr {smStr}, ptr {idPtr}, ptr {outSlot})" st
+    emitMaybeFromBoolSlot prog mbName okReg outSlot idLlvm st
+  | _ => .error s!"unexpected `Maybe` layout for `{rtFn}`"
+
 /-- Construct an unboxed `%adt.IoError` value from an internal runtime error code `i64`. -/
 private def emitIoErrorFromCode (prog : CoreProgram) (errCodeReg : String) (st : EmitState) :
     Except String (String × String × EmitState) := do
@@ -3399,6 +3428,8 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let st := emitLine s!"  {idx} = extractvalue \{ i64, i32, i32 } {idStr}, 2" st
     let st := emitLine s!"  {slot} = call ptr @xylem_slotmap_try_slot_ptr(ptr {smStr}, i64 {uid}, i32 {idx}, i32 {gen})" st
     emitMaybeFromNullableSlot prog mbName slot elemLlvm st
+  | .slotMapNext, [smAtom, prevAtom] =>
+    emitSlotMapNext prog vmap "xylem_slotmap_next" "{ i64, i32, i32 }" smAtom prevAtom retTy st
   | .slotMapSet, [smAtom, idAtom, valAtom] => do
     let elemTy <-
       match retTy with
@@ -3570,6 +3601,8 @@ private def emitPrimCall (prog : CoreProgram) (vmap : VarMap) (op : CorePrimOp)
     let (slot, st) := freshReg "csmslot" st
     let st := emitLine s!"  {slot} = call ptr @xylem_cslotmap_try_slot_ptr(ptr {smStr}, i64 {idStr})" st
     emitMaybeFromNullableSlot prog mbName slot elemLlvm st
+  | .compactSlotMapNext, [smAtom, prevAtom] =>
+    emitSlotMapNext prog vmap "xylem_cslotmap_next" "i64" smAtom prevAtom retTy st
   | .compactSlotMapSet, [smAtom, idAtom, valAtom] => do
     let elemTy <-
       match retTy with
@@ -6753,6 +6786,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_slotmap_slot_ptr_raw(ptr, i64)"
        , "declare ptr @xylem_slotmap_insert_slot(ptr, ptr, ptr)"
        , "declare ptr @xylem_slotmap_try_slot_ptr(ptr, i64, i32, i32)"
+       , "declare zeroext i1 @xylem_slotmap_next(ptr, ptr, ptr)"
        , "declare zeroext i1 @xylem_slotmap_remove_slot(ptr, i64, i32, i32, ptr)"
        , "declare ptr @xylem_slotmap_clone_shell(ptr)"
        , "declare void @xylem_slotmap_free(ptr)"
@@ -6764,6 +6798,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_cslotmap_slot_ptr_raw(ptr, i64)"
        , "declare ptr @xylem_cslotmap_insert_slot(ptr, ptr)"
        , "declare ptr @xylem_cslotmap_try_slot_ptr(ptr, i64)"
+       , "declare zeroext i1 @xylem_cslotmap_next(ptr, ptr, ptr)"
        , "declare zeroext i1 @xylem_cslotmap_remove_slot(ptr, i64, ptr)"
        , "declare ptr @xylem_cslotmap_clone_shell(ptr)"
        , "declare void @xylem_cslotmap_free(ptr)"

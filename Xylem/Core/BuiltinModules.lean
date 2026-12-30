@@ -8,8 +8,10 @@ Registry of compiler-implemented namespaces and which of them need an `import`.
 - **Always in scope:** primitives, `String`/`StrSlice`/`Array`/`Slice`/`Box`, `Ord`/`Hash`,
   `Maybe`/`Result`/`Ordering`/`IoError`, and `Console`/`File`/`FileStat`.
 - **Import required (`BuiltinModule`):** heap containers, parallelism, concurrency, and OS services.
-  These have no `.xy` source: `import Std.Channel` is resolved here rather than on disk, so their
-  type names, constructors, and namespaces stay free for user code until a module imports them.
+  `import Std.Channel` is resolved here rather than on disk, so their type names, constructors, and
+  namespaces stay free for user code until a module imports them. A module with `hasLibrary` also has
+  an `.xy` file of the same name (`std/Std/SlotMap.xy`) whose functions join the compiler's:
+  one import gives both `SlotMap.get` and `SlotMap.fold`.
 - **Prelude extensions:** ordinary `.xy` modules whose functions share a namespace with an
   always-in-scope type (`Array.map` next to `Array.push`), imported implicitly on first use.
 -/
@@ -21,13 +23,16 @@ structure BuiltinModule where
   layer : Layer
   /-- Surface type names this module provides, with whether constructors are visible (`T(..)`). -/
   types : List (String × Bool) := []
+  /-- Also has library functions in an `.xy` file of the same name. -/
+  hasLibrary : Bool := false
   deriving Repr
 
 def builtinModules : List BuiltinModule :=
   [ { moduleName := "Std.Arena", ns := "Arena", layer := .core, types := [("Arena", false), ("ArenaId", false)] }
-  , { moduleName := "Std.SlotMap", ns := "SlotMap", layer := .core, types := [("SlotMap", false), ("SlotId", false)] }
+  , { moduleName := "Std.SlotMap", ns := "SlotMap", layer := .core, types := [("SlotMap", false), ("SlotId", false)]
+    , hasLibrary := true }
   , { moduleName := "Std.CompactSlotMap", ns := "CompactSlotMap", layer := .core
-    , types := [("CompactSlotMap", false), ("CompactSlotId", false)] }
+    , types := [("CompactSlotMap", false), ("CompactSlotId", false)], hasLibrary := true }
   , { moduleName := "Std.SecondaryMap", ns := "SecondaryMap", layer := .core, types := [("SecondaryMap", false)] }
   , { moduleName := "Std.CompactSecondaryMap", ns := "CompactSecondaryMap", layer := .core
     , types := [("CompactSecondaryMap", false)] }

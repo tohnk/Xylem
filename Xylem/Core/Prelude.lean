@@ -4,12 +4,16 @@ import Xylem.Core.TypeCheck
 namespace Xylem.Core
 
 /-!
-Implicit imports for prelude extensions (`BuiltinModules.preludeExtensions`).
+Implicit imports for prelude extensions (`BuiltinModules.preludeExtensions`) and for the library
+files of compiler-implemented modules.
 
 `Array.push` is compiler-implemented and `Array.map` is ordinary Xylem code in `std/Std/Array.xy`,
 but both are spelled `Array.*`. When a module mentions an extension function and has not imported
 the extension itself, `parseModule` adds `import Std.Array` for it. Modules that use only
 compiler-implemented functions get no extra import, so nothing else is loaded or checked.
+
+`std/Std/SlotMap.xy` adds functions to the compiler-implemented `Std.SlotMap`. Inside that file, the
+compiler's half of the module is in scope as if imported.
 -/
 
 /-- First use of each extension namespace through a function the compiler does not implement. -/
@@ -34,7 +38,11 @@ def addImplicitImports (toks : List Token) (m : Module) : Module :=
     | some (_, moduleName, layer) =>
       if m.name == moduleName || !Layer.canImport m.layer layer || m.imports.any (fun i => i.aliasName == ns) then none
       else some { moduleName := moduleName, aliasName := ns, exposingItems := [], span := sp : ImportDecl }
-  { m with imports := m.imports ++ implicit }
+  let ownBuiltins := ((findBuiltinModule? m.name).filter (·.hasLibrary)).toList.map fun b =>
+    { moduleName := b.moduleName, aliasName := b.ns, span := m.span
+    , exposingItems := b.types.map (fun (n, isOpen) =>
+        { name := n, kind := if isOpen then .openType else .opaqueType, span := m.span }) : ImportDecl }
+  { m with imports := ownBuiltins ++ m.imports ++ implicit }
 
 /-- Parse a source file as part of a program: `parse` plus implicit prelude imports. -/
 def parseModule (source : String) : Except ParseError Module :=

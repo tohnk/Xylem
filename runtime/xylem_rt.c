@@ -1119,6 +1119,18 @@ static void xylem_fifo_push_u32(uint32_t **q, int64_t *head, int64_t *len, int64
     *len += 1;
 }
 
+/* Index of the first live slot at or after `start`, or -1. `occupied` holds only 0 and 1. */
+static int64_t xylem_next_live_slot(const uint8_t *occupied, int64_t used, int64_t start) {
+    if (start >= used) {
+        return -1;
+    }
+    if (occupied[start] != 0) {
+        return start; /* skips the search on dense maps */
+    }
+    const uint8_t *hit = (const uint8_t *)memchr(occupied + start, 1, (size_t)(used - start));
+    return hit == NULL ? -1 : (int64_t)(hit - occupied);
+}
+
 static uint32_t xylem_fifo_pop_u32(uint32_t *q, int64_t *head, int64_t *len, int64_t cap) {
     uint32_t val = q[*head];
     *head = (*head + 1) % cap;
@@ -1233,6 +1245,29 @@ void *xylem_slotmap_try_slot_ptr(const XySlotMap *sm, uint64_t id_uid, uint32_t 
         return NULL;
     }
     return (void *)(sm->data + (size_t)idx * (size_t)sm->elem_size);
+}
+
+/* Matches the LLVM layout of `SlotId`: { i64 uid, i32 gen, i32 idx }. */
+typedef struct XySlotId {
+    uint64_t uid;
+    uint32_t gen;
+    uint32_t idx;
+} XySlotId;
+
+/* The live slot after `prev`, or the first one when `prev` is NULL. Only the index of `prev` counts,
+ * so a slot removed mid-loop still marks its place. An ID from another map finds nothing. */
+bool xylem_slotmap_next(const XySlotMap *sm, const XySlotId *prev, XySlotId *out) {
+    if (prev != NULL && prev->uid != sm->uid) {
+        return false;
+    }
+    int64_t idx = xylem_next_live_slot(sm->occupied, sm->used, prev == NULL ? 0 : (int64_t)prev->idx + 1);
+    if (idx < 0) {
+        return false;
+    }
+    out->uid = sm->uid;
+    out->gen = sm->gens[idx];
+    out->idx = (uint32_t)idx;
+    return true;
 }
 
 bool xylem_slotmap_remove_slot(XySlotMap *sm, uint64_t id_uid, uint32_t idx, uint32_t gen, void *out_elem) {
@@ -1400,6 +1435,19 @@ void *xylem_cslotmap_try_slot_ptr(const XyCompactSlotMap *sm, uint64_t packed_id
         return NULL;
     }
     return (void *)(sm->data + (size_t)idx * (size_t)sm->elem_size);
+}
+
+/* As `xylem_slotmap_next`, for packed IDs. */
+bool xylem_cslotmap_next(const XyCompactSlotMap *sm, const uint64_t *prev, uint64_t *out) {
+    if (prev != NULL && (uint16_t)(*prev >> 48) != sm->uid) {
+        return false;
+    }
+    int64_t idx = xylem_next_live_slot(sm->occupied, sm->used, prev == NULL ? 0 : (int64_t)(*prev & 0xFFFFFFULL) + 1);
+    if (idx < 0) {
+        return false;
+    }
+    *out = ((uint64_t)sm->uid << 48) | ((uint64_t)(sm->gens[idx] & 0xFFFFFFU) << 24) | (uint64_t)idx;
+    return true;
 }
 
 bool xylem_cslotmap_remove_slot(XyCompactSlotMap *sm, uint64_t packed_id, void *out_elem) {

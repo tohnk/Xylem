@@ -11,6 +11,7 @@ import Xylem.Pure.TptpExport
 import Xylem.Shell.Toolchain
 import Xylem.Shell.Hammer
 import Tests.Ownership
+import Tests.SlotMap
 
 open Xylem.Core
 open Xylem.Pure
@@ -317,7 +318,7 @@ private def testUnitCore : IO Unit := do
 private partial def withStdSources (files : List (String × String)) : IO (List (String × String)) := do
   let mods := files.filterMap fun (_, src) => (parseModule src).toOption
   let missing? := (mods.flatMap (·.imports)).find? fun imp =>
-    imp.moduleName.startsWith "Std." && (findBuiltinModule? imp.moduleName).isNone && !mods.any (·.name == imp.moduleName)
+    imp.moduleName.startsWith "Std." && (findBuiltinModule? imp.moduleName).all (·.hasLibrary) && !mods.any (·.name == imp.moduleName)
   match missing? with
   | none => return files
   | some imp =>
@@ -11138,6 +11139,20 @@ def testOwnershipSuite (tc : Toolchain) : IO Unit := do
         throw <| IO.userError s!"FAIL [ownership rejects: {what}]: expected `{needle}`, got `{e.message}`"
   runNativeCase tc "ownership_generic_copies" [("Run1.xy", Xylem.Tests.ownershipNative)] [] "ada!|a|fallback|10|deep\nada!\n"
 
+/-- Looping over a `SlotMap` or `CompactSlotMap` without consuming it. -/
+def testSlotMapLoopsSuite (tc : Toolchain) : IO Unit := do
+  for (label, rename) in
+      ([("slotmap", id), ("compact_slotmap", fun s => (s.replace "SlotMap" "CompactSlotMap").replace "SlotId" "CompactSlotId")]
+        : List (String × (String -> String))) do
+    let self := s!"import Std.SlotMap\n\nmain : Bool\nmain = SlotMap.test_{label}_loops ()\n"
+    runDifferentialCase tc s!"{label}_library_self_test" (rename s!"core module Self exposing (main)\n\n{self}") (.ok (.bool true))
+    runDifferentialCase tc s!"{label}_next_edges" (rename Xylem.Tests.slotMapNextEdges) (.ok (.bool true))
+    runDifferentialCase tc s!"{label}_churn" (rename Xylem.Tests.slotMapChurn) (.ok (.int Xylem.Tests.slotMapChurnExpected))
+    runNativeCase tc s!"{label}_owned_elements" [("Owned.xy", rename Xylem.Tests.slotMapOwnedElements)] []
+      "alice!\ncarol!\ncarol! same 44\n"
+    for (what, needle, files) in Xylem.Tests.slotMapRejected do
+      assertRejectModules s!"{label} rejects: {what}" (files.map fun (f, src) => (rename f, rename src)) (rename needle)
+
 /-- Every suite by name. `xylem_test` runs them all; `xylem_test <name>...` runs only those, so
     independent suites can be run as parallel processes (each suite owns its `out/` paths). -/
 def suites : List (String × (Toolchain -> IO Unit)) :=
@@ -11159,6 +11174,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("imports", testImportsAndStdAdditionsSuite)
   , ("tuplecase", testTupleCaseVerificationSuite)
   , ("ownership", testOwnershipSuite)
+  , ("slotmap", testSlotMapLoopsSuite)
   ]
 
 def main (args : List String) : IO UInt32 := do

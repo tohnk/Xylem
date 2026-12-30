@@ -1778,6 +1778,12 @@ def evalSlotMapDrainLoop (prog : CoreProgram) (step : ValEnv -> CoreExpr -> Eval
     | .ok acc' => evalSlotMapDrainLoop prog step fnVal rest acc'
     | other => other
 
+/-- First live slot of `slots`, with its generation. The head of the list has index `i`. -/
+def nextLiveSlot : List (Int × Option Val) -> Nat -> Option (Nat × Int)
+  | [], _ => none
+  | (gen, some _) :: _, i => some (i, gen)
+  | (_, none) :: rest, i => nextLiveSlot rest (i + 1)
+
 def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
     (op : CorePrimOp) (argVals : List Val) (retTy : Ty) : EvalResult :=
   match op with
@@ -1814,6 +1820,21 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
             else .ok (.ctor maybeName 0 [])
           | _ => .ok (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for SlotMap.get"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .slotMapNext =>
+    match argVals with
+    | [.slotMap uid slots _ _, .ctor _ _ prev] =>
+      match retTy with
+      | .adt maybeName =>
+        -- `prev` marks a position by its index alone, so an entity removed mid-loop does not end the loop.
+        let start? : Option Nat :=
+          match prev with
+          | [.slotId idUid idx _] => if idUid != uid then none else some (idx.toNat + 1)
+          | _ => some 0
+        match start?.bind (fun start => nextLiveSlot (slots.drop start) start) with
+        | some (idx, gen) => .ok (.ctor maybeName 1 [.slotId uid (Int.ofNat idx) gen])
+        | none => .ok (.ctor maybeName 0 [])
+      | _ => .internalError "unexpected return type for SlotMap.next"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .slotMapSet =>
     match argVals with
@@ -1895,6 +1916,21 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
             else .ok (.ctor maybeName 0 [])
           | _ => .ok (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for CompactSlotMap.get"
+    | _ => .internalError "type/arity mismatch in Core IR primCall"
+  | .compactSlotMapNext =>
+    match argVals with
+    | [.compactSlotMap uid slots _ _, .ctor _ _ prev] =>
+      match retTy with
+      | .adt maybeName =>
+        -- `prev` marks a position by its index alone, so an entity removed mid-loop does not end the loop.
+        let start? : Option Nat :=
+          match prev with
+          | [.compactSlotId idUid idx _] => if idUid != uid then none else some (idx.toNat + 1)
+          | _ => some 0
+        match start?.bind (fun start => nextLiveSlot (slots.drop start) start) with
+        | some (idx, gen) => .ok (.ctor maybeName 1 [.compactSlotId uid (Int.ofNat idx) gen])
+        | none => .ok (.ctor maybeName 0 [])
+      | _ => .internalError "unexpected return type for CompactSlotMap.next"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSlotMapSet =>
     match argVals with

@@ -370,7 +370,7 @@ theorem evalPrimCall_mono {prog : CoreProgram}
     (h : evalPrimCall prog step1 op argVals retTy = res) :
     evalPrimCall prog step2 op argVals retTy = res := by
   cases op with
-  | vecNew _ | arenaTryGet | slotMapGet | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapSet | compactSlotMapRemove
+  | vecNew _ | arenaTryGet | slotMapGet | slotMapNext | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapNext | compactSlotMapSet | compactSlotMapRemove
   | secMapSet | secMapGet | secMapRemove | compactSecMapSet | compactSecMapGet | compactSecMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | dirCwd | fileIsDir | fileStat | fileSeek | fileTryLock | envAll | trapCatchPure
   | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub
   | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub | strSliceCharAt =>
@@ -3018,7 +3018,7 @@ def TagCtx.refineBranch (prog : CoreProgram) (tctx : TagCtx) (scrut : Atom) (k :
     else tctx
   | _ => tctx
 
-/-- Static typing for all 31 pure Core IR `CorePrimOp`s (excludes Layer 3 `taskScope`/`taskSpawn`). -/
+/-- Static typing for every pure Core IR `CorePrimOp` (excludes Layer 3 `taskScope`/`taskSpawn`). -/
 def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (retTy : Ty) : Prop :=
   match op with
   | .vecNew dim =>
@@ -3042,6 +3042,9 @@ def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (r
       stripBorrows t1 = .slotMap e1 ∧ stripBorrows t2 = .slotId e2 ∧
       retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
       stripBorrows tOut = stripBorrows e1
+  | .slotMapNext =>
+    ∃ e1 e2 t1 mn tId, argTys = [t1, .adt mn] ∧ stripBorrows t1 = .slotMap e1 ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tId] ∧ stripBorrows tId = .slotId e2
   | .slotMapSet =>
     ∃ e1 e2 t1 t2 t3, argTys = [t1, t2, t3] ∧
       stripBorrows t1 = .slotMap e1 ∧ stripBorrows t2 = .slotId e2 ∧
@@ -3066,6 +3069,9 @@ def PurePrimOpHasTy (prog : CoreProgram) (op : CorePrimOp) (argTys : List Ty) (r
       stripBorrows t1 = .compactSlotMap e1 ∧ stripBorrows t2 = .compactSlotId e2 ∧
       retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tOut] ∧
       stripBorrows tOut = stripBorrows e1
+  | .compactSlotMapNext =>
+    ∃ e1 e2 t1 mn tId, argTys = [t1, .adt mn] ∧ stripBorrows t1 = .compactSlotMap e1 ∧
+      retTy = .adt mn ∧ AdtHasCtor prog mn 0 [] ∧ AdtHasCtor prog mn 1 [tId] ∧ stripBorrows tId = .compactSlotId e2
   | .compactSlotMapSet =>
     ∃ e1 e2 t1 t2 t3, argTys = [t1, t2, t3] ∧
       stripBorrows t1 = .compactSlotMap e1 ∧ stripBorrows t2 = .compactSlotId e2 ∧
@@ -3716,7 +3722,7 @@ private theorem resultHasTy_ite {prog : CoreProgram} {c : Bool} {r1 r2 : EvalRes
   cases c <;> assumption
 
 /-- **Core IR Primitive-Call Type Soundness (`evalPrimCall_type_sound`):**
-    Covers ALL 31 pure `CorePrimOp`s (`Vec2/3/4`, `Arena`, `SlotMap`, `CompactSlotMap`,
+    Covers every pure `CorePrimOp` (`Vec2/3/4`, `Arena`, `SlotMap`, `CompactSlotMap`,
     `SecondaryMap`, `GcArena` including `compact`, `Par.join`/`Par.map`, `Array`, `Slice`,
     `String`/`StrSlice`). Well-typed arguments NEVER produce `.internalError` and preserve
     `ValHasTy` (including `SlotMap`/`CompactSlotMap` freelist & `Nodup` invariants). -/
@@ -3792,6 +3798,18 @@ theorem evalPrimCall_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr 
             · exact valHasTy_ctor_of_adtHasCtor hC1
                 (.cons (hOut.symm ▸ hSlots (slotGen, some v) (List.mem_of_getElem? hGet) v rfl) .nil)
             · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+  | slotMapNext =>
+    rcases hOp with ⟨e1, e2, t1, mn, tId, rfl, h1, rfl, hC0, hC1, hId⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1
+    cases hv1 with | slotMap uid slots freeList liveLen _ _ _ _ =>
+      cases hv2 with
+      | ctorUnboxed _ madt inner _ hF hRepr _ => exact absurd hRepr ((hC0 madt hF).1 inner)
+      | ctorRegistered _ _ _ _ prev _ _ _ _ _ | ctorBuiltin _ _ prev _ =>
+        simp only [evalPrimCall]
+        split
+        · exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hId.symm ▸ ValHasTyCore.slotId _ _ _ _) .nil)
+        · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
   | slotMapSet =>
     rcases hOp with ⟨e1, e2, t1, t2, t3, rfl, h1, h2, h3, hR⟩
     rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
@@ -3964,6 +3982,18 @@ theorem evalPrimCall_type_sound {prog : CoreProgram} {step : ValEnv -> CoreExpr 
             · exact valHasTy_ctor_of_adtHasCtor hC1
                 (.cons (hOut.symm ▸ hSlots (slotGen, some v) (List.mem_of_getElem? hGet) v rfl) .nil)
             · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
+  | compactSlotMapNext =>
+    rcases hOp with ⟨e1, e2, t1, mn, tId, rfl, h1, rfl, hC0, hC1, hId⟩
+    rcases listValHasTy_inv2 hArgs with ⟨v1, v2, rfl, hv1, hv2⟩
+    rw [h1] at hv1
+    cases hv1 with | compactSlotMap uid slots freeList liveLen _ _ _ _ =>
+      cases hv2 with
+      | ctorUnboxed _ madt inner _ hF hRepr _ => exact absurd hRepr ((hC0 madt hF).1 inner)
+      | ctorRegistered _ _ _ _ prev _ _ _ _ _ | ctorBuiltin _ _ prev _ =>
+        simp only [evalPrimCall]
+        split
+        · exact valHasTy_ctor_of_adtHasCtor hC1 (.cons (hId.symm ▸ ValHasTyCore.compactSlotId _ _ _ _) .nil)
+        · exact valHasTy_ctor_of_adtHasCtor hC0 .nil
   | compactSlotMapSet =>
     rcases hOp with ⟨e1, e2, t1, t2, t3, rfl, h1, h2, h3, hR⟩
     rcases listValHasTy_inv3 hArgs with ⟨v1, v2, v3, rfl, hv1, hv2, hv3⟩
@@ -5334,6 +5364,160 @@ theorem slotMapRemove_then_get_nothing {prog : CoreProgram} {step : ValEnv -> Co
             unfold evalPrimCall; dsimp only
             simp [List.getElem?_set_self hIdxLt]
         · cases hRem
+
+/-! ### `SlotMap.next`: looping visits every live slot once -/
+
+/-- `nextLiveSlot` finds the first live slot of a list whose head has index `i`, and skips none. -/
+theorem nextLiveSlot_some {slots : List (Int × Option Val)} {i j : Nat} {gen : Int}
+    (h : nextLiveSlot slots i = some (j, gen)) :
+    ∃ k v, j = i + k ∧ slots[k]? = some (gen, some v) ∧
+      ∀ m, m < k → ∀ g w, slots[m]? ≠ some (g, some w) := by
+  induction slots generalizing i with
+  | nil => simp [nextLiveSlot] at h
+  | cons s rest ih =>
+    rcases s with ⟨g0, v0⟩
+    cases v0 with
+    | some v =>
+      simp only [nextLiveSlot, Option.some.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, rfl⟩
+      exact ⟨0, v, rfl, rfl, fun m hm => absurd hm (Nat.not_lt_zero m)⟩
+    | none =>
+      simp only [nextLiveSlot] at h
+      rcases ih h with ⟨k, v, hj, hk, hskip⟩
+      refine ⟨k + 1, v, by omega, by simpa using hk, ?_⟩
+      intro m hm g w
+      cases m with
+      | zero => simp
+      | succ m' => simpa using hskip m' (by omega) g w
+
+theorem nextLiveSlot_none {slots : List (Int × Option Val)} {i : Nat}
+    (h : nextLiveSlot slots i = none) : ∀ (m : Nat) (g : Int) (w : Val), slots[m]? ≠ some (g, some w) := by
+  induction slots generalizing i with
+  | nil => simp
+  | cons s rest ih =>
+    rcases s with ⟨g0, v0⟩
+    cases v0 with
+    | some v => simp [nextLiveSlot] at h
+    | none =>
+      simp only [nextLiveSlot] at h
+      intro m g w
+      cases m with
+      | zero => simp
+      | succ m' => simpa using ih h m' g w
+
+/-- **`SlotMap.next` returns a live ID and skips nothing.** After position `prev` (or from the start),
+    the returned index is the first live one, and `SlotMap.get` on the returned ID succeeds. -/
+theorem slotMapNext_live {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid : Int} {slots : List (Int × Option Val)} {freeList : List Nat} {liveLen : Nat}
+    {pn mn mg : String} {tag : Nat} {prev : List Val} {start : Nat} {id : Val}
+    (hStart : (prev = [] ∧ start = 0) ∨ ∃ idx gen, prev = [.slotId uid idx gen] ∧ start = idx.toNat + 1)
+    (hNext : evalPrimCall prog step .slotMapNext
+      [.slotMap uid slots freeList liveLen, .ctor pn tag prev] (.adt mn) = .ok (.ctor mn 1 [id])) :
+    ∃ j gen v, id = .slotId uid (Int.ofNat j) gen ∧ start ≤ j ∧ slots[j]? = some (gen, some v) ∧
+      (∀ m, start ≤ m → m < j → ∀ g w, slots[m]? ≠ some (g, some w)) ∧
+      evalPrimCall prog step .slotMapGet [.slotMap uid slots freeList liveLen, id] (.adt mg) =
+        .ok (.ctor mg 1 [v]) := by
+  have hScan : ∃ j gen, nextLiveSlot (slots.drop start) start = some (j, gen) ∧
+      id = .slotId uid (Int.ofNat j) gen := by
+    rcases hStart with ⟨rfl, rfl⟩ | ⟨idx, g, rfl, rfl⟩ <;>
+    · simp only [evalPrimCall, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Option.bind_some] at hNext
+      split at hNext
+      · rename_i j gen hj
+        simp only [EvalResult.ok.injEq, Val.ctor.injEq, List.cons.injEq, and_true, true_and] at hNext
+        exact ⟨j, gen, hj, hNext.symm⟩
+      · simp at hNext
+  rcases hScan with ⟨j, gen, hj, rfl⟩
+  rcases nextLiveSlot_some hj with ⟨k, v, rfl, hk, hskip⟩
+  rw [List.getElem?_drop] at hk
+  have hLt : start + k < slots.length := by
+    rcases Nat.lt_or_ge (start + k) slots.length with h | h
+    · exact h
+    · rw [List.getElem?_eq_none h] at hk; cases hk
+  refine ⟨start + k, gen, v, rfl, by omega, hk, ?_, ?_⟩
+  · intro m hm1 hm2 g w
+    have := hskip (m - start) (by omega) g w
+    rwa [List.getElem?_drop, show start + (m - start) = m by omega] at this
+  · have hNotOob : (uid != uid || decide (Int.ofNat (start + k) < 0) ||
+        decide (Int.ofNat (start + k) ≥ Int.ofNat slots.length)) = false := by
+      simp only [bne_self_eq_false, Bool.false_or, Bool.or_eq_false_iff, decide_eq_false_iff_not]
+      exact ⟨by simp only [Int.ofNat_eq_natCast]; omega, by simp only [Int.ofNat_eq_natCast]; omega⟩
+    have hNat : (Int.ofNat (start + k)).toNat = start + k := rfl
+    simp only [evalPrimCall, hNotOob, Bool.false_eq_true, ↓reduceIte, hNat, hk, beq_self_eq_true]
+
+/-- **`SlotMap.next` ends only when nothing is left:** `Nothing` means no live slot at or after the start. -/
+theorem slotMapNext_done {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid : Int} {slots : List (Int × Option Val)} {freeList : List Nat} {liveLen : Nat}
+    {pn mn : String} {tag : Nat} {prev : List Val} {start : Nat}
+    (hStart : (prev = [] ∧ start = 0) ∨ ∃ idx gen, prev = [.slotId uid idx gen] ∧ start = idx.toNat + 1)
+    (hNext : evalPrimCall prog step .slotMapNext
+      [.slotMap uid slots freeList liveLen, .ctor pn tag prev] (.adt mn) = .ok (.ctor mn 0 [])) :
+    ∀ m, start ≤ m → ∀ g w, slots[m]? ≠ some (g, some w) := by
+  have hScan : nextLiveSlot (slots.drop start) start = none := by
+    rcases hStart with ⟨rfl, rfl⟩ | ⟨idx, g, rfl, rfl⟩ <;>
+    · simp only [evalPrimCall, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Option.bind_some] at hNext
+      split at hNext
+      · simp at hNext
+      · assumption
+  intro m hm g w
+  have := nextLiveSlot_none hScan (m - start) g w
+  rwa [List.getElem?_drop, show start + (m - start) = m by omega] at this
+
+/-- **`CompactSlotMap.next` returns a live ID and skips nothing.** After position `prev` (or from the start),
+    the returned index is the first live one, and `CompactSlotMap.get` on the returned ID succeeds. -/
+theorem compactSlotMapNext_live {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid : Int} {slots : List (Int × Option Val)} {freeList : List Nat} {liveLen : Nat}
+    {pn mn mg : String} {tag : Nat} {prev : List Val} {start : Nat} {id : Val}
+    (hStart : (prev = [] ∧ start = 0) ∨ ∃ idx gen, prev = [.compactSlotId uid idx gen] ∧ start = idx.toNat + 1)
+    (hNext : evalPrimCall prog step .compactSlotMapNext
+      [.compactSlotMap uid slots freeList liveLen, .ctor pn tag prev] (.adt mn) = .ok (.ctor mn 1 [id])) :
+    ∃ j gen v, id = .compactSlotId uid (Int.ofNat j) gen ∧ start ≤ j ∧ slots[j]? = some (gen, some v) ∧
+      (∀ m, start ≤ m → m < j → ∀ g w, slots[m]? ≠ some (g, some w)) ∧
+      evalPrimCall prog step .compactSlotMapGet [.compactSlotMap uid slots freeList liveLen, id] (.adt mg) =
+        .ok (.ctor mg 1 [v]) := by
+  have hScan : ∃ j gen, nextLiveSlot (slots.drop start) start = some (j, gen) ∧
+      id = .compactSlotId uid (Int.ofNat j) gen := by
+    rcases hStart with ⟨rfl, rfl⟩ | ⟨idx, g, rfl, rfl⟩ <;>
+    · simp only [evalPrimCall, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Option.bind_some] at hNext
+      split at hNext
+      · rename_i j gen hj
+        simp only [EvalResult.ok.injEq, Val.ctor.injEq, List.cons.injEq, and_true, true_and] at hNext
+        exact ⟨j, gen, hj, hNext.symm⟩
+      · simp at hNext
+  rcases hScan with ⟨j, gen, hj, rfl⟩
+  rcases nextLiveSlot_some hj with ⟨k, v, rfl, hk, hskip⟩
+  rw [List.getElem?_drop] at hk
+  have hLt : start + k < slots.length := by
+    rcases Nat.lt_or_ge (start + k) slots.length with h | h
+    · exact h
+    · rw [List.getElem?_eq_none h] at hk; cases hk
+  refine ⟨start + k, gen, v, rfl, by omega, hk, ?_, ?_⟩
+  · intro m hm1 hm2 g w
+    have := hskip (m - start) (by omega) g w
+    rwa [List.getElem?_drop, show start + (m - start) = m by omega] at this
+  · have hNotOob : (uid != uid || decide (Int.ofNat (start + k) < 0) ||
+        decide (Int.ofNat (start + k) ≥ Int.ofNat slots.length)) = false := by
+      simp only [bne_self_eq_false, Bool.false_or, Bool.or_eq_false_iff, decide_eq_false_iff_not]
+      exact ⟨by simp only [Int.ofNat_eq_natCast]; omega, by simp only [Int.ofNat_eq_natCast]; omega⟩
+    have hNat : (Int.ofNat (start + k)).toNat = start + k := rfl
+    simp only [evalPrimCall, hNotOob, Bool.false_eq_true, ↓reduceIte, hNat, hk, beq_self_eq_true]
+
+/-- **`CompactSlotMap.next` ends only when nothing is left:** `Nothing` means no live slot at or after the start. -/
+theorem compactSlotMapNext_done {prog : CoreProgram} {step : ValEnv -> CoreExpr -> EvalResult}
+    {uid : Int} {slots : List (Int × Option Val)} {freeList : List Nat} {liveLen : Nat}
+    {pn mn : String} {tag : Nat} {prev : List Val} {start : Nat}
+    (hStart : (prev = [] ∧ start = 0) ∨ ∃ idx gen, prev = [.compactSlotId uid idx gen] ∧ start = idx.toNat + 1)
+    (hNext : evalPrimCall prog step .compactSlotMapNext
+      [.compactSlotMap uid slots freeList liveLen, .ctor pn tag prev] (.adt mn) = .ok (.ctor mn 0 [])) :
+    ∀ m, start ≤ m → ∀ g w, slots[m]? ≠ some (g, some w) := by
+  have hScan : nextLiveSlot (slots.drop start) start = none := by
+    rcases hStart with ⟨rfl, rfl⟩ | ⟨idx, g, rfl, rfl⟩ <;>
+    · simp only [evalPrimCall, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Option.bind_some] at hNext
+      split at hNext
+      · simp at hNext
+      · assumption
+  intro m hm g w
+  have := nextLiveSlot_none hScan (m - start) g w
+  rwa [List.getElem?_drop, show start + (m - start) = m by omega] at this
 
 /-- **Deterministic Slot Retirement at 32-Bit Generation Exhaustion (`SlotMap`):**
     When `slotGen ≥ u32Max`, removing the slot vacates it WITHOUT pushing `idx` back onto

@@ -75,8 +75,8 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .sliceLen | .sliceTryGet | .sliceTrySub | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex | .arenaIdCompare
-  | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapSet | .slotMapUpdate | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
-  | .compactSlotMapNew | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapRemove | .compactSlotMapLen | .compactSlotMapDrain | .compactSlotIdCompare
+  | .slotMapNew | .slotMapInsert | .slotMapGet | .slotMapNext | .slotMapSet | .slotMapUpdate | .slotMapRemove | .slotMapLen | .slotMapDrain | .slotIdCompare
+  | .compactSlotMapNew | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapNext | .compactSlotMapSet | .compactSlotMapUpdate | .compactSlotMapRemove | .compactSlotMapLen | .compactSlotMapDrain | .compactSlotIdCompare
   | .secMapNew | .secMapGet | .secMapRemove | .secMapClear | .secMapLen
   | .compactSecMapNew | .compactSecMapGet | .compactSecMapRemove | .compactSecMapClear | .compactSecMapLen
   | .gcArenaNew | .gcArenaAlloc | .gcArenaTryGet | .gcArenaLen | .gcIdIndex | .gcIdCompare
@@ -144,8 +144,8 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .arrayGet | .arrayPush | .arrayAppend | .arrayAppendSlice | .arrayReplicate
   | .sliceGet | .sliceTryGet
   | .arenaAlloc | .arenaGet | .arenaTryGet | .arenaIdCompare
-  | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotIdCompare
-  | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapRemove | .compactSlotIdCompare
+  | .slotMapInsert | .slotMapGet | .slotMapNext | .slotMapRemove | .slotIdCompare
+  | .compactSlotMapInsert | .compactSlotMapGet | .compactSlotMapNext | .compactSlotMapRemove | .compactSlotIdCompare
   | .secMapGet | .secMapRemove | .compactSecMapGet | .compactSecMapRemove
   | .gcArenaAlloc | .gcArenaGet | .gcArenaTryGet | .gcIdCompare
   | .ordCompare
@@ -309,6 +309,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .slotMapNew => "SlotMap.new"
   | .slotMapInsert => "SlotMap.insert"
   | .slotMapGet => "SlotMap.get"
+  | .slotMapNext => "SlotMap.next"
   | .slotMapSet => "SlotMap.set"
   | .slotMapUpdate => "SlotMap.update"
   | .slotMapRemove => "SlotMap.remove"
@@ -318,6 +319,7 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .compactSlotMapNew => "CompactSlotMap.new"
   | .compactSlotMapInsert => "CompactSlotMap.insert"
   | .compactSlotMapGet => "CompactSlotMap.get"
+  | .compactSlotMapNext => "CompactSlotMap.next"
   | .compactSlotMapSet => "CompactSlotMap.set"
   | .compactSlotMapUpdate => "CompactSlotMap.update"
   | .compactSlotMapRemove => "CompactSlotMap.remove"

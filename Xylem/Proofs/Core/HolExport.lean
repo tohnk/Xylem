@@ -482,11 +482,13 @@ def builtinToCorePrimOp? : BuiltinOp -> Option CorePrimOp
   | .vecNew dim => some (.vecNew dim)
   | .arenaTryGet => some .arenaTryGet
   | .slotMapGet => some .slotMapGet
+  | .slotMapNext => some .slotMapNext
   | .slotMapSet => some .slotMapSet
   | .slotMapUpdate => some .slotMapUpdate
   | .slotMapRemove => some .slotMapRemove
   | .slotMapDrain => some .slotMapDrain
   | .compactSlotMapGet => some .compactSlotMapGet
+  | .compactSlotMapNext => some .compactSlotMapNext
   | .compactSlotMapSet => some .compactSlotMapSet
   | .compactSlotMapUpdate => some .compactSlotMapUpdate
   | .compactSlotMapRemove => some .compactSlotMapRemove
@@ -548,11 +550,13 @@ theorem corePrimOp_covered_by_builtinToCorePrimOp (pop : CorePrimOp) :
   | vecNew dim => exact ⟨.vecNew dim, rfl⟩
   | arenaTryGet => exact ⟨.arenaTryGet, rfl⟩
   | slotMapGet => exact ⟨.slotMapGet, rfl⟩
+  | slotMapNext => exact ⟨.slotMapNext, rfl⟩
   | slotMapSet => exact ⟨.slotMapSet, rfl⟩
   | slotMapUpdate => exact ⟨.slotMapUpdate, rfl⟩
   | slotMapRemove => exact ⟨.slotMapRemove, rfl⟩
   | slotMapDrain => exact ⟨.slotMapDrain, rfl⟩
   | compactSlotMapGet => exact ⟨.compactSlotMapGet, rfl⟩
+  | compactSlotMapNext => exact ⟨.compactSlotMapNext, rfl⟩
   | compactSlotMapSet => exact ⟨.compactSlotMapSet, rfl⟩
   | compactSlotMapUpdate => exact ⟨.compactSlotMapUpdate, rfl⟩
   | compactSlotMapRemove => exact ⟨.compactSlotMapRemove, rfl⟩

@@ -1,0 +1,108 @@
+core module Std.CompactSlotMap exposing
+  ( isEmpty
+  , fold
+  , ids
+  , find
+  , findId
+  , any
+  , all
+  , updateAll
+  , test_compact_slotmap_loops
+  )
+
+-- The compiler implements `new`, `insert`, `get`, `next` and the rest of `CompactSlotMap`; this file adds
+-- loops built on `next`. Every loop visits live elements in slot order.
+
+isEmpty : &CompactSlotMap (linear a) -> Bool
+isEmpty sm = CompactSlotMap.len sm == 0
+
+foldLoop : &CompactSlotMap (linear a) -> linear b -> (linear b -> CompactSlotId (linear a) -> &(linear a) -> linear b) -> Maybe (CompactSlotId (linear a)) -> Int -> linear b
+foldLoop sm acc f prev rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      case CompactSlotMap.next sm prev of
+        Nothing -> acc
+        Just id ->
+          case CompactSlotMap.get sm id of
+            Nothing -> acc
+            Just v -> foldLoop sm (f acc id v) f (Just id) (rem - 1)
+
+fold : &CompactSlotMap (linear a) -> linear b -> (linear b -> CompactSlotId (linear a) -> &(linear a) -> linear b) -> linear b
+fold sm init f = foldLoop sm init f Nothing (CompactSlotMap.len sm)
+
+ids : &CompactSlotMap (linear a) -> Array (CompactSlotId (linear a))
+ids sm = fold sm [] (\acc id _ -> Array.push acc id)
+
+findIdLoop : &CompactSlotMap (linear a) -> (&(linear a) -> Bool) -> Maybe (CompactSlotId (linear a)) -> Int -> Maybe (CompactSlotId (linear a))
+findIdLoop sm pred prev rem decreases rem =
+  case rem <= 0 of
+    True -> Nothing
+    False ->
+      case CompactSlotMap.next sm prev of
+        Nothing -> Nothing
+        Just id ->
+          case CompactSlotMap.get sm id of
+            Nothing -> Nothing
+            Just v ->
+              case pred v of
+                True -> Just id
+                False -> findIdLoop sm pred (Just id) (rem - 1)
+
+findId : &CompactSlotMap (linear a) -> (&(linear a) -> Bool) -> Maybe (CompactSlotId (linear a))
+findId sm pred = findIdLoop sm pred Nothing (CompactSlotMap.len sm)
+
+find : &'a CompactSlotMap (linear a) -> (&(linear a) -> Bool) -> Maybe (&'a (linear a))
+find sm pred =
+  case findId sm pred of
+    Just id -> CompactSlotMap.get sm id
+    Nothing -> Nothing
+
+any : &CompactSlotMap (linear a) -> (&(linear a) -> Bool) -> Bool
+any sm pred =
+  case findId sm pred of
+    Just _ -> True
+    Nothing -> False
+
+all : &CompactSlotMap (linear a) -> (&(linear a) -> Bool) -> Bool
+all sm pred = not (any sm (\v -> not (pred v)))
+
+updateLoop : CompactSlotMap (linear a) -> &(linear a -> linear a) -> Maybe (CompactSlotId (linear a)) -> Int -> CompactSlotMap (linear a)
+updateLoop sm f prev rem decreases rem =
+  case rem <= 0 of
+    True -> sm
+    False ->
+      case CompactSlotMap.next &sm prev of
+        Nothing -> sm
+        Just id ->
+          let (sm, _) = CompactSlotMap.update sm id (\v -> f v)
+          in updateLoop sm f (Just id) (rem - 1)
+
+-- Replace every element with `f` of it. IDs stay valid.
+updateAll : CompactSlotMap (linear a) -> (linear a -> linear a) -> CompactSlotMap (linear a)
+updateAll sm f =
+  let n = CompactSlotMap.len &sm
+  in updateLoop sm &f Nothing n
+
+test_compact_slotmap_loops : Unit -> Bool
+test_compact_slotmap_loops () =
+  let sm = CompactSlotMap.new ()
+      okEmpty = isEmpty &sm && Array.isEmpty &(ids &sm) && all &sm (\v -> v == &0) && not (any &sm (\v -> v == &0))
+      (sm, a) = CompactSlotMap.insert sm 10
+      (sm, b) = CompactSlotMap.insert sm 20
+      (sm, d) = CompactSlotMap.insert sm 30
+      (sm, _) = CompactSlotMap.remove sm b
+      okIds = ids &sm == [a, d]
+      sm = updateAll sm (\v -> v + 1)
+      okSum = fold &sm 0 (\acc _ v -> acc + copy v) == 42
+      okFind = findId &sm (\v -> copy v > 11) == Just d
+      okGet =
+        case find &sm (\v -> copy v > 11) of
+          Just v -> v == &31
+          Nothing -> False
+      okAll = all &sm (\v -> copy v > 10) && not (all &sm (\v -> copy v > 11))
+      okLive =
+        case CompactSlotMap.get &sm a of
+          Just v -> v == &11
+          Nothing -> False
+  in okEmpty && okIds && okSum && okFind && okGet && okAll && okLive

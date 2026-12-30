@@ -1,0 +1,22 @@
+proof Std.Array
+
+-- Why the private loops never read outside the array. `xylem verify` checks each condition against the
+-- loop and against every call of it, so a wrong one leaves the function unproven.
+
+-- `reverseLoop` swaps inwards from both ends; the ends may pass each other by one when it stops.
+traps_unless reverseLoop (arr : Array a) (lo : Int) (hi : Int) : 0 <= lo /\ lo <= hi + 1 /\ hi < Array.length arr
+
+-- The other loops read position `i` with `rem` steps to go: the steps left must fit in what is left.
+traps_unless mapLoop (src : Array a) (f : a -> b) (i : Int) (rem : Int) (acc : Array b) : 0 <= i /\ i + rem <= Array.length src
+traps_unless foldLoop (src : Array a) (acc : b) (f : b -> a -> b) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length src
+traps_unless containsLoop (xs : Array a) (needle : a) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length xs
+traps_unless anyLoop (xs : Array a) (pred : a -> Bool) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length xs
+traps_unless allLoop (xs : Array a) (pred : a -> Bool) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length xs
+traps_unless findLoop (xs : Array a) (pred : a -> Bool) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length xs
+traps_unless findIndexLoop (xs : Array a) (pred : a -> Bool) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length xs
+traps_unless indexOfLoop (xs : Array a) (needle : a) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length xs
+traps_unless mapIndexedLoop (src : Array a) (f : Int -> a -> b) (i : Int) (rem : Int) (acc : Array b) : 0 <= i /\ i + rem <= Array.length src
+traps_unless foldIndexedLoop (src : Array a) (acc : b) (f : Int -> b -> a -> b) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length src
+traps_unless flatMapLoop (src : Array a) (f : a -> Array b) (i : Int) (rem : Int) (acc : Array b) : 0 <= i /\ i + rem <= Array.length src
+traps_unless zipRefLoop (xs : Array a) (ys : Array b) (i : Int) (rem : Int) (acc : Array (a, b)) : 0 <= i /\ i + rem <= Array.length xs /\ i + rem <= Array.length ys
+traps_unless enumerateLoop (xs : Array a) (i : Int) (rem : Int) (acc : Array (Int, a)) : 0 <= i /\ i + rem <= Array.length xs

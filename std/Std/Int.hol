@@ -1,0 +1,4 @@
+proof Std.Int
+
+-- `Int.minValue` has no positive counterpart that fits in `Int`.
+traps_unless abs (x : Int) : i64Min < x

@@ -82,8 +82,9 @@ sortBy arr cmp =
 sort : Ord a => Array a -> Array a
 sort arr = sortBy arr (\x y -> Ord.compare x y)
 
+-- Counts down from `hi - lo + 1`: when the two ends pass each other, `hi - lo` is -1.
 reverseLoop : Array a -> Int -> Int -> Array a
-reverseLoop arr lo hi decreases hi - lo =
+reverseLoop arr lo hi decreases hi - lo + 1 =
   case lo >= hi of
     True -> arr
     False ->

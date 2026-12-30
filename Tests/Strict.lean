@@ -1,6 +1,7 @@
 /-!
 `no_traps_in_core` and library code, checked by `testStrictLibrarySuite`: which library functions strict
-`core` code may call, conditions on them, and handing over functions that vary from call to call.
+`core` code may call, conditions on them, handing over functions that vary from call to call, and the
+facts stated in the library's own proof files.
 -/
 
 namespace Xylem.Tests
@@ -121,5 +122,62 @@ def steadyCallers : List (String × String × Bool) :=
 def steadyModule : String :=
   "core module V exposing (steady)\n\nsteady : (Int -> Int) -> Int\nsteady f =\n  let a = f 1\n      b = f 1\n" ++
   "  in case a == b of\n    True -> 1\n    False -> 10 / 0\n"
+
+/-- Strict `core` code that calls every function `std/Std/Array.hol` and `std/Std/Int.hol` settle. -/
+def strictStdUses : String :=
+  r#"core module V exposing (read, build, own, ints)
+
+import Std.Array
+import Std.Int
+
+read : &Array Int -> Int -> Int
+read xs n =
+  let found = Array.contains xs &n && Array.any xs (\x -> copy x > n) && Array.all xs (\x -> copy x > n)
+      ends = Array.isEmpty xs || Array.first xs == Array.last xs || Array.find xs (\x -> copy x > n) == Nothing
+      spots = Array.findIndex xs (\x -> copy x > n) == Array.indexOf xs &n
+      sums = Array.fold xs 0 (\_acc x -> copy x) == Array.foldIndexed xs 0 (\i _acc _x -> i)
+      parts = Slice.len (Array.takeSlice xs n) == Slice.len (Array.dropSlice xs n)
+  in case found && ends && spots && sums && parts of
+    True -> 1
+    False -> 0
+
+build : &Array Int -> Array Int
+build xs =
+  let mapped = Array.mapIndexed &(Array.map xs (\x -> copy x)) (\i _x -> i)
+      wide = Array.extend (Array.flatMap &mapped (\x -> [copy x, 0])) xs
+  in case Array.length &(Array.zipRef xs &wide) == Array.length &(Array.enumerate xs) of
+    True -> wide
+    False -> mapped
+
+own : Array Int -> Int -> Array (Int, Int)
+own xs n =
+  let kept = Array.filter (Array.reverse xs) (\x -> copy x > n)
+  in Array.zip (Array.take (copy &kept) n) (Array.drop kept n)
+
+ints : Int -> Int
+ints x =
+  case x > Int.minValue of
+    True -> Int.clamp (Int.abs x) (Int.min x 0) (Int.max x 9)
+    False -> 0
+"#
+
+/-- `(what, body of a strict core module, expected error or "" for success)`, with the library's own proof files. -/
+def strictStdCalls : List (String × String × String) :=
+  [ ("`Int.abs` of any number", "g : Int -> Int\ng x = Int.abs x\n", "precondition_Std.Int.abs")
+  , ("`Int.abs` of a negative number that may be the smallest", "g : Int -> Int\ng x =\n  case x < 0 of\n    True -> Int.abs x\n    False -> x\n",
+      "precondition_Std.Int.abs")
+  , ("`Array.sort`", "g : Array Int -> Array Int\ng xs = Array.sort xs\n", "does not allow `Std.Array.sort`")
+  , ("`Array.sortBy`", "g : Array Int -> Array Int\ng xs = Array.sortBy xs (\\x y -> Ord.compare x y)\n", "does not allow `Std.Array.sortBy`")
+  , ("`Array.map` with a function that creates containers",
+      "mk : Int -> SlotId Int\nmk v =\n  let (_, a) = SlotMap.insert (SlotMap.new ()) v\n  in a\n\n" ++
+      "g : &Array Int -> Int\ng xs = Array.length &(Array.map xs (\\x -> mk (copy x)))\n", "") ]
+
+/-- Wrong versions of the `anyLoop` fact in `std/Std/Array.hol`: `(what, condition)`. None may settle `Array.any`. -/
+def wrongLoopFacts : List (String × String) :=
+  [ ("too weak", "0 <= i")
+  , ("one step too many", "0 <= i /\\ i + rem <= Array.length xs + 1")
+  , ("not true at the start", "i = 5 /\\ i + rem <= Array.length xs")
+  , ("not kept by the loop", "i = 0 /\\ i + rem <= Array.length xs")
+  , ("impossible", "1 = 2") ]
 
 end Xylem.Tests

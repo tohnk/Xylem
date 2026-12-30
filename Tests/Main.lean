@@ -11294,6 +11294,29 @@ def testStrictLibrarySuite (_ : Toolchain) : IO Unit := do
     check s!"handing over {what}" (<- strict [("V.xy", Xylem.Tests.steadyModule), ("Main.xy", main)])
       (if fine then "" else "always return the same result")
 
+  -- The facts in `std/Std/Array.hol` and `std/Std/Int.hol`.
+  let arrayFacts <- IO.FS.readFile "std/Std/Array.hol"
+  let withStdFacts (body arrayFacts : String) (strict : Bool) := do
+    let intFacts <- IO.FS.readFile "std/Std/Int.hol"
+    return verifyProjectModules (<- withStdSources [("V.xy", body)])
+      [("std/Std/Array.xy", "std/Std/Array.hol", arrayFacts), ("std/Std/Int.xy", "std/Std/Int.hol", intFacts)] strict ["V.xy"]
+  check "every settled Array and Int function" (<- withStdFacts Xylem.Tests.strictStdUses arrayFacts true) ""
+  let withImports (body : String) : String :=
+    let needs (use line : String) : String := if containsSubstr body use then line ++ "\n" else ""
+    "core module V exposing (g)\n\n" ++ needs "Array." "import Std.Array" ++ needs "Int." "import Std.Int" ++
+      needs "SlotId" "import Std.SlotMap exposing (SlotId)" ++ "\n" ++ body
+  for (what, body, needle) in Xylem.Tests.strictStdCalls do
+    check what (<- withStdFacts (withImports body) arrayFacts true) needle
+    check s!"{what}, without no_traps_in_core" (<- withStdFacts (withImports body) arrayFacts false) ""
+  let anyFact := "traps_unless anyLoop (xs : Array a) (pred : a -> Bool) (i : Int) (rem : Int) : "
+  let rightFact := anyFact ++ "0 <= i /\\ i + rem <= Array.length xs\n"
+  expect "strict: the `anyLoop` fact is where the test looks for it" (containsSubstr arrayFacts rightFact)
+  let callsAny := withImports "g : &Array Int -> Bool\ng xs = Array.any xs (\\x -> copy x > 3)\n"
+  check "`Array.any` with the right fact" (<- withStdFacts callsAny arrayFacts true) ""
+  for (what, wrong) in ("missing", "") :: Xylem.Tests.wrongLoopFacts do
+    let line := if wrong.isEmpty then "" else anyFact ++ wrong ++ "\n"
+    check s!"`anyLoop` fact {what}" (<- withStdFacts callsAny (arrayFacts.replace rightFact line) true) "does not allow `Std.Array.any`"
+
 /-- Every suite by name. `xylem_test` runs them all; `xylem_test <name>...` runs only those, so
     independent suites can be run as parallel processes (each suite owns its `out/` paths). -/
 def suites : List (String × (Toolchain -> IO Unit)) :=

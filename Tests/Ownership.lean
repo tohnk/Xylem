@@ -662,4 +662,49 @@ n0Len : &Array String -> Int
 n0Len xs = String.length (Array.get xs 0)
 "#
 
+/-- A lambda takes every variable it uses, which nothing in the source shows, so the error has to say it.
+    `(what, expected messages, program, the same program with the suggested fix)`; the fix must compile. -/
+def lambdaTakesOwnership : List (String × List String × String × String) :=
+  let numbers (body : String) : String := "core module L exposing (f)\n\nf : Array Int -> String -> Int\nf xs s =\n" ++ body
+  let field (body : String) : String :=
+    "core module L exposing (f)\n\nrecord R = { name : String, n : Int }\n\nf : Array Int -> R -> Int\nf xs r =\n" ++ body
+  let returned (body : String) : String := "core module L exposing (f)\n\nf : String -> (Int -> Int)\nf s =\n" ++ body
+  let lend := "even through `&s`; bind `let sRef = &s` before the lambda and use `sRef` inside it"
+  [ ("borrowed afterwards", ["cannot borrow moved value `s` (the lambda at 5:29 owns it now", lend],
+      numbers "  let n = Array.fold &xs 0 (\\acc x -> acc + copy x + String.length &s)\n  in n + String.length &s\n",
+      numbers "  let sRef = &s\n      n = Array.fold &xs 0 (\\acc x -> acc + copy x + String.length sRef)\n  in n + String.length &s\n")
+  , ("moved afterwards", ["use of moved value `s` (the lambda at 5:29 owns it now", lend],
+      numbers "  let n = Array.fold &xs 0 (\\acc x -> acc + copy x + String.length &s)\n      t = s\n  in n + String.length &t\n",
+      numbers "  let sRef = &s\n      n = Array.fold &xs 0 (\\acc x -> acc + copy x + String.length sRef)\n      t = s\n  in n + String.length &t\n")
+  , ("used by a second lambda", ["closure captures already-moved value `s` (the lambda at 5:29 owns it now", lend],
+      numbers "  let n = Array.fold &xs 0 (\\acc x -> acc + copy x + String.length &s)\n  in Array.fold &xs n (\\acc _ -> acc + String.length &s)\n",
+      numbers "  let sRef = &s\n      n = Array.fold &xs 0 (\\acc x -> acc + copy x + String.length sRef)\n  in Array.fold &xs n (\\acc _ -> acc + String.length sRef)\n")
+  , ("only copied by the lambda", ["cannot borrow moved value `s` (the lambda at 5:27 owns it now", lend],
+      numbers "  let ys = Array.map &xs (\\_ -> copy s)\n  in Array.length &ys + String.length &s\n",
+      numbers "  let sRef = &s\n      ys = Array.map &xs (\\_ -> copy sRef)\n  in Array.length &ys + String.length &s\n")
+  , ("taken in one branch", ["cannot borrow moved value `s` (the lambda at 6:35 owns it now", lend],
+      numbers ("  let n = case Array.length &xs > 2 of\n        True -> Array.fold &xs 0 (\\acc x -> acc + copy x + String.length &s)\n        False -> 0\n" ++
+        "  in n + String.length &s\n"),
+      numbers ("  let sRef = &s\n      n = case Array.length &xs > 2 of\n        True -> Array.fold &xs 0 (\\acc x -> acc + copy x + String.length sRef)\n        False -> 0\n" ++
+        "  in n + String.length &s\n"))
+  , ("a record used for one field", ["cannot borrow moved value `r` (the lambda at 7:29 owns it now", "bind `let rRef = &r`"],
+      field "  let k = Array.fold &xs 0 (\\acc x -> acc + copy x + r.n)\n  in k + String.length &r.name\n",
+      field "  let rRef = &r\n      k = Array.fold &xs 0 (\\acc x -> acc + copy x + rRef.n)\n  in k + String.length &r.name\n")
+  , ("already borrowed", ["cannot move `s` while borrow `r` is still live (a lambda takes ownership of what it uses", lend],
+      numbers "  let r = &s\n      n = Array.fold &xs 0 (\\acc x -> acc + copy x + String.length &s)\n  in n + String.length r\n",
+      numbers "  let r = &s\n      sRef = &s\n      n = Array.fold &xs 0 (\\acc x -> acc + copy x + String.length sRef)\n  in n + String.length r\n")
+  , ("a lambda inside a lambda", ["nested closure cannot move outer captured variable `s` (bind `let sRef = &s` before the inner lambda and use `sRef` inside it"],
+      numbers "  Array.fold &xs 0 (\\acc x -> acc + copy x + Array.fold &[1] 0 (\\b y -> b + copy y + String.length &(copy s)))\n",
+      numbers ("  Array.fold &xs 0 (\\acc x ->\n    let sRef = &s\n    in acc + copy x + Array.fold &[1] 0 (\\b y -> b + copy y + String.length &(copy sRef)))\n"))
+  , ("a returned lambda", ["cannot borrow moved value `s` (the lambda at 5:11 owns it now", "or bind a `copy s` if the lambda is returned or stored"],
+      returned "  let g = \\x -> x + String.length &s\n      n = String.length &s\n  in \\y -> g y + n\n",
+      returned "  let own = copy s\n      g = \\x -> x + String.length &own\n      n = String.length &s\n  in \\y -> g y + n\n")
+  , ("a function used by a lambda", ["cannot borrow moved value `p` (the lambda at 5:26 owns it now", "bind `let pRef = &p`"],
+      "core module L exposing (f)\n\nf : Array Int -> (Int -> Bool) -> Bool\nf xs p =\n  let a = Array.any &xs (\\x -> p (copy x))\n  in a && p 3\n",
+      "core module L exposing (f)\n\nf : Array Int -> (Int -> Bool) -> Bool\nf xs p =\n  let pRef = &p\n      a = Array.any &xs (\\x -> pRef (copy x))\n  in a && p 3\n")
+  -- An ordinary move keeps the short hint, which points at the move itself.
+  , ("an ordinary move", ["cannot borrow moved value `s` (previously moved at 5:11; use `copy s` or `&s` there to keep it)"],
+      numbers "  let t = s\n  in Array.length &xs + String.length &t + String.length &s\n",
+      numbers "  let t = &s\n  in Array.length &xs + String.length t + String.length &s\n") ]
+
 end Xylem.Tests

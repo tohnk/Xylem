@@ -173,6 +173,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 ### 4.1 Affine Ownership (Default)
 - Every ordinary `data` value has a single owner.
 - Passing a non-`Copy` value across `->` or binding it to another variable **moves** ownership. Using a moved value is a compile-time error.
+- A lambda takes ownership of every non-`Copy` outer variable it uses, even through `&s`, because it may outlive the scope it was written in. To only lend `s`, bind `sRef = &s` before the lambda and use `sRef` inside it; a lambda that is returned or stored needs its own `copy s`. The compiler's errors name the lambda that took the value and suggest both.
 - Live owned affine values are dropped deterministically in reverse lexical order at scope exit (or at last use / branch death).
 - Because affine values are guaranteed uniquely owned, the compiler lowers record updates and owned collection operations (`Array.set`, `Array.swap`, etc.) to **in-place mutation** with zero runtime uniqueness checks and zero reference counting.
 

@@ -43,11 +43,14 @@ instance : LawfulBEq VarStatus where
   eq_of_beq {a b} h := by
     cases a <;> cases b <;> simp [BEq.beq, instBEqVarStatus.beq] at h
     · rfl
-    · congr 1; exact eq_of_beq h
+    · rcases h with ⟨hsp, rfl⟩
+      congr 1; exact eq_of_beq hsp
   rfl {a} := by
     cases a
     · rfl
-    · rename_i sp; simp only [BEq.beq, instBEqVarStatus.beq]; exact beq_self_eq_true sp
+    · rename_i sp l
+      simp only [BEq.beq, instBEqVarStatus.beq, Bool.and_eq_true]
+      exact ⟨beq_self_eq_true sp, by cases l <;> rfl⟩
 
 instance : LawfulBEq BorrowOrigin where
   eq_of_beq {a b} h := by
@@ -64,9 +67,9 @@ instance : LawfulBEq BorrowOrigin where
 
 /-! ### Move State Transitions -/
 
-theorem lookupSlot_markMoved_same {name : String} {sp : Span} {env : OwnEnv} {slot : VarSlot}
+theorem lookupSlot_markMoved_same {name : String} {sp : Span} {intoLambda : Bool} {env : OwnEnv} {slot : VarSlot}
     (h : lookupSlot name env = some slot) :
-    lookupSlot name (markMoved name sp env) = some { slot with status := .moved sp } := by
+    lookupSlot name (markMoved name sp intoLambda env) = some { slot with status := .moved sp intoLambda } := by
   induction env with
   | nil => simp [lookupSlot] at h
   | cons s rest ih =>
@@ -81,9 +84,9 @@ theorem lookupSlot_markMoved_same {name : String} {sp : Span} {env : OwnEnv} {sl
       simp only [markMoved, hne, Bool.false_eq_true, ↓reduceIte, lookupSlot]
       exact ih h
 
-theorem lookupSlot_markMoved_other {name other : String} {sp : Span} {env : OwnEnv}
+theorem lookupSlot_markMoved_other {name other : String} {sp : Span} {intoLambda : Bool} {env : OwnEnv}
     (hne : other ≠ name) :
-    lookupSlot other (markMoved name sp env) = lookupSlot other env := by
+    lookupSlot other (markMoved name sp intoLambda env) = lookupSlot other env := by
   induction env with
   | nil => rfl
   | cons s rest ih =>
@@ -136,7 +139,7 @@ theorem checkNotBorrowed_sound {file : String} {sp : Span} {slot : VarSlot} {liv
 theorem checkLinearDischarged_sound {file : String} {scopeId : Nat} {env : OwnEnv}
     (h : checkLinearDischarged file scopeId env = .ok ()) :
     ∀ slot ∈ env, slot.scopeId = scopeId → slot.kind = .linear →
-      ∃ msp, slot.status = .moved msp := by
+      ∃ msp intoLambda, slot.status = .moved msp intoLambda := by
   induction env with
   | nil => intro slot hs; cases hs
   | cons s0 rest ih =>
@@ -144,11 +147,11 @@ theorem checkLinearDischarged_sound {file : String} {scopeId : Nat} {env : OwnEn
     split at h
     · cases hst : s0.status with
       | live => simp [hst] at h
-      | moved msp =>
+      | moved msp intoLambda =>
         simp only [hst] at h
         intro slot hmem hsid hkind
         cases hmem with
-        | head => exact ⟨msp, hst⟩
+        | head => exact ⟨msp, intoLambda, hst⟩
         | tail _ hrest => exact ih h slot hrest hsid hkind
     · rename_i hnot
       intro slot hmem hsid hkind
@@ -220,7 +223,7 @@ theorem mergeOneSlot_linear_agreement {file : String} {sp : Span}
       List.mem_map.mpr ⟨benv, hmem, rfl⟩
     cases hs : slotStatusIn baseSlot benv with
     | live => rfl
-    | moved msp =>
+    | moved _ _ =>
       exfalso
       apply hany
       exact List.any_eq_true.mpr ⟨slotStatusIn baseSlot benv, hmemSt, by simp [hs]⟩
@@ -238,7 +241,7 @@ theorem mergeOneSlot_moved_monotone {file : String} {sp : Span}
   have hneqB : (slotStatusIn baseSlot benv != .live) = true := by
     cases hs : slotStatusIn baseSlot benv with
     | live => exact absurd hs hMoved
-    | moved _ => rfl
+    | moved _ _ => rfl
   have hany : (branchEnvs.map (slotStatusIn baseSlot)).any (fun st => st != .live) = true :=
     List.any_eq_true.mpr ⟨slotStatusIn baseSlot benv, hmemSt, hneqB⟩
   split at h
@@ -331,8 +334,8 @@ theorem mergeBranchEnvs_sound {file : String} {sp : Span}
   · intro i hi benv hmem hmoved
     exact mergeOneSlot_moved_monotone (hall i hi) hmem hmoved
 
-theorem markMoved_preserves_length (name : String) (sp : Span) (env : OwnEnv) :
-    (markMoved name sp env).length = env.length := by
+theorem markMoved_preserves_length (name : String) (sp : Span) (intoLambda : Bool) (env : OwnEnv) :
+    (markMoved name sp intoLambda env).length = env.length := by
   induction env with
   | nil => rfl
   | cons s rest ih =>

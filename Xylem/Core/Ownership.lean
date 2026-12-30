@@ -43,7 +43,7 @@ inductive BorrowOrigin where
 
 inductive VarStatus where
   | live
-  | moved (atSpan : Span)
+  | moved (atSpan : Span) (intoLambda : Bool)
   deriving Repr, BEq
 
 abbrev RegionId := Nat
@@ -107,11 +107,24 @@ def lookupExactSlot (target : VarSlot) : OwnEnv -> Option VarSlot
     if s.name == target.name && s.scopeId == target.scopeId && s.span == target.span then some s
     else lookupExactSlot target rest
 
-def markMoved (name : String) (sp : Span) : OwnEnv -> OwnEnv
+def markMoved (name : String) (sp : Span) (intoLambda : Bool) : OwnEnv -> OwnEnv
   | [] => []
   | s :: rest =>
-    if s.name == name then { s with status := .moved sp } :: rest
-    else s :: markMoved name sp rest
+    if s.name == name then { s with status := .moved sp intoLambda } :: rest
+    else s :: markMoved name sp intoLambda rest
+
+/-- How to let `lambda` use the variable `name` without owning it. -/
+def lendToLambdaHint (name lambda : String) : String :=
+  s!"bind `let {name}Ref = &{name}` before {lambda} and use `{name}Ref` inside it, or bind a `copy {name}` if the lambda is returned or stored"
+
+/-- Where `slot` was moved, and how to avoid it. A lambda takes ownership without a visible move, so
+    that case is spelled out. -/
+def movedReason (slot : VarSlot) (movedAt : Span) (intoLambda : Bool) : String :=
+  let pos := s!"{movedAt.startPos.line}:{movedAt.startPos.col}"
+  if intoLambda then
+    s!"the lambda at {pos} owns it now: a lambda takes ownership of what it uses, even through `&{slot.name}`; {lendToLambdaHint slot.name "the lambda"}"
+  else if slot.kind == .linear then s!"previously moved at {pos}"
+  else s!"previously moved at {pos}; use `copy {slot.name}` or `&{slot.name}` there to keep it"
 
 private def extractBorrowLifetimesChecked (fuel : Nat) (file : String) (sp : Span)
     (s : Subst) (t : InferTy) : Except OwnershipError (List String) :=
@@ -520,7 +533,7 @@ def checkLinearDischarged (file : String) (scopeId : Nat) : OwnEnv -> Except Own
       match slot.status with
       | .live =>
         .error { file := file, span := slot.span, message := s!"linear value `{slot.name}` must be explicitly discharged before scope exit" }
-      | .moved _ => checkLinearDischarged file scopeId rest
+      | .moved _ _ => checkLinearDischarged file scopeId rest
     else
       checkLinearDischarged file scopeId rest
 
@@ -552,7 +565,7 @@ def mergeOneSlot (file : String) (sp : Span) (branchEnvs : List OwnEnv) (baseSlo
       if anyMoved then
         match statuses.find? (fun st => st != .live) with
         | some st => st
-        | none => .moved sp
+        | none => .moved sp false
       else
         .live
     .ok { baseSlot with status := finalStatus }
@@ -1666,8 +1679,8 @@ mutual
         | none => throw { file := ctx.file, span := sp, message := s!"internal ownership error: `{name}` is not in scope" }
         | some slot =>
           match slot.status with
-          | .moved msp =>
-            throw { file := ctx.file, span := sp, message := s!"cannot borrow moved value `{name}` (previously moved at {msp.startPos.line}:{msp.startPos.col})" }
+          | .moved msp intoLambda =>
+            throw { file := ctx.file, span := sp, message := s!"cannot borrow moved value `{name}` ({movedReason slot msp intoLambda})" }
           | .live => pure slot.rty
       | .fieldAccess target viaBorrow recName _ _ fieldIdx ty sp =>
         projectFieldRTy ctx sp (<- readPlace fuel' ctx env target) viaBorrow recName fieldIdx ty
@@ -1827,8 +1840,8 @@ private def walkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Lis
       | none => throw { file := ctx.file, span := sp, message := s!"internal ownership error: `{name}` is not in scope" }
       | some slot =>
         match slot.status with
-        | .moved msp =>
-          throw { file := ctx.file, span := sp, message := s!"use of moved value `{name}` (previously moved at {msp.startPos.line}:{msp.startPos.col}; use `copy {name}` or borrow `&{name}`)" }
+        | .moved msp intoLambda =>
+          throw { file := ctx.file, span := sp, message := s!"use of moved value `{name}` ({movedReason slot msp intoLambda})" }
         | .live =>
           match slot.kind with
           | .copy => return (env, slot.rty)
@@ -1836,7 +1849,7 @@ private def walkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Lis
             if slot.isCapturedReadOnly then
               throw { file := ctx.file, span := sp, message := s!"cannot move captured variable `{name}` out of closure (borrow `&{name}` or use `copy {name}`)" }
             checkMovable ctx sp slot env liveAfter held
-            return (markMoved name sp env, slot.rty)
+            return (markMoved name sp false env, slot.rty)
     | .borrow target _ _ =>
       if isPlaceExpr target then
         return (env, <- borrowPlace fuel' ctx env target sp)
@@ -1998,17 +2011,18 @@ private def walkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Lis
       for vname in (<- usedVars ctx sp paramNames body).eraseDups do
         if let some slot := lookupSlot vname curEnv then
           match slot.status, slot.kind with
-          | .moved msp, _ =>
-            throw { file := ctx.file, span := sp, message := s!"closure captures already-moved value `{vname}` (moved at {msp.startPos.line}:{msp.startPos.col})" }
+          | .moved msp intoLambda, _ =>
+            throw { file := ctx.file, span := sp, message := s!"closure captures already-moved value `{vname}` ({movedReason slot msp intoLambda})" }
           | .live, .linear =>
             throw { file := ctx.file, span := sp, message := s!"closures may not capture linear value `{vname}` (pass it as a lambda parameter instead)" }
           | .live, .affine =>
             if ctx.inTrapCatchPure then
               throw { file := ctx.file, span := sp, message := s!"`Trap.catchPure` callback cannot capture owned affine value `{vname}` by move (bind `let {vname}Ref = &{vname}` outside the lambda, or pass it via `env`)" }
             if slot.isCapturedReadOnly then
-              throw { file := ctx.file, span := sp, message := s!"nested closure cannot move outer captured variable `{vname}` (bind `let {vname}Ref = &{vname}` outside the inner lambda or use `copy {vname}`)" }
-            checkMovable ctx sp slot curEnv liveAfter held
-            curEnv := markMoved vname sp curEnv
+              throw { file := ctx.file, span := sp, message := s!"nested closure cannot move outer captured variable `{vname}` ({lendToLambdaHint vname "the inner lambda"})" }
+            try checkMovable ctx sp slot curEnv liveAfter held
+            catch e => throw { e with message := s!"{e.message} (a lambda takes ownership of what it uses, even through `&{vname}`; {lendToLambdaHint vname "the lambda"})" }
+            curEnv := markMoved vname sp true curEnv
           | .live, .copy => pure ()
           for r in (<- liftRegion (collectRegionsAtPolarity 256 ctx.file sp true slot.rty)) do addEdge r cap
           capNeg := (<- liftRegion (collectNegativeAndInvRegions 256 ctx sp false slot.rty)) ++ capNeg

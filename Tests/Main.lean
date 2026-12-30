@@ -11141,6 +11141,13 @@ def testOwnershipSuite (tc : Toolchain) : IO Unit := do
     | .error e =>
       if !containsSubstr e.message needle then
         throw <| IO.userError s!"FAIL [ownership rejects: {what}]: expected `{needle}`, got `{e.message}`"
+  for (what, needles, bad, fixed) in Xylem.Tests.lambdaTakesOwnership do
+    match compileModulesToCore (<- withStdSources [("L.xy", bad)]) with
+    | .ok _ => throw <| IO.userError s!"FAIL [lambda ownership: {what}]: accepted"
+    | .error e => expect s!"lambda ownership: {what}, got: {e.message}" (needles.all (containsSubstr e.message))
+    match compileModulesToCore (<- withStdSources [("L.xy", fixed)]) with
+    | .ok _ => pure ()
+    | .error e => throw <| IO.userError s!"FAIL [lambda ownership: {what}, with the suggested fix]: {e.message}"
   runNativeCase tc "ownership_generic_copies" [("Run1.xy", Xylem.Tests.ownershipNative)] [] "ada!|a|fallback|10|deep\nada!\n"
 
 /-- Looping over a `SlotMap` or `CompactSlotMap` without consuming it. -/

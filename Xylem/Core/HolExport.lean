@@ -984,6 +984,160 @@ private def buildNestedSingleColCase (cdefName : String) (instFieldTys : List Ho
       | _, _ => .error s!"HOL export: empty constructor arm group for `{cdefName}`"
     | _ => .error "HOL export: multi-column nested refutable sub-patterns are not supported in verified HOL export"
 
+/-- Every variable name bound anywhere in a pattern, including below constructors. -/
+private def allPatVarNames (fuel : Nat) (p : TPat) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match p with
+    | .var vn _ _ => [vn]
+    | .tuple ps _ _ | .ctor _ _ _ ps _ _ => ps.flatMap (allPatVarNames fuel')
+    | .record _ _ fs _ _ _ => fs.flatMap (fun (_, _, sp) => allPatVarNames fuel' sp)
+    | .wild _ _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => []
+
+/-- One arm of a multi-arm tuple `case` while it is being compiled column by column: the patterns
+    still to test, the bindings already decided, and the original arm. -/
+private structure TupleRow where
+  pats : List TPat
+  binds : List TLetBind := []
+  arm : TCaseArm
+
+/-- A value being matched: the synthesized variable holding it and its type. -/
+private abbrev TupleCol := String × InferTy
+
+private def stripOuterBorrows (fuel : Nat) (t : InferTy) : InferTy :=
+  match fuel, t with
+  | fuel' + 1, .borrow _ inner => stripOuterBorrows fuel' inner
+  | _, _ => t
+
+private def sameLitPat (a b : TPat) : Bool :=
+  match a, b with
+  | .boolLit x _, .boolLit y _ => x == y
+  | .intLit x _, .intLit y _ => x == y
+  | .fixedIntLit w x _, .fixedIntLit w' y _ => w == w' && x == y
+  | .charLit x _, .charLit y _ => x == y
+  | _, _ => false
+
+/-- Compile rows of patterns over `cols` into nested single-column `case` expressions with
+    first-match semantics. Every emitted `case` tests one variable against flat patterns, which
+    `texprToHol` and `collectExprVCs` translate directly; missing constructors or literals are
+    therefore still rejected there. `avoid` holds every name a synthesized variable must not reuse. -/
+private def compileTupleRows (fuel : Nat) (cols : List TupleCol) (rows : List TupleRow)
+    (avoid : List String) (resTy : InferTy) (sp : Span) : Except String TExpr :=
+  match fuel with
+  | 0 => .error "HOL export: tuple `case` pattern depth exceeded"
+  | fuel' + 1 =>
+    match rows with
+    | [] => .error "HOL export: non-exhaustive tuple `case`"
+    | first :: _ =>
+      let colVar (c : TupleCol) : TExpr := .localVar c.1 c.2 sp
+      let bindTo (c : TupleCol) (p : TPat) : List TLetBind :=
+        match p with
+        | .wild _ _ | .unitLit _ => []
+        | _ => [{ pat := p, patTy := c.2, rhs := colVar c }]
+      match (List.range cols.length).find? (fun i => first.pats[i]?.any (fun p => !isIrrefPat 32 p)) with
+      | none =>
+        -- The first remaining arm matches unconditionally: bind its variables and use its body.
+        let body := match first.arm.body with | some b => b | none => .caseGuards first.arm.guards resTy sp
+        let binds := first.binds ++ (cols.zip first.pats).flatMap (fun (c, p) => bindTo c p)
+        .ok (if binds.isEmpty then body else .letIn binds body resTy sp)
+      | some i =>
+        match cols[i]?, first.pats[i]? with
+        | some col, some headPat =>
+          let restCols := cols.eraseIdx i
+          let isCatchAll (p : TPat) : Bool := match p with | .wild _ _ | .var _ _ _ => true | _ => false
+          -- Rows that can still match once column `i` is known: `expand` gives the sub-patterns of a
+          -- row testing the same head, and catch-all rows stay, binding the whole column.
+          let specialize (arity : Nat) (tys : List InferTy) (expand : TPat -> Option (List TPat)) : List TupleRow :=
+            rows.filterMap fun row =>
+              match row.pats[i]? with
+              | none => none
+              | some p =>
+                let others := row.pats.eraseIdx i
+                if isCatchAll p then
+                  some { row with pats := (tys.take arity).map (fun t => .wild t sp) ++ others, binds := row.binds ++ bindTo col p }
+                else (expand p).map (fun subs => { row with pats := subs ++ others })
+          let freshCols (tys : List InferTy) : List TupleCol × List String :=
+            tys.foldl (fun (acc : List TupleCol × List String) t =>
+              let n := freshBinder "_tc" acc.2
+              (acc.1 ++ [(n, t)], n :: acc.2)) ([], avoid)
+          let defaultRows := specialize 0 [] (fun _ => none)
+          let mkArm (p : TPat) (b : TExpr) : TCaseArm := { pat := p, guards := [], body := some b }
+          let defaultArm : Except String (List TCaseArm) :=
+            if defaultRows.isEmpty then .ok []
+            else do .ok [mkArm (.wild col.2 sp) (<- compileTupleRows fuel' restCols defaultRows avoid resTy sp)]
+          let mkCase (arms : List TCaseArm) : TExpr := .caseOf (colVar col) col.2 false arms resTy sp
+          match headPat with
+          | .tuple subPats ty _ => do
+            let tys := subPats.map tpatTy
+            let (newCols, avoid') := freshCols tys
+            let inner := specialize tys.length tys (fun p => match p with | .tuple ps _ _ => some ps | _ => none)
+            let b <- compileTupleRows fuel' (newCols ++ restCols) inner avoid' resTy sp
+            .ok (mkCase [mkArm (.tuple (newCols.map (fun (n, t) => .var n t sp)) ty sp) b])
+          | .ctor _ _ _ _ _ _ => do
+            -- One representative pattern per constructor tested in this column, in source order.
+            let heads := rows.foldl (fun (acc : List (String × TPat)) row =>
+              match row.pats[i]? with
+              | some p =>
+                match p with
+                | .ctor cn _ _ _ _ _ => if acc.any (fun (n, _) => n == cn) then acc else acc ++ [(cn, p)]
+                | _ => acc
+              | none => acc) []
+            let arms <- heads.mapM fun (cname, p) =>
+              match p with
+              | .ctor _ tyName tyArgs subPats ty _ => do
+                let tys := subPats.map tpatTy
+                let (newCols, avoid') := freshCols tys
+                let inner := specialize tys.length tys
+                  (fun q => match q with | .ctor cn _ _ ps _ _ => if cn == cname then some ps else none | _ => none)
+                let b <- compileTupleRows fuel' (newCols ++ restCols) inner avoid' resTy sp
+                .ok (mkArm (.ctor cname tyName tyArgs (newCols.map (fun (n, t) => .var n t sp)) ty sp) b)
+              | _ => .error "HOL export: internal tuple `case` constructor mismatch"
+            .ok (mkCase (arms ++ (<- defaultArm)))
+          | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ => do
+            let heads := rows.foldl (fun (acc : List TPat) row =>
+              match row.pats[i]? with
+              | some p => if isCatchAll p || acc.any (sameLitPat p) then acc else acc ++ [p]
+              | none => acc) []
+            let arms <- heads.mapM fun p => do
+              let inner := specialize 0 [] (fun q => if sameLitPat p q then some [] else none)
+              .ok (mkArm p (<- compileTupleRows fuel' restCols inner avoid resTy sp))
+            let coversBool := match headPat with | .boolLit _ _ => heads.length == 2 | _ => false
+            if coversBool then .ok (mkCase arms)
+            else do .ok (mkCase (arms ++ (<- defaultArm)))
+          | _ => .error "HOL export: refutable record patterns inside a tuple `case` are not supported in verified HOL export"
+        | _, _ => .error "HOL export: tuple `case` pattern arity mismatch"
+
+/-- Rewrite a multi-arm `case` on a tuple (`case (x, y) of (Just a, Just b) -> ...; _ -> ...`) into one
+    irrefutable tuple destructuring around nested single-column cases. Returns `none` for any other
+    `case`. Definition export and VC generation both translate the result, so they cannot disagree. -/
+private def desugarTupleCase? (s : Subst) (inScope : List String) (scrut : TExpr) (scrutTy : InferTy)
+    (arms : List TCaseArm) (resTy : InferTy) (sp : Span) : Except String (Option TExpr) :=
+  match arms with
+  | [] | [_] => .ok none
+  | _ =>
+    match stripOuterBorrows 32 (applySubst s scrutTy) with
+    | .tuple elemTys => do
+      let avoid0 := inScope ++ arms.flatMap (fun a => allPatVarNames 64 a.pat)
+      let (cols, avoid) := elemTys.foldl (fun (acc : List TupleCol × List String) t =>
+        let n := freshBinder "_tc" acc.2
+        (acc.1 ++ [(n, t)], n :: acc.2)) ([], avoid0)
+      let whole : TExpr := .tupleLit (cols.map (fun (n, t) => .localVar n t sp)) (.tuple elemTys) sp
+      let wilds := elemTys.map (fun t => TPat.wild t sp)
+      let rows <- arms.mapM fun arm =>
+        match arm.pat with
+        | .tuple ps _ _ =>
+          if ps.length == elemTys.length then .ok ({ pats := ps, arm := arm } : TupleRow)
+          else .error "HOL export: tuple `case` pattern arity mismatch"
+        | .wild _ _ => .ok { pats := wilds, arm := arm }
+        | .var _ _ _ => .ok { pats := wilds, binds := [{ pat := arm.pat, patTy := .tuple elemTys, rhs := whole }], arm := arm }
+        | _ => .error "HOL export: unsupported pattern in tuple `case`"
+      let body <- compileTupleRows 64 cols rows avoid resTy sp
+      let outer : TCaseArm :=
+        { pat := .tuple (cols.map (fun (n, t) => .var n t sp)) (.tuple elemTys) sp, guards := [], body := some body }
+      .ok (some (.caseOf scrut scrutTy false [outer] resTy sp))
+    | _ => .ok none
+
 /-- Verify that a scalar `case` (`Bool`, `Int`, `Char`, `Unit`) is exhaustive on its own,
     so `texprToHol` and `collectExprVCs` are fail-closed even standalone. -/
 private def fixedIntHolLit (w : IntWidth) (n : Int) : HolTerm :=
@@ -1381,10 +1535,12 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
       let bodyH <- texprToHol fuel' tm finalEnv finalUsed body
       .ok (wrapsRev.foldl (fun acc w => w acc) bodyH)
     | .caseGuards guards _ _ => translateGuards env used guards
-    | .caseOf scrut scrutTy _ arms resTy _ => do
+    | .caseOf scrut scrutTy _ arms resTy caseSp => do
       if arms.isEmpty then
         .error "HOL export: empty `case` expression"
-      else do
+      else match <- desugarTupleCase? tm.subst (env.map Prod.fst ++ used) scrut scrutTy arms resTy caseSp with
+      | some nested => texprToHol fuel' tm env used nested
+      | none => do
         let sH <- texprToHol fuel' tm env used scrut
         let hScrutTy <- inferTyToHol 64 tm.subst scrutTy
         let hResTy <- inferTyToHol 64 tm.subst resTy
@@ -1955,10 +2111,13 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
       let bodyVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds finalEnv finalAll finalExtra finalHyps body
       .ok (bindVCs ++ bodyVCs)
     | .caseGuards guards _ _ => walkGuards env allBinders extraBinders pathHyps guards
-    | .caseOf scrut scrutTy _ arms caseResTy _ => do
+    | .caseOf scrut scrutTy _ arms caseResTy caseSp => do
       if arms.isEmpty then
         .error "HOL VC generation: empty `case` expression"
-      else do
+      else match <- desugarTupleCase? tm.subst (env.map Prod.fst ++ usedNames) scrut scrutTy arms caseResTy caseSp with
+      | some nested =>
+        collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps nested
+      | none => do
         let scrutVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps scrut
         let sH <- toH scrut
         let hScrutTy <- inferTyToHol 64 tm.subst scrutTy

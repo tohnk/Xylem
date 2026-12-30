@@ -11023,6 +11023,101 @@ def testImportsAndStdAdditionsSuite (tc : Toolchain) : IO Unit := do
   | .ok _ => pure ()
   | .error e => throw <| IO.userError s!"FAIL [int_clamp_proof]: {e}"
 
+/-- Multi-arm `case` on tuples in HOL export and VC generation, plus every `Std` module verifying. -/
+def testTupleCaseVerificationSuite (tc : Toolchain) : IO Unit := do
+  -- The same calls are evaluated, run natively, and proved, so export must keep first-match semantics
+  -- for constructor, literal, nested-tuple, catch-all, shadowing, and borrowed patterns.
+  let cases : List (String × Int) :=
+    [ ("both (Just 3) (Just 4)", 34), ("both (Just 3) Nothing", 3), ("both Nothing (Just 4)", -4), ("both Nothing Nothing", 7)
+    , ("mixed 0 True Dot", 1), ("mixed 0 False (Line 2)", 102), ("mixed 5 False (Rect 6 7)", 206)
+    , ("mixed 4 True (Rect 6 7)", 4007), ("mixed 9 True Dot", 3), ("mixed 9 True (Line 1)", -9), ("mixed 9 False (Rect 1 1)", -9)
+    , ("nested (Just 1, (8, Nothing))", 8), ("nested (Just 2, (0, Just 3))", 203), ("nested (Just 2, (1, Just 3))", 9003)
+    , ("nested (Nothing, (4, Nothing))", 5004), ("nested (Nothing, (0, Just 6))", 9006)
+    , ("capture 5 (Just 1) Nothing", 501), ("capture 5 Nothing (Just 9)", 9), ("capture 5 (Just 1) (Just 2)", 521), ("capture 5 Nothing Nothing", 5)
+    , ("viaBorrow &(Just 1, Just 2)", 3), ("viaBorrow &(Nothing, Just 2)", -1), ("viaBorrow &(Just 1, Nothing)", -2) ]
+  let indexed := (List.range cases.length).zip cases
+  let src :=
+    "core module Tup exposing (Shape(..), both, mixed, nested, capture, viaBorrow, " ++
+    String.intercalate ", " (indexed.map fun (i, _) => s!"c{i}") ++ ", main)\n\n" ++
+    "data Shape = Dot | Line Int | Rect Int Int\n\n" ++
+    "both : Maybe Int -> Maybe Int -> Int\n" ++
+    "both a b =\n" ++
+    "  case (a, b) of\n" ++
+    "    (Just x, Just y) -> x * 10 + y\n" ++
+    "    (Just x, Nothing) -> x\n" ++
+    "    (Nothing, Just y) -> 0 - y\n" ++
+    "    _ -> 7\n\n" ++
+    "mixed : Int -> Bool -> Shape -> Int\n" ++
+    "mixed n flag s =\n" ++
+    "  case (n, flag, s) of\n" ++
+    "    (0, True, _) -> 1\n" ++
+    "    (_, False, Line k) -> 100 + k\n" ++
+    "    (5, _, Rect w _) -> 200 + w\n" ++
+    "    (m, True, Rect _ h) -> m * 1000 + h\n" ++
+    "    (_, _, Dot) -> 3\n" ++
+    "    other ->\n" ++
+    "      let (p, _, _) = other\n" ++
+    "      in 0 - p\n\n" ++
+    "nested : (Maybe Int, (Int, Maybe Int)) -> Int\n" ++
+    "nested t =\n" ++
+    "  case t of\n" ++
+    "    (Just 1, (a, _)) -> a\n" ++
+    "    (Just x, (0, Just y)) -> x * 100 + y\n" ++
+    "    (_, (b, Nothing)) -> 5000 + b\n" ++
+    "    (_, (_, Just z)) -> 9000 + z\n\n" ++
+    "capture : Int -> Maybe Int -> Maybe Int -> Int\n" ++
+    "capture x a b =\n" ++
+    "  case (a, b) of\n" ++
+    "    (Just y, Nothing) -> x * 100 + y\n" ++
+    "    (Nothing, Just x) -> x\n" ++
+    "    (q, r) ->\n" ++
+    "      case (r, q) of\n" ++
+    "        (Just y, Just z) -> x * 100 + y * 10 + z\n" ++
+    "        _ -> x\n\n" ++
+    "viaBorrow : &(Maybe Int, Maybe Int) -> Int\n" ++
+    "viaBorrow t =\n" ++
+    "  case t of\n" ++
+    "    (Just x, Just y) -> copy x + copy y\n" ++
+    "    (Nothing, _) -> -1\n" ++
+    "    _ -> -2\n\n" ++
+    String.join (indexed.map fun (i, (call, _)) => s!"c{i} : Int -> Int\nc{i} k = {call} + k\n\n") ++
+    "main : Bool\nmain = " ++ String.intercalate " && " (indexed.map fun (i, (_, v)) => s!"c{i} 0 == ({v})") ++ "\n"
+  runDifferentialCase tc "tuple_case_semantics" src (.ok (.bool true))
+  let theoremFor (i : Nat) (v : Int) : String :=
+    let rhs := if v < 0 then s!"(0 - {-v})" else toString v
+    s!"theorem t{i} : c{i} 0 = {rhs} by simp [c{i}, both, mixed, nested, capture, viaBorrow]\n\n"
+  let verify (hol : String) := verifyModulesWithProof [("Tup.xy", src)] "Tup.hol" ("proof Tup\n\n" ++ hol) false
+  match verify (String.join (indexed.map fun (i, (_, v)) => theoremFor i v)) with
+  | .error e => throw <| IO.userError s!"FAIL [tuple_case_theorems]: {e}"
+  | .ok rep =>
+    expect "tuple_case_theorems proves every case" (rep.theoremsProved.length == cases.length)
+  for (i, (call, v)) in indexed do
+    match verify (theoremFor i (v + 1)) with
+    | .ok _ => throw <| IO.userError s!"FAIL [tuple_case_false_theorem]: proved `{call} = {v + 1}`"
+    | .error e =>
+      expect s!"tuple_case_false_theorem `{call}` fails in the prover, not the parser" (containsSubstr e "failed to discharge goal")
+
+  -- Facts from earlier arms reach later ones: `y` is nonzero after the `Just 0` arm, and not without it.
+  let divSrc (zeroArm : String) :=
+    "core module TupDiv exposing (ratio)\n\n" ++
+    "ratio : Maybe Int -> Maybe Int -> Int\n" ++
+    "ratio a b =\n" ++
+    "  case (a, b) of\n" ++ zeroArm ++
+    "    (Just 7, Just y) -> 7 / y\n" ++
+    "    _ -> 1\n"
+  assertVerifyOk "tuple_case_vc_uses_earlier_arms" (divSrc "    (_, Just 0) -> 0\n") "proof TupDiv\n\ndischarge_all by arith\n" 1 1
+  assertVerifyReject "tuple_case_vc_missing_zero_arm" (divSrc "    (Nothing, Just 0) -> 0\n") "proof TupDiv\n\ndischarge_all by arith\n"
+    "div_by_zero"
+
+  -- Every library module exports to HOL, so no project fails `xylem verify` because of what it imports.
+  for entry in (<- System.FilePath.readDir "std/Std") do
+    let path := entry.path.toString
+    if path.endsWith ".xy" then
+      let sources <- withStdSources [(path, <- IO.FS.readFile path)]
+      match verifyProjectModules sources [] false [path] with
+      | .ok _ => pure ()
+      | .error e => throw <| IO.userError s!"FAIL [std_modules_verify]: {e}"
+
 /-- Every suite by name. `xylem_test` runs them all; `xylem_test <name>...` runs only those, so
     independent suites can be run as parallel processes (each suite owns its `out/` paths). -/
 def suites : List (String × (Toolchain -> IO Unit)) :=
@@ -11042,6 +11137,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("stdlib", testRound2StdlibSuite)
   , ("prelude", testPreludeAndBuiltinsSuite)
   , ("imports", testImportsAndStdAdditionsSuite)
+  , ("tuplecase", testTupleCaseVerificationSuite)
   ]
 
 def main (args : List String) : IO UInt32 := do

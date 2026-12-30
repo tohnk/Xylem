@@ -180,7 +180,10 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - Borrows are strictly read-only (no `&mut`).
 - Lifetimes are **covariant** (`&'long T` usable as `&'short T`) and multiple read-only borrows never conflict with each other.
 - Borrows may be returned from functions and stored inside records/ADTs (enabling zero-copy slices, views, cursors, and AST/graph views into arenas).
-- An owner cannot be moved or dropped while any borrow referencing it is live; non-lexical lifetimes (NLL) release borrows after their last use, and tuple borrow provenance (`OriginTree`) tracks each tuple slot independently across destructuring (`let (_, b) = (&s1, &s2)` frees `s1` while keeping `s2` borrowed by `b`).
+- An owner cannot be moved or dropped while any borrow referencing it is live; non-lexical lifetimes (NLL) release borrows after their last use, and each tuple slot is tracked independently across destructuring (`let (_, b) = (&s1, &s2)` frees `s1` while keeping `s2` borrowed by `b`).
+- **One checker for moves, borrows, and lifetimes:** every place a value can hold a borrow has a region, borrowing a local variable records a loan at its region, and flow between values adds edges. Every borrow question is one reachability query over that graph (`reachFrom_sound` proves it never misses a flow). Two consequences:
+  - `copy` peels exactly the borrow it reads through and keeps the borrows inside, for generic code too: `duplicate : &a -> a`, `firstCopy : &Array a -> a`, and `&'x Array (StrSlice 'a) -> StrSlice 'a` are all accepted.
+  - A borrow sent through a channel is seen by whoever holds the other end, so its owner cannot be moved or go out of scope while a receiver could still read it.
 - Lifetimes exist solely for static memory safety and are **completely erased** before monomorphization and before exporting Layer 1 (`core`) code to the HOL verifier.
 
 ### 4.3 Copying Rules

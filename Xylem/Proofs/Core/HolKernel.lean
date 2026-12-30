@@ -880,6 +880,37 @@ theorem fmLoop_sound (val : String -> Int) (neqs : List HolLin) (vars : List Str
 
 /-! ### 4. Opaque LCF Kernel Primitive Rule Invariants -/
 
+/-- `Thm.defUnfold` only unfolds definitions whose signature determines every type in their body and
+    precondition, so `Thm.typeInst` cannot turn one definition into two contradictory equations. -/
+theorem Thm.defUnfold_types_determined {thy : HolTheory} {fnName : String} {args : List HolTerm} {th : Thm}
+    (h : Thm.defUnfold thy fnName args = .ok th) :
+    ∃ defn sigVars, thy.findDef fnName = some defn ∧
+      holTyVars? 64 (.tuple (defn.retTy :: defn.params.map Prod.snd)) = some sigVars ∧
+      termTyVarsWithin sigVars 1024 defn.body = true ∧
+      defn.precond?.all (termTyVarsWithin sigVars 1024) = true := by
+  unfold Thm.defUnfold at h
+  cases hDef : thy.findDef fnName with
+  | none => simp [hDef] at h
+  | some defn =>
+    simp only [hDef, bind, Except.bind] at h
+    split at h
+    · cases h
+    split at h
+    · cases h
+    split at h
+    · cases h
+    split at h
+    · cases h
+    cases hVars : holTyVars? 64 (.tuple (defn.retTy :: defn.params.map Prod.snd)) with
+    | none => simp [hVars] at h
+    | some sigVars =>
+      simp only [hVars] at h
+      split at h
+      · cases h
+      · rename_i hOk
+        simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.and_eq_true] at hOk
+        exact ⟨defn, sigVars, rfl, hVars, hOk.1, hOk.2⟩
+
 /-- `Thm.forallIntro` adds no hypotheses. -/
 theorem Thm.forallIntro_hyps {v : String} {vty : HolTy} {th thOut : Thm}
     (h : Thm.forallIntro v vty th = .ok thOut) : thOut.hyps = th.hyps := by

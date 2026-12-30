@@ -1289,8 +1289,45 @@ def Thm.existsIntro (v : String) (vty : HolTy) (body witness : HolTerm) (th : Th
         let _ <- checkConsistentVarTypes 1024 (exTerm :: th.hyps)
         .ok (Thm.mk th.hyps exTerm)
 
+/-- Type variables of `ty` (fail-closed: `none` when fuel runs out). -/
+def holTyVars? (fuel : Nat) (ty : HolTy) : Option (List String) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    let all (tys : List HolTy) : Option (List String) :=
+      tys.foldlM (fun acc t => (holTyVars? fuel' t).map (acc ++ ·)) []
+    match ty with
+    | .tvar n => some [n]
+    | .array e | .arena e => holTyVars? fuel' e
+    | .tuple es | .adt _ es => all es
+    | .arrow a b => all [a, b]
+    | _ => some []
+
+/-- Does every type inside `t` use only type variables from `allowed`? (`false` when fuel runs out.) -/
+def termTyVarsWithin (allowed : List String) (fuel : Nat) (t : HolTerm) : Bool :=
+  match fuel with
+  | 0 => false
+  | fuel' + 1 =>
+    let go := termTyVarsWithin allowed fuel'
+    let okTy (ty : HolTy) : Bool :=
+      match holTyVars? 64 ty with | some vs => vs.all allowed.contains | none => false
+    match t with
+    | .var _ ty | .const _ ty => okTy ty
+    | .boolLit _ | .charLit _ | .intLit _ | .strLit _ | .floatLit _ _ => true
+    | .lam _ ty b | .forall _ ty b | .exists _ ty b => okTy ty && go b
+    | .not a | .neg a => go a
+    | .app a b | .eq a b | .and a b | .or a b | .imp a b | .add a b | .sub a b | .mul a b
+    | .ediv a b | .emod a b | .lt a b | .le a b => go a && go b
+    | .ite a b c => go a && go b && go c
+    | .ctorApp _ _ args ty => okTy ty && args.all go
+    | .matchCtor s _ arms ty =>
+      okTy ty && go s && arms.all (fun (_, ps, b) => ps.all (fun (_, pt) => okTy pt) && go b)
+
 /-- Unfold a registered pure functional definition `fn args = body[params := args]`.
     - Enforces distinct param names, theory-aware body well-typedness, and zero unbound free vars.
+    - Refuses a definition whose body or precondition mentions a type variable that its own type does not.
+      `one () : Bool = (forall (x y : a). x = y)` holds for a one-value type and fails for `Int`, so
+      `Thm.typeInst` would turn its equation into two contradictory ones about the same constant.
     - For `requires`-guarded recursive (`decreases`) functions (`defn.precond? = some pre`),
       attaches `[pre[params := args]]` as a theorem hypothesis so recursive definitions can
       NEVER be unfolded outside their proven terminating domain! -/
@@ -1308,6 +1345,12 @@ def Thm.defUnfold (thy : HolTheory) (fnName : String) (args : List HolTerm) : Ex
       if bodyTy != defn.retTy then
         .error s!"Thm.defUnfold: definition `{fnName}` body type does not match return type"
       else do
+        let sigVars <-
+          match holTyVars? 64 (.tuple (defn.retTy :: defn.params.map Prod.snd)) with
+          | some vs => .ok vs
+          | none => .error s!"Thm.defUnfold: signature of `{fnName}` is nested too deeply"
+        if !(termTyVarsWithin sigVars 1024 defn.body && defn.precond?.all (termTyVarsWithin sigVars 1024)) then
+          throw s!"Thm.defUnfold: definition `{fnName}` uses a type that its signature does not determine (add a type annotation)"
         let bodyFvs <- freeVarTypesChecked 1024 defn.body
         for (fv, fty) in bodyFvs do
           match defn.params.find? (fun (pn, _) => pn == fv) with
@@ -2472,6 +2515,49 @@ def dischargeExtraHyps (curHyps : List HolTerm) (th : Thm) : Except String Thm :
       let thImp <- Thm.impIntro h curTh
       Thm.mp thImp thH) th
 
+/-- Extend `env` with the type arguments that turn `pat` into `ty`. This only searches: `Thm.typeInst` and
+    `Thm.forallElim` check every instance built from the result. -/
+def matchHolTy (fuel : Nat) (env : List (String × HolTy)) (pat ty : HolTy) : Option (List (String × HolTy)) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    let all (ps ts : List HolTy) : Option (List (String × HolTy)) :=
+      if ps.length != ts.length then none
+      else (ps.zip ts).foldlM (fun e (p, t) => matchHolTy fuel' e p t) env
+    match pat, ty with
+    | .tvar n, _ =>
+      match env.find? (fun (k, _) => k == n) with
+      | some (_, prev) => if prev == ty then some env else none
+      | none => some ((n, ty) :: env)
+    | .array p, .array t | .arena p, .arena t => matchHolTy fuel' env p t
+    | .tuple ps, .tuple ts => all ps ts
+    | .adt n ps, .adt m ts => if n == m then all ps ts else none
+    | .arrow a b, .arrow c d => all [a, b] [c, d]
+    | _, _ => if pat == ty then some env else none
+
+/-- `f args = body` for `f` used at type `fnTy`, which may be an instance of its declared type. The
+    equation is proved for arbitrary arguments at the declared type, generalized, and then instantiated. -/
+def unfoldDefAt (thy : HolTheory) (fnName : String) (fnTy : HolTy) (args : List HolTerm) : Except String Thm :=
+  match thy.findDef fnName with
+  | none => Thm.defUnfold thy fnName args
+  | some defn =>
+    let declTy := defn.params.foldr (fun (_, pty) acc => HolTy.arrow pty acc) defn.retTy
+    if declTy == fnTy then Thm.defUnfold thy fnName args
+    else
+      match matchHolTy 64 [] declTy fnTy with
+      | none => .error s!"cannot use `{fnName} : {declTy.render}` at type `{fnTy.render}`"
+      | some env => do
+        let eq0 <- Thm.defUnfold thy fnName (defn.params.map (fun (n, t) => .var n t))
+        -- A precondition mentions the parameters, so move it into the conclusion while generalizing them.
+        let guarded <- eq0.hyps.foldlM (fun th h => Thm.impIntro h th) eq0
+        let general <- defn.params.foldrM (fun (n, t) th => Thm.forallIntro n t th) guarded
+        let typed <- Thm.typeInst env general
+        let instd <- args.foldlM (fun th a => Thm.forallElim a th) typed
+        eq0.hyps.foldlM (fun th _ =>
+          match th.concl with
+          | .imp p _ => do Thm.mp th (<- Thm.assume p)
+          | _ => .error s!"internal: lost the precondition of `{fnName}` while unfolding it") instd
+
 /-- Unfold all top-level calls to `fnNames` inside `t`, returning `(t', Thm : Γ ⊢ t = t')`. -/
 def unfoldTermWithProof (fuel : Nat) (thy : HolTheory) (fnNames : List String) (t : HolTerm) :
     Except String (HolTerm × Thm) :=
@@ -2486,7 +2572,7 @@ def unfoldTermWithProof (fuel : Nat) (thy : HolTheory) (fnNames : List String) (
       | head => (head, acc)
     let (head, args) := collectAppSpine t []
     match head with
-    | .const fn _ =>
+    | .const fn fnTy =>
       if fnNames.contains fn then
         match thy.findDef fn with
         | some defn =>
@@ -2506,7 +2592,7 @@ def unfoldTermWithProof (fuel : Nat) (thy : HolTheory) (fnNames : List String) (
                     let thComb <- Thm.trans curTh thStep
                     pure (nextT, thComb, nextArgs))
                 (t, th0, args)
-            let thDef <- Thm.defUnfold thy fn args'
+            let thDef <- unfoldDefAt thy fn fnTy args'
             let thAll <- Thm.trans thArgs thDef
             match thDef.concl with
             | .eq _ rhs => return (rhs, thAll)
@@ -3047,15 +3133,57 @@ private def thmNotToEqFalse (c : HolTerm) (thNotC : Thm) : Except String Thm := 
   let thBwd <- Thm.impIntro (.boolLit false) thEx
   Thm.propExt thFwd thBwd
 
+/-- Type arguments that make the types inside `pat` match those in the same places of `t`. -/
+def matchTermTypes (fuel : Nat) (env : List (String × HolTy)) (pat t : HolTerm) : Option (List (String × HolTy)) :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 =>
+    match pat with
+    | .var _ pty =>
+      match holTermTy? 256 t with
+      | some ty => matchHolTy 64 env pty ty
+      | none => none
+    | .const n pty => match t with | .const m ty => if n == m then matchHolTy 64 env pty ty else none | _ => none
+    | .app f a =>
+      match t with
+      | .app g b => (matchTermTypes fuel' env f g).bind (fun e => matchTermTypes fuel' e a b)
+      | _ => none
+    | _ =>
+      match holTermTy? 256 pat, holTermTy? 256 t with
+      | some pty, some ty => matchHolTy 64 env pty ty
+      | _, _ => none
+
+/-- `th` at the types of `t`, if `th` is a closed theorem whose left (or, with `allowSym`, right) side is
+    a more general form of `t`. -/
+def specializeThmTypes (allowSym : Bool) (th : Thm) (t : HolTerm) : Thm :=
+  if !th.hyps.isEmpty || termTyVarsWithin [] 1024 th.concl then th
+  else
+    let (_, body0) := peelForalls 16 th.concl
+    let (_, head0) := peelImps 16 body0
+    match head0 with
+    | .eq l r =>
+      let env? :=
+        match matchTermTypes 64 [] l t with
+        | some e => some e
+        | none => if allowSym then matchTermTypes 64 [] r t else none
+      match env? with
+      | none | some [] => th
+      | some env =>
+        match Thm.typeInst env th with
+        | .ok th' => th'
+        | .error _ => th
+    | _ => th
+
 /-- Rewrite `t` bottom-up using a list of proved theorems (which may be `∀`-quantified and/or
     implication-guarded equalities). Produces `(t', Thm : Γ ⊢ t = t')`. -/
 def rewriteTermWithThms (fuel : Nat) (curHyps : List HolTerm) (rwThms : List Thm)
     (allowSym : Bool) (t : HolTerm) : Except String (HolTerm × Thm) :=
   let tryOneHere (cur : HolTerm) : Except String (Option (HolTerm × Thm)) :=
-    rwThms.foldlM (fun found? th =>
+    rwThms.foldlM (fun found? th0 =>
       match found? with
       | some _ => .ok found?
       | none =>
+        let th := specializeThmTypes allowSym th0 cur
         let (binders, body0) := peelForalls 16 th.concl
         let (_, head0) := peelImps 16 body0
         let tryOrient (lhs rhs : HolTerm) (flip : Bool) : Option (HolTerm × Thm) :=

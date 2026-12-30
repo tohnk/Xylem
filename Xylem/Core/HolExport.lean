@@ -26,6 +26,17 @@ structure FnPrecond where
   prop : HolTerm
   deriving Repr
 
+/-- `pc.prop` for a call with arguments `args`. A generic function's condition is stated for its declared
+    type variables, so they are first replaced by the types this call uses. -/
+def FnPrecond.instantiate (pc : FnPrecond) (args : List HolTerm) : Except String HolTerm := do
+  if pc.params.length != args.length then .error s!"`requires {pc.fnName}` arity mismatch"
+  let env <- (pc.params.zip args).foldlM (fun env ((n, pty), a) =>
+    match (holTermTy? 1024 a).bind (matchHolTy 64 env pty) with
+    | some env' => .ok env'
+    | none => .error s!"`requires {pc.fnName}`: argument for `{n}` does not have type `{pty.render}`") []
+  let prop <- substTermTyChecked 1024 env pc.prop
+  substManyChecked 1024 ((pc.params.map Prod.fst).zip args) prop
+
 structure ProofObligation where
   name : String
   fnName : String
@@ -2181,8 +2192,7 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
               else if pc.params.length != argHs.length then
                 .error s!"HOL VC generation: `requires {pc.fnName}` arity mismatch at call site"
               else do
-                let bindings := (pc.params.map Prod.fst).zip argHs
-                let instPre <- substManyChecked 1024 bindings pc.prop
+                let instPre <- pc.instantiate argHs
                 .ok [mk s!"precondition_{pc.fnName}" sp instPre]
             | none =>
               if opts.upstreamVerifiedFns.contains fnName then .ok []
@@ -2201,8 +2211,7 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
                   else if pc.params.length != argHs.length then
                     .error s!"HOL VC generation: `requires {disp}` arity mismatch at call site"
                   else do
-                    let bindings := (pc.params.map Prod.fst).zip argHs
-                    let instPre <- substManyChecked 1024 bindings pc.prop
+                    let instPre <- pc.instantiate argHs
                     .ok [mk s!"precondition_{disp}" sp instPre]
               let decVCs <-
                 if !opts.emitDecreasesVcs then .ok []
@@ -2519,8 +2528,7 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
             if pc.params.length != hParams.length then
               .error s!"HOL export: `requires {f.displayName}` arity mismatch"
             else do
-              let bindings := (pc.params.map Prod.fst).zip (hParams.map (fun (n, t) => .var n t))
-              let instPre <- substManyChecked 1024 bindings pc.prop
+              let instPre <- pc.instantiate (hParams.map (fun (n, t) => .var n t))
               .ok (some instPre)
         else .ok none
       .ok { name := f.displayName, params := defParams, retTy := hRet, body := hBody, precond? := guard? }
@@ -2609,8 +2617,7 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
                 if pc.params.length != hParams.length then
                   .error s!"HOL VC generation: `requires {f.displayName}` arity mismatch"
                 else do
-                  let bindings := (pc.params.map Prod.fst).zip (hParams.map (fun (n, t) => .var n t))
-                  let instPre <- substManyChecked 1024 bindings pc.prop
+                  let instPre <- pc.instantiate (hParams.map (fun (n, t) => .var n t))
                   .ok [instPre]
             let baseHyps := paramHyps ++ preHyps
             let initAll := hParams ++ initExtra

@@ -13,6 +13,7 @@ import Xylem.Shell.Hammer
 import Tests.Ownership
 import Tests.SlotMap
 import Tests.Identity
+import Tests.Generics
 
 open Xylem.Core
 open Xylem.Pure
@@ -11199,6 +11200,53 @@ def testContainerIdentitySuite (tc : Toolchain) : IO Unit := do
     | .error e => throw <| IO.userError s!"FAIL [container_identity eval note]: {e.message}"
     | .ok prog => expect s!"mayRepeatContainerIds = {expected}" (mayRepeatContainerIds prog == expected)
 
+/-- Proofs can look inside generic functions and use facts about them at any type. -/
+def testGenericProofSuite (_ : Toolchain) : IO Unit := do
+  let sources <- withStdSources [("G.xy", Xylem.Tests.genericSource)]
+  let verify (stmt : String) := verifyProjectModules sources
+    [("G.xy", "G.hol", s!"proof G\n\n{Xylem.Tests.genericLemmas}\ntheorem claim : {stmt}\n")] false ["G.xy"]
+  for (what, stmt) in Xylem.Tests.genericTheorems do
+    match verify stmt with
+    | .ok _ => pure ()
+    | .error e => throw <| IO.userError s!"FAIL [generic_proofs: {what}]: {e}"
+  for (what, needle, stmt) in Xylem.Tests.genericFalse do
+    match verify stmt with
+    | .ok _ => throw <| IO.userError s!"FAIL [generic_proofs: {what}]: verified a false statement"
+    | .error e => expect s!"generic_proofs: {what}, got: {e}" (containsSubstr e needle)
+
+  -- Conditions on generic functions, under `no_traps_in_core`.
+  let strict (files : List (String × String)) (atParams : String) :=
+    verifyProjectModules files [("Lib.xy", "Lib.hol", Xylem.Tests.genericConditionProof atParams)] true (files.map Prod.fst)
+  let files := Xylem.Tests.genericConditionFiles
+  match strict files "(xs : Array item) (i : Int)" with
+  | .ok reps =>
+    expect "generic conditions: every trap check is proved"
+      (reps.all (fun r => r.obligationsProved == r.obligationsTotal) && reps.any (fun r => r.obligationsTotal > 5))
+  | .error e => throw <| IO.userError s!"FAIL [generic_proofs: conditions]: {e}"
+  let unguarded := files.map fun (f, src) => (f, src.replace "Array.length bs > 0" "Array.length bs >= 0")
+  match strict unguarded "(xs : Array item) (i : Int)" with
+  | .ok _ => throw <| IO.userError "FAIL [generic_proofs: broken condition]: verified"
+  | .error e => expect s!"generic_proofs: broken condition, got: {e}" (containsSubstr e "precondition_Lib.at")
+  match strict files "(xs : Array Int) (i : Int)" with
+  | .ok _ => throw <| IO.userError "FAIL [generic_proofs: condition at one type]: accepted"
+  | .error e => expect s!"generic_proofs: condition at one type, got: {e}" (containsSubstr e "do not match")
+
+  -- The kernel refuses a definition that hides a type: its two instances would contradict each other.
+  let a := HolTy.tvar "a"
+  let hidden : HolFnDef :=
+    { name := "one", params := [("u", .unit)], retTy := .bool
+    , body := .forall "x" a (.forall "y" a (.eq (.var "x" a) (.var "y" a))) }
+  let shown : HolFnDef := { hidden with name := "same", params := [("x", a), ("y", a)], body := .eq (.var "x" a) (.var "y" a) }
+  let thy : HolTheory := { adts := [], defs := [hidden, shown] }
+  expect "kernel refuses a hidden type variable"
+    (match Thm.defUnfold thy "one" [.const "()" .unit] with | .error e => containsSubstr e "does not determine" | .ok _ => false)
+  expect "kernel unfolds a definition whose types are all in its signature"
+    (match unfoldDefAt thy "same" (.arrow .int (.arrow .int .bool)) [.intLit 1, .intLit 2] with
+     | .ok th => th.hyps.isEmpty && th.concl.render == "(((same 1) 2) = (1 = 2))"
+     | .error _ => false)
+  expect "a definition cannot be used at a type that does not fit"
+    (match unfoldDefAt thy "same" (.arrow .int (.arrow .bool .bool)) [.intLit 1, .boolLit true] with | .error _ => true | .ok _ => false)
+
 /-- Every suite by name. `xylem_test` runs them all; `xylem_test <name>...` runs only those, so
     independent suites can be run as parallel processes (each suite owns its `out/` paths). -/
 def suites : List (String × (Toolchain -> IO Unit)) :=
@@ -11222,6 +11270,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("ownership", testOwnershipSuite)
   , ("slotmap", testSlotMapLoopsSuite)
   , ("identity", testContainerIdentitySuite)
+  , ("generics", testGenericProofSuite)
   ]
 
 def main (args : List String) : IO UInt32 := do

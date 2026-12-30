@@ -568,6 +568,24 @@ private def isTermStart (st : IPState) : Bool :=
        "obligation", "requires", "discharge_all", "then", "else", "from", "with"].contains s)
   | _ => false
 
+/-- A mention of a generic function, at the types of the arguments it is given. Type variables that only
+    occur in the result stay as they are. -/
+def instantiateHeadTypes (thy : HolTheory) (head : HolTerm) (args : List HolTerm) : HolTerm :=
+  let fit (n : String) (ty : HolTy) (allArgs : List HolTerm) : HolTy :=
+    match thy.findDef n with
+    | none => ty
+    | some d =>
+      let env? := (d.params.zip allArgs).foldlM (fun env ((_, pty), a) =>
+        (holTermTy? 1024 a).bind (matchHolTy 64 env pty)) []
+      match env?.map (fun env => substHolTyChecked 64 env ty) with
+      | some (.ok ty') => ty'
+      | _ => ty
+  match head with
+  | .const n ty => .const n (fit n ty args)
+  | .app (.const n ty) (.var v vty) => -- a container maker and its hidden identity
+    if vty == identityTy then .app (.const n (fit n ty (.var v vty :: args))) (.var v vty) else head
+  | _ => head
+
 /-- Parse a `HolTerm` expression using `thy` and active typed variable environment `varEnv`. -/
 private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String × HolTy))
     (st : IPState) : Except VerifyError (HolTerm × IPState) :=
@@ -709,6 +727,7 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
         if let some n := (partialMaker? head args.length).orElse (fun _ => args.findSome? (partialMaker? · 0)) then
           .error { file := s.file, line := s.peek.line
                  , message := s!"`{n}` creates a new container, so a proof can only mention it with all its arguments" }
+        let head := instantiateHeadTypes thy head args
         match head, args with
         | .const name (.tvar "_builtin"), [] =>
           .error { file := s.file, line := s.peek.line, message := s!"built-in HOL operator `{name}` requires arguments" }
@@ -1682,6 +1701,14 @@ def stripTaintedTheory (tm : TModule) (thy : HolTheory) (obligations : List Proo
   let tainted := closeTaintLoop defRefMap (thy.defs.length + 1) (partialDefNames ++ pendingDecFns)
   { thy with defs := thy.defs.filter (fun d => !tainted.contains d.name) }
 
+/-- Are the two type lists equal up to renaming type variables? Proof files name them as they like. -/
+def sameUpToTypeVars (xs ys : List HolTy) : Bool :=
+  match matchHolTy 64 [] (.tuple xs) (.tuple ys) with
+  | none => false
+  | some env =>
+    let targets := env.map Prod.snd
+    targets.all (fun t => match t with | .tvar _ => true | _ => false) && targets.eraseDups.length == targets.length
+
 /-- Collect and validate all `requires` preconditions in `decls` against `baseTheory.defs`. -/
 def validateIsarPreconds (tm : TModule) (proofFile : String) (baseTheory : HolTheory)
     (decls : List IsarDecl) : Except VerifyError (List FnPrecond) :=
@@ -1711,7 +1738,7 @@ def validateIsarPreconds (tm : TModule) (proofFile : String) (baseTheory : HolTh
           else if params.length != fnDef.params.length then
             .error { file := proofFile, line := ln
                    , message := s!"`requires {fnName}` has {params.length} parameter(s), expected {fnDef.params.length}" }
-          else if !(params.zip fnDef.params).all (fun ((_, t1), (_, t2)) => t1 == t2) then
+          else if !sameUpToTypeVars (params.map Prod.snd) (fnDef.params.map Prod.snd) then
             .error { file := proofFile, line := ln
                    , message := s!"`requires {fnName}` parameter types do not match `{fnName}`'s signature" }
           else if holTermTy? 1024 prop != some .bool then

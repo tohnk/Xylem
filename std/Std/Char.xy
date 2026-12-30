@@ -1,0 +1,137 @@
+core module Std.Char exposing
+  ( isAscii
+  , isDigit
+  , isHexDigit
+  , isLower
+  , isUpper
+  , isAlpha
+  , isAlphaNum
+  , isWhitespace
+  , toLower
+  , toUpper
+  , toDigit
+  , toHexDigit
+  , toString
+  , test_char_ops
+  )
+
+-- Pure Unicode scalar & ASCII character helpers (zero traps, zero FFI).
+
+isAscii : Char -> Bool
+isAscii c =
+  let cp = Char.toInt c
+  in cp >= 0 && cp <= 127
+
+isDigit : Char -> Bool
+isDigit c =
+  let cp = Char.toInt c
+  in cp >= 48 && cp <= 57
+
+isLower : Char -> Bool
+isLower c =
+  let cp = Char.toInt c
+  in cp >= 97 && cp <= 122
+
+isUpper : Char -> Bool
+isUpper c =
+  let cp = Char.toInt c
+  in cp >= 65 && cp <= 90
+
+isAlpha : Char -> Bool
+isAlpha c = isLower c || isUpper c
+
+isAlphaNum : Char -> Bool
+isAlphaNum c = isAlpha c || isDigit c
+
+isHexDigit : Char -> Bool
+isHexDigit c =
+  let cp = Char.toInt c
+  in (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 70) || (cp >= 97 && cp <= 102)
+
+isWhitespace : Char -> Bool
+isWhitespace c =
+  let cp = Char.toInt c
+  in cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12
+
+toLower : Char -> Char
+toLower c =
+  case isUpper c of
+    False -> c
+    True ->
+      case Char.fromInt (Char.toInt c + 32) of
+        Just lc -> lc
+        Nothing -> c
+
+toUpper : Char -> Char
+toUpper c =
+  case isLower c of
+    False -> c
+    True ->
+      case Char.fromInt (Char.toInt c - 32) of
+        Just uc -> uc
+        Nothing -> c
+
+toDigit : Char -> Maybe Int
+toDigit c =
+  let cp = Char.toInt c
+  in case cp >= 48 && cp <= 57 of
+    True -> Just (cp - 48)
+    False -> Nothing
+
+toHexDigit : Char -> Maybe Int
+toHexDigit c =
+  let cp = Char.toInt c
+  in case
+    | cp >= 48 && cp <= 57 -> Just (cp - 48)
+    | cp >= 65 && cp <= 70 -> Just (cp - 55)
+    | cp >= 97 && cp <= 102 -> Just (cp - 87)
+    | otherwise -> Nothing
+
+-- Exact RFC 3629 UTF-8 encoding of any Unicode scalar `Char` into a 1..4 byte `String`.
+toString : Char -> String
+toString c =
+  let cp = Char.toInt c
+      bs = case
+        | cp <= 0x7F ->
+          [Byte.wrappingFromInt cp]
+        | cp <= 0x7FF ->
+          [ Byte.wrappingFromInt (0xC0 + (cp / 64))
+          , Byte.wrappingFromInt (0x80 + (cp % 64))
+          ]
+        | cp <= 0xFFFF ->
+          [ Byte.wrappingFromInt (0xE0 + (cp / 4096))
+          , Byte.wrappingFromInt (0x80 + ((cp / 64) % 64))
+          , Byte.wrappingFromInt (0x80 + (cp % 64))
+          ]
+        | otherwise ->
+          [ Byte.wrappingFromInt (0xF0 + (cp / 262144))
+          , Byte.wrappingFromInt (0x80 + ((cp / 4096) % 64))
+          , Byte.wrappingFromInt (0x80 + ((cp / 64) % 64))
+          , Byte.wrappingFromInt (0x80 + (cp % 64))
+          ]
+  in case String.fromUtf8 bs of
+    Ok s -> s
+    Err _ -> ""
+
+test_char_ops : Unit -> Bool
+test_char_ops () =
+  let okPred = isAscii 'A' && isDigit '7' && not (isDigit 'a')
+        && isAlpha 'z' && isAlpha 'Z' && not (isAlpha '0')
+        && isAlphaNum '9' && isAlphaNum 'k' && not (isAlphaNum '-')
+        && isHexDigit 'f' && isHexDigit 'A' && not (isHexDigit 'g')
+        && isLower 'q' && isUpper 'Q' && isWhitespace '\t' && isWhitespace ' '
+      okCase = toLower 'Z' == 'z' && toLower '7' == '7'
+        && toUpper 'a' == 'A' && toUpper '!' == '!'
+      okDig = toDigit '5' == Just 5 && toDigit 'x' == Nothing
+        && toHexDigit 'a' == Just 10 && toHexDigit 'F' == Just 15 && toHexDigit 'g' == Nothing
+      c2 = case Char.fromInt 0x00E9 of
+        Just ch -> toString ch
+        Nothing -> ""
+      c3 = case Char.fromInt 0x2603 of
+        Just ch -> toString ch
+        Nothing -> ""
+      c4 = case Char.fromInt 0x1F600 of
+        Just ch -> toString ch
+        Nothing -> ""
+      okStr = toString 'A' == "A" && c2 == "é" && c3 == "☃" && c4 == "😀"
+  in okPred && okCase && okDig && okStr

@@ -10690,11 +10690,44 @@ def testRound2StdlibSuite (tc : Toolchain) : IO Unit := do
   IO.FS.writeFile (dir / "src" / "Main.xy")
     ("shell module Main exposing (main)\n\n" ++
      "import Std.Path\n" ++
-     "import Std.String\n\n" ++
+     "import Std.String\n" ++
+     "import Std.Char\n" ++
+     "import Std.Math\n" ++
+     "import Std.Array\n" ++
+     "import Std.HashMap\n" ++
+     "import Std.BTreeMap\n" ++
+     "import Std.HashSet\n" ++
+     "import Std.BTreeSet\n\n" ++
      "runTest : Unit -> Result IoError Bool\n" ++
      "runTest () =\n" ++
      "  let okPath = Path.test_path_ops ()\n" ++
      "      okStr = String.test_string_helpers ()\n" ++
+     "      okChar = Char.test_char_ops ()\n" ++
+     "      okMath = Math.absInt (-42) == 42 && Math.minInt 3 9 == 3 && Math.maxInt 3 9 == 9\n" ++
+     "        && Math.clampInt (-5) 0 10 == 0 && Math.clampInt 15 0 10 == 10\n" ++
+     "        && Math.absF64 (-2.5) == 2.5 && Math.minF64 1.5 2.5 == 1.5 && Math.maxF64 1.5 2.5 == 2.5\n" ++
+     "        && Math.clampF64 3.0 0.0 1.0 == 1.0 && Math.lerpF64 10.0 20.0 0.25 == 12.5\n" ++
+     "        && Math.smoothstepF64 0.0 1.0 0.5 == 0.5\n" ++
+     "      okArr = Array.test_array_ops ()\n" ++
+     "      okHm = HashMap.test_hashmap_ops ()\n" ++
+     "      okBm = BTreeMap.test_btreemap_ops ()\n" ++
+     "      okHs = HashSet.test_hashset_ops ()\n" ++
+     "      okBs = BTreeSet.test_btreeset_ops ()\n" ++
+     "      -- Heap-String ownership stress on update, intoEntries, union/intersection/difference\n" ++
+     "      sm = HashMap.update (HashMap.new ()) \"k1\" (\\_ -> Just \"v1\")\n" ++
+     "      sm = HashMap.update sm \"k1\" (\\cur -> case cur of\n" ++
+     "        Just old -> Just (String.append old \"_2\")\n" ++
+     "        Nothing -> Just \"bad\")\n" ++
+     "      smEnts = HashMap.intoEntries sm\n" ++
+     "      bm = BTreeMap.update (BTreeMap.new ()) \"k1\" (\\_ -> Just \"b1\")\n" ++
+     "      bm = BTreeMap.update bm \"k1\" (\\cur -> case cur of\n" ++
+     "        Just old -> Just (String.append old \"_2\")\n" ++
+     "        Nothing -> Just \"bad\")\n" ++
+     "      bmEnts = BTreeMap.intoEntries bm\n" ++
+     "      sa = HashSet.fromArray [\"alpha\", \"beta\"]\n" ++
+     "      sb = HashSet.fromArray [\"beta\", \"gamma\"]\n" ++
+     "      su = HashSet.union sa sb\n" ++
+     "      okHeapCols = (smEnts == [(\"k1\", \"v1_2\")]) && (bmEnts == [(\"k1\", \"b1_2\")]) && (HashSet.len &su == 3)\n" ++
      "      root = \"out/r2_stdlib_test/tree\"\n" ++
      "      sub = Path.join &root &\"a/b/c\"\n" ++
      "      () = try Dir.createAll &sub\n" ++
@@ -10721,7 +10754,7 @@ def testRound2StdlibSuite (tc : Toolchain) : IO Unit := do
      "      () = try Dir.removeAll &linkDir\n" ++
      "      okSymSafe = (rc == 0) && not (File.exists &linkDir) && File.exists &extFile\n" ++
      "      () = try Dir.removeAll &extDir\n" ++
-     "  in Ok (okPath && okStr && okRemoved && okRootRefused && okMissingErr && okSymSafe)\n\n" ++
+     "  in Ok (okPath && okStr && okChar && okMath && okArr && okHm && okBm && okHs && okBs && okHeapCols && okRemoved && okRootRefused && okMissingErr && okSymSafe)\n\n" ++
      "main : Console -> Console\n" ++
      "main c =\n" ++
      "  case runTest () of\n" ++

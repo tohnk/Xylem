@@ -5,14 +5,22 @@ core module Std.BTreeMap exposing
   , isEmpty
   , insert
   , get
+  , getOr
   , contains
   , remove
+  , update
   , keys
+  , values
+  , entries
+  , intoEntries
   , fold
   , insertBy
   , getBy
+  , getOrBy
   , containsBy
   , removeBy
+  , updateBy
+  , test_btreemap_ops
   )
 
 -- Strictly balanced O(log n) ordered map (AVL tree with Box indirection; zero cloning on insert/remove).
@@ -244,3 +252,122 @@ foldNode node acc f rem decreases rem =
 
 fold : &BTreeMap k v -> b -> (b -> &k -> &v -> b) -> b
 fold m init f = foldNode &m.root init &f (nodeHeight &m.root + 2)
+
+valuesNode : &'a Node k v -> Array (&'a v) -> Int -> Array (&'a v)
+valuesNode node acc rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      case node of
+        Empty -> acc
+        Branch _ _ nv lb rb ->
+          let acc = valuesNode (Box.get lb) acc (rem - 1)
+              acc = Array.push acc nv
+          in valuesNode (Box.get rb) acc (rem - 1)
+
+values : &'a BTreeMap k v -> Array (&'a v)
+values m = valuesNode &m.root [] (nodeHeight &m.root + 2)
+
+entriesNode : &'a Node k v -> Array (&'a k, &'a v) -> Int -> Array (&'a k, &'a v)
+entriesNode node acc rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      case node of
+        Empty -> acc
+        Branch _ nk nv lb rb ->
+          let acc = entriesNode (Box.get lb) acc (rem - 1)
+              acc = Array.push acc (nk, nv)
+          in entriesNode (Box.get rb) acc (rem - 1)
+
+entries : &'a BTreeMap k v -> Array (&'a k, &'a v)
+entries m = entriesNode &m.root [] (nodeHeight &m.root + 2)
+
+intoEntriesNode : Node k v -> Array (k, v) -> Int -> Array (k, v)
+intoEntriesNode node acc rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      case node of
+        Empty -> acc
+        Branch _ nk nv lb rb ->
+          let acc = intoEntriesNode (Box.unbox lb) acc (rem - 1)
+              acc = Array.push acc (nk, nv)
+          in intoEntriesNode (Box.unbox rb) acc (rem - 1)
+
+intoEntries : BTreeMap k v -> Array (k, v)
+intoEntries (BTreeMap { root, count = _ }) =
+  let fuel = nodeHeight &root + 2
+  in intoEntriesNode root [] fuel
+
+getOrBy : &'a BTreeMap k v -> &k -> &'a v -> (&k -> &k -> Ordering) -> &'a v
+getOrBy m key fallback cmp =
+  case getBy m key cmp of
+    Just v -> v
+    Nothing -> fallback
+
+getOr : Ord k => &'a BTreeMap k v -> &k -> &'a v -> &'a v
+getOr m key fallback = getOrBy m key fallback (\a b -> Ord.compare a b)
+
+-- Single-pass insert, in-place modify (zero rebalancing/cloning on overwrite), or remove.
+updateNode : Node k v -> k -> (Maybe v -> Maybe v) -> &(&k -> &k -> Ordering) -> Int -> (Node k v, Int)
+updateNode node key f cmp rem decreases rem =
+  case rem <= 0 of
+    True -> (node, 0)
+    False ->
+      case node of
+        Empty ->
+          case f Nothing of
+            Nothing -> (Empty, 0)
+            Just nv -> (mkBranch key nv Empty Empty, 1)
+        Branch h nk nv lb rb ->
+          case cmp &key &nk of
+            LT ->
+              let (nextL, delta) = updateNode (Box.unbox lb) key f cmp (rem - 1)
+              in (rebalance nk nv nextL (Box.unbox rb), delta)
+            GT ->
+              let (nextR, delta) = updateNode (Box.unbox rb) key f cmp (rem - 1)
+              in (rebalance nk nv (Box.unbox lb) nextR, delta)
+            EQ ->
+              case f (Just nv) of
+                Just nv2 -> (Branch h nk nv2 lb rb, 0)
+                Nothing ->
+                  let l = Box.unbox lb
+                      r = Box.unbox rb
+                  in case l of
+                    Empty -> (r, -1)
+                    nonEmptyL ->
+                      case r of
+                        Empty -> (nonEmptyL, -1)
+                        nonEmptyR ->
+                          let (nextR, minPair) = extractMin nonEmptyR (rem - 1)
+                          in case minPair of
+                            Just (sk, sv) -> (rebalance sk sv nonEmptyL nextR, -1)
+                            Nothing -> (nonEmptyL, -1)
+
+updateBy : BTreeMap k v -> k -> (Maybe v -> Maybe v) -> (&k -> &k -> Ordering) -> BTreeMap k v
+updateBy (BTreeMap { root, count }) key f cmp =
+  let fuel = nodeHeight &root + 2
+      (nextRoot, delta) = updateNode root key f &cmp fuel
+  in BTreeMap { root = nextRoot, count = count + delta }
+
+update : Ord k => BTreeMap k v -> k -> (Maybe v -> Maybe v) -> BTreeMap k v
+update m key f = updateBy m key f (\a b -> Ord.compare a b)
+
+test_btreemap_ops : Unit -> Bool
+test_btreemap_ops () =
+  let m = new ()
+      m = update m "b" (\_ -> Just 20)
+      m = update m "a" (\_ -> Just 10)
+      m = update m "c" (\_ -> Just 30)
+      m = update m "b" (\cur -> case cur of
+        Just n -> Just (n + 5)
+        Nothing -> Just 0)
+      m = update m "z" (\_ -> Nothing)
+      vs = values &m
+      es = entries &m
+      okOrd = vs == [&10, &25, &30] && es == [(&"a", &10), (&"b", &25), (&"c", &30)]
+      okGet = getOr &m &"b" &0 == &25 && getOr &m &"missing" &(-1) == &(-1)
+      m = update m "b" (\_ -> Nothing)
+      okDel = len &m == 2 && values &m == [&10, &30]
+  in okOrd && okGet && okDel

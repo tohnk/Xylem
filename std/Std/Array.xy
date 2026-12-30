@@ -1,4 +1,31 @@
-core module Std.Array exposing (sort, sortBy, reverse, map, fold, filter, contains, any, all)
+core module Std.Array exposing
+  ( isEmpty
+  , first
+  , last
+  , sort
+  , sortBy
+  , reverse
+  , map
+  , mapIndexed
+  , fold
+  , foldIndexed
+  , filter
+  , flatMap
+  , contains
+  , any
+  , all
+  , find
+  , findIndex
+  , indexOf
+  , zip
+  , zipRef
+  , enumerate
+  , take
+  , drop
+  , takeSlice
+  , dropSlice
+  , test_array_ops
+  )
 
 -- In-place O(n log n) heapsort using only `Array.get` (borrows) and `Array.swap` (zero element cloning).
 siftDown : Array a -> &(&a -> &a -> Ordering) -> Int -> Int -> Int -> Array a
@@ -147,3 +174,218 @@ allLoop xs pred i rem decreases rem =
 
 all : &Array a -> (&a -> Bool) -> Bool
 all xs pred = allLoop xs pred 0 (Array.length xs)
+
+isEmpty : &Array (linear a) -> Bool
+isEmpty xs = Array.length xs == 0
+
+first : &'a Array (linear a) -> Maybe (&'a (linear a))
+first xs =
+  case Array.length xs == 0 of
+    True -> Nothing
+    False -> Just (Array.get xs 0)
+
+last : &'a Array (linear a) -> Maybe (&'a (linear a))
+last xs =
+  let n = Array.length xs
+  in case n == 0 of
+    True -> Nothing
+    False -> Just (Array.get xs (n - 1))
+
+findLoop : &'a Array a -> (&'a a -> Bool) -> Int -> Int -> Maybe (&'a a)
+findLoop xs pred i rem decreases rem =
+  case rem <= 0 of
+    True -> Nothing
+    False ->
+      let elem = Array.get xs i
+      in case pred elem of
+        True -> Just elem
+        False -> findLoop xs pred (i + 1) (rem - 1)
+
+find : &'a Array a -> (&'a a -> Bool) -> Maybe (&'a a)
+find xs pred = findLoop xs pred 0 (Array.length xs)
+
+findIndexLoop : &Array a -> (&a -> Bool) -> Int -> Int -> Maybe Int
+findIndexLoop xs pred i rem decreases rem =
+  case rem <= 0 of
+    True -> Nothing
+    False ->
+      case pred (Array.get xs i) of
+        True -> Just i
+        False -> findIndexLoop xs pred (i + 1) (rem - 1)
+
+findIndex : &Array a -> (&a -> Bool) -> Maybe Int
+findIndex xs pred = findIndexLoop xs pred 0 (Array.length xs)
+
+indexOfLoop : Eq a => &Array a -> &a -> Int -> Int -> Maybe Int
+indexOfLoop xs needle i rem decreases rem =
+  case rem <= 0 of
+    True -> Nothing
+    False ->
+      case Array.get xs i == needle of
+        True -> Just i
+        False -> indexOfLoop xs needle (i + 1) (rem - 1)
+
+indexOf : Eq a => &Array a -> &a -> Maybe Int
+indexOf xs needle = indexOfLoop xs needle 0 (Array.length xs)
+
+mapIndexedLoop : &Array a -> (Int -> &a -> b) -> Int -> Int -> Array b -> Array b
+mapIndexedLoop src f i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let out = f i (Array.get src i)
+      in mapIndexedLoop src f (i + 1) (rem - 1) (Array.push acc out)
+
+mapIndexed : &Array a -> (Int -> &a -> b) -> Array b
+mapIndexed src f = mapIndexedLoop src f 0 (Array.length src) []
+
+foldIndexedLoop : &Array a -> b -> (Int -> b -> &a -> b) -> Int -> Int -> b
+foldIndexedLoop src acc f i rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let next = f i acc (Array.get src i)
+      in foldIndexedLoop src next f (i + 1) (rem - 1)
+
+foldIndexed : &Array a -> b -> (Int -> b -> &a -> b) -> b
+foldIndexed src init f = foldIndexedLoop src init f 0 (Array.length src)
+
+flatMapLoop : &Array a -> (&a -> Array b) -> Int -> Int -> Array b -> Array b
+flatMapLoop src f i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let chunk = f (Array.get src i)
+      in flatMapLoop src f (i + 1) (rem - 1) (Array.append acc chunk)
+
+flatMap : &Array a -> (&a -> Array b) -> Array b
+flatMap src f = flatMapLoop src f 0 (Array.length src) []
+
+dropTailLoop : Array a -> Int -> Array a
+dropTailLoop xs rem decreases rem =
+  case rem <= 0 of
+    True -> xs
+    False ->
+      let (xs, _) = Array.pop xs
+      in dropTailLoop xs (rem - 1)
+
+zipPopLoop : Array a -> Array b -> Int -> Array (a, b) -> Array (a, b)
+zipPopLoop xs ys rem acc decreases rem =
+  case rem <= 0 of
+    True -> reverse acc
+    False ->
+      let (xs, mx) = Array.pop xs
+          (ys, my) = Array.pop ys
+      in case mx of
+        Just x ->
+          case my of
+            Just y -> zipPopLoop xs ys (rem - 1) (Array.push acc (x, y))
+            Nothing -> reverse acc
+        Nothing -> reverse acc
+
+-- Zero-copy owned zip: pairs elements up to the shorter array length without cloning.
+zip : Array a -> Array b -> Array (a, b)
+zip xs ys =
+  let nx = Array.length &xs
+      ny = Array.length &ys
+      n = case nx <= ny of
+            True -> nx
+            False -> ny
+      xs = dropTailLoop xs (nx - n)
+      ys = dropTailLoop ys (ny - n)
+  in zipPopLoop xs ys n []
+
+zipRefLoop : &'a Array a -> &'b Array b -> Int -> Int -> Array (&'a a, &'b b) -> Array (&'a a, &'b b)
+zipRefLoop xs ys i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let pair = (Array.get xs i, Array.get ys i)
+      in zipRefLoop xs ys (i + 1) (rem - 1) (Array.push acc pair)
+
+zipRef : &'a Array a -> &'b Array b -> Array (&'a a, &'b b)
+zipRef xs ys =
+  let nx = Array.length xs
+      ny = Array.length ys
+      n = case nx <= ny of
+            True -> nx
+            False -> ny
+  in zipRefLoop xs ys 0 n []
+
+enumerateLoop : &'a Array a -> Int -> Int -> Array (Int, &'a a) -> Array (Int, &'a a)
+enumerateLoop xs i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      enumerateLoop xs (i + 1) (rem - 1) (Array.push acc (i, Array.get xs i))
+
+enumerate : &'a Array a -> Array (Int, &'a a)
+enumerate xs = enumerateLoop xs 0 (Array.length xs) []
+
+takeSlice : &'a Array a -> Int -> Slice 'a a
+takeSlice xs n =
+  let len = Array.length xs
+      k = case
+        | n <= 0 -> 0
+        | n >= len -> len
+        | otherwise -> n
+  in Array.slice xs 0 k
+
+dropSlice : &'a Array a -> Int -> Slice 'a a
+dropSlice xs n =
+  let len = Array.length xs
+      k = case
+        | n <= 0 -> 0
+        | n >= len -> len
+        | otherwise -> n
+  in Array.slice xs k len
+
+take : Array a -> Int -> Array a
+take xs n =
+  let len = Array.length &xs
+      k = case
+        | n <= 0 -> 0
+        | n >= len -> len
+        | otherwise -> n
+  in dropTailLoop xs (len - k)
+
+dropPopLoop : Array a -> Int -> Array a -> Array a
+dropPopLoop xs rem acc decreases rem =
+  case rem <= 0 of
+    True -> reverse acc
+    False ->
+      let (xs, popped) = Array.pop xs
+      in case popped of
+        Nothing -> reverse acc
+        Just elem -> dropPopLoop xs (rem - 1) (Array.push acc elem)
+
+drop : Array a -> Int -> Array a
+drop xs n =
+  let len = Array.length &xs
+      k = case
+        | n <= 0 -> 0
+        | n >= len -> len
+        | otherwise -> n
+  in dropPopLoop xs (len - k) []
+
+test_array_ops : Unit -> Bool
+test_array_ops () =
+  let xs = [10, 20, 30, 40]
+      ys = ["a", "b", "c"]
+      empty = take (copy &xs) 0
+      okBasic = isEmpty &empty && not (isEmpty &xs)
+        && first &xs == Just &10 && last &xs == Just &40
+        && first &empty == Nothing && last &empty == Nothing
+      okFind = find &xs (\v -> copy v > 25) == Just &30
+        && findIndex &xs (\v -> copy v == 30) == Just 2
+        && indexOf &xs &20 == Just 1 && indexOf &xs &99 == Nothing
+      okIdx = mapIndexed &xs (\i v -> i * 100 + copy v) == [10, 120, 230, 340]
+        && foldIndexed &xs 0 (\i acc v -> acc + i * copy v) == (0 + 20 + 60 + 120)
+        && flatMap &[1, 2, 3] (\v -> [copy v, copy v * 10]) == [1, 10, 2, 20, 3, 30]
+      okZip = zip (copy &xs) (copy &ys) == [(10, "a"), (20, "b"), (30, "c")]
+        && Array.length &(zipRef &xs &ys) == 3
+        && enumerate &ys == [(0, &"a"), (1, &"b"), (2, &"c")]
+      okSlice = take (copy &xs) 2 == [10, 20] && take (copy &xs) 10 == [10, 20, 30, 40] && take (copy &xs) (-1) == []
+        && drop (copy &xs) 2 == [30, 40] && drop (copy &xs) 10 == [] && drop (copy &xs) (-1) == [10, 20, 30, 40]
+        && Slice.len (takeSlice &xs 2) == 2 && Slice.len (dropSlice &xs 2) == 2
+  in okBasic && okFind && okIdx && okZip && okSlice

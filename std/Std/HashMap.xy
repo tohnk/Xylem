@@ -5,14 +5,22 @@ core module Std.HashMap exposing
   , isEmpty
   , insert
   , get
+  , getOr
   , contains
   , remove
+  , update
   , keys
+  , values
+  , entries
+  , intoEntries
   , fold
   , insertBy
   , getBy
+  , getOrBy
   , containsBy
   , removeBy
+  , updateBy
+  , test_hashmap_ops
   )
 
 data Slot k v = Empty | Tombstone | Filled k v
@@ -161,7 +169,7 @@ containsBy m key hashFn eqFn =
 contains : (Hash k, Eq k) => &HashMap k v -> &k -> Bool
 contains m key = containsBy m key (\k -> Hash.hash k) (\a b -> a == b)
 
-probeFindIdx : &Array (Slot k v) -> &k -> (&k -> &k -> Bool) -> Int -> Int -> Int -> Int
+probeFindIdx : &Array (Slot k v) -> &k -> &(&k -> &k -> Bool) -> Int -> Int -> Int -> Int
 probeFindIdx slots key eqFn cap idx rem decreases rem =
   case rem <= 0 of
     True -> -1
@@ -178,7 +186,7 @@ removeBy : HashMap k v -> &k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> (HashMap
 removeBy (HashMap { slots, count, used }) key hashFn eqFn =
   let cap = Array.length &slots
       start = slotIndex (hashFn key) cap
-      foundIdx = probeFindIdx &slots key eqFn cap start cap
+      foundIdx = probeFindIdx &slots key &eqFn cap start cap
   in case foundIdx < 0 of
     True -> (HashMap { slots = slots, count = count, used = used }, Nothing)
     False ->
@@ -217,3 +225,108 @@ foldLoop slots acc f i rem decreases rem =
 
 fold : &HashMap k v -> b -> (b -> &k -> &v -> b) -> b
 fold m init f = foldLoop &m.slots init f 0 (Array.length &m.slots)
+
+valuesLoop : &'a Array (Slot k v) -> Int -> Int -> Array (&'a v) -> Array (&'a v)
+valuesLoop slots i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let acc =
+            case Array.get slots i of
+              Filled _ fv -> Array.push acc fv
+              _ -> acc
+      in valuesLoop slots (i + 1) (rem - 1) acc
+
+values : &'a HashMap k v -> Array (&'a v)
+values m = valuesLoop &m.slots 0 (Array.length &m.slots) []
+
+entriesLoop : &'a Array (Slot k v) -> Int -> Int -> Array (&'a k, &'a v) -> Array (&'a k, &'a v)
+entriesLoop slots i rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let acc =
+            case Array.get slots i of
+              Filled fk fv -> Array.push acc (fk, fv)
+              _ -> acc
+      in entriesLoop slots (i + 1) (rem - 1) acc
+
+entries : &'a HashMap k v -> Array (&'a k, &'a v)
+entries m = entriesLoop &m.slots 0 (Array.length &m.slots) []
+
+intoEntriesLoop : Array (Slot k v) -> Int -> Array (k, v) -> Array (k, v)
+intoEntriesLoop slots rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let (slots, popped) = Array.pop slots
+      in case popped of
+        Nothing -> acc
+        Just slot ->
+          let acc = case slot of
+                Filled fk fv -> Array.push acc (fk, fv)
+                _ -> acc
+          in intoEntriesLoop slots (rem - 1) acc
+
+intoEntries : HashMap k v -> Array (k, v)
+intoEntries (HashMap { slots, count = _, used = _ }) =
+  let n = Array.length &slots
+  in intoEntriesLoop slots n []
+
+getOrBy : &'a HashMap k v -> &k -> &'a v -> (&k -> UInt64) -> (&k -> &k -> Bool) -> &'a v
+getOrBy m key fallback hashFn eqFn =
+  case getBy m key hashFn eqFn of
+    Just v -> v
+    Nothing -> fallback
+
+getOr : (Hash k, Eq k) => &'a HashMap k v -> &k -> &'a v -> &'a v
+getOr m key fallback = getOrBy m key fallback (\k -> Hash.hash k) (\a b -> a == b)
+
+-- Single-pass insert, in-place modify (zero value cloning!), or remove depending on `f`.
+updateBy : HashMap k v -> k -> (Maybe v -> Maybe v) -> (&k -> UInt64) -> (&k -> &k -> Bool) -> HashMap k v
+updateBy (HashMap { slots, count, used }) key f hashFn eqFn =
+  let cap = Array.length &slots
+      start = slotIndex (hashFn &key) cap
+      foundIdx = probeFindIdx &slots &key &eqFn cap start cap
+  in case foundIdx >= 0 of
+    True ->
+      let (slots, oldSlot) = Array.replace slots foundIdx Tombstone
+      in case oldSlot of
+        Filled fk fv ->
+          case f (Just fv) of
+            Just nv ->
+              let slots = Array.set slots foundIdx (Filled fk nv)
+              in HashMap { slots = slots, count = count, used = used }
+            Nothing ->
+              HashMap { slots = slots, count = count - 1, used = used }
+        _ -> HashMap { slots = slots, count = count, used = used }
+    False ->
+      case f Nothing of
+        Nothing -> HashMap { slots = slots, count = count, used = used }
+        Just nv ->
+          let m = maybeGrow (HashMap { slots = slots, count = count, used = used }) &hashFn &eqFn
+          in insertNoGrow m key nv &hashFn &eqFn
+
+update : (Hash k, Eq k) => HashMap k v -> k -> (Maybe v -> Maybe v) -> HashMap k v
+update m key f = updateBy m key f (\k -> Hash.hash k) (\a b -> a == b)
+
+test_hashmap_ops : Unit -> Bool
+test_hashmap_ops () =
+  let m = new ()
+      m = update m "a" (\cur -> case cur of
+        Nothing -> Just 1
+        Just n -> Just (n + 1))
+      m = update m "a" (\cur -> case cur of
+        Nothing -> Just 1
+        Just n -> Just (n + 1))
+      m = update m "b" (\cur -> case cur of
+        Nothing -> Just 10
+        Just n -> Just (n + 1))
+      m = update m "c" (\_ -> Nothing)
+      okUpd = len &m == 2 && getOr &m &"a" &0 == &2 && getOr &m &"b" &0 == &10 && getOr &m &"z" &99 == &99
+      vs = values &m
+      es = entries &m
+      okIter = Array.length &vs == 2 && Array.length &es == 2
+      m = update m "b" (\_ -> Nothing)
+      okDel = len &m == 1 && not (contains &m &"b") && getOr &m &"a" &0 == &2
+  in okUpd && okIter && okDel

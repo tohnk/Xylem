@@ -4177,7 +4177,8 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       (imp.moduleName == "Std.Array" && imp.aliasName == "Array") ||
       (imp.moduleName == "Std.String" && imp.aliasName == "String") ||
       (imp.moduleName == "Std.Result" && imp.aliasName == "Result") ||
-      (imp.moduleName == "Std.Maybe" && imp.aliasName == "Maybe")
+      (imp.moduleName == "Std.Maybe" && imp.aliasName == "Maybe") ||
+      (imp.moduleName == "Std.Char" && imp.aliasName == "Char")
     if builtinModNames.contains imp.aliasName && !isStdExtension then
       throw { file := file, span := imp.span, message := s!"import alias `{imp.aliasName}` cannot shadow built-in module `{imp.aliasName}`" }
     let iface <-

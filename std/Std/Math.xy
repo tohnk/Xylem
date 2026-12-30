@@ -3,6 +3,16 @@ core module Std.Math exposing
   , tau
   , degToRad
   , radToDeg
+  , absInt
+  , minInt
+  , maxInt
+  , clampInt
+  , absF64
+  , minF64
+  , maxF64
+  , clampF64
+  , lerpF64
+  , smoothstepF64
   , absF32
   , minF32
   , maxF32
@@ -54,6 +64,62 @@ degToRad deg = Float32.mul deg 0.017453292f32
 
 radToDeg : Float32 -> Float32
 radToDeg rad = Float32.mul rad 57.29578f32
+
+absInt : Int -> Int
+absInt x =
+  case x < 0 of
+    True -> -x
+    False -> x
+
+minInt : Int -> Int -> Int
+minInt a b =
+  case a <= b of
+    True -> a
+    False -> b
+
+maxInt : Int -> Int -> Int
+maxInt a b =
+  case a >= b of
+    True -> a
+    False -> b
+
+clampInt : Int -> Int -> Int -> Int
+clampInt x lo hi =
+  case
+    | x < lo -> lo
+    | x > hi -> hi
+    | otherwise -> x
+
+absF64 : Float -> Float
+absF64 x = Float.abs x
+
+minF64 : Float -> Float -> Float
+minF64 a b = Float.min a b
+
+maxF64 : Float -> Float -> Float
+maxF64 a b = Float.max a b
+
+clampF64 : Float -> Float -> Float -> Float
+clampF64 x lo hi =
+  case
+    | x < lo -> lo
+    | x > hi -> hi
+    | otherwise -> x
+
+lerpF64 : Float -> Float -> Float -> Float
+lerpF64 a b t = a + (b - a) * t
+
+smoothstepF64 : Float -> Float -> Float -> Float
+smoothstepF64 edge0 edge1 x =
+  let denom = edge1 - edge0
+  in case Float.abs denom <= 0.000000001 of
+    True ->
+      case x < edge0 of
+        True -> 0.0
+        False -> 1.0
+    False ->
+      let t = clampF64 ((x - edge0) / denom) 0.0 1.0
+      in t * t * (3.0 - 2.0 * t)
 
 absF32 : Float32 -> Float32
 absF32 x = Float32.abs x

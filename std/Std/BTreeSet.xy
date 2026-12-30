@@ -7,9 +7,20 @@ core module Std.BTreeSet exposing
   , contains
   , remove
   , toArray
+  , intoArray
+  , fold
+  , fromArray
+  , union
+  , intersection
+  , difference
   , insertBy
   , containsBy
   , removeBy
+  , fromArrayBy
+  , unionBy
+  , intersectionBy
+  , differenceBy
+  , test_btreeset_ops
   )
 
 import Std.BTreeMap
@@ -59,3 +70,100 @@ remove (BTreeSet { inner }) key =
 
 toArray : &'a BTreeSet k -> Array (&'a k)
 toArray s = BTreeMap.keys &s.inner
+
+extractKeysLoop : Array (k, Unit) -> Int -> Array k -> Array k
+extractKeysLoop pairs rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let (pairs, popped) = Array.pop pairs
+      in case popped of
+        Nothing -> acc
+        Just (k, ()) -> extractKeysLoop pairs (rem - 1) (Array.push acc k)
+
+intoArray : BTreeSet k -> Array k
+intoArray (BTreeSet { inner }) =
+  let pairs = BTreeMap.intoEntries inner
+      n = Array.length &pairs
+  in extractKeysLoop pairs n []
+
+fold : &BTreeSet k -> b -> (b -> &k -> b) -> b
+fold s init f = BTreeMap.fold &s.inner init (\acc k _ -> f acc k)
+
+fromArrayByLoop : Array k -> BTreeSet k -> &(&k -> &k -> Ordering) -> Int -> BTreeSet k
+fromArrayByLoop xs acc cmp rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let (xs, popped) = Array.pop xs
+      in case popped of
+        Nothing -> acc
+        Just elem ->
+          let acc = insertBy acc elem (\a b -> cmp a b)
+          in fromArrayByLoop xs acc cmp (rem - 1)
+
+fromArrayBy : Array k -> (&k -> &k -> Ordering) -> BTreeSet k
+fromArrayBy xs cmp =
+  let n = Array.length &xs
+  in fromArrayByLoop xs (new ()) &cmp n
+
+fromArray : Ord k => Array k -> BTreeSet k
+fromArray xs = fromArrayBy xs (\a b -> Ord.compare a b)
+
+unionBy : BTreeSet k -> BTreeSet k -> (&k -> &k -> Ordering) -> BTreeSet k
+unionBy a b cmp =
+  let ks = intoArray b
+      n = Array.length &ks
+  in fromArrayByLoop ks a &cmp n
+
+union : Ord k => BTreeSet k -> BTreeSet k -> BTreeSet k
+union a b = unionBy a b (\x y -> Ord.compare x y)
+
+filterSetLoop : Array k -> &BTreeSet k -> Bool -> BTreeSet k -> &(&k -> &k -> Ordering) -> Int -> BTreeSet k
+filterSetLoop ks other keepPresent acc cmp rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let (ks, popped) = Array.pop ks
+      in case popped of
+        Nothing -> acc
+        Just elem ->
+          let inOther = containsBy other &elem (\x y -> cmp x y)
+              keep = case keepPresent of
+                True -> inOther
+                False -> not inOther
+              acc = case keep of
+                True -> insertBy acc elem (\x y -> cmp x y)
+                False -> acc
+          in filterSetLoop ks other keepPresent acc cmp (rem - 1)
+
+intersectionBy : BTreeSet k -> &BTreeSet k -> (&k -> &k -> Ordering) -> BTreeSet k
+intersectionBy a b cmp =
+  let ks = intoArray a
+      n = Array.length &ks
+  in filterSetLoop ks b True (new ()) &cmp n
+
+intersection : Ord k => BTreeSet k -> &BTreeSet k -> BTreeSet k
+intersection a b = intersectionBy a b (\x y -> Ord.compare x y)
+
+differenceBy : BTreeSet k -> &BTreeSet k -> (&k -> &k -> Ordering) -> BTreeSet k
+differenceBy a b cmp =
+  let ks = intoArray a
+      n = Array.length &ks
+  in filterSetLoop ks b False (new ()) &cmp n
+
+difference : Ord k => BTreeSet k -> &BTreeSet k -> BTreeSet k
+difference a b = differenceBy a b (\x y -> Ord.compare x y)
+
+test_btreeset_ops : Unit -> Bool
+test_btreeset_ops () =
+  let a = fromArray [3, 1, 2, 1]
+      b = fromArray [4, 3, 5]
+      u = union (copy &a) (copy &b)
+      inter = intersection (copy &a) &b
+      diff = difference (copy &a) &b
+      sumA = fold &a 0 (\acc k -> acc + copy k)
+  in toArray &a == [&1, &2, &3] && sumA == 6
+     && toArray &u == [&1, &2, &3, &4, &5]
+     && toArray &inter == [&3]
+     && toArray &diff == [&1, &2]

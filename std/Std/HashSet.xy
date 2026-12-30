@@ -7,9 +7,20 @@ core module Std.HashSet exposing
   , contains
   , remove
   , toArray
+  , intoArray
+  , fold
+  , fromArray
+  , union
+  , intersection
+  , difference
   , insertBy
   , containsBy
   , removeBy
+  , fromArrayBy
+  , unionBy
+  , intersectionBy
+  , differenceBy
+  , test_hashset_ops
   )
 
 import Std.HashMap
@@ -60,3 +71,100 @@ remove (HashSet { inner }) key =
 
 toArray : &'a HashSet k -> Array (&'a k)
 toArray s = HashMap.keys &s.inner
+
+extractKeysLoop : Array (k, Unit) -> Int -> Array k -> Array k
+extractKeysLoop pairs rem acc decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let (pairs, popped) = Array.pop pairs
+      in case popped of
+        Nothing -> acc
+        Just (k, ()) -> extractKeysLoop pairs (rem - 1) (Array.push acc k)
+
+intoArray : HashSet k -> Array k
+intoArray (HashSet { inner }) =
+  let pairs = HashMap.intoEntries inner
+      n = Array.length &pairs
+  in extractKeysLoop pairs n []
+
+fold : &HashSet k -> b -> (b -> &k -> b) -> b
+fold s init f = HashMap.fold &s.inner init (\acc k _ -> f acc k)
+
+fromArrayByLoop : Array k -> HashSet k -> &(&k -> UInt64) -> &(&k -> &k -> Bool) -> Int -> HashSet k
+fromArrayByLoop xs acc hashFn eqFn rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let (xs, popped) = Array.pop xs
+      in case popped of
+        Nothing -> acc
+        Just elem ->
+          let acc = insertBy acc elem (\k -> hashFn k) (\a b -> eqFn a b)
+          in fromArrayByLoop xs acc hashFn eqFn (rem - 1)
+
+fromArrayBy : Array k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> HashSet k
+fromArrayBy xs hashFn eqFn =
+  let n = Array.length &xs
+  in fromArrayByLoop xs (new ()) &hashFn &eqFn n
+
+fromArray : (Hash k, Eq k) => Array k -> HashSet k
+fromArray xs = fromArrayBy xs (\k -> Hash.hash k) (\a b -> a == b)
+
+unionBy : HashSet k -> HashSet k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> HashSet k
+unionBy a b hashFn eqFn =
+  let ks = intoArray b
+      n = Array.length &ks
+  in fromArrayByLoop ks a &hashFn &eqFn n
+
+union : (Hash k, Eq k) => HashSet k -> HashSet k -> HashSet k
+union a b = unionBy a b (\k -> Hash.hash k) (\x y -> x == y)
+
+filterSetLoop : Array k -> &HashSet k -> Bool -> HashSet k -> &(&k -> UInt64) -> &(&k -> &k -> Bool) -> Int -> HashSet k
+filterSetLoop ks other keepPresent acc hashFn eqFn rem decreases rem =
+  case rem <= 0 of
+    True -> acc
+    False ->
+      let (ks, popped) = Array.pop ks
+      in case popped of
+        Nothing -> acc
+        Just elem ->
+          let inOther = containsBy other &elem (\k -> hashFn k) (\x y -> eqFn x y)
+              keep = case keepPresent of
+                True -> inOther
+                False -> not inOther
+              acc = case keep of
+                True -> insertBy acc elem (\k -> hashFn k) (\x y -> eqFn x y)
+                False -> acc
+          in filterSetLoop ks other keepPresent acc hashFn eqFn (rem - 1)
+
+intersectionBy : HashSet k -> &HashSet k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> HashSet k
+intersectionBy a b hashFn eqFn =
+  let ks = intoArray a
+      n = Array.length &ks
+  in filterSetLoop ks b True (new ()) &hashFn &eqFn n
+
+intersection : (Hash k, Eq k) => HashSet k -> &HashSet k -> HashSet k
+intersection a b = intersectionBy a b (\k -> Hash.hash k) (\x y -> x == y)
+
+differenceBy : HashSet k -> &HashSet k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> HashSet k
+differenceBy a b hashFn eqFn =
+  let ks = intoArray a
+      n = Array.length &ks
+  in filterSetLoop ks b False (new ()) &hashFn &eqFn n
+
+difference : (Hash k, Eq k) => HashSet k -> &HashSet k -> HashSet k
+difference a b = differenceBy a b (\k -> Hash.hash k) (\x y -> x == y)
+
+test_hashset_ops : Unit -> Bool
+test_hashset_ops () =
+  let a = fromArray [1, 2, 3, 2]
+      b = fromArray [3, 4, 5]
+      u = union (copy &a) (copy &b)
+      inter = intersection (copy &a) &b
+      diff = difference (copy &a) &b
+      sumA = fold &a 0 (\acc k -> acc + copy k)
+  in len &a == 3 && sumA == 6
+     && len &u == 5 && contains &u &1 && contains &u &5
+     && len &inter == 1 && contains &inter &3
+     && len &diff == 2 && contains &diff &1 && contains &diff &2 && not (contains &diff &3)

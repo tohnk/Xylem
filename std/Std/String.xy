@@ -1,11 +1,14 @@
 core module Std.String exposing
-  ( startsWithSlice
+  ( isEmpty
+  , startsWithSlice
   , endsWithSlice
   , containsSlice
   , indexOfSlice
   , lastIndexOfSlice
   , stripPrefixSlice
   , stripSuffixSlice
+  , trimStartSlice
+  , trimEndSlice
   , startsWith
   , endsWith
   , contains
@@ -16,20 +19,29 @@ core module Std.String exposing
   , toLower
   , toUpper
   , trim
+  , trimStart
+  , trimEnd
   , split
   , splitOwned
   , stripPrefix
   , stripSuffix
   , join
+  , concat
   , joinSlices
   , lines
   , repeat
+  , padLeft
+  , padRight
+  , fromChar
   , parseIntSlice
   , parseInt
   , parseFloatSlice
   , parseFloat
   , test_string_helpers
   )
+
+isEmpty : &String -> Bool
+isEmpty s = String.length s == 0
 
 -- Exact byte-slice prefix comparison (valid UTF-8 guaranteed when matching a valid `StrSlice`).
 bytesMatchAt : StrSlice -> StrSlice -> Int -> Int -> Int -> Bool
@@ -363,6 +375,94 @@ parseFloatSlice sv = Float.parse sv
 parseFloat : &String -> Maybe Float
 parseFloat s = Float.parse (String.asSlice s)
 
+concat : &Array String -> String
+concat xs = join xs &""
+
+-- Exact RFC 3629 UTF-8 encoding of any Unicode scalar `Char` into a 1..4 byte `String`.
+fromChar : Char -> String
+fromChar c =
+  let cp = Char.toInt c
+      bs = case
+        | cp <= 0x7F ->
+          [Byte.wrappingFromInt cp]
+        | cp <= 0x7FF ->
+          [ Byte.wrappingFromInt (0xC0 + (cp / 64))
+          , Byte.wrappingFromInt (0x80 + (cp % 64))
+          ]
+        | cp <= 0xFFFF ->
+          [ Byte.wrappingFromInt (0xE0 + (cp / 4096))
+          , Byte.wrappingFromInt (0x80 + ((cp / 64) % 64))
+          , Byte.wrappingFromInt (0x80 + (cp % 64))
+          ]
+        | otherwise ->
+          [ Byte.wrappingFromInt (0xF0 + (cp / 262144))
+          , Byte.wrappingFromInt (0x80 + ((cp / 4096) % 64))
+          , Byte.wrappingFromInt (0x80 + ((cp / 64) % 64))
+          , Byte.wrappingFromInt (0x80 + (cp % 64))
+          ]
+  in case String.fromUtf8 bs of
+    Ok s -> s
+    Err _ -> ""
+
+isWsByte : Byte -> Bool
+isWsByte b =
+  let bi = Byte.toInt b
+  in bi == 32 || bi == 9 || bi == 10 || bi == 13
+
+trimStartLoop : StrSlice 'a -> Int -> Int -> Int
+trimStartLoop sv idx rem decreases rem =
+  case rem <= 0 || idx >= StrSlice.len sv of
+    True -> idx
+    False ->
+      case isWsByte (StrSlice.byteAt sv idx) of
+        True -> trimStartLoop sv (idx + 1) (rem - 1)
+        False -> idx
+
+trimStartSlice : StrSlice 'a -> StrSlice 'a
+trimStartSlice sv =
+  let n = StrSlice.len sv
+      start = trimStartLoop sv 0 n
+  in StrSlice.sub sv start n
+
+trimEndLoop : StrSlice 'a -> Int -> Int -> Int
+trimEndLoop sv endIdx rem decreases rem =
+  case rem <= 0 || endIdx <= 0 of
+    True -> endIdx
+    False ->
+      case isWsByte (StrSlice.byteAt sv (endIdx - 1)) of
+        True -> trimEndLoop sv (endIdx - 1) (rem - 1)
+        False -> endIdx
+
+trimEndSlice : StrSlice 'a -> StrSlice 'a
+trimEndSlice sv =
+  let n = StrSlice.len sv
+      endIdx = trimEndLoop sv n n
+  in StrSlice.sub sv 0 endIdx
+
+trimStart : &String -> String
+trimStart s = StrSlice.toString (trimStartSlice (String.asSlice s))
+
+trimEnd : &String -> String
+trimEnd s = StrSlice.toString (trimEndSlice (String.asSlice s))
+
+padLeft : &String -> Int -> Char -> String
+padLeft s width ch =
+  let need = width - String.length s
+  in case need <= 0 of
+    True -> copy s
+    False ->
+      let p = fromChar ch
+      in String.append (repeat &p need) (copy s)
+
+padRight : &String -> Int -> Char -> String
+padRight s width ch =
+  let need = width - String.length s
+  in case need <= 0 of
+    True -> copy s
+    False ->
+      let p = fromChar ch
+      in String.append (copy s) (repeat &p need)
+
 test_string_helpers : Unit -> Bool
 test_string_helpers () =
   let okLast = lastIndexOf &"a/b/c.tar.gz" &"/" == Just 3
@@ -370,6 +470,13 @@ test_string_helpers () =
         && lastIndexOf &"hello" &"z" == Nothing
         && lastIndexOf &"abc" &"" == Just 3
       okTrim = trim &"  hello \t\n" == "hello" && trim &"" == ""
+        && trimStart &"  hi  " == "hi  " && trimEnd &"  hi  " == "  hi"
       okSplit = splitOwned &"a,b,,c" ',' == ["a", "b", "", "c"]
       okFloat = parseFloat &"3.5" == Just 3.5 && parseFloat &"-0.25" == Just (-0.25) && parseFloat &"nope" == Nothing
-  in okLast && okTrim && okSplit && okFloat
+      okExtra = isEmpty &"" && not (isEmpty &"x")
+        && concat &["x=", "42", "!"] == "x=42!"
+        && fromChar 'K' == "K"
+        && padLeft &"42" 5 '0' == "00042"
+        && padRight &"hi" 5 '.' == "hi..."
+        && padLeft &"hello" 3 '0' == "hello"
+  in okLast && okTrim && okSplit && okFloat && okExtra

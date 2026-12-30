@@ -1,4 +1,5 @@
 import Xylem.Core.TypeCheck
+import Xylem.Core.HolNumbers
 import Xylem.Core.HolKernel
 
 namespace Xylem.Core
@@ -540,12 +541,12 @@ def freshBinder (base : String) (used : List String) : String :=
   go (used.length + 4) 0
 
 def paramTypeHypsFor (ps : List (String × HolTy)) : List HolTerm :=
-  ps.filterMap fun (pn, pt) =>
+  ps.flatMap fun (pn, pt) =>
     match pt with
-    | .int => some (HolTerm.inI64 (.var pn .int))
-    | .float => some (HolTerm.isFinite (.var pn .float))
-    | .byte => some (HolTerm.inByte (.var pn .byte))
-    | _ => none
+    | .int => [HolTerm.inI64 (.var pn .int)]
+    | .float => [HolTerm.isFinite (.var pn .float)]
+    | .byte => [HolTerm.inByte (.var pn .byte)]
+    | _ => numberParamHyps (.var pn pt) pt
 
 /-- Entry-parameter length bounds (`0 <= len <= i64Max`) for runtime-existing `Array`/`String`
     function & lambda parameters ONLY (NOT applied to `case` destructuring so unbounded mathematical
@@ -562,7 +563,7 @@ def entryParamTypeHypsFor (ps : List (String × HolTy)) : List HolTerm :=
     | .string =>
       let lenT := HolTerm.app (.const "String.length" (.arrow .string .int)) (.var pn .string)
       [HolTerm.and (.le (.intLit 0) lenT) (.le lenT (.intLit i64Max))]
-    | _ => []
+    | _ => numberParamHyps (.var pn pt) pt
 
 /-- Resolve the HOL constant name for a function `canonName`:
     - Local functions in `tm.functions` use their dot-free `f.displayName`.
@@ -713,10 +714,16 @@ private def extractTupleSubPats (s : Subst) (subPats : List TPat) :
     let hty <- inferTyToHol 64 s (tpatTy sp)
     .ok (sp, hty)
 
+/-- `$Vec3`, the target of `v.x`, as a record of its components. -/
+private def vectorRecordInfo? (recName : String) : Option RecordInfo :=
+  (vecDim? recName).map fun dim =>
+    { name := recName, displayName := s!"Vec{dim}", isLinear := false, lifetimeParams := [], typeParams := []
+    , fields := (vecComponentNames dim).map (·, .float32), hasEq := true, hasOrd := false }
+
 private def instantiateRecordFieldsHol (tm : TModule) (recName : String) (recArgs : List InferTy) :
     Except String (RecordInfo × List (String × HolTy)) := do
   let rinfo <-
-    match findRecordByCanonOrDisplay tm recName with
+    match (vectorRecordInfo? recName).orElse fun _ => findRecordByCanonOrDisplay tm recName with
     | some r => .ok r
     | none => .error s!"HOL export: unknown record `{stripCanonPrefix recName}`"
   if recArgs.length != rinfo.typeParams.length then
@@ -744,12 +751,6 @@ private def applyRecordUpdateStepsHol (tm : TModule) (acc : HolTerm) (accTy : Ho
   match steps with
   | [] => .ok vH
   | step :: rest => do
-    if let some dim := vecDim? step.recName then
-      let compTy <- inferTyToHol 64 tm.subst step.fieldTy
-      let comps := (["x", "y", "z", "w"].take dim).map fun c =>
-        if c == step.fieldName then vH else .app (.const s!"Vec{dim}.{c}" (.arrow accTy compTy)) acc
-      let newTy := (List.range dim).foldl (fun t _ => HolTy.arrow compTy t) accTy
-      return HolTerm.mkAppChain (.const s!"Vec{dim}.new" newTy) comps
     let (rinfo, instFields) <- instantiateRecordFieldsHol tm step.recName step.recArgs
     let (binders, nextUsed) := allocFreshFieldBinders instFields used
     match binders[step.fieldIdx]? with
@@ -1163,11 +1164,15 @@ private def desugarTupleCase? (s : Subst) (inScope : List String) (scrut : TExpr
 /-- Verify that a scalar `case` (`Bool`, `Int`, `Char`, `Unit`) is exhaustive on its own,
     so `texprToHol` and `collectExprVCs` are fail-closed even standalone. -/
 private def fixedIntHolLit (w : IntWidth) (n : Int) : HolTerm :=
+  let fixedLit (ty : HolTy) : HolTerm :=
+    match holFixedInt? ty with
+    | some f => .fixedOfInt f ty (.intLit n)
+    | none => .intLit n
   match w with
   | .i64 => .intLit n
-  | .i32 => .app (.const "Int32.lit" (.arrow .int (.adt "Int32" []))) (.intLit n)
-  | .u32 => .app (.const "UInt32.lit" (.arrow .int (.adt "UInt32" []))) (.intLit n)
-  | .u64 => .app (.const "UInt64.lit" (.arrow .int (.adt "UInt64" []))) (.intLit n)
+  | .i32 => fixedLit (.adt "Int32" [])
+  | .u32 => fixedLit (.adt "UInt32" [])
+  | .u64 => fixedLit (.adt "UInt64" [])
   | .u8 => .app (.const "Byte.lit" (.arrow .int .byte)) (.intLit n)
 
 private def isFixedWidthScalarAdt (adtName : String) : Bool :=
@@ -1460,7 +1465,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
     | .byteLit n _ => .ok (fixedIntHolLit .u8 (Int.ofNat n))
     | .floatLit f _ => .ok (.floatLit (toString f) f)
     | .float32Lit f _ =>
-      .ok (.app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit (toString f.toFloat) f.toFloat))
+      .ok (.float32Lit (toString f.toFloat) f.toFloat)
     | .boolLit b _ => .ok (.boolLit b)
     | .charLit c _ => .ok (.charLit c)
     | .stringLit str _ => .ok (.strLit str)
@@ -1480,6 +1485,11 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
       .error s!"HOL export: foreign function `{stripCanonPrefix fnName}` cannot appear in HOL export"
     | .builtinRef (.intConst .i64 false) _ _ _ => .ok (.intLit i64Min)
     | .builtinRef (.intConst .i64 true) _ _ _ => .ok (.intLit i64Max)
+    | .builtinRef (.intConst w isMax) _ ty _ => do
+      let hty <- inferTyToHol 64 tm.subst ty
+      match holFixedInt? hty with
+      | some f => .ok (fixedIntHolLit w (if isMax then f.hi else f.lo))
+      | none => .ok (.const (BuiltinOp.intConst w isMax).holName hty)
     | .builtinRef op _ ty opSp => do
       if op.requiresShellLayer then
         .error s!"HOL export: shell IO builtin `{repr op}` cannot appear in HOL export"
@@ -1516,26 +1526,15 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
     | .fieldAccess target _ recName recArgs fieldName fieldIdx ty _ => do
       let tH <- texprToHol fuel' tm env used target
       let fty <- inferTyToHol 64 tm.subst ty
-      let rty <-
-        match holTermTy? 1024 tH with
-        | some rt => .ok rt
-        | none => .error s!"HOL export: ill-typed target for field `{stripCanonPrefix recName}.{fieldName}`"
-      if recName == "$Vec2" || recName == "$Vec3" || recName == "$Vec4" then
-        let recDisp :=
-          if recName == "$Vec2" then "Vec2"
-          else if recName == "$Vec3" then "Vec3"
-          else "Vec4"
-        .ok (.app (.const s!"{recDisp}.{fieldName}" (.arrow rty fty)) tH)
-      else do
-        let (rinfo, instFields) <- instantiateRecordFieldsHol tm recName recArgs
-        let (binders, _) := allocFreshFieldBinders instFields (used ++ freeVarNames 1024 tH)
-        match binders[fieldIdx]? with
-        | none => .error s!"HOL export: field index {fieldIdx} out of bounds for record `{rinfo.displayName}`"
-        | some (selName, selTy) =>
-          if selTy != fty then
-            .error s!"HOL export: field `{rinfo.displayName}.{fieldName}` type mismatch in projection"
-          else
-            .ok (.matchCtor tH rinfo.displayName [(rinfo.displayName, binders, .var selName selTy)] selTy)
+      let (rinfo, instFields) <- instantiateRecordFieldsHol tm recName recArgs
+      let (binders, _) := allocFreshFieldBinders instFields (used ++ freeVarNames 1024 tH)
+      match binders[fieldIdx]? with
+      | none => .error s!"HOL export: field index {fieldIdx} out of bounds for record `{rinfo.displayName}`"
+      | some (selName, selTy) =>
+        if selTy != fty then
+          .error s!"HOL export: field `{rinfo.displayName}.{fieldName}` type mismatch in projection"
+        else
+          .ok (.matchCtor tH rinfo.displayName [(rinfo.displayName, binders, .var selName selTy)] selTy)
     | .recordUpdate base _ _ updates ty _ => do
       let bH <- texprToHol fuel' tm env used base
       let rty <- inferTyToHol 64 tm.subst ty
@@ -1598,125 +1597,32 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
       let aH <- texprToHol fuel' tm env used arg
       match op with
       | .not => .ok (.not aH)
-      | .neg =>
-        match applySubst tm.subst ty with
-        | .int => .ok (.neg aH)
-        | .float => .ok (.floatNeg aH)
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let name := match other with
-            | .int32 => "Int32.neg" | .float32 => "Float32.neg"
-            | .vec2 => "Vec2.neg" | .vec3 => "Vec3.neg" | .vec4 => "Vec4.neg"
-            | _ => "neg"
-          .ok (.app (.const name (.arrow hty hty)) aH)
+      | .neg => do
+        match holNumNeg? (<- inferTyToHol 64 tm.subst ty) aH with
+        | some t => .ok t
+        | none => .error "HOL export: unary `-` on unsupported type"
     | .binary op lhs rhs opTy _ _ => do
       let lH <- texprToHol fuel' tm env used lhs
       let rH <- texprToHol fuel' tm env used rhs
-      let resolvedOpTy := applySubst tm.subst opTy
+      let hty <- inferTyToHol 64 tm.subst opTy
+      let supported : Option HolTerm -> Except String HolTerm
+        | some t => .ok t
+        | none => .error s!"HOL export: `{repr op}` on unsupported type `{hty.render}`"
       match op with
-      | .eq => .ok (.eq lH rH)
-      | .neq => .ok (.neq lH rH)
+      | .eq => .ok (holNumEq hty lH rH)
+      | .neq => .ok (.not (holNumEq hty lH rH))
       | .and => .ok (.and lH rH)
       | .or => .ok (.or lH rH)
       | .pipe => .error "HOL export: unexpected undesugared `|>` operator"
-      | .add =>
-        match resolvedOpTy with
-        | .int => .ok (.add lH rH)
-        | .float => .ok (.floatAdd lH rH)
-        | .byte => .ok (.app (.app (.const "Byte.add" (.arrow .byte (.arrow .byte .byte))) lH) rH)
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let pfx := match other with
-            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
-            | .float32 => "Float32" | .vec2 => "Vec2" | .vec3 => "Vec3" | .vec4 => "Vec4"
-            | _ => "Num"
-          .ok (.app (.app (.const s!"{pfx}.add" (.arrow hty (.arrow hty hty))) lH) rH)
-      | .sub =>
-        match resolvedOpTy with
-        | .int => .ok (.sub lH rH)
-        | .float => .ok (.floatSub lH rH)
-        | .byte => .ok (.app (.app (.const "Byte.sub" (.arrow .byte (.arrow .byte .byte))) lH) rH)
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let pfx := match other with
-            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
-            | .float32 => "Float32" | .vec2 => "Vec2" | .vec3 => "Vec3" | .vec4 => "Vec4"
-            | _ => "Num"
-          .ok (.app (.app (.const s!"{pfx}.sub" (.arrow hty (.arrow hty hty))) lH) rH)
-      | .mul =>
-        match resolvedOpTy with
-        | .int => .ok (.mul lH rH)
-        | .float => .ok (.floatMul lH rH)
-        | .byte => .ok (.app (.app (.const "Byte.mul" (.arrow .byte (.arrow .byte .byte))) lH) rH)
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let pfx := match other with
-            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
-            | .float32 => "Float32" | .vec2 => "Vec2" | .vec3 => "Vec3" | .vec4 => "Vec4"
-            | _ => "Num"
-          .ok (.app (.app (.const s!"{pfx}.mul" (.arrow hty (.arrow hty hty))) lH) rH)
-      | .div =>
-        match resolvedOpTy with
-        | .int => .ok (.ediv lH rH)
-        | .float => .ok (.floatDiv lH rH)
-        | .byte => .ok (.app (.app (.const "Byte.div" (.arrow .byte (.arrow .byte .byte))) lH) rH)
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let pfx := match other with
-            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
-            | .float32 => "Float32" | .vec2 => "Vec2" | .vec3 => "Vec3" | .vec4 => "Vec4"
-            | _ => "Num"
-          .ok (.app (.app (.const s!"{pfx}.div" (.arrow hty (.arrow hty hty))) lH) rH)
-      | .mod =>
-        match resolvedOpTy with
-        | .int => .ok (.emod lH rH)
-        | .byte => .ok (.app (.app (.const "Byte.mod" (.arrow .byte (.arrow .byte .byte))) lH) rH)
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let pfx := match other with
-            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64"
-            | _ => "Num"
-          .ok (.app (.app (.const s!"{pfx}.mod" (.arrow hty (.arrow hty hty))) lH) rH)
-      | .lt =>
-        match resolvedOpTy with
-        | .int => .ok (.lt lH rH)
-        | .float => .ok (.floatLt lH rH)
-        | .byte => .ok (.lt (.byteToInt lH) (.byteToInt rH))
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let pfx := match other with
-            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
-          .ok (.app (.app (.const s!"{pfx}.lt" (.arrow hty (.arrow hty .bool))) lH) rH)
-      | .le =>
-        match resolvedOpTy with
-        | .int => .ok (.le lH rH)
-        | .float => .ok (.floatLe lH rH)
-        | .byte => .ok (.le (.byteToInt lH) (.byteToInt rH))
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let pfx := match other with
-            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
-          .ok (.app (.app (.const s!"{pfx}.le" (.arrow hty (.arrow hty .bool))) lH) rH)
-      | .gt =>
-        match resolvedOpTy with
-        | .int => .ok (.gt lH rH)
-        | .float => .ok (.floatLt rH lH)
-        | .byte => .ok (.gt (.byteToInt lH) (.byteToInt rH))
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let pfx := match other with
-            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
-          .ok (.app (.app (.const s!"{pfx}.gt" (.arrow hty (.arrow hty .bool))) lH) rH)
-      | .ge =>
-        match resolvedOpTy with
-        | .int => .ok (.ge lH rH)
-        | .float => .ok (.floatLe rH lH)
-        | .byte => .ok (.ge (.byteToInt lH) (.byteToInt rH))
-        | other => do
-          let hty <- inferTyToHol 64 tm.subst other
-          let pfx := match other with
-            | .int32 => "Int32" | .uint32 => "UInt32" | .uint64 => "UInt64" | .float32 => "Float32" | _ => "Num"
-          .ok (.app (.app (.const s!"{pfx}.ge" (.arrow hty (.arrow hty .bool))) lH) rH)
+      | .add => supported (holNumBin? .add hty lH rH)
+      | .sub => supported (holNumBin? .sub hty lH rH)
+      | .mul => supported (holNumBin? .mul hty lH rH)
+      | .div => supported (holNumBin? .div hty lH rH)
+      | .mod => supported (holNumBin? .mod hty lH rH)
+      | .lt => supported (holNumLess? false hty lH rH)
+      | .le => supported (holNumLess? true hty lH rH)
+      | .gt => supported (holNumLess? false hty rH lH)
+      | .ge => supported (holNumLess? true hty rH lH)
     | .call callee args retTy callSp => do
       let hCallTy <- inferTyToHol 64 tm.subst retTy
       if let some label := tm.unknownCall? callee args callSp then
@@ -1762,6 +1668,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             let hRetTy <- inferTyToHol 64 tm.subst retTy
             .ok (.ctorApp "_Tuple" "_Tuple" [.app f (.const "()" .unit), .app g (.const "()" .unit)] hRetTy)
           | _, _ => do
+            if let some t := numberCall? op.holName argHs then return t
             let hOpTy <- inferTyToHol 64 tm.subst opTy
             let t := HolTerm.mkAppChain (.const op.holName hOpTy) argHs
             .ok (if op.createsContainer then withIdentity opSp hCallTy t else t)
@@ -1846,7 +1753,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
               earlier.foldlM (fun acc arm => do
                 let bH <- translateArmBody env used arm
                 match arm.pat with
-                | .fixedIntLit w n _ => .ok (.ite (.eq sH (fixedIntHolLit w n)) bH acc)
+                | .fixedIntLit w n _ => .ok (.ite (holNumEq hScrutTy sH (fixedIntHolLit w n)) bH acc)
                 | _ => .error "HOL export: unsupported pattern before final arm in scalar `case`") lastH
           else
           let isCtorOrCatchAll :=
@@ -1943,7 +1850,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
               | .boolLit true _ => .ok (.ite sH bH acc)
               | .boolLit false _ => .ok (.ite (.not sH) bH acc)
               | .intLit n _ => .ok (.ite (.eq sH (.intLit n)) bH acc)
-              | .fixedIntLit w n _ => .ok (.ite (.eq sH (fixedIntHolLit w n)) bH acc)
+              | .fixedIntLit w n _ => .ok (.ite (holNumEq hScrutTy sH (fixedIntHolLit w n)) bH acc)
               | .charLit c _ => .ok (.ite (.eq sH (.charLit c)) bH acc)
               | _ => .error "HOL export: unsupported pattern before final arm in scalar `case`") lastH
 
@@ -2079,21 +1986,9 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
       else
         match op with
         | .neg => do
-          let aH <- toH arg
-          match applySubst tm.subst ty with
-          | .int => .ok (subVCs ++ [mk "int_overflow" sp (HolTerm.inI64 (.neg aH))])
-          | .float => .ok (subVCs ++ [mk "float_finite" sp (.isFinite (.floatNeg aH))])
-          | .int32 =>
-            let i32Ty := HolTy.adt "Int32" []
-            .ok (subVCs ++ [mk "int_overflow" sp (.app (.const "Int32.negSafe" (.arrow i32Ty .bool)) aH)])
-          | .float32 =>
-            let f32Ty := HolTy.adt "Float32" []
-            .ok (subVCs ++ [mk "float_finite" sp (.app (.const "Float32.isFinite" (.arrow f32Ty .bool)) (.app (.const "Float32.neg" (.arrow f32Ty f32Ty)) aH))])
-          | .vec2 | .vec3 | .vec4 => do
-            let hty <- inferTyToHol 64 tm.subst ty
-            let pfx := match applySubst tm.subst ty with | .vec2 => "Vec2" | .vec3 => "Vec3" | _ => "Vec4"
-            .ok (subVCs ++ [mk "float_finite" sp (.app (.const s!"{pfx}.isFinite" (.arrow hty .bool)) (.app (.const s!"{pfx}.neg" (.arrow hty hty)) aH))])
-          | _ => .error "HOL VC generation: unary `-` on unsupported type"
+          match holNegSafe? (<- inferTyToHol 64 tm.subst ty) (<- toH arg) with
+          | some (kind, safe) => .ok (subVCs ++ [mk kind sp safe])
+          | none => .error "HOL VC generation: unary `-` on unsupported type"
         | .not => .ok subVCs
     | .binary .and l r _ _ _ => do
       let lVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps l
@@ -2112,68 +2007,23 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
       else do
         let lH <- toH l
         let rH <- toH r
-        let resolvedOpTy := applySubst tm.subst opTy
-        let here <-
+        let numOp? : Option HolNumOp <-
           match op with
-          | .eq | .neq | .lt | .le | .gt | .ge | .and | .or => .ok []
+          | .eq | .neq | .lt | .le | .gt | .ge | .and | .or => .ok none
           | .pipe => .error "HOL VC generation: unexpected undesugared `|>` operator"
-          | .add =>
-            match resolvedOpTy with
-            | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.add lH rH))]
-            | .float => .ok [mk "float_finite" sp (.isFinite (.floatAdd lH rH))]
-            | .byte => .ok [mk "byte_overflow" sp (.le (.add (.byteToInt lH) (.byteToInt rH)) (.intLit 255))]
-            | other => do
-              let hty <- inferTyToHol 64 tm.subst other
-              let (kind, pfx) := match other with
-                | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
-                | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
-                | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
-                | _ => ("int_overflow", "Num")
-              .ok [mk kind sp (.app (.app (.const s!"{pfx}.addSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
-          | .sub =>
-            match resolvedOpTy with
-            | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.sub lH rH))]
-            | .float => .ok [mk "float_finite" sp (.isFinite (.floatSub lH rH))]
-            | .byte => .ok [mk "byte_overflow" sp (.le (.byteToInt rH) (.byteToInt lH))]
-            | other => do
-              let hty <- inferTyToHol 64 tm.subst other
-              let (kind, pfx) := match other with
-                | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
-                | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
-                | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
-                | _ => ("int_overflow", "Num")
-              .ok [mk kind sp (.app (.app (.const s!"{pfx}.subSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
-          | .mul =>
-            match resolvedOpTy with
-            | .int => .ok [mk "int_overflow" sp (HolTerm.inI64 (.mul lH rH))]
-            | .float => .ok [mk "float_finite" sp (.isFinite (.floatMul lH rH))]
-            | .byte => .ok [mk "byte_overflow" sp (.le (.mul (.byteToInt lH) (.byteToInt rH)) (.intLit 255))]
-            | other => do
-              let hty <- inferTyToHol 64 tm.subst other
-              let (kind, pfx) := match other with
-                | .int32 => ("int_overflow", "Int32") | .uint32 => ("int_overflow", "UInt32")
-                | .uint64 => ("int_overflow", "UInt64") | .float32 => ("float_finite", "Float32")
-                | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
-                | _ => ("int_overflow", "Num")
-              .ok [mk kind sp (.app (.app (.const s!"{pfx}.mulSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
-          | .div | .mod =>
-            match resolvedOpTy with
-            | .int =>
-              .ok [mk "div_by_zero" sp
-                (.and (.neq rH (.intLit 0))
-                  (.not (.and (.eq lH (.intLit i64Min)) (.eq rH (.intLit (-1))))))]
-            | .float =>
-              .ok [mk "float_finite" sp (.and (.neq rH (.floatLit "0.0" 0.0)) (.isFinite (.floatDiv lH rH)))]
-            | .byte =>
-              .ok [mk "div_by_zero" sp (.neq (.byteToInt rH) (.intLit 0))]
-            | other => do
-              let hty <- inferTyToHol 64 tm.subst other
-              let (kind, pfx) := match other with
-                | .int32 => ("div_by_zero", "Int32") | .uint32 => ("div_by_zero", "UInt32")
-                | .uint64 => ("div_by_zero", "UInt64") | .float32 => ("float_finite", "Float32")
-                | .vec2 => ("float_finite", "Vec2") | .vec3 => ("float_finite", "Vec3") | .vec4 => ("float_finite", "Vec4")
-                | _ => ("div_by_zero", "Num")
-              .ok [mk kind sp (.app (.app (.const s!"{pfx}.divSafe" (.arrow hty (.arrow hty .bool))) lH) rH)]
+          | .add => .ok (some .add)
+          | .sub => .ok (some .sub)
+          | .mul => .ok (some .mul)
+          | .div => .ok (some .div)
+          | .mod => .ok (some .mod)
+        let here <-
+          match numOp? with
+          | none => .ok []
+          | some numOp => do
+            let hty <- inferTyToHol 64 tm.subst opTy
+            match holNumSafe? numOp hty lH rH with
+            | some (kind, safe) => .ok [mk kind sp safe]
+            | none => .error s!"HOL VC generation: `{numOp.name}` on unsupported type `{hty.render}`"
         .ok (lVCs ++ rVCs ++ here)
     | .call callee args _ sp => do
       let argVCs <- walkList args
@@ -2201,39 +2051,26 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
             match op, argHs with
             | .assertCond, [condH] =>
               .ok [mk "assertion" sp condH]
-            | .int32Quot, [a, b] | .int32Rem, [a, b] =>
-              let i32Ty := HolTy.adt "Int32" []
-              .ok [mk "div_by_zero" sp (.app (.app (.const "Int32.divSafe" (.arrow i32Ty (.arrow i32Ty .bool))) a) b)]
+            | .int32Quot, [a, b] | .int32Rem, [a, b] => .ok [mk "div_by_zero" sp (int32QuotSafe a b)]
             | .floatToFloat32, [a] | .float32FromFloat, [a] =>
-              .ok [mk "float_finite" sp (.app (.const "Float32.fromFloatFinite" (.arrow .float .bool)) a)]
-            | .float32Abs, [a] | .float32Sqrt, [a] | .float32ToFloat, [a] =>
-              let f32Ty := HolTy.adt "Float32" []
-              .ok [mk "float_finite" sp (.app (.const s!"{op.holName}.safe" (.arrow f32Ty .bool)) a)]
+              .ok [mk "float_finite" sp (.isFinite32 (.app (.const op.holName (.arrow .float holFloat32)) a))]
+            | .float32Abs, [a] => .ok [mk "float_finite" sp (.isFinite32 (.float32Un "abs" a))]
+            | .float32Sqrt, [a] =>
+              .ok [mk "float_finite" sp (.and (.float32Le (.float32Lit "0.0" 0.0) a) (.isFinite32 (.float32Un "sqrt" a)))]
+            | .float32ToFloat, [a] =>
+              .ok [mk "float_finite" sp (.isFinite (.app (.const op.holName (.arrow holFloat32 .float)) a))]
             | .float32FromInt, [a] =>
-              .ok [mk "float_finite" sp (.app (.const "Float32.fromIntFinite" (.arrow .int .bool)) a)]
+              .ok [mk "float_finite" sp (.isFinite32 (.app (.const op.holName (.arrow .int holFloat32)) a))]
             | .floatMathUn false mop, [a] =>
               .ok [mk "float_finite" sp (.isFinite (.app (.const s!"Float.{floatMathUnName mop}" (.arrow .float .float)) a))]
-            | .floatMathUn true mop, [a] =>
-              let f32Ty := HolTy.adt "Float32" []
-              .ok [mk "float_finite" sp (.app (.const s!"Float32.{floatMathUnName mop}.safe" (.arrow f32Ty .bool)) a)]
+            | .floatMathUn true mop, [a] => .ok [mk "float_finite" sp (.isFinite32 (.float32Un (floatMathUnName mop) a))]
             | .floatMathBin false mop, [a, b] =>
               .ok [mk "float_finite" sp (.isFinite (.app (.app (.const s!"Float.{floatMathBinName mop}" (.arrow .float (.arrow .float .float))) a) b))]
-            | .floatMathBin true mop, [a, b] =>
-              let f32Ty := HolTy.adt "Float32" []
-              .ok [mk "float_finite" sp (.app (.app (.const s!"Float32.{floatMathBinName mop}.safe" (.arrow f32Ty (.arrow f32Ty .bool))) a) b)]
-            | .vecScale dim, [v, s] =>
-              let vTy := HolTy.adt s!"Vec{dim}" []
-              let f32Ty := HolTy.adt "Float32" []
-              .ok [mk "float_finite" sp (.app (.app (.const s!"Vec{dim}.scaleSafe" (.arrow vTy (.arrow f32Ty .bool))) v) s)]
-            | .vecDot dim, [a, b] =>
-              let vTy := HolTy.adt s!"Vec{dim}" []
-              .ok [mk "float_finite" sp (.app (.app (.const s!"Vec{dim}.dotSafe" (.arrow vTy (.arrow vTy .bool))) a) b)]
-            | .vecLength dim, [v] =>
-              let vTy := HolTy.adt s!"Vec{dim}" []
-              .ok [mk "float_finite" sp (.app (.const s!"Vec{dim}.lengthSafe" (.arrow vTy .bool)) v)]
-            | .vec3Cross, [a, b] =>
-              let vTy := HolTy.adt "Vec3" []
-              .ok [mk "float_finite" sp (.app (.app (.const "Vec3.crossSafe" (.arrow vTy (.arrow vTy .bool))) a) b)]
+            | .floatMathBin true mop, [a, b] => .ok [mk "float_finite" sp (.isFinite32 (.float32Bin (floatMathBinName mop) a b))]
+            | .vecScale dim, [v, s] => .ok [mk "float_finite" sp (vecScaleSafe dim v s)]
+            | .vecDot dim, [a, b] => .ok [mk "float_finite" sp (vecDotSafe dim a b)]
+            | .vecLength dim, [v] => .ok [mk "float_finite" sp (vecLengthSafe dim v)]
+            | .vec3Cross, [a, b] => .ok [mk "float_finite" sp (vec3CrossSafe a b)]
             | .intQuot, [a, b] | .intRem, [a, b] =>
               .ok [mk "div_by_zero" sp
                 (.and (.neq b (.intLit 0))
@@ -2437,8 +2274,8 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
                   let (matchHyps, nextNegs, armEnv) <-
                     match arm.pat with
                     | .fixedIntLit w n _ =>
-                      let lH := fixedIntHolLit w n
-                      .ok ([HolTerm.eq sH lH], priorNegs ++ [HolTerm.neq sH lH], env)
+                      let isLit := holNumEq hScrutTy sH (fixedIntHolLit w n)
+                      .ok ([isLit], priorNegs ++ [.not isLit], env)
                     | .var vn _ _ =>
                       if isLast then .ok ([], priorNegs, (vn, sH) :: dropShadowed [vn] env)
                       else .error "HOL VC generation: variable pattern before final arm in scalar `case`"
@@ -2554,8 +2391,8 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
                   | .boolLit false _ => .ok ([HolTerm.not sH], priorNegs ++ [sH], env)
                   | .intLit n _ => .ok ([HolTerm.eq sH (.intLit n)], priorNegs ++ [HolTerm.neq sH (.intLit n)], env)
                   | .fixedIntLit w n _ =>
-                    let lH := fixedIntHolLit w n
-                    .ok ([HolTerm.eq sH lH], priorNegs ++ [HolTerm.neq sH lH], env)
+                    let isLit := holNumEq hScrutTy sH (fixedIntHolLit w n)
+                    .ok ([isLit], priorNegs ++ [.not isLit], env)
                   | .charLit c _ =>
                     .ok ([HolTerm.eq sH (.charLit c)], priorNegs ++ [HolTerm.neq sH (.charLit c)], env)
                   | .var vn _ _ =>
@@ -2768,7 +2605,7 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
             .ok (acc ++ numbered)) []
     .ok { moduleName := tm.name
         , layer := tm.layer
-        , theory := { adts := holAdts, defs := holDefs }
+        , theory := { adts := holAdts ++ vectorAdts, defs := holDefs ++ vectorDefs }
         , obligations := obligations }
 
 /-- Export a typechecked `TModule` to `HolModuleExport` under `HolExportOpts` (Stage 8 modular
@@ -2834,7 +2671,8 @@ def findRequiresBoundaryViolation (tm : TModule) (upstreamPreconds : List (Strin
 /-- Pretty-print a `HolModuleExport` for inspection (`xylem export-hol`). -/
 def HolModuleExport.render (exp : HolModuleExport) : String :=
   let header := s!"-- Exported HOL theory for `{exp.moduleName}` (layer: {exp.layer.name})"
-  let defLines := exp.theory.defs.map fun d =>
+  let ownDefs := exp.theory.defs.filter fun d => !vectorDefs.any (·.name == d.name)
+  let defLines := ownDefs.map fun d =>
     let ps := d.params.map (fun (n, t) => s!"({n} : {t.render})")
     s!"def {d.name} {String.intercalate " " ps} : {d.retTy.render} =\n  {d.body.render}"
   let vcLines := exp.obligations.map fun vc =>

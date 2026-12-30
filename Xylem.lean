@@ -16,6 +16,7 @@ import Xylem.Core.RecordUpdate
 import Xylem.Core.Ownership
 import Xylem.Core.Totality
 import Xylem.Core.HolKernel
+import Xylem.Core.HolNumbers
 import Xylem.Core.HolExport
 import Xylem.Core.Isar
 import Xylem.Core.Lower

@@ -268,11 +268,13 @@ def vecUpdateRejectedProgram (ty update : String) : String :=
   "core module Vecs exposing (f)\n\nrecord Pos = { at : Vec2, label : String }\n\nrecord Ref 'a = { far : &'a Vec2, n : Int }\n\n" ++
   s!"f : {ty} -> {if ty.startsWith "&" then "Vec2" else ty}\nf p = {update}\n"
 
-/-- What proofs see of a component update: a new vector that keeps the other components. -/
-def vecUpdateExported : String :=
-  "core module Vecs exposing (setY)\n\nrecord Pos = { at : Vec3, n : Int }\n\nsetY : Pos -> Float32 -> Pos\nsetY p v = { p | at.y = v }\n"
+/-- Proofs treat a vector as a record of its components. -/
+def vecUpdateProved : String :=
+  "core module Vecs exposing (Pos(..), setY)\n\nrecord Pos = { at : Vec3, n : Int }\n\nsetY : Pos -> Float32 -> Pos\nsetY p v = { p | at.y = v }\n"
 
-def vecUpdateTheory : String :=
-  "(match p with Pos _rf0 _rf1 => (Pos (((Vec3.new (Vec3.x _rf0)) v) (Vec3.z _rf0)) _rf1))"
+def vecUpdateProof (y : String) : String :=
+  s!"proof Vecs\n\ntheorem sets : forall (p : Pos) (v : Float32). (setY p v).at = Vec3.new p.at.x {y} p.at.z /\\ (setY p v).n = p.n\n" ++
+  "proof\n  induction p\n  case Pos (at : Vec3) (n : Int) =>\n    induction at\n    case Vec3 (x : Float32) (y : Float32) (z : Float32) =>\n" ++
+  "      by auto [setY]\nqed\n"
 
 end Xylem.Tests

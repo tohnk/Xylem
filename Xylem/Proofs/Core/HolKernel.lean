@@ -19,7 +19,9 @@ and the Layer 1 (`core`) Trap-Freedom Bridge to `Xylem/Core/Int64.lean` & `Xylem
   `Thm.byCases_sound_hyps`, `Thm.impIntro_discharges`.
 - **VC-Implies-Trap-Freedom Bridge:** proves that discharging the exact VCs emitted by
   `HolExport.lean` guarantees zero runtime traps in `i64Add`, `i64Sub`, `i64Mul`, `i64Neg`,
-  `i64EDiv`, `i64EMod`, `byteAdd`, `byteSub`, and `arrayGet`!
+  `i64EDiv`, `i64EMod`, `byteAdd`, `byteSub`, `arrayGet`, and the `Int32`, `UInt32`, and `UInt64` operators.
+- **Fixed-width integers:** `fixedInt_model` gives the integers from `lo` to `hi` as a model of the kernel's
+  facts about them.
 -/
 
 /-! ### 1. Exact Integer Semantics of `HolLin` -/
@@ -1061,6 +1063,70 @@ theorem vc_byte_add_no_trap {a b : Nat} (hVc : a + b ≤ 255) :
 theorem vc_byte_sub_no_trap {a b : Nat} (hVc : b ≤ a) :
     evalBinary .byteSub (.byte a) (.byte b) = .ok (.byte (a - b)) := by
   simp [evalBinary, hVc]
+
+/-- `ofInt` in the model behind `HolFixedInt`: any fixed value will do for an `n` that does not fit. -/
+def fixedOfIntModel (f : HolFixedInt) (n : Int) : Int := if f.lo ≤ n ∧ n ≤ f.hi then n else f.lo
+
+/-- The facts the kernel has about a fixed-width integer type hold for the integers from `lo` to `hi`:
+    values are in range (`holAtomBounds?`), `Thm.fixedToIntOfInt`, and `Thm.fixedOfIntToInt`. -/
+theorem fixedInt_model {ty : HolTy} {f : HolFixedInt} (hf : holFixedInt? ty = some f) :
+    (∀ n, f.lo ≤ fixedOfIntModel f n ∧ fixedOfIntModel f n ≤ f.hi) ∧
+    (∀ n, f.lo ≤ n → n ≤ f.hi → fixedOfIntModel f n = n) := by
+  have hLe : f.lo ≤ f.hi := by
+    unfold holFixedInt? at hf
+    split at hf <;> cases hf <;> decide
+  refine ⟨fun n => ?_, fun n h1 h2 => by simp [fixedOfIntModel, h1, h2]⟩
+  unfold fixedOfIntModel
+  split
+  · assumption
+  · exact ⟨Int.le_refl _, hLe⟩
+
+/-- The trap condition for `+`, `-`, and `*` on `Int32` implies that they return the exact result. -/
+theorem vc_int32_arith_no_trap {a b : Int} :
+    (i32Min ≤ a + b ∧ a + b ≤ i32Max → evalBinary (.fixedAdd .i32) (.int32 a) (.int32 b) = .ok (.int32 (a + b))) ∧
+    (i32Min ≤ a - b ∧ a - b ≤ i32Max → evalBinary (.fixedSub .i32) (.int32 a) (.int32 b) = .ok (.int32 (a - b))) ∧
+    (i32Min ≤ a * b ∧ a * b ≤ i32Max → evalBinary (.fixedMul .i32) (.int32 a) (.int32 b) = .ok (.int32 (a * b))) ∧
+    (i32Min ≤ -a ∧ -a ≤ i32Max → evalUnary .int32Neg (.int32 a) .int32 = .ok (.int32 (-a))) := by
+  refine ⟨fun h => ?_, fun h => ?_, fun h => ?_, fun h => ?_⟩ <;>
+    simp [evalBinary, evalUnary, i32Add, i32Sub, i32Mul, i32Neg, checkedI32, inI32Range, liftInt32Result, h]
+
+/-- The trap condition for `/` and `%` on `Int32` implies that they return the exact result. -/
+theorem vc_int32_div_no_trap {a b : Int} (ha : i32Min ≤ a ∧ a ≤ i32Max) (hb : i32Min ≤ b ∧ b ≤ i32Max)
+    (hNz : b ≠ 0) (hNotMin : ¬(a = i32Min ∧ b = -1)) :
+    evalBinary (.fixedDiv .i32) (.int32 a) (.int32 b) = .ok (.int32 (a / b)) ∧
+    evalBinary (.fixedMod .i32) (.int32 a) (.int32 b) = .ok (.int32 (a % b)) := by
+  simp [evalBinary, i32EDiv_ok_of_inRange a b ha hb hNz hNotMin, i32EMod_ok_of_inRange a b ha hb hNz hNotMin, liftInt32Result]
+
+/-- The trap conditions on `UInt32` and `UInt64` imply that the operations return the exact result. -/
+theorem vc_unsigned_no_trap {a b : Nat} :
+    ((a : Int) + b ≤ Int.ofNat u32Max → evalBinary (.fixedAdd .u32) (.uint32 a) (.uint32 b) = .ok (.uint32 (a + b))) ∧
+    (0 ≤ (a : Int) - b → evalBinary (.fixedSub .u32) (.uint32 a) (.uint32 b) = .ok (.uint32 (a - b)) ∧ ((a - b : Nat) : Int) = a - b) ∧
+    ((a : Int) * b ≤ Int.ofNat u32Max → evalBinary (.fixedMul .u32) (.uint32 a) (.uint32 b) = .ok (.uint32 (a * b))) ∧
+    ((b : Int) ≠ 0 → evalBinary (.fixedDiv .u32) (.uint32 a) (.uint32 b) = .ok (.uint32 (a / b)) ∧
+      evalBinary (.fixedMod .u32) (.uint32 a) (.uint32 b) = .ok (.uint32 (a % b))) ∧
+    ((a : Int) + b ≤ Int.ofNat u64Max → evalBinary (.fixedAdd .u64) (.uint64 a) (.uint64 b) = .ok (.uint64 (a + b))) ∧
+    (0 ≤ (a : Int) - b → evalBinary (.fixedSub .u64) (.uint64 a) (.uint64 b) = .ok (.uint64 (a - b))) ∧
+    ((a : Int) * b ≤ Int.ofNat u64Max → evalBinary (.fixedMul .u64) (.uint64 a) (.uint64 b) = .ok (.uint64 (a * b))) ∧
+    ((b : Int) ≠ 0 → evalBinary (.fixedDiv .u64) (.uint64 a) (.uint64 b) = .ok (.uint64 (a / b)) ∧
+      evalBinary (.fixedMod .u64) (.uint64 a) (.uint64 b) = .ok (.uint64 (a % b))) := by
+  have cast : ∀ {m n : Nat}, (m : Int) ≤ Int.ofNat n → m ≤ n := fun h => Int.ofNat_le.mp h
+  refine ⟨fun h => ?_, fun h => ⟨?_, by omega⟩, fun h => ?_, fun h => ?_, fun h => ?_, fun h => ?_, fun h => ?_, fun h => ?_⟩
+  · have h : a + b ≤ u32Max := cast (by simpa using h)
+    simp [evalBinary, h]
+  · have h : b ≤ a := by omega
+    simp [evalBinary, h]
+  · have h : a * b ≤ u32Max := cast (by simpa using h)
+    simp [evalBinary, h]
+  · have h : b ≠ 0 := by omega
+    simp [evalBinary, h]
+  · have h : a + b ≤ u64Max := cast (by simpa using h)
+    simp [evalBinary, h]
+  · have h : b ≤ a := by omega
+    simp [evalBinary, h]
+  · have h : a * b ≤ u64Max := cast (by simpa using h)
+    simp [evalBinary, h]
+  · have h : b ≠ 0 := by omega
+    simp [evalBinary, h]
 
 /-- Discharging `HolExport`'s `index_bounds` VC (`0 ≤ idx ∧ idx < es.length`) guarantees
     `evalBinary .arrayGet` returns `.ok` and NEVER traps with `.indexOutOfBounds`! -/
@@ -2523,12 +2589,11 @@ structure HolArithModel where
     holTermTy? 1024 a = some .int ->
     termToHolLinChecked 64 a = .ok la -> termToHolLinChecked 64 b = .ok lb ->
     (holds (.eq a b) ↔ evalHolLin valInt la = evalHolLin valInt lb)
-  len_nonneg : ∀ {fn headTy arg k},
-    ((fn = "Array.length" ∧ ∃ e, headTy = .arrow (.array e) .int) ∨
-     (fn = "Arena.len" ∧ ∃ e, headTy = .arrow (.arena e) .int) ∨
-     (fn = "String.length" ∧ headTy = .arrow .string .int)) ->
+  /-- Lengths are not negative, and a fixed-width integer is in the range of its type. -/
+  atom_bounds : ∀ {fn headTy arg k lo hi?},
+    holAtomBounds? fn headTy = some (lo, hi?) ->
     holTermKeyChecked 1024 (.app (.const fn headTy) arg) = .ok k ->
-    0 ≤ valInt k
+    lo ≤ valInt k ∧ ∀ hi, hi? = some hi -> valInt k ≤ hi
   mul_coherent : ∀ {a b la lb ka kb k},
     termToHolLinChecked 64 a = .ok la -> la = { const := 0, terms := [(ka, 1)] } ->
     termToHolLinChecked 64 b = .ok lb -> lb = { const := 0, terms := [(kb, 1)] } ->
@@ -2557,6 +2622,20 @@ structure HolArithModel where
     holds (.isFinite x) ->
     (holds (.floatLe (.floatLit "0.0" 0.0) x) ∨ holds (.floatLt (.floatLit "0.0" 0.0) x)) ->
     holds (.isFinite (.floatSqrt x))
+  float32ToFloat_finite : ∀ {x},
+    holds (.isFinite32 x) -> holds (.isFinite (.app (.const "Float32.toFloat" (.arrow holFloat32 .float)) x))
+  float32Lit_finite : ∀ {raw fv},
+    !(fv.toFloat32.isNaN || fv.toFloat32.isInf) = true -> holds (.isFinite32 (.float32Lit raw fv))
+  float32FromInt_finite : ∀ {iArg la},
+    termToHolLinChecked 64 iArg = .ok la ->
+    inI64Range (evalHolLin valInt la) = true ->
+    holds (.isFinite32 (.app (.const "Float32.fromInt" (.arrow .int holFloat32)) iArg))
+  float32Neg_finite : ∀ {x}, holds (.isFinite32 x) -> holds (.isFinite32 (.float32Un "neg" x))
+  float32Abs_finite : ∀ {x}, holds (.isFinite32 x) -> holds (.isFinite32 (.float32Un "abs" x))
+  float32Sqrt_finite : ∀ {x},
+    holds (.isFinite32 x) ->
+    (holds (.float32Le (.float32Lit "0.0" 0.0) x) ∨ holds (.float32Lt (.float32Lit "0.0" 0.0) x)) ->
+    holds (.isFinite32 (.float32Un "sqrt" x))
 
 /-- Satisfaction of an accumulated `ArithFacts` state under model `M`. -/
 def FactsSat (M : HolArithModel) (f : ArithFacts) : Prop :=
@@ -2622,55 +2701,48 @@ private theorem collectNonNegAtomsChecked_sound (M : HolArithModel) (fuel : Nat)
       cases f with
       | const fn headTy =>
         simp only [collectNonNegAtomsChecked, bind, Except.bind] at hOk
-        have hEmit : ∀ {fn0 : String} {ht0 : HolTy} {k : String} {sub : List HolLin},
-            ((fn0 = "Array.length" ∧ ∃ e, ht0 = .arrow (.array e) .int) ∨
-             (fn0 = "Arena.len" ∧ ∃ e, ht0 = .arrow (.arena e) .int) ∨
-             (fn0 = "String.length" ∧ ht0 = .arrow .string .int)) ->
-            holTermKeyChecked 1024 (.app (.const fn0 ht0) arg) = .ok k ->
-            collectNonNegAtomsChecked fuel' arg = .ok sub ->
-            ∀ e ∈ ([{ const := 0, terms := [(k, -1)] }] ++ sub), evalHolLin M.valInt e ≤ 0 := by
-          intro fn0 ht0 k sub hSpec hk hSub e he
-          rcases List.mem_append.mp he with hHere | hInSub
-          · have heq := List.mem_singleton.mp hHere
-            subst heq
-            have hNN := M.len_nonneg hSpec hk
-            simp [evalHolLin, evalLinTerms]; omega
-          · exact ih arg sub hSub e hInSub
-        split at hOk
-        · simp only [↓reduceIte] at hOk
-          split at hOk
-          · cases hOk
-          · rename_i k hk
-            cases hSub : collectNonNegAtomsChecked fuel' arg with
-            | error _ => simp [hSub] at hOk
-            | ok sub =>
-              simp only [hSub, Except.ok.injEq] at hOk; subst hOk
-              exact hEmit (Or.inl ⟨rfl, _, rfl⟩) hk hSub
-        · simp only [↓reduceIte] at hOk
-          split at hOk
-          · cases hOk
-          · rename_i k hk
-            cases hSub : collectNonNegAtomsChecked fuel' arg with
-            | error _ => simp [hSub] at hOk
-            | ok sub =>
-              simp only [hSub, Except.ok.injEq] at hOk; subst hOk
-              exact hEmit (Or.inr (Or.inl ⟨rfl, _, rfl⟩)) hk hSub
-        · simp only [↓reduceIte] at hOk
-          split at hOk
-          · cases hOk
-          · rename_i k hk
-            cases hSub : collectNonNegAtomsChecked fuel' arg with
-            | error _ => simp [hSub] at hOk
-            | ok sub =>
-              simp only [hSub, Except.ok.injEq] at hOk; subst hOk
-              exact hEmit (Or.inr (Or.inr ⟨rfl, rfl⟩)) hk hSub
-        · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append] at hOk
-          cases hSub : collectNonNegAtomsChecked fuel' arg with
-          | error _ => simp [hSub] at hOk
-          | ok sub =>
-            simp only [hSub, Except.ok.injEq] at hOk
+        cases hSub : collectNonNegAtomsChecked fuel' arg with
+        | error _ =>
+          cases hB : holAtomBounds? fn headTy with
+          | none => simp [hB, hSub] at hOk
+          | some bounds =>
+            obtain ⟨lo, hi?⟩ := bounds
+            cases hk : holTermKeyChecked 1024 (.app (.const fn headTy) arg) with
+            | error _ => simp [hB, hk] at hOk
+            | ok k => cases hi? <;> simp [hB, hk, hSub] at hOk
+        | ok sub =>
+          simp only [hSub] at hOk
+          cases hB : holAtomBounds? fn headTy with
+          | none =>
+            simp only [hB, List.nil_append, Except.ok.injEq] at hOk
             subst hOk
             exact ih arg sub hSub
+          | some bounds =>
+            obtain ⟨lo, hi?⟩ := bounds
+            cases hk : holTermKeyChecked 1024 (.app (.const fn headTy) arg) with
+            | error _ => simp [hB, hk] at hOk
+            | ok k =>
+              have ⟨hLo, hHi⟩ := M.atom_bounds hB hk
+              cases hi? with
+              | none =>
+                simp only [hB, hk, Except.ok.injEq] at hOk
+                subst hOk
+                intro e he
+                rcases List.mem_append.mp he with hHere | hInSub
+                · rw [List.mem_singleton.mp hHere]
+                  simp [evalHolLin, evalLinTerms]; omega
+                · exact ih arg sub hSub e hInSub
+              | some hi =>
+                simp only [hB, hk, Except.ok.injEq] at hOk
+                subst hOk
+                intro e he
+                have hHi := hHi hi rfl
+                rcases List.mem_append.mp he with hHere | hInSub
+                · rcases List.mem_cons.mp hHere with rfl | hHere
+                  · simp [evalHolLin, evalLinTerms]; omega
+                  · rw [List.mem_singleton.mp hHere]
+                    simp [evalHolLin, evalLinTerms]; omega
+                · exact ih arg sub hSub e hInSub
       | _ =>
         simp only [collectNonNegAtomsChecked, bind, Except.bind] at hOk
         split at hOk
@@ -3060,6 +3132,22 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
             facts.posAtoms.any (fun p =>
               alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
               || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
+          | .app (.const "Float32.toFloat" (.arrow (.adt "Float32" []) .float)) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+          | _ => false
+        | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) arg =>
+          match arg with
+          | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ fv) =>
+            !(fv.toFloat32.isNaN || fv.toFloat32.isInf)
+          | .app (.const "Float32.fromInt" (.arrow .int (.adt "Float32" []))) iArg => argProvablyInI64 les1 iArg
+          | .app (.const "Float32.neg" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner
+          | .app (.const "Float32.abs" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+          | .app (.const "Float32.sqrt" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner)) &&
+            facts.posAtoms.any (fun p =>
+              alphaEq 1024 p (.float32Le (.float32Lit "0.0" 0.0) inner)
+              || alphaEq 1024 p (.float32Lt (.float32Lit "0.0" 0.0) inner))
           | _ => false
         | _ => false) = false := by
     cases h : (facts.negAtoms.any fun na =>
@@ -3076,6 +3164,22 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
             facts.posAtoms.any (fun p =>
               alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
               || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
+          | .app (.const "Float32.toFloat" (.arrow (.adt "Float32" []) .float)) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+          | _ => false
+        | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) arg =>
+          match arg with
+          | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ fv) =>
+            !(fv.toFloat32.isNaN || fv.toFloat32.isInf)
+          | .app (.const "Float32.fromInt" (.arrow .int (.adt "Float32" []))) iArg => argProvablyInI64 les1 iArg
+          | .app (.const "Float32.neg" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner
+          | .app (.const "Float32.abs" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+          | .app (.const "Float32.sqrt" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner)) &&
+            facts.posAtoms.any (fun p =>
+              alphaEq 1024 p (.float32Le (.float32Lit "0.0" 0.0) inner)
+              || alphaEq 1024 p (.float32Lt (.float32Lit "0.0" 0.0) inner))
           | _ => false
         | _ => false) with
     | false => rfl
@@ -3110,6 +3214,25 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
             · exact Or.inl ((M.alpha_iff hLe).mp (hFacts.2.2.2.1 p2 hp2In))
             · exact Or.inr ((M.alpha_iff hLt).mp (hFacts.2.2.2.1 p2 hp2In))
           exact hNotNa (M.floatSqrt_finite hFin hGe)
+        · rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+          exact hNotNa (M.float32ToFloat_finite ((M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)))
+        · cases hnaHit
+      · split at hnaHit
+        · exact hNotNa (M.float32Lit_finite hnaHit)
+        · obtain ⟨la, hla, hInI64⟩ := argProvablyInI64_sound M les1 _ hLes1 hnaHit
+          exact hNotNa (M.float32FromInt_finite hla hInI64)
+        · rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+          exact hNotNa (M.float32Neg_finite ((M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)))
+        · rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+          exact hNotNa (M.float32Abs_finite ((M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)))
+        · rename_i inner
+          rcases Bool.and_eq_true_iff.mp hnaHit with ⟨hFinAny, hGeAny⟩
+          rcases List.any_eq_true.mp hFinAny with ⟨p1, hp1In, hp1Eq⟩
+          rcases List.any_eq_true.mp hGeAny with ⟨p2, hp2In, hp2Or⟩
+          refine hNotNa (M.float32Sqrt_finite ((M.alpha_iff hp1Eq).mp (hFacts.2.2.2.1 p1 hp1In)) ?_)
+          rcases Bool.or_eq_true_iff.mp hp2Or with hLe | hLt
+          · exact Or.inl ((M.alpha_iff hLe).mp (hFacts.2.2.2.1 p2 hp2In))
+          · exact Or.inr ((M.alpha_iff hLt).mp (hFacts.2.2.2.1 p2 hp2In))
         · cases hnaHit
       · cases hnaHit
   change (if (facts.negAtoms.any fun na =>
@@ -3126,6 +3249,22 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
             facts.posAtoms.any (fun p =>
               alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
               || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
+          | .app (.const "Float32.toFloat" (.arrow (.adt "Float32" []) .float)) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+          | _ => false
+        | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) arg =>
+          match arg with
+          | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ fv) =>
+            !(fv.toFloat32.isNaN || fv.toFloat32.isInf)
+          | .app (.const "Float32.fromInt" (.arrow .int (.adt "Float32" []))) iArg => argProvablyInI64 les1 iArg
+          | .app (.const "Float32.neg" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner
+          | .app (.const "Float32.abs" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+          | .app (.const "Float32.sqrt" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner)) &&
+            facts.posAtoms.any (fun p =>
+              alphaEq 1024 p (.float32Le (.float32Lit "0.0" 0.0) inner)
+              || alphaEq 1024 p (.float32Lt (.float32Lit "0.0" 0.0) inner))
           | _ => false
         | _ => false) then true else _) = false
   simp only [hFloatFalse, Bool.false_eq_true, ↓reduceIte]

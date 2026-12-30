@@ -11172,13 +11172,39 @@ def testRecordUpdateSuite (tc : Toolchain) : IO Unit := do
   runDifferentialCase tc "vector_updates" Xylem.Tests.vecUpdates (.ok (.string Xylem.Tests.vecUpdatesExpected))
   for (what, needle, ty, update) in Xylem.Tests.vecUpdateRejected do
     assertRejectModules s!"vector update: {what}" [("Vecs.xy", Xylem.Tests.vecUpdateRejectedProgram ty update)] needle
-  match exportModulesToHol [("Vecs.xy", Xylem.Tests.vecUpdateExported)] with
-  | .ok theory => expect "vector update: exported theory" (containsSubstr theory.render Xylem.Tests.vecUpdateTheory)
-  | .error e => throw <| IO.userError s!"FAIL [vector update: exported theory]: {e.message}"
+  let verifyVec (y : String) := verifyModulesWithProof [("Vecs.xy", Xylem.Tests.vecUpdateProved)] "Vecs.hol"
+    (Xylem.Tests.vecUpdateProof y) false
+  match verifyVec "v" with
+  | .ok rep => expect "vector update: theorem proved" (rep.theoremsProved.length == 1)
+  | .error e => throw <| IO.userError s!"FAIL [vector update theorem]: {e}"
+  match verifyVec "p.at.y" with
+  | .ok _ => throw <| IO.userError "FAIL [vector update theorem]: verified a false statement"
+  | .error _ => pure ()
 
-/-- What proofs assume about numbers holds at run time. -/
+/-- Proofs about `Float32`, vectors, and fixed-width integers. -/
 def testNumberProofsSuite (tc : Toolchain) : IO Unit := do
   runDifferentialCase tc "zeros" Xylem.Tests.zeros (.ok (.string Xylem.Tests.zerosExpected))
+  let game := [("Game.xy", Xylem.Tests.gameCode)]
+  match verifyProjectModules game [("Game.xy", "Game.hol", Xylem.Tests.gameProof)] true ["Game.xy"] with
+  | .ok reps =>
+    let counts := reps.map fun rep => (rep.obligationsTotal, rep.obligationsProved, rep.theoremsProved.length)
+    expect "number proofs: all checks and theorems proved" (counts == [(8, 8, 18)])
+  | .error e => throw <| IO.userError s!"FAIL [number proofs]: {e}"
+  for (claim, steps, defs) in Xylem.Tests.gameFalseClaims do
+    for tactic in ["simp", "auto", "grind", "blast"] do
+      match verifyModulesWithProof game "Game.hol" (Xylem.Tests.gameClaimProof claim steps defs tactic) false with
+      | .ok _ => throw <| IO.userError s!"FAIL [number proofs]: `{tactic}` proved a false claim: {claim}"
+      | .error e => expect s!"number proofs: `{claim}` fails in the tactic, not before: {e}" (!containsSubstr e "unknown" && !containsSubstr e "expected")
+  let strict (ty body : String) := verifyProjectModules [("Num.xy", Xylem.Tests.binaryFunction ty body)] [] true ["Num.xy"]
+  for (ty, body) in Xylem.Tests.canTrap do
+    match strict ty body with
+    | .ok _ => throw <| IO.userError s!"FAIL [number proofs]: `{body}` at {ty} can trap, but was proved not to"
+    | .error e => expect s!"number proofs: `{body}` at {ty}: {e}" (containsSubstr e "undischarged")
+  for (ty, body) in Xylem.Tests.cannotTrap do
+    if let .error e := strict ty body then throw <| IO.userError s!"FAIL [number proofs]: `{body}` at {ty} cannot trap: {e}"
+  match verifyModulesWithProof game "Game.hol" "proof Game\n\ntheorem big : big = 2147483648i32\nproof\n  by simp [big]\nqed\n" false with
+  | .ok _ => throw <| IO.userError "FAIL [number proofs]: accepted a literal that does not fit"
+  | .error e => expect "number proofs: literal range" (containsSubstr e "`2147483648` does not fit in `Int32`")
   match verifyModulesWithProof [("String.xy", Xylem.Tests.builtinNamedModule)] "String.hol" "proof String\n" with
   | .ok _ => throw <| IO.userError "FAIL [number proofs]: verified a module named like a built-in"
   | .error e => expect "number proofs: built-in module name" (containsSubstr e "has the name of a built-in")

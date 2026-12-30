@@ -162,6 +162,61 @@ def HolTerm.floatSqrt (a : HolTerm) : HolTerm :=
 def HolTerm.floatFromInt (a : HolTerm) : HolTerm :=
   .app (.const "Float.fromInt" (.arrow .int .float)) a
 
+/-! ### `Float32` and the fixed-width integers
+
+Neither has constructors, so the kernel names them itself. User code cannot redefine these types. -/
+
+def holFloat32 : HolTy := .adt "Float32" []
+
+def HolTerm.isFinite32 (t : HolTerm) : HolTerm :=
+  .app (.const "Float32.isFinite" (.arrow holFloat32 .bool)) t
+
+def HolTerm.float32Un (op : String) (a : HolTerm) : HolTerm :=
+  .app (.const s!"Float32.{op}" (.arrow holFloat32 holFloat32)) a
+
+def HolTerm.float32Bin (op : String) (a b : HolTerm) : HolTerm :=
+  .app (.app (.const s!"Float32.{op}" (.arrow holFloat32 (.arrow holFloat32 holFloat32))) a) b
+
+def HolTerm.float32Lt (a b : HolTerm) : HolTerm :=
+  .app (.app (.const "Float32.lt" (.arrow holFloat32 (.arrow holFloat32 .bool))) a) b
+
+def HolTerm.float32Le (a b : HolTerm) : HolTerm :=
+  .app (.app (.const "Float32.le" (.arrow holFloat32 (.arrow holFloat32 .bool))) a) b
+
+def HolTerm.float32Lit (raw : String) (f : Float) : HolTerm :=
+  .app (.const "Float32.lit" (.arrow .float holFloat32)) (.floatLit raw f)
+
+/-- A fixed-width integer type is the set of integers from `lo` to `hi`. `toInt` is the value of one, and
+    `ofInt n` is the one with value `n`, about which nothing is known if `n` is out of range. -/
+structure HolFixedInt where
+  toInt : String
+  ofInt : String
+  lo : Int
+  hi : Int
+  deriving Repr
+
+def holFixedInt? : HolTy -> Option HolFixedInt
+  | .adt "Int32" [] => some { toInt := "Int32.toInt", ofInt := "Int32.ofInt", lo := i32Min, hi := i32Max }
+  | .adt "UInt32" [] => some { toInt := "UInt32.toInt", ofInt := "UInt32.ofInt", lo := 0, hi := Int.ofNat u32Max }
+  -- `UInt64.toInt` is the program's function, which returns a `Maybe`.
+  | .adt "UInt64" [] => some { toInt := "UInt64.value", ofInt := "UInt64.ofInt", lo := 0, hi := Int.ofNat u64Max }
+  | _ => none
+
+def HolTerm.fixedToInt (f : HolFixedInt) (ty : HolTy) (t : HolTerm) : HolTerm :=
+  .app (.const f.toInt (.arrow ty .int)) t
+
+def HolTerm.fixedOfInt (f : HolFixedInt) (ty : HolTy) (n : HolTerm) : HolTerm :=
+  .app (.const f.ofInt (.arrow .int ty)) n
+
+/-- The bounds of an `Int`-valued built-in function, whatever it is applied to. -/
+def holAtomBounds? (fn : String) (headTy : HolTy) : Option (Int × Option Int) :=
+  match fn, headTy with
+  | "Array.length", .arrow (.array _) .int => some (0, none)
+  | "Arena.len", .arrow (.arena _) .int => some (0, none)
+  | "String.length", .arrow .string .int => some (0, none)
+  | _, .arrow ty .int => (holFixedInt? ty).bind fun f => if fn == f.toInt then some (f.lo, some f.hi) else none
+  | _, _ => none
+
 def HolTerm.arrLen (elemTy : HolTy) (arr : HolTerm) : HolTerm :=
   .app (.const "Array.length" (.arrow (.array elemTy) .int)) arr
 
@@ -377,6 +432,8 @@ def holTyInhabitedUnder (fuel : Nat) (thy : HolTheory) (inhab : List String) (ty
     | .tuple es => es.all (holTyInhabitedUnder fuel' thy inhab)
     | .arrow _ b => holTyInhabitedUnder fuel' thy inhab b
     | .adt name args =>
+      -- Built-in number types, unless the theory defines a type of that name.
+      ((thy.findAdt name).isNone && (ty == holFloat32 || (holFixedInt? ty).isSome)) ||
       inhab.contains name &&
       ((match thy.findAdt name with
         | some ad => ad.ctors.any (fun c => c.fieldTys.isEmpty)
@@ -1977,6 +2034,31 @@ def Thm.arrGetSwap (elemTy : HolTy) (arr i j k : HolTerm) : Except String Thm :=
     let _ <- checkConsistentVarTypes 1024 (concl :: hyps)
     .ok (Thm.mk hyps concl)
 
+/-! ### Fixed-width integers -/
+
+/-- `[lo ≤ n, n ≤ hi] ⊢ toInt (ofInt n) = n`. -/
+def Thm.fixedToIntOfInt (ty : HolTy) (n : HolTerm) : Except String Thm := do
+  match holFixedInt? ty with
+  | none => .error "Thm.fixedToIntOfInt: not a fixed-width integer type"
+  | some f =>
+    if (<- holTermWellTyped none n) != .int then .error "Thm.fixedToIntOfInt: expected an Int term"
+    else
+      let hyps := [HolTerm.le (.intLit f.lo) n, HolTerm.le n (.intLit f.hi)]
+      let concl := HolTerm.eq (.fixedToInt f ty (.fixedOfInt f ty n)) n
+      let _ <- checkConsistentVarTypes 1024 (concl :: hyps)
+      .ok (Thm.mk hyps concl)
+
+/-- `⊢ ofInt (toInt x) = x`. -/
+def Thm.fixedOfIntToInt (ty : HolTy) (x : HolTerm) : Except String Thm := do
+  match holFixedInt? ty with
+  | none => .error "Thm.fixedOfIntToInt: not a fixed-width integer type"
+  | some f =>
+    if (<- holTermWellTyped none x) != ty then .error "Thm.fixedOfIntToInt: type mismatch"
+    else
+      let concl := HolTerm.eq (.fixedOfInt f ty (.fixedToInt f ty x)) x
+      let _ <- checkConsistentVarTypes 1024 [concl]
+      .ok (Thm.mk [] concl)
+
 /-!
 ### Sound Linear-Integer, Interval, Disequality, Equality, & Finite-Float Decision Rule (`Thm.arithDecide`)
 -/
@@ -2048,25 +2130,23 @@ def termToHolLinChecked (fuel : Nat) (t : HolTerm) : Except String HolLin :=
       | _, _ => do .ok { const := 0, terms := [(<- holTermKeyChecked 1024 t, 1)] }
     | other => do .ok { const := 0, terms := [(<- holTermKeyChecked 1024 other, 1)] }
 
-/-- Collect non-negative length atoms (`Array.length`, `Arena.len`, `String.length`) with exact
-    head-type verification and injective `holTermKeyChecked` keying. -/
+/-- Collect the bounds of lengths and fixed-width integers (`holAtomBounds?`), keyed by the injective
+    `holTermKeyChecked`. -/
 def collectNonNegAtomsChecked (fuel : Nat) (t : HolTerm) : Except String (List HolLin) :=
   match fuel with
   | 0 => .error "HOL kernel: non-neg atom scan depth exceeded"
   | fuel' + 1 =>
     match t with
     | .app (.const fn headTy) arg => do
-      let isValidLen :=
-        match fn, headTy with
-        | "Array.length", .arrow (.array _) .int => true
-        | "Arena.len", .arrow (.arena _) .int => true
-        | "String.length", .arrow .string .int => true
-        | _, _ => false
       let here <-
-        if isValidLen then do
+        match holAtomBounds? fn headTy with
+        | some (lo, hi?) => do
           let k <- holTermKeyChecked 1024 t
-          .ok [{ const := 0, terms := [(k, -1)] }]
-        else .ok []
+          let atLeast : HolLin := { const := lo, terms := [(k, -1)] }
+          match hi? with
+          | some hi => .ok [atLeast, { const := -hi, terms := [(k, 1)] }]
+          | none => .ok [atLeast]
+        | none => .ok []
       let sub <- collectNonNegAtomsChecked fuel' arg
       .ok (here ++ sub)
     | .app f a | .eq f a | .and f a | .or f a | .imp f a
@@ -2299,6 +2379,22 @@ def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFac
                 facts.posAtoms.any (fun p =>
                   alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
                   || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
+              | .app (.const "Float32.toFloat" (.arrow (.adt "Float32" []) .float)) inner =>
+                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+              | _ => false
+            | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) arg =>
+              match arg with
+              | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ fv) =>
+                !(fv.toFloat32.isNaN || fv.toFloat32.isInf)
+              | .app (.const "Float32.fromInt" (.arrow .int (.adt "Float32" []))) iArg => argProvablyInI64 les1 iArg
+              | .app (.const "Float32.neg" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner
+              | .app (.const "Float32.abs" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+              | .app (.const "Float32.sqrt" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner)) &&
+                facts.posAtoms.any (fun p =>
+                  alphaEq 1024 p (.float32Le (.float32Lit "0.0" 0.0) inner)
+                  || alphaEq 1024 p (.float32Lt (.float32Lit "0.0" 0.0) inner))
               | _ => false
             | _ => false
           if floatContradicted then true
@@ -3308,7 +3404,8 @@ def rewriteTermWithThms (fuel : Nat) (curHyps : List HolTerm) (rwThms : List Thm
     | none => return (tSub, thSub)
 
 /-- Automatically reduce `Array.length` / `Array.get` redexes over `Array.set`, `Array.push`,
-    `Array.replicate`, and `Array.swap` using our primitive LCF `Thm.arr*` axioms, discharging
+    `Array.replicate`, and `Array.swap` using our primitive LCF `Thm.arr*` axioms, and conversions of
+    fixed-width integers to `Int` and back using `Thm.fixed*`, discharging
     bounds preconditions against `curHyps` (including nested `Array.length` reductions!). -/
 def reduceArrayWithProof (fuel : Nat) (curHyps : List HolTerm) (t : HolTerm) :
     Except String (HolTerm × Thm) :=
@@ -3373,6 +3470,12 @@ def reduceArrayWithProof (fuel : Nat) (curHyps : List HolTerm) (t : HolTerm) :
       | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
                    (.app (.app (.app (.const "Array.swap" _) a) i) j)) k =>
         mkRed (Thm.arrGetSwap ety a i j k)
+      -- `Int32.toInt (Int32.ofInt n)` and `Int32.ofInt (Int32.toInt x)`
+      | .app (.const outer (.arrow outerTy _)) (.app (.const inner (.arrow innerTy _)) x) =>
+        match holFixedInt? outerTy, holFixedInt? innerTy with
+        | some f, _ => if outer == f.toInt && inner == f.ofInt then mkRed (Thm.fixedToIntOfInt outerTy x) else none
+        | _, some f => if outer == f.ofInt && inner == f.toInt then mkRed (Thm.fixedOfIntToInt innerTy x) else none
+        | _, _ => none
       | _ => none
     let redBin (l r : HolTerm) (mk : HolTerm -> HolTerm -> HolTerm) : Except String (HolTerm × Thm) := do
       let (l', thL) <- reduceArrayWithProof fuel' curHyps l
@@ -3545,6 +3648,41 @@ def reduceDecidableIteWithProof (fuel : Nat) (curHyps : List HolTerm) (t : HolTe
       return (finT, finTh)
     | _ => do let th <- Thm.refl t; return (t, th)
 
+/-- `⊢ toInt a = toInt b -> a = b` for a fixed-width integer type. -/
+def fixedEqOfValues (f : HolFixedInt) (ty : HolTy) (a b : HolTerm) : Except String Thm := do
+  let sameValue := HolTerm.eq (.fixedToInt f ty a) (.fixedToInt f ty b)
+  let thOfInt <- Thm.rewriteTerm (<- Thm.assume sameValue) (.fixedOfInt f ty (.fixedToInt f ty a)) (.fixedOfInt f ty (.fixedToInt f ty b))
+  let thA <- Thm.sym (<- Thm.fixedOfIntToInt ty a)
+  Thm.impIntro sameValue (<- Thm.trans (<- Thm.trans thA thOfInt) (<- Thm.fixedOfIntToInt ty b))
+
+/-- Prove `a = b` for fixed-width integers from their values. -/
+def proveFixedEq (hyps : List HolTerm) (a b : HolTerm) : Except String Thm := do
+  let some ty := holTermTy? 1024 a | .error "not a fixed-width integer"
+  let some f := holFixedInt? ty | .error "not a fixed-width integer"
+  let sameValue := HolTerm.eq (.fixedToInt f ty a) (.fixedToInt f ty b)
+  let (reduced, thReduce) <- reduceArrayWithProof 32 hyps sameValue
+  let thValues <- Thm.eqMp (<- Thm.sym thReduce) (<- Thm.arithDecide hyps reduced)
+  dischargeExtraHyps hyps (<- Thm.mp (<- fixedEqOfValues f ty a b) thValues)
+
+/-- What an equation or disequation between fixed-width integers says about their values, for `arith`. -/
+private def fixedValueFact (th : Thm) : Except String Thm := do
+  let (a, b, equal) <-
+    match th.concl with
+    | .eq a b => .ok (a, b, true)
+    | .not (.eq a b) => .ok (a, b, false)
+    | _ => .error "not an equation"
+  let some ty := holTermTy? 1024 a | .error "not a fixed-width integer"
+  let some f := holFixedInt? ty | .error "not a fixed-width integer"
+  let valA := HolTerm.fixedToInt f ty a
+  if equal then
+    let thEq <- Thm.rewriteTerm th (.eq valA valA) (.eq valA (.fixedToInt f ty b))
+    Thm.eqMp thEq (<- Thm.refl valA)
+  else
+    let thImp <- fixedEqOfValues f ty a b
+    let differ := HolTerm.not (.eq valA (.fixedToInt f ty b))
+    let th1 <- Thm.impIntro thImp.concl (<- Thm.arithDecide [thImp.concl, th.concl] differ)
+    Thm.mp (<- Thm.impIntro th.concl (<- Thm.mp th1 thImp)) th
+
 /-- Find the first `ite` condition occurring inside `t` (for automatic `Thm.byCases` splitting). -/
 private def findFirstIteCond (fuel : Nat) (t : HolTerm) : Option HolTerm :=
   match fuel with
@@ -3649,7 +3787,10 @@ private def deriveContextThms (thy : HolTheory) (curHyps : List HolTerm) (extraT
           | .ok thDist => addFact acc thDist
           | .error _ => acc
         else acc
-      | _ => acc) f2
+      | _ =>
+        match fixedValueFact th with
+        | .ok thValue => addFact acc thValue
+        | .error _ => acc) f2
   -- 4. Bounded E-matching / instantiation of `∀`-quantified hypotheses & `extraThms`
   let allHypsNow := curHyps ++ f3.map (·.concl)
   let candSubterms := (curGoal :: allHypsNow).foldl (fun acc t => collectSubterms 24 t acc) []
@@ -3770,7 +3911,8 @@ def tacticSimpWithThms (thy : HolTheory) (fnNames : List String) (extraThms : Li
             match cand with
             | .boolLit true => .ok Thm.truthIntro
             | .eq l r =>
-              if alphaEq 1024 l r then Thm.refl l else Thm.arithDecide extHyps cand
+              if alphaEq 1024 l r then Thm.refl l
+              else (Thm.arithDecide extHyps cand).orElseLazy fun _ => proveFixedEq extHyps l r
             | _ =>
               match extHyps.find? (fun h => alphaEq 1024 h cand) with
               | some h => Thm.assume h
@@ -3805,7 +3947,10 @@ def tacticSimpWithThms (thy : HolTheory) (fnNames : List String) (extraThms : Li
             else
               match Thm.arithDecide curHyps gFin with
               | .ok th => .ok th
-              | .error _ => Thm.arithDecide extHyps gFin
+              | .error _ =>
+                match proveFixedEq extHyps l r with
+                | .ok th => .ok th
+                | .error _ => Thm.arithDecide extHyps gFin
           | _ =>
             match extHyps.find? (fun h => alphaEq 1024 h gFin) with
             | some h => Thm.assume h
@@ -3908,7 +4053,8 @@ def tacticGrind (thy : HolTheory) (fnNames : List String) (extraThms : List Thm)
               match cand with
               | .boolLit true => .ok Thm.truthIntro
               | .eq l r =>
-                if alphaEq 1024 l r then Thm.refl l else Thm.arithDecide extHyps cand
+                if alphaEq 1024 l r then Thm.refl l
+                else (Thm.arithDecide extHyps cand).orElseLazy fun _ => proveFixedEq extHyps l r
               | _ =>
                 match extHyps.find? (fun h => alphaEq 1024 h cand) with
                 | some h => Thm.assume h
@@ -3947,7 +4093,8 @@ def tacticGrind (thy : HolTheory) (fnNames : List String) (extraThms : List Thm)
             match gSimp with
             | .boolLit true => .ok Thm.truthIntro
             | .eq l r =>
-              if alphaEq 1024 l r then Thm.refl l else Thm.arithDecide extHyps2 gSimp
+              if alphaEq 1024 l r then Thm.refl l
+              else (proveFixedEq extHyps2 l r).orElseLazy fun _ => Thm.arithDecide extHyps2 gSimp
             | _ =>
               match extHyps2.find? (fun h => alphaEq 1024 h gSimp) with
               | some h => Thm.assume h

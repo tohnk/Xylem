@@ -34,6 +34,8 @@ private inductive ITokKind where
   | ident (s : String)
   | intLit (n : Int)
   | floatLit (raw : String) (val : Float)
+  | fixedLit (n : Int) (ty : HolTy) -- `5i32`
+  | float32Lit (val : Float) -- `1.5f32`, already rounded
   | strLit (s : String)
   | charLit (c : Char)
   | lParen | rParen | lBracket | rBracket
@@ -104,6 +106,25 @@ private def takeStrLit (cs : List Char) (acc : List Char) : Option (String Ã— Li
 private def parseSaturatedNat (cap : Nat) (s : String) : Nat :=
   s.toList.foldl (fun acc c =>
     if acc > cap then cap + 1 else acc * 10 + (c.toNat - '0'.toNat)) 0
+
+/-- The type a number literal names, as in `5i32`, and what follows it. -/
+private def literalSuffix? (rest : List Char) : Option (HolTy Ã— List Char) :=
+  let found? :=
+    match rest with
+    | 'i' :: '3' :: '2' :: r => some (HolTy.adt "Int32" [], r)
+    | 'u' :: '3' :: '2' :: r => some (HolTy.adt "UInt32" [], r)
+    | 'u' :: '6' :: '4' :: r => some (HolTy.adt "UInt64" [], r)
+    | 'f' :: '3' :: '2' :: r => some (holFloat32, r)
+    | _ => none
+  found?.filter fun (_, r) => !(r.head?.any fun c => isIdCont c && c != '.')
+
+/-- `-n` or `n` as a literal of the fixed-width type `ty`. -/
+private def fixedLiteral (file : String) (line : Nat) (n : Int) (ty : HolTy) : Except VerifyError HolTerm :=
+  match holFixedInt? ty with
+  | some f =>
+    if f.lo <= n && n <= f.hi then .ok (.fixedOfInt f ty (.intLit n))
+    else .error { file := file, line := line, message := s!"`{n}` does not fit in `{ty.render}`" }
+  | none => .error { file := file, line := line, message := s!"`{ty.render}` has no integer literals" }
 
 private def buildFloatLit (intStr fracStr : String) (expSign : Int) (expStr : String) : Option Float :=
   let intVal := intStr.toNat?.getD 0
@@ -194,6 +215,7 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
                 (true, fs, r3)
               else (false, "", r1)
             | _ => (false, "", r1)
+          let float32Suffix? (rem : List Char) := (literalSuffix? rem).filter fun (ty, _) => ty == holFloat32
           let hasTrailingIdent (rem : List Char) : Bool :=
             match rem with
             | nc :: _ => isIdStart nc || isDig nc
@@ -213,7 +235,11 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
                 if isDig d then
                   let (expStr, rFinal) := takeWhileChars isDig (d :: r') []
                   let raw := s!"{numStr}.{fracStr}e{signStr}{expStr}"
-                  if hasTrailingIdent rFinal then
+                  if let some (_, rest) := float32Suffix? rFinal then
+                    match buildFloatLit numStr fracStr expSign expStr with
+                    | some fv => go fuel' line rest (ITok.mk (.float32Lit fv.toFloat32.toFloat) line :: acc)
+                    | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
+                  else if hasTrailingIdent rFinal then
                     .error { file := "<proof>", line := line, message := s!"unexpected identifier character immediately following float literal `{raw}`" }
                   else
                     match buildFloatLit numStr fracStr expSign expStr with
@@ -225,12 +251,20 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
           | _ =>
             if hasDot then
               let raw := s!"{numStr}.{fracStr}"
-              if hasTrailingIdent r2 then
+              if let some (_, rest) := float32Suffix? r2 then
+                match buildFloatLit numStr fracStr 1 "" with
+                | some fv => go fuel' line rest (ITok.mk (.float32Lit fv.toFloat32.toFloat) line :: acc)
+                | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
+              else if hasTrailingIdent r2 then
                 .error { file := "<proof>", line := line, message := s!"unexpected identifier character immediately following float literal `{raw}`" }
               else
                 match buildFloatLit numStr fracStr 1 "" with
                 | some fv => go fuel' line r2 (ITok.mk (.floatLit raw fv) line :: acc)
                 | none => .error { file := "<proof>", line := line, message := s!"float literal `{raw}` is not finite" }
+            else if let some (ty, rest) := literalSuffix? r1 then
+              let n := numStr.toNat?.getD 0
+              let kind := if ty == holFloat32 then .float32Lit (Float.ofNat n).toFloat32.toFloat else .fixedLit (Int.ofNat n) ty
+              go fuel' line rest (ITok.mk kind line :: acc)
             else if hasTrailingIdent r1 then
               .error { file := "<proof>", line := line, message := s!"unexpected identifier character immediately following integer literal `{numStr}`" }
             else
@@ -561,7 +595,7 @@ private def projectRecordFields (thy : HolTheory) (file : String) (line : Nat)
 
 private def isTermStart (st : IPState) : Bool :=
   match st.peek.kind with
-  | .intLit _ | .floatLit _ _ | .strLit _ | .charLit _ | .lParen => true
+  | .intLit _ | .floatLit _ _ | .fixedLit _ _ | .float32Lit _ | .strLit _ | .charLit _ | .lParen => true
   | .ident s =>
     !(["proof", "qed", "by", "fix", "assume", "have", "unfold", "rewrite", "obtain",
        "cases", "cases_or", "case", "induction", "induct_int", "show", "theorem",
@@ -585,6 +619,28 @@ def instantiateHeadTypes (thy : HolTheory) (head : HolTerm) (args : List HolTerm
   | .app (.const n ty) (.var v vty) => -- a container maker and its hidden identity
     if vty == identityTy then .app (.const n (fit n ty (.var v vty :: args))) (.var v vty) else head
   | _ => head
+
+/-- A built-in function on `Float32`, vectors, or fixed-width integers, by its name in a program. Proofs also
+    have `Int32.ofInt` (the `Int32` with a given value) and `UInt64.value` (the exact value). -/
+private def numberHead? (name : String) : Option HolTerm :=
+  let types := ["Int32", "UInt32", "UInt64", "Float32", "Vec2", "Vec3", "Vec4"]
+  match name.splitOn "." with
+  | [tyName, member] =>
+    if !types.contains tyName then none
+    else
+      let ty := HolTy.adt tyName []
+      let ofFixed := (holFixedInt? ty).bind fun f =>
+        if name == f.ofInt then some (HolTerm.const name (.arrow .int ty))
+        else if name == f.toInt then some (.const name (.arrow ty .int))
+        else none
+      ofFixed.orElse fun _ =>
+        if ty == holFloat32 && ["add", "sub", "mul", "div"].contains member then
+          some (.const name (.arrow ty (.arrow ty ty)))
+        else
+          (lookupBuiltin? tyName member).bind fun (op, scheme) =>
+            if op.createsContainer || op.requiresShellLayer || !scheme.quantVars.isEmpty then none
+            else ((inferTyToHol 64 [] scheme.ty).toOption).map (.const op.holName)
+  | _ => none
 
 /-- Parse a `HolTerm` expression using `thy` and active typed variable environment `varEnv`. -/
 private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã— HolTy))
@@ -621,6 +677,8 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
         match s.peek.kind with
         | .intLit n => .ok (.intLit n, s.advance)
         | .floatLit raw fv => .ok (.floatLit raw fv, s.advance)
+        | .fixedLit n ty => do return (<- fixedLiteral s.file s.peek.line n ty, s.advance)
+        | .float32Lit fv => .ok (.float32Lit (toString fv) fv, s.advance)
         | .strLit str => .ok (.strLit str, s.advance)
         | .charLit ch => .ok (.charLit ch, s.advance)
         | .lParen => do
@@ -663,6 +721,7 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
               | none =>
                 if name == "i64Min" then .ok (.intLit i64Min, s.advance)
                 else if name == "i64Max" then .ok (.intLit i64Max, s.advance)
+                else if let some head := numberHead? name then .ok (head, s.advance)
                 else
                   -- Built-in HOL predicate/function heads (explicit allowlist â€” reject unknown identifiers!)
                   let builtinHeads :=
@@ -728,6 +787,8 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
           .error { file := s.file, line := s.peek.line
                  , message := s!"`{n}` creates a new container, so a proof can only mention it with all its arguments" }
         let head := instantiateHeadTypes thy head args
+        if let .const name _ := head then
+          if let some t := numberCall? name args then return (t, s2)
         match head, args with
         | .const name (.tvar "_builtin"), [] =>
           .error { file := s.file, line := s.peek.line, message := s!"built-in HOL operator `{name}` requires arguments" }
@@ -735,7 +796,9 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
         | .const "inI64" (.tvar "_builtin"), [a] => return (HolTerm.inI64 a, s2)
         | .const "inByte" (.tvar "_builtin"), [a] => return (HolTerm.inByte a, s2)
         | .const "Byte.toInt" (.tvar "_builtin"), [a] => return (HolTerm.byteToInt a, s2)
-        | .const "isFinite" (.tvar "_builtin"), [a] | .const "Float.isFinite" (.tvar "_builtin"), [a] => return (HolTerm.isFinite a, s2)
+        | .const "isFinite" (.tvar "_builtin"), [a] =>
+          return (if holTermTy? 1024 a == some holFloat32 then HolTerm.isFinite32 a else HolTerm.isFinite a, s2)
+        | .const "Float.isFinite" (.tvar "_builtin"), [a] => return (HolTerm.isFinite a, s2)
         | .const "Float.le" (.tvar "_builtin"), [a, b] => return (HolTerm.floatLe a b, s2)
         | .const "Float.lt" (.tvar "_builtin"), [a, b] => return (HolTerm.floatLt a b, s2)
         | .const "Float.gt" (.tvar "_builtin"), [a, b] => return (HolTerm.floatLt b a, s2)
@@ -849,13 +912,23 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
         | _, _ => return (HolTerm.mkAppChain head args, s2)
 
       let parseUnary (s : IPState) : Except VerifyError (HolTerm Ã— IPState) :=
-        if s.peek.kind == .minus then do
-          let (a, s1) <- parseApp s.advance
-          match a with
-          | .intLit n => return (.intLit (-n), s1)
-          | .floatLit raw fv => return (.floatLit s!"-{raw}" (-fv), s1)
-          | _ => return (.neg a, s1)
+        if s.peek.kind == .minus then
+          if let .fixedLit n ty := s.advance.peek.kind then do
+            return (<- fixedLiteral s.file s.peek.line (-n) ty, s.advance.advance)
+          else do
+            let (a, s1) <- parseApp s.advance
+            match a with
+            | .intLit n => return (.intLit (-n), s1)
+            | .floatLit raw fv => return (.floatLit s!"-{raw}" (-fv), s1)
+            | .app (.const "Float32.lit" _) (.floatLit _ fv) => return (.float32Lit (toString (-fv)) (-fv), s1)
+            | _ => return (((holTermTy? 1024 a).bind (holNumNeg? Â· a)).getD (.neg a), s1)
         else parseApp s
+
+      -- Operators mean what they mean in a program, at the type of their left side.
+      let numBin (op : HolNumOp) (a b : HolTerm) : HolTerm :=
+        ((holTermTy? 1024 a).bind (holNumBin? op Â· a b)).getD (op.onInt a b)
+      let numLess (orEq : Bool) (a b : HolTerm) : HolTerm :=
+        ((holTermTy? 1024 a).bind (holNumLess? orEq Â· a b)).getD (if orEq then .le a b else .lt a b)
 
       let parseMul (s : IPState) : Except VerifyError (HolTerm Ã— IPState) := do
         let (lhs, s1) <- parseUnary s
@@ -865,9 +938,9 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
           | 0 => .ok (acc, cs)
           | mf' + 1 =>
             match cs.peek.kind with
-            | .star => do let (r, s2) <- parseUnary cs.advance; loopMul mf' (.mul acc r) s2
-            | .slash => do let (r, s2) <- parseUnary cs.advance; loopMul mf' (.ediv acc r) s2
-            | .percent => do let (r, s2) <- parseUnary cs.advance; loopMul mf' (.emod acc r) s2
+            | .star => do let (r, s2) <- parseUnary cs.advance; loopMul mf' (numBin .mul acc r) s2
+            | .slash => do let (r, s2) <- parseUnary cs.advance; loopMul mf' (numBin .div acc r) s2
+            | .percent => do let (r, s2) <- parseUnary cs.advance; loopMul mf' (numBin .mod acc r) s2
             | _ => .ok (acc, cs)
         loopMul 32 lhs s1
 
@@ -879,8 +952,8 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
           | 0 => .ok (acc, cs)
           | af' + 1 =>
             match cs.peek.kind with
-            | .plus => do let (r, s2) <- parseMul cs.advance; loopAdd af' (.add acc r) s2
-            | .minus => do let (r, s2) <- parseMul cs.advance; loopAdd af' (.sub acc r) s2
+            | .plus => do let (r, s2) <- parseMul cs.advance; loopAdd af' (numBin .add acc r) s2
+            | .minus => do let (r, s2) <- parseMul cs.advance; loopAdd af' (numBin .sub acc r) s2
             | _ => .ok (acc, cs)
         loopAdd 32 lhs s1
 
@@ -889,10 +962,10 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
         match s1.peek.kind with
         | .eq => do let (r, s2) <- parseAdd s1.advance; return (.eq lhs r, s2)
         | .neq => do let (r, s2) <- parseAdd s1.advance; return (.neq lhs r, s2)
-        | .lt => do let (r, s2) <- parseAdd s1.advance; return (.lt lhs r, s2)
-        | .le => do let (r, s2) <- parseAdd s1.advance; return (.le lhs r, s2)
-        | .gt => do let (r, s2) <- parseAdd s1.advance; return (.gt lhs r, s2)
-        | .ge => do let (r, s2) <- parseAdd s1.advance; return (.ge lhs r, s2)
+        | .lt => do let (r, s2) <- parseAdd s1.advance; return (numLess false lhs r, s2)
+        | .le => do let (r, s2) <- parseAdd s1.advance; return (numLess true lhs r, s2)
+        | .gt => do let (r, s2) <- parseAdd s1.advance; return (numLess false r lhs, s2)
+        | .ge => do let (r, s2) <- parseAdd s1.advance; return (numLess true r lhs, s2)
         | _ => return (lhs, s1)
 
       let rec parseNot (nf : Nat) (s : IPState) : Except VerifyError (HolTerm Ã— IPState) :=
@@ -1265,6 +1338,13 @@ private def partitionPremises (file : String) (line : Nat) (thy : HolTheory)
           else
             .ok (defs ++ [n], thms)) ([], [])
 
+/-- `forall v. goal` and the type of `v`, if `v` is a variable already in scope, such as a field that an
+    earlier `case` introduced. This lets `induction v` split it. -/
+def generalizeOver? (v : String) (goal : HolTerm) : Option (HolTy Ã— HolTerm) :=
+  match (freeVarTypesChecked 1024 goal).toOption.bind (Â·.find? (fun (name, _) => name == v)) with
+  | some (_, ty@(.adt _ _)) => some (ty, .forall v ty goal)
+  | _ => none
+
 def runTactic (file : String) (line : Nat) (thy : HolTheory)
     (namedHyps : List (String Ã— HolTerm)) (provedThms : List (String Ã— Thm))
     (tac : IsarTactic) (goal : HolTerm) : Except VerifyError Thm :=
@@ -1461,6 +1541,9 @@ mutual
         | .induction vName branches ln =>
           if !rest.isEmpty then
             .error { file := file, line := ln, message := "unreachable steps after terminal `induction`" }
+          else if let some (vTy, general) := generalizeOver? vName goal then do
+            let thAll <- checkIsarSteps fuel' file blockLine thy namedHyps provedThms [step] general
+            liftK ln (Thm.forallElim (.var vName vTy) thAll)
           else
             match goal with
             | .forall origV (.adt adtName adtArgs) body => do
@@ -2240,7 +2323,7 @@ mutual
             ++ collectStepHammerTargets fuel' file s!"{baseName}.Right" "subgoal" thy (namedHyps ++ [(rName, q)]) provedThms rSteps goal
           | _ => []
         | .induction vName branches _ =>
-          match goal with
+          match ((generalizeOver? vName goal).map Prod.snd).getD goal with
           | .forall origV (.adt adtName adtArgs) body =>
             let adtTy := HolTy.adt adtName adtArgs
             let body' :=

@@ -143,6 +143,34 @@ p v =
 "#)
   ]
 
+/-- `(name, module)`: a function that creates containers comes back out of a call, directly or in a record.
+    `p` is false when compiled, and the module cannot be verified at all. -/
+def returnedMakers : List (String × String) :=
+  [ ("returned", "core module V exposing (mk, same, p)\n\nimport Std.Arena exposing (ArenaId)\n" ++ mkArena ++ r#"
+same : (Int -> ArenaId Int) -> (Int -> ArenaId Int)
+same f = f
+
+p : Int -> Bool
+p v =
+  let g = same mk
+      a = g v
+      b = g v
+  in a == b
+"#)
+  , ("returned in a record", "core module V exposing (mk, H(..), hold, p)\n\nimport Std.Arena exposing (ArenaId)\n" ++ mkArena ++ r#"
+record H = { run : Int -> ArenaId Int }
+
+hold : (Int -> ArenaId Int) -> H
+hold f = H { run = f }
+
+p : Int -> Bool
+p v =
+  let h = hold mk
+      a = h.run v
+      b = h.run v
+  in a == b
+"#) ]
+
 /-- One container used twice is still one container, and code that creates containers inside functions
     it passes along still verifies. -/
 def soundIdentityClaims : String :=

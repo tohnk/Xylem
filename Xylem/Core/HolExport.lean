@@ -1196,7 +1196,8 @@ keeps one identity.
 
 A maker used as a function value (or a lambda containing one) has no HOL counterpart: applying it twice
 to the same argument is one HOL term but two containers. Passed straight to a call, it makes the result
-of that call an unknown value; anywhere else, the export refuses it. -/
+of that call an unknown value; anywhere else, the export refuses it. If that result could itself hold a
+function, one unknown value is not enough either, so the export refuses that too. -/
 
 def identityTy : HolTy := .adt "$Identity" []
 
@@ -1302,12 +1303,42 @@ def TExpr.makerValue? (makers : List String) : TExpr -> Option (Span × InferTy)
   | .lambda _ body ty sp => if (body.makerSites makers 512).isEmpty then none else some (sp, ty)
   | _ => none
 
+/-- Can a value of type `t` hold a function, directly or inside a record, constructor, or container?
+    `visited` lists types being expanded. Unknown types count as holding one. -/
+def TModule.mayHoldFunction (tm : TModule) (fuel : Nat) (visited : List String) (t : InferTy) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+    let go := tm.mayHoldFunction fuel' visited
+    match applySubst tm.subst t with
+    | .fn _ _ _ => true
+    -- Inside a type definition, a variable stands for an argument, which is checked where it is given.
+    | .tVar _ => visited.isEmpty
+    | .array e | .slice _ e | .box e | .arena e | .slotMap e | .compactSlotMap e | .gcArena e | .borrow _ e
+    | .sender e | .receiver e | .reply e | .awaiter e => go e
+    | .secondaryMap k v | .compactSecondaryMap k v | .reqSender k v | .reqReceiver k v => go k || go v
+    | .tuple es => es.any go
+    | .con name _ args =>
+      args.any go ||
+        (!visited.contains name &&
+          let fields? : Option (List InferTy) :=
+            match tm.adts.find? (fun a => a.name == name) with
+            | some a => some (a.ctors.flatMap (·.fieldTys))
+            | none => (tm.records.find? (fun r => r.name == name)).map (fun r => r.fields.map Prod.snd)
+          match fields? with
+          | some tys => tys.any (tm.mayHoldFunction fuel' (name :: visited))
+          | none => true)
+    | _ => false
+
 /-- The result of a call that was handed a container-creating function at `sp`: nothing is known of it. -/
 def unknownResult (sp : Span) (ty : HolTy) : HolTerm :=
   .app (.const s!"$unknown{sp.startPos.line}_{sp.startPos.col}" (.arrow identityTy ty)) (.var identityParam identityTy)
 
 def makerValueMessage : String :=
   "a function that creates a new container can only be verified when it is passed straight to a call, because each use of it makes a different container"
+
+def makerResultMessage : String :=
+  "the result of this call can hold a function, and the call is given one that creates a new container, so using the result could create a different container each time; `xylem verify` cannot follow that (create the container first and pass it in)"
 
 def strictMakerValueMessage : String :=
   "`no_traps_in_core` cannot cover library or `core` code that is given a function creating a new container, because each use of it makes a different container (create the containers first, or write the loop out)"
@@ -1604,6 +1635,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
     | .call callee args retTy _ => do
       let hCallTy <- inferTyToHol 64 tm.subst retTy
       if let some (sp, _) := args.findSome? (·.makerValue? tm.containerMakers) then
+        if tm.mayHoldFunction 64 [] retTy then .error s!"HOL export: {makerResultMessage}"
         return unknownResult sp hCallTy
       let argHs <- args.mapM (texprToHol fuel' tm env used)
       match callee with

@@ -11176,6 +11176,12 @@ def testContainerIdentitySuite (tc : Toolchain) : IO Unit := do
       | .ok _ => throw <| IO.userError s!"FAIL [container_identity {name}]: verified a false statement with `{tactic}`"
       | .error e =>
         expect s!"container_identity {name} fails in the prover, got: {e}" (containsSubstr e "failed to discharge goal" || containsSubstr e "grind")
+  for (what, src) in Xylem.Tests.returnedMakers do
+    runNativeCase tc s!"container_identity_{what.replace " " "_"}"
+      [("V.xy", src), ("Main.xy", "shell module Main exposing (main)\n\nimport V\n\nmain : Console -> Console\nmain c = Console.print c &(String.fromBool (V.p 5))\n")] [] "False\n"
+    match verifyProjectModules (<- withStdSources [("V.xy", src)]) [] false ["V.xy"] with
+    | .ok _ => throw <| IO.userError s!"FAIL [container_identity {what}]: verified"
+    | .error e => expect s!"container_identity {what}, got: {e}" (containsSubstr e "can hold a function")
   -- A maker named without its arguments would freeze one identity.
   match claims.find? (fun (n, _) => n == "passed_function") with
   | none => throw <| IO.userError "FAIL [container_identity]: missing case `passed_function`"

@@ -12,6 +12,7 @@ import Xylem.Core.ModuleGraph
 import Xylem.Core.Maranget
 import Xylem.Core.TypeCheck
 import Xylem.Core.Prelude
+import Xylem.Core.RecordUpdate
 import Xylem.Core.Ownership
 import Xylem.Core.Totality
 import Xylem.Core.HolKernel

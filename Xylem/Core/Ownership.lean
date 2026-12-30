@@ -1,4 +1,5 @@
 import Xylem.Core.TypeCheck
+import Xylem.Core.RecordUpdate
 
 namespace Xylem.Core
 
@@ -115,7 +116,8 @@ def markMoved (name : String) (sp : Span) (intoLambda : Bool) : OwnEnv -> OwnEnv
 
 /-- How to let `lambda` use the variable `name` without owning it. -/
 def lendToLambdaHint (name lambda : String) : String :=
-  s!"bind `let {name}Ref = &{name}` before {lambda} and use `{name}Ref` inside it, or bind a `copy {name}` if the lambda is returned or stored"
+  let ref := ((name.splitOn ".").getLast?.getD name) ++ "Ref"
+  s!"bind `let {ref} = &{name}` before {lambda} and use `{ref}` inside it, or bind a `copy {name}` if the lambda is returned or stored"
 
 /-- Where `slot` was moved, and how to avoid it. A lambda takes ownership without a visible move, so
     that case is spelled out. -/
@@ -1912,7 +1914,9 @@ private def walkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Lis
             addSubFlow 256 ctx sp feRTy (<- instFieldRTy 256 ctx sp rinfo.lifetimeParams ltMap tvMap extraCaps rawFty)
         return (env1, resRTy)
       | _, _ => throw { file := ctx.file, span := sp, message := s!"internal region-flow record literal shape mismatch on `{rname}`" }
-    | .recordUpdate base rname _ updates ty _ =>
+    | .recordUpdate base rname rargs updates ty _ =>
+      if let some split := splitRecordUpdate? ctx.tenv ctx.subst base rname rargs updates ty sp then
+        return (<- walkExpr fuel' ctx env liveAfter held split)
       -- Update values are evaluated BEFORE `base` moves (so `{ s | x = s.x + 1 }` works!).
       let (env1, rtys) <- walkOperands (walkExpr fuel' ctx) ctx sp env liveAfter held (updates.map Prod.snd ++ [base])
       match rtys.getLast? with

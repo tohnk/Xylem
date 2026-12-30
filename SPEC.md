@@ -111,6 +111,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - **Record field updates (Elm-style, including nested paths):**
   - `{ user | name = "Ada" }`
   - `{ state | player.score = state.player.score + 1 }`
+  - `{ user | name = String.append user.name "!" }` *(a new value may use up the old field, so no `copy` is needed)*
   - Semantically produces a new immutable value; compiled to in-place mutation when the base record is uniquely owned (affine).
 - **Borrows (`&`) & explicit `copy`:**
   - Read-only borrows are created with tight prefix `&` (`&x`, `&user.name`, `&(expr)`), binding tighter than function application so `String.length &s` parses cleanly without extra parentheses.
@@ -174,6 +175,7 @@ design decisions are locked; ready for Milestone 0 scaffolding and implementatio
 - Every ordinary `data` value has a single owner.
 - Passing a non-`Copy` value across `->` or binding it to another variable **moves** ownership. Using a moved value is a compile-time error.
 - A lambda takes ownership of every non-`Copy` outer variable it uses, even through `&s`, because it may outlive the scope it was written in. To only lend `s`, bind `sRef = &s` before the lambda and use `sRef` inside it; a lambda that is returned or stored needs its own `copy s`. The compiler's errors name the lambda that took the value and suggest both.
+- Reading a non-`Copy` field by value (`e.name`) moves the whole record, except in the new values of an update of that record: there each field is moved on its own. `{ e | name = f e.name }` and `{ w | hero.name = w.foe.name, foe.name = w.hero.name }` need no copies, linear fields beside the updated one are carried over, and a field that is taken but not replaced is an error. If the new values need the record as a whole (`show &e`), they must do so before the first field is taken.
 - Live owned affine values are dropped deterministically in reverse lexical order at scope exit (or at last use / branch death).
 - Because affine values are guaranteed uniquely owned, the compiler lowers record updates and owned collection operations (`Array.set`, `Array.swap`, etc.) to **in-place mutation** with zero runtime uniqueness checks and zero reference counting.
 

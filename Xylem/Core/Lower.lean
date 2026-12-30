@@ -1,4 +1,5 @@
 import Xylem.Core.TypeCheck
+import Xylem.Core.RecordUpdate
 import Xylem.Core.CoreIr
 
 namespace Xylem.Core
@@ -3269,7 +3270,9 @@ mutual
           -- borrow the entire target place chain without moving or freeing intermediate records!
           let ((atTarget, wrap), st2) <- lowerPlaceBorrowed 64 target st1
           return (wrap (.recordProj atTarget monoName fieldIdx fTy), st2)
-      | .recordUpdate base _ _ updates ty sp =>
+      | .recordUpdate base recName recArgs updates ty sp =>
+        if let some split := splitRecordUpdate? { adts := pctx.adts, records := pctx.records } fnSubst base recName recArgs updates ty sp then
+          return (<- lowerExpr fuel' pctx fnSubst tyMap env split st)
         let (recTy, st0) <- resolveConcreteTy 64 pctx fnSubst tyMap sp ty st
         -- Evaluate ALL update RHS values BEFORE moving/mutating `base` (matches `Ownership.lean`!).
         let mut curSt := st0

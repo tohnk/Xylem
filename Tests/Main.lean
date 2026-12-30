@@ -11,6 +11,7 @@ import Xylem.Pure.TptpExport
 import Xylem.Shell.Toolchain
 import Xylem.Shell.Hammer
 import Tests.Ownership
+import Tests.RecordUpdate
 import Tests.SlotMap
 import Tests.Arena
 import Tests.Identity
@@ -11150,6 +11151,23 @@ def testOwnershipSuite (tc : Toolchain) : IO Unit := do
     | .error e => throw <| IO.userError s!"FAIL [lambda ownership: {what}, with the suggested fix]: {e.message}"
   runNativeCase tc "ownership_generic_copies" [("Run1.xy", Xylem.Tests.ownershipNative)] [] "ada!|a|fallback|10|deep\nada!\n"
 
+/-- `{ e | name = f e.name }` moves the old field into the new value. -/
+def testRecordUpdateSuite (tc : Toolchain) : IO Unit := do
+  runDifferentialCase tc "field_updates" Xylem.Tests.fieldUpdates (.ok (.string Xylem.Tests.fieldUpdatesExpected))
+  for (name, src, expected) in Xylem.Tests.fieldUpdateMore do
+    runDifferentialCase tc s!"field_updates_{name}" src (.ok (.string expected))
+  runNativeCase tc "field_updates_linear_sibling" [("Fields.xy", Xylem.Tests.fieldUpdateLinear)] [] "lxx\n"
+  for (what, needle, update) in Xylem.Tests.fieldUpdateRejected do
+    assertRejectModules s!"field update: {what}" [("Fields.xy", Xylem.Tests.fieldUpdateRejectedProgram update)] needle
+  let verify (newName : String) := verifyModulesWithProof [("Fields.xy", Xylem.Tests.fieldUpdateProved)] "Fields.hol"
+    (Xylem.Tests.fieldUpdateProof newName) false
+  match verify "e.title" with
+  | .ok rep => expect "field update: theorem proved" (rep.theoremsProved.length == 1)
+  | .error e => throw <| IO.userError s!"FAIL [field update theorem]: {e}"
+  match verify "e.name" with
+  | .ok _ => throw <| IO.userError "FAIL [field update theorem]: verified a false statement"
+  | .error _ => pure ()
+
 /-- Looping over a `SlotMap` or `CompactSlotMap` without consuming it. -/
 def testSlotMapLoopsSuite (tc : Toolchain) : IO Unit := do
   for (label, rename) in
@@ -11364,6 +11382,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("imports", testImportsAndStdAdditionsSuite)
   , ("tuplecase", testTupleCaseVerificationSuite)
   , ("ownership", testOwnershipSuite)
+  , ("updates", testRecordUpdateSuite)
   , ("slotmap", testSlotMapLoopsSuite)
   , ("arena", testArenaLoopsSuite)
   , ("identity", testContainerIdentitySuite)

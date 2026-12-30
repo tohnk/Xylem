@@ -585,7 +585,7 @@ private def isIgnoredName (name : String) : Bool :=
   name.startsWith "_"
 
 /-- Single-pass simultaneous substitution of type variables (never chains into fresh replacements). -/
-private def substVars (mapping : List (Nat × InferTy)) (t : InferTy) : InferTy :=
+def substVars (mapping : List (Nat × InferTy)) (t : InferTy) : InferTy :=
   let rec go (fuel : Nat) (ty : InferTy) : InferTy :=
     match fuel with
     | 0 => ty
@@ -2431,16 +2431,16 @@ private def isTPlaceExprLocal : TExpr -> Bool
   | .fieldAccess t _ _ _ _ _ _ _ => isTPlaceExprLocal t
   | _ => false
 
-private def collectTPatNamesLocal (fuel : Nat) (p : TPat) : List String :=
+def collectTPatNames (fuel : Nat) (p : TPat) : List String :=
   match fuel with
   | 0 => []
   | fuel' + 1 =>
     match p with
     | .wild _ _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => []
     | .var name _ _ => [name]
-    | .tuple elems _ _ => elems.foldl (fun acc e => acc ++ collectTPatNamesLocal fuel' e) []
-    | .ctor _ _ _ args _ _ => args.foldl (fun acc a => acc ++ collectTPatNamesLocal fuel' a) []
-    | .record _ _ fields _ _ _ => fields.foldl (fun acc (_, _, fp) => acc ++ collectTPatNamesLocal fuel' fp) []
+    | .tuple elems _ _ => elems.foldl (fun acc e => acc ++ collectTPatNames fuel' e) []
+    | .ctor _ _ _ args _ _ => args.foldl (fun acc a => acc ++ collectTPatNames fuel' a) []
+    | .record _ _ fields _ _ _ => fields.foldl (fun acc (_, _, fp) => acc ++ collectTPatNames fuel' fp) []
 
 private def collectTExprFreeVarsLocal (fuel : Nat) (bound : List String) (e : TExpr) : List String :=
   match fuel with
@@ -2466,17 +2466,17 @@ private def collectTExprFreeVarsLocal (fuel : Nat) (bound : List String) (e : TE
       let cvs := collectTExprFreeVarsLocal fuel' bound callee
       args.foldl (fun acc a => acc ++ collectTExprFreeVarsLocal fuel' bound a) cvs
     | .lambda params body _ _ =>
-      let pns := params.foldl (fun acc (p, _) => acc ++ collectTPatNamesLocal 64 p) []
+      let pns := params.foldl (fun acc (p, _) => acc ++ collectTPatNames 64 p) []
       collectTExprFreeVarsLocal fuel' (pns ++ bound) body
     | .letIn binds body _ _ =>
       let (curB, acc) := binds.foldl (fun (b, vs) lb =>
         let rvs := collectTExprFreeVarsLocal fuel' b lb.rhs
-        (collectTPatNamesLocal 64 lb.pat ++ b, vs ++ rvs)) (bound, [])
+        (collectTPatNames 64 lb.pat ++ b, vs ++ rvs)) (bound, [])
       acc ++ collectTExprFreeVarsLocal fuel' curB body
     | .caseOf scrut _ _ arms _ _ =>
       let svs := collectTExprFreeVarsLocal fuel' bound scrut
       arms.foldl (fun acc arm =>
-        let ab := collectTPatNamesLocal 64 arm.pat ++ bound
+        let ab := collectTPatNames 64 arm.pat ++ bound
         let gvs := arm.guards.foldl (fun ga g =>
           let cvs := match g.cond with | some c => collectTExprFreeVarsLocal fuel' ab c | none => []
           ga ++ cvs ++ collectTExprFreeVarsLocal fuel' ab g.body) []
@@ -2532,19 +2532,19 @@ private def collectTExprMovedVars (fuel : Nat) (tenv : TypeEnv) (linVars : List 
       args.foldl (fun acc a => acc ++ collectTExprMovedVars fuel' tenv linVars s a) calMoved
     | .lambda params body _ _ =>
       -- Closures move every captured outer non-Copy variable (`Ownership.lean`).
-      let bound := params.foldl (fun acc (p, _) => acc ++ collectTPatNamesLocal 64 p) []
+      let bound := params.foldl (fun acc (p, _) => acc ++ collectTPatNames 64 p) []
       collectTExprFreeVarsLocal 256 bound body
     | .letIn bs b _ _ =>
       let (vs, bound) := bs.foldl (fun (accV, accB) lb =>
         let rvs := (collectTExprMovedVars fuel' tenv linVars s lb.rhs).filter (fun v => !accB.contains v)
-        (accV ++ rvs, accB ++ collectTPatNamesLocal 64 lb.pat)) ([], [])
+        (accV ++ rvs, accB ++ collectTPatNames 64 lb.pat)) ([], [])
       vs ++ (collectTExprMovedVars fuel' tenv linVars s b).filter (fun v => !bound.contains v)
     | .caseOf scrut _ viaBorrow arms _ _ =>
       let sMoved :=
         if viaBorrow && isTPlaceExprLocal scrut then []
         else collectTExprMovedVars fuel' tenv linVars s scrut
       sMoved ++ arms.foldl (fun acc arm =>
-        let bound := collectTPatNamesLocal 64 arm.pat
+        let bound := collectTPatNames 64 arm.pat
         let bvs := match arm.body with
           | some eb => collectTExprMovedVars fuel' tenv linVars s eb
           | none => arm.guards.foldl (fun ga (g : TGuardBranch) =>
@@ -4122,7 +4122,7 @@ private def checkLinExpr (fuel : Nat) (tenv : TypeEnv) (linVars : List Nat) (s :
       let env0 <- if isTPlaceExprLocal callee then some env else checkLinExpr fuel' tenv linVars s scopeId env callee
       args.foldlM (fun cur a => checkLinExpr fuel' tenv linVars s scopeId cur a) env0
     | .lambda params body _ _ => do
-      let pns := params.foldl (fun acc (p, _) => acc ++ collectTPatNamesLocal 64 p) []
+      let pns := params.foldl (fun acc (p, _) => acc ++ collectTPatNames 64 p) []
       let freeOuter := collectTExprFreeVarsLocal 1024 pns body
       for vname in freeOuter do
         match lookupLinSlot vname env with

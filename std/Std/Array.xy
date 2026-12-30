@@ -11,6 +11,7 @@ core module Std.Array exposing
   , foldIndexed
   , filter
   , flatMap
+  , extend
   , contains
   , any
   , all
@@ -260,6 +261,10 @@ flatMapLoop src f i rem acc decreases rem =
 
 flatMap : &Array a -> (&a -> Array b) -> Array b
 flatMap src f = flatMapLoop src f 0 (Array.length src) []
+
+-- Append a clone of every element of `ys`; `Array.append` moves an owned array in instead.
+extend : Array a -> &Array a -> Array a
+extend xs ys = Array.appendSlice xs (Array.asSlice ys)
 
 dropTailLoop : Array a -> Int -> Array a
 dropTailLoop xs rem decreases rem =

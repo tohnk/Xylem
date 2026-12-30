@@ -408,7 +408,7 @@ inductive BuiltinOp where
   | stringLength | stringAppend | stringAppendSlice | stringPushChar | stringFromInt | stringFromFloat | stringFromBool | floatParse | stringCompare | stringByteAt | stringFromUtf8 | stringFromUtf8Lossy
   | stringAsSlice | stringSlice | stringTrySlice | stringAsBytes | stringToBytes
   | strSliceLen | strSliceByteAt | strSliceCharAt | strSliceSub | strSliceTrySub | strSliceToString | strSliceCompare | strSliceAsBytes | strSliceToBytes
-  | arrayLength | arrayGet | arraySet | arrayPush | arrayPop | arrayReplace | arraySwap | arrayAppend | arrayExtend | arrayAppendSlice | arrayReplicate
+  | arrayLength | arrayGet | arraySet | arrayPush | arrayPop | arrayReplace | arraySwap | arrayAppend | arrayAppendSlice | arrayReplicate
   | arrayAsSlice | arraySlice | arrayTrySlice
   | sliceLen | sliceGet | sliceTryGet | sliceSub | sliceTrySub | sliceToArray
   | boxNew | boxUnbox | boxGet
@@ -1065,8 +1065,6 @@ def lookupBuiltin? (modName member : String) : Option (BuiltinOp × Scheme) :=
     some (.arraySwap, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .int, .int] (.array (.tVar 0)) })
   | "Array", "append" =>
     some (.arrayAppend, { quantVars := [0], linearVars := [0], eqVars := [], ty := .fn [.array (.tVar 0), .array (.tVar 0)] (.array (.tVar 0)) })
-  | "Array", "extend" =>
-    some (.arrayExtend, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.array (.tVar 0), .borrow "_elid0" (.array (.tVar 0))] (.array (.tVar 0)) })
   | "Array", "appendSlice" =>
     some (.arrayAppendSlice, { quantVars := [0], linearVars := [], eqVars := [], ty := .fn [.array (.tVar 0), .slice "_elid0" (.tVar 0)] (.array (.tVar 0)) })
   | "Array", "replicate" =>

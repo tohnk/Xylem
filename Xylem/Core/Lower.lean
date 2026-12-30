@@ -1931,15 +1931,6 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
   | .arrayAppend =>
     match args with | [a, b] => return (.binary .arrayAppend a b retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Array.append" }
-  | .arrayExtend =>
-    let elemTy := match retTy with | .array e => e | _ => .int
-    match args with
-    | [a, b] =>
-      let slTmp := s!"_extsl_{curSt.nextTemp}"
-      let s' := { curSt with nextTemp := curSt.nextTemp + 1 }
-      return (.letVal slTmp (.slice elemTy) (.unary .arrayAsSlice b (.slice elemTy))
-                (.binary .arrayAppendSlice a (.var slTmp (.slice elemTy)) retTy), s')
-    | _ => throw { span := sp, message := "arity mismatch for Array.extend" }
   | .arrayAppendSlice =>
     match args with | [a, b] => return (.binary .arrayAppendSlice a b retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Array.appendSlice" }

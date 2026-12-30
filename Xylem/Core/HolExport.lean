@@ -71,7 +71,7 @@ def BuiltinOp.canTrap : BuiltinOp -> Bool
   | .stringLength | .stringAppend | .stringAppendSlice | .stringPushChar | .stringFromInt | .stringFromFloat | .stringFromBool | .floatParse | .stringCompare | .stringFromUtf8 | .stringFromUtf8Lossy
   | .stringAsSlice | .stringTrySlice | .stringAsBytes | .stringToBytes
   | .strSliceLen | .strSliceCharAt | .strSliceTrySub | .strSliceToString | .strSliceCompare | .strSliceAsBytes | .strSliceToBytes
-  | .arrayLength | .arrayPush | .arrayPop | .arrayAppend | .arrayExtend | .arrayAppendSlice | .arrayAsSlice | .arrayTrySlice
+  | .arrayLength | .arrayPush | .arrayPop | .arrayAppend | .arrayAppendSlice | .arrayAsSlice | .arrayTrySlice
   | .sliceLen | .sliceTryGet | .sliceTrySub | .sliceToArray
   | .boxNew | .boxUnbox | .boxGet
   | .arenaNew | .arenaAlloc | .arenaTryGet | .arenaLen | .arenaIdIndex | .arenaIdCompare
@@ -141,7 +141,7 @@ def BuiltinOp.arity : BuiltinOp -> Nat
   | .intQuot | .intRem | .intCompare | .boolCompare | .unitCompare
   | .stringAppend | .stringAppendSlice | .stringPushChar | .stringCompare | .stringByteAt
   | .strSliceByteAt | .strSliceCharAt | .strSliceCompare
-  | .arrayGet | .arrayPush | .arrayAppend | .arrayExtend | .arrayAppendSlice | .arrayReplicate
+  | .arrayGet | .arrayPush | .arrayAppend | .arrayAppendSlice | .arrayReplicate
   | .sliceGet | .sliceTryGet
   | .arenaAlloc | .arenaGet | .arenaTryGet | .arenaIdCompare
   | .slotMapInsert | .slotMapGet | .slotMapRemove | .slotIdCompare
@@ -285,7 +285,6 @@ def BuiltinOp.holName : BuiltinOp -> String
   | .arrayReplace => "Array.replace"
   | .arraySwap => "Array.swap"
   | .arrayAppend => "Array.append"
-  | .arrayExtend => "Array.extend"
   | .arrayAppendSlice => "Array.appendSlice"
   | .arrayReplicate => "Array.replicate"
   | .arrayAsSlice => "Array.asSlice"

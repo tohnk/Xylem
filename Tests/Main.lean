@@ -10,6 +10,7 @@ import Xylem.Pure.SmtExport
 import Xylem.Pure.TptpExport
 import Xylem.Shell.Toolchain
 import Xylem.Shell.Hammer
+import Tests.Ownership
 
 open Xylem.Core
 open Xylem.Pure
@@ -154,7 +155,7 @@ private def testUnitCore : IO Unit := do
      | .error msg => containsSubstr msg "not strictly positive"
      | .ok _ => false)
 
-  -- REG1-6 / REG2A-4: instFieldTyChecked fails closed on depth-65 nested field type in Ownership
+  -- REG1-6 / REG2A-4: instFieldTyChecked ownership fails closed on types nested beyond its depth limit (256)
   let rec nestInferTuple (n : Nat) (t : InferTy) : InferTy :=
     match n with | 0 => t | k + 1 => .tuple [nestInferTuple k t]
   let dummySpan : Span := Span.point { offset := 0, line := 1, col := 1 }
@@ -164,20 +165,20 @@ private def testUnitCore : IO Unit := do
     , records :=
         [{ name := "DeepRec", displayName := "DeepRec", isLinear := false
          , lifetimeParams := [], typeParams := [0]
-         , fields := [("f", nestInferTuple 65 (.tVar 0))]
+         , fields := [("f", nestInferTuple 300 (.tVar 0))]
          , hasEq := false, hasOrd := false }]
     , functions :=
         [{ name := "getF", displayName := "getF", isPartial := false
          , quantVars := [], linearVars := [], eqVars := []
          , params := [(.var "r" (.con "DeepRec" [] [.int]) dummySpan, .con "DeepRec" [] [.int])]
-         , retTy := nestInferTuple 65 .int
+         , retTy := nestInferTuple 300 .int
          , body := .fieldAccess (.localVar "r" (.con "DeepRec" [] [.int]) dummySpan)
-             false "DeepRec" [.int] "f" 0 (nestInferTuple 65 .int) dummySpan
+             false "DeepRec" [.int] "f" 0 (nestInferTuple 300 .int) dummySpan
          , span := dummySpan }]
     , foreigns := [], subst := [] }
-  expect "REG1-6 checkModuleOwnership fails closed on depth-65 field type instantiation"
+  expect "REG1-6 checkModuleOwnership fails closed on depth-300 field type instantiation"
     (match checkModuleOwnership deepOwnMod with
-     | .error err => containsSubstr err.message "type instantiation recursion depth exceeded"
+     | .error err => containsSubstr err.message "exceeded maximum type depth"
      | .ok _ => false)
 
   -- REG2-4 / REG2B-6: emitLlvmModule fails closed on unused foreign, deep unboxed record field,
@@ -282,8 +283,8 @@ private def testUnitCore : IO Unit := do
   expect "G3-1 classifyOwnership fails closed to .linear on unknown nominal type"
     (classifyOwnership { adts := [], records := [] } [] [] (.con "MissingLinear" [] []) == .linear)
 
-  -- 2. `tyCanCarryBorrowChecked` must fail closed to `.ok true` on unknown nominal types so
-  --    `checkExpr` never drops local borrow origins attached to an unregistered nominal wrapper.
+  -- 2. The ownership checker must refuse unknown nominal types: it cannot know which borrows they hold,
+  --    whether the value is built locally or arrives as a parameter.
   let unkBorrowTy : InferTy := .con "MissingBorrowWrapper" [] []
   let unkBorrowFn : TFn :=
     { name := "leak_unknown", displayName := "leak_unknown", isPartial := false
@@ -302,10 +303,15 @@ private def testUnitCore : IO Unit := do
   let unkBorrowMod : TModule :=
     { name := "Test", file := "Test.xy", layer := .core, exports := []
     , adts := [], records := [], functions := [unkBorrowFn], foreigns := [], subst := [] }
-  expect "G3-2 tyCanCarryBorrowChecked fails closed on unknown nominal type (catches escaping local borrow)"
-    (match checkModuleOwnership unkBorrowMod with
-     | .error err => containsSubstr err.message "cannot return borrow referencing local value"
-     | .ok () => false)
+  let unkParamFn : TFn :=
+    { unkBorrowFn with
+      name := "pass_unknown", displayName := "pass_unknown"
+      params := [(.var "w" unkBorrowTy dummySpan, unkBorrowTy)], body := .localVar "w" unkBorrowTy dummySpan }
+  for (label, fn) in [("built locally", unkBorrowFn), ("passed as a parameter", unkParamFn)] do
+    expect s!"G3-2 checkModuleOwnership fails closed on an unknown nominal type {label}"
+      (match checkModuleOwnership { unkBorrowMod with functions := [fn] } with
+       | .error err => containsSubstr err.message "unknown nominal type `MissingBorrowWrapper`"
+       | .ok () => false)
 
 /-- Add the `Std.*` source files a program imports, explicitly or through the prelude, but does not list. -/
 private partial def withStdSources (files : List (String × String)) : IO (List (String × String)) := do
@@ -1279,7 +1285,7 @@ private def testRejections : IO Unit := do
 
   assertReject "m5_own_return_borrow_capturing_closure"
     "core module M exposing (main)\n\nmakeBad : &'a String -> (Int -> Int)\nmakeBad s = \\_n -> String.length s\n\nmain : Int\nmain =\n  let s = \"hi\"\n      f = makeBad &s\n  in f 0\n"
-    "does not match declared return lifetime"
+    "returned closure captures borrow lifetime `'a` not declared"
 
   assertReject "m5_own_non_place_borrow_drops_inner_origin"
     "core module M exposing (main)\n\nrecord View 'a = { text : &'a String, tag : Int }\n\nmain : Int\nmain =\n  let s = \"hi\"\n      v = &(View { text = &s, tag = 0 })\n      t = String.append s \"!\"\n  in String.length v.text + String.length &t\n"
@@ -1703,7 +1709,7 @@ private def testRejections : IO Unit := do
      "pairPoly x y = (x, y)\n\n" ++
      "bad : &'a String -> &'b String -> (&'b String, Int -> Int)\n" ++
      "bad a b = pairPoly b (\\_x -> String.length a)\n\nmain : Int\nmain = 0\n")
-    "returned borrow lifetime `'a` does not match declared return lifetime"
+    "returned closure captures borrow lifetime `'a` not declared"
   assertReject "reg_s1r2_2_poly_pair_closure_capture_same_lt"
     ("format module PolyPairCap2 exposing (pairPoly, bad, main)\n\n" ++
      "pairPoly : &'x String -> t -> (&'x String, t)\n" ++
@@ -1717,7 +1723,7 @@ private def testRejections : IO Unit := do
      "dropFirst (_, g) = g\n\n" ++
      "bad : &'a String -> &'b String -> (&'b String, Int -> Int)\n" ++
      "bad a b = (b, dropFirst (a, \\_x -> String.length a))\n\nmain : Int\nmain = 0\n")
-    "returned borrow lifetime `'a` does not match declared return lifetime"
+    "returned closure captures borrow lifetime `'a` not declared"
   assertReject "reg_s1r2_2_idFn_closure_capture"
     ("format module IdFnCap exposing (idFn, bad, main)\n\n" ++
      "idFn : (Int -> Int) -> (Int -> Int)\n" ++
@@ -11118,6 +11124,20 @@ def testTupleCaseVerificationSuite (tc : Toolchain) : IO Unit := do
       | .ok _ => pure ()
       | .error e => throw <| IO.userError s!"FAIL [std_modules_verify]: {e}"
 
+/-- One checker decides moves, borrows, and lifetimes: safe programs pass, unsafe ones name the culprit. -/
+def testOwnershipSuite (tc : Toolchain) : IO Unit := do
+  for (what, src) in Xylem.Tests.ownershipAccepted do
+    match compileModulesToCore (<- withStdSources [("Accept.xy", src)]) with
+    | .ok _ => pure ()
+    | .error e => throw <| IO.userError s!"FAIL [ownership accepts: {what}]: {e.message}"
+  for (what, needle, src) in Xylem.Tests.ownershipRejected do
+    match compileModulesToCore (<- withStdSources [("Reject.xy", src)]) with
+    | .ok _ => throw <| IO.userError s!"FAIL [ownership rejects: {what}]: unsafe program was accepted"
+    | .error e =>
+      if !containsSubstr e.message needle then
+        throw <| IO.userError s!"FAIL [ownership rejects: {what}]: expected `{needle}`, got `{e.message}`"
+  runNativeCase tc "ownership_generic_copies" [("Run1.xy", Xylem.Tests.ownershipNative)] [] "ada!|a|fallback|10|deep\nada!\n"
+
 /-- Every suite by name. `xylem_test` runs them all; `xylem_test <name>...` runs only those, so
     independent suites can be run as parallel processes (each suite owns its `out/` paths). -/
 def suites : List (String × (Toolchain -> IO Unit)) :=
@@ -11138,6 +11158,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("prelude", testPreludeAndBuiltinsSuite)
   , ("imports", testImportsAndStdAdditionsSuite)
   , ("tuplecase", testTupleCaseVerificationSuite)
+  , ("ownership", testOwnershipSuite)
   ]
 
 def main (args : List String) : IO UInt32 := do

@@ -5,19 +5,15 @@ namespace Xylem.Core
 /-!
 Extrinsic Lean 4 soundness proofs for the static affine ownership, read-only lifetime (`&'a T`),
 and linear resource checker (`Xylem/Core/Ownership.lean`):
+- `reachFrom_sound`: the reachability query behind every borrow question never misses a region a
+  borrow can flow into, whatever the graph.
 - `lookupSlot_markMoved_same` & `lookupSlot_markMoved_other`: exact single-slot move transition.
-- `checkNotBorrowed_sound`: prevents moving a value while any NLL-live or same-expression borrow exists.
+- `checkNotBorrowed_sound`: an accepted move has no holder in the same expression and none used later.
 - `checkLinearDischarged_sound`: enforces exact-once discharge of every `linear` slot at scope exit.
 - `checkNoEscapingScopeBorrow_sound`: prevents returning borrows tied to a local variable leaving scope.
-- `mergeBranchEnvs_linear_agreement`: proves strict all-or-none linear discharge across exhaustive branches.
-- `mergeBranchEnvs_moved_monotone`: proves affine move monotonicity across branches (no use-after-move).
-- `checkExprBorrowed_localVar_requires_live`, `checkExprBorrowed_owned_includes_localOwner`,
-  `checkExprBorrowed_nonPlace_scoped_temp`: forbids borrowing moved values, preserves container owner
-  origins alongside stored inner origins, and scopes non-place temporary borrows to `ctx.nextScope`.
-- `tyCanCarryBorrowChecked_*`, `tyContainsScope_*`, `tyCanCarryBorrowRawChecked_*`,
-  `tyContainsChannelRawChecked_*`, `tyHasDangerousCallbackRawChecked_*`, `tyContainsFnOrVar_*`:
-  complete fail-closed depth & unknown-nominal-type soundness across all six borrow/scope/channel/closure
-  containment predicates.
+- `mergeBranchEnvs_sound`: strict all-or-none linear discharge and affine move monotonicity across
+  exhaustive branches (no use-after-move).
+- `tyContainsScope_*`, `tyContainsFnOrVar_*`: fail-closed depth & unknown-nominal-type behaviour.
 -/
 
 instance : LawfulBEq OwnershipKind where
@@ -105,41 +101,36 @@ theorem lookupSlot_markMoved_other {name other : String} {sp : Span} {env : OwnE
 /-! ### Borrow Conflict & Scope Escape Soundness -/
 
 theorem checkEnvNotBorrowing_sound {file : String} {sp : Span} {slotName : String}
-    {targetOrigin : BorrowOrigin} {liveAfter : List String} {env : OwnEnv}
-    (h : checkEnvNotBorrowing file sp slotName targetOrigin liveAfter env = .ok ()) :
-    ∀ s ∈ env, s.status = .live → s.name ∈ liveAfter → targetOrigin ∉ s.origins := by
-  induction env with
-  | nil => intro s hs; cases hs
-  | cons s0 rest ih =>
+    {liveAfter : List String} {holders : List (VarSlot × Bool)}
+    (h : checkEnvNotBorrowing file sp slotName liveAfter holders = .ok ()) :
+    ∀ s holdsLoan, (s, holdsLoan) ∈ holders → s.status = .live → s.name ∈ liveAfter → holdsLoan = false := by
+  induction holders with
+  | nil => intro s b hs; cases hs
+  | cons head rest ih =>
+    rcases head with ⟨s0, b0⟩
     unfold checkEnvNotBorrowing at h
     split at h
     · cases h
     · rename_i hnot
-      intro s hs hlive hinLive horig
+      intro s b hs hlive hinLive
       cases hs with
       | head =>
-        apply hnot
-        simp [hlive, horig, hinLive]
-      | tail _ hrest =>
-        exact ih h s hrest hlive hinLive horig
+        cases b0 with
+        | false => rfl
+        | true => exact absurd (by simp [hlive, hinLive]) hnot
+      | tail _ hrest => exact ih h s b hrest hlive hinLive
 
-/-- **No Move-While-Borrowed Soundness:** `checkNotBorrowed` ensures neither a same-expression
-    borrow nor any NLL-live borrow in `env` references `slot`. -/
-theorem checkNotBorrowed_sound {file : String} {sp : Span} {slot : VarSlot}
-    {env : OwnEnv} {liveAfter : List String} {inExprBorrows : List BorrowOrigin}
-    (h : checkNotBorrowed file sp slot env liveAfter inExprBorrows = .ok ()) :
-    BorrowOrigin.localOwner slot.name slot.scopeId slot.span ∉ inExprBorrows ∧
-    ∀ s ∈ env, s.status = .live → s.name ∈ liveAfter →
-      BorrowOrigin.localOwner slot.name slot.scopeId slot.span ∉ s.origins := by
+/-- **No Move-While-Borrowed Soundness:** when `checkNotBorrowed` accepts a move, nothing already
+    evaluated in the same expression holds the loan, and no variable used later does either. -/
+theorem checkNotBorrowed_sound {file : String} {sp : Span} {slot : VarSlot} {liveAfter : List String}
+    {heldInExpr : Bool} {holders : List (VarSlot × Bool)}
+    (h : checkNotBorrowed file sp slot liveAfter heldInExpr holders = .ok ()) :
+    heldInExpr = false ∧
+    ∀ s holdsLoan, (s, holdsLoan) ∈ holders → s.status = .live → s.name ∈ liveAfter → holdsLoan = false := by
   unfold checkNotBorrowed at h
-  dsimp only at h
-  split at h
-  · cases h
-  · rename_i hnot
-    have hnotMem : BorrowOrigin.localOwner slot.name slot.scopeId slot.span ∉ inExprBorrows := by
-      intro hin
-      exact hnot (List.contains_iff_mem.mpr hin)
-    exact ⟨hnotMem, checkEnvNotBorrowing_sound h⟩
+  cases heldInExpr with
+  | true => simp at h
+  | false => exact ⟨rfl, checkEnvNotBorrowing_sound (by simpa using h)⟩
 
 /-- **Exact-Once Linear Discharge Soundness:** every `.linear` slot in `scopeId` is `.moved`. -/
 theorem checkLinearDischarged_sound {file : String} {scopeId : Nat} {env : OwnEnv}
@@ -340,24 +331,6 @@ theorem mergeBranchEnvs_sound {file : String} {sp : Span}
   · intro i hi benv hmem hmoved
     exact mergeOneSlot_moved_monotone (hall i hi) hmem hmoved
 
-/-- **No Borrow-After-Move:** `checkExprBorrowed` succeeds on a local variable only if it is `.live`. -/
-theorem checkExprBorrowed_localVar_requires_live {fuel : Nat} {ctx : OwnCtx} {env : OwnEnv}
-    {name : String} {ty : InferTy} {sp : Span} {slot : VarSlot} {origins : List BorrowOrigin}
-    (h : checkExprBorrowed (fuel + 1) ctx env (.localVar name ty sp) = .ok origins)
-    (hSlot : lookupSlot name env = some slot) :
-    slot.status = .live := by
-  simp only [checkExprBorrowed, hSlot] at h
-  cases hst : slot.status with
-  | live => rfl
-  | moved msp => simp [hst] at h
-
-/-- **Fail-Closed Borrow Depth:** `checkExprBorrowed` never silently returns empty origins on fuel=0. -/
-theorem checkExprBorrowed_fuel_zero_err (ctx : OwnCtx) (env : OwnEnv) (e : TExpr) :
-    ∃ err, checkExprBorrowed 0 ctx env e = .error err :=
-  ⟨_, rfl⟩
-
-/-! ### `markMoved`, `unionOrigins`, and Complete `checkExprBorrowed` Origin Soundness -/
-
 theorem markMoved_preserves_length (name : String) (sp : Span) (env : OwnEnv) :
     (markMoved name sp env).length = env.length := by
   induction env with
@@ -366,125 +339,18 @@ theorem markMoved_preserves_length (name : String) (sp : Span) (env : OwnEnv) :
     unfold markMoved
     split <;> simp [ih]
 
-theorem unionOrigins_mem_left {a b : List BorrowOrigin} {x : BorrowOrigin} (hx : x ∈ a) :
-    x ∈ unionOrigins a b := by
-  unfold unionOrigins
-  induction b generalizing a with
-  | nil => exact hx
-  | cons o rest ih =>
-    simp only [List.foldl_cons]
-    apply ih
-    split
-    · exact hx
-    · exact List.mem_append_left [o] hx
-
-theorem unionOrigins_mem_right {a b : List BorrowOrigin} {x : BorrowOrigin} (hx : x ∈ b) :
-    x ∈ unionOrigins a b := by
-  unfold unionOrigins
-  induction b generalizing a with
-  | nil => cases hx
-  | cons o rest ih =>
-    simp only [List.foldl_cons]
-    cases hx with
-    | head =>
-      apply unionOrigins_mem_left
-      split
-      · rename_i hCont; exact List.contains_iff_mem.mp hCont
-      · exact List.mem_append_right a (List.Mem.head _)
-    | tail _ hr =>
-      exact ih hr
-
-/-- **Owned-Container Borrow Origin Preservation:**
-    Borrowing a live owned variable `name` (even one whose type stores inner borrows, like
-    `Array (StrSlice 'a)`) ALWAYS includes `.localOwner name slot.scopeId slot.span` AND every
-    inner origin in `slot.origins` — preventing move/reallocation of the container while borrowed! -/
-theorem checkExprBorrowed_owned_includes_localOwner {fuel : Nat} {ctx : OwnCtx} {env : OwnEnv}
-    {name : String} {ty : InferTy} {sp : Span} {slot : VarSlot} {origins : List BorrowOrigin}
-    (h : checkExprBorrowed (fuel + 1) ctx env (.localVar name ty sp) = .ok origins)
-    (hSlot : lookupSlot name env = some slot)
-    (hNotBorrow : ∀ lt inner, applySubst ctx.subst ty ≠ .borrow lt inner) :
-    BorrowOrigin.localOwner name slot.scopeId slot.span ∈ origins ∧
-    (∀ o ∈ slot.origins, o ∈ origins) := by
-  have hLive := checkExprBorrowed_localVar_requires_live h hSlot
-  unfold checkExprBorrowed at h
-  simp only [hSlot, hLive] at h
-  cases hTy : applySubst ctx.subst ty with
-  | borrow lt inner => exact absurd hTy (hNotBorrow lt inner)
-  | _ =>
-    injection h with hEq
-    subst hEq
-    exact ⟨unionOrigins_mem_left (List.Mem.head _), fun o ho => unionOrigins_mem_right ho⟩
-
-/-- Reborrowing a live `.borrow` variable with non-empty origins forwards `slot.origins` directly. -/
-theorem checkExprBorrowed_borrow_forwards_origins {fuel : Nat} {ctx : OwnCtx} {env : OwnEnv}
-    {name : String} {ty : InferTy} {sp : Span} {slot : VarSlot} {lt : String} {inner : InferTy}
-    (hSlot : lookupSlot name env = some slot)
-    (hLive : slot.status = .live)
-    (hBorrow : applySubst ctx.subst ty = .borrow lt inner)
-    (hNonEmpty : slot.origins ≠ []) :
-    checkExprBorrowed (fuel + 1) ctx env (.localVar name ty sp) = .ok slot.origins := by
-  unfold checkExprBorrowed
-  simp only [hSlot, hLive, hBorrow]
-  have hEmpty : slot.origins.isEmpty = false := by
-    cases hOs : slot.origins with
-    | nil => exact absurd hOs hNonEmpty
-    | cons _ _ => rfl
-  simp [hEmpty]
-
-/-- Non-place rvalue borrows yield a temporary origin tied to `ctx.nextScope`, which
-    `checkNoEscapingScopeBorrow` strictly forbids from escaping `ctx.nextScope`. -/
-theorem checkExprBorrowed_nonPlace_scoped_temp (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv)
-    (n : Int) (sp : Span) :
-    checkExprBorrowed (fuel + 1) ctx env (.intLit n sp) =
-      .ok [.localOwner "_temp" ctx.nextScope (Span.point { offset := 0, line := 1, col := 1 })] :=
-  rfl
-
 theorem checkNoEscapingScopeBorrow_rejects_temp (file : String) (sp tmpSp : Span) (scopeId : Nat) :
     ∃ err, checkNoEscapingScopeBorrow file sp scopeId [.localOwner "_temp" scopeId tmpSp] = .error err := by
   unfold checkNoEscapingScopeBorrow
   simp
 
-/-! ### Fail-Closed Soundness Across All Six Borrow/Scope/Channel/Closure Containment Predicates -/
-
-theorem tyCanCarryBorrowChecked_fuel_zero_fails (file : String) (sp : Span)
-    (tenv : TypeEnv) (visited : List String) (s : Subst) (t : InferTy) :
-    ∃ err, tyCanCarryBorrowChecked 0 file sp tenv visited s t = .error err :=
-  ⟨_, rfl⟩
-
 theorem tyContainsScope_fuel_zero_true (file : String) (sp : Span)
     (tenv : TypeEnv) (visited : List String) (s : Subst) (t : InferTy) :
     tyContainsScope 0 file sp tenv visited s t = true := rfl
 
-theorem tyCanCarryBorrowRawChecked_fuel_zero_fails (file : String) (sp : Span)
-    (tenv : TypeEnv) (visited : List String) (t : InferTy) :
-    ∃ err, tyCanCarryBorrowRawChecked 0 file sp tenv visited t = .error err :=
-  ⟨_, rfl⟩
-
-theorem tyContainsChannelRawChecked_fuel_zero_fails (file : String) (sp : Span)
-    (tenv : TypeEnv) (visited : List String) (t : InferTy) :
-    ∃ err, tyContainsChannelRawChecked 0 file sp tenv visited t = .error err :=
-  ⟨_, rfl⟩
-
-theorem tyHasDangerousCallbackRawChecked_fuel_zero_fails (file : String) (sp : Span)
-    (tenv : TypeEnv) (visited : List String) (t : InferTy) :
-    ∃ err, tyHasDangerousCallbackRawChecked 0 file sp tenv visited t = .error err :=
-  ⟨_, rfl⟩
-
 theorem tyContainsFnOrVar_fuel_zero_true (file : String) (sp : Span)
     (tenv : TypeEnv) (visited : List String) (s : Subst) (t : InferTy) :
     tyContainsFnOrVar 0 file sp tenv visited s t = true := rfl
-
-/-- **Fail-Closed Unknown Nominal Type (Group 3 Fix):**
-    `tyCanCarryBorrowChecked` conservatively returns `.ok true` on any unregistered nominal type
-    (matching all five sibling containment predicates). -/
-theorem tyCanCarryBorrowChecked_unknown_con_fail_closed (fuel : Nat) (file : String) (sp : Span)
-    (tenv : TypeEnv) (name : String) (hNoAdt : tenv.findAdt name = none)
-    (hNoRec : tenv.findRecord name = none) :
-    tyCanCarryBorrowChecked (fuel + 1) file sp tenv [] [] (.con name [] []) = .ok true := by
-  have hSub : applySubst [] (.con name [] []) = .con name [] [] := rfl
-  unfold tyCanCarryBorrowChecked
-  rw [hSub]
-  simp [hNoAdt, hNoRec]
 
 theorem tyContainsScope_unknown_con_fail_closed (fuel : Nat) (file : String) (sp : Span)
     (tenv : TypeEnv) (name : String) (hNoAdt : tenv.findAdt name = none)
@@ -504,49 +370,135 @@ theorem tyContainsFnOrVar_unknown_con_fail_closed (fuel : Nat) (file : String) (
   rw [hSub]
   simp [hNoAdt, hNoRec]
 
-/-- Borrows, zero-copy slices (`Slice`/`StrSlice`), closures (`.fn`), and unbound `.tVar`s are
-    ALWAYS classified as borrow-capable by `tyCanCarryBorrowChecked`. -/
-theorem tyCanCarryBorrowChecked_borrow_forms_true (fuel : Nat) (file : String) (sp : Span)
-    (tenv : TypeEnv) (visited : List String) (s : Subst) :
-    (∀ lt inner, tyCanCarryBorrowChecked (fuel + 1) file sp tenv visited s (.borrow lt inner) = .ok true) ∧
-    (∀ lt inner, tyCanCarryBorrowChecked (fuel + 1) file sp tenv visited s (.slice lt inner) = .ok true) ∧
-    (∀ lt, tyCanCarryBorrowChecked (fuel + 1) file sp tenv visited s (.strSlice lt) = .ok true) ∧
-    (∀ ps r hr, tyCanCarryBorrowChecked (fuel + 1) file sp tenv visited s (.fn ps r hr) = .ok true) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro lt inner
-    have hSub : applySubst s (.borrow lt inner) = .borrow lt (applySubstLoop (s.length + 31) s inner) := by
-      unfold applySubst applySubstLoop; rfl
-    unfold tyCanCarryBorrowChecked; rw [hSub]
-  · intro lt inner
-    have hSub : applySubst s (.slice lt inner) = .slice lt (applySubstLoop (s.length + 31) s inner) := by
-      unfold applySubst applySubstLoop; rfl
-    unfold tyCanCarryBorrowChecked; rw [hSub]
-  · intro lt
-    have hSub : applySubst s (.strSlice lt) = .strSlice lt := by
-      unfold applySubst applySubstLoop; rfl
-    unfold tyCanCarryBorrowChecked; rw [hSub]
-  · intro ps r hr
-    have hSub : applySubst s (.fn ps r hr) =
-        .fn (ps.map (applySubstLoop (s.length + 31) s)) (applySubstLoop (s.length + 31) s r) hr := by
-      unfold applySubst applySubstLoop; rfl
-    unfold tyCanCarryBorrowChecked; rw [hSub]
-
 theorem tyContainsScope_scope_true (fuel : Nat) (file : String) (sp : Span)
     (tenv : TypeEnv) (visited : List String) (s : Subst) :
     tyContainsScope (fuel + 1) file sp tenv visited s .scope = true := by
   have hSub : applySubst s .scope = .scope := by unfold applySubst applySubstLoop; rfl
   unfold tyContainsScope; rw [hSub]
 
-/-- All six structured-concurrency channel/sync handle types are ALWAYS detected by
-    `tyContainsChannelRawChecked`. -/
-theorem tyContainsChannelRawChecked_channels_true (fuel : Nat) (file : String) (sp : Span)
-    (tenv : TypeEnv) (visited : List String) :
-    (∀ e, tyContainsChannelRawChecked (fuel + 1) file sp tenv visited (.sender e) = .ok true) ∧
-    (∀ e, tyContainsChannelRawChecked (fuel + 1) file sp tenv visited (.receiver e) = .ok true) ∧
-    (∀ e, tyContainsChannelRawChecked (fuel + 1) file sp tenv visited (.reply e) = .ok true) ∧
-    (∀ e, tyContainsChannelRawChecked (fuel + 1) file sp tenv visited (.awaiter e) = .ok true) ∧
-    (∀ q r, tyContainsChannelRawChecked (fuel + 1) file sp tenv visited (.reqSender q r) = .ok true) ∧
-    (∀ q r, tyContainsChannelRawChecked (fuel + 1) file sp tenv visited (.reqReceiver q r) = .ok true) :=
-  ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ _ => rfl, fun _ _ => rfl⟩
+/-! ### Reachability: no borrow flow is ever missed -/
+
+/-- `r` can receive whatever is in `starts` by following flow edges. -/
+inductive FlowsTo (st : RegionState) (starts : List RegionId) : RegionId -> Prop where
+  | start {r : RegionId} : r ∈ starts -> FlowsTo st starts r
+  | step {u v : RegionId} : FlowsTo st starts u -> v ∈ st.succs.getD u [] -> FlowsTo st starts v
+
+private def Marked (vis : Array Bool) (r : RegionId) : Prop := vis.getD r true = true
+
+private theorem marked_set (vis : Array Bool) (i r : RegionId) (h : Marked vis r) : Marked (vis.set! i true) r := by
+  unfold Marked at *
+  by_cases hr : r < vis.size
+  · by_cases hir : i = r
+    · subst hir; simp [Array.getD, hr]
+    · simp [Array.getD, hr, hir] at *; exact h
+  · simp [Array.getD, hr]
+
+private theorem marked_set_self (vis : Array Bool) (i : RegionId) : Marked (vis.set! i true) i := by
+  unfold Marked
+  by_cases hi : i < vis.size <;> simp [Array.getD, hi]
+
+private theorem marked_of_set (vis : Array Bool) (i r : RegionId) (h : Marked (vis.set! i true) r) :
+    r = i ∨ Marked vis r := by
+  by_cases hir : i = r
+  · exact .inl hir.symm
+  · right
+    unfold Marked at *
+    by_cases hr : r < vis.size
+    · simp [Array.getD, hr, hir] at *; exact h
+    · simp [Array.getD, hr]
+
+/-- What one round of queueing guarantees: earlier marks and queue entries survive, every new entry ends
+    up marked, and anything newly marked is waiting in the queue. -/
+private theorem enqueue_fold (n : Nat) (xs : List RegionId) (q : List RegionId) (vis : Array Bool)
+    (hsize : vis.size = n) :
+    let res := xs.foldl (enqueueRegion n) (q, vis)
+    res.2.size = n ∧ (∀ r, Marked vis r -> Marked res.2 r) ∧ (∀ r ∈ xs, Marked res.2 r) ∧
+    (∀ r, Marked res.2 r -> Marked vis r ∨ r ∈ res.1) ∧ (∀ r ∈ q, r ∈ res.1) := by
+  induction xs generalizing q vis with
+  | nil => exact ⟨hsize, fun _ h => h, (fun _ h => nomatch h), fun _ h => .inl h, fun _ h => h⟩
+  | cons x rest ih =>
+    simp only [List.foldl_cons]
+    unfold enqueueRegion
+    split
+    · have := ih (x :: q) (vis.set! x true) (by simpa using hsize)
+      refine ⟨this.1, fun r h => this.2.1 r (marked_set vis x r h), ?_, ?_, fun r h => this.2.2.2.2 r (.tail _ h)⟩
+      · intro r hr
+        cases hr with
+        | head => exact this.2.1 _ (marked_set_self vis _)
+        | tail _ hr => exact this.2.2.1 r hr
+      · intro r h
+        rcases this.2.2.2.1 r h with h | h
+        · rcases marked_of_set vis x r h with rfl | h
+          · exact .inr (this.2.2.2.2 _ (.head _))
+          · exact .inl h
+        · exact .inr h
+    · rename_i hskip
+      have := ih q vis hsize
+      refine ⟨this.1, this.2.1, ?_, this.2.2.2.1, this.2.2.2.2⟩
+      intro r hr
+      cases hr with
+      | head =>
+        apply this.2.1
+        unfold Marked
+        by_cases hx : x < n
+        · simpa [hx] using hskip
+        · simp [Array.getD, hsize, hx]
+      | tail _ hr => exact this.2.2.1 r hr
+
+/-- If every marked region is queued or already has all its successors marked, the finished table
+    keeps all marks and is closed under flow. -/
+private theorem reachLoop_closed (st : RegionState) (fuel : Nat) (queue : List RegionId) (vis : Array Bool)
+    (hsize : vis.size = st.nextId)
+    (hinv : ∀ u, Marked vis u -> u ∈ queue ∨ ∀ v ∈ st.succs.getD u [], Marked vis v) :
+    (∀ r, Marked vis r -> Marked (reachLoop st fuel queue vis) r) ∧
+    (∀ u, Marked (reachLoop st fuel queue vis) u -> ∀ v ∈ st.succs.getD u [], Marked (reachLoop st fuel queue vis) v) := by
+  induction fuel generalizing queue vis with
+  | zero =>
+    cases queue with
+    | nil =>
+      simp only [reachLoop]
+      exact ⟨fun _ h => h, fun u hu => (hinv u hu).resolve_left (by simp)⟩
+    | cons r rest =>
+      simp only [reachLoop]
+      have hall : ∀ r, Marked (Array.replicate st.nextId true) r := by
+        intro r; unfold Marked; by_cases h : r < st.nextId <;> simp [Array.getD, h]
+      exact ⟨fun r _ => hall r, fun _ _ v _ => hall v⟩
+  | succ fuel' ih =>
+    cases queue with
+    | nil =>
+      simp only [reachLoop]
+      exact ⟨fun _ h => h, fun u hu => (hinv u hu).resolve_left (by simp)⟩
+    | cons r rest =>
+      simp only [reachLoop]
+      have hq := enqueue_fold st.nextId (st.succs.getD r []) rest vis hsize
+      have hnext := ih _ _ hq.1 (by
+        intro u hu
+        rcases hq.2.2.2.1 u hu with hold | hnew
+        · rcases hinv u hold with hmem | hdone
+          · cases hmem with
+            | head => exact .inr (fun v hv => hq.2.2.1 v hv)
+            | tail _ hmem => exact .inl (hq.2.2.2.2 u hmem)
+          · exact .inr (fun v hv => hq.2.1 v (hdone v hv))
+        · exact .inl hnew)
+      exact ⟨fun u hu => hnext.1 u (hq.2.1 u hu), hnext.2⟩
+
+/-- **Reachability Soundness:** every region a borrow can flow into is reported by `reachFrom`, for any
+    graph and any starting regions. Running out of fuel reports everything, so it cannot hide one. -/
+theorem reachFrom_sound (st : RegionState) (starts : List RegionId) {r : RegionId}
+    (h : FlowsTo st starts r) : (reachFrom st starts).getD r true = true := by
+  have hq := enqueue_fold st.nextId starts [] (Array.replicate st.nextId false) (by simp)
+  have hloop := reachLoop_closed st (st.nextId + 1) _ _ hq.1 (by
+    intro u hu
+    rcases hq.2.2.2.1 u hu with hold | hnew
+    · by_cases hlt : u < st.nextId
+      · simp [Marked, Array.getD, hlt] at hold
+      · have hnone : st.succs.getD u [] = [] := by
+          have : ¬ u < st.succs.size := hlt
+          simp [Array.getD, this]
+        exact .inr (fun v hv => by rw [hnone] at hv; cases hv)
+    · exact .inl hnew)
+  induction h with
+  | start hmem => exact hloop.1 _ (hq.2.2.1 _ hmem)
+  | step _ hedge ih => exact hloop.2 _ ih _ hedge
 
 end Xylem.Core

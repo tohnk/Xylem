@@ -1,3 +1,4 @@
+import Lean.Data.Json.Basic
 import Xylem.Core.Coverage
 
 namespace Xylem.Pure.Coverage
@@ -28,12 +29,12 @@ private def obligationRatio (rows : List ModuleCoverage) : String :=
     let missing := (core.map (·.unresolved.length)).sum
     ratio (total - missing) total
 
-private def condition (fn : String) (pc : Option FnPrecond) (steady : Bool) : String :=
+private def condition (pc : Option FnPrecond) (steady : Bool) : String :=
   let parts := match pc with
     | some c => [(if c.trapOnly then "traps_unless " else "requires ") ++ c.prop.render]
     | none => []
   let parts := if steady then parts ++ ["requires steady callbacks"] else parts
-  "  " ++ fn ++ ": " ++ String.intercalate "; " parts
+  String.intercalate "; " parts
 
 private def category : TrapBlocker -> String
   | .check _ _ _ k => if k.startsWith "precondition_" then "precondition" else k
@@ -42,6 +43,33 @@ private def category : TrapBlocker -> String
 private def describe : TrapBlocker -> String
   | .check file pos fn kind => s!"{file}:{pos.line}:{pos.col}  {fn} [{kind}]"
   | .other msg => msg
+
+private def blockerJson : TrapBlocker -> Lean.Json
+  | .check file pos fn k => .mkObj [("file", file), ("line", pos.line), ("column", pos.col),
+      ("function", fn), ("kind", k)]
+  | .other msg => .mkObj [("kind", "analysis"), ("message", msg)]
+
+private def apiJson (entry : String × ApiCoverage) : Lean.Json :=
+  let fields : List (String × Lean.Json) := match entry.2 with
+    | .unconditional => [("status", "unconditional")]
+    | .conditional pc steady => [("status", "conditional"), ("condition", condition pc steady)]
+    | .unproven reason => [("status", "unproven"), ("blocker", blockerJson reason)]
+  .mkObj (("name", entry.1) :: fields)
+
+private def moduleJson (m : ModuleCoverage) : Lean.Json :=
+  let failure : Lean.Json := match m.failure with
+    | none => .null
+    | some e => .mkObj [("file", e.file), ("line", e.line), ("message", e.message)]
+  let openChecks := m.unresolved.map fun (name, reason) =>
+    Lean.Json.mkObj [("name", name), ("blocker", blockerJson reason)]
+  .mkObj [("name", m.name), ("layer", m.layer.name), ("api", .arr (m.api.map apiJson).toArray),
+    ("obligations", m.obligations.elim .null (fun n => .num n)),
+    ("unresolved", .arr openChecks.toArray), ("failure", failure)]
+
+/-- Machine-readable counterpart of the text report. Never infer success from a VC count. -/
+def asJson (rows : List ModuleCoverage) (stdlib strict : Bool) : Lean.Json :=
+  .mkObj [("version", 1), ("target", if stdlib then "std" else "project"),
+    ("strict", strict && !stdlib), ("modules", .arr (rows.map moduleJson).toArray)]
 
 private def summary (heading : String) (items : List (String × TrapBlocker)) : List String :=
   if items.isEmpty then []
@@ -76,7 +104,7 @@ def render (rows : List ModuleCoverage) (stdlib strict : Bool) : String :=
   let api := rows.flatMap (·.api)
   let total := pad nameWidth "Total" ++ (if stdlib then "" else pad 9 "" ++ pad 20 (obligationRatio rows)) ++ apiColumns api
   let conditional := api.filterMap fun (fn, a) => match a with
-    | .conditional pc steady => some (condition fn pc steady)
+    | .conditional pc steady => some ("  " ++ fn ++ ": " ++ condition pc steady)
     | _ => none
   let unproven := api.filterMap fun (fn, a) => match a with
     | .unproven reason => some (fn, reason)

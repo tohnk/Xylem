@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # Native tests link the macOS platform package (Cocoa, Metal and AudioToolbox).
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Lean from lean-toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --retry 3 -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-aarch64-apple-darwin.tar.gz
+          echo '168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6  elan.tar.gz' | shasum -a 256 -c -
+          tar xzf elan.tar.gz
+          ./elan-init -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Install LLVM and Z3
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: |
+          brew install llvm z3
+          echo "XYLEM_LLVM_BIN=$(brew --prefix llvm)/bin" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
+      - name: Build compiler, Lean proofs and tests
+        run: |
+          lake build xylem XylemProofs xylem_test
+          .lake/build/bin/xylem check-toolchain
+      - name: Check layers and formatting
+        run: |
+          scripts/verify_layers.sh
+          .lake/build/bin/xylem fmt --check std libs examples
+      - name: Check strict examples and standard library guarantees
+        run: python3 scripts/check_verification.py
+      - name: Run all suites including interpreter vs native
+        shell: bash
+        run: .lake/build/bin/xylem_test --list | xargs -n 1 -P 3 .lake/build/bin/xylem_test

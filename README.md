@@ -133,3 +133,36 @@ informational. Ordinary verification errors still fail. With `true`, a blocked p
 returns a nonzero exit code, just like `xylem verify`. Library coverage gaps on the `std`
 target are informational. Coverage measures trap safety, not test execution or functional
 correctness; an unproven check is not necessarily a bug.
+
+Add `--json` for a machine-readable report, e.g. `xylem verify --coverage --json std`.
+This changes only the format, not the verification policy or exit status. Each module lists
+its public functions by qualified name, with an `unconditional`, `conditional` (including
+the condition), or `unproven` (including the first blocker) status.
+
+## Continuous integration
+
+[GitHub Actions](https://github.com/tohnk/Xylem/actions/workflows/ci.yml) checks pushes to
+`main` and pull requests on a fresh Apple Silicon Mac. A failed check is visible on GitHub;
+it does not undo a push. Local edits and commits do not contact GitHub.
+
+To run the same checks locally, install [elan](https://github.com/leanprover/elan) (Lean is
+pinned by `lean-toolchain`), the Xcode command line tools, LLVM, Z3 and Python 3. The full
+native suite links the macOS platform package. From the repository root:
+
+```sh
+brew install llvm z3
+lake build xylem XylemProofs xylem_test
+.lake/build/bin/xylem check-toolchain
+scripts/verify_layers.sh
+.lake/build/bin/xylem fmt --check std libs examples
+python3 scripts/check_verification.py
+.lake/build/bin/xylem_test  # all suites; CI runs independent suites in parallel
+```
+
+The verification check requires strict mode for the example projects in this repository
+(not for new user projects). It also guards the individual functions in
+[Tests/stdlib-coverage.txt](Tests/stdlib-coverage.txt), not a percentage. A missing proof,
+a new condition on an unconditional function, or a changed condition fails the check. The
+comparison is textual; an intentional change needs review. Adding unproven functions or
+improving proofs is fine. Run `python3 scripts/check_verification.py --update` and commit the
+baseline diff to protect new gains. The update refuses to overwrite a regression.

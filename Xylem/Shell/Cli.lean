@@ -1,3 +1,4 @@
+import Lean.Data.Json.Printer
 import Xylem.Core.Compile
 import Xylem.Core.Manifest
 import Xylem.Pure.Coverage
@@ -329,6 +330,7 @@ private structure ParsedArgs where
   filter? : Option String := none
   timeoutSec? : Option Nat := none
   coverage : Bool := false
+  json : Bool := false
 
 private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
   let rec goAll (args : ParsedArgs) : List String -> Except String ParsedArgs
@@ -341,6 +343,9 @@ private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
     | "--proof" :: [] => .error "missing argument after `--proof`"
     | "--filter" :: p :: tail => goAll { args with filter? := some p } tail
     | "--filter" :: [] => .error "missing argument after `--filter`"
+    | "--json" :: tail =>
+      if args.json then .error "duplicate flag `--json`"
+      else goAll { args with json := true } tail
     | "--coverage" :: tail =>
       if args.coverage then .error "duplicate flag `--coverage`"
       else goAll { args with coverage := true } tail
@@ -356,6 +361,7 @@ private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
 
 private def validateFlags (cmd : String) (allowOut allowCShim allowProof allowFilter : Bool)
     (p : ParsedArgs) (allowTimeout : Bool := false) : Except String ParsedArgs := do
+  if p.json && !p.coverage then throw "`--json` requires `verify --coverage`"
   if p.coverage then
     if cmd != "verify" then throw s!"flag `--coverage` is not supported by `{cmd}`"
     if p.proofPath?.isSome then throw "`--coverage` uses sibling proof files and cannot be combined with `--proof`"
@@ -631,7 +637,7 @@ private def coverageSources (paths : List String) :
   let sources <- files.mapM fun (fp : String) => do pure (fp, <- IO.FS.readFile fp)
   return .ok (sources, {})
 
-private def runCoverage (paths : List String) : IO UInt32 := do
+private def runCoverage (paths : List String) (json : Bool) : IO UInt32 := do
   try
     let stdlib := paths == ["std"]
     let (sources, cfg) <- match <- coverageSources paths with
@@ -641,11 +647,12 @@ private def runCoverage (paths : List String) : IO UInt32 := do
     match verificationCoverage sources proofs cfg.noTrapsInCore paths stdlib with
     | .error msg => IO.eprintln msg; return 1
     | .ok rows =>
-      IO.println (Coverage.render rows stdlib cfg.noTrapsInCore)
+      if json then IO.println (Coverage.asJson rows stdlib cfg.noTrapsInCore).compress
+      else IO.println (Coverage.render rows stdlib cfg.noTrapsInCore)
       let failures := rows.filterMap (·.failure)
       for e in failures do
         if cfg.noTrapsInCore then IO.eprintln s!"{e.file}:{e.line}:1: error: {e.message}"
-        else
+        else if !json then
           let brief := (e.message.splitOn "\n").headD e.message
           IO.println s!"{e.file}:{e.line}:1: preview: {brief}"
       return if cfg.noTrapsInCore && !failures.isEmpty then 1 else 0
@@ -921,7 +928,7 @@ def main (args : List String) : IO UInt32 := do
   | "verify" :: rest =>
     match parseCliFlags rest >>= validateFlags "verify" false false true false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
-    | .ok p => if p.coverage then runCoverage p.xyFiles else runVerify p
+    | .ok p => if p.coverage then runCoverage p.xyFiles p.json else runVerify p
   | "hammer" :: rest =>
     match parseCliFlags rest >>= fun p => validateFlags "hammer" false false true false p true with
     | .error err => IO.eprintln s!"error: {err}"; return 1

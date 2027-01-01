@@ -34,7 +34,7 @@ def helpText : String :=
     , "  fmt [--check] [file.xy | directory ...]              Format Xylem sources or report changes without writing"
     , "  check [file1.xy ...]                                 Check layers, types, ownership, totality, proofs and lowering"
     , "  verify [file1.xy ...] [--proof <mod.hol>]            Verify Layer 1 core / Layer 2 format obligations & theorems in LCF HOL"
-    , "  verify --coverage [std | file1.xy ...]               Report strict readiness or public core standard library coverage"
+    , "  verify --coverage [--json] [std | file1.xy ...]      Report strict readiness or public core standard library coverage"
     , "  hammer [file1.xy ...] [--proof <mod.hol>] [--timeout N] Run multi-solver Sledgehammer + LCF reconstruction on `by hammer` goals"
     , "  export-hol <file1.xy> [file2.xy ...]                 Export HOL theory and automatic trap/termination VCs"
     , "  eval <file1.xy> [file2.xy ...]                       Run Core IR reference interpreter on `main`"

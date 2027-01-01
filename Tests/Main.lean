@@ -11510,6 +11510,9 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   ]
 
 def main (args : List String) : IO UInt32 := do
+  if args == ["--list"] then
+    for (name, _) in suites do IO.println name
+    return 0
   for a in args do
     if !suites.any (fun (n, _) => n == a) then
       throw <| IO.userError s!"unknown test suite `{a}` (expected one of: {String.intercalate ", " (suites.map Prod.fst)})"

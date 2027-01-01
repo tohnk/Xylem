@@ -1,3 +1,4 @@
+import Lean.Data.Json.Parser
 import Xylem.Pure.Coverage
 import Tests.LocalLoops
 import Tests.Strict
@@ -74,6 +75,14 @@ private def testCli : IO Unit := IO.FS.withTempDir fun dir => do
     (library.exitCode == 0 && library.stdout.contains "5/6 (83.3%)" && !library.stdout.contains "Std.Runtime" &&
       library.stdout.contains "Std.Demo.negate: traps_unless" && library.stdout.contains "Std.Demo.viaNegate" &&
       library.stdout.contains "precondition: 1" && library.stdout.contains "Demo.xy:13:")
+  let libJson <- cli #["verify", "--json", "std", "--coverage"]
+  let some data := (Lean.Json.parse libJson.stdout).toOption
+    | throw <| IO.userError s!"invalid coverage JSON: {libJson.stdout}"
+  check "JSON preserves the three API states, conditions and first blockers"
+    (libJson.exitCode == 0 && (data.getObjVal? "target").toOption == some (.str "std") &&
+      libJson.stdout.contains "\"status\":\"unconditional\"" && libJson.stdout.contains "\"status\":\"conditional\"" &&
+      libJson.stdout.contains "\"status\":\"unproven\"" && libJson.stdout.contains "traps_unless" &&
+      libJson.stdout.contains "\"line\":13" && !libJson.stdout.contains "test_extra")
   -- No local checks: this is still not a strict project. Unrelated library modules must not count.
   IO.FS.writeFile (dir / "B.xy") "core module B exposing (go)\nimport Std.Demo as Demo\ngo : Int -> Int\ngo x = Demo.viaNegate x\n"
   let imported <- verify
@@ -90,6 +99,11 @@ private def testCli : IO Unit := IO.FS.withTempDir fun dir => do
     IO.FS.writeFile (dir / "A.hol") (af ++ if strict then "obligation neg_int_overflow_1 : by arith\n" else "")
     let normal <- cli #["verify"]
     let result <- verify
+    let machine <- cli #["verify", "--coverage", "--json"]
+    let parsed := Lean.Json.parse machine.stdout
+    check "JSON keeps preview vs strict exit status and reports the failure"
+      (machine.exitCode == result.exitCode && (parsed.bind (·.getObjVal? "strict")).toOption == some (.bool strict) &&
+        machine.stdout.contains "\"failure\":{" && machine.stdout.contains "div_by_zero")
     check s!"manifest policy: {result.stdout} {result.stderr}"
       (normal.exitCode == result.exitCode && result.exitCode == (if strict then 1 else 0) &&
         result.stdout.contains "1/3 (33.3%)" && result.stdout.contains "1/4 (25.0%)" &&
@@ -101,7 +115,7 @@ private def testCli : IO Unit := IO.FS.withTempDir fun dir => do
   let clean <- cli #["verify", "B.xy", "--coverage"]
   check s!"strict project after fixes: {clean.stdout} {clean.stderr}"
     (clean.exitCode == 0 && clean.stdout.contains "4/4 (100.0%)" && clean.stdout.contains "Strict verification: passed")
-  for args in [#["verify", "--coverage", "--proof", "A.hol"], #["verify", "std", "B.xy", "--coverage"],
+  for args in [#["verify", "--json"], #["verify", "--coverage", "--proof", "A.hol"], #["verify", "std", "B.xy", "--coverage"],
       #["build", "--coverage"], #["verify", "--coverage", "--coverage"]] do
     let res <- cli args
     check s!"rejected flags {args}" (res.exitCode == 1 && res.stderr.contains "--coverage")

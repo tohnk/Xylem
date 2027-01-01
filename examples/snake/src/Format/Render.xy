@@ -31,23 +31,23 @@ cellSize () = 24.0f32
 
 pushBoardCols : Array Types.Vertex -> Int -> Int -> Int -> &Math.Color -> &Math.Color -> Array Types.Vertex
 pushBoardCols verts y x rem colA colB decreases rem =
-  case rem <= 0 of
-    True -> verts
-    False ->
+  case
+    | rem <= 0 -> verts
+    | otherwise ->
       let cs = cellSize ()
           px = boardX () + Float32.fromInt x * cs
           py = boardY () + Float32.fromInt y * cs
-          col = case (x + y) % 2 == 0 of
-            True -> colA
-            False -> colB
+          col = case
+            | (x + y) % 2 == 0 -> colA
+            | otherwise -> colB
           verts = Types.pushQuad2d verts px py cs cs col 0u32
       in pushBoardCols verts y (x + 1) (rem - 1) colA colB
 
 pushBoardRows : Array Types.Vertex -> Int -> Int -> &Math.Color -> &Math.Color -> Array Types.Vertex
 pushBoardRows verts y rem colA colB decreases rem =
-  case rem <= 0 of
-    True -> verts
-    False ->
+  case
+    | rem <= 0 -> verts
+    | otherwise ->
       let verts = pushBoardCols verts y 0 (Rules.gridWidth ()) colA colB
       in pushBoardRows verts (y + 1) (rem - 1) colA colB
 
@@ -55,11 +55,11 @@ pushSnakeEyes : Array Types.Vertex -> Float32 -> Float32 -> Rules.Dir -> Array T
 pushSnakeEyes verts hx hy dir =
   let white = Math.colorRgba 0.96f32 0.98f32 1.0f32 1.0f32
       pupil = Math.colorRgba 0.06f32 0.08f32 0.12f32 1.0f32
-      (e1x, e1y, e2x, e2y) = case dir of
-        Rules.DirRight -> (14.0f32, 5.0f32, 14.0f32, 14.0f32)
-        Rules.DirLeft  -> (5.0f32, 5.0f32, 5.0f32, 14.0f32)
-        Rules.DirUp    -> (5.0f32, 5.0f32, 14.0f32, 5.0f32)
-        Rules.DirDown  -> (5.0f32, 14.0f32, 14.0f32, 14.0f32)
+      (e1x, e1y, e2x, e2y) = case dir
+        | Rules.DirRight -> (14.0f32, 5.0f32, 14.0f32, 14.0f32)
+        | Rules.DirLeft -> (5.0f32, 5.0f32, 5.0f32, 14.0f32)
+        | Rules.DirUp -> (5.0f32, 5.0f32, 14.0f32, 5.0f32)
+        | Rules.DirDown -> (5.0f32, 14.0f32, 14.0f32, 14.0f32)
       verts = Types.pushQuad2d verts (hx + e1x) (hy + e1y) 5.0f32 5.0f32 &white 0u32
       verts = Types.pushQuad2d verts (hx + e2x) (hy + e2y) 5.0f32 5.0f32 &white 0u32
       verts = Types.pushQuad2d verts (hx + (e1x + 1.5f32)) (hy + (e1y + 1.5f32)) 2.5f32 2.5f32 &pupil 0u32
@@ -67,27 +67,27 @@ pushSnakeEyes verts hx hy dir =
 
 pushSnakeLoop : Array Types.Vertex -> &Array Game.Cell -> Rules.Dir -> Int -> Int -> Int -> Array Types.Vertex
 pushSnakeLoop verts body dir total i rem decreases rem =
-  case rem <= 0 of
-    True -> verts
-    False ->
+  case
+    | rem <= 0 -> verts
+    | otherwise ->
       let seg = Array.get body i
           cs = cellSize ()
           px = boardX () + Float32.fromInt seg.x * cs
           py = boardY () + Float32.fromInt seg.y * cs
-          t = case total > 1 of
-            True -> Float32.fromInt i / Float32.fromInt (total - 1)
-            False -> 0.0f32
+          t = case
+            | total > 1 -> Float32.fromInt i / Float32.fromInt (total - 1)
+            | otherwise -> 0.0f32
           headCol = Math.colorRgba 0.25f32 0.94f32 0.56f32 1.0f32
           tailCol = Math.colorRgba 0.10f32 0.52f32 0.36f32 1.0f32
           segCol = Math.colorLerp &headCol &tailCol t
-          pad = case i == 0 of
-            True -> 1.0f32
-            False -> 2.0f32
+          pad = case
+            | i == 0 -> 1.0f32
+            | otherwise -> 2.0f32
           sz = cs - pad * 2.0f32
           verts = Types.pushQuad2d verts (px + pad) (py + pad) sz sz &segCol 0u32
-          verts = case i == 0 of
-            True -> pushSnakeEyes verts px py dir
-            False -> verts
+          verts = case
+            | i == 0 -> pushSnakeEyes verts px py dir
+            | otherwise -> verts
       in pushSnakeLoop verts body dir total (i + 1) (rem - 1)
 
 -- Render full 640x480 playfield, animated snake, apple, status overlay, and immediate-mode HUD.
@@ -119,15 +119,15 @@ buildFrame st uiIn =
       snLen = Array.length &st.body
       verts = pushSnakeLoop verts &st.body st.dir snLen 0 snLen
       -- Status banner over playfield when Paused or GameOver
-      verts = case st.status of
-        Rules.Playing -> verts
-        Rules.Paused ->
+      verts = case st.status
+        | Rules.Playing -> verts
+        | Rules.Paused ->
           let shade = Math.colorRgba 0.04f32 0.06f32 0.10f32 0.78f32
               txt = Math.colorRgba 0.98f32 0.86f32 0.30f32 1.0f32
               verts = Types.pushQuad2d verts 136.0f32 198.0f32 240.0f32 76.0f32 &shade 0u32
               verts = Font.pushText verts 192.0f32 214.0f32 3.0f32 &txt &"PAUSED"
           in Font.pushText verts 156.0f32 246.0f32 1.5f32 &txt &"SPACE TO RESUME"
-        Rules.GameOver ->
+        | Rules.GameOver ->
           let shade = Math.colorRgba 0.18f32 0.04f32 0.06f32 0.86f32
               txt = Math.colorRgba 1.0f32 0.42f32 0.42f32 1.0f32
               sub = Math.colorRgba 0.94f32 0.96f32 1.0f32 1.0f32
@@ -146,9 +146,9 @@ buildFrame st uiIn =
       ms = Rules.tickIntervalMs st.score
       spdRatio = Float32.fromInt (140 - ms) / 75.0f32
       ctx = Widgets.progressBar ctx &"SPEED" spdRatio 12.0f32
-      pauseLbl = case st.status of
-        Rules.Paused -> "PLAY"
-        _ -> "PAUSE"
+      pauseLbl = case st.status
+        | Rules.Paused -> "PLAY"
+        | _ -> "PAUSE"
       (ctx, pauseClicked) = Widgets.button ctx &pauseLbl 28.0f32
       (ctx, resetClicked) = Widgets.button ctx &"RESET" 28.0f32
       ctx = Widgets.label ctx &"WASD" 1.5f32

@@ -44,88 +44,93 @@ isEmpty m = m.count == 0
 
 nodeHeight : &Node k v -> Int
 nodeHeight n =
-  case n of
-    Empty -> 0
-    Branch h _ _ _ _ -> h
+  case n
+    | Empty -> 0
+    | Branch h _ _ _ _ -> h
+
+-- A representable AVL tree has height far below Int.maxValue. Bound the
+-- arithmetic even when reasoning about nodes without the AVL invariant.
+traversalFuel : &Node k v -> Int
+traversalFuel root = Int.saturatingAdd (nodeHeight root) 2
 
 mkBranch : k -> v -> Node k v -> Node k v -> Node k v
 mkBranch k v l r =
-  let h = 1 + Int.max (nodeHeight &l) (nodeHeight &r)
+  let h = Int.saturatingAdd (Int.max (nodeHeight &l) (nodeHeight &r)) 1
   in Branch h k v (Box.new l) (Box.new r)
 
 balanceFactor : &Node k v -> Int
 balanceFactor n =
-  case n of
-    Empty -> 0
-    Branch _ _ _ l r -> nodeHeight (Box.get l) - nodeHeight (Box.get r)
+  case n
+    | Empty -> 0
+    | Branch _ _ _ l r -> Int.saturatingSub (nodeHeight (Box.get l)) (nodeHeight (Box.get r))
 
 rotateRight : Node k v -> Node k v
 rotateRight n =
-  case n of
-    Branch _ k v lb rb ->
-      case Box.unbox lb of
-        Branch _ lk lv ll lr ->
+  case n
+    | Branch _ k v lb rb ->
+      case Box.unbox lb
+        | Branch _ lk lv ll lr ->
           let newRight = mkBranch k v (Box.unbox lr) (Box.unbox rb)
           in mkBranch lk lv (Box.unbox ll) newRight
-        Empty -> mkBranch k v Empty (Box.unbox rb)
-    Empty -> Empty
+        | Empty -> mkBranch k v Empty (Box.unbox rb)
+    | Empty -> Empty
 
 rotateLeft : Node k v -> Node k v
 rotateLeft n =
-  case n of
-    Branch _ k v lb rb ->
-      case Box.unbox rb of
-        Branch _ rk rv rl rr ->
+  case n
+    | Branch _ k v lb rb ->
+      case Box.unbox rb
+        | Branch _ rk rv rl rr ->
           let newLeft = mkBranch k v (Box.unbox lb) (Box.unbox rl)
           in mkBranch rk rv newLeft (Box.unbox rr)
-        Empty -> mkBranch k v (Box.unbox lb) Empty
-    Empty -> Empty
+        | Empty -> mkBranch k v (Box.unbox lb) Empty
+    | Empty -> Empty
 
 rebalance : k -> v -> Node k v -> Node k v -> Node k v
 rebalance k v l r =
-  let bf = nodeHeight &l - nodeHeight &r
-  in case bf > 1 of
-    True ->
+  let bf = Int.saturatingSub (nodeHeight &l) (nodeHeight &r)
+  in case
+    | bf > 1 ->
       let l =
-            case balanceFactor &l < 0 of
-              True -> rotateLeft l
-              False -> l
+            case
+              | balanceFactor &l < 0 -> rotateLeft l
+              | otherwise -> l
       in rotateRight (mkBranch k v l r)
-    False ->
-      case bf < -1 of
-        True ->
+    | otherwise ->
+      case
+        | bf < -1 ->
           let r =
-                case balanceFactor &r > 0 of
-                  True -> rotateRight r
-                  False -> r
+                case
+                  | balanceFactor &r > 0 -> rotateRight r
+                  | otherwise -> r
           in rotateLeft (mkBranch k v l r)
-        False -> mkBranch k v l r
+        | otherwise -> mkBranch k v l r
 
 insertNode : Node k v -> k -> v -> &(&k -> &k -> Ordering) -> Int -> (Node k v, Bool)
 insertNode node key val cmp rem decreases rem =
-  case rem <= 0 of
-    True -> (node, False)
-    False ->
-      case node of
-        Empty -> (mkBranch key val Empty Empty, True)
-        Branch h nk nv lb rb ->
-          case cmp &key &nk of
-            EQ -> (Branch h key val lb rb, False)
-            LT ->
+  case
+    | rem <= 0 -> (node, False)
+    | otherwise ->
+      case node
+        | Empty -> (mkBranch key val Empty Empty, True)
+        | Branch h nk nv lb rb ->
+          case cmp &key &nk
+            | EQ -> (Branch h key val lb rb, False)
+            | LT ->
               let (nextL, inserted) = insertNode (Box.unbox lb) key val cmp (rem - 1)
               in (rebalance nk nv nextL (Box.unbox rb), inserted)
-            GT ->
+            | GT ->
               let (nextR, inserted) = insertNode (Box.unbox rb) key val cmp (rem - 1)
               in (rebalance nk nv (Box.unbox lb) nextR, inserted)
 
 insertBy : BTreeMap k v -> k -> v -> (&k -> &k -> Ordering) -> BTreeMap k v
 insertBy (BTreeMap { root, count }) key val cmp =
-  let fuel = nodeHeight &root + 2
+  let fuel = traversalFuel &root
       (nextRoot, inserted) = insertNode root key val &cmp fuel
       nextCount =
-        case inserted of
-          True -> count + 1
-          False -> count
+        case
+          | inserted -> Int.saturatingAdd count 1
+          | otherwise -> count
   in BTreeMap { root = nextRoot, count = nextCount }
 
 insert : Ord k => BTreeMap k v -> k -> v -> BTreeMap k v
@@ -133,20 +138,20 @@ insert m key val = insertBy m key val (\a b -> Ord.compare a b)
 
 getNode : &'a Node k v -> &k -> (&k -> &k -> Ordering) -> Int -> Maybe (&'a v)
 getNode node key cmp rem decreases rem =
-  case rem <= 0 of
-    True -> Nothing
-    False ->
-      case node of
-        Empty -> Nothing
-        Branch _ nk nv lb rb ->
-          case cmp key nk of
-            EQ -> Just nv
-            LT -> getNode (Box.get lb) key cmp (rem - 1)
-            GT -> getNode (Box.get rb) key cmp (rem - 1)
+  case
+    | rem <= 0 -> Nothing
+    | otherwise ->
+      case node
+        | Empty -> Nothing
+        | Branch _ nk nv lb rb ->
+          case cmp key nk
+            | EQ -> Just nv
+            | LT -> getNode (Box.get lb) key cmp (rem - 1)
+            | GT -> getNode (Box.get rb) key cmp (rem - 1)
 
 getBy : &'a BTreeMap k v -> &k -> (&k -> &k -> Ordering) -> Maybe (&'a v)
 getBy m key cmp =
-  let fuel = nodeHeight &m.root + 2
+  let fuel = traversalFuel &m.root
   in getNode &m.root key cmp fuel
 
 get : Ord k => &'a BTreeMap k v -> &k -> Maybe (&'a v)
@@ -154,64 +159,64 @@ get m key = getBy m key (\a b -> Ord.compare a b)
 
 containsBy : &BTreeMap k v -> &k -> (&k -> &k -> Ordering) -> Bool
 containsBy m key cmp =
-  case getBy m key cmp of
-    Just _ -> True
-    Nothing -> False
+  case getBy m key cmp
+    | Just _ -> True
+    | Nothing -> False
 
 contains : Ord k => &BTreeMap k v -> &k -> Bool
 contains m key = containsBy m key (\a b -> Ord.compare a b)
 
 extractMin : Node k v -> Int -> (Node k v, Maybe (k, v))
 extractMin node rem decreases rem =
-  case rem <= 0 of
-    True -> (node, Nothing)
-    False ->
-      case node of
-        Empty -> (Empty, Nothing)
-        Branch _ k v lb rb ->
-          case Box.unbox lb of
-            Empty -> (Box.unbox rb, Just (k, v))
-            nonEmptyL ->
+  case
+    | rem <= 0 -> (node, Nothing)
+    | otherwise ->
+      case node
+        | Empty -> (Empty, Nothing)
+        | Branch _ k v lb rb ->
+          case Box.unbox lb
+            | Empty -> (Box.unbox rb, Just (k, v))
+            | nonEmptyL ->
               let (nextL, minPair) = extractMin nonEmptyL (rem - 1)
               in (rebalance k v nextL (Box.unbox rb), minPair)
 
 removeNode : Node k v -> &k -> &(&k -> &k -> Ordering) -> Int -> (Node k v, Maybe v)
 removeNode node key cmp rem decreases rem =
-  case rem <= 0 of
-    True -> (node, Nothing)
-    False ->
-      case node of
-        Empty -> (Empty, Nothing)
-        Branch _ nk nv lb rb ->
-          case cmp key &nk of
-            LT ->
+  case
+    | rem <= 0 -> (node, Nothing)
+    | otherwise ->
+      case node
+        | Empty -> (Empty, Nothing)
+        | Branch _ nk nv lb rb ->
+          case cmp key &nk
+            | LT ->
               let (nextL, removed) = removeNode (Box.unbox lb) key cmp (rem - 1)
               in (rebalance nk nv nextL (Box.unbox rb), removed)
-            GT ->
+            | GT ->
               let (nextR, removed) = removeNode (Box.unbox rb) key cmp (rem - 1)
               in (rebalance nk nv (Box.unbox lb) nextR, removed)
-            EQ ->
+            | EQ ->
               let l = Box.unbox lb
                   r = Box.unbox rb
-              in case l of
-                Empty -> (r, Just nv)
-                nonEmptyL ->
-                  case r of
-                    Empty -> (nonEmptyL, Just nv)
-                    nonEmptyR ->
+              in case l
+                | Empty -> (r, Just nv)
+                | nonEmptyL ->
+                  case r
+                    | Empty -> (nonEmptyL, Just nv)
+                    | nonEmptyR ->
                       let (nextR, minPair) = extractMin nonEmptyR (rem - 1)
-                      in case minPair of
-                        Just (sk, sv) -> (rebalance sk sv nonEmptyL nextR, Just nv)
-                        Nothing -> (nonEmptyL, Just nv)
+                      in case minPair
+                        | Just (sk, sv) -> (rebalance sk sv nonEmptyL nextR, Just nv)
+                        | Nothing -> (nonEmptyL, Just nv)
 
 removeBy : BTreeMap k v -> &k -> (&k -> &k -> Ordering) -> (BTreeMap k v, Maybe v)
 removeBy (BTreeMap { root, count }) key cmp =
-  let fuel = nodeHeight &root + 2
+  let fuel = traversalFuel &root
       (nextRoot, removed) = removeNode root key &cmp fuel
       nextCount =
-        case &removed of
-          Just _ -> count - 1
-          Nothing -> count
+        case &removed
+          | Just _ -> Int.saturatingSub count 1
+          | Nothing -> count
   in (BTreeMap { root = nextRoot, count = nextCount }, removed)
 
 remove : Ord k => BTreeMap k v -> &k -> (BTreeMap k v, Maybe v)
@@ -219,86 +224,86 @@ remove m key = removeBy m key (\a b -> Ord.compare a b)
 
 keysNode : &'a Node k v -> Array (&'a k) -> Int -> Array (&'a k)
 keysNode node acc rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
-      case node of
-        Empty -> acc
-        Branch _ nk _ lb rb ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
+      case node
+        | Empty -> acc
+        | Branch _ nk _ lb rb ->
           let acc = keysNode (Box.get lb) acc (rem - 1)
               acc = Array.push acc nk
           in keysNode (Box.get rb) acc (rem - 1)
 
 keys : &'a BTreeMap k v -> Array (&'a k)
-keys m = keysNode &m.root [] (nodeHeight &m.root + 2)
+keys m = keysNode &m.root [] (traversalFuel &m.root)
 
 foldNode : &Node k v -> b -> &(b -> &k -> &v -> b) -> Int -> b
 foldNode node acc f rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
-      case node of
-        Empty -> acc
-        Branch _ nk nv lb rb ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
+      case node
+        | Empty -> acc
+        | Branch _ nk nv lb rb ->
           let acc = foldNode (Box.get lb) acc f (rem - 1)
               acc = f acc nk nv
           in foldNode (Box.get rb) acc f (rem - 1)
 
 fold : &BTreeMap k v -> b -> (b -> &k -> &v -> b) -> b
-fold m init f = foldNode &m.root init &f (nodeHeight &m.root + 2)
+fold m init f = foldNode &m.root init &f (traversalFuel &m.root)
 
 valuesNode : &'a Node k v -> Array (&'a v) -> Int -> Array (&'a v)
 valuesNode node acc rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
-      case node of
-        Empty -> acc
-        Branch _ _ nv lb rb ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
+      case node
+        | Empty -> acc
+        | Branch _ _ nv lb rb ->
           let acc = valuesNode (Box.get lb) acc (rem - 1)
               acc = Array.push acc nv
           in valuesNode (Box.get rb) acc (rem - 1)
 
 values : &'a BTreeMap k v -> Array (&'a v)
-values m = valuesNode &m.root [] (nodeHeight &m.root + 2)
+values m = valuesNode &m.root [] (traversalFuel &m.root)
 
 entriesNode : &'a Node k v -> Array (&'a k, &'a v) -> Int -> Array (&'a k, &'a v)
 entriesNode node acc rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
-      case node of
-        Empty -> acc
-        Branch _ nk nv lb rb ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
+      case node
+        | Empty -> acc
+        | Branch _ nk nv lb rb ->
           let acc = entriesNode (Box.get lb) acc (rem - 1)
               acc = Array.push acc (nk, nv)
           in entriesNode (Box.get rb) acc (rem - 1)
 
 entries : &'a BTreeMap k v -> Array (&'a k, &'a v)
-entries m = entriesNode &m.root [] (nodeHeight &m.root + 2)
+entries m = entriesNode &m.root [] (traversalFuel &m.root)
 
 intoEntriesNode : Node k v -> Array (k, v) -> Int -> Array (k, v)
 intoEntriesNode node acc rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
-      case node of
-        Empty -> acc
-        Branch _ nk nv lb rb ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
+      case node
+        | Empty -> acc
+        | Branch _ nk nv lb rb ->
           let acc = intoEntriesNode (Box.unbox lb) acc (rem - 1)
               acc = Array.push acc (nk, nv)
           in intoEntriesNode (Box.unbox rb) acc (rem - 1)
 
 intoEntries : BTreeMap k v -> Array (k, v)
 intoEntries (BTreeMap { root, count = _ }) =
-  let fuel = nodeHeight &root + 2
+  let fuel = traversalFuel &root
   in intoEntriesNode root [] fuel
 
 getOrBy : &'a BTreeMap k v -> &k -> &'a v -> (&k -> &k -> Ordering) -> &'a v
 getOrBy m key fallback cmp =
-  case getBy m key cmp of
-    Just v -> v
-    Nothing -> fallback
+  case getBy m key cmp
+    | Just v -> v
+    | Nothing -> fallback
 
 getOr : Ord k => &'a BTreeMap k v -> &k -> &'a v -> &'a v
 getOr m key fallback = getOrBy m key fallback (\a b -> Ord.compare a b)
@@ -306,44 +311,44 @@ getOr m key fallback = getOrBy m key fallback (\a b -> Ord.compare a b)
 -- Single-pass insert, in-place modify (zero rebalancing/cloning on overwrite), or remove.
 updateNode : Node k v -> k -> (Maybe v -> Maybe v) -> &(&k -> &k -> Ordering) -> Int -> (Node k v, Int)
 updateNode node key f cmp rem decreases rem =
-  case rem <= 0 of
-    True -> (node, 0)
-    False ->
-      case node of
-        Empty ->
-          case f Nothing of
-            Nothing -> (Empty, 0)
-            Just nv -> (mkBranch key nv Empty Empty, 1)
-        Branch h nk nv lb rb ->
-          case cmp &key &nk of
-            LT ->
+  case
+    | rem <= 0 -> (node, 0)
+    | otherwise ->
+      case node
+        | Empty ->
+          case f Nothing
+            | Nothing -> (Empty, 0)
+            | Just nv -> (mkBranch key nv Empty Empty, 1)
+        | Branch h nk nv lb rb ->
+          case cmp &key &nk
+            | LT ->
               let (nextL, delta) = updateNode (Box.unbox lb) key f cmp (rem - 1)
               in (rebalance nk nv nextL (Box.unbox rb), delta)
-            GT ->
+            | GT ->
               let (nextR, delta) = updateNode (Box.unbox rb) key f cmp (rem - 1)
               in (rebalance nk nv (Box.unbox lb) nextR, delta)
-            EQ ->
-              case f (Just nv) of
-                Just nv2 -> (Branch h nk nv2 lb rb, 0)
-                Nothing ->
+            | EQ ->
+              case f (Just nv)
+                | Just nv2 -> (Branch h nk nv2 lb rb, 0)
+                | Nothing ->
                   let l = Box.unbox lb
                       r = Box.unbox rb
-                  in case l of
-                    Empty -> (r, -1)
-                    nonEmptyL ->
-                      case r of
-                        Empty -> (nonEmptyL, -1)
-                        nonEmptyR ->
+                  in case l
+                    | Empty -> (r, -1)
+                    | nonEmptyL ->
+                      case r
+                        | Empty -> (nonEmptyL, -1)
+                        | nonEmptyR ->
                           let (nextR, minPair) = extractMin nonEmptyR (rem - 1)
-                          in case minPair of
-                            Just (sk, sv) -> (rebalance sk sv nonEmptyL nextR, -1)
-                            Nothing -> (nonEmptyL, -1)
+                          in case minPair
+                            | Just (sk, sv) -> (rebalance sk sv nonEmptyL nextR, -1)
+                            | Nothing -> (nonEmptyL, -1)
 
 updateBy : BTreeMap k v -> k -> (Maybe v -> Maybe v) -> (&k -> &k -> Ordering) -> BTreeMap k v
 updateBy (BTreeMap { root, count }) key f cmp =
-  let fuel = nodeHeight &root + 2
+  let fuel = traversalFuel &root
       (nextRoot, delta) = updateNode root key f &cmp fuel
-  in BTreeMap { root = nextRoot, count = count + delta }
+  in BTreeMap { root = nextRoot, count = Int.saturatingAdd count delta }
 
 update : Ord k => BTreeMap k v -> k -> (Maybe v -> Maybe v) -> BTreeMap k v
 update m key f = updateBy m key f (\a b -> Ord.compare a b)
@@ -354,9 +359,9 @@ test_btreemap_ops () =
       m = update m "b" (\_ -> Just 20)
       m = update m "a" (\_ -> Just 10)
       m = update m "c" (\_ -> Just 30)
-      m = update m "b" (\cur -> case cur of
-        Just n -> Just (n + 5)
-        Nothing -> Just 0)
+      m = update m "b" (\cur -> case cur
+        | Just n -> Just (n + 5)
+        | Nothing -> Just 0)
       m = update m "z" (\_ -> Nothing)
       vs = values &m
       es = entries &m

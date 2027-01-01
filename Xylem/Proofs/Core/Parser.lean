@@ -315,6 +315,7 @@ private theorem collectApp_eq_appSpine : ∀ (e : Expr) (acc : List Expr),
   | .hole _ _, _ | .tuple _ _, _ | .arrayLit _ _, _ | .recordLit _ _ _, _
   | .recordUpdate _ _ _, _ | .fieldAccess _ _ _, _ | .borrow _ _, _ | .copyExpr _ _, _
   | .unary _ _ _, _ | .binary _ _ _ _, _ | .lambda _ _ _, _ | .letIn _ _ _, _
+  | .loopIn _ _ _ _ _, _ | .recur _ _, _
   | .caseOf _ _ _, _ | .caseGuards _ _, _ | .tryExpr _ _, _ => by
     simp [desugarPipe.collectApp, appSpine]
 
@@ -331,6 +332,7 @@ private theorem appSpine_head_not_app : ∀ (e : Expr) (g a : Expr) (s : Span),
   | .recordLit _ _ _, _, _, _ | .recordUpdate _ _ _, _, _, _ | .fieldAccess _ _ _, _, _, _
   | .borrow _ _, _, _, _ | .copyExpr _ _, _, _, _ | .unary _ _ _, _, _, _
   | .binary _ _ _ _, _, _, _ | .lambda _ _ _, _, _, _ | .letIn _ _ _, _, _, _
+  | .loopIn _ _ _ _ _, _, _, _ | .recur _ _, _, _, _
   | .caseOf _ _ _, _, _, _ | .caseGuards _ _, _, _, _ | .tryExpr _ _, _, _, _ => fun h => by cases h
 
 private theorem appSpine_foldl_app (head : Expr) (args : List Expr) :

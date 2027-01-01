@@ -619,6 +619,11 @@ def CoreExpr.ty : CoreExpr -> Ty
   | .caseInt _ _ _ t => t
   | .trap _ t => t
 
+/-- `$loop$` is reserved in canonical names. Ignore specialization suffixes: a
+    polymorphic source function actually named `loop` has a name like `M$loop$$...`. -/
+def isLoopInstance (name : String) : Bool :=
+  ((name.splitOn "$$").headD name).contains "$loop$"
+
 structure CoreFn where
   name : String
   params : List (String × Ty)

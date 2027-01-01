@@ -1,0 +1,5 @@
+proof Std.StrSlice
+
+-- StrSlice is a String in HOL; the cursors count bytes, not characters.
+traps_unless trimStartLoop (sv : String) (idx : Int) (rem : Int) : 0 <= idx /\ idx + rem <= String.length sv
+traps_unless trimEndLoop (sv : String) (endIdx : Int) : endIdx <= String.length sv

@@ -7,12 +7,12 @@ main : Console -> Console
 main c =
   let exprSrc = "3 * 4 + 2 * 5 + -2"
       sym = Eval.symRoundtrip 42
-      line = case Graph.runAstAndGraphPipeline &exprSrc of
-        Err msg -> String.append "error=" msg
-        Ok (Graph.GraphReport { parsedVal, scaledVal, arenaOps, gcBefore, gcAfter1, gcAfter2, staleGone, cycleWeight, uniqueLabels, orderedLabelCount }) ->
-          let staleInt = case staleGone of
-                True -> 1
-                False -> 0
+      line = case Graph.runAstAndGraphPipeline &exprSrc
+        | Err msg -> String.append "error=" msg
+        | Ok (Graph.GraphReport { parsedVal, scaledVal, arenaOps, gcBefore, gcAfter1, gcAfter2, staleGone, cycleWeight, uniqueLabels, orderedLabelCount }) ->
+          let staleInt = case
+                | staleGone -> 1
+                | otherwise -> 0
               s1 = String.append "val=" (String.fromInt parsedVal)
               s2 = String.append s1 " scaled="
               s3 = String.append s2 (String.fromInt scaledVal)

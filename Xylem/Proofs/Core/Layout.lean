@@ -307,7 +307,7 @@ private def layoutNonEofStep (tok : Token) (rest : List Token) (st : LayoutState
       || tok.kind == TokKind.rBrace || tok.kind == TokKind.rBracket
       || (tok.kind == TokKind.comma && hasEnclosingDelim st.frames)
   let (st1, openedNow, closedEmptyLet) :=
-    match st.pending with
+    match pendingBlock st tok rest with
     | some k =>
       if k == BlockKind.letBlock && tok.kind == TokKind.kwIn then
         let st' := emit (emit { st with pending := none } (Token.mk .vOpen sp)) (Token.mk .vClose sp)
@@ -360,7 +360,7 @@ private def layoutNonEofStep (tok : Token) (rest : List Token) (st : LayoutState
   | .kwLet => emit { st2 with pending := some BlockKind.letBlock, prevLine := line } tok
   | .kwOf => emit { st2 with pending := some BlockKind.caseBlock, prevLine := line } tok
   | .kwCase =>
-    let nextIsPipe := match rest with | nextTok :: _ => nextTok.kind == TokKind.pipe | [] => false
+    let nextIsPipe := match (generalizing := false) rest with | nextTok :: _ => nextTok.kind == TokKind.pipe | [] => false
     let pend : Option BlockKind := if nextIsPipe then some BlockKind.guardBlock else none
     emit { st2 with pending := pend, prevLine := line } tok
   | _ => emit { st2 with prevLine := line } tok
@@ -384,7 +384,7 @@ private theorem layoutNonEofStep_inv (tok : Token) (rest : List Token) (st : Lay
   have hP1 :
       ∀ (isExp : Bool),
       let p :=
-        match st.pending with
+        match pendingBlock st tok rest with
         | some k =>
           if k == BlockKind.letBlock && tok.kind == TokKind.kwIn then
             (emit (emit { st with pending := none } (Token.mk .vOpen tok.span)) (Token.mk .vClose tok.span), true, true)
@@ -400,7 +400,7 @@ private theorem layoutNonEofStep_inv (tok : Token) (rest : List Token) (st : Lay
       dyckBalance 0 p.1.out.reverse = some (countIndented p.1.frames) ∧
       stripVirtual p.1.out.reverse = stripVirtual st.out.reverse := by
     intro isExp
-    cases st.pending with
+    cases pendingBlock st tok rest with
     | none => exact ⟨hBal, rfl⟩
     | some k =>
       dsimp only
@@ -491,7 +491,7 @@ private theorem layoutNonEofStep_inv (tok : Token) (rest : List Token) (st : Lay
         | .kwLet => emit { st2 with pending := some BlockKind.letBlock, prevLine := tok.span.startPos.line } tok
         | .kwOf => emit { st2 with pending := some BlockKind.caseBlock, prevLine := tok.span.startPos.line } tok
         | .kwCase =>
-          let nextIsPipe := match rest with | nextTok :: _ => nextTok.kind == TokKind.pipe | [] => false
+          let nextIsPipe := match (generalizing := false) rest with | nextTok :: _ => nextTok.kind == TokKind.pipe | [] => false
           let pend : Option BlockKind := if nextIsPipe then some BlockKind.guardBlock else none
           emit { st2 with pending := pend, prevLine := tok.span.startPos.line } tok
         | _ => emit { st2 with prevLine := tok.span.startPos.line } tok
@@ -527,7 +527,7 @@ private theorem layoutNonEofStep_inv (tok : Token) (rest : List Token) (st : Lay
       || (tok.kind == TokKind.comma && hasEnclosingDelim st.frames)
   have h1 := hP1 isExp
   let p :=
-    match st.pending with
+    match pendingBlock st tok rest with
     | some k =>
       if k == BlockKind.letBlock && tok.kind == TokKind.kwIn then
         (emit (emit { st with pending := none } (Token.mk .vOpen tok.span)) (Token.mk .vClose tok.span), true, true)

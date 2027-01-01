@@ -37,20 +37,20 @@ record SnakeState =
 
 bodyContainsLoop : &Array Cell -> Int -> Int -> Int -> Int -> Bool
 bodyContainsLoop body x y i rem decreases rem =
-  case rem <= 0 of
-    True -> False
-    False ->
+  case
+    | rem <= 0 -> False
+    | otherwise ->
       let c = Array.get body i
-      in case c.x == x && c.y == y of
-        True -> True
-        False -> bodyContainsLoop body x y (i + 1) (rem - 1)
+      in case
+        | c.x == x && c.y == y -> True
+        | otherwise -> bodyContainsLoop body x y (i + 1) (rem - 1)
 
 bodyContains : &Array Cell -> Int -> Int -> Int -> Bool
 bodyContains body x y checkLen =
   let n = Array.length body
-      lim = case checkLen < n of
-        True -> checkLen
-        False -> n
+      lim = case
+        | checkLen < n -> checkLen
+        | otherwise -> n
   in bodyContainsLoop body x y 0 lim
 
 -- Scan linearly from random cell index `(0..319)` to guarantee food always spawns on an empty tile.
@@ -61,12 +61,12 @@ findFreeCellLoop body idx rem decreases rem =
       wrapped = idx % total
       cx = wrapped % w
       cy = wrapped / w
-  in case rem <= 0 of
-    True -> Cell { x = cx, y = cy }
-    False ->
-      case bodyContains body cx cy (Array.length body) of
-        False -> Cell { x = cx, y = cy }
-        True -> findFreeCellLoop body (wrapped + 1) (rem - 1)
+  in case
+    | rem <= 0 -> Cell { x = cx, y = cy }
+    | otherwise ->
+      case
+        | not (bodyContains body cx cy (Array.length body)) -> Cell { x = cx, y = cy }
+        | otherwise -> findFreeCellLoop body (wrapped + 1) (rem - 1)
 
 spawnFood : &Array Cell -> Rand.Rng -> (Cell, Rand.Rng)
 spawnFood body rng =
@@ -114,10 +114,10 @@ queueTurn (SnakeState { body, dir, queuedDir, food, score, bestScore, status, ti
 
 togglePause : SnakeState -> SnakeState
 togglePause (SnakeState { body, dir, queuedDir, food, score, bestScore, status, tickCount, rng }) =
-  let nextStatus = case status of
-        Rules.Playing -> Rules.Paused
-        Rules.Paused -> Rules.Playing
-        Rules.GameOver -> Rules.GameOver
+  let nextStatus = case status
+        | Rules.Playing -> Rules.Paused
+        | Rules.Paused -> Rules.Playing
+        | Rules.GameOver -> Rules.GameOver
   in SnakeState
     { body = body
     , dir = dir
@@ -133,39 +133,39 @@ togglePause (SnakeState { body, dir, queuedDir, food, score, bestScore, status, 
 -- Prepend new head cell and keep `keepCount` segments from the old body.
 advanceBodyLoop : &Array Cell -> Int -> Int -> Array Cell -> Array Cell
 advanceBodyLoop old i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let seg = copy (Array.get old i)
       in advanceBodyLoop old (i + 1) (rem - 1) (Array.push acc seg)
 
 advanceBody : &Array Cell -> Cell -> Bool -> Array Cell
 advanceBody old newHead grow =
   let n = Array.length old
-      keep = case grow of
-        True -> n
-        False ->
-          case n > 0 of
-            True -> n - 1
-            False -> 0
+      keep = case
+        | grow -> n
+        | otherwise ->
+          case
+            | n > 0 -> n - 1
+            | otherwise -> 0
   in advanceBodyLoop old 0 keep [newHead]
 
 stepSnake : SnakeState -> (SnakeState, TickEvent)
 stepSnake (SnakeState { body, dir, queuedDir, food, score, bestScore, status, tickCount, rng }) =
-  case status of
-    Rules.Paused ->
+  case status
+    | Rules.Paused ->
       (SnakeState { body, dir, queuedDir, food, score, bestScore, status, tickCount, rng }, EvNone)
-    Rules.GameOver ->
+    | Rules.GameOver ->
       (SnakeState { body, dir, queuedDir, food, score, bestScore, status, tickCount, rng }, EvNone)
-    Rules.Playing ->
+    | Rules.Playing ->
       let nextDir = Rules.turnDir dir queuedDir
-          head = case Array.length &body > 0 of
-            True -> copy (Array.get &body 0)
-            False -> Cell { x = 10, y = 8 }
+          head = case
+            | Array.length &body > 0 -> copy (Array.get &body 0)
+            | otherwise -> Cell { x = 10, y = 8 }
           nx = Rules.nextHeadX head.x nextDir
           ny = Rules.nextHeadY head.y nextDir
-      in case Rules.inBounds nx ny of
-        False ->
+      in case
+        | not (Rules.inBounds nx ny) ->
           (SnakeState
             { body = body
             , dir = nextDir
@@ -177,18 +177,18 @@ stepSnake (SnakeState { body, dir, queuedDir, food, score, bestScore, status, ti
             , tickCount = tickCount + 1
             , rng = rng
             }, EvDied)
-        True ->
+        | otherwise ->
           let ate = nx == food.x && ny == food.y
               n = Array.length &body
               -- Authentic Snake rule: if not growing, the tail vacates its square this tick.
-              collideLen = case ate of
-                True -> n
-                False ->
-                  case n > 0 of
-                    True -> n - 1
-                    False -> 0
-          in case bodyContains &body nx ny collideLen of
-            True ->
+              collideLen = case
+                | ate -> n
+                | otherwise ->
+                  case
+                    | n > 0 -> n - 1
+                    | otherwise -> 0
+          in case
+            | bodyContains &body nx ny collideLen ->
               (SnakeState
                 { body = body
                 , dir = nextDir
@@ -200,10 +200,10 @@ stepSnake (SnakeState { body, dir, queuedDir, food, score, bestScore, status, ti
                 , tickCount = tickCount + 1
                 , rng = rng
                 }, EvDied)
-            False ->
+            | otherwise ->
               let nextBody = advanceBody &body (Cell { x = nx, y = ny }) ate
-              in case ate of
-                False ->
+              in case
+                | not ate ->
                   (SnakeState
                     { body = nextBody
                     , dir = nextDir
@@ -215,14 +215,14 @@ stepSnake (SnakeState { body, dir, queuedDir, food, score, bestScore, status, ti
                     , tickCount = tickCount + 1
                     , rng = rng
                     }, EvNone)
-                True ->
+                | otherwise ->
                   let nextScore = Rules.stepScore score
                       nextBest = Rules.maxScore bestScore nextScore
                       (nextFood, nextRng) = spawnFood &nextBody rng
                       totalCells = Rules.gridWidth () * Rules.gridHeight ()
-                      nextStatus = case Array.length &nextBody >= totalCells of
-                        True -> Rules.GameOver
-                        False -> Rules.Playing
+                      nextStatus = case
+                        | Array.length &nextBody >= totalCells -> Rules.GameOver
+                        | otherwise -> Rules.Playing
                   in (SnakeState
                     { body = nextBody
                     , dir = nextDir

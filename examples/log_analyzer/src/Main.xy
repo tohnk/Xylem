@@ -20,18 +20,18 @@ main c =
   let inPath = "out/stress_log_input.txt"
       outPath = "out/stress_log_report.txt"
       sample = "INFO|api|12\nWARN|api|38\nERROR|db|180\nERROR|db|220\nINFO|auth|15\nERROR|auth|95\ncorrupt_line\n   \nINFO|db|50\n"
-      _ = case File.openWrite &inPath of
-        Ok fw ->
+      _ = case File.openWrite &inPath
+        | Ok fw ->
           let _ = File.write !fw &sample
               _ = File.close fw
           in ()
-        Err _ -> ()
-      c = case runPipeline &inPath &outPath of
-        Ok report -> Console.print c &report
-        Err err -> Console.print c &(IoError.debug &err)
+        | Err _ -> ()
+      c = case runPipeline &inPath &outPath
+        | Ok report -> Console.print c &report
+        | Err err -> Console.print c &(IoError.debug &err)
       missingPath = "out/does_not_exist_stress_log.txt"
-      c = case runPipeline &missingPath &outPath of
-        Err NotFound -> Console.print c &"missing_file=NotFound"
-        Err err -> Console.print c &(IoError.debug &err)
-        Ok _ -> Console.print c &"missing_file=unexpected_ok"
+      c = case runPipeline &missingPath &outPath
+        | Err NotFound -> Console.print c &"missing_file=NotFound"
+        | Err err -> Console.print c &(IoError.debug &err)
+        | Ok _ -> Console.print c &"missing_file=unexpected_ok"
   in c

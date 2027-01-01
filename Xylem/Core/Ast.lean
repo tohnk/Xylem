@@ -107,6 +107,9 @@ mutual
     | letIn (binds : List LetBind) (body : Expr) (span : Span)
     | caseOf (scrut : Expr) (arms : List CaseArm) (span : Span)
     | caseGuards (guards : List GuardBranch) (span : Span)
+    -- The parser binds initializers with an ordinary surrounding let, in source order.
+    | loopIn (label : Option String) (slots : List String) (decreases : Option Expr) (body : Expr) (span : Span)
+    | recur (updates : List (String × Expr)) (span : Span)
     | tryExpr (inner : Expr) (span : Span)
     deriving Repr, BEq
 
@@ -257,6 +260,7 @@ def Expr.span : Expr -> Span
   | .letIn _ _ s => s
   | .caseOf _ _ s => s
   | .caseGuards _ s => s
+  | .loopIn _ _ _ _ s | .recur _ s => s
   | .tryExpr _ s => s
 
 def Pat.span : Pat -> Span

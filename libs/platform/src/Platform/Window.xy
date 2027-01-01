@@ -20,34 +20,34 @@ linear record Window =
 open : &String -> Int -> Int -> Result Types.PlatError Window
 open title w h =
   let hId = Platform.windowOpen (String.asSlice title) w h
-  in case hId <= 0 of
-    True -> Err (Types.WindowOpenFailed hId)
-    False -> Ok (Window { id = hId })
+  in case
+    | hId <= 0 -> Err (Types.WindowOpenFailed hId)
+    | otherwise -> Ok (Window { id = hId })
 
 decodeEventsLoop : &Array Platform.RawEvent -> Int -> Int -> Array Types.Event -> Array Types.Event
 decodeEventsLoop raw i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let ev = Array.get raw i
           kind = Int32.toInt ev.kind
           code = Int32.toInt ev.code
-          acc = case kind of
-            1 -> Array.push acc Types.CloseRequested
-            2 ->
-              let rw = case Float32.toInt ev.x of
-                    Just n -> n
-                    Nothing -> 0
-                  rh = case Float32.toInt ev.y of
-                    Just n -> n
-                    Nothing -> 0
+          acc = case kind
+            | 1 -> Array.push acc Types.CloseRequested
+            | 2 ->
+              let rw = case Float32.toInt ev.x
+                    | Just n -> n
+                    | Nothing -> 0
+                  rh = case Float32.toInt ev.y
+                    | Just n -> n
+                    | Nothing -> 0
               in Array.push acc (Types.Resize rw rh)
-            3 -> Array.push acc (Types.KeyDown (Types.keyCodeFromMac code))
-            4 -> Array.push acc (Types.KeyUp (Types.keyCodeFromMac code))
-            5 -> Array.push acc (Types.MouseMove ev.x ev.y)
-            6 -> Array.push acc (Types.MouseDown code ev.x ev.y)
-            7 -> Array.push acc (Types.MouseUp code ev.x ev.y)
-            _ -> acc
+            | 3 -> Array.push acc (Types.KeyDown (Types.keyCodeFromMac code))
+            | 4 -> Array.push acc (Types.KeyUp (Types.keyCodeFromMac code))
+            | 5 -> Array.push acc (Types.MouseMove ev.x ev.y)
+            | 6 -> Array.push acc (Types.MouseDown code ev.x ev.y)
+            | 7 -> Array.push acc (Types.MouseUp code ev.x ev.y)
+            | _ -> acc
       in decodeEventsLoop raw (i + 1) (rem - 1) acc
 
 pollEvents : &Window -> Array Types.Event
@@ -55,9 +55,9 @@ pollEvents win =
   let blank = Platform.RawEvent { kind = 0i32, code = 0i32, x = 0.0f32, y = 0.0f32 }
       buf = Array.replicate 64 blank
       (filled, count) = Platform.windowPollEvents win.id buf
-  in case count <= 0 of
-    True -> []
-    False -> decodeEventsLoop &filled 0 count []
+  in case
+    | count <= 0 -> []
+    | otherwise -> decodeEventsLoop &filled 0 count []
 
 shouldClose : &Window -> Bool
 shouldClose win = Platform.windowShouldClose win.id

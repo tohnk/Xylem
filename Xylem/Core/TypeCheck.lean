@@ -1813,11 +1813,19 @@ private structure NumOpConstraint where
   ty : InferTy
   span : Span
 
+/-- Reserved parameter suffix; unavailable to source binders. Also used by the Isar parser. -/
+def loopParamSuffix : String := "$slot"
+
 private structure LocalBinding where
   id : Nat
   name : String
   ty : InferTy
   span : Span
+
+  -- The source spelling can be shadowed, but an implicit carry always denotes this parameter.
+  internalName : Option String := none
+
+private def LocalBinding.ref (b : LocalBinding) : String := b.internalName.getD b.name
 
 private structure ImportScope where
   aliasName : String
@@ -1866,6 +1874,9 @@ private structure TCState where
   hashChecks : List EqConstraint := []
   affineChecks : List AffineKindConstraint
   numChecks : List NumOpConstraint := []
+  -- Private loop helpers share the enclosing declaration's inference substitution.
+  loops : List (String × TFn) := []
+  loopCopies : List LocalBinding := []
 
 /-- Peel ALL outer `.borrow` layers from a resolved `InferTy`, returning the innermost explicit
     lifetime (if any) and the underlying non-borrow type. -/
@@ -1898,7 +1909,7 @@ private def freshBind (name : String) (ty : InferTy) (span : Span) (st : TCState
 
 private def lookupLocal (name : String) : List LocalBinding -> Option LocalBinding
   | [] => none
-  | b :: rest => if b.name == name then some b else lookupLocal name rest
+  | b :: rest => if b.name == name || b.ref == name then some b else lookupLocal name rest
 
 private def lookupTopScheme (name : String) : List (String × String × Scheme) -> Option (String × Scheme)
   | [] => none
@@ -2425,6 +2436,7 @@ private def resolveRecordField (tenv : TypeEnv) (linearVars : List Nat) (sp : Sp
 private structure ResolveCtx where
   curLayer : Layer
   curFnName : String
+  loopSelf : Option String := none
   tenv : TypeEnv
   tops : List (String × String × Scheme)
   imports : List ImportScope
@@ -2566,12 +2578,82 @@ private def collectTExprMovedVars (fuel : Nat) (tenv : TypeEnv) (linVars : List 
         (match g.cond with | some c => collectTExprMovedVars fuel' tenv linVars s c | none => []) ++
         collectTExprMovedVars fuel' tenv linVars s g.body) []
 
+private def collectAstPatNames (fuel : Nat) (p : Pat) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match p with
+    | .wild _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => []
+    | .var name _ => [name]
+    | .tuple elems _ => elems.foldl (fun acc e => acc ++ collectAstPatNames fuel' e) []
+    | .ctor _ args _ => args.foldl (fun acc a => acc ++ collectAstPatNames fuel' a) []
+    | .record _ fields _ _ => fields.foldl (fun acc (_, fp) => acc ++ collectAstPatNames fuel' fp) []
+
+/-- Free names under lexical shadowing. The second use of this walk, for still unsolved
+    loop captures, omits explicitly borrowed places, so `&xs` can infer an owned array
+    even when its enclosing function has no type annotation. -/
+private def collectAstNames (includeLoans : Bool) (fuel : Nat) (bound : List String) (e : Expr) : List String :=
+  match fuel with
+  | 0 => []
+  | fuel' + 1 =>
+    match e with
+    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
+    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
+    | .qualVar _ _ _ | .ctor _ _ | .qualCtor _ _ _ | .hole _ _ => []
+    | .var name _ => if bound.contains name then [] else [name]
+    | .tuple elems _ | .arrayLit elems _ =>
+      elems.foldl (fun acc el => acc ++ collectAstNames includeLoans fuel' bound el) []
+    | .loopIn _ names d body _ =>
+      let scope := names ++ bound
+      (d.toList ++ [body]).flatMap (collectAstNames includeLoans fuel' scope)
+    | .recur fields _ | .recordLit _ fields _ =>
+      fields.foldl (fun acc (_, fe) => acc ++ collectAstNames includeLoans fuel' bound fe) []
+    | .recordUpdate base updates _ =>
+      let bvs := collectAstNames includeLoans fuel' bound base
+      updates.foldl (fun acc (_, ue) => acc ++ collectAstNames includeLoans fuel' bound ue) bvs
+    | .borrow (.var name _) _ => if !includeLoans || bound.contains name then [] else [name]
+    | .fieldAccess target _ _ | .borrow target _ | .copyExpr target _ | .unary _ target _ | .tryExpr target _ =>
+      collectAstNames includeLoans fuel' bound target
+    | .binary _ lhs rhs _ =>
+      collectAstNames includeLoans fuel' bound lhs ++ collectAstNames includeLoans fuel' bound rhs
+    | .app fn arg _ =>
+      collectAstNames includeLoans fuel' bound fn ++ collectAstNames includeLoans fuel' bound arg
+    | .lambda params body _ =>
+      let pNames := params.foldl (fun acc p => acc ++ collectAstPatNames 64 p) []
+      collectAstNames includeLoans fuel' (pNames ++ bound) body
+    | .letIn binds body _ =>
+      let (curBound, accVars) := binds.foldl (fun (b, acc) lb =>
+        let rvs := collectAstNames includeLoans fuel' b lb.rhs
+        let pns := collectAstPatNames 64 lb.pat
+        (pns ++ b, acc ++ rvs)) (bound, [])
+      accVars ++ collectAstNames includeLoans fuel' curBound body
+    | .caseOf scrut arms _ =>
+      let svs := collectAstNames includeLoans fuel' bound scrut
+      arms.foldl (fun acc arm =>
+        let armBound := collectAstPatNames 64 arm.pat ++ bound
+        let gvs := arm.guards.foldl (fun gacc g =>
+          let cvs := match g.cond with | some c => collectAstNames includeLoans fuel' armBound c | none => []
+          gacc ++ cvs ++ collectAstNames includeLoans fuel' armBound g.body) []
+        let bvs := match arm.body with | some b => collectAstNames includeLoans fuel' armBound b | none => []
+        acc ++ gvs ++ bvs) svs
+    | .caseGuards guards _ =>
+      guards.foldl (fun acc g =>
+        let cvs := match g.cond with | some c => collectAstNames includeLoans fuel' bound c | none => []
+        acc ++ cvs ++ collectAstNames includeLoans fuel' bound g.body) []
+
+private def collectAstFreeVars := collectAstNames true
+
+private def dedupStrings (xs : List String) : List String :=
+  xs.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) []
+
 private def exprHasUnscopedTry (fuel : Nat) (e : Expr) : Bool :=
   match fuel with
   | 0 => false
   | fuel' + 1 =>
     match e with
     | .tryExpr _ _ => true
+    | .loopIn _ _ _ body _ => exprHasUnscopedTry fuel' body
+    | .recur us _ => us.any (fun (_, e) => exprHasUnscopedTry fuel' e)
     | .lambda _ _ _ => false
     | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
     | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _
@@ -2599,45 +2681,50 @@ private def exprHasUnscopedTry (fuel : Nat) (e : Expr) : Bool :=
         (match g.cond with | some c => exprHasUnscopedTry fuel' c | none => false) ||
         exprHasUnscopedTry fuel' g.body)
 
-private def extractExprTryBinds (fuel : Nat) (e : Expr) (counter : Nat) :
+private def extractExprTryBinds (fuel : Nat) (e : Expr) (counter : Nat) (nested := false) :
     Except TypeError (Expr × List LetBind × Nat) := do
   match fuel with
   | 0 => throw { span := e.span, message := "internal `try` lowering recursion limit exceeded" }
   | fuel' + 1 =>
     match e with
+    | .letIn _ (.loopIn ..) sp =>
+      -- Only lift the whole expression, never an individual `try` across an iteration.
+      if !nested || !exprHasUnscopedTry 128 e then return (e, [], counter)
+      let name := s!"loopValue${sp.startPos.offset}_{counter}"
+      return (.var name sp, [{ pat := .var name sp, rhs := e, span := sp }], counter + 1)
     | .tryExpr inner sp =>
-      let (inner', b1, c1) <- extractExprTryBinds fuel' inner counter
+      let (inner', b1, c1) <- extractExprTryBinds fuel' inner counter true
       let v := s!"tryExpr${sp.startPos.offset}_{c1}"
       let bind : LetBind := { pat := .var v sp, rhs := inner', kind := .tryBind, span := sp }
       return (.var v sp, b1 ++ [bind], c1 + 1)
     | .binary op l r sp =>
-      let (l', b1, c1) <- extractExprTryBinds fuel' l counter
+      let (l', b1, c1) <- extractExprTryBinds fuel' l counter true
       if (op == .and || op == .or) && exprHasUnscopedTry 128 r then
         throw { span := r.span, message := "cannot use `try` on the right-hand side of short-circuit `&&`/`||`; bind it in a `let` or `case` branch first" }
-      let (r', b2, c2) <- extractExprTryBinds fuel' r c1
+      let (r', b2, c2) <- extractExprTryBinds fuel' r c1 true
       return (.binary op l' r' sp, b1 ++ b2, c2)
     | .app f a sp =>
-      let (f', b1, c1) <- extractExprTryBinds fuel' f counter
-      let (a', b2, c2) <- extractExprTryBinds fuel' a c1
+      let (f', b1, c1) <- extractExprTryBinds fuel' f counter true
+      let (a', b2, c2) <- extractExprTryBinds fuel' a c1 true
       return (.app f' a' sp, b1 ++ b2, c2)
     | .unary op a sp =>
-      let (a', b1, c1) <- extractExprTryBinds fuel' a counter
+      let (a', b1, c1) <- extractExprTryBinds fuel' a counter true
       return (.unary op a' sp, b1, c1)
     | .fieldAccess t fld sp =>
-      let (t', b1, c1) <- extractExprTryBinds fuel' t counter
+      let (t', b1, c1) <- extractExprTryBinds fuel' t counter true
       return (.fieldAccess t' fld sp, b1, c1)
     | .borrow t sp =>
-      let (t', b1, c1) <- extractExprTryBinds fuel' t counter
+      let (t', b1, c1) <- extractExprTryBinds fuel' t counter true
       return (.borrow t' sp, b1, c1)
     | .copyExpr t sp =>
-      let (t', b1, c1) <- extractExprTryBinds fuel' t counter
+      let (t', b1, c1) <- extractExprTryBinds fuel' t counter true
       return (.copyExpr t' sp, b1, c1)
     | .tuple es sp =>
       let mut out : List Expr := []
       let mut bs : List LetBind := []
       let mut c := counter
       for el in es do
-        let (el', b1, c1) <- extractExprTryBinds fuel' el c
+        let (el', b1, c1) <- extractExprTryBinds fuel' el c true
         out := out ++ [el']
         bs := bs ++ b1
         c := c1
@@ -2647,7 +2734,7 @@ private def extractExprTryBinds (fuel : Nat) (e : Expr) (counter : Nat) :
       let mut bs : List LetBind := []
       let mut c := counter
       for el in es do
-        let (el', b1, c1) <- extractExprTryBinds fuel' el c
+        let (el', b1, c1) <- extractExprTryBinds fuel' el c true
         out := out ++ [el']
         bs := bs ++ b1
         c := c1
@@ -2657,24 +2744,24 @@ private def extractExprTryBinds (fuel : Nat) (e : Expr) (counter : Nat) :
       let mut bs : List LetBind := []
       let mut c := counter
       for (fn, fe) in fs do
-        let (fe', b1, c1) <- extractExprTryBinds fuel' fe c
+        let (fe', b1, c1) <- extractExprTryBinds fuel' fe c true
         out := out ++ [(fn, fe')]
         bs := bs ++ b1
         c := c1
       return (.recordLit tn out sp, bs, c)
     | .recordUpdate base us sp =>
-      let (base', b0, c0) <- extractExprTryBinds fuel' base counter
+      let (base', b0, c0) <- extractExprTryBinds fuel' base counter true
       let mut out : List (List String × Expr) := []
       let mut bs : List LetBind := b0
       let mut c := c0
       for (fp, fe) in us do
-        let (fe', b1, c1) <- extractExprTryBinds fuel' fe c
+        let (fe', b1, c1) <- extractExprTryBinds fuel' fe c true
         out := out ++ [(fp, fe')]
         bs := bs ++ b1
         c := c1
       return (.recordUpdate base' out sp, bs, c)
     | .caseOf scrut arms sp =>
-      let (scrut', b1, c1) <- extractExprTryBinds fuel' scrut counter
+      let (scrut', b1, c1) <- extractExprTryBinds fuel' scrut counter true
       return (.caseOf scrut' arms sp, b1, c1)
     | _ => return (e, [], counter)
 
@@ -2697,6 +2784,8 @@ private def wrapCaseTailInCtor (fuel : Nat) (ctorName : String) (e : Expr) : Exp
     | .caseGuards gs sp =>
       let gs' := gs.map fun g => { g with body := wrapCaseTailInCtor fuel' ctorName g.body }
       .caseGuards gs' sp
+    | .recur .. => e
+    | .loopIn label names d body sp => .loopIn label names d (wrapCaseTailInCtor fuel' ctorName body) sp
     | .letIn bs body sp =>
       .letIn bs (wrapCaseTailInCtor fuel' ctorName body) sp
     | _ => .app (.ctor ctorName e.span) e e.span
@@ -2709,6 +2798,78 @@ private def isCaseWithArmTry : Expr -> Bool
   | .caseGuards gs _ =>
     gs.any (fun g => exprHasUnscopedTry 128 g.body)
   | _ => false
+
+/-- Only descend through expression-result positions. Any `recur` in a condition,
+    initializer, argument or lambda survives this pass and is rejected by inference.
+    Bind updates before permuting them so effects follow source order, not slot order. -/
+private def lowerLoopTail (fuel : Nat) (params : List LocalBinding) (slots : List String)
+    (self : String) (e : Expr) : Except TypeError Expr := do
+  let fuel'+1 := fuel | throw { span := e.span, message := "loop nesting limit exceeded" }
+  let go := lowerLoopTail fuel' params slots self
+  let guardBody (g : GuardBranch) := do pure { g with body := ← go g.body }
+  match e with
+  | .letIn bs body sp => return .letIn bs (← go body) sp
+  | .caseOf scrut arms sp =>
+    let arms' <- arms.mapM fun a => do
+      return { a with body := ← a.body.mapM go, guards := ← a.guards.mapM guardBody }
+    return .caseOf scrut arms' sp
+  | .caseGuards gs sp => return .caseGuards (← gs.mapM guardBody) sp
+  | .recur fields sp =>
+    let mut temps : List (String × String) := []
+    let mut binds : List LetBind := []
+    for (name, rhs) in fields do
+      if !slots.contains name then
+        throw { span := rhs.span, message := s!"unknown loop binding `{name}` in `recur`" }
+      if temps.any (·.1 == name) then
+        throw { span := rhs.span, message := s!"duplicate `recur` update for `{name}`" }
+      let tmp := s!"next${name}"
+      temps := (name, tmp) :: temps
+      binds := { pat := .var tmp rhs.span, rhs, span := rhs.span } :: binds
+    let call := params.foldl (fun call p =>
+      let arg := (temps.lookup p.name).getD p.ref
+      Expr.app call (.var arg sp) sp) (.var self sp)
+    return if binds.isEmpty then call else .letIn binds.reverse call sp
+  | _ => return e
+
+/-- Ordinary `defer` saves the result, cleans up, then returns it. A loop back edge
+    instead runs cleanup *after* the ordered update temporaries and *before* the call.
+    Only push through branches containing a back edge, and never move a cleanup under a
+    binder that could change its meaning. Nested loops have different self symbols. -/
+private def finishDeferred (fuel : Nat) (self : Option String) (clean : List TLetBind)
+    (result : String) (ty : InferTy) (sp : Span) (body : TExpr) : Except TypeError TExpr := do
+  let save (e : TExpr) :=
+    let b : TLetBind := { pat := .var result ty sp, patTy := ty, rhs := e }
+    TExpr.letIn (b :: clean) (.localVar result ty sp) ty sp
+  let some loopName := self | return save body
+  let names := clean.flatMap (fun b => collectTExprFreeVarsLocal fuel [] b.rhs)
+  let checkScope (ps : List TPat) : Except TypeError Unit := do
+    if let some n := (ps.flatMap (collectTPatNames fuel)).find? names.contains then
+      throw { span := sp, message := s!"cannot defer cleanup across `recur` when `{n}` is shadowed; rename the inner binding" }
+  let rec visit (n : Nat) (e : TExpr) : Except TypeError (Option TExpr) := do
+    let n'+1 := n | throw { span := sp, message := "loop cleanup nesting limit exceeded" }
+    let guards (gs : List TGuardBranch) := gs.mapM fun g => do
+      let v <- visit n' g.body
+      return (v.isSome, {g with body := v.getD (save g.body)})
+    match e with
+    | .call (.topRef fn ..) .. =>
+      return if fn == loopName then some (.letIn clean e ty sp) else none
+    | .letIn bs inner t s =>
+      let some newBody <- visit n' inner | return none
+      checkScope (bs.map (·.pat))
+      return some (.letIn bs newBody t s)
+    | .caseGuards gs t s =>
+      let out <- guards gs
+      return if out.any (·.1) then some (.caseGuards (out.map Prod.snd) t s) else none
+    | .caseOf x xt br arms t s =>
+      let out <- arms.mapM fun a => do
+        let gs <- guards a.guards
+        let v := (← a.body.mapM (visit n')).join
+        return (v.isSome || gs.any (·.1), { a with guards := gs.map Prod.snd, body := v.or (a.body.map save) })
+      if !out.any (·.1) then return none
+      checkScope (arms.map (·.pat))
+      return some (.caseOf x xt br (out.map Prod.snd) t s)
+    | _ => return none
+  return (← visit fuel body).getD (save body)
 
 mutual
 private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
@@ -2727,7 +2888,7 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
       defers.filter fun (_, _, tracked, _) =>
         !tracked.any (fun (v, vty) =>
           classifyOwnership ctx.tenv curSt.linearRigidVars curSt.subst vty != .copy &&
-          consumed.contains v &&
+          (consumed.contains v || consumed.contains (v ++ loopParamSuffix)) &&
           !rebound.any (fun pb =>
             pb.name == v &&
             classifyOwnership ctx.tenv curSt.linearRigidVars curSt.subst pb.ty != .copy))
@@ -2812,7 +2973,13 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
     match remBinds with
     | [] =>
       let (body', bodyTryBinds, _) <- extractExprTryBinds 256 body 0
-      if !bodyTryBinds.isEmpty then
+      -- A tail loop in an `errdefer` scope must distinguish an ordinary `Err` value
+      -- from a `try` exit. Keep the cleanup outside the lifted function entirely.
+      if (body matches .loopIn ..) && activeDefers.any (·.2.1) && exprHasUnscopedTry 128 body then
+        let tmp := s!"loopExit${body.span.startPos.offset}"
+        inferLetSeq fuel' ctx locals added activeDefers
+          [{pat := .var tmp sp, rhs := body, span := sp}] (.var tmp sp) sp st
+      else if !bodyTryBinds.isEmpty then
         inferLetSeq fuel' ctx locals added activeDefers bodyTryBinds body' sp st
       else
         let errOnlyDefers := activeDefers.filter (fun (_, isErr, _, _) => isErr)
@@ -2827,8 +2994,8 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
           checkUnused added st2
           let resVar := s!"deferRes${sp.startPos.offset}_{st2.nextVar}"
           let st3 := { st2 with nextVar := st2.nextVar + 1 }
-          let resBind : TLetBind := { pat := .var resVar bodyTy sp, patTy := bodyTy, rhs := tbody }
-          return ((.letIn (resBind :: cleanBinds) (.localVar resVar bodyTy sp) bodyTy sp, bodyTy), st3)
+          let done <- finishDeferred fuel' ctx.loopSelf cleanBinds resVar bodyTy sp tbody
+          return ((done, bodyTy), st3)
     | b :: rest =>
       match b.kind with
       | .deferStmt | .errdeferStmt =>
@@ -2855,6 +3022,16 @@ private def inferLetSeq (fuel : Nat) (ctx : ResolveCtx)
         let (rhs', preTryBinds, _) <- extractExprTryBinds 256 b.rhs 0
         if !preTryBinds.isEmpty then
           inferLetSeq fuel' ctx locals added activeDefers (preTryBinds ++ [{ b with rhs := rhs' }] ++ rest) body sp st
+        else if (b.rhs matches .letIn _ (.loopIn ..) _ | .loopIn ..) && exprHasUnscopedTry 128 b.rhs then
+          -- Wrap only the normal exits. Do this even when the ordinary value is itself
+          -- a Result/Maybe: otherwise an error could be observed as data by the caller.
+          let wrapped (ctor : String) := inferExpr fuel' clearCtx locals (wrapCaseTailInCtor 256 ctor b.rhs) st
+          let ((trhs, rhsTy), st1) <- match wrapped "Ok" with
+            | .ok v => pure v
+            | .error err => match wrapped "Just" with
+              | .ok v => pure v
+              | .error _ => throw err
+          finishTryBind b.pat b.span trhs rhsTy st1 rest
         else if isCaseWithArmTry b.rhs then
           match inferExpr fuel' clearCtx locals b.rhs st with
           | .ok ((trhs, rhsTy), st1) =>
@@ -2918,7 +3095,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
     | .var name sp =>
       match lookupLocal name locals with
       | some b =>
-        return ((.localVar name b.ty sp, b.ty), { st with usedBinds := b.id :: st.usedBinds })
+        return ((.localVar b.ref b.ty sp, b.ty), { st with usedBinds := b.id :: st.usedBinds })
       | none =>
         match lookupTopScheme name ctx.tops with
         | some (canonName, sc) =>
@@ -3237,7 +3414,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         typedParams := typedParams ++ [(tp, tv)]
         paramTys := paramTys ++ [tv]
       checkDuplicatePatVars paramBinds
-      let lamCtx := { ctx with enclosingErrDefers := [] }
+      let lamCtx := { ctx with enclosingErrDefers := [], loopSelf := none }
       let bodyW <- wrapExprTry body
       let ((tbody, bodyTy), stEnd) <- inferExpr fuel' lamCtx (paramBinds ++ locals) bodyW curSt
       checkUnused paramBinds stEnd
@@ -3333,7 +3510,7 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
                   typedParams := typedParams ++ [(tp, ep')]
                   paramTys := paramTys ++ [ep']
                 checkDuplicatePatVars paramBinds
-                let lamCtx := { ctx with enclosingErrDefers := [] }
+                let lamCtx := { ctx with enclosingErrDefers := [], loopSelf := none }
                 let bodyW <- wrapExprTry body
                 let ((tbody, bodyTy), stEnd) <- inferExpr fuel' lamCtx (paramBinds ++ locals) bodyW lamSt
                 checkUnused paramBinds stEnd
@@ -3396,6 +3573,60 @@ private def inferExpr (fuel : Nat) (ctx : ResolveCtx)
         return ((.binary op tlhs trhs lhsTy .bool sp, .bool), st3)
       | .pipe =>
         throw { span := sp, message := "internal error: `|>` was not desugared before typechecking" }
+    | .recur _ sp =>
+      throw { span := sp, message := "`recur` must be in tail position of the innermost `loop` (not inside a lambda or argument)" }
+    | .loopIn label slots measure body sp =>
+      let localName := label.getD s!"#{sp.startPos.offset}"
+      let self := s!"{ctx.curFnName}$loop${localName}"
+      let exprs := body :: measure.toList
+      let free := dedupStrings (exprs.flatMap (collectAstFreeVars 2048 slots))
+      let captures := free.filter (fun n => (lookupLocal n locals).isSome)
+      let byValue := exprs.flatMap (collectAstNames false 2048 slots)
+      let (ret, st0) := freshTyVar st
+      let mut cur := st0
+      let mut params : List LocalBinding := []
+      let mut initial : List TExpr := []
+      for n in slots ++ captures do
+        let some b := lookupLocal n locals | throw { span := sp, message := s!"missing loop binding `{n}`" }
+        let ty := applySubst cur.subst b.ty
+        let own := classifyOwnership ctx.tenv cur.linearRigidVars cur.subst ty
+        let invariant := !slots.contains n
+        if invariant && own == .linear then
+          throw { span := sp, message := s!"linear resource `{n}` must be an explicit loop binding" }
+        -- Don't prematurely turn an unknown unannotated parameter into a borrow.
+        let unresolved := match ty with | .tVar id => !cur.rigidVars.contains id | _ => false
+        let byRef := invariant && own != .copy && (!unresolved || !byValue.contains n)
+        let paramTy := if byRef then InferTy.borrow "_local" ty else ty
+        let arg := TExpr.localVar b.ref ty sp
+        initial := initial ++ [if byRef then TExpr.borrow arg paramTy sp else arg]
+        let (param, next) := freshBind n paramTy b.span cur
+        params := params ++ [{param with internalName := some (n ++ loopParamSuffix)}]
+        cur := { next with
+          usedBinds := b.id :: next.usedBinds
+          loopCopies := if invariant && unresolved && !byRef then b :: next.loopCopies else next.loopCopies
+          affineChecks := if byRef then { ty, span := sp } :: next.affineChecks else next.affineChecks }
+      let fnTy := InferTy.fn (params.map (·.ty)) ret
+      let sc : Scheme := { ty := fnTy, quantVars := [], eqVars := [], linearVars := [] }
+      let inner := { ctx with tops := (self, self, sc) :: ctx.tops, enclosingErrDefers := [], loopSelf := some self }
+      let lowered <- lowerLoopTail fuel' params slots self body
+      let ((tbody, bodyTy), st1) <- inferExpr fuel' inner params (← wrapExprTry lowered) cur
+      let subst <- unify st1.rigidVars sp ret bodyTy st1.subst
+      cur := { st1 with subst }
+      let mut dec := none
+      if let some d := measure then
+        let ((td, dty), st2) <- inferExpr fuel' inner params d cur
+        let subst <- unify st2.rigidVars d.span .int dty st2.subst
+        cur := { st2 with subst }
+        dec := some td
+      checkUnused params cur
+      if cur.loops.any (fun (_, f) => f.name == self) then
+        throw { span := sp, message := s!"duplicate loop name `{localName}` in this function" }
+      let helper : TFn :=
+        { name := self, displayName := localName
+        , quantVars := [], linearVars := [], eqVars := [], body := tbody, decreases := dec
+        , params := params.map (fun p => (.var p.ref p.ty sp, p.ty)), retTy := ret, span := sp }
+      let call := TExpr.call (.topRef self [] fnTy sp) initial ret sp
+      return ((call, ret), {cur with loops := (ctx.curFnName, helper) :: cur.loops})
     | .tryExpr _ sp =>
       throw { span := sp, message := "`try` is only permitted in `let` bindings, `case` arms, or a `Result`/`Maybe`-returning body" }
     | .letIn binds body sp =>
@@ -3574,65 +3805,6 @@ Stage 1 Global HM Principal Inference & Strict Written-Signature Helpers:
 - Explicit-signature enforcement for higher-ranked borrow lifetimes and 2+-input return borrows.
 - Intra-SCC recursive `.topRef` instantiation rewriting so `Lower.lean` receives matching `instArgs`.
 -/
-
-private def collectAstPatNames (fuel : Nat) (p : Pat) : List String :=
-  match fuel with
-  | 0 => []
-  | fuel' + 1 =>
-    match p with
-    | .wild _ | .boolLit _ _ | .intLit _ _ | .fixedIntLit _ _ _ | .charLit _ _ | .unitLit _ => []
-    | .var name _ => [name]
-    | .tuple elems _ => elems.foldl (fun acc e => acc ++ collectAstPatNames fuel' e) []
-    | .ctor _ args _ => args.foldl (fun acc a => acc ++ collectAstPatNames fuel' a) []
-    | .record _ fields _ _ => fields.foldl (fun acc (_, fp) => acc ++ collectAstPatNames fuel' fp) []
-
-private def collectAstFreeVars (fuel : Nat) (bound : List String) (e : Expr) : List String :=
-  match fuel with
-  | 0 => []
-  | fuel' + 1 =>
-    match e with
-    | .intLit _ _ | .int32Lit _ _ | .uint32Lit _ _ | .uint64Lit _ _ | .byteLit _ _
-    | .floatLit _ _ | .float32Lit _ _ | .boolLit _ _ | .charLit _ _ | .stringLit _ _ | .unitLit _
-    | .qualVar _ _ _ | .ctor _ _ | .qualCtor _ _ _ | .hole _ _ => []
-    | .var name _ => if bound.contains name then [] else [name]
-    | .tuple elems _ | .arrayLit elems _ =>
-      elems.foldl (fun acc el => acc ++ collectAstFreeVars fuel' bound el) []
-    | .recordLit _ fields _ =>
-      fields.foldl (fun acc (_, fe) => acc ++ collectAstFreeVars fuel' bound fe) []
-    | .recordUpdate base updates _ =>
-      let bvs := collectAstFreeVars fuel' bound base
-      updates.foldl (fun acc (_, ue) => acc ++ collectAstFreeVars fuel' bound ue) bvs
-    | .fieldAccess target _ _ | .borrow target _ | .copyExpr target _ | .unary _ target _ | .tryExpr target _ =>
-      collectAstFreeVars fuel' bound target
-    | .binary _ lhs rhs _ =>
-      collectAstFreeVars fuel' bound lhs ++ collectAstFreeVars fuel' bound rhs
-    | .app fn arg _ =>
-      collectAstFreeVars fuel' bound fn ++ collectAstFreeVars fuel' bound arg
-    | .lambda params body _ =>
-      let pNames := params.foldl (fun acc p => acc ++ collectAstPatNames 64 p) []
-      collectAstFreeVars fuel' (pNames ++ bound) body
-    | .letIn binds body _ =>
-      let (curBound, accVars) := binds.foldl (fun (b, acc) lb =>
-        let rvs := collectAstFreeVars fuel' b lb.rhs
-        let pns := collectAstPatNames 64 lb.pat
-        (pns ++ b, acc ++ rvs)) (bound, [])
-      accVars ++ collectAstFreeVars fuel' curBound body
-    | .caseOf scrut arms _ =>
-      let svs := collectAstFreeVars fuel' bound scrut
-      arms.foldl (fun acc arm =>
-        let armBound := collectAstPatNames 64 arm.pat ++ bound
-        let gvs := arm.guards.foldl (fun gacc g =>
-          let cvs := match g.cond with | some c => collectAstFreeVars fuel' armBound c | none => []
-          gacc ++ cvs ++ collectAstFreeVars fuel' armBound g.body) []
-        let bvs := match arm.body with | some b => collectAstFreeVars fuel' armBound b | none => []
-        acc ++ gvs ++ bvs) svs
-    | .caseGuards guards _ =>
-      guards.foldl (fun acc g =>
-        let cvs := match g.cond with | some c => collectAstFreeVars fuel' bound c | none => []
-        acc ++ cvs ++ collectAstFreeVars fuel' bound g.body) []
-
-private def dedupStrings (xs : List String) : List String :=
-  xs.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) []
 
 /-- Pure fuel-bounded Kosaraju SCC algorithm returning SCCs in **callees-first** topological order. -/
 private def computeUnannotSccs (nodes : List String) (edges : List (String × List String)) :
@@ -5169,9 +5341,45 @@ def typeCheckModuleWithImports (file : String) (m : Module) (isEntryModule : Boo
       params := typedParams, retTy := retTy, decreases := tdecreases, body := tbody, span := f.span
     }]
 
+  -- Generalize lifted helpers with their parents, including calls between nested loops.
+  -- They are not in topEnv: neither the source nor a module interface can call them.
+  for b in st.loopCopies do
+    if classifyOwnership tenv [] st.subst b.ty != .copy then
+      throw { file, span := b.span, message := s!"capture `{b.name}` must be Copy, borrowed or an explicit loop binding" }
+  let mut lifted : List TFn := []
+  for (owner, h) in st.loops.reverse do
+    let some parent := checkedFnsUnordered.find? (·.name == owner) |
+      throw { file, span := h.span, message := "missing enclosing function for loop" }
+    -- A raw result metavariable would be instantiated as an independent generic region
+    -- at each call. Publish the solved signature (including lifetime names on captures
+    -- and returned borrows) so Ownership.instCallRTy links loans across the call.
+    let params := h.params.map fun (pat, ty) =>
+      let solved := applySubst st.subst ty
+      (syncTPatWithTy 64 st.subst pat solved, solved)
+    -- A call in the body can return a view whose type still names the callee's
+    -- lifetime (e.g. String.asSlice). As for inferred functions, use the unique
+    -- input lifetime when unambiguous. Otherwise keep the distinct provenance.
+    let result := applySubst st.subst h.retTy
+    let retTy := match params.flatMap (fun p => collectInferOuterBorrows p.2) with
+      | [lt] => setOuterBorrowLtsConst 64 lt result
+      | _ => result
+    lifted := lifted ++ [{ h with
+      params, retTy
+      displayName := parent.displayName ++ "." ++ h.displayName
+      isPartial := parent.isPartial && h.decreases.isNone, quantVars := parent.quantVars
+      linearVars := parent.linearVars, eqVars := parent.eqVars
+      hashVars := parent.hashVars, ordVars := parent.ordVars }]
   -- Preserve original source declaration order for deterministic IR / HOL / diagnostic output.
-  let checkedFns : List TFn :=
-    fns.filterMap fun f => checkedFnsUnordered.find? (fun tf => tf.displayName == f.name)
+  let namedFns := fns.filterMap fun f => checkedFnsUnordered.find? (fun tf => tf.displayName == f.name)
+  let checkedFns : List TFn := if lifted.isEmpty then namedFns else
+    let refs := (lifted ++ namedFns.filter (fun f => !f.quantVars.isEmpty)).map fun f =>
+      let ty := if f.params.isEmpty then f.retTy else InferTy.fn (f.params.map Prod.snd) f.retTy
+      (f.name, f.quantVars.map InferTy.tVar, ty)
+    (lifted ++ namedFns).map fun f =>
+      if !st.loops.any (fun (owner, h) => owner == f.name || h.name == f.name) then f else
+      { f with
+        body := rewriteSccTopRefs 2048 refs f.body
+        decreases := f.decreases.map (rewriteSccTopRefs 2048 refs) }
 
   -- 8c. Enforce Layer 3 IO confinement on ALL local functions (including unannotated helpers!).
   if !m.layer.allowsLinearIoAndPartial then

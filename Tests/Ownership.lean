@@ -76,9 +76,9 @@ f xs = firstC xs
 
 extendLoop : Array a -> &Array a -> Int -> Int -> Array a
 extendLoop acc ys i rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False -> extendLoop (Array.push acc (copy (Array.get ys i))) ys (i + 1) (rem - 1)
+  case rem <= 0
+    | True -> acc
+    | False -> extendLoop (Array.push acc (copy (Array.get ys i))) ys (i + 1) (rem - 1)
 
 f : Array a -> &Array a -> Array a
 f xs ys = extendLoop xs ys 0 (Array.length ys)
@@ -164,9 +164,9 @@ f xs =
 
 f : &'a Maybe (StrSlice 'b) -> StrSlice 'b -> StrSlice 'b
 f m d =
-  case m of
-    Just v -> copy v
-    Nothing -> d
+  case m
+    | Just v -> copy v
+    | Nothing -> d
 "#)
   , ("callback parameter, called twice", r#"core module TY8 exposing (f)
 
@@ -265,9 +265,9 @@ f t =
 
 f : &'x Array (Maybe (StrSlice 'a)) -> &'y String -> Maybe (StrSlice 'a)
 f xs s =
-  case Array.get xs 0 of
-    Just v -> Just (copy v)
-    Nothing -> Just (String.asSlice s)
+  case Array.get xs 0
+    | Just v -> Just (copy v)
+    | Nothing -> Just (String.asSlice s)
 "#)
   , ("borrow smuggled out through a callback", "higher-ranked lifetime escapes", r#"core module TS13 exposing (f)
 
@@ -380,9 +380,9 @@ eat s = String.length &s
 
 f : Bool -> Int
 f b =
-  let g = case b of
-        True -> \x -> String.asSlice x
-        False -> \x -> StrSlice.trim (String.asSlice x)
+  let g = case b
+        | True -> \x -> String.asSlice x
+        | False -> \x -> StrSlice.trim (String.asSlice x)
       s = String.append "a" "b"
       v = g &s
       m = eat s
@@ -436,9 +436,9 @@ drainOne : Receiver (StrSlice 'a) -> String
 drainOne rx =
   let (rx, got) = Channel.recv rx
       () = Channel.closeReceiver rx
-  in case got of
-    Just sv -> StrSlice.toString sv
-    Nothing -> "none"
+  in case got
+    | Just sv -> StrSlice.toString sv
+    | Nothing -> "none"
 
 eat : String -> Int
 eat s = String.length &s
@@ -460,9 +460,9 @@ drainOne : Receiver (StrSlice 'a) -> String
 drainOne rx =
   let (rx, got) = Channel.recv rx
       () = Channel.closeReceiver rx
-  in case got of
-    Just sv -> StrSlice.toString sv
-    Nothing -> "none"
+  in case got
+    | Just sv -> StrSlice.toString sv
+    | Nothing -> "none"
 
 eat : String -> Int
 eat s = String.length &s
@@ -487,9 +487,9 @@ drainOne : Receiver (StrSlice 'a) -> String
 drainOne rx =
   let (rx, got) = Channel.recv rx
       () = Channel.closeReceiver rx
-  in case got of
-    Just sv -> StrSlice.toString sv
-    Nothing -> "none"
+  in case got
+    | Just sv -> StrSlice.toString sv
+    | Nothing -> "none"
 
 eat : String -> Int
 eat s = String.length &s
@@ -511,9 +511,9 @@ drainOne : Receiver (StrSlice 'a) -> String
 drainOne rx =
   let (rx, got) = Channel.recv rx
       () = Channel.closeReceiver rx
-  in case got of
-    Just sv -> StrSlice.toString sv
-    Nothing -> "none"
+  in case got
+    | Just sv -> StrSlice.toString sv
+    | Nothing -> "none"
 
 eat : String -> Int
 eat s = String.length &s
@@ -537,9 +537,9 @@ drainOne : Receiver (StrSlice 'a) -> String
 drainOne rx =
   let (rx, got) = Channel.recv rx
       () = Channel.closeReceiver rx
-  in case got of
-    Just sv -> StrSlice.toString sv
-    Nothing -> "none"
+  in case got
+    | Just sv -> StrSlice.toString sv
+    | Nothing -> "none"
 
 eat : String -> Int
 eat s = String.length &s
@@ -569,9 +569,9 @@ drainOne : Receiver (StrSlice 'a) -> String
 drainOne rx =
   let (rx, got) = Channel.recv rx
       () = Channel.closeReceiver rx
-  in case got of
-    Just sv -> StrSlice.toString sv
-    Nothing -> "none"
+  in case got
+    | Just sv -> StrSlice.toString sv
+    | Nothing -> "none"
 
 eat : String -> Int
 eat s = String.length &s
@@ -595,9 +595,9 @@ read p =
   let (Pipe { rx }) = p
       (rx, got) = Channel.recv rx
       () = Channel.closeReceiver rx
-  in case got of
-    Just v -> StrSlice.toString v
-    Nothing -> ""
+  in case got
+    | Just v -> StrSlice.toString v
+    | Nothing -> ""
 
 eat : String -> Int
 eat s = String.length &s
@@ -628,18 +628,18 @@ firstC xs = copy (Array.get xs 0)
 
 extendLoop : Array a -> &Array a -> Int -> Int -> Array a
 extendLoop acc ys i rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False -> extendLoop (Array.push acc (copy (Array.get ys i))) ys (i + 1) (rem - 1)
+  case rem <= 0
+    | True -> acc
+    | False -> extendLoop (Array.push acc (copy (Array.get ys i))) ys (i + 1) (rem - 1)
 
 extend : Array a -> &Array a -> Array a
 extend xs ys = extendLoop xs ys 0 (Array.length ys)
 
 orDefault : &Maybe a -> &a -> a
 orDefault m d =
-  case m of
-    Just v -> copy v
-    Nothing -> copy d
+  case m
+    | Just v -> copy v
+    | Nothing -> copy d
 
 main : Console -> Console
 main c =
@@ -682,10 +682,10 @@ def lambdaTakesOwnership : List (String × List String × String × String) :=
   , ("only copied by the lambda", ["cannot borrow moved value `s` (the lambda at 5:27 owns it now", lend],
       numbers "  let ys = Array.map &xs (\\_ -> copy s)\n  in Array.length &ys + String.length &s\n",
       numbers "  let sRef = &s\n      ys = Array.map &xs (\\_ -> copy sRef)\n  in Array.length &ys + String.length &s\n")
-  , ("taken in one branch", ["cannot borrow moved value `s` (the lambda at 6:35 owns it now", lend],
-      numbers ("  let n = case Array.length &xs > 2 of\n        True -> Array.fold &xs 0 (\\acc x -> acc + copy x + String.length &s)\n        False -> 0\n" ++
+  , ("taken in one branch", ["cannot borrow moved value `s` (the lambda at 6:37 owns it now", lend],
+      numbers ("  let n = case Array.length &xs > 2\n        | True -> Array.fold &xs 0 (\\acc x -> acc + copy x + String.length &s)\n        | False -> 0\n" ++
         "  in n + String.length &s\n"),
-      numbers ("  let sRef = &s\n      n = case Array.length &xs > 2 of\n        True -> Array.fold &xs 0 (\\acc x -> acc + copy x + String.length sRef)\n        False -> 0\n" ++
+      numbers ("  let sRef = &s\n      n = case Array.length &xs > 2\n        | True -> Array.fold &xs 0 (\\acc x -> acc + copy x + String.length sRef)\n        | False -> 0\n" ++
         "  in n + String.length &s\n"))
   , ("a record used for one field", ["cannot borrow moved value `r` (the lambda at 7:29 owns it now", "bind `let rRef = &r`"],
       field "  let k = Array.fold &xs 0 (\\acc x -> acc + copy x + r.n)\n  in k + String.length &r.name\n",

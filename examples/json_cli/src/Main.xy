@@ -8,16 +8,16 @@ import Core.Query
 
 cmdStats : Console -> &String -> (Console, Int)
 cmdStats c path =
-  case File.readText path of
-    Err err ->
+  case File.readText path
+    | Err err ->
       let c = Console.eprint c &(String.append "io error: " (IoError.debug &err))
       in (c, 1)
-    Ok raw ->
-      case Json.parse &raw of
-        Err err ->
+    | Ok raw ->
+      case Json.parse &raw
+        | Err err ->
           let c = Console.eprint c &(String.append "json parse error: " (Json.formatErr &err))
           in (c, 1)
-        Ok doc ->
+        | Ok doc ->
           let st = Query.computeStats &doc
               line = Query.formatStats &st
               c = Console.print c &line
@@ -25,60 +25,60 @@ cmdStats c path =
 
 cmdQuery : Console -> &String -> &String -> (Console, Int)
 cmdQuery c path keyPath =
-  case File.readText path of
-    Err err ->
+  case File.readText path
+    | Err err ->
       let c = Console.eprint c &(String.append "io error: " (IoError.debug &err))
       in (c, 1)
-    Ok raw ->
-      case Json.parse &raw of
-        Err err ->
+    | Ok raw ->
+      case Json.parse &raw
+        | Err err ->
           let c = Console.eprint c &(String.append "json parse error: " (Json.formatErr &err))
           in (c, 1)
-        Ok doc ->
-          case Query.queryPath &doc keyPath of
-            Nothing ->
+        | Ok doc ->
+          case Query.queryPath &doc keyPath
+            | Nothing ->
               let c = Console.eprint c &(String.append "key not found: " (copy keyPath))
               in (c, 1)
-            Just val ->
+            | Just val ->
               let out = Json.stringify val
                   c = Console.print c &out
               in (c, 0)
 
 scanLoop : &String -> &Array String -> Int -> Int -> Int -> Int -> (Int, Int)
 scanLoop dir entries i rem valid invalid decreases rem =
-  case rem <= 0 of
-    True -> (valid, invalid)
-    False ->
+  case
+    | rem <= 0 -> (valid, invalid)
+    | otherwise ->
       let name = Array.get entries i
-      in case String.endsWith name &".json" of
-        False -> scanLoop dir entries (i + 1) (rem - 1) valid invalid
-        True ->
+      in case
+        | not (String.endsWith name &".json") -> scanLoop dir entries (i + 1) (rem - 1) valid invalid
+        | otherwise ->
           let full = String.append (copy dir) (String.append "/" (copy name))
-              isValid = case File.readText &full of
-                Err _ -> False
-                Ok raw ->
-                  case Json.parse &raw of
-                    Ok _ -> True
-                    Err _ -> False
-          in case isValid of
-            True -> scanLoop dir entries (i + 1) (rem - 1) (valid + 1) invalid
-            False -> scanLoop dir entries (i + 1) (rem - 1) valid (invalid + 1)
+              isValid = case File.readText &full
+                | Err _ -> False
+                | Ok raw ->
+                  case Json.parse &raw
+                    | Ok _ -> True
+                    | Err _ -> False
+          in case
+            | isValid -> scanLoop dir entries (i + 1) (rem - 1) (valid + 1) invalid
+            | otherwise -> scanLoop dir entries (i + 1) (rem - 1) valid (invalid + 1)
 
 cmdScan : Console -> &String -> (Console, Int)
 cmdScan c dirPath =
-  case Dir.list dirPath of
-    Err err ->
+  case Dir.list dirPath
+    | Err err ->
       let c = Console.eprint c &(String.append "dir error: " (IoError.debug &err))
       in (c, 1)
-    Ok entries ->
+    | Ok entries ->
       let (valid, invalid) = scanLoop dirPath &entries 0 (Array.length &entries) 0 0
           msg = String.append "valid="
                   (String.append (String.fromInt valid)
                     (String.append " invalid=" (String.fromInt invalid)))
           c = Console.print c &msg
-          code = case invalid == 0 of
-            True -> 0
-            False -> 1
+          code = case
+            | invalid == 0 -> 0
+            | otherwise -> 1
       in (c, code)
 
 usage : Console -> (Console, Int)
@@ -88,33 +88,32 @@ usage c =
 
 main : Console -> (Console, Int)
 main c =
-  case Process.args () of
-    Err err ->
+  case Process.args ()
+    | Err err ->
       let c = Console.eprint c &(String.append "args error: " (IoError.debug &err))
       in (c, 1)
-    Ok argv ->
+    | Ok argv ->
       let valOpts = ["--key", "-k"]
           parsed = Args.parseWithValueOptions &argv &valOpts
-      in case Args.positionalAt &parsed 0 of
-        Nothing -> usage c
-        Just sub ->
-          case
-            | sub == &"stats" ->
-              case Args.positionalAt &parsed 1 of
-                Just file -> cmdStats c file
-                Nothing -> usage c
-            | sub == &"query" ->
-              case Args.positionalAt &parsed 1 of
-                Nothing -> usage c
-                Just file ->
-                  let keyOpt = case Args.getOption &parsed &"--key" of
-                        Just k -> Just k
-                        Nothing -> Args.getOption &parsed &"-k"
-                  in case keyOpt of
-                    Just k -> cmdQuery c file k
-                    Nothing -> usage c
-            | sub == &"scan" ->
-              case Args.positionalAt &parsed 1 of
-                Just dir -> cmdScan c dir
-                Nothing -> usage c
-            | otherwise -> usage c
+      in case Args.positionalAt &parsed 0
+        | Nothing -> usage c
+        | Just sub
+          | sub == &"stats" ->
+            case Args.positionalAt &parsed 1
+              | Just file -> cmdStats c file
+              | Nothing -> usage c
+          | sub == &"query" ->
+            case Args.positionalAt &parsed 1
+              | Nothing -> usage c
+              | Just file ->
+                let keyOpt = case Args.getOption &parsed &"--key"
+                      | Just k -> Just k
+                      | Nothing -> Args.getOption &parsed &"-k"
+                in case keyOpt
+                  | Just k -> cmdQuery c file k
+                  | Nothing -> usage c
+          | sub == &"scan" ->
+            case Args.positionalAt &parsed 1
+              | Just dir -> cmdScan c dir
+              | Nothing -> usage c
+          | otherwise -> usage c

@@ -56,28 +56,28 @@ isWhitespace c =
 
 toLower : Char -> Char
 toLower c =
-  case isUpper c of
-    False -> c
-    True ->
-      case Char.fromInt (Char.toInt c + 32) of
-        Just lc -> lc
-        Nothing -> c
+  case
+    | not (isUpper c) -> c
+    | otherwise ->
+      case Char.fromInt (Char.toInt c + 32)
+        | Just lc -> lc
+        | Nothing -> c
 
 toUpper : Char -> Char
 toUpper c =
-  case isLower c of
-    False -> c
-    True ->
-      case Char.fromInt (Char.toInt c - 32) of
-        Just uc -> uc
-        Nothing -> c
+  case
+    | not (isLower c) -> c
+    | otherwise ->
+      case Char.fromInt (Char.toInt c - 32)
+        | Just uc -> uc
+        | Nothing -> c
 
 toDigit : Char -> Maybe Int
 toDigit c =
   let cp = Char.toInt c
-  in case cp >= 48 && cp <= 57 of
-    True -> Just (cp - 48)
-    False -> Nothing
+  in case
+    | cp >= 48 && cp <= 57 -> Just (cp - 48)
+    | otherwise -> Nothing
 
 toHexDigit : Char -> Maybe Int
 toHexDigit c =
@@ -112,15 +112,15 @@ test_char_ops () =
         && toUpper 'a' == 'A' && toUpper '!' == '!'
       okDig = toDigit '5' == Just 5 && toDigit 'x' == Nothing
         && toHexDigit 'a' == Just 10 && toHexDigit 'F' == Just 15 && toHexDigit 'g' == Nothing
-      c2 = case Char.fromInt 0x00E9 of
-        Just ch -> toString ch
-        Nothing -> ""
-      c3 = case Char.fromInt 0x2603 of
-        Just ch -> toString ch
-        Nothing -> ""
-      c4 = case Char.fromInt 0x1F600 of
-        Just ch -> toString ch
-        Nothing -> ""
+      c2 = case Char.fromInt 0x00E9
+        | Just ch -> toString ch
+        | Nothing -> ""
+      c3 = case Char.fromInt 0x2603
+        | Just ch -> toString ch
+        | Nothing -> ""
+      c4 = case Char.fromInt 0x1F600
+        | Just ch -> toString ch
+        | Nothing -> ""
       okStr = toString 'A' == "A" && c2 == "é" && c3 == "☃" && c4 == "😀"
       okLen = utf8Length 'A' == 1 && utf8Length 'é' == 2 && utf8Length '☃' == 3 && utf8Length '😀' == 4
   in okPred && okCase && okDig && okStr && okLen

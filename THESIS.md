@@ -66,7 +66,11 @@ Every failure mode belongs to the highest tier it can statically inhabit:
     escape hatches for custom ordering or hashing. Floating-point and vector types are strictly
     **finite-only** so equality and ordering stay total.
   - **Exhaustive conditionals only.** Structural pattern matching is statically exhaustive with no
-    fall-through; guards must be self-contained and syntactically exhaustive.
+    fall-through; guards must be self-contained and syntactically exhaustive. Use `case` and `|`
+    for both, sharing guard expression syntax with HOL while keeping proof steps distinct.
+  - **Local iteration.** Express the next immutable state with named `recur` updates,
+    not mutable locals. Native continuations use constant stack space. A loop label gives its
+    external invariant a stable name. Keep general recursive functions available for non-tail algorithms.
   - **Explicit, ergonomic error propagation & cleanup.** Early error propagation is purely
     syntactic with explicit error mapping (no hidden conversions), paired with lexical
     scope/error-exit cleanup for live linear resources in the IO layer.

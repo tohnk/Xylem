@@ -14,12 +14,12 @@ import Std.SlotMap exposing (SlotMap, SlotId)
 
 ascending : &Array (SlotId Int) -> Int -> Int -> Bool
 ascending ids i rem decreases rem =
-  case rem <= 1 of
-    True -> True
-    False ->
-      case SlotId.compare (Array.get ids i) (Array.get ids (i + 1)) == LT of
-        True -> ascending ids (i + 1) (rem - 1)
-        False -> False
+  case rem <= 1
+    | True -> True
+    | False ->
+      case SlotId.compare (Array.get ids i) (Array.get ids (i + 1)) == LT
+        | True -> ascending ids (i + 1) (rem - 1)
+        | False -> False
 
 consistent : &SlotMap Int -> Int -> Bool
 consistent sm total =
@@ -32,26 +32,26 @@ hashVisits sm = SlotMap.fold sm 0 (\acc _ v -> Int.rem (acc * 7 + copy v) 100000
 
 churn : SlotMap Int -> Int -> Int -> Int -> Int -> Int
 churn sm total seed acc rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case rem <= 0
+    | True -> acc
+    | False ->
       let seed = Int.rem (seed * 1103515245 + 12345) 2147483648
           n = SlotMap.len &sm
           (sm, total) =
-            case n > 0 && Int.rem (seed / 65536) 5 < 2 of
-              True ->
+            case n > 0 && Int.rem (seed / 65536) 5 < 2
+              | True ->
                 let ids = SlotMap.ids &sm
                     (sm, gone) = SlotMap.remove sm (copy (Array.get &ids (Int.rem (seed / 131072) n)))
                 in (sm, total - Maybe.unwrapOr gone 0)
-              False ->
+              | False ->
                 let v = Int.rem (seed / 65536) 1000
                     (sm, _) = SlotMap.insert sm v
                 in (sm, total + v)
-      in case consistent &sm total of
-        True ->
+      in case consistent &sm total
+        | True ->
           let acc = Int.rem (acc * 31 + hashVisits &sm) 1000003
           in churn sm total seed acc (rem - 1)
-        False -> -rem
+        | False -> -rem
 
 main : Int
 main = churn (SlotMap.new ()) 0 7 1 300
@@ -70,33 +70,33 @@ digits sm prev = digitsLoop sm prev 0 10
 
 digitsLoop : &SlotMap Int -> Maybe (SlotId Int) -> Int -> Int -> Int
 digitsLoop sm prev acc rem decreases rem =
-  case rem <= 0 of
-    True -> -1
-    False ->
-      case SlotMap.next sm prev of
-        Nothing -> acc
-        Just id ->
-          case SlotMap.get sm id of
-            Just v -> digitsLoop sm (Just id) (acc * 10 + copy v) (rem - 1)
-            Nothing -> -2
+  case rem <= 0
+    | True -> -1
+    | False ->
+      case SlotMap.next sm prev
+        | Nothing -> acc
+        | Just id ->
+          case SlotMap.get sm id
+            | Just v -> digitsLoop sm (Just id) (acc * 10 + copy v) (rem - 1)
+            | Nothing -> -2
 
 dropOdd : SlotMap Int -> Maybe (SlotId Int) -> Int -> SlotMap Int
 dropOdd sm prev rem decreases rem =
-  case rem <= 0 of
-    True -> sm
-    False ->
-      case SlotMap.next &sm prev of
-        Nothing -> sm
-        Just id ->
+  case rem <= 0
+    | True -> sm
+    | False ->
+      case SlotMap.next &sm prev
+        | Nothing -> sm
+        | Just id ->
           let odd =
-                case SlotMap.get &sm id of
-                  Just v -> Int.rem (copy v) 2 == 1
-                  Nothing -> False
-          in case odd of
-            True ->
+                case SlotMap.get &sm id
+                  | Just v -> Int.rem (copy v) 2 == 1
+                  | Nothing -> False
+          in case odd
+            | True ->
               let (sm, _) = SlotMap.remove sm id
               in dropOdd sm (Just id) (rem - 1)
-            False -> dropOdd sm (Just id) (rem - 1)
+            | False -> dropOdd sm (Just id) (rem - 1)
 
 main : Bool
 main =
@@ -151,13 +151,13 @@ main c =
       w = SlotMap.updateAll w (\e -> { e | name = String.append (copy e.name) "!" })
       c = SlotMap.fold &w c (\c _ e -> Console.print c &e.name)
       hit =
-        case SlotMap.find &w (\e -> Array.length &e.tags == 1) of
-          Just e -> copy e.name
-          Nothing -> "none"
+        case SlotMap.find &w (\e -> Array.length &e.tags == 1)
+          | Just e -> copy e.name
+          | Nothing -> "none"
       same =
-        case SlotMap.findId &w (\e -> Array.length &e.tags == 2) == Just a of
-          True -> "same"
-          False -> "different"
+        case SlotMap.findId &w (\e -> Array.length &e.tags == 2) == Just a
+          | True -> "same"
+          | False -> "different"
   in Console.print c &(String.concat &[hit, " ", same, " ", String.fromInt (n + sent)])
 "#
 
@@ -172,9 +172,9 @@ f sm =
   let hit = SlotMap.find &sm (\s -> String.length s > 1)
       sm = SlotMap.updateAll sm (\s -> String.append s "!")
       n = SlotMap.len &sm
-  in case hit of
-    Just s -> n + String.length s
-    Nothing -> n
+  in case hit
+    | Just s -> n + String.length s
+    | Nothing -> n
 "#)])
   , ("return an element of a local map", "borrow", [("Bad.xy", r#"core module Bad exposing (f)
 

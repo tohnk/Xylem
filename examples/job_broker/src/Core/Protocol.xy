@@ -11,7 +11,10 @@ core module Core.Protocol exposing
   , evalJob
   , summarizeReceipts
   , test_protocol_eval
+  , test_score_limits
   , test_protocol_summarize
+  , test_receipt_edges
+  , test_receipt_overflow
   )
 
 import Std.HashMap
@@ -47,6 +50,7 @@ record BrokerSummary =
   { completed : Int
   , failed : Int
   , totalScore : Int
+  , scoreOverflow : Bool
   , distinctWorkers : Int
   , ranked : Array JobReceipt
   } deriving (Eq, Debug)
@@ -57,60 +61,76 @@ computeScore raw weight = (raw * weight) / 2
 
 safeScore : Int -> Int -> Int
 safeScore raw weight =
-  case raw >= 0 && raw <= 100000 && weight >= 1 && weight <= 100 of
-    True -> computeScore raw weight
-    False -> 0
+  case
+    | raw >= 0 && raw <= 100000 && weight >= 1 && weight <= 100 -> computeScore raw weight
+    | otherwise -> 0
 
 priorityBonus : Priority -> Int
 priorityBonus p =
-  case p of
-    Low -> 1
-    Normal -> 2
-    High -> 4
+  case p
+    | Low -> 1
+    | Normal -> 2
+    | High -> 4
+
+-- A positive bonus can bring a negative input into range, but cannot rescue
+-- a base score above 100000. Return zero before scaling an oversized input.
+scoreKind : &JobKind -> Int -> Int -> Result BrokerErr Int
+scoreKind kind bonus weight =
+  case kind
+    | Failing -> Err RejectedJob
+    | Compute n
+      | n > 100000 -> Ok 0
+      | otherwise -> Ok (safeScore (n + bonus * 10) weight)
+    | HashTag tag ->
+      let len = String.length tag
+      in case
+        | len > 10000 -> Ok 0
+        | otherwise -> Ok (safeScore (len * 10 + bonus) weight)
 
 evalJob : &Job -> Result BrokerErr Int
 evalJob job =
-  case job.weight <= 0 of
-    True -> Err InvalidBudget
-    False ->
-      let bonus = priorityBonus job.priority
-      in case &job.kind of
-        Failing -> Err RejectedJob
-        Compute n -> Ok (safeScore (n + bonus * 10) job.weight)
-        HashTag tag -> Ok (safeScore (String.length tag * 10 + bonus) job.weight)
+  case
+    | job.weight <= 0 -> Err InvalidBudget
+    | otherwise -> scoreKind &job.kind (priorityBonus job.priority) job.weight
 
-collectReceiptsLoop :
-  &Array JobReceipt ->
-  Int ->
-  Int ->
-  Int ->
-  HashMap.HashMap Int Int ->
-  BTreeMap.BTreeMap Int Int ->
-  (Int, HashMap.HashMap Int Int, BTreeMap.BTreeMap Int Int)
-collectReceiptsLoop xs i rem total jobMap workerMap decreases rem =
-  case rem <= 0 of
-    True -> (total, jobMap, workerMap)
-    False ->
-      let r = Array.get xs i
-          jobMap = HashMap.insert jobMap r.jobId r.score
-          prevWorker = case BTreeMap.get &workerMap &r.workerId of
-            Just prev -> copy prev
-            Nothing -> 0
-          workerMap = BTreeMap.insert workerMap r.workerId (prevWorker + r.score)
-      in collectReceiptsLoop xs (i + 1) (rem - 1) (total + r.score) jobMap workerMap
+-- Receipts are public and may carry any signed score. Once a running total
+-- overflows, keep the first limit reached and never report it as exact.
+addScore : (Int, Bool) -> Int -> (Int, Bool)
+addScore acc score =
+  let (total, overflow) = acc
+  in case
+    | overflow -> (total, True)
+    | score > 0 && total > Int.maxValue - score -> (Int.maxValue, True)
+    | score < 0 && total < Int.minValue - score -> (Int.minValue, True)
+    | otherwise -> (total + score, False)
 
 summarizeReceipts : Array JobReceipt -> Int -> BrokerSummary
 summarizeReceipts receipts failedCount =
   let sorted = Array.sortBy receipts (\a b -> Int.compare &a.jobId &b.jobId)
-      n = Array.length &sorted
-      (total, jobMap, workerMap) =
-        collectReceiptsLoop &sorted 0 n 0 (HashMap.new ()) (BTreeMap.new ())
+      ((total, overflow), jobMap, workerMap) =
+        loop collect
+          i = 0
+          acc = (0, False)
+          jobMap = HashMap.new ()
+          workerMap = BTreeMap.new ()
+          decreases Array.length &sorted - i
+        in case
+          | i >= Array.length &sorted -> (acc, jobMap, workerMap)
+          | otherwise ->
+            let r = Array.get &sorted i
+                jobMap = HashMap.insert jobMap r.jobId r.score
+                prevWorker = case BTreeMap.get &workerMap &r.workerId
+                  | Just prev -> copy prev
+                  | Nothing -> 0
+                workerMap = BTreeMap.insert workerMap r.workerId (Int.saturatingAdd prevWorker r.score)
+            in recur { i = i + 1, acc = addScore acc r.score, jobMap, workerMap }
       distinctJobs = HashMap.len &jobMap
       distinctWorkers = BTreeMap.len &workerMap
   in BrokerSummary
     { completed = distinctJobs
     , failed = failedCount
     , totalScore = total
+    , scoreOverflow = overflow
     , distinctWorkers = distinctWorkers
     , ranked = sorted
     }
@@ -126,15 +146,48 @@ test_protocol_eval () =
     && (evalJob &j3 == Err RejectedJob)
     && (evalJob &j4 == Err InvalidBudget)
 
+test_score_limits : Unit -> Bool
+test_score_limits () =
+  let score = \kind weight -> evalJob &(Job { id = 1, priority = High, kind = kind, weight = weight })
+      tag = String.concat &(Array.replicate 9999 "x")
+  in score (Compute Int.maxValue) 1 == Ok 0 && score (Compute Int.minValue) 1 == Ok 0
+    && score (Compute (-39)) 2 == Ok 1
+    && score (Compute 99960) 100 == Ok 5000000 && score (Compute 99961) 100 == Ok 0
+    && score (Compute 0) 101 == Ok 0 && score Failing (-1) == Err InvalidBudget
+    && score (HashTag (copy tag)) 2 == Ok 99994
+    && score (HashTag (String.append tag "xx")) 2 == Ok 0
+
 test_protocol_summarize : Unit -> Bool
 test_protocol_summarize () =
   let r2 = JobReceipt { jobId = 2, workerId = 2, score = 31 }
       r1 = JobReceipt { jobId = 1, workerId = 1, score = 90 }
-      BrokerSummary { completed, failed, totalScore, distinctWorkers, ranked } =
-        summarizeReceipts [r2, r1] 1
-      first = Array.get &ranked 0
-  in (completed == 2)
-    && (failed == 1)
-    && (totalScore == 121)
-    && (distinctWorkers == 2)
-    && (first.jobId == 1)
+      s = summarizeReceipts [copy r2, copy r1] 1
+  in s.completed == 2 && s.failed == 1 && s.distinctWorkers == 2
+    && not s.scoreOverflow && s.totalScore == 121
+    && s.ranked == [r1, r2]
+
+-- Completion counts distinct jobs, but the score and ranking include every receipt.
+test_receipt_edges : Unit -> Bool
+test_receipt_edges () =
+  let empty = summarizeReceipts [] 3
+      r1 = JobReceipt { jobId = 7, workerId = 1, score = 5 }
+      r2 = JobReceipt { jobId = 7, workerId = 2, score = -2 }
+      s = summarizeReceipts [r1, r2] 0
+  in empty.completed == 0 && empty.failed == 3 && empty.distinctWorkers == 0
+    && empty.totalScore == 0 && not empty.scoreOverflow && Array.isEmpty &empty.ranked
+    && s.completed == 1 && s.distinctWorkers == 2 && Array.length &s.ranked == 2
+    && s.totalScore == 3 && not s.scoreOverflow
+
+test_receipt_overflow : Unit -> Bool
+test_receipt_overflow () =
+  let hi = JobReceipt { jobId = 1, workerId = 1, score = Int.maxValue }
+      lo = JobReceipt { jobId = 1, workerId = 1, score = Int.minValue }
+      plus = JobReceipt { jobId = 2, workerId = 1, score = 1 }
+      minus = JobReceipt { jobId = 3, workerId = 2, score = -1 }
+      exact = summarizeReceipts [copy hi] 0
+      above = summarizeReceipts [copy minus, hi, plus] 1
+      below = summarizeReceipts [lo, minus] 0
+  in not exact.scoreOverflow && exact.totalScore == Int.maxValue
+    && above.scoreOverflow && above.totalScore == Int.maxValue
+    && above.completed == 3 && above.failed == 1 && above.distinctWorkers == 2
+    && below.scoreOverflow && below.totalScore == Int.minValue

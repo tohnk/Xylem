@@ -6,22 +6,22 @@ import Ffi.Renderer
 
 toVerticesLoop : &Array Sim.RenderItem -> Int -> Int -> Array Renderer.Vertex -> Array Renderer.Vertex
 toVerticesLoop items i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let it = Array.get items i
           v = Renderer.Vertex { pos = it.pos, color = it.color, entityId = it.entityId }
       in toVerticesLoop items (i + 1) (rem - 1) (Array.push acc v)
 
 sumHeightmapLoop : &Array Float32 -> Int -> Int -> Int -> Int
 sumHeightmapLoop hm i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let v = copy (Array.get hm i)
-          iv = case Float32.toInt v of
-            Just n -> n
-            Nothing -> 0
+          iv = case Float32.toInt v
+            | Just n -> n
+            | Nothing -> 0
       in sumHeightmapLoop hm (i + 1) (rem - 1) (acc + iv)
 
 main : Console -> Console

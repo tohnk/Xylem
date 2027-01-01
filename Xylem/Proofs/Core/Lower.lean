@@ -13,7 +13,7 @@ CompCert-Style Extrinsic Lean 4 Lowering Soundness & Semantic Preservation Proof
   flattening nested `letVal` chains preserves exact operational semantics under `Eval`.
 - **Borrow Wrapping & Atomic Pattern-Commit Preservation (`ensureBorrowed_preserves_eval`, `applyPatCommit_preserves_eval`):**
   read-only borrow insertion, shallow-frees, ignored-leaf drops, and `takeOwned`/`.atom` variable
-  commits preserve exact operational semantics (`EvalResult`).
+  commits preserve exact operational semantics (`StepResult`).
 - **Polymorphic Recursion Rejection & `Eq` Soundness (`specializeFn_rejects_poly_rec`, `checkConcreteEq_rejects_*`):**
   polymorphic recursion is deterministically rejected; `Arena`, `Console`, `File`, and functions
   never satisfy `Eq`.
@@ -155,18 +155,20 @@ def peelDepth (pf : Nat) (ce : CoreExpr) : Nat :=
     | .letVal _ _ _ b => 1 + peelDepth pf' b
     | _ => 0
 
+variable {ids : ContainerIds}
+
 /-- **ANF `let`-Associativity Semantic Preservation (`peelLets_letVal_preserves_eval`):**
     Hoisting leading `letVal` bindings out of the RHS of `let x = ce in k` produces an expression
     `(peelLets pf ce).1 (let x = (peelLets pf ce).2 in k)` that evaluates to the EXACT SAME
-    `EvalResult` (value or runtime trap) whenever hoisted binders do not shadow free variables of `k`. -/
+    `StepResult` (value or runtime trap) whenever hoisted binders do not shadow free variables of `k`. -/
 theorem peelLets_letVal_preserves_eval (pf : Nat) (prog : CoreProgram)
     (ce k : CoreExpr) (x : String) (tx : Ty)
     (hDisj : ExprVars (fun n => n = x ∨ ¬PeelBinders pf ce n) k)
-    (budget : Nat) (env : ValEnv) (res : EvalResult)
+    (budget : Nat) (env : ValEnv) (res : StepResult)
     (hNe : res ≠ .outOfSteps)
-    (hEval : evalExpr budget prog env (.letVal x tx ce k) = res) :
-    ∃ b', evalExpr b' prog env ((peelLets pf ce).1 (.letVal x tx (peelLets pf ce).2 k)) = res := by
-  induction pf generalizing ce budget env with
+    (hEval : evalExpr budget prog ids env (.letVal x tx ce k) = res) :
+    ∃ b', evalExpr b' prog ids env ((peelLets pf ce).1 (.letVal x tx (peelLets pf ce).2 k)) = res := by
+  induction pf generalizing ids ce budget env with
   | zero =>
     exact ⟨budget, hEval⟩
   | succ pf' ih =>
@@ -181,7 +183,7 @@ theorem peelLets_letVal_preserves_eval (pf : Nat) (prog : CoreProgram)
         | zero => simp [evalExpr] at hEval; exact absurd hEval.symm hNe
         | succ b2 =>
           rw [evalExpr] at hEval
-          cases hr : evalExpr b2 prog env r with
+          cases hr : evalExpr b2 prog ids env r with
           | outOfSteps => simp [hr] at hEval; exact absurd hEval.symm hNe
           | trap tr =>
             simp only [hr] at hEval
@@ -191,16 +193,16 @@ theorem peelLets_letVal_preserves_eval (pf : Nat) (prog : CoreProgram)
             simp only [hr] at hEval
             subst hEval
             exact ⟨b2 + 1, by simp [evalExpr, hr]⟩
-          | ok vr =>
+          | ok next vr =>
             simp only [hr] at hEval
             have hKDisj : ExprVars (fun v => v = x ∨ ¬PeelBinders pf' b v) k :=
               exprVars_mono (fun s hs => by
                 rcases hs with rfl | hNot
                 · exact Or.inl rfl
                 · exact Or.inr (fun hb => hNot (Or.inr hb))) k hDisj
-            have hStep : evalExpr (b2 + 2) prog ((n, vr) :: env) (.letVal x tx b k) = res := by
+            have hStep : evalExpr (b2 + 2) prog next ((n, vr) :: env) (.letVal x tx b k) = res := by
               rw [evalExpr]
-              cases hb : evalExpr b2 prog ((n, vr) :: env) b with
+              cases hb : evalExpr b2 prog next ((n, vr) :: env) b with
               | outOfSteps => simp [hb] at hEval; exact absurd hEval.symm hNe
               | trap tr =>
                 simp only [hb] at hEval
@@ -210,7 +212,7 @@ theorem peelLets_letVal_preserves_eval (pf : Nat) (prog : CoreProgram)
                 simp only [hb] at hEval
                 have hb1 := evalExpr_budget_monotone (Nat.le_succ b2) (by simp) hb
                 rw [hb1]; exact hEval
-              | ok vb =>
+              | ok afterBody vb =>
                 simp only [hb] at hEval
                 have hb1 := evalExpr_budget_monotone (Nat.le_succ b2) (by simp) hb
                 rw [hb1]; dsimp only
@@ -245,14 +247,14 @@ theorem peelLets_letVal_preserves_eval (pf : Nat) (prog : CoreProgram)
 def isRefName (s : String) : Prop := ∃ id : Nat, s = s!"_ref_{id}"
 
 theorem ensureBorrowed_preserves_eval (a : Atom) (st : MonoState)
-    (prog : CoreProgram) (env : ValEnv) (va : Val) (k : CoreExpr) (b : Nat) (res : EvalResult)
+    (prog : CoreProgram) (env : ValEnv) (va : Val) (k : CoreExpr) (b : Nat) (res : StepResult)
     (ha : evalAtom env a = .ok va)
     (hK : ∀ env' bAtom,
       evalAtom env' bAtom = .ok va ->
       EnvEquiv (fun s => ¬isRefName s) env env' ->
-      evalExpr (b + 1) prog env' k = res) :
+      evalExpr (b + 1) prog ids env' k = res) :
     let ((bAtom, wrap), _) := ensureBorrowed a st
-    ∃ b', evalExpr b' prog env (wrap k) = res ∧
+    ∃ b', evalExpr b' prog ids env (wrap k) = res ∧
           ∃ env', evalAtom env' bAtom = .ok va ∧ EnvEquiv (fun s => ¬isRefName s) env env' := by
   unfold ensureBorrowed
   cases hTy : a.ty with
@@ -280,10 +282,10 @@ def isCommitTemp (s : String) : Prop :=
   (∃ id : Nat, s = s!"_fs_{id}") ∨ (∃ id : Nat, s = s!"_dp_{id}")
 
 theorem emitCommitFrees_preserves_eval (frees : List Atom) (prog : CoreProgram)
-    (cur : CoreExpr) (st : MonoState) (b : Nat) (env : ValEnv) (res : EvalResult)
+    (cur : CoreExpr) (st : MonoState) (b : Nat) (env : ValEnv) (res : StepResult)
     (hCur : ∀ env', EnvEquiv (fun s => ¬isCommitTemp s) env env' ->
-      evalExpr (b + 1) prog env' cur = res) :
-    evalExpr (b + 1 + frees.length) prog env (emitCommitFrees frees cur st).1 = res := by
+      evalExpr (b + 1) prog ids env' cur = res) :
+    evalExpr (b + 1 + frees.length) prog ids env (emitCommitFrees frees cur st).1 = res := by
   induction frees generalizing cur st b env with
   | nil =>
     simp only [emitCommitFrees, List.length_nil, Nat.add_zero]
@@ -299,10 +301,10 @@ theorem emitCommitFrees_preserves_eval (frees : List Atom) (prog : CoreProgram)
       (hEquiv.cons_ignored_right (fun h => h (Or.inl ⟨st.nextTemp, rfl⟩)) .unit)
 
 theorem emitCommitDrops_preserves_eval (adts : List MonoAdt) (drops : List (Atom × Ty))
-    (prog : CoreProgram) (cur : CoreExpr) (st : MonoState) (b : Nat) (env : ValEnv) (res : EvalResult)
+    (prog : CoreProgram) (cur : CoreExpr) (st : MonoState) (b : Nat) (env : ValEnv) (res : StepResult)
     (hCur : ∀ env', EnvEquiv (fun s => ¬isCommitTemp s) env env' ->
-      evalExpr (b + 1) prog env' cur = res) :
-    ∃ b', evalExpr b' prog env (emitCommitDrops adts drops cur st).1 = res := by
+      evalExpr (b + 1) prog ids env' cur = res) :
+    ∃ b', evalExpr b' prog ids env (emitCommitDrops adts drops cur st).1 = res := by
   induction drops generalizing cur st b env with
   | nil =>
     exact ⟨b + 1, hCur env (EnvEquiv.refl _ _)⟩
@@ -329,10 +331,10 @@ def extendCommitEnv (vars : List (String × String × Ty × Atom × Bool)) (env 
 
 theorem emitCommitVars_preserves_eval (viaBorrow : Bool) (adts : List MonoAdt)
     (vars : List (String × String × Ty × Atom × Bool)) (prog : CoreProgram)
-    (cur : CoreExpr) (b : Nat) (env envOut : ValEnv) (res : EvalResult)
+    (cur : CoreExpr) (b : Nat) (env envOut : ValEnv) (res : StepResult)
     (hExt : extendCommitEnv vars.reverse env = some envOut)
-    (hCur : evalExpr (b + 1) prog envOut cur = res) :
-    evalExpr (b + 1 + vars.length) prog env (emitCommitVars viaBorrow adts vars cur) = res := by
+    (hCur : evalExpr (b + 1) prog ids envOut cur = res) :
+    evalExpr (b + 1 + vars.length) prog ids env (emitCommitVars viaBorrow adts vars cur) = res := by
   induction vars generalizing cur b env envOut with
   | nil =>
     simp only [List.reverse_nil, extendCommitEnv, Option.some.injEq] at hExt
@@ -371,25 +373,25 @@ theorem emitCommitVars_preserves_eval (viaBorrow : Bool) (adts : List MonoAdt)
         (if !viaBorrow && varOwned && src.ty.isBorrow && tyNeedsDrop adts vty then .takeOwned src vty else .atom src) cur)
       (b + 1) env e1 hExtRest
     rw [evalExpr]
-    have hRhsEval : evalExpr (b + 1) prog e1
-        (if !viaBorrow && varOwned && src.ty.isBorrow && tyNeedsDrop adts vty then .takeOwned src vty else .atom src) = .ok v := by
-      split <;> simp [evalExpr, hSrc]
+    have hRhsEval : evalExpr (b + 1) prog ids e1
+        (if !viaBorrow && varOwned && src.ty.isBorrow && tyNeedsDrop adts vty then .takeOwned src vty else .atom src) = .ok ids v := by
+      split <;> simp [evalExpr, EvalResult.withIds, hSrc]
     rw [hRhsEval]; dsimp only
     rw [← hOutEq]
     exact hCur
 
 /-- **Atomic Pattern-Commit Semantic Preservation (`applyPatCommit_preserves_eval`):**
     Executing `applyPatCommit viaBorrow adts commit body st` evaluates to the EXACT SAME
-    `EvalResult` as evaluating `body` under the environment extended by `commit.vars`
+    `StepResult` as evaluating `body` under the environment extended by `commit.vars`
     (ignoring fresh `_fs_*`/`_dp_*` temporaries). -/
 theorem applyPatCommit_preserves_eval (viaBorrow : Bool) (adts : List MonoAdt)
     (commit : PatCommit) (body : CoreExpr) (st : MonoState)
-    (prog : CoreProgram) (b : Nat) (env envOut : ValEnv) (res : EvalResult)
+    (prog : CoreProgram) (b : Nat) (env envOut : ValEnv) (res : StepResult)
     (hNe : res ≠ .outOfSteps)
     (hExt : extendCommitEnv commit.vars env = some envOut)
     (hBody : ∀ env', EnvEquiv (fun s => ¬isCommitTemp s) envOut env' ->
-      evalExpr (b + 1) prog env' body = res) :
-    ∃ b', evalExpr b' prog env (applyPatCommit viaBorrow adts commit body st).1 = res := by
+      evalExpr (b + 1) prog ids env' body = res) :
+    ∃ b', evalExpr b' prog ids env (applyPatCommit viaBorrow adts commit body st).1 = res := by
   unfold applyPatCommit
   dsimp only
   have hExtRev : extendCommitEnv commit.vars.reverse.reverse env = some envOut := by
@@ -403,7 +405,7 @@ theorem applyPatCommit_preserves_eval (viaBorrow : Bool) (adts : List MonoAdt)
   | false =>
     simp only [Bool.not_false, ↓reduceIte]
     have hFrees : ∀ env', EnvEquiv (fun s => ¬isCommitTemp s) envOut env' ->
-        evalExpr (b + 1 + commit.frees.length) prog env'
+        evalExpr (b + 1 + commit.frees.length) prog ids env'
           (emitCommitFrees commit.frees body st).1 = res := by
       intro env' hEquiv
       apply emitCommitFrees_preserves_eval commit.frees prog body st b env' res
@@ -467,7 +469,7 @@ theorem lowerExpr_intLit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst)
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (n : Int) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.intLit n sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.int n) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.int n) := by
   refine ⟨.atom (.intLit n), st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -475,7 +477,7 @@ theorem lowerExpr_floatLit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subs
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (f : Float) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.floatLit f sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.float f) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.float f) := by
   refine ⟨.atom (.floatLit f), st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -483,7 +485,7 @@ theorem lowerExpr_boolLit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (bv : Bool) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.boolLit bv sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.bool bv) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.bool bv) := by
   refine ⟨.atom (.boolLit bv), st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -491,7 +493,7 @@ theorem lowerExpr_charLit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (c : Char) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.charLit c sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.char c) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.char c) := by
   refine ⟨.atom (.charLit c), st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -499,7 +501,7 @@ theorem lowerExpr_stringLit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Sub
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (s : String) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.stringLit s sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.string s) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.string s) := by
   refine ⟨.stringLit s, st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -507,7 +509,7 @@ theorem lowerExpr_unitLit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.unitLit sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok .unit := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids .unit := by
   refine ⟨.atom .unitLit, st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -517,8 +519,8 @@ theorem lowerExpr_localVar_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subs
     (hRen : lookupRename name env = some (uniq, cty))
     (hVal : lookupVal uniq venv = some v) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.localVar name ty sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok v := by
-  refine ⟨.atom (.var uniq cty), st, ?_, by simp [evalExpr, evalAtom, hVal]⟩
+              evalExpr (b + 1) prog ids venv ce = .ok ids v := by
+  refine ⟨.atom (.var uniq cty), st, ?_, by simp [evalExpr, EvalResult.withIds, evalAtom, hVal]⟩
   unfold lowerExpr
   simp only [hRen, Pure.pure, Except.pure]
 
@@ -533,7 +535,7 @@ theorem lowerExpr_and_shortcircuit_false (fuel : Nat) (pctx : ProgramCtx) (fnSub
     (prog : CoreProgram) (venv : ValEnv) (b : Nat)
     (hEvalL : evalAtom venv aLhs = .ok (.bool false)) :
     ∃ ce, lowerExpr (fuel + 1) pctx fnSubst tyMap env (.binary .and lhs rhs opTy resTy sp) st = .ok (ce, st2) ∧
-          evalExpr (b + 2) prog venv ce = .ok (.bool false) := by
+          evalExpr (b + 2) prog ids venv ce = .ok ids (.bool false) := by
   refine ⟨.caseBool aLhs coreRhs (.atom (.boolLit false)) .bool, ?_, ?_⟩
   · unfold lowerExpr
     simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, hLhs, peelLets, hRhs, id_eq]
@@ -550,7 +552,7 @@ theorem lowerExpr_or_shortcircuit_true (fuel : Nat) (pctx : ProgramCtx) (fnSubst
     (prog : CoreProgram) (venv : ValEnv) (b : Nat)
     (hEvalL : evalAtom venv aLhs = .ok (.bool true)) :
     ∃ ce, lowerExpr (fuel + 1) pctx fnSubst tyMap env (.binary .or lhs rhs opTy resTy sp) st = .ok (ce, st2) ∧
-          evalExpr (b + 2) prog venv ce = .ok (.bool true) := by
+          evalExpr (b + 2) prog ids venv ce = .ok ids (.bool true) := by
   refine ⟨.caseBool aLhs (.atom (.boolLit true)) coreRhs .bool, ?_, ?_⟩
   · unfold lowerExpr
     simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, hLhs, peelLets, hRhs, id_eq]
@@ -575,7 +577,7 @@ theorem lowerSingleRecordUpdate_leaf_preserves_eval (fuel : Nat) (pctx : Program
     (hFreshVal : AtomVars (fun s => s ≠ s!"_oldf_{st0.nextTemp}" ∧ s ≠ s!"_drpf_{st0.nextTemp + 1}") valAtom) :
     ∃ ce st' b,
       lowerSingleRecordUpdate (fuel + 1) pctx fnSubst tyMap baseAtom [step] valAtom sp st = .ok (ce, st') ∧
-      evalExpr b prog venv ce = .ok (.record monoName (vals.set step.fieldIdx newVal)) := by
+      evalExpr b prog ids venv ce = .ok ids (.record monoName (vals.set step.fieldIdx newVal)) := by
   unfold lowerSingleRecordUpdate
   simp only [Bind.bind, Except.bind, Pure.pure, Except.pure, hRec, hRes, hFind]
   have hNotGe : ¬(step.fieldIdx ≥ vals.length) := Nat.not_le.mpr hLt
@@ -593,7 +595,7 @@ theorem lowerSingleRecordUpdate_leaf_preserves_eval (fuel : Nat) (pctx : Program
           Except.ok (.recordSetInPlace baseAtom monoName step.fieldIdx valAtom (.record monoName), st0)) :
           Except LowerError (CoreExpr × MonoState)) =
           Except.ok (ce, st') ∧
-        evalExpr b prog venv ce = .ok (.record monoName (vals.set step.fieldIdx newVal)) := by
+        evalExpr b prog ids venv ce = .ok ids (.record monoName (vals.set step.fieldIdx newVal)) := by
     intro ft
     cases hND : tyNeedsDrop st0.adts ft with
     | true =>
@@ -632,21 +634,21 @@ theorem lowerBuiltinCall_arrayGet_eval (pctx : ProgramCtx) (a i : Atom) (retTy :
     (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (es : List Val) (idx : Int) (fuel : Nat)
     (ha : evalAtom venv a = .ok (.array es)) (hi : evalAtom venv i = .ok (.int idx)) :
     ∃ ce, lowerBuiltinCall pctx .arrayGet [a, i] retTy sp st = .ok (ce, st) ∧
-          evalExpr (fuel + 1) prog venv ce =
+          evalExpr (fuel + 1) prog ids venv ce =
             (if idx < 0 || idx >= Int.ofNat es.length then .trap .indexOutOfBounds
              else match es[idx.toNat]? with
-               | some v => .ok v
+               | some v => .ok ids v
                | none => .trap .indexOutOfBounds) := by
   refine ⟨.binary .arrayGet a i retTy, rfl, ?_⟩
-  rw [evalExpr, ha, hi]; rfl
+  rw [evalExpr, ha, hi]; simp only [evalBinary]; split <;> cases es[idx.toNat]? <;> rfl
 
 theorem lowerBuiltinCall_arrayPush_eval (pctx : ProgramCtx) (arr val : Atom) (retTy : Ty) (sp : Span)
     (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (es : List Val) (v : Val) (fuel : Nat)
     (harr : evalAtom venv arr = .ok (.array es)) (hval : evalAtom venv val = .ok v) :
     ∃ ce, lowerBuiltinCall pctx .arrayPush [arr, val] retTy sp st = .ok (ce, st) ∧
-          evalExpr (fuel + 1) prog venv ce = .ok (.array (es ++ [v])) := by
+          evalExpr (fuel + 1) prog ids venv ce = .ok ids (.array (es ++ [v])) := by
   refine ⟨.binary .arrayPush arr val retTy, rfl, ?_⟩
-  simp [evalExpr, harr, hval, evalBinary]
+  simp [evalExpr, EvalResult.withIds, harr, hval, evalBinary]
 
 /-! ### 7. Total Structural Mangler Injectivity (`mangleTy` & `mangleInst`) -/
 
@@ -1654,7 +1656,7 @@ theorem lowerExpr_int32Lit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subs
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (n : Int) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.int32Lit n sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.int32 n) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.int32 n) := by
   refine ⟨.atom (.int32Lit n), st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -1662,7 +1664,7 @@ theorem lowerExpr_uint32Lit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Sub
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (n : Nat) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.uint32Lit n sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.uint32 n) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.uint32 n) := by
   refine ⟨.atom (.uint32Lit n), st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -1670,7 +1672,7 @@ theorem lowerExpr_uint64Lit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Sub
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (n : Nat) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.uint64Lit n sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.uint64 n) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.uint64 n) := by
   refine ⟨.atom (.uint64Lit n), st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -1678,7 +1680,7 @@ theorem lowerExpr_byteLit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Subst
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (n : Nat) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.byteLit n sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.byte n) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.byte n) := by
   refine ⟨.atom (.byteLit n), st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -1686,7 +1688,7 @@ theorem lowerExpr_float32Lit_eval (fuel : Nat) (pctx : ProgramCtx) (fnSubst : Su
     (tyMap : List (Nat × Ty)) (env : RenameEnv) (f : Float32) (sp : Span) (st : MonoState)
     (prog : CoreProgram) (venv : ValEnv) (b : Nat) :
     ∃ ce st', lowerExpr (fuel + 1) pctx fnSubst tyMap env (.float32Lit f sp) st = .ok (ce, st') ∧
-              evalExpr (b + 1) prog venv ce = .ok (.float32 f) := by
+              evalExpr (b + 1) prog ids venv ce = .ok ids (.float32 f) := by
   refine ⟨.atom (.float32Lit f), st, ?_, rfl⟩
   unfold lowerExpr; rfl
 
@@ -1694,51 +1696,51 @@ theorem lowerBuiltinCall_intWrapAdd_i64_eval (pctx : ProgramCtx) (a b : Atom) (r
     (sp : Span) (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (va vb : Int) (fuel : Nat)
     (ha : evalAtom venv a = .ok (.int va)) (hb : evalAtom venv b = .ok (.int vb)) :
     ∃ ce, lowerBuiltinCall pctx (.intWrapAdd .i64) [a, b] retTy sp st = .ok (ce, st) ∧
-          evalExpr (fuel + 1) prog venv ce = .ok (.int (Int64.ofInt va + Int64.ofInt vb).toInt) := by
+          evalExpr (fuel + 1) prog ids venv ce = .ok ids (.int (Int64.ofInt va + Int64.ofInt vb).toInt) := by
   refine ⟨.binary (.intWrapAdd .i64) a b retTy, rfl, ?_⟩
-  simp [evalExpr, ha, hb, evalBinary]
+  simp [evalExpr, EvalResult.withIds, ha, hb, evalBinary]
 
 theorem lowerBuiltinCall_vec2New_eval (pctx : ProgramCtx) (ax ay : Atom) (retTy : Ty)
     (sp : Span) (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (x y : Float32) (fuel : Nat)
     (hx : evalAtom venv ax = .ok (.float32 x)) (hy : evalAtom venv ay = .ok (.float32 y)) :
     ∃ ce, lowerBuiltinCall pctx (.vecNew 2) [ax, ay] retTy sp st = .ok (ce, st) ∧
-          evalExpr (fuel + 1) prog venv ce = checkFiniteVec2 x y := by
+          evalExpr (fuel + 1) prog ids venv ce = (checkFiniteVec2 x y).withIds ids := by
   refine ⟨.primCall (.vecNew 2) [ax, ay] retTy, rfl, ?_⟩
-  simp [evalExpr, evalAtoms, hx, hy, evalPrimCall]
+  simp [evalExpr, EvalResult.withIds, evalAtoms, hx, hy, evalPrimCall]
 
 theorem lowerBuiltinCall_sliceLen_eval (pctx : ProgramCtx) (s : Atom) (retTy : Ty)
     (sp : Span) (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (es : List Val) (fuel : Nat)
     (hs : evalAtom venv s = .ok (.slice es)) :
     ∃ ce, lowerBuiltinCall pctx .sliceLen [s] retTy sp st = .ok (ce, st) ∧
-          evalExpr (fuel + 1) prog venv ce = liftIntResult (checkedI64 (Int.ofNat es.length)) := by
+          evalExpr (fuel + 1) prog ids venv ce = (liftIntResult (checkedI64 (Int.ofNat es.length))).withIds ids := by
   refine ⟨.unary .sliceLen s .int, rfl, ?_⟩
-  simp [evalExpr, hs, evalUnary]
+  simp [evalExpr, EvalResult.withIds, ContainerIds.advance, hs, evalUnary]
 
 theorem lowerBuiltinCall_strSliceLen_eval (pctx : ProgramCtx) (s : Atom) (retTy : Ty)
     (sp : Span) (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (sv : String) (fuel : Nat)
     (hs : evalAtom venv s = .ok (.strSlice sv)) :
     ∃ ce, lowerBuiltinCall pctx .strSliceLen [s] retTy sp st = .ok (ce, st) ∧
-          evalExpr (fuel + 1) prog venv ce = liftIntResult (checkedI64 (Int.ofNat sv.toUTF8.size)) := by
+          evalExpr (fuel + 1) prog ids venv ce = (liftIntResult (checkedI64 (Int.ofNat sv.toUTF8.size))).withIds ids := by
   refine ⟨.unary .strSliceLen s .int, rfl, ?_⟩
-  simp [evalExpr, hs, evalUnary]
+  simp [evalExpr, EvalResult.withIds, ContainerIds.advance, hs, evalUnary]
 
 theorem lowerBuiltinCall_slotMapNew_eval (pctx : ProgramCtx) (u : Atom) (retTy : Ty)
-    (sp : Span) (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (fuel : Nat) :
-    ∃ ce st', lowerBuiltinCall pctx .slotMapNew [u] retTy sp st = .ok (ce, st') ∧
-              st'.nextTemp = st.nextTemp + 1 ∧
-              evalExpr (fuel + 1) prog venv ce = .ok (.slotMap (Int.ofNat (st.nextTemp + 1)) [] [] 0) := by
-  refine ⟨.unary .slotMapNew (.intLit (Int.ofNat (st.nextTemp + 1))) retTy,
-    { st with nextTemp := st.nextTemp + 1 }, rfl, rfl, ?_⟩
-  simp [evalExpr, evalAtom, evalUnary]
+    (sp : Span) (st : MonoState) (prog : CoreProgram) (venv : ValEnv) (fuel : Nat)
+    (hu : evalAtom venv u = .ok .unit) (hAvail : ids.slot < u64Max) :
+    ∃ ce, lowerBuiltinCall pctx .slotMapNew [u] retTy sp st = .ok (ce, st) ∧
+      evalExpr (fuel + 1) prog ids venv ce =
+        .ok { ids with slot := ids.slot + 1 } (.slotMap ids.slot [] [] 0) := by
+  refine ⟨.unary .slotMapNew u retTy, rfl, ?_⟩
+  simp [evalExpr, hu, ContainerIds.advance, Nat.not_le_of_gt hAvail, evalUnary, EvalResult.withIds]
 
 theorem lowerBuiltinCall_slotMapLen_eval (pctx : ProgramCtx) (sm : Atom) (retTy : Ty)
     (sp : Span) (st : MonoState) (prog : CoreProgram) (venv : ValEnv)
     (uid : Int) (slots : List (Int × Option Val)) (free : List Nat) (liveLen : Nat) (fuel : Nat)
     (hsm : evalAtom venv sm = .ok (.slotMap uid slots free liveLen)) :
     ∃ ce, lowerBuiltinCall pctx .slotMapLen [sm] retTy sp st = .ok (ce, st) ∧
-          evalExpr (fuel + 1) prog venv ce = liftIntResult (checkedI64 (Int.ofNat liveLen)) := by
+          evalExpr (fuel + 1) prog ids venv ce = (liftIntResult (checkedI64 (Int.ofNat liveLen))).withIds ids := by
   refine ⟨.unary .slotMapLen sm .int, rfl, ?_⟩
-  simp [evalExpr, hsm, evalUnary]
+  simp [evalExpr, EvalResult.withIds, ContainerIds.advance, hsm, evalUnary]
 
 theorem lowerBuiltinCall_arraySwap_inBounds_eval (pctx : ProgramCtx) (arr ai aj : Atom)
     (elemTy : Ty) (sp : Span) (st : MonoState) (prog : CoreProgram) (venv : ValEnv)
@@ -1749,7 +1751,7 @@ theorem lowerBuiltinCall_arraySwap_inBounds_eval (pctx : ProgramCtx) (arr ai aj 
     (hiLt : i < es.length) (hjLt : j < es.length)
     (hvi : es[i]? = some vi) (hvj : es[j]? = some vj) :
     ∃ ce, lowerBuiltinCall pctx .arraySwap [arr, ai, aj] (.array elemTy) sp st = .ok (ce, st) ∧
-          evalExpr (fuel + 1) prog venv ce = .ok (.array ((es.set i vj).set j vi)) := by
+          evalExpr (fuel + 1) prog ids venv ce = .ok ids (.array ((es.set i vj).set j vi)) := by
   refine ⟨.arraySwap arr ai aj elemTy, rfl, ?_⟩
   have hCond : (decide (Int.ofNat i < 0) || decide (Int.ofNat i ≥ Int.ofNat es.length) ||
       decide (Int.ofNat j < 0) || decide (Int.ofNat j ≥ Int.ofNat es.length)) = false := by
@@ -1761,8 +1763,8 @@ theorem lowerBuiltinCall_arraySwap_inBounds_eval (pctx : ProgramCtx) (arr ai aj 
     simp only [h1, h2, h3, h4, Bool.or_self]
   simp only [evalExpr, harr, hi, hj, hCond, Bool.false_eq_true, ↓reduceIte]
   change (match es[i]?, es[j]? with
-    | some vi, some vj => EvalResult.ok (.array ((es.set i vj).set j vi))
-    | _, _ => EvalResult.trap .indexOutOfBounds) = _
+    | some vi, some vj => StepResult.ok ids (.array ((es.set i vj).set j vi))
+    | _, _ => StepResult.trap .indexOutOfBounds) = _
   rw [hvi, hvj]
 
 theorem lowerBuiltinCall_arraySwap_oob_trap (pctx : ProgramCtx) (arr ai aj : Atom)
@@ -1773,7 +1775,7 @@ theorem lowerBuiltinCall_arraySwap_oob_trap (pctx : ProgramCtx) (arr ai aj : Ato
     (hj : evalAtom venv aj = .ok (.int j))
     (hOob : i < 0 ∨ i ≥ Int.ofNat es.length ∨ j < 0 ∨ j ≥ Int.ofNat es.length) :
     ∃ ce, lowerBuiltinCall pctx .arraySwap [arr, ai, aj] (.array elemTy) sp st = .ok (ce, st) ∧
-          evalExpr (fuel + 1) prog venv ce = .trap .indexOutOfBounds := by
+          evalExpr (fuel + 1) prog ids venv ce = .trap .indexOutOfBounds := by
   refine ⟨.arraySwap arr ai aj elemTy, rfl, ?_⟩
   have hCond : (decide (i < 0) || decide (i ≥ Int.ofNat es.length) ||
       decide (j < 0) || decide (j ≥ Int.ofNat es.length)) = true := by
@@ -1834,12 +1836,12 @@ private theorem evalAtoms_cons_fresh {n : Nat} (v : Val) (env : ValEnv) :
 /-- `lowerVecUpdate` builds the vector from `new` at `idx` and the old components everywhere else. -/
 theorem lowerVecUpdate_eval (prog : CoreProgram) (dim idx : Nat) (vec val : Atom) (v new : Val) (comp : Nat → Val) :
     ∀ (todo : List Nat) (done : List Atom) (st : MonoState) (env : ValEnv) (vals : List Val),
-      (∀ i ∈ todo, evalUnary (.vecProj dim i) v .float32 = .ok (comp i)) →
+      (∀ i ∈ todo, evalUnary (.vecProj dim i) v .float32 ids = .ok (comp i)) →
       evalAtom env vec = .ok v → evalAtom env val = .ok new →
       NoFreshVec st.nextTemp vec → NoFreshVec st.nextTemp val → (∀ a ∈ done, NoFreshVec st.nextTemp a) →
       evalAtoms env done.reverse [] = .ok vals →
-      ∃ b step, evalExpr (b + 1) prog env (lowerVecUpdate dim idx vec val todo done st).1 =
-        evalPrimCall prog step (.vecNew dim) (vals ++ todo.map fun i => if i == idx then new else comp i) vec.ty := by
+      ∃ b step, evalExpr (b + 1) prog ids env (lowerVecUpdate dim idx vec val todo done st).1 =
+        evalPrimCall prog step ids (.vecNew dim) (vals ++ todo.map fun i => if i == idx then new else comp i) vec.ty := by
   intro todo
   induction todo with
   | nil =>
@@ -1847,7 +1849,7 @@ theorem lowerVecUpdate_eval (prog : CoreProgram) (dim idx : Nat) (vec val : Atom
     exact ⟨0, evalExpr 0 prog, by simp [lowerVecUpdate, evalExpr, hDone]⟩
   | cons i rest ih =>
     intro done st env vals hProj hVec hVal hfVec hfVal hfDone hDone
-    have hProj' : ∀ j ∈ rest, evalUnary (.vecProj dim j) v .float32 = .ok (comp j) := fun j hj => hProj j (by simp [hj])
+    have hProj' : ∀ j ∈ rest, evalUnary (.vecProj dim j) v .float32 ids = .ok (comp j) := fun j hj => hProj j (by simp [hj])
     unfold lowerVecUpdate
     cases hi : i == idx with
     | true =>
@@ -1875,8 +1877,8 @@ theorem lowerVecUpdate_eval (prog : CoreProgram) (dim idx : Nat) (vec val : Atom
           rw [evalAtoms_cons_fresh _ _ _ _ (fun a ha => hfDone a (List.mem_reverse.mp ha))]
           exact hDone)
       have hName : toString "_vc" ++ toString "_" ++ toString st.nextTemp = name := by simp [name]; rfl
-      have hRhs : evalExpr (b + 1) prog env (.unary (.vecProj dim i) vec .float32) = .ok (comp i) := by
-        simp [evalExpr, hVec, hProj i (by simp)]
+      have hRhs : evalExpr (b + 1) prog ids env (.unary (.vecProj dim i) vec .float32) = .ok ids (comp i) := by
+        simp [evalExpr, EvalResult.withIds, ContainerIds.advance, hVec, hProj i (by simp)]
       refine ⟨b + 1, step, ?_⟩
       rw [evalExpr, hRhs]
       dsimp only
@@ -1902,9 +1904,9 @@ theorem lowerSingleRecordUpdate_vec_preserves_eval (fuel : Nat) (pctx : ProgramC
     (hFreshVec : NoFreshVec st.nextTemp vec) (hFreshVal : NoFreshVec st.nextTemp val) :
     ∃ ce st' b v',
       lowerSingleRecordUpdate (fuel + 1) pctx fnSubst tyMap vec [step] val sp st = .ok (ce, st') ∧
-      evalExpr b prog venv ce = .ok v' ∧ vecOf (comps.set step.fieldIdx new) = some v' := by
+      evalExpr b prog ids venv ce = .ok ids v' ∧ vecOf (comps.set step.fieldIdx new) = some v' := by
   have hProj : ∀ i ∈ List.range comps.length,
-      evalUnary (.vecProj comps.length i) v .float32 = .ok (.float32 (comps.getD i 0)) := by
+      evalUnary (.vecProj comps.length i) v .float32 ids = .ok (.float32 (comps.getD i 0)) := by
     intro i hi
     have hi := List.mem_range.mp hi
     unfold vecOf at hOf
@@ -1920,8 +1922,8 @@ theorem lowerSingleRecordUpdate_vec_preserves_eval (fuel : Nat) (pctx : ProgramC
     unfold lowerSingleRecordUpdate
     simp only [hDim]
     rfl
-  suffices hRes : ∃ v', evalPrimCall prog evalStep (.vecNew comps.length)
-      ((List.range comps.length).map fun i => if i == step.fieldIdx then .float32 new else .float32 (comps.getD i 0)) vec.ty = .ok v' ∧
+  suffices hRes : ∃ v', evalPrimCall prog evalStep ids (.vecNew comps.length)
+      ((List.range comps.length).map fun i => if i == step.fieldIdx then .float32 new else .float32 (comps.getD i 0)) vec.ty = .ok ids v' ∧
       vecOf (comps.set step.fieldIdx new) = some v' by
     obtain ⟨v', hEval, hOf'⟩ := hRes
     exact ⟨_, _, b + 1, v', hLower, by rw [h]; simpa using hEval, hOf'⟩
@@ -1929,10 +1931,10 @@ theorem lowerSingleRecordUpdate_vec_preserves_eval (fuel : Nat) (pctx : ProgramC
   unfold vecOf at hOf
   split at hOf <;> cases hOf <;> simp only [List.length_cons, List.length_nil] at hIdx ⊢
   · match idx, hIdx with
-    | 0, _ | 1, _ => simp_all [List.range, List.range.loop, evalPrimCall, checkFiniteVec2, vecOf]
+    | 0, _ | 1, _ => simp_all [EvalResult.withIds, List.range, List.range.loop, evalPrimCall, checkFiniteVec2, vecOf]
   · match idx, hIdx with
-    | 0, _ | 1, _ | 2, _ => simp_all [List.range, List.range.loop, evalPrimCall, checkFiniteVec3, vecOf]
+    | 0, _ | 1, _ | 2, _ => simp_all [EvalResult.withIds, List.range, List.range.loop, evalPrimCall, checkFiniteVec3, vecOf]
   · match idx, hIdx with
-    | 0, _ | 1, _ | 2, _ | 3, _ => simp_all [List.range, List.range.loop, evalPrimCall, checkFiniteVec4, vecOf]
+    | 0, _ | 1, _ | 2, _ | 3, _ => simp_all [EvalResult.withIds, List.range, List.range.loop, evalPrimCall, checkFiniteVec4, vecOf]
 
 end Xylem.Core

@@ -16,12 +16,12 @@ import Format.Scene
 
 headlessTicksLoop : Game.GameState -> Int -> (Game.GameState, Array Types.Vertex)
 headlessTicksLoop st rem decreases rem =
-  case rem <= 0 of
-    True ->
+  case
+    | rem <= 0 ->
       let inp = Widgets.UiInput { mouseX = 0.0f32, mouseY = 0.0f32, mouseDown = False, mouseClicked = False }
           frame = Scene.buildFrame &st inp
       in (st, frame.verts)
-    False ->
+    | otherwise ->
       -- Click the "BOOST" button on tick 2 (`x=60, y=108`) to prove interactive HUD -> Core.Game loop!
       let clickBoost = rem == 4
           inp = Widgets.UiInput
@@ -32,12 +32,12 @@ headlessTicksLoop st rem decreases rem =
             }
           st = Game.stepMove st 1 1
           frame = Scene.buildFrame &st inp
-          st = case frame.boostClicked of
-            True -> Game.triggerBoost st
-            False -> st
-          st = case rem == 2 of
-            True -> Game.applyHazard st 15
-            False -> st
+          st = case
+            | frame.boostClicked -> Game.triggerBoost st
+            | otherwise -> st
+          st = case
+            | rem == 2 -> Game.applyHazard st 15
+            | otherwise -> st
       in headlessTicksLoop st (rem - 1)
 
 runHeadless : Console -> (Console, Int)
@@ -46,39 +46,39 @@ runHeadless c =
       (stFinal, verts) = headlessTicksLoop st0 6
       bg = Math.colorRgba 0.05f32 0.07f32 0.12f32 1.0f32
       mvp = Math.mat4Ortho 0.0f32 320.0f32 240.0f32 0.0f32 (-1.0f32) 1.0f32
-  in case Gfx.headlessRender 320 240 &bg &verts &mvp of
-    Err err ->
+  in case Gfx.headlessRender 320 240 &bg &verts &mvp
+    | Err err ->
       let c = Console.eprint c &(String.append "headless render failed: " (Types.formatError &err))
       in (c, 1)
-    Ok (img, backend) ->
+    | Ok (img, backend) ->
       -- Verify rendered frame has non-background player + HUD pixels, encode to QOI, and roundtrip-decode!
       let (pr, pg, pb, _pa) = Image.getPixel &img stFinal.playerX stFinal.playerY
           okPlayerPx = Byte.toInt pg > 140 && Byte.toInt pg > Byte.toInt pr && Byte.toInt pb > 80
           qoiRes = Image.encodeQoi &img
           chime = Scene.synthCoinChime ()
           wavRes = Audio.encodeWav &chime
-      in case qoiRes of
-        Err _ -> (Console.eprint c &"qoi encode failed", 1)
-        Ok qoiBytes ->
-          case wavRes of
-            Err _ -> (Console.eprint c &"wav encode failed", 1)
-            Ok wavBytes ->
-              let okQoiRt = case Image.decodeQoi &qoiBytes of
-                    Ok img2 -> img == img2
-                    Err _ -> False
-                  okWavRt = case Audio.decodeWav &wavBytes of
-                    Ok w2 -> w2.sampleRate == chime.sampleRate && Array.length &w2.samples == Array.length &chime.samples
-                    Err _ -> False
+      in case qoiRes
+        | Err _ -> (Console.eprint c &"qoi encode failed", 1)
+        | Ok qoiBytes ->
+          case wavRes
+            | Err _ -> (Console.eprint c &"wav encode failed", 1)
+            | Ok wavBytes ->
+              let okQoiRt = case Image.decodeQoi &qoiBytes
+                    | Ok img2 -> img == img2
+                    | Err _ -> False
+                  okWavRt = case Audio.decodeWav &wavBytes
+                    | Ok w2 -> w2.sampleRate == chime.sampleRate && Array.length &w2.samples == Array.length &chime.samples
+                    | Err _ -> False
                   _ = File.writeFileBytes &"out/gui_game_frame.qoi" &qoiBytes
                   _ = File.writeFileBytes &"out/gui_game_sfx.wav" &wavBytes
-                  bTag = case backend of
-                    Gfx.MetalGpu -> "metal"
-                    Gfx.CpuFallback -> "cpu"
-              in case okPlayerPx && okQoiRt && okWavRt && stFinal.score == 25 && stFinal.health == 85 of
-                False ->
+                  bTag = case backend
+                    | Gfx.MetalGpu -> "metal"
+                    | Gfx.CpuFallback -> "cpu"
+              in case
+                | not (okPlayerPx && okQoiRt && okWavRt && stFinal.score == 25 && stFinal.health == 85) ->
                   let c = Console.eprint c &"headless verification failed"
                   in (c, 1)
-                True ->
+                | otherwise ->
                   let msg = String.append "gui_demo_ok:backend="
                               (String.append bTag
                                 (String.append ":score="
@@ -94,47 +94,47 @@ applyEventsLoop :
   Int -> Int -> Float32 -> Float32 -> Bool -> Bool -> Bool ->
   (Int, Int, Float32, Float32, Bool, Bool, Bool)
 applyEventsLoop evs i rem dx dy mx my mDown mClick quit decreases rem =
-  case rem <= 0 of
-    True -> (dx, dy, mx, my, mDown, mClick, quit)
-    False ->
-      case Array.get evs i of
-        Types.CloseRequested -> applyEventsLoop evs (i + 1) (rem - 1) dx dy mx my mDown mClick True
-        Types.KeyDown Types.KeyEscape -> applyEventsLoop evs (i + 1) (rem - 1) dx dy mx my mDown mClick True
-        Types.KeyDown Types.KeyArrowLeft -> applyEventsLoop evs (i + 1) (rem - 1) (-1) dy mx my mDown mClick quit
-        Types.KeyDown Types.KeyA -> applyEventsLoop evs (i + 1) (rem - 1) (-1) dy mx my mDown mClick quit
-        Types.KeyDown Types.KeyArrowRight -> applyEventsLoop evs (i + 1) (rem - 1) 1 dy mx my mDown mClick quit
-        Types.KeyDown Types.KeyD -> applyEventsLoop evs (i + 1) (rem - 1) 1 dy mx my mDown mClick quit
-        Types.KeyDown Types.KeyArrowUp -> applyEventsLoop evs (i + 1) (rem - 1) dx (-1) mx my mDown mClick quit
-        Types.KeyDown Types.KeyW -> applyEventsLoop evs (i + 1) (rem - 1) dx (-1) mx my mDown mClick quit
-        Types.KeyDown Types.KeyArrowDown -> applyEventsLoop evs (i + 1) (rem - 1) dx 1 mx my mDown mClick quit
-        Types.KeyDown Types.KeyS -> applyEventsLoop evs (i + 1) (rem - 1) dx 1 mx my mDown mClick quit
-        Types.MouseMove x y -> applyEventsLoop evs (i + 1) (rem - 1) dx dy x y mDown mClick quit
-        Types.MouseDown _ x y -> applyEventsLoop evs (i + 1) (rem - 1) dx dy x y True True quit
-        Types.MouseUp _ x y -> applyEventsLoop evs (i + 1) (rem - 1) dx dy x y False mClick quit
-        _ -> applyEventsLoop evs (i + 1) (rem - 1) dx dy mx my mDown mClick quit
+  case
+    | rem <= 0 -> (dx, dy, mx, my, mDown, mClick, quit)
+    | otherwise ->
+      case Array.get evs i
+        | Types.CloseRequested -> applyEventsLoop evs (i + 1) (rem - 1) dx dy mx my mDown mClick True
+        | Types.KeyDown Types.KeyEscape -> applyEventsLoop evs (i + 1) (rem - 1) dx dy mx my mDown mClick True
+        | Types.KeyDown Types.KeyArrowLeft -> applyEventsLoop evs (i + 1) (rem - 1) (-1) dy mx my mDown mClick quit
+        | Types.KeyDown Types.KeyA -> applyEventsLoop evs (i + 1) (rem - 1) (-1) dy mx my mDown mClick quit
+        | Types.KeyDown Types.KeyArrowRight -> applyEventsLoop evs (i + 1) (rem - 1) 1 dy mx my mDown mClick quit
+        | Types.KeyDown Types.KeyD -> applyEventsLoop evs (i + 1) (rem - 1) 1 dy mx my mDown mClick quit
+        | Types.KeyDown Types.KeyArrowUp -> applyEventsLoop evs (i + 1) (rem - 1) dx (-1) mx my mDown mClick quit
+        | Types.KeyDown Types.KeyW -> applyEventsLoop evs (i + 1) (rem - 1) dx (-1) mx my mDown mClick quit
+        | Types.KeyDown Types.KeyArrowDown -> applyEventsLoop evs (i + 1) (rem - 1) dx 1 mx my mDown mClick quit
+        | Types.KeyDown Types.KeyS -> applyEventsLoop evs (i + 1) (rem - 1) dx 1 mx my mDown mClick quit
+        | Types.MouseMove x y -> applyEventsLoop evs (i + 1) (rem - 1) dx dy x y mDown mClick quit
+        | Types.MouseDown _ x y -> applyEventsLoop evs (i + 1) (rem - 1) dx dy x y True True quit
+        | Types.MouseUp _ x y -> applyEventsLoop evs (i + 1) (rem - 1) dx dy x y False mClick quit
+        | _ -> applyEventsLoop evs (i + 1) (rem - 1) dx dy mx my mDown mClick quit
 
 interactiveLoop :
   &Window.Window -> &PlatAudio.AudioStream -> &Audio.Wave ->
   Game.GameState -> Float32 -> Float32 -> Bool -> Unit
 partial interactiveLoop win audio chime st mx my mDown =
-  case Window.shouldClose win of
-    True -> ()
-    False ->
+  case
+    | Window.shouldClose win -> ()
+    | otherwise ->
       let tStart = Time.monotonicNs ()
           evs = Window.pollEvents win
           (dx, dy, mx, my, mDown, mClick, quit) =
             applyEventsLoop &evs 0 (Array.length &evs) 0 0 mx my mDown False False
-      in case quit of
-        True -> ()
-        False ->
+      in case
+        | quit -> ()
+        | otherwise ->
           let w = Window.width win
               h = Window.height win
-              scaleX = case w > 0 of
-                True -> 320.0f32 / Float32.fromInt w
-                False -> 1.0f32
-              scaleY = case h > 0 of
-                True -> 240.0f32 / Float32.fromInt h
-                False -> 1.0f32
+              scaleX = case
+                | w > 0 -> 320.0f32 / Float32.fromInt w
+                | otherwise -> 1.0f32
+              scaleY = case
+                | h > 0 -> 240.0f32 / Float32.fromInt h
+                | otherwise -> 1.0f32
               uiIn = Widgets.UiInput
                 { mouseX = mx * scaleX
                 , mouseY = my * scaleY
@@ -144,38 +144,38 @@ partial interactiveLoop win audio chime st mx my mDown =
               st = Game.stepMove st dx dy
               frame = Scene.buildFrame &st uiIn
               st = Game.setSpeed st frame.nextSpeed
-              st = case frame.boostClicked of
-                False -> st
-                True ->
+              st = case
+                | not (frame.boostClicked) -> st
+                | otherwise ->
                   let _ = PlatAudio.push audio &chime.samples
                   in Game.triggerBoost st
               bg = Math.colorRgba 0.05f32 0.07f32 0.12f32 1.0f32
               mvp = Math.mat4Ortho 0.0f32 320.0f32 240.0f32 0.0f32 (-1.0f32) 1.0f32
-              _ = case Gfx.beginFrame win &bg of
-                Err _ -> ()
-                Ok () ->
+              _ = case Gfx.beginFrame win &bg
+                | Err _ -> ()
+                | Ok () ->
                   let _ = Gfx.drawVertices win &frame.verts &mvp 0
                       _ = Gfx.endFrame win
                   in ()
               elapsedMs = (Time.monotonicNs () - tStart) / 1000000
-              () = case elapsedMs < 16 of
-                True -> Time.sleepMs (16 - elapsedMs)
-                False -> ()
+              () = case
+                | elapsedMs < 16 -> Time.sleepMs (16 - elapsedMs)
+                | otherwise -> ()
           in interactiveLoop win audio chime st mx my mDown
 
 runInteractive : Console -> (Console, Int)
 runInteractive c =
-  case Window.open &"Xylem Arena (100% Xylem + Metal)" 640 480 of
-    Err err ->
+  case Window.open &"Xylem Arena (100% Xylem + Metal)" 640 480
+    | Err err ->
       let c = Console.eprint c &(String.append "window open failed: " (Types.formatError &err))
       in (c, 1)
-    Ok win ->
+    | Ok win ->
       let defer Window.close win
-      in case PlatAudio.open 22050 1 of
-        Err err ->
+      in case PlatAudio.open 22050 1
+        | Err err ->
           let c = Console.eprint c &(String.append "audio open failed: " (Types.formatError &err))
           in (c, 1)
-        Ok audio ->
+        | Ok audio ->
           let defer PlatAudio.close audio
               chime = Scene.synthCoinChime ()
               () = interactiveLoop &win &audio &chime (Game.initialState ()) 0.0f32 0.0f32 False
@@ -183,11 +183,11 @@ runInteractive c =
 
 main : Console -> (Console, Int)
 main c =
-  let headless = case Process.args () of
-        Err _ -> False
-        Ok argv ->
+  let headless = case Process.args ()
+        | Err _ -> False
+        | Ok argv ->
           let parsed = Args.parse &argv
           in Args.hasFlag &parsed &"--headless"
-  in case headless of
-    True -> runHeadless c
-    False -> runInteractive c
+  in case
+    | headless -> runHeadless c
+    | otherwise -> runInteractive c

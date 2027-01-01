@@ -54,18 +54,18 @@ removeBy : BTreeSet k -> &k -> (&k -> &k -> Ordering) -> (BTreeSet k, Bool)
 removeBy (BTreeSet { inner }) key cmp =
   let (inner, removed) = BTreeMap.removeBy inner key cmp
       ok =
-        case removed of
-          Just _ -> True
-          Nothing -> False
+        case removed
+          | Just _ -> True
+          | Nothing -> False
   in (BTreeSet { inner = inner }, ok)
 
 remove : Ord k => BTreeSet k -> &k -> (BTreeSet k, Bool)
 remove (BTreeSet { inner }) key =
   let (inner, removed) = BTreeMap.remove inner key
       ok =
-        case removed of
-          Just _ -> True
-          Nothing -> False
+        case removed
+          | Just _ -> True
+          | Nothing -> False
   in (BTreeSet { inner = inner }, ok)
 
 toArray : &'a BTreeSet k -> Array (&'a k)
@@ -73,13 +73,13 @@ toArray s = BTreeMap.keys &s.inner
 
 extractKeysLoop : Array (k, Unit) -> Int -> Array k -> Array k
 extractKeysLoop pairs rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let (pairs, popped) = Array.pop pairs
-      in case popped of
-        Nothing -> acc
-        Just (k, ()) -> extractKeysLoop pairs (rem - 1) (Array.push acc k)
+      in case popped
+        | Nothing -> acc
+        | Just (k, ()) -> extractKeysLoop pairs (rem - 1) (Array.push acc k)
 
 intoArray : BTreeSet k -> Array k
 intoArray (BTreeSet { inner }) =
@@ -92,13 +92,13 @@ fold s init f = BTreeMap.fold &s.inner init (\acc k _ -> f acc k)
 
 fromArrayByLoop : Array k -> BTreeSet k -> &(&k -> &k -> Ordering) -> Int -> BTreeSet k
 fromArrayByLoop xs acc cmp rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let (xs, popped) = Array.pop xs
-      in case popped of
-        Nothing -> acc
-        Just elem ->
+      in case popped
+        | Nothing -> acc
+        | Just elem ->
           let acc = insertBy acc elem (\a b -> cmp a b)
           in fromArrayByLoop xs acc cmp (rem - 1)
 
@@ -121,20 +121,20 @@ union a b = unionBy a b (\x y -> Ord.compare x y)
 
 filterSetLoop : Array k -> &BTreeSet k -> Bool -> BTreeSet k -> &(&k -> &k -> Ordering) -> Int -> BTreeSet k
 filterSetLoop ks other keepPresent acc cmp rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let (ks, popped) = Array.pop ks
-      in case popped of
-        Nothing -> acc
-        Just elem ->
+      in case popped
+        | Nothing -> acc
+        | Just elem ->
           let inOther = containsBy other &elem (\x y -> cmp x y)
-              keep = case keepPresent of
-                True -> inOther
-                False -> not inOther
-              acc = case keep of
-                True -> insertBy acc elem (\x y -> cmp x y)
-                False -> acc
+              keep = case
+                | keepPresent -> inOther
+                | otherwise -> not inOther
+              acc = case
+                | keep -> insertBy acc elem (\x y -> cmp x y)
+                | otherwise -> acc
           in filterSetLoop ks other keepPresent acc cmp (rem - 1)
 
 intersectionBy : BTreeSet k -> &BTreeSet k -> (&k -> &k -> Ordering) -> BTreeSet k

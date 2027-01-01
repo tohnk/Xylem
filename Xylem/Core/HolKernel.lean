@@ -256,7 +256,7 @@ def HolTerm.render : HolTerm -> String :=
       | .and l r => s!"({go fuel' l} /\\ {go fuel' r})"
       | .or l r => s!"({go fuel' l} \\/ {go fuel' r})"
       | .imp l r => s!"({go fuel' l} -> {go fuel' r})"
-      | .ite c t f => s!"(if {go fuel' c} then {go fuel' t} else {go fuel' f})"
+      | .ite c t f => s!"(case | {go fuel' c} -> {go fuel' t} | otherwise -> {go fuel' f})"
       | .forall v vt b => s!"(forall ({v} : {vt.render}). {go fuel' b})"
       | .exists v vt b => s!"(exists ({v} : {vt.render}). {go fuel' b})"
       | .add l r => s!"({go fuel' l} + {go fuel' r})"
@@ -797,8 +797,8 @@ def holTermTyInChecked (fuel : Nat) (thy? : Option HolTheory) (t : HolTerm) :
       let tc <- holTermTyInChecked fuel' thy? c
       let ty1 <- holTermTyInChecked fuel' thy? t1
       let ty2 <- holTermTyInChecked fuel' thy? t2
-      if tc != .bool then .error "HOL kernel: `if` condition must be Bool"
-      else if ty1 != ty2 then .error "HOL kernel: `if` branches have mismatched types"
+      if tc != .bool then .error "HOL kernel: guard condition must be Bool"
+      else if ty1 != ty2 then .error "HOL kernel: guard branches have mismatched types"
       else .ok ty1
     | .forall _ _ b | .exists _ _ b => do
       let tb <- holTermTyInChecked fuel' thy? b

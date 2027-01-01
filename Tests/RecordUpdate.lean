@@ -52,14 +52,14 @@ viaLambda : Ent -> Ent
 viaLambda e = { e | tags = Array.map &e.tags (\t -> String.append (copy t) (String.fromInt e.hp)) }
 
 branch : Ent -> Ent
-branch e = { e | name = case e.hp > 3 of
-  True -> String.append e.name "+"
-  False -> "none" }
+branch e = { e | name = case e.hp > 3
+  | True -> String.append e.name "+"
+  | False -> "none" }
 
 matched : Ent -> Ent
-matched e = { e | name = case Array.pop e.tags of
-  (_, Just t) -> t
-  (_, Nothing) -> e.name, tags = [] }
+matched e = { e | name = case Array.pop e.tags
+  | (_, Just t) -> t
+  | (_, Nothing) -> e.name, tags = [] }
 
 main : String
 main =
@@ -228,9 +228,9 @@ tagged b ns =
   in showBody &b
 
 mixed : Shape -> Shape
-mixed s = case s of
-  Dot v -> Line ({ v | x = 0.0f32 }) ({ v | y = 0.0f32 })
-  Line a b -> Dot ({ a + b | y = a.y })
+mixed s = case s
+  | Dot v -> Line ({ v | x = 0.0f32 }) ({ v | y = 0.0f32 })
+  | Line a b -> Dot ({ a + b | y = a.y })
 
 main : String
 main =
@@ -241,12 +241,12 @@ main =
       b2 = copy b
       w = deep (World { hero = b, spot = p, turn = 4 })
       u = { swapXY (Vec2.new 8.0f32 9.0f32) | x = 3.5f32 }
-      m = case mixed (Dot (Vec2.new 6.0f32 7.0f32)) of
-        Line a c -> String.join &[v2 &a, v2 &c] &"/"
-        Dot a -> v2 &a
-      k = case mixed (Line (Vec2.new 6.0f32 7.0f32) (Vec2.new 1.0f32 1.0f32)) of
-        Line a c -> String.join &[v2 &a, v2 &c] &"/"
-        Dot a -> v2 &a
+      m = case mixed (Dot (Vec2.new 6.0f32 7.0f32))
+        | Line a c -> String.join &[v2 &a, v2 &c] &"/"
+        | Dot a -> v2 &a
+      k = case mixed (Line (Vec2.new 6.0f32 7.0f32) (Vec2.new 1.0f32 1.0f32))
+        | Line a c -> String.join &[v2 &a, v2 &c] &"/"
+        | Dot a -> v2 &a
   in String.concat &[bs, " ", showBody &w.hero, " ", showPos &w.spot, " ", v2 &u, " ", m, " ", k, " ", tagged b2 [1, 2]]
 "#
 

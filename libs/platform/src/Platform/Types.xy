@@ -73,19 +73,19 @@ data KeyCode
 -- Standard macOS virtual keycodes (HIToolbox Events.h).
 keyCodeFromMac : Int -> KeyCode
 keyCodeFromMac code =
-  case code of
-    53 -> KeyEscape
-    49 -> KeySpace
-    36 -> KeyEnter
-    123 -> KeyArrowLeft
-    124 -> KeyArrowRight
-    126 -> KeyArrowUp
-    125 -> KeyArrowDown
-    13 -> KeyW
-    0 -> KeyA
-    1 -> KeyS
-    2 -> KeyD
-    other -> KeyOther other
+  case code
+    | 53 -> KeyEscape
+    | 49 -> KeySpace
+    | 36 -> KeyEnter
+    | 123 -> KeyArrowLeft
+    | 124 -> KeyArrowRight
+    | 126 -> KeyArrowUp
+    | 125 -> KeyArrowDown
+    | 13 -> KeyW
+    | 0 -> KeyA
+    | 1 -> KeyS
+    | 2 -> KeyD
+    | other -> KeyOther other
 
 data Event
   = CloseRequested

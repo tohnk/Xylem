@@ -117,12 +117,12 @@ button (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text
       hovered = Math.rectContains &rect input.mouseX input.mouseY
       clicked = hovered && input.mouseClicked
       pressed = hovered && input.mouseDown
-      bg = case pressed of
-        True -> copy theme.btnActive
-        False ->
-          case hovered of
-            True -> copy theme.btnHover
-            False -> copy theme.btnBg
+      bg = case
+        | pressed -> copy theme.btnActive
+        | otherwise ->
+          case
+            | hovered -> copy theme.btnHover
+            | otherwise -> copy theme.btnBg
       verts = Types.pushQuad2d verts cursorX cursorY contentW height &bg 0u32
       textScale = 2.0f32
       tw = Font.measureTextWidth text textScale
@@ -147,9 +147,9 @@ progressBar (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts })
       barY = cursorY + 14.0f32
       verts = Types.pushQuad2d verts cursorX barY contentW height &theme.barBg 0u32
       fillW = contentW * r
-      verts = case fillW > 0.5f32 of
-        True -> Types.pushQuad2d verts cursorX barY fillW height &theme.accent 0u32
-        False -> verts
+      verts = case
+        | fillW > 0.5f32 -> Types.pushQuad2d verts cursorX barY fillW height &theme.accent 0u32
+        | otherwise -> verts
   in UiCtx
     { input = input
     , theme = theme
@@ -168,19 +168,19 @@ slider (UiCtx { input, theme, cursorX, cursorY, contentW, spacing, verts }) text
       trackY = cursorY + 14.0f32
       rect = Math.Rect { x = cursorX, y = trackY, w = contentW, h = height }
       hovered = Math.rectContains &rect input.mouseX input.mouseY
-      nextVal = case hovered && (input.mouseDown || input.mouseClicked) && contentW > 1.0f32 of
-        False -> clamped
-        True ->
+      nextVal = case
+        | not (hovered && (input.mouseDown || input.mouseClicked) && contentW > 1.0f32) -> clamped
+        | otherwise ->
           let t = Math.clampF32 ((input.mouseX - cursorX) / contentW) 0.0f32 1.0f32
           in Math.lerpF32 minVal maxVal t
-      ratio = case Float32.abs span <= 0.000001f32 of
-        True -> 0.0f32
-        False -> Math.clampF32 ((nextVal - minVal) / span) 0.0f32 1.0f32
+      ratio = case
+        | Float32.abs span <= 0.000001f32 -> 0.0f32
+        | otherwise -> Math.clampF32 ((nextVal - minVal) / span) 0.0f32 1.0f32
       verts = Types.pushQuad2d verts cursorX trackY contentW height &theme.barBg 0u32
       fillW = contentW * ratio
-      verts = case fillW > 0.5f32 of
-        True -> Types.pushQuad2d verts cursorX trackY fillW height &theme.btnActive 0u32
-        False -> verts
+      verts = case
+        | fillW > 0.5f32 -> Types.pushQuad2d verts cursorX trackY fillW height &theme.btnActive 0u32
+        | otherwise -> verts
       knobW = 8.0f32
       knobX = cursorX + fillW - knobW * 0.5f32
       verts = Types.pushQuad2d verts knobX (trackY - 2.0f32) knobW (height + 4.0f32) &theme.textColor 0u32

@@ -3,6 +3,11 @@ proof Std.Array
 -- Why the private loops never read outside the array. `xylem verify` checks each condition against the
 -- loop and against every call of it, so a wrong one leaves the function unproven.
 
+-- The heap is a prefix of the array. The root only needs to be nonnegative:
+-- siftDown stops before reading either a leaf or a position outside the heap.
+traps_unless siftDownLoop (arr : Array a) (cmp : a -> a -> Ordering) (root : Int) (heapSize : Int) (rem : Int) : 0 <= root /\ 0 <= heapSize /\ heapSize <= Array.length arr
+traps_unless siftDown (arr : Array a) (cmp : a -> a -> Ordering) (root : Int) (heapSize : Int) : 0 <= root /\ 0 <= heapSize /\ heapSize <= Array.length arr
+
 -- `reverseLoop` swaps inwards from both ends; the ends may pass each other by one when it stops.
 traps_unless reverseLoop (arr : Array a) (lo : Int) (hi : Int) : 0 <= lo /\ lo <= hi + 1 /\ hi < Array.length arr
 

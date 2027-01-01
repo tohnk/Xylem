@@ -23,8 +23,8 @@ mk x = P { it = x }
 
 unwrap : P a -> a
 unwrap p =
-  case p of
-    P { it } -> it
+  case p
+    | P { it } -> it
 
 twice : (a -> a) -> a -> a
 twice f x = f (f x)
@@ -46,18 +46,18 @@ both xs bs = size xs + size bs
 
 dup : a -> Int -> Int
 dup x n decreases n =
-  case n <= 0 of
-    True -> 0
-    False -> dup x (n - 1)
+  case n <= 0
+    | True -> 0
+    | False -> dup x (n - 1)
 
 depth : Maybe (Maybe a) -> Int
 depth m =
-  case m of
-    Nothing -> 0
-    Just inner ->
-      case inner of
-        Nothing -> 1
-        Just _ -> 2
+  case m
+    | Nothing -> 0
+    | Just inner ->
+      case inner
+        | Nothing -> 1
+        | Just _ -> 2
 
 record Pool a = { items : Array a }
 
@@ -66,24 +66,24 @@ new () = Pool { items = [] }
 
 add : Pool a -> a -> (Pool a, Int)
 add p v =
-  case p of
-    Pool { items } ->
+  case p
+    | Pool { items } ->
       let i = Array.length &items
       in (Pool { items = Array.push items v }, i)
 
 find : &'a Pool a -> Int -> Maybe (&'a a)
 find p i =
-  case i >= 0 && i < Array.length &p.items of
-    True -> Just (Array.get &p.items i)
-    False -> Nothing
+  case i >= 0 && i < Array.length &p.items
+    | True -> Just (Array.get &p.items i)
+    | False -> Nothing
 
 back : Int -> Maybe Int
 back v =
-  case add (new ()) v of
-    (p, i) ->
-      case find &p i of
-        Just x -> Just (copy x)
-        Nothing -> Nothing
+  case add (new ()) v
+    | (p, i) ->
+      case find &p i
+        | Just x -> Just (copy x)
+        | Nothing -> Nothing
 
 orZero : Maybe Int -> Int
 orZero m = Maybe.unwrapOr m 0
@@ -130,9 +130,9 @@ at xs i =
 
 loop : &Array a -> (Int -> &a -> Int) -> Int -> Int -> Int -> Int
 loop xs f i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case rem <= 0
+    | True -> acc
+    | False ->
       let acc = f acc (Array.get xs i)
       in loop xs f (i + 1) (rem - 1) acc
 
@@ -148,9 +148,9 @@ total xs = Lib.sumWith xs (\acc _x -> acc)
 
 firstOk : &Array Bool -> Bool
 firstOk bs =
-  case Array.length bs > 0 of
-    True -> Lib.at bs 0
-    False -> False
+  case Array.length bs > 0
+    | True -> Lib.at bs 0
+    | False -> False
 "#) ]
 
 def genericConditionProof (atParams : String) : String :=

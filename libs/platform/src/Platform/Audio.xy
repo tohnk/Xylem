@@ -17,9 +17,9 @@ linear record AudioStream =
 open : Int -> Int -> Result Types.PlatError AudioStream
 open sampleRate channels =
   let hid = Platform.audioOpen sampleRate channels
-  in case hid <= 0 of
-    True -> Err (Types.AudioOpenFailed hid)
-    False -> Ok (AudioStream { id = hid })
+  in case
+    | hid <= 0 -> Err (Types.AudioOpenFailed hid)
+    | otherwise -> Ok (AudioStream { id = hid })
 
 push : &AudioStream -> &Array Float32 -> Int
 push stream samples = Platform.audioPush stream.id samples

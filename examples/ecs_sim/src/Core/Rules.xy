@@ -47,9 +47,9 @@ flagCount mask = UInt32.countOnes mask
 
 clampHp : Int -> Int -> Int
 clampHp hp maxHp =
-  case maxHp <= 0 of
-    True -> 0
-    False ->
+  case
+    | maxHp <= 0 -> 0
+    | otherwise ->
       case
         | hp < 0 -> 0
         | hp > maxHp -> maxHp
@@ -57,12 +57,12 @@ clampHp hp maxHp =
 
 applyDamage : Int -> Int -> Int
 applyDamage hp dmg =
-  case hp >= 0 && hp <= 10000 && dmg >= 0 && dmg <= 10000 of
-    False -> 0
-    True ->
-      case dmg >= hp of
-        True -> 0
-        False -> hp - dmg
+  case
+    | not (hp >= 0 && hp <= 10000 && dmg >= 0 && dmg <= 10000) -> 0
+    | otherwise ->
+      case
+        | dmg >= hp -> 0
+        | otherwise -> hp - dmg
 
 -- `requires`-guarded core reward formula (enforced by Core/Rules.hol; `format`/`shell` cannot call directly!).
 computeReward : Int -> Int -> Int
@@ -71,9 +71,9 @@ computeReward basePts aliveCount = (basePts * 100) / aliveCount
 -- Safe precondition-free entry point for `format` / `shell`.
 safeReward : Int -> Int -> Int
 safeReward basePts aliveCount =
-  case basePts >= 0 && basePts <= 100000 && aliveCount > 0 && aliveCount <= 10000 of
-    True -> computeReward basePts aliveCount
-    False -> 0
+  case
+    | basePts >= 0 && basePts <= 100000 && aliveCount > 0 && aliveCount <= 10000 -> computeReward basePts aliveCount
+    | otherwise -> 0
 
 -- Verify generational `SlotMap` + `CompactSlotMap` entity storage in Layer 1 `core` (zero traps!).
 spawnAndCheckRegistry : Unit -> Int
@@ -85,12 +85,12 @@ spawnAndCheckRegistry () =
       id1 = SlotMap.insert !sm (EntityRecord { kind = Enemy, hp = 60, flags = eFlags })
       id2 = SlotMap.insert !sm (EntityRecord { kind = Prop, hp = 10, flags = flagSolid () })
       removed = SlotMap.remove !sm id2
-      staleCheck = case SlotMap.get &sm id2 of
-        Nothing -> 1
-        Just _ -> 0
-      hpCheck = case SlotMap.get &sm id0 of
-        Just r -> applyDamage r.hp 25
-        Nothing -> 0
+      staleCheck = case SlotMap.get &sm id2
+        | Nothing -> 1
+        | Just _ -> 0
+      hpCheck = case SlotMap.get &sm id0
+        | Just r -> applyDamage r.hp 25
+        | Nothing -> 0
       _ = removed
       _ = id1
       csm = CompactSlotMap.new ()
@@ -99,9 +99,9 @@ spawnAndCheckRegistry () =
       _ = CompactSlotMap.remove !csm cid1
       cLive = CompactSlotMap.len &csm
       _ = cid0
-  in case staleCheck == 1 && SlotMap.len &sm == 2 && cLive == 1 of
-    True -> hpCheck
-    False -> 0
+  in case
+    | staleCheck == 1 && SlotMap.len &sm == 2 && cLive == 1 -> hpCheck
+    | otherwise -> 0
 
 test_rules_and_flags : Unit -> Bool
 test_rules_and_flags () =

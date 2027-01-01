@@ -40,9 +40,9 @@ initialState () =
 
 clampCoord : Int -> Int -> Int -> Int
 clampCoord v lo hi =
-  case hi < lo of
-    True -> lo
-    False ->
+  case
+    | hi < lo -> lo
+    | otherwise ->
       case
         | v < lo -> lo
         | v > hi -> hi
@@ -50,9 +50,9 @@ clampCoord v lo hi =
 
 clampHealth : Int -> Int -> Int
 clampHealth hp maxHp =
-  case maxHp <= 0 of
-    True -> 0
-    False ->
+  case
+    | maxHp <= 0 -> 0
+    | otherwise ->
       case
         | hp < 0 -> 0
         | hp > maxHp -> maxHp
@@ -65,9 +65,9 @@ scoreBonus base combo = (base * combo) / 2
 -- Precondition-free entry point callable from Layer 2 `format` / Layer 3 `shell`.
 safeScoreBonus : Int -> Int -> Int
 safeScoreBonus base combo =
-  case base >= 0 && base <= 10000 && combo >= 1 && combo <= 16 of
-    True -> scoreBonus base combo
-    False -> 0
+  case
+    | base >= 0 && base <= 10000 && combo >= 1 && combo <= 16 -> scoreBonus base combo
+    | otherwise -> 0
 
 stepMove : GameState -> Int -> Int -> GameState
 stepMove (GameState { score, health, maxHealth, combo, playerX, playerY, speed, tick }) dx dy =
@@ -78,9 +78,9 @@ stepMove (GameState { score, health, maxHealth, combo, playerX, playerY, speed, 
       sdy = clampCoord dy (-1) 1
       nx = clampCoord (cx + sdx * spd) 20 300
       ny = clampCoord (cy + sdy * spd) 20 220
-      nextTick = case tick >= 0 && tick < 1000000000 of
-        True -> tick + 1
-        False -> 0
+      nextTick = case
+        | tick >= 0 && tick < 1000000000 -> tick + 1
+        | otherwise -> 0
   in GameState
     { score = score
     , health = health
@@ -98,9 +98,9 @@ collectCoin (GameState { score, health, maxHealth, combo, playerX, playerY, spee
       bonus = clampCoord (safeScoreBonus basePts c) 0 100000
       curScore = clampCoord score 0 100000000
       nextScore = curScore + bonus
-      nextCombo = case c < 16 of
-        True -> c + 1
-        False -> 16
+      nextCombo = case
+        | c < 16 -> c + 1
+        | otherwise -> 16
   in GameState
     { score = nextScore
     , health = health

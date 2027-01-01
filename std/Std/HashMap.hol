@@ -1,0 +1,15 @@
+proof Std.HashMap
+
+traps_unless newWithCap (cap : Int) : 0 <= cap
+traps_unless slotIndex (h : UInt64) (cap : Int) : 0 <= cap
+traps_unless nextSlot (idx : Int) (cap : Int) : idx < cap
+
+-- The insertion point is either a checked probe index or an earlier tombstone.
+-- Negative means that no tombstone has been seen.
+traps_unless probeInsert (slots : Array (Slot k v)) (count : Int) (used : Int) (key : k) (val : v) (eqFn : k -> k -> Bool) (idx : Int) (firstTomb : Int) (rem : Int) : firstTomb < Array.length slots
+
+-- Iteration visits every slot exactly once, including empty slots and tombstones.
+traps_unless keysLoop (slots : Array (Slot k v)) (i : Int) (rem : Int) (acc : Array k) : 0 <= i /\ i + rem <= Array.length slots
+traps_unless foldLoop (slots : Array (Slot k v)) (acc : b) (f : b -> k -> v -> b) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length slots
+traps_unless valuesLoop (slots : Array (Slot k v)) (i : Int) (rem : Int) (acc : Array v) : 0 <= i /\ i + rem <= Array.length slots
+traps_unless entriesLoop (slots : Array (Slot k v)) (i : Int) (rem : Int) (acc : Array (k, v)) : 0 <= i /\ i + rem <= Array.length slots

@@ -83,12 +83,12 @@ lerpF64 a b t = a + (b - a) * t
 smoothstepF64 : Float -> Float -> Float -> Float
 smoothstepF64 edge0 edge1 x =
   let denom = edge1 - edge0
-  in case Float.abs denom <= 0.000000001 of
-    True ->
-      case x < edge0 of
-        True -> 0.0
-        False -> 1.0
-    False ->
+  in case
+    | Float.abs denom <= 0.000000001 ->
+      case
+        | x < edge0 -> 0.0
+        | otherwise -> 1.0
+    | otherwise ->
       let t = clampF64 ((x - edge0) / denom) 0.0 1.0
       in t * t * (3.0 - 2.0 * t)
 
@@ -103,12 +103,12 @@ maxF32 a b = Float32.max a b
 
 clampF32 : Float32 -> Float32 -> Float32 -> Float32
 clampF32 x lo hi =
-  case x < lo of
-    True -> lo
-    False ->
-      case x > hi of
-        True -> hi
-        False -> x
+  case
+    | x < lo -> lo
+    | otherwise ->
+      case
+        | x > hi -> hi
+        | otherwise -> x
 
 lerpF32 : Float32 -> Float32 -> Float32 -> Float32
 lerpF32 a b t = a + (b - a) * t
@@ -116,12 +116,12 @@ lerpF32 a b t = a + (b - a) * t
 smoothstepF32 : Float32 -> Float32 -> Float32 -> Float32
 smoothstepF32 edge0 edge1 x =
   let denom = edge1 - edge0
-  in case Float32.abs denom <= 0.000001f32 of
-    True ->
-      case x < edge0 of
-        True -> 0.0f32
-        False -> 1.0f32
-    False ->
+  in case
+    | Float32.abs denom <= 0.000001f32 ->
+      case
+        | x < edge0 -> 0.0f32
+        | otherwise -> 1.0f32
+    | otherwise ->
       let t = clampF32 ((x - edge0) / denom) 0.0f32 1.0f32
           t2 = t * t
           threeMinus2t = 3.0f32 - 2.0f32 * t
@@ -130,16 +130,16 @@ smoothstepF32 edge0 edge1 x =
 vec2Normalize : Vec2 -> Vec2
 vec2Normalize v =
   let len = Vec2.length v
-  in case len <= 0.000001f32 of
-    True -> Vec2.new 0.0f32 0.0f32
-    False -> Vec2.scale v (1.0f32 / len)
+  in case
+    | len <= 0.000001f32 -> Vec2.new 0.0f32 0.0f32
+    | otherwise -> Vec2.scale v (1.0f32 / len)
 
 vec3Normalize : Vec3 -> Vec3
 vec3Normalize v =
   let len = Vec3.length v
-  in case len <= 0.000001f32 of
-    True -> Vec3.new 0.0f32 0.0f32 0.0f32
-    False -> Vec3.scale v (1.0f32 / len)
+  in case
+    | len <= 0.000001f32 -> Vec3.new 0.0f32 0.0f32 0.0f32
+    | otherwise -> Vec3.scale v (1.0f32 / len)
 
 -- Normalized RGBA color (`0.0f32 .. 1.0f32`).
 record Color =
@@ -168,16 +168,15 @@ f32ChannelToU32 : Float32 -> UInt32
 f32ChannelToU32 x =
   let c = clampF32 x 0.0f32 1.0f32
       scaled = Float32.round (c * 255.0f32)
-      n = case Float32.toInt scaled of
-        Just k ->
-          case
-            | k < 0 -> 0
-            | k > 255 -> 255
-            | otherwise -> k
-        Nothing -> 0
-  in case UInt32.fromInt n of
-    Just u -> u
-    Nothing -> 0u32
+      n = case Float32.toInt scaled
+        | Just k
+          | k < 0 -> 0
+          | k > 255 -> 255
+          | otherwise -> k
+        | Nothing -> 0
+  in case UInt32.fromInt n
+    | Just u -> u
+    | Nothing -> 0u32
 
 -- Pack RGBA color into little-endian RGBA8 `UInt32` (`0xAABBGGRR` matching Metal RGBA8Unorm).
 colorPackRgba8 : &Color -> UInt32
@@ -234,9 +233,9 @@ quatIdentity () = Quat { x = 0.0f32, y = 0.0f32, z = 0.0f32, w = 1.0f32 }
 quatNormalize : &Quat -> Quat
 quatNormalize q =
   let len = Vec4.length (Vec4.new q.x q.y q.z q.w)
-  in case len <= 0.000001f32 of
-    True -> quatIdentity ()
-    False ->
+  in case
+    | len <= 0.000001f32 -> quatIdentity ()
+    | otherwise ->
       let inv = 1.0f32 / len
       in Quat { x = q.x * inv, y = q.y * inv, z = q.z * inv, w = q.w * inv }
 
@@ -338,11 +337,11 @@ mat4Ortho left right bottom top near far =
   let rl = right - left
       tb = top - bottom
       fn = far - near
-  in case Float32.abs rl <= 0.000001f32
+  in case
+    | Float32.abs rl <= 0.000001f32
        || Float32.abs tb <= 0.000001f32
-       || Float32.abs fn <= 0.000001f32 of
-    True -> mat4Identity ()
-    False ->
+       || Float32.abs fn <= 0.000001f32 -> mat4Identity ()
+    | otherwise ->
       let sx = 2.0f32 / rl
           sy = 2.0f32 / tb
           sz = 1.0f32 / fn
@@ -362,11 +361,11 @@ mat4Perspective fovYRad aspect near far =
   let half = fovYRad * 0.5f32
       t = Float32.tan half
       nf = near - far
-  in case Float32.abs t <= 0.000001f32
+  in case
+    | Float32.abs t <= 0.000001f32
        || Float32.abs aspect <= 0.000001f32
-       || Float32.abs nf <= 0.000001f32 of
-    True -> mat4Identity ()
-    False ->
+       || Float32.abs nf <= 0.000001f32 -> mat4Identity ()
+    | otherwise ->
       let f = 1.0f32 / t
           sx = f / aspect
           sz = far / nf

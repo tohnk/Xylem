@@ -2,7 +2,19 @@ proof Core.Protocol
 
 requires computeScore (raw : Int) (weight : Int) : raw >= 0 /\ raw <= 100000 /\ weight >= 1 /\ weight <= 100
 
-discharge_all by arith
+traps_unless scoreKind (kind : JobKind) (bonus : Int) (weight : Int) : 1 <= bonus /\ bonus <= 4
+
+invariant summarizeReceipts.collect : 0 <= i /\ i <= Array.length sorted
+
+theorem priorityBonus_bounds : forall (p : Priority). 1 <= priorityBonus p /\ priorityBonus p <= 4
+proof
+  induction p
+    case Low => by simp [priorityBonus]
+    case Normal => by simp [priorityBonus]
+    case High => by simp [priorityBonus]
+qed
+
+discharge_all by simp [priorityBonus_bounds]
 
 theorem safeScore_zero_weight : forall (r : Int). safeScore r 0 = 0
 proof

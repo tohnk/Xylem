@@ -55,18 +55,18 @@ removeBy : HashSet k -> &k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> (HashSet k
 removeBy (HashSet { inner }) key hashFn eqFn =
   let (inner, removed) = HashMap.removeBy inner key hashFn eqFn
       ok =
-        case removed of
-          Just _ -> True
-          Nothing -> False
+        case removed
+          | Just _ -> True
+          | Nothing -> False
   in (HashSet { inner = inner }, ok)
 
 remove : (Hash k, Eq k) => HashSet k -> &k -> (HashSet k, Bool)
 remove (HashSet { inner }) key =
   let (inner, removed) = HashMap.remove inner key
       ok =
-        case removed of
-          Just _ -> True
-          Nothing -> False
+        case removed
+          | Just _ -> True
+          | Nothing -> False
   in (HashSet { inner = inner }, ok)
 
 toArray : &'a HashSet k -> Array (&'a k)
@@ -74,13 +74,13 @@ toArray s = HashMap.keys &s.inner
 
 extractKeysLoop : Array (k, Unit) -> Int -> Array k -> Array k
 extractKeysLoop pairs rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let (pairs, popped) = Array.pop pairs
-      in case popped of
-        Nothing -> acc
-        Just (k, ()) -> extractKeysLoop pairs (rem - 1) (Array.push acc k)
+      in case popped
+        | Nothing -> acc
+        | Just (k, ()) -> extractKeysLoop pairs (rem - 1) (Array.push acc k)
 
 intoArray : HashSet k -> Array k
 intoArray (HashSet { inner }) =
@@ -93,13 +93,13 @@ fold s init f = HashMap.fold &s.inner init (\acc k _ -> f acc k)
 
 fromArrayByLoop : Array k -> HashSet k -> &(&k -> UInt64) -> &(&k -> &k -> Bool) -> Int -> HashSet k
 fromArrayByLoop xs acc hashFn eqFn rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let (xs, popped) = Array.pop xs
-      in case popped of
-        Nothing -> acc
-        Just elem ->
+      in case popped
+        | Nothing -> acc
+        | Just elem ->
           let acc = insertBy acc elem (\k -> hashFn k) (\a b -> eqFn a b)
           in fromArrayByLoop xs acc hashFn eqFn (rem - 1)
 
@@ -122,20 +122,20 @@ union a b = unionBy a b (\k -> Hash.hash k) (\x y -> x == y)
 
 filterSetLoop : Array k -> &HashSet k -> Bool -> HashSet k -> &(&k -> UInt64) -> &(&k -> &k -> Bool) -> Int -> HashSet k
 filterSetLoop ks other keepPresent acc hashFn eqFn rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let (ks, popped) = Array.pop ks
-      in case popped of
-        Nothing -> acc
-        Just elem ->
+      in case popped
+        | Nothing -> acc
+        | Just elem ->
           let inOther = containsBy other &elem (\k -> hashFn k) (\x y -> eqFn x y)
-              keep = case keepPresent of
-                True -> inOther
-                False -> not inOther
-              acc = case keep of
-                True -> insertBy acc elem (\k -> hashFn k) (\x y -> eqFn x y)
-                False -> acc
+              keep = case
+                | keepPresent -> inOther
+                | otherwise -> not inOther
+              acc = case
+                | keep -> insertBy acc elem (\k -> hashFn k) (\x y -> eqFn x y)
+                | otherwise -> acc
           in filterSetLoop ks other keepPresent acc hashFn eqFn (rem - 1)
 
 intersectionBy : HashSet k -> &HashSet k -> (&k -> UInt64) -> (&k -> &k -> Bool) -> HashSet k

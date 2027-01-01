@@ -4,8 +4,8 @@ namespace Xylem.Core
 
 /-!
 Elm-style off-side indentation pass (Milestone 3).
-Tracks `( ... )`, `{ ... }`, and `[ ... ]` delimiter frames alongside `let`, `of`,
-and scrutinee-less `case | ...` indentation blocks.
+Tracks `( ... )`, `{ ... }`, and `[ ... ]` delimiter frames alongside `let`, structural
+`case subject | ...`, and scrutinee-less `case | ...` indentation blocks.
 -/
 
 inductive BlockKind where
@@ -99,6 +99,49 @@ def closeAllAtEof (sp : Span) (frames : List LayoutFrame) (out : List Token) :
   | .indented _ _ :: rest => closeAllAtEof sp rest (Token.mk .vClose sp :: out)
   | .paren :: rest | .brace :: rest | .bracket :: rest => closeAllAtEof sp rest out
 
+/-- Does this bar introduce the arms of a structural case? `out` is in reverse order.
+    Skip complete groups (including let blocks) in the subject. A previous bar at the
+    same depth belongs to this block already; bars in data declarations and record
+    updates have no preceding `case` in their group. -/
+private def afterCaseSubject : List Token -> Nat -> Bool
+  | [], _ => false
+  | t :: ts, depth =>
+    match t.kind with
+    | .rParen | .rBrace | .rBracket | .vClose => afterCaseSubject ts (depth + 1)
+    | .lParen | .lBrace | .lBracket | .vOpen => depth > 0 && afterCaseSubject ts (depth - 1)
+    | .kwCase => depth == 0 || afterCaseSubject ts depth
+    | .pipe | .vSemi | .kwOf => depth > 0 && afterCaseSubject ts depth
+    | _ => afterCaseSubject ts depth
+
+/-- `loop [label] x = ...` borrows let layout. Look for the first binding only in
+    expression position: `loop x = ...` is also a perfectly good function declaration. -/
+private def startsLoopBindings (st : LayoutState) (tok : Token) (rest : List Token) : Bool :=
+  let atExprStart (prev : Token) := match prev.kind with
+    | .eq | .kwIn | .arrow | .lParen | .lBracket | .comma | .kwTry | .kwCase | .pipe => true
+    | _ => false
+  match tok.kind, rest, st.out with
+  | .lowerIdent _, {kind := .eq, ..} :: _, prev :: before :: more =>
+    let inside := tok.span.startPos.line == st.prevLine ||
+      tok.span.startPos.col > (enclosingIndentCol st.frames).getD 1
+    inside && ((prev.kind == .lowerIdent "loop" && atExprStart before) ||
+      (before.kind == .lowerIdent "loop" && (more.head?.any atExprStart) &&
+        match prev.kind with | .lowerIdent _ => true | _ => false))
+  | _, _, _ => false
+
+def pendingBlock (st : LayoutState) (tok : Token) (rest : List Token) : Option BlockKind :=
+  if st.pending.isSome then st.pending
+  else if startsLoopBindings st tok rest then some .letBlock
+  else if tok.kind != .pipe then none
+  else if afterCaseSubject st.out 0 then some .caseBlock
+  else
+    -- A guard list below a pattern is a child block. Dedenting to the outer
+    -- bar must end the guards *before* the next pattern is parsed.
+    match st.frames with
+    | .indented col .caseBlock :: _ =>
+      if tok.span.startPos.line > st.prevLine && tok.span.startPos.col > col then some .guardBlock
+      else none
+    | _ => none
+
 def applyLayoutLoop : List Token -> LayoutState -> List Token
   | [], st => st.out.reverse
   | tok :: rest, st =>
@@ -121,7 +164,7 @@ def applyLayoutLoop : List Token -> LayoutState -> List Token
           || tok.kind == TokKind.rBrace || tok.kind == TokKind.rBracket
           || (tok.kind == TokKind.comma && hasEnclosingDelim st.frames)
       let (st1, openedNow, closedEmptyLet) :=
-        match st.pending with
+        match pendingBlock st tok rest with
         | some k =>
           if k == BlockKind.letBlock && tok.kind == TokKind.kwIn then
             let st' := emit (emit { st with pending := none } (Token.mk .vOpen sp)) (Token.mk .vClose sp)
@@ -188,6 +231,7 @@ def applyLayoutLoop : List Token -> LayoutState -> List Token
           emit { st2 with frames := frames', out := out', prevLine := line } tok
         | .kwLet =>
           emit { st2 with pending := some BlockKind.letBlock, prevLine := line } tok
+        -- Reserved for the formatter's migration pass. The parser rejects `of`.
         | .kwOf =>
           emit { st2 with pending := some BlockKind.caseBlock, prevLine := line } tok
         | .kwCase =>

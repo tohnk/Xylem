@@ -38,11 +38,11 @@ mkMul l r = Mul (Box.new l) (Box.new r)
 -- Structural involutive transformation over recursive `Box` ADT (verified by LCF `induction` in `Core/Ast.hol`).
 flipSign : Expr -> Expr
 flipSign e =
-  case e of
-    Lit n -> Lit n
-    Neg inner -> Neg (Box.new (flipSign (Box.unbox inner)))
-    Add l r -> Add (Box.new (flipSign (Box.unbox l))) (Box.new (flipSign (Box.unbox r)))
-    Mul l r -> Mul (Box.new (flipSign (Box.unbox l))) (Box.new (flipSign (Box.unbox r)))
+  case e
+    | Lit n -> Lit n
+    | Neg inner -> Neg (Box.new (flipSign (Box.unbox inner)))
+    | Add l r -> Add (Box.new (flipSign (Box.unbox l))) (Box.new (flipSign (Box.unbox r)))
+    | Mul l r -> Mul (Box.new (flipSign (Box.unbox l))) (Box.new (flipSign (Box.unbox r)))
 
 -- `requires`-guarded scaling helper (downstream `Core.Eval` must prove precondition; `format`/`shell` forbidden!).
 checkedScale : Int -> Int -> Int

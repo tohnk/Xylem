@@ -2,6 +2,11 @@ proof Core.Model
 
 requires avgLatency (totalMs : Int) (count : Int) : count > 0 /\ totalMs >= 0
 
+-- Each step consumes one line and increments at most one counter. Empty
+-- lines count toward the cursor but not toward either total.
+invariant analyzeLog.scan :
+  0 <= i /\ i <= Array.length lines /\ 0 <= valid /\ 0 <= invalid /\ valid + invalid <= i
+
 discharge_all by arith
 
 theorem safeAvg_zero : forall (t : Int). safeAvgLatency t 0 = 0

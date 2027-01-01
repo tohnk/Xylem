@@ -4,8 +4,90 @@ A lean, agent-first, formally verifiable pure functional systems language.
 
 Xylem is a fresh rewrite succeeding Ruskell: Hindley–Milner types without type classes, affine
 ownership with first-class read-only lifetimes (`&'a T`), linear capability/resource types (no
-algebraic effects, no Perceus GC/RC), compiler-enforced 4-layer architecture (`core` / `pure` /
+algebraic effects, no Perceus GC/RC), compiler-enforced 4-layer architecture (`core` / `format` /
 `shell` / `ffi`), direct LLVM IR codegen, and separate Isar-style HOL specifications and proofs.
 
 See [THESIS.md](THESIS.md) for the high-level design philosophy and [SPEC.md](SPEC.md) for the
 concrete v1 language and compiler specification.
+
+## Branching and migration
+
+Use `case` with a subject for patterns and without a subject for Boolean decisions. Every arm
+starts with `|`. A matched pattern can have its own guards:
+
+```elm
+classify : Maybe Int -> Int
+classify value =
+  case value
+    | Just n
+      | n < 0 -> -1
+      | n > 0 -> 1
+      | otherwise -> 0
+    | Nothing -> 0
+```
+
+Build the compiler, then migrate older `.xy` files **before** checking or building a project:
+
+```sh
+lake build
+.lake/build/bin/xylem fmt --check std libs examples  # preview; nonzero if changes are needed
+.lake/build/bin/xylem fmt std libs examples          # rewrite in place
+.lake/build/bin/xylem fmt --check std libs examples  # should now be clean
+```
+
+`fmt` also accepts individual files. Inside a project, `xylem fmt` with no paths targets `src`.
+The compiler no longer accepts `case x of`. Simple matches on `True` and `False` are still legal;
+the formatter prefers guards when it can check that the subject is a `Bool` value.
+
+In `.hol` terms, replace `if p then a else b` with `(case | p -> a | otherwise -> b)`.
+Proof steps such as `cases` and `induction` still use `case … =>`. `fmt` only edits `.xy` files.
+
+## Local iteration
+
+Use `loop` to name the initial state and `recur` to update just the bindings that change:
+
+```elm
+countDown : Int -> Int
+countDown n =
+  loop i = n
+       count = 0
+       decreases i
+  in case
+    | i <= 0 -> count
+    | otherwise -> recur { i = i - 1, count = count + 1 }
+```
+
+An ordinary result ends the loop. Each `recur` must be in tail position and uses constant
+native stack space. For a named loop with a checked `.hol` invariant, see
+[the language spec](SPEC.md#24-local-iteration) and the log analyzer's
+[scan](examples/log_analyzer/src/Core/Model.xy) and [proof](examples/log_analyzer/src/Core/Model.hol).
+
+## Verification coverage
+
+`verify --coverage` asks which `core` checks would pass under strict verification. It reads
+`.xy` sources and sibling `.hol` proofs without editing the project or executing its code.
+
+```sh
+# From the compiler repository after lake build:
+.lake/build/bin/xylem verify --coverage examples/log_analyzer/src/Main.xy
+.lake/build/bin/xylem verify --coverage std
+
+# Inside a project, with xylem on PATH:
+xylem verify --coverage
+```
+
+- **Obligations** counts proved versus generated strict checks in the project's `core`
+  modules, including private helpers and loops. Read the final strict verdict too: a call
+  to an unproven dependency can block a project even if all its local checks pass.
+- **Public core API** counts exported, non-`test_*` functions available to strict callers.
+  It includes both unconditional proofs and proofs with caller conditions. For example,
+  `Std.Int.abs` is conditional: its caller must rule out `Int.minValue`. The `std` target
+  measures the whole standard library on this basis, not just the modules a project uses.
+- **Blockers** include source locations and check kinds. Each unproven public function is
+  attributed to its first blocker, so one check can account for several functions.
+
+With `[verify] no_traps_in_core = false` (the default), missing **strict-only** proofs are
+informational. Ordinary verification errors still fail. With `true`, a blocked project
+returns a nonzero exit code, just like `xylem verify`. Library coverage gaps on the `std`
+target are informational. Coverage measures trap safety, not test execution or functional
+correctness; an unproven check is not necessarily a bug.

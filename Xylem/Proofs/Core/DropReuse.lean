@@ -124,13 +124,15 @@ private theorem ret_not_drp (id : Nat) : notDrpName s!"_ret_{id}" := by
   injection hTail with hCharEq _
   cases hCharEq
 
+variable {ids : ContainerIds}
+
 /-- Executing `emitDropChain drops k uid` runs `drops.length` no-op `.dropVal` bindings
     (each named `_drp_*`) and then evaluates `k` under an environment agreeing with `env`
     on every non-`_drp_*` variable. -/
 theorem evalExpr_emitDropChain_preserves (drops : LiveSet) (prog : CoreProgram)
-    (k : CoreExpr) (uid : Nat) (b : Nat) (env : ValEnv) (res : EvalResult)
-    (hK : ∀ env', EnvEquiv notDrpName env env' → evalExpr (b + 1) prog env' k = res) :
-    evalExpr (b + 1 + drops.length) prog env (emitDropChain drops k uid).1 = res := by
+    (k : CoreExpr) (uid : Nat) (b : Nat) (env : ValEnv) (res : StepResult)
+    (hK : ∀ env', EnvEquiv notDrpName env env' → evalExpr (b + 1) prog ids env' k = res) :
+    evalExpr (b + 1 + drops.length) prog ids env (emitDropChain drops k uid).1 = res := by
   induction drops generalizing k uid b env with
   | nil =>
     simp only [emitDropChain, List.foldl_nil, List.length_nil, Nat.add_zero]
@@ -151,13 +153,13 @@ theorem evalExpr_emitDropChain_preserves (drops : LiveSet) (prog : CoreProgram)
 
 /-- **Operational Preservation of `wrapDropsAtExit`:**
     Wrapping any expression `expr` (whose variable atoms avoid `_drp_*`) with `wrapDropsAtExit`
-    preserves its exact `EvalResult` (whether `.ok v`, `.trap r`, or `.internalError m`). -/
+    preserves its exact `StepResult` (whether `.ok v`, `.trap r`, or `.internalError m`). -/
 theorem evalExpr_wrapDropsAtExit_preserves (drops : LiveSet) (prog : CoreProgram)
-    (expr : CoreExpr) (uid : Nat) (b : Nat) (env : ValEnv) (res : EvalResult)
+    (expr : CoreExpr) (uid : Nat) (b : Nat) (env : ValEnv) (res : StepResult)
     (hNe : res ≠ .outOfSteps)
     (hAtomSafe : ∀ a, expr = .atom a → AtomVars notDrpName a)
-    (hEval : evalExpr b prog env expr = res) :
-    evalExpr (b + drops.length + 2) prog env (wrapDropsAtExit drops expr uid).1 = res := by
+    (hEval : evalExpr b prog ids env expr = res) :
+    evalExpr (b + drops.length + 2) prog ids env (wrapDropsAtExit drops expr uid).1 = res := by
   unfold wrapDropsAtExit
   split
   · exact evalExpr_budget_monotone (by omega) hNe hEval
@@ -178,27 +180,27 @@ theorem evalExpr_wrapDropsAtExit_preserves (drops : LiveSet) (prog : CoreProgram
     · have hRev : drops.reverse.length = drops.length := List.length_reverse
       have hStep : b + drops.length + 2 = (b + drops.length + 1) + 1 := by omega
       rw [hStep]
-      change evalExpr ((b + drops.length + 1) + 1) prog env
+      change evalExpr ((b + drops.length + 1) + 1) prog ids env
         (.letVal s!"_ret_{uid}" expr.ty expr (emitDropChain drops.reverse (.atom (.var s!"_ret_{uid}" expr.ty)) (uid + 1)).1) = res
       rw [evalExpr]
-      have hEvalB : evalExpr (b + drops.length + 1) prog env expr = res :=
+      have hEvalB : evalExpr (b + drops.length + 1) prog ids env expr = res :=
         evalExpr_budget_monotone (b1 := b) (b2 := b + drops.length + 1) (by omega) hNe hEval
       rw [hEvalB]
       cases res with
       | trap _ | internalError _ => rfl
       | outOfSteps => exact absurd rfl hNe
-      | ok v =>
+      | ok next v =>
         have hLen : b + drops.length + 1 = b + 1 + drops.reverse.length := by omega
         rw [hLen]
         apply evalExpr_emitDropChain_preserves drops.reverse prog
-          (.atom (.var s!"_ret_{uid}" expr.ty)) (uid + 1) b ((s!"_ret_{uid}", v) :: env) (.ok v)
+          (.atom (.var s!"_ret_{uid}" expr.ty)) (uid + 1) b ((s!"_ret_{uid}", v) :: env) (.ok next v)
         intro env' hEquiv
         simp only [evalExpr, evalAtom]
         have hLookup : lookupVal s!"_ret_{uid}" env' =
             lookupVal s!"_ret_{uid}" ((s!"_ret_{uid}", v) :: env) :=
           (hEquiv s!"_ret_{uid}" (ret_not_drp uid)).symm
         rw [hLookup]
-        simp [lookupVal]
+        simp [EvalResult.withIds, lookupVal]
 
 /-! ### 4. Divergence-Flag Soundness (Dead-Code Elimination in `letVal` Is Always Unreachable) -/
 
@@ -234,11 +236,11 @@ private theorem insertDropsBranches_allDiv_implies_findIntBranch_div
 theorem insertDropsExpr_div_never_ok (fuel : Nat) (prog : CoreProgram)
     (liveIn : LiveSet) (uid : Nat) (e : CoreExpr)
     (hDiv : (insertDropsExpr fuel prog liveIn uid e).2.2.1 = true) :
-    ∀ b env v, evalExpr b prog env e ≠ .ok v := by
+    ∀ b ids finish env v, evalExpr b prog ids env e ≠ .ok finish v := by
   induction fuel generalizing liveIn uid e with
   | zero => simp [insertDropsExpr] at hDiv
   | succ fuel' ih =>
-    intro b env v hEval
+    intro b ids finish env v hEval
     cases b with
     | zero => simp [evalExpr] at hEval
     | succ b' =>
@@ -257,13 +259,13 @@ theorem insertDropsExpr_div_never_ok (fuel : Nat) (prog : CoreProgram)
         rcases rRes with ⟨rhs', lR, divR, u1⟩
         dsimp only at hDiv
         simp only [evalExpr] at hEval
-        cases hEvalR : evalExpr b' prog env rhs with
+        cases hEvalR : evalExpr b' prog ids env rhs with
         | trap _ | outOfSteps | internalError _ => simp [hEvalR] at hEval
-        | ok vr =>
+        | ok next vr =>
           simp only [hEvalR] at hEval
           cases hdivR : divR with
           | true =>
-            exact ih liveIn uid rhs (by rw [hr]; exact hdivR) b' env vr hEvalR
+            exact ih liveIn uid rhs (by rw [hr]; exact hdivR) b' ids next env vr hEvalR
           | false =>
             simp only [hdivR, Bool.false_eq_true, ↓reduceIte] at hDiv
             generalize hb : insertDropsExpr fuel' prog (if prog.needsDrop ty then (name, ty) :: lR else lR) u1 body = bRes at hDiv
@@ -272,7 +274,7 @@ theorem insertDropsExpr_div_never_ok (fuel : Nat) (prog : CoreProgram)
             cases hdivB : divB with
             | false => simp [hdivB] at hDiv
             | true =>
-              exact ih _ u1 body (by rw [hb]; exact hdivB) b' ((name, vr) :: env) v hEval
+              exact ih _ u1 body (by rw [hb]; exact hdivB) b' next finish ((name, vr) :: env) v hEval
       | caseBool scrut onT onF ty =>
         simp only [insertDropsExpr] at hDiv
         generalize ht : insertDropsExpr fuel' prog liveIn uid onT = tRes at hDiv
@@ -289,8 +291,8 @@ theorem insertDropsExpr_div_never_ok (fuel : Nat) (prog : CoreProgram)
           cases sv with
           | bool b =>
             cases b
-            · exact ih liveIn u1 onF (by rw [hf]; exact hdivF) b' env v hEval
-            · exact ih liveIn uid onT (by rw [ht]; exact hdivT) b' env v hEval
+            · exact ih liveIn u1 onF (by rw [hf]; exact hdivF) b' ids finish env v hEval
+            · exact ih liveIn uid onT (by rw [ht]; exact hdivT) b' ids finish env v hEval
           | _ => simp at hEval
       | caseInt scrut brs defBr ty =>
         simp only [insertDropsExpr] at hDiv
@@ -319,14 +321,14 @@ theorem insertDropsExpr_div_never_ok (fuel : Nat) (prog : CoreProgram)
               cases hfind : findIntBranch n brs with
               | none =>
                 simp only [hfind] at hEval
-                exact ih liveIn u1 defBr (by rw [hdef]; exact hDivDef) b' env v hEval
+                exact ih liveIn u1 defBr (by rw [hdef]; exact hDivDef) b' ids finish env v hEval
               | some br =>
                 simp only [hfind] at hEval
                 have hProcEmpty' : ((insertDropsBranches fuel' prog liveIn uid brs).1.filterMap
                     (fun (_, _, l, d) => if d then none else some l)) = [] := by
                   rw [hbrs]; exact hProcEmpty
                 rcases insertDropsBranches_allDiv_implies_findIntBranch_div hProcEmpty' hfind with ⟨uBr, hBrDiv⟩
-                exact ih liveIn uBr br hBrDiv b' env v hEval
+                exact ih liveIn uBr br hBrDiv b' ids finish env v hEval
             | _ => simp at hEval
 
 /-! ### 5. Helper Lookup Lemmas for `insertProgramDrops` -/
@@ -527,11 +529,11 @@ private theorem findIntBranch_wrapCaseInt_none {n : Int} {fuel' : Nat} {prog : C
 
 /-- Helper: simulating `insertFnDrops prog fn`'s body from an evaluation of `fn.body`. -/
 private theorem evalFnDrops_body
-    (prog : CoreProgram) (fn : CoreFn) (env : ValEnv) (res : EvalResult)
+    (prog : CoreProgram) (fn : CoreFn) (env : ValEnv) (res : StepResult)
     (hVars : ExprVars notDropName fn.body) (hNe : res ≠ .outOfSteps)
     (hSim : ∀ fuel liveIn, ∃ b',
-      evalExpr b' (insertProgramDrops prog) env (insertDropsExpr fuel prog liveIn 0 fn.body).1 = res) :
-    ∃ b', evalExpr b' (insertProgramDrops prog) env (insertFnDrops prog fn).body = res := by
+      evalExpr b' (insertProgramDrops prog) ids env (insertDropsExpr fuel prog liveIn 0 fn.body).1 = res) :
+    ∃ b', evalExpr b' (insertProgramDrops prog) ids env (insertFnDrops prog fn).body = res := by
   unfold insertFnDrops
   by_cases hgen : fn.isCompilerGenerated = true
   · simp only [hgen, ↓reduceIte]
@@ -554,11 +556,11 @@ private theorem evalFnDrops_body
 
 /-- Helper: simulating `insertCloDrops prog clo`'s body from an evaluation of `clo.body`. -/
 private theorem evalCloDrops_body
-    (prog : CoreProgram) (clo : CoreClosureFn) (env : ValEnv) (res : EvalResult)
+    (prog : CoreProgram) (clo : CoreClosureFn) (env : ValEnv) (res : StepResult)
     (hVars : ExprVars notDropName clo.body) (hNe : res ≠ .outOfSteps)
     (hSim : ∀ fuel liveIn, ∃ b',
-      evalExpr b' (insertProgramDrops prog) env (insertDropsExpr fuel prog liveIn 0 clo.body).1 = res) :
-    ∃ b', evalExpr b' (insertProgramDrops prog) env (insertCloDrops prog clo).body = res := by
+      evalExpr b' (insertProgramDrops prog) ids env (insertDropsExpr fuel prog liveIn 0 clo.body).1 = res) :
+    ∃ b', evalExpr b' (insertProgramDrops prog) ids env (insertCloDrops prog clo).body = res := by
   unfold insertCloDrops
   dsimp only
   rcases hSim 8192 (clo.params.filter (fun (_, t) => prog.needsDrop t)).reverse with ⟨b', hB⟩
@@ -575,16 +577,16 @@ private theorem evalCloDrops_body
       evalExpr_wrapDropsAtExit_preserves remLive (insertProgramDrops prog) body1 uid1 b' env res hNe hAtomSafe hB⟩
 
 private theorem evalGcBfs_sim (prog prog2 : CoreProgram) (b' : Nat)
-    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
-      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
-      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) cloVal cArgs = res)
+    (hClo : ∀ s cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) s cloVal cArgs = res ->
+      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) s cloVal cArgs = res)
     (oldUid : Int) (elems : List Val) (chFn : Val)
     (fuel : Nat) (fwd : List (Nat × Nat)) (ord q : List Nat)
-    {res : Except EvalResult (List (Nat × Nat) × List Nat)}
+    {res : Except StepResult (ContainerIds × List (Nat × Nat) × List Nat)}
     (hNe : res ≠ .error .outOfSteps)
-    (h : evalGcBfs prog (evalExpr b' prog) oldUid elems chFn fuel fwd ord q = res) :
-    ∃ bOut, evalGcBfs prog2 (evalExpr bOut prog2) oldUid elems chFn fuel fwd ord q = res := by
-  induction fuel generalizing fwd ord q with
+    (h : evalGcBfs prog (evalExpr b' prog) ids oldUid elems chFn fuel fwd ord q = res) :
+    ∃ bOut, evalGcBfs prog2 (evalExpr bOut prog2) ids oldUid elems chFn fuel fwd ord q = res := by
+  induction fuel generalizing ids fwd ord q with
   | zero =>
     simp [evalGcBfs] at h
     exact absurd h.symm hNe
@@ -597,21 +599,21 @@ private theorem evalGcBfs_sim (prog prog2 : CoreProgram) (b' : Nat)
       | none => simp [he] at h; exact ⟨0, by simp [h]⟩
       | some curVal =>
         simp only [he] at h
-        cases hstep : evalCloStep prog (evalExpr b' prog) chFn [curVal] with
+        cases hstep : evalCloStep prog (evalExpr b' prog) ids chFn [curVal] with
         | outOfSteps =>
           simp [hstep] at h
           exact absurd h.symm hNe
         | trap r =>
           simp only [hstep] at h; subst h
-          rcases hClo chFn [curVal] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
+          rcases hClo ids chFn [curVal] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
           exact ⟨b1, by simp [hb1]⟩
         | internalError m =>
           simp only [hstep] at h; subst h
-          rcases hClo chFn [curVal] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
+          rcases hClo ids chFn [curVal] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
           exact ⟨b1, by simp [hb1]⟩
-        | ok v =>
+        | ok next v =>
           simp only [hstep] at h
-          rcases hClo chFn [curVal] (.ok v) (by simp) hstep with ⟨b1, hb1⟩
+          rcases hClo ids chFn [curVal] (.ok next v) (by simp) hstep with ⟨b1, hb1⟩
           cases v with
           | array childVals =>
             simp only at h
@@ -622,27 +624,27 @@ private theorem evalGcBfs_sim (prog prog2 : CoreProgram) (b' : Nat)
             | ok st1 =>
               rcases st1 with ⟨fwd1, ord1, q1⟩
               simp only [hfold] at h
-              rcases ih fwd1 ord1 q1 h with ⟨b2, hb2⟩
+              rcases ih (ids := next) fwd1 ord1 q1 h with ⟨b2, hb2⟩
               have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2)
-                (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
+                (fun _ _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
                 (by simp) hb1
               have hb2' := evalGcBfs_mono (step2 := evalExpr (max b1 b2) prog2)
-                (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
+                (fun _ _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
                 oldUid elems chFn f' fwd1 ord1 q1 hNe hb2
               exact ⟨max b1 b2, by dsimp only; rw [hb1']; dsimp only; rw [hfold]; exact hb2'⟩
           | _ =>
             exact ⟨b1, by dsimp only; rw [hb1]; exact h⟩
 
 private theorem evalGcBuildNew_sim (prog prog2 : CoreProgram) (b' : Nat)
-    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
-      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
-      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) cloVal cArgs = res)
+    (hClo : ∀ s cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) s cloVal cArgs = res ->
+      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) s cloVal cArgs = res)
     (elems : List Val) (rmFn remapIdClo : Val) (rem : List Nat) (acc : List Val)
-    {res : Except EvalResult (List Val)}
+    {res : Except StepResult (ContainerIds × List Val)}
     (hNe : res ≠ .error .outOfSteps)
-    (h : evalGcBuildNew prog (evalExpr b' prog) elems rmFn remapIdClo rem acc = res) :
-    ∃ bOut, evalGcBuildNew prog2 (evalExpr bOut prog2) elems rmFn remapIdClo rem acc = res := by
-  induction rem generalizing acc with
+    (h : evalGcBuildNew prog (evalExpr b' prog) ids elems rmFn remapIdClo rem acc = res) :
+    ∃ bOut, evalGcBuildNew prog2 (evalExpr bOut prog2) ids elems rmFn remapIdClo rem acc = res := by
+  induction rem generalizing ids acc with
   | nil => exact ⟨0, h⟩
   | cons oldIdx rest ih =>
     simp only [evalGcBuildNew] at h ⊢
@@ -650,75 +652,75 @@ private theorem evalGcBuildNew_sim (prog prog2 : CoreProgram) (b' : Nat)
     | none => simp [he] at h; exact ⟨0, by simp [h]⟩
     | some oldVal =>
       simp only [he] at h
-      cases hstep : evalCloStep prog (evalExpr b' prog) rmFn [oldVal, remapIdClo] with
+      cases hstep : evalCloStep prog (evalExpr b' prog) ids rmFn [oldVal, remapIdClo] with
       | outOfSteps =>
         simp [hstep] at h
         exact absurd h.symm hNe
       | trap r =>
         simp only [hstep] at h; subst h
-        rcases hClo rmFn [oldVal, remapIdClo] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
+        rcases hClo ids rmFn [oldVal, remapIdClo] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
         exact ⟨b1, by simp [hb1]⟩
       | internalError m =>
         simp only [hstep] at h; subst h
-        rcases hClo rmFn [oldVal, remapIdClo] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
+        rcases hClo ids rmFn [oldVal, remapIdClo] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
         exact ⟨b1, by simp [hb1]⟩
-      | ok nv =>
+      | ok next nv =>
         simp only [hstep] at h
-        rcases hClo rmFn [oldVal, remapIdClo] (.ok nv) (by simp) hstep with ⟨b1, hb1⟩
-        rcases ih (nv :: acc) h with ⟨b2, hb2⟩
+        rcases hClo ids rmFn [oldVal, remapIdClo] (.ok next nv) (by simp) hstep with ⟨b1, hb1⟩
+        rcases ih (ids := next) (nv :: acc) h with ⟨b2, hb2⟩
         have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2)
-          (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
+          (fun _ _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
           (by simp) hb1
         have hb2' := evalGcBuildNew_mono (step2 := evalExpr (max b1 b2) prog2)
-          (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
+          (fun _ _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
           elems rmFn remapIdClo rest (nv :: acc) hNe hb2
         exact ⟨max b1 b2, by dsimp only; rw [hb1']; exact hb2'⟩
 
 private theorem evalParMapLoop_sim (prog prog2 : CoreProgram) (b' : Nat)
-    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
-      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
-      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) cloVal cArgs = res)
-    (fVal : Val) (rem acc : List Val) {res : EvalResult}
+    (hClo : ∀ s cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) s cloVal cArgs = res ->
+      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) s cloVal cArgs = res)
+    (fVal : Val) (rem acc : List Val) {res : StepResult}
     (hNe : res ≠ .outOfSteps)
-    (h : evalParMapLoop prog (evalExpr b' prog) fVal rem acc = res) :
-    ∃ bOut, evalParMapLoop prog2 (evalExpr bOut prog2) fVal rem acc = res := by
-  induction rem generalizing acc with
+    (h : evalParMapLoop prog (evalExpr b' prog) ids fVal rem acc = res) :
+    ∃ bOut, evalParMapLoop prog2 (evalExpr bOut prog2) ids fVal rem acc = res := by
+  induction rem generalizing ids acc with
   | nil => exact ⟨0, h⟩
   | cons x xs ih =>
     simp only [evalParMapLoop] at h ⊢
-    cases hstep : evalCloStep prog (evalExpr b' prog) fVal [x] with
+    cases hstep : evalCloStep prog (evalExpr b' prog) ids fVal [x] with
     | outOfSteps =>
       simp [hstep] at h
       exact absurd h.symm hNe
     | trap r =>
       simp only [hstep] at h; subst h
-      rcases hClo fVal [x] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
+      rcases hClo ids fVal [x] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
       exact ⟨b1, by rw [hb1]⟩
     | internalError m =>
       simp only [hstep] at h; subst h
-      rcases hClo fVal [x] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
+      rcases hClo ids fVal [x] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
       exact ⟨b1, by rw [hb1]⟩
-    | ok y =>
+    | ok next y =>
       simp only [hstep] at h
-      rcases hClo fVal [x] (.ok y) (by simp) hstep with ⟨b1, hb1⟩
-      rcases ih (y :: acc) h with ⟨b2, hb2⟩
+      rcases hClo ids fVal [x] (.ok next y) (by simp) hstep with ⟨b1, hb1⟩
+      rcases ih (ids := next) (y :: acc) h with ⟨b2, hb2⟩
       have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2)
-        (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
+        (fun _ _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
         (by simp) hb1
       have hb2' := evalParMapLoop_mono (step2 := evalExpr (max b1 b2) prog2)
-        (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
+        (fun _ _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
         fVal xs (y :: acc) hNe hb2
       exact ⟨max b1 b2, by rw [hb1']; exact hb2'⟩
 
 private theorem evalSlotMapDrainLoop_sim (prog prog2 : CoreProgram) (b' : Nat)
-    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
-      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
-      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) cloVal cArgs = res)
-    (fnVal : Val) (slots : List (Int × Option Val)) (acc : Val) {res : EvalResult}
+    (hClo : ∀ s cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) s cloVal cArgs = res ->
+      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) s cloVal cArgs = res)
+    (fnVal : Val) (slots : List (Int × Option Val)) (acc : Val) {res : StepResult}
     (hNe : res ≠ .outOfSteps)
-    (h : evalSlotMapDrainLoop prog (evalExpr b' prog) fnVal slots acc = res) :
-    ∃ bOut, evalSlotMapDrainLoop prog2 (evalExpr bOut prog2) fnVal slots acc = res := by
-  induction slots generalizing acc with
+    (h : evalSlotMapDrainLoop prog (evalExpr b' prog) ids fnVal slots acc = res) :
+    ∃ bOut, evalSlotMapDrainLoop prog2 (evalExpr bOut prog2) ids fnVal slots acc = res := by
+  induction slots generalizing ids acc with
   | nil => exact ⟨0, h⟩
   | cons entry rest ih =>
     rcases entry with ⟨gen, optV⟩
@@ -728,38 +730,38 @@ private theorem evalSlotMapDrainLoop_sim (prog prog2 : CoreProgram) (b' : Nat)
       exact ih acc h
     | some v =>
       simp only [evalSlotMapDrainLoop] at h ⊢
-      cases hstep : evalCloStep prog (evalExpr b' prog) fnVal [acc, v] with
+      cases hstep : evalCloStep prog (evalExpr b' prog) ids fnVal [acc, v] with
       | outOfSteps =>
         simp [hstep] at h
         exact absurd h.symm hNe
       | trap r =>
         simp only [hstep] at h; subst h
-        rcases hClo fnVal [acc, v] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
+        rcases hClo ids fnVal [acc, v] (.trap r) (by simp) hstep with ⟨b1, hb1⟩
         exact ⟨b1, by rw [hb1]⟩
       | internalError m =>
         simp only [hstep] at h; subst h
-        rcases hClo fnVal [acc, v] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
+        rcases hClo ids fnVal [acc, v] (.internalError m) (by simp) hstep with ⟨b1, hb1⟩
         exact ⟨b1, by rw [hb1]⟩
-      | ok acc' =>
+      | ok next acc' =>
         simp only [hstep] at h
-        rcases hClo fnVal [acc, v] (.ok acc') (by simp) hstep with ⟨b1, hb1⟩
-        rcases ih acc' h with ⟨b2, hb2⟩
+        rcases hClo ids fnVal [acc, v] (.ok next acc') (by simp) hstep with ⟨b1, hb1⟩
+        rcases ih (ids := next) acc' h with ⟨b2, hb2⟩
         have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2)
-          (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
+          (fun _ _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr1 hv1)
           (by simp) hb1
         have hb2' := evalSlotMapDrainLoop_mono (step2 := evalExpr (max b1 b2) prog2)
-          (fun _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
+          (fun _ _ _ _ hr1 hv1 => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr1 hv1)
           fnVal rest acc' hNe hb2
         exact ⟨max b1 b2, by rw [hb1']; exact hb2'⟩
 
 private theorem evalPrimCall_sim (prog prog2 : CoreProgram) (b' : Nat)
-    (hClo : ∀ cloVal cArgs res, res ≠ .outOfSteps ->
-      evalCloStep prog (evalExpr b' prog) cloVal cArgs = res ->
-      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) cloVal cArgs = res)
-    (op : CorePrimOp) (argVals : List Val) (retTy : Ty) {res : EvalResult}
+    (hClo : ∀ s cloVal cArgs res, res ≠ .outOfSteps ->
+      evalCloStep prog (evalExpr b' prog) s cloVal cArgs = res ->
+      ∃ bOut, evalCloStep prog2 (evalExpr bOut prog2) s cloVal cArgs = res)
+    (op : CorePrimOp) (argVals : List Val) (retTy : Ty) {res : StepResult}
     (hNe : res ≠ .outOfSteps)
-    (h : evalPrimCall prog (evalExpr b' prog) op argVals retTy = res) :
-    ∃ bOut, evalPrimCall prog2 (evalExpr bOut prog2) op argVals retTy = res := by
+    (h : evalPrimCall prog (evalExpr b' prog) ids op argVals retTy = res) :
+    ∃ bOut, evalPrimCall prog2 (evalExpr bOut prog2) ids op argVals retTy = res := by
   cases op with
   | vecNew _ | arenaTryGet | arenaNext | slotMapGet | slotMapNext | slotMapSet | slotMapRemove | compactSlotMapGet | compactSlotMapNext | compactSlotMapSet | compactSlotMapRemove | secMapSet | secMapGet | secMapRemove | compactSecMapSet | compactSecMapGet | compactSecMapRemove | gcArenaTryGet | gcArenaSet | taskScope | taskScopeWith | taskSpawn | chanSelect2 | chanSelect2Timeout | consoleReadLineCancel | processRunCancel | processRunBytes | processSpawn | processWriteStdin | processCloseStdin | processReadStdout | processReadStderr | processKill | processWaitCancel | processClose | dirCwd | fileIsDir | fileStat | fileSeek | fileTryLock | envAll | trapCatchPure
   | arrayPop | arrayReplace | arraySlice | arrayTrySlice | sliceTryGet | sliceSub | sliceTrySub | stringSlice | stringTrySlice | strSliceSub | strSliceTrySub | strSliceCharAt =>
@@ -792,19 +794,19 @@ private theorem evalPrimCall_sim (prog prog2 : CoreProgram) (b' : Nat)
                       simp only [hSlot] at h ⊢
                       by_cases hGen : (slotGen == gen) = true
                       · simp only [hGen, ite_true] at h ⊢
-                        cases hc : evalCloStep prog (evalExpr b' prog) fnVal [oldVal] with
+                        cases hc : evalCloStep prog (evalExpr b' prog) ids fnVal [oldVal] with
                         | outOfSteps => simp [hc] at h; exact absurd h.symm hNe
                         | trap r =>
                           simp only [hc] at h; subst h
-                          rcases hClo fnVal [oldVal] (.trap r) (by simp) hc with ⟨b1, hb1⟩
+                          rcases hClo ids fnVal [oldVal] (.trap r) (by simp) hc with ⟨b1, hb1⟩
                           exact ⟨b1, by rw [hb1]⟩
                         | internalError m =>
                           simp only [hc] at h; subst h
-                          rcases hClo fnVal [oldVal] (.internalError m) (by simp) hc with ⟨b1, hb1⟩
+                          rcases hClo ids fnVal [oldVal] (.internalError m) (by simp) hc with ⟨b1, hb1⟩
                           exact ⟨b1, by rw [hb1]⟩
-                        | ok nv =>
+                        | ok next nv =>
                           simp only [hc] at h; subst h
-                          rcases hClo fnVal [oldVal] (.ok nv) (by simp) hc with ⟨b1, hb1⟩
+                          rcases hClo ids fnVal [oldVal] (.ok next nv) (by simp) hc with ⟨b1, hb1⟩
                           exact ⟨b1, by rw [hb1]⟩
                       · simp only [hGen] at h ⊢; exact ⟨0, h⟩
               | cons _ _ => exact ⟨0, h⟩
@@ -841,19 +843,19 @@ private theorem evalPrimCall_sim (prog prog2 : CoreProgram) (b' : Nat)
                       simp only [hSlot] at h ⊢
                       by_cases hGen : (slotGen == gen) = true
                       · simp only [hGen, ite_true] at h ⊢
-                        cases hc : evalCloStep prog (evalExpr b' prog) fnVal [oldVal] with
+                        cases hc : evalCloStep prog (evalExpr b' prog) ids fnVal [oldVal] with
                         | outOfSteps => simp [hc] at h; exact absurd h.symm hNe
                         | trap r =>
                           simp only [hc] at h; subst h
-                          rcases hClo fnVal [oldVal] (.trap r) (by simp) hc with ⟨b1, hb1⟩
+                          rcases hClo ids fnVal [oldVal] (.trap r) (by simp) hc with ⟨b1, hb1⟩
                           exact ⟨b1, by rw [hb1]⟩
                         | internalError m =>
                           simp only [hc] at h; subst h
-                          rcases hClo fnVal [oldVal] (.internalError m) (by simp) hc with ⟨b1, hb1⟩
+                          rcases hClo ids fnVal [oldVal] (.internalError m) (by simp) hc with ⟨b1, hb1⟩
                           exact ⟨b1, by rw [hb1]⟩
-                        | ok nv =>
+                        | ok next nv =>
                           simp only [hc] at h; subst h
-                          rcases hClo fnVal [oldVal] (.ok nv) (by simp) hc with ⟨b1, hb1⟩
+                          rcases hClo ids fnVal [oldVal] (.ok next nv) (by simp) hc with ⟨b1, hb1⟩
                           exact ⟨b1, by rw [hb1]⟩
                       · simp only [hGen] at h ⊢; exact ⟨0, h⟩
               | cons _ _ => exact ⟨0, h⟩
@@ -905,39 +907,39 @@ private theorem evalPrimCall_sim (prog prog2 : CoreProgram) (b' : Nat)
         cases rest2 with
         | nil =>
           simp only at h ⊢
-          cases h1 : evalCloStep prog (evalExpr b' prog) fVal [.unit] with
+          cases h1 : evalCloStep prog (evalExpr b' prog) ids fVal [.unit] with
           | outOfSteps => simp [h1] at h; exact absurd h.symm hNe
           | trap r =>
             simp only [h1] at h; subst h
-            rcases hClo fVal [.unit] (.trap r) (by simp) h1 with ⟨b1, hb1⟩
+            rcases hClo ids fVal [.unit] (.trap r) (by simp) h1 with ⟨b1, hb1⟩
             exact ⟨b1, by rw [hb1]⟩
           | internalError m =>
             simp only [h1] at h; subst h
-            rcases hClo fVal [.unit] (.internalError m) (by simp) h1 with ⟨b1, hb1⟩
+            rcases hClo ids fVal [.unit] (.internalError m) (by simp) h1 with ⟨b1, hb1⟩
             exact ⟨b1, by rw [hb1]⟩
-          | ok v1 =>
+          | ok next v1 =>
             simp only [h1] at h
-            rcases hClo fVal [.unit] (.ok v1) (by simp) h1 with ⟨b1, hb1⟩
-            cases h2 : evalCloStep prog (evalExpr b' prog) gVal [.unit] with
+            rcases hClo ids fVal [.unit] (.ok next v1) (by simp) h1 with ⟨b1, hb1⟩
+            cases h2 : evalCloStep prog (evalExpr b' prog) next gVal [.unit] with
             | outOfSteps => simp [h2] at h; exact absurd h.symm hNe
             | trap r =>
               simp only [h2] at h; subst h
-              rcases hClo gVal [.unit] (.trap r) (by simp) h2 with ⟨b2, hb2⟩
-              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) (by simp) hb1
-              have hb2' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) (by simp) hb2
-              exact ⟨max b1 b2, by rw [hb1', hb2']⟩
+              rcases hClo next gVal [.unit] (.trap r) (by simp) h2 with ⟨b2, hb2⟩
+              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) (by simp) hb1
+              have hb2' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) (by simp) hb2
+              exact ⟨max b1 b2, by rw [hb1']; dsimp only; rw [hb2']⟩
             | internalError m =>
               simp only [h2] at h; subst h
-              rcases hClo gVal [.unit] (.internalError m) (by simp) h2 with ⟨b2, hb2⟩
-              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) (by simp) hb1
-              have hb2' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) (by simp) hb2
-              exact ⟨max b1 b2, by rw [hb1', hb2']⟩
-            | ok v2 =>
+              rcases hClo next gVal [.unit] (.internalError m) (by simp) h2 with ⟨b2, hb2⟩
+              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) (by simp) hb1
+              have hb2' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) (by simp) hb2
+              exact ⟨max b1 b2, by rw [hb1']; dsimp only; rw [hb2']⟩
+            | ok finish v2 =>
               simp only [h2] at h; subst h
-              rcases hClo gVal [.unit] (.ok v2) (by simp) h2 with ⟨b2, hb2⟩
-              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) (by simp) hb1
-              have hb2' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) (by simp) hb2
-              exact ⟨max b1 b2, by rw [hb1', hb2']⟩
+              rcases hClo next gVal [.unit] (.ok finish v2) (by simp) h2 with ⟨b2, hb2⟩
+              have hb1' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) (by simp) hb1
+              have hb2' := evalCloStep_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) (by simp) hb2
+              exact ⟨max b1 b2, by rw [hb1']; dsimp only; rw [hb2']⟩
         | cons _ _ => exact ⟨0, h⟩
       | nil => exact ⟨0, h⟩
     | nil => exact ⟨0, h⟩
@@ -972,33 +974,37 @@ private theorem evalPrimCall_sim (prog prog2 : CoreProgram) (b' : Nat)
                 cases rest4 with
                 | nil =>
                   simp only at h ⊢
-                  cases hinit : rootVals.foldlM (fun x r => evalGcAddNode oldUid elems.length x.1 x.2.1 x.2.2 r) ([], [], []) with
-                  | error er => simp [hinit] at h; exact ⟨0, by simp [h]⟩
-                  | ok st0 =>
-                    rcases st0 with ⟨fwd0, ord0, q0⟩
-                    simp only [hinit] at h
-                    cases hbfs : evalGcBfs prog (evalExpr b' prog) oldUid elems chFn (elems.length + rootVals.length + 16) fwd0 ord0 q0 with
-                    | error er =>
-                      simp only [hbfs] at h; subst h
-                      rcases evalGcBfs_sim prog prog2 b' hClo oldUid elems chFn _ _ _ _ (by intro heq; injection heq with ho; exact hNe ho) hbfs with ⟨b1, hb1⟩
-                      exact ⟨b1, by dsimp only; rw [hb1]⟩
-                    | ok bfsRes =>
-                      rcases bfsRes with ⟨fwdFin, ordFin⟩
-                      simp only [hbfs] at h
-                      rcases evalGcBfs_sim prog prog2 b' hClo oldUid elems chFn _ _ _ _ (by simp) hbfs with ⟨b1, hb1⟩
-                      cases hbn : evalGcBuildNew prog (evalExpr b' prog) elems rmFn (.gcRemapFn oldUid (oldUid + 1000003) fwdFin) ordFin [] with
+                  cases ha : ids.advance .gcArenaNew with
+                  | none => simp [ha] at h ⊢; exact h
+                  | some reserved =>
+                    simp only [ha] at h ⊢
+                    cases hinit : rootVals.foldlM (fun x r => evalGcAddNode oldUid elems.length x.1 x.2.1 x.2.2 r) ([], [], []) with
+                    | error er => simp [hinit] at h; exact ⟨0, by simp [h]⟩
+                    | ok st0 =>
+                      rcases st0 with ⟨fwd0, ord0, q0⟩
+                      simp only [hinit] at h
+                      cases hbfs : evalGcBfs prog (evalExpr b' prog) reserved oldUid elems chFn (elems.length + rootVals.length + 16) fwd0 ord0 q0 with
                       | error er =>
-                        simp only [hbn] at h; subst h
-                        rcases evalGcBuildNew_sim prog prog2 b' hClo elems rmFn _ _ _ (by intro heq; injection heq with ho; exact hNe ho) hbn with ⟨b2, hb2⟩
-                        have hb1' := evalGcBfs_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) oldUid elems chFn _ _ _ _ (by simp) hb1
-                        have hb2' := evalGcBuildNew_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) elems rmFn _ _ _ (by intro heq; injection heq with ho; exact hNe ho) hb2
-                        exact ⟨max b1 b2, by dsimp only; rw [hb1']; dsimp only; rw [hb2']⟩
-                      | ok newElems =>
-                        simp only [hbn] at h
-                        rcases evalGcBuildNew_sim prog prog2 b' hClo elems rmFn _ _ _ (by simp) hbn with ⟨b2, hb2⟩
-                        have hb1' := evalGcBfs_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) oldUid elems chFn _ _ _ _ (by simp) hb1
-                        have hb2' := evalGcBuildNew_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) elems rmFn _ _ _ (by simp) hb2
-                        exact ⟨max b1 b2, by dsimp only; rw [hb1']; dsimp only; rw [hb2']; exact h⟩
+                        simp only [hbfs] at h; subst h
+                        rcases evalGcBfs_sim prog prog2 b' hClo oldUid elems chFn _ _ _ _ (by intro heq; injection heq with ho; exact hNe ho) hbfs with ⟨b1, hb1⟩
+                        exact ⟨b1, by dsimp only; rw [hb1]⟩
+                      | ok bfsRes =>
+                        rcases bfsRes with ⟨afterBfs, fwdFin, ordFin⟩
+                        simp only [hbfs] at h
+                        rcases evalGcBfs_sim prog prog2 b' hClo oldUid elems chFn _ _ _ _ (by simp) hbfs with ⟨b1, hb1⟩
+                        cases hbn : evalGcBuildNew prog (evalExpr b' prog) afterBfs elems rmFn (.gcRemapFn oldUid (Int.ofNat ids.arena) fwdFin) ordFin [] with
+                        | error er =>
+                          simp only [hbn] at h; subst h
+                          rcases evalGcBuildNew_sim prog prog2 b' hClo elems rmFn _ _ _ (by intro heq; injection heq with ho; exact hNe ho) hbn with ⟨b2, hb2⟩
+                          have hb1' := evalGcBfs_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) oldUid elems chFn _ _ _ _ (by simp) hb1
+                          have hb2' := evalGcBuildNew_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) elems rmFn _ _ _ (by intro heq; injection heq with ho; exact hNe ho) hb2
+                          exact ⟨max b1 b2, by dsimp only; rw [hb1']; dsimp only; rw [hb2']⟩
+                        | ok newElems =>
+                          simp only [hbn] at h
+                          rcases evalGcBuildNew_sim prog prog2 b' hClo elems rmFn _ _ _ (by simp) hbn with ⟨b2, hb2⟩
+                          have hb1' := evalGcBfs_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_left b1 b2) hr hv) oldUid elems chFn _ _ _ _ (by simp) hb1
+                          have hb2' := evalGcBuildNew_mono (step2 := evalExpr (max b1 b2) prog2) (fun _ _ _ _ hr hv => evalExpr_budget_monotone (Nat.le_max_right b1 b2) hr hv) elems rmFn _ _ _ (by simp) hb2
+                          exact ⟨max b1 b2, by dsimp only; rw [hb1']; dsimp only; rw [hb2']; exact h⟩
                 | cons _ _ => exact ⟨0, h⟩
               | nil => exact ⟨0, h⟩
             | nil => exact ⟨0, h⟩
@@ -1010,28 +1016,28 @@ private theorem evalPrimCall_sim (prog prog2 : CoreProgram) (b' : Nat)
 /-- **Main CompCert-Style Operational Semantic Preservation Theorem:**
     For any program `prog` free of reserved internal `_drp_*`/`_ret_*` variable names,
     evaluating any transformed expression `(insertDropsExpr fuel prog liveIn uid e).1` inside
-    `insertProgramDrops prog` produces the **exact same `EvalResult`** as evaluating `e` inside
+    `insertProgramDrops prog` produces the **exact same `StepResult`** as evaluating `e` inside
     `prog` (for every terminating or trapping computation `res ≠ .outOfSteps`). -/
 theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramNoReservedNames prog)
     (budget : Nat) :
     ∀ (fuel : Nat) (liveIn : LiveSet) (uid : Nat) (e : CoreExpr)
-      (env1 env2 : ValEnv) (res : EvalResult),
+      (env1 env2 : ValEnv) (res : StepResult),
       ExprVars notDropName e →
       EnvEquiv notDropName env1 env2 →
       res ≠ .outOfSteps →
-      evalExpr budget prog env1 e = res →
-      ∃ b', evalExpr b' (insertProgramDrops prog) env2
+      evalExpr budget prog ids env1 e = res →
+      ∃ b', evalExpr b' (insertProgramDrops prog) ids env2
         (insertDropsExpr fuel prog liveIn uid e).1 = res := by
-  induction budget with
+  induction budget generalizing ids with
   | zero =>
     intro _ _ _ _ _ _ _ _ _ hNe hEval
     simp [evalExpr] at hEval
     exact absurd hEval.symm hNe
   | succ b' ih =>
-    have ihDirect : ∀ (e : CoreExpr) (env1 env2 : ValEnv) (res : EvalResult),
+    have ihDirect : ∀ (e : CoreExpr) (env1 env2 : ValEnv) (res : StepResult),
         ExprVars notDropName e → EnvEquiv notDropName env1 env2 → res ≠ .outOfSteps →
-        evalExpr (b' + 1) prog env1 e = res →
-        ∃ bOut, evalExpr bOut (insertProgramDrops prog) env2 e = res := by
+        evalExpr (b' + 1) prog ids env1 e = res →
+        ∃ bOut, evalExpr bOut (insertProgramDrops prog) ids env2 e = res := by
       intro e env1 env2 res hVars hEnv hNe hEval
       cases e with
       | atom a =>
@@ -1052,10 +1058,10 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
           exact ⟨1, by simp only [evalExpr, ← evalAtoms_envEquiv hEnv hVars, hat]; exact hEval⟩
         | ok argVals =>
           simp only [hat] at hEval
-          have hCloSim : ∀ cloVal cArgs res', res' ≠ .outOfSteps ->
-              evalCloStep prog (evalExpr b' prog) cloVal cArgs = res' ->
-              ∃ bOut, evalCloStep (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) cloVal cArgs = res' := by
-            intro cloVal cArgs res' hNe' hStep
+          have hCloSim : ∀ s cloVal cArgs res', res' ≠ .outOfSteps ->
+              evalCloStep prog (evalExpr b' prog) s cloVal cArgs = res' ->
+              ∃ bOut, evalCloStep (insertProgramDrops prog) (evalExpr bOut (insertProgramDrops prog)) s cloVal cArgs = res' := by
+            intro s cloVal cArgs res' hNe' hStep
             unfold evalCloStep at hStep ⊢
             cases cloVal with
             | closure cloName capVals =>
@@ -1075,7 +1081,7 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
                 · simp only [hAr, Bool.false_eq_true, ↓reduceIte] at hStep
                   let callEnv := (clo.params.map Prod.fst).zip cArgs ++ (clo.captures.map Prod.fst).zip capVals
                   rcases evalCloDrops_body prog clo callEnv res' hCloVars hNe'
-                    (fun fuel liveIn => ih fuel liveIn 0 clo.body callEnv callEnv res' hCloVars (EnvEquiv.refl _ _) hNe' hStep)
+                    (fun fuel liveIn => ih (ids := s) fuel liveIn 0 clo.body callEnv callEnv res' hCloVars (EnvEquiv.refl _ _) hNe' hStep)
                     with ⟨bBody, hBody⟩
                   exact ⟨bBody, by
                     simp only [lookupClo_insertProgramDrops, hclo, Option.map_some, hP, hC, hAr, Bool.false_eq_true, ↓reduceIte]
@@ -1216,7 +1222,7 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
             exact ⟨1, by simp only [evalExpr, hCalEq, hc]; exact hEval⟩
       | letVal name ty rhs body =>
         simp only [evalExpr] at hEval
-        cases hr : evalExpr b' prog env1 rhs with
+        cases hr : evalExpr b' prog ids env1 rhs with
         | outOfSteps => simp [hr] at hEval; exact absurd hEval.symm hNe
         | trap r =>
           simp only [hr] at hEval; subst hEval
@@ -1228,10 +1234,10 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
           rcases ih 0 [] 0 rhs env1 env2 (.internalError m) hVars.1 hEnv (by simp) hr with ⟨bR, hR⟩
           simp only [insertDropsExpr_zero] at hR
           exact ⟨bR + 1, by simp [evalExpr, hR]⟩
-        | ok vr =>
+        | ok next vr =>
           simp only [hr] at hEval
-          rcases ih 0 [] 0 rhs env1 env2 (.ok vr) hVars.1 hEnv (by simp) hr with ⟨bR, hR⟩
-          rcases ih 0 [] 0 body ((name, vr) :: env1) ((name, vr) :: env2) res hVars.2 (hEnv.cons name vr) hNe hEval with ⟨bB, hB⟩
+          rcases ih 0 [] 0 rhs env1 env2 (.ok next vr) hVars.1 hEnv (by simp) hr with ⟨bR, hR⟩
+          rcases ih (ids := next) 0 [] 0 body ((name, vr) :: env1) ((name, vr) :: env2) res hVars.2 (hEnv.cons name vr) hNe hEval with ⟨bB, hB⟩
           simp only [insertDropsExpr_zero] at hR hB
           have hR' := evalExpr_budget_monotone (Nat.le_max_left bR bB) (by simp) hR
           have hB' := evalExpr_budget_monotone (Nat.le_max_right bR bB) hNe hB
@@ -1303,7 +1309,7 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
         rcases rRes with ⟨rhs', lR, divR, u1⟩
         dsimp only
         simp only [evalExpr] at hEval
-        cases hrEval : evalExpr b' prog env1 rhs with
+        cases hrEval : evalExpr b' prog ids env1 rhs with
         | outOfSteps => simp [hrEval] at hEval; exact absurd hEval.symm hNe
         | trap r =>
           simp only [hrEval] at hEval; subst hEval
@@ -1329,18 +1335,18 @@ theorem insertProgramDrops_preserves_eval (prog : CoreProgram) (hProg : ProgramN
             rcases bRes with ⟨body', lB, divB, u2⟩
             dsimp only
             cases divB <;> exact ⟨bR + 1, by simp [evalExpr, hR]⟩
-        | ok vr =>
+        | ok next vr =>
           simp only [hrEval] at hEval
           have hNotDivR : divR = false := by
             cases hd : divR with
             | false => rfl
             | true =>
               exfalso
-              exact insertDropsExpr_div_never_ok fuel' prog liveIn uid rhs (by rw [hrDrop]; exact hd) b' env1 vr hrEval
+              exact insertDropsExpr_div_never_ok fuel' prog liveIn uid rhs (by rw [hrDrop]; exact hd) b' ids next env1 vr hrEval
           simp only [hNotDivR, Bool.false_eq_true, ↓reduceIte]
-          rcases ih fuel' liveIn uid rhs env1 env2 (.ok vr) hVars.1 hEnv (by simp) hrEval with ⟨bR, hR⟩
+          rcases ih fuel' liveIn uid rhs env1 env2 (.ok next vr) hVars.1 hEnv (by simp) hrEval with ⟨bR, hR⟩
           rw [hrDrop] at hR; dsimp only at hR
-          rcases ih fuel' (if prog.needsDrop ty then (name, ty) :: lR else lR) u1 body ((name, vr) :: env1) ((name, vr) :: env2) res
+          rcases ih (ids := next) fuel' (if prog.needsDrop ty then (name, ty) :: lR else lR) u1 body ((name, vr) :: env1) ((name, vr) :: env2) res
             hVars.2 (hEnv.cons name vr) hNe hEval with ⟨bB, hB⟩
           generalize hbDrop : insertDropsExpr fuel' prog (if prog.needsDrop ty then (name, ty) :: lR else lR) u1 body = bRes at hB ⊢
           rcases bRes with ⟨body', lB, divB, u2⟩
@@ -1523,14 +1529,17 @@ theorem insertProgramDrops_preserves_evalMain (prog : CoreProgram) (hProg : Prog
     · simp only [hEmpty, ↓reduceIte] at hMain
       exact ⟨budget, by simp [lookupFn_insertProgramDrops, hfn, hP, hEmpty, hMain]⟩
     · simp only [hEmpty] at hMain
-      rcases evalFnDrops_body prog mainFn [] res hMainVars hNe
+      generalize he : evalExpr budget prog {} [] mainFn.body = step at hMain
+      have hDone : step ≠ .outOfSteps := by
+        intro h; subst h; exact hNe hMain.symm
+      rcases evalFnDrops_body prog mainFn [] step hMainVars hDone
         (fun fuel liveIn =>
-          insertProgramDrops_preserves_eval prog hProg budget fuel liveIn 0 mainFn.body [] [] res
-            hMainVars (EnvEquiv.refl _ _) hNe hMain)
+          insertProgramDrops_preserves_eval prog hProg budget fuel liveIn 0 mainFn.body [] [] step
+            hMainVars (EnvEquiv.refl _ _) hDone he)
         with ⟨b', hB⟩
       exact ⟨b', by
         simp only [lookupFn_insertProgramDrops, hfn, Option.map_some, hP, hEmpty]
-        exact hB⟩
+        rw [hB]; exact hMain⟩
 
 /-! ### 5. Heap-Balance Soundness: Zero Memory Leaks & Zero Double-Frees -/
 
@@ -7688,23 +7697,23 @@ private theorem findIntBranch_branchesDiverge {n : Int} {brs : List (Int × Core
 
 /-- Any expression flagged by `exprDiverges` can NEVER evaluate to `.ok v`. -/
 theorem exprDiverges_never_ok (e : CoreExpr) (hDiv : exprDiverges e = true) :
-    ∀ b prog env v, evalExpr b prog env e ≠ .ok v := by
+    ∀ b ids finish prog env v, evalExpr b prog ids env e ≠ .ok finish v := by
   intro b
   induction b generalizing e with
   | zero =>
-    intro prog env v hEval
+    intro ids finish prog env v hEval
     simp [evalExpr] at hEval
   | succ b' ih =>
-    intro prog env v hEval
+    intro ids finish prog env v hEval
     cases e with
     | trap _ _ => simp [evalExpr] at hEval
     | letVal name ty rhs body =>
       simp only [exprDiverges] at hDiv
       simp only [evalExpr] at hEval
-      cases hR : evalExpr b' prog env rhs with
-      | ok vr =>
+      cases hR : evalExpr b' prog ids env rhs with
+      | ok next vr =>
         simp only [hR] at hEval
-        exact ih body hDiv prog ((name, vr) :: env) v hEval
+        exact ih body hDiv next finish prog ((name, vr) :: env) v hEval
       | trap _ | outOfSteps | internalError _ =>
         simp [hR] at hEval
     | caseBool s t f resTy =>
@@ -7715,8 +7724,8 @@ theorem exprDiverges_never_ok (e : CoreExpr) (hDiv : exprDiverges e = true) :
         cases sv with
         | bool bv =>
           cases bv with
-          | true => simp only [hs] at hEval; exact ih t hDiv.1 prog env v hEval
-          | false => simp only [hs] at hEval; exact ih f hDiv.2 prog env v hEval
+          | true => simp only [hs] at hEval; exact ih t hDiv.1 ids finish prog env v hEval
+          | false => simp only [hs] at hEval; exact ih f hDiv.2 ids finish prog env v hEval
         | _ => simp [hs] at hEval
       | trap _ | outOfSteps | internalError _ => simp [hs] at hEval
     | caseInt s brs defBr resTy =>
@@ -7730,10 +7739,10 @@ theorem exprDiverges_never_ok (e : CoreExpr) (hDiv : exprDiverges e = true) :
           cases hf : findIntBranch n brs with
           | some br =>
             simp only [hf] at hEval
-            exact ih br (findIntBranch_branchesDiverge hDiv.1 hf) prog env v hEval
+            exact ih br (findIntBranch_branchesDiverge hDiv.1 hf) ids finish prog env v hEval
           | none =>
             simp only [hf] at hEval
-            exact ih defBr hDiv.2 prog env v hEval
+            exact ih defBr hDiv.2 ids finish prog env v hEval
         | _ => simp [hs] at hEval
       | trap _ | outOfSteps | internalError _ => simp [hs] at hEval
     | _ => simp [exprDiverges] at hDiv
@@ -7781,13 +7790,13 @@ private theorem findIntBranch_branchesUseAny {vars : List String} {n : Int}
     reported by `exprUsesAny [k] e = true` evaluate `e` identically (respecting `letVal` shadowing). -/
 theorem evalExpr_env_congr_used (b : Nat) (prog : CoreProgram) {env1 env2 : ValEnv} {e : CoreExpr}
     (hEnv : ∀ k, exprUsesAny [k] e = true → lookupVal k env1 = lookupVal k env2) :
-    evalExpr b prog env1 e = evalExpr b prog env2 e := by
-  induction b generalizing env1 env2 e with
+    evalExpr b prog ids env1 e = evalExpr b prog ids env2 e := by
+  induction b generalizing ids env1 env2 e with
   | zero => rfl
   | succ b' ih =>
     cases e with
     | atom a =>
-      exact evalAtom_congr_used (fun k hk => hEnv k hk)
+      simp only [evalExpr, evalAtom_congr_used (fun k hk => hEnv k hk)]
     | stringLit _ | callForeign _ _ _ | trap _ _ => rfl
     | unary op a ty =>
       simp only [evalExpr, evalAtom_congr_used (fun k hk => hEnv k hk)]
@@ -7851,11 +7860,11 @@ theorem evalExpr_env_congr_used (b : Nat) (prog : CoreProgram) {env1 env2 : ValE
     | dropVal _ _ | freeShallow _ => rfl
     | letVal v vty rhs body =>
       simp only [evalExpr]
-      have hRhs : evalExpr b' prog env1 rhs = evalExpr b' prog env2 rhs :=
+      have hRhs : evalExpr b' prog ids env1 rhs = evalExpr b' prog ids env2 rhs :=
         ih (fun k hk => hEnv k (by simp [exprUsesAny, hk]))
       rw [hRhs]
-      cases evalExpr b' prog env2 rhs with
-      | ok vr =>
+      cases evalExpr b' prog ids env2 rhs with
+      | ok next vr =>
         apply ih
         intro k hk
         unfold lookupVal
@@ -7903,7 +7912,7 @@ theorem evalExpr_env_congr_used (b : Nat) (prog : CoreProgram) {env1 env2 : ValE
 
 theorem evalExpr_cons_unused (b : Nat) (prog : CoreProgram) (u : String) (v : Val)
     (env : ValEnv) (e : CoreExpr) (hUnused : exprUsesAny [u] e = false) :
-    evalExpr b prog ((u, v) :: env) e = evalExpr b prog env e := by
+    evalExpr b prog ids ((u, v) :: env) e = evalExpr b prog ids env e := by
   apply evalExpr_env_congr_used
   intro k hk
   have hne : u ≠ k := by
@@ -8010,38 +8019,38 @@ private theorem ne_append_r (s : String) : s ≠ s!"{s}_r" := by
   simp at hLen
 
 private theorem evalExpr_wrapLeaf_preserves (prog2 : CoreProgram) (drpName d : String) (dty : Ty)
-    (b : Nat) (env : ValEnv) (e : CoreExpr) (res : EvalResult)
-    (hNe : res ≠ .outOfSteps) (hEval : evalExpr b prog2 env e = res) :
-    evalExpr (b + 3) prog2 env
+    (b : Nat) (env : ValEnv) (e : CoreExpr) (res : StepResult)
+    (hNe : res ≠ .outOfSteps) (hEval : evalExpr b prog2 ids env e = res) :
+    evalExpr (b + 3) prog2 ids env
       (.letVal s!"{drpName}_r" e.ty e
         (.letVal drpName .unit (.dropVal (.var d dty) dty)
           (.atom (.var s!"{drpName}_r" e.ty)))) = res := by
-  change evalExpr ((b + 2) + 1) prog2 env _ = res
+  change evalExpr ((b + 2) + 1) prog2 ids env _ = res
   rw [evalExpr]
-  have hMono : evalExpr (b + 2) prog2 env e = res :=
+  have hMono : evalExpr (b + 2) prog2 ids env e = res :=
     evalExpr_budget_monotone (by omega) hNe hEval
   rw [hMono]
   cases res with
   | trap _ | internalError _ => rfl
   | outOfSteps => exact absurd rfl hNe
-  | ok v =>
-    change evalExpr ((b + 1) + 1) prog2 _ _ = .ok v
+  | ok next v =>
+    change evalExpr ((b + 1) + 1) prog2 next _ _ = .ok next v
     rw [evalExpr]
-    have hDrop : evalExpr (b + 1) prog2 ((s!"{drpName}_r", v) :: env) (.dropVal (.var d dty) dty) = .ok .unit := rfl
+    have hDrop : evalExpr (b + 1) prog2 next ((s!"{drpName}_r", v) :: env) (.dropVal (.var d dty) dty) = .ok next .unit := rfl
     rw [hDrop]
     simp only [evalExpr, evalAtom, lookupVal]
     have hNeR : (drpName == s!"{drpName}_r") = false := beq_false_of_ne (ne_append_r drpName)
-    simp [hNeR]
+    simp [EvalResult.withIds, hNeR]
 
 private theorem evalExpr_prependDrop_preserves (prog2 : CoreProgram) (drpName d : String) (dty : Ty)
-    (b : Nat) (env : ValEnv) (e : CoreExpr) (res : EvalResult)
+    (b : Nat) (env : ValEnv) (e : CoreExpr) (res : StepResult)
     (hUnused : exprUsesAny [drpName] e = false) (hNe : res ≠ .outOfSteps)
-    (hEval : evalExpr b prog2 env e = res) :
-    evalExpr (b + 2) prog2 env
+    (hEval : evalExpr b prog2 ids env e = res) :
+    evalExpr (b + 2) prog2 ids env
       (.letVal drpName .unit (.dropVal (.var d dty) dty) e) = res := by
-  change evalExpr ((b + 1) + 1) prog2 env _ = res
+  change evalExpr ((b + 1) + 1) prog2 ids env _ = res
   rw [evalExpr]
-  have hDrop : evalExpr (b + 1) prog2 env (.dropVal (.var d dty) dty) = .ok .unit := rfl
+  have hDrop : evalExpr (b + 1) prog2 ids env (.dropVal (.var d dty) dty) = .ok ids .unit := rfl
   rw [hDrop]; dsimp only
   rw [evalExpr_cons_unused (b + 1) prog2 drpName .unit env e hUnused]
   exact evalExpr_budget_monotone (by omega) hNe hEval
@@ -8089,16 +8098,16 @@ private theorem findIntBranch_pushDropBranches {prog : CoreProgram} {drpName d :
 
 /-- **Operational Preservation of `pushSingleDrop`:**
     Pushing a single drop `(drpName, d, dty)` down into `e` (where `drpName` is not free in `e`)
-    preserves exact operational semantics (`EvalResult`) on every terminating or trapping run. -/
+    preserves exact operational semantics (`StepResult`) on every terminating or trapping run. -/
 theorem evalExpr_pushSingleDrop_preserves (prog prog2 : CoreProgram) (drpName d : String) (dty : Ty)
     (b : Nat) :
-    ∀ (tainted : List String) (env : ValEnv) (e e' : CoreExpr) (res : EvalResult),
+    ∀ (tainted : List String) (env : ValEnv) (e e' : CoreExpr) (res : StepResult),
       pushSingleDrop prog drpName d dty tainted e = some e' →
       exprUsesAny [drpName] e = false →
       res ≠ .outOfSteps →
-      evalExpr b prog2 env e = res →
-      ∃ b', evalExpr b' prog2 env e' = res := by
-  induction b with
+      evalExpr b prog2 ids env e = res →
+      ∃ b', evalExpr b' prog2 ids env e' = res := by
+  induction b generalizing ids with
   | zero =>
     intro _ _ _ _ _ _ _ hNe hEval
     simp [evalExpr] at hEval
@@ -8115,12 +8124,12 @@ theorem evalExpr_pushSingleDrop_preserves (prog prog2 : CoreProgram) (drpName d 
       have stepLetBody : ∀ (v : String) (vty : Ty) (rhs body : CoreExpr) (t' : List String) (body' : CoreExpr),
           v ≠ drpName →
           exprUsesAny [drpName] (.letVal v vty rhs body) = false →
-          evalExpr (b' + 1) prog2 env (.letVal v vty rhs body) = res →
+          evalExpr (b' + 1) prog2 ids env (.letVal v vty rhs body) = res →
           pushSingleDrop prog drpName d dty t' body = some body' →
-          ∃ bOut, evalExpr bOut prog2 env (.letVal v vty rhs body') = res := by
+          ∃ bOut, evalExpr bOut prog2 ids env (.letVal v vty rhs body') = res := by
         intro v vty rhs body t' body' hVNe hU hEv hRec
         simp only [evalExpr] at hEv
-        cases hR : evalExpr b' prog2 env rhs with
+        cases hR : evalExpr b' prog2 ids env rhs with
         | outOfSteps => simp [hR] at hEv; exact absurd hEv.symm hNe
         | trap m =>
           simp only [hR] at hEv; subst hEv
@@ -8128,19 +8137,19 @@ theorem evalExpr_pushSingleDrop_preserves (prog prog2 : CoreProgram) (drpName d 
         | internalError m =>
           simp only [hR] at hEv; subst hEv
           exact ⟨b' + 1, by simp [evalExpr, hR]⟩
-        | ok vr =>
+        | ok next vr =>
           simp only [hR] at hEv
           have hBodyUnused : exprUsesAny [drpName] body = false := by
             simp only [exprUsesAny, Bool.or_eq_false_iff] at hU
             have hNeB : (drpName != v) = true := by
               simp only [bne_iff_ne]; exact hVNe.symm
             simpa [List.filter_cons, hNeB] using hU.2
-          rcases ih t' ((v, vr) :: env) body body' res hRec hBodyUnused hNe hEv with ⟨bB, hB⟩
+          rcases ih (ids := next) t' ((v, vr) :: env) body body' res hRec hBodyUnused hNe hEv with ⟨bB, hB⟩
           refine ⟨max b' bB + 1, ?_⟩
           simp only [evalExpr]
-          have hRM : evalExpr (max b' bB) prog2 env rhs = .ok vr :=
+          have hRM : evalExpr (max b' bB) prog2 ids env rhs = .ok next vr :=
             evalExpr_budget_monotone (Nat.le_max_left b' bB) (by simp) hR
-          have hBM : evalExpr (max b' bB) prog2 ((v, vr) :: env) body' = res :=
+          have hBM : evalExpr (max b' bB) prog2 next ((v, vr) :: env) body' = res :=
             evalExpr_budget_monotone (Nat.le_max_right b' bB) hNe hB
           rw [hRM]; exact hBM
       cases e with
@@ -8290,9 +8299,9 @@ theorem evalExpr_pushSingleDrop_preserves (prog prog2 : CoreProgram) (drpName d 
 
 theorem evalExpr_hoistDropList_preserves (prog prog2 : CoreProgram)
     (aEnv : AliasEnv) (noHoist : List String) (drops : List (String × String × Ty))
-    (rhs : CoreExpr) (b : Nat) (env : ValEnv) (res : EvalResult)
-    (hNe : res ≠ .outOfSteps) (hEval : evalExpr b prog2 env rhs = res) :
-    ∃ b', evalExpr b' prog2 env (hoistDropList prog aEnv noHoist rhs drops).1 = res := by
+    (rhs : CoreExpr) (b : Nat) (env : ValEnv) (res : StepResult)
+    (hNe : res ≠ .outOfSteps) (hEval : evalExpr b prog2 ids env rhs = res) :
+    ∃ b', evalExpr b' prog2 ids env (hoistDropList prog aEnv noHoist rhs drops).1 = res := by
   induction drops generalizing noHoist rhs b with
   | nil => exact ⟨b, hEval⟩
   | cons tr rest ih =>
@@ -8376,8 +8385,8 @@ private theorem evalExpr_extractDropTail_eq (prog2 : CoreProgram) (retName : Str
     ∀ b env v res,
       lookupVal retName env = some v →
       res ≠ .outOfSteps →
-      evalExpr b prog2 env body = res →
-      res = .ok v := by
+      evalExpr b prog2 ids env body = res →
+      res = .ok ids v := by
   cases body with
   | atom a =>
     cases a with
@@ -8416,7 +8425,7 @@ private theorem evalExpr_extractDropTail_eq (prog2 : CoreProgram) (retName : Str
                 cases b' with
                 | zero => simp [evalExpr] at hEval; exact absurd hEval.symm hNe
                 | succ b'' =>
-                  have hStep : evalExpr (b'' + 1) prog2 ((drpName, .unit) :: env) rest = res := by
+                  have hStep : evalExpr (b'' + 1) prog2 ids ((drpName, .unit) :: env) rest = res := by
                     simpa [evalExpr] using hEval
                   have hLk2 : lookupVal retName ((drpName, .unit) :: env) = some v := by
                     simp [lookupVal, beq_false_of_ne hCond.1.1.2, hLk]
@@ -8432,20 +8441,20 @@ termination_by sizeOf body
 private theorem evalExpr_rebuildDropTail (prog2 : CoreProgram) (retName : String) (retTy : Ty)
     (drops : List (String × String × Ty)) (hNeNames : ∀ tr ∈ drops, tr.1 ≠ retName) :
     ∀ env v, lookupVal retName env = some v →
-      evalExpr (drops.length + 2) prog2 env (rebuildDropTail retName retTy drops) = .ok v := by
+      evalExpr (drops.length + 2) prog2 ids env (rebuildDropTail retName retTy drops) = .ok ids v := by
   induction drops with
   | nil =>
     intro env v hLk
-    simp [rebuildDropTail, evalExpr, evalAtom, hLk]
+    simp [EvalResult.withIds, rebuildDropTail, evalExpr, evalAtom, hLk]
   | cons tr rest ih =>
     rcases tr with ⟨drpName, d, dty⟩
     intro env v hLk
     have hNeHead : drpName ≠ retName := hNeNames (drpName, d, dty) (List.Mem.head _)
     have hNeRest : ∀ x ∈ rest, x.1 ≠ retName := fun x hx => hNeNames x (List.Mem.tail _ hx)
     simp only [List.length_cons, rebuildDropTail]
-    change evalExpr ((rest.length + 2) + 1) prog2 env _ = .ok v
+    change evalExpr ((rest.length + 2) + 1) prog2 ids env _ = .ok ids v
     rw [evalExpr]
-    have hDrop : evalExpr (rest.length + 2) prog2 env (.dropVal (.var d dty) dty) = .ok .unit := rfl
+    have hDrop : evalExpr (rest.length + 2) prog2 ids env (.dropVal (.var d dty) dty) = .ok ids .unit := rfl
     rw [hDrop]
     have hLk2 : lookupVal retName ((drpName, .unit) :: env) = some v := by
       simp [lookupVal, beq_false_of_ne hNeHead, hLk]
@@ -8499,12 +8508,12 @@ private theorem findIntBranch_hoistEarlyDropsBranchesWith (prog : CoreProgram)
     with arbitrary top-down `(aEnv, noHoist)`) and untouched compiler-generated bodies (`transform = false`). -/
 private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (budget : Nat) :
     ∀ (transform : Bool) (aEnv : AliasEnv) (noHoist : List String)
-      (e : CoreExpr) (env : ValEnv) (res : EvalResult),
+      (e : CoreExpr) (env : ValEnv) (res : StepResult),
       res ≠ .outOfSteps →
-      evalExpr budget prog env e = res →
-      ∃ b', evalExpr b' (hoistEarlyDropsProgram prog) env
+      evalExpr budget prog ids env e = res →
+      ∃ b', evalExpr b' (hoistEarlyDropsProgram prog) ids env
         (if transform then hoistEarlyDropsExprWith prog aEnv noHoist e else e) = res := by
-  induction budget with
+  induction budget generalizing ids with
   | zero =>
     intro _ _ _ _ _ _ hNe hEval
     simp [evalExpr] at hEval
@@ -8615,10 +8624,10 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
         exact ⟨1, by simp only [evalExpr, hat]; exact hEval⟩
       | ok argVals =>
         simp only [hat] at hEval
-        have hCloSim : ∀ cloVal cArgs res', res' ≠ .outOfSteps ->
-            evalCloStep prog (evalExpr b' prog) cloVal cArgs = res' ->
-            ∃ bOut, evalCloStep (hoistEarlyDropsProgram prog) (evalExpr bOut (hoistEarlyDropsProgram prog)) cloVal cArgs = res' := by
-          intro cloVal cArgs res' hNe' hStep
+        have hCloSim : ∀ s cloVal cArgs res', res' ≠ .outOfSteps ->
+            evalCloStep prog (evalExpr b' prog) s cloVal cArgs = res' ->
+            ∃ bOut, evalCloStep (hoistEarlyDropsProgram prog) (evalExpr bOut (hoistEarlyDropsProgram prog)) s cloVal cArgs = res' := by
+          intro s cloVal cArgs res' hNe' hStep
           unfold evalCloStep at hStep ⊢
           cases cloVal with
           | closure cloName capVals =>
@@ -8636,7 +8645,7 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
                 exact ⟨0, by simp only [lookupClo_hoistEarlyDropsProgram, hclo, Option.map_some, hP, hC, hAr, ↓reduceIte]; exact hStep⟩
               · simp only [hAr, Bool.false_eq_true, ↓reduceIte] at hStep
                 let callEnv := (clo.params.map Prod.fst).zip cArgs ++ (clo.captures.map Prod.fst).zip capVals
-                rcases ih true [] [] clo.body callEnv res' hNe' hStep with ⟨bBody, hBody⟩
+                rcases ih (ids := s) true [] [] clo.body callEnv res' hNe' hStep with ⟨bBody, hBody⟩
                 exact ⟨bBody, by
                   simp only [lookupClo_hoistEarlyDropsProgram, hclo, Option.map_some, hP, hC, hAr, Bool.false_eq_true, ↓reduceIte]
                   simpa [hoistEarlyDropsClo, hoistEarlyDropsExpr] using hBody⟩
@@ -8702,7 +8711,7 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
       cases transform with
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte]
-        cases hR : evalExpr b' prog env rhs with
+        cases hR : evalExpr b' prog ids env rhs with
         | outOfSteps => simp [hR] at hEval; exact absurd hEval.symm hNe
         | trap m =>
           simp only [hR] at hEval; subst hEval
@@ -8714,10 +8723,10 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
           rcases ih false aEnv noHoist rhs env (.internalError m) (by simp) hR with ⟨bR', hR'⟩
           simp only [Bool.false_eq_true, ↓reduceIte] at hR'
           exact ⟨bR' + 1, by simp [evalExpr, hR']⟩
-        | ok vr =>
+        | ok next vr =>
           simp only [hR] at hEval
-          rcases ih false aEnv noHoist rhs env (.ok vr) (by simp) hR with ⟨bR', hR'⟩
-          rcases ih false aEnv noHoist body ((name, vr) :: env) res hNe hEval with ⟨bB', hB'⟩
+          rcases ih false aEnv noHoist rhs env (.ok next vr) (by simp) hR with ⟨bR', hR'⟩
+          rcases ih (ids := next) false aEnv noHoist body ((name, vr) :: env) res hNe hEval with ⟨bB', hB'⟩
           simp only [Bool.false_eq_true, ↓reduceIte] at hR' hB'
           refine ⟨max bR' bB' + 1, ?_⟩
           simp only [evalExpr]
@@ -8728,7 +8737,7 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
         let rhs' := hoistEarlyDropsExprWith prog aEnv noHoist rhs
         let noHoistBody := if exprHasBorrowSink prog rhs' then exprOrigins aEnv rhs' ++ noHoist else noHoist
         let envBody := if tyMayCarryBorrow prog ty then (name, exprOrigins aEnv rhs') :: aEnv.filter (fun p => p.1 != name) else aEnv
-        cases hR : evalExpr b' prog env rhs with
+        cases hR : evalExpr b' prog ids env rhs with
         | outOfSteps => simp [hR] at hEval; exact absurd hEval.symm hNe
         | trap m =>
           simp only [hR] at hEval; subst hEval
@@ -8762,10 +8771,10 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
               split
               · exact ⟨bH, hH⟩
               · exact ⟨bH + 1, by simp [evalExpr, hH]⟩
-        | ok vr =>
+        | ok next vr =>
           simp only [hR] at hEval
-          rcases ih true aEnv noHoist rhs env (.ok vr) (by simp) hR with ⟨bR', hR'⟩
-          rcases ih true envBody noHoistBody body ((name, vr) :: env) res hNe hEval with ⟨bB', hB'⟩
+          rcases ih true aEnv noHoist rhs env (.ok next vr) (by simp) hR with ⟨bR', hR'⟩
+          rcases ih (ids := next) true envBody noHoistBody body ((name, vr) :: env) res hNe hEval with ⟨bB', hB'⟩
           simp only [↓reduceIte] at hR' hB'
           simp only [hoistEarlyDropsExprWith]
           cases hExt : extractDropTail name ty (hoistEarlyDropsExprWith prog envBody noHoistBody body) with
@@ -8775,7 +8784,7 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
             rw [evalExpr_budget_monotone (Nat.le_max_left bR' bB') (by simp) hR']
             exact evalExpr_budget_monotone (Nat.le_max_right bR' bB') hNe hB'
           | some drops =>
-            have hResEq : res = .ok vr :=
+            have hResEq : res = .ok next vr :=
               evalExpr_extractDropTail_eq (hoistEarlyDropsProgram prog) name ty
                 (hoistEarlyDropsExprWith prog envBody noHoistBody body) drops hExt bB' ((name, vr) :: env) vr res
                 (by simp [lookupVal]) hNe hB'
@@ -8787,14 +8796,14 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
               rw [evalExpr_budget_monotone (Nat.le_max_left bR' bB') (by simp) hR']
               exact evalExpr_budget_monotone (Nat.le_max_right bR' bB') (by simp) hB'
             · rcases evalExpr_hoistDropList_preserves prog (hoistEarlyDropsProgram prog) aEnv noHoist drops
-                rhs' bR' env (.ok vr) (by simp) hR' with ⟨bH, hH⟩
+                rhs' bR' env (.ok next vr) (by simp) hR' with ⟨bH, hH⟩
               split
               · exact ⟨bH, hH⟩
               · have hNeAll := extractDropTail_drpNames_ne name ty _ drops hExt
                 have hNeRem : ∀ tr ∈ (hoistDropList prog aEnv noHoist rhs' drops).2, tr.1 ≠ name :=
                   fun tr htr => hNeAll tr (hoistDropList_rem_sub prog aEnv noHoist _ drops tr htr)
                 let remDrops := (hoistDropList prog aEnv noHoist rhs' drops).2
-                have hTail := evalExpr_rebuildDropTail (hoistEarlyDropsProgram prog) name ty remDrops hNeRem
+                have hTail := evalExpr_rebuildDropTail (ids := next) (hoistEarlyDropsProgram prog) name ty remDrops hNeRem
                   ((name, vr) :: env) vr (by simp [lookupVal])
                 refine ⟨max bH (remDrops.length + 2) + 1, ?_⟩
                 simp only [evalExpr]
@@ -8803,11 +8812,11 @@ private theorem hoistEarlyDropsProgram_preserves_eval_aux (prog : CoreProgram) (
 
 /-- **Unconditional CompCert-Style Operational Semantic Preservation for `hoistEarlyDropsProgram`:**
     For ANY `CoreProgram`, evaluating `hoistEarlyDropsExpr prog e` inside `hoistEarlyDropsProgram prog`
-    produces the exact same `EvalResult` as evaluating `e` inside `prog`. -/
+    produces the exact same `StepResult` as evaluating `e` inside `prog`. -/
 theorem hoistEarlyDropsProgram_preserves_eval (prog : CoreProgram) (budget : Nat)
-    (e : CoreExpr) (env : ValEnv) (res : EvalResult)
-    (hNe : res ≠ .outOfSteps) (hEval : evalExpr budget prog env e = res) :
-    ∃ b', evalExpr b' (hoistEarlyDropsProgram prog) env (hoistEarlyDropsExpr prog e) = res :=
+    (e : CoreExpr) (env : ValEnv) (res : StepResult)
+    (hNe : res ≠ .outOfSteps) (hEval : evalExpr budget prog ids env e = res) :
+    ∃ b', evalExpr b' (hoistEarlyDropsProgram prog) ids env (hoistEarlyDropsExpr prog e) = res :=
   hoistEarlyDropsProgram_preserves_eval_aux prog budget true [] [] e env res hNe hEval
 
 /-- **Unconditional End-to-End `evalMain` Preservation for `hoistEarlyDropsProgram`:** -/
@@ -8831,13 +8840,16 @@ theorem hoistEarlyDropsProgram_preserves_evalMain (prog : CoreProgram)
     · simp only [hEmpty] at hMain ⊢
       exact ⟨budget, hMain⟩
     · simp only [hEmpty] at hMain ⊢
+      generalize he : evalExpr budget prog {} [] mainFn.body = step at hMain
+      have hDone : step ≠ .outOfSteps := by
+        intro h; subst h; exact hNe hMain.symm
       cases hGen : mainFn.isCompilerGenerated with
       | true =>
-        rcases hoistEarlyDropsProgram_preserves_eval_aux prog budget false [] [] mainFn.body [] res hNe hMain with ⟨b', hb'⟩
-        exact ⟨b', by simpa [hoistEarlyDropsFn, hGen] using hb'⟩
+        rcases hoistEarlyDropsProgram_preserves_eval_aux prog budget false [] [] mainFn.body [] step hDone he with ⟨b', hb'⟩
+        exact ⟨b', by rw [← hMain]; simpa [hoistEarlyDropsFn, hGen] using congrArg StepResult.result hb'⟩
       | false =>
-        rcases hoistEarlyDropsProgram_preserves_eval_aux prog budget true [] [] mainFn.body [] res hNe hMain with ⟨b', hb'⟩
-        exact ⟨b', by simpa [hoistEarlyDropsFn, hoistEarlyDropsExpr, hGen] using hb'⟩
+        rcases hoistEarlyDropsProgram_preserves_eval_aux prog budget true [] [] mainFn.body [] step hDone he with ⟨b', hb'⟩
+        exact ⟨b', by rw [← hMain]; simpa [hoistEarlyDropsFn, hoistEarlyDropsExpr, hGen] using congrArg StepResult.result hb'⟩
 
 /-- **End-to-End Composed Drop Pipeline Theorem (`compileModulesToCore` Stage 5):**
     Directly connects `insertProgramDropsChecked rawProg = .ok p` followed by

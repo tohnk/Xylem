@@ -204,6 +204,45 @@ inductive EvalResult where
   | internalError (msg : String)
   deriving Repr, BEq
 
+/-- Per-run supplies, shared by ordinary calls and primitive callbacks. Arena and
+    GcArena use the same native counter; clones and secondary maps keep their IDs. -/
+structure ContainerIds where
+  arena : Nat := 1
+  slot : Nat := 1
+  compact : Nat := 1
+  deriving Repr, BEq
+
+/-- Reserve the current ID before constructing a container. Never wrap a packed ID. -/
+def ContainerIds.advance (ids : ContainerIds) : CoreUnOp -> Option ContainerIds
+  | .arenaNew | .gcArenaNew =>
+    if ids.arena > u32Max then none else some { ids with arena := ids.arena + 1 }
+  | .slotMapNew =>
+    if ids.slot >= u64Max then none else some { ids with slot := ids.slot + 1 }
+  | .compactSlotMapNew =>
+    if ids.compact > 0xFFFF then none else some { ids with compact := ids.compact + 1 }
+  | _ => some ids
+
+/-- Successful evaluation passes its remaining ID supply to the continuation.
+    Terminal errors have no continuation. Stateless operations still use `EvalResult`. -/
+inductive StepResult where
+  | ok (ids : ContainerIds) (val : Val)
+  | trap (reason : TrapReason)
+  | outOfSteps
+  | internalError (msg : String)
+  deriving Repr, BEq
+
+def EvalResult.withIds (ids : ContainerIds) : EvalResult -> StepResult
+  | .ok v => .ok ids v
+  | .trap r => .trap r
+  | .outOfSteps => .outOfSteps
+  | .internalError m => .internalError m
+
+def StepResult.result : StepResult -> EvalResult
+  | .ok _ v => .ok v
+  | .trap r => .trap r
+  | .outOfSteps => .outOfSteps
+  | .internalError m => .internalError m
+
 abbrev ValEnv := List (String × Val)
 
 def lookupVal (name : String) : ValEnv -> Option Val
@@ -434,7 +473,7 @@ def decodeUtf8Lossy (bytes : List Nat) : String :=
           go fuel' r1 (fffd :: acc)
   go (bytes.length + 1) bytes []
 
-def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
+def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) (ids : ContainerIds := {}) : EvalResult :=
   match op with
   | .neg =>
     match v with
@@ -865,10 +904,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .box inner => .ok inner
     | _ => .internalError "type error in Core IR boxUnbox/boxGet"
-  | .arenaNew =>
-    match v with
-    | .int siteUid => .ok (.arena siteUid [])
-    | _ => .ok (.arena 1 [])
+  | .arenaNew => .ok (.arena ids.arena [])
   | .arenaLen =>
     match v with
     | .arena _ es => liftIntResult (checkedI64 (Int.ofNat es.length))
@@ -877,18 +913,12 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .arenaId _ idx => liftIntResult (checkedI64 idx)
     | _ => .internalError "type error in Core IR arenaIdIndex"
-  | .slotMapNew =>
-    match v with
-    | .int siteUid => .ok (.slotMap siteUid [] [] 0)
-    | _ => .ok (.slotMap 1 [] [] 0)
+  | .slotMapNew => .ok (.slotMap ids.slot [] [] 0)
   | .slotMapLen =>
     match v with
     | .slotMap _ _ _ liveLen => liftIntResult (checkedI64 (Int.ofNat liveLen))
     | _ => .internalError "type error in Core IR slotMapLen"
-  | .compactSlotMapNew =>
-    match v with
-    | .int siteUid => .ok (.compactSlotMap siteUid [] [] 0)
-    | _ => .ok (.compactSlotMap 1 [] [] 0)
+  | .compactSlotMapNew => .ok (.compactSlotMap ids.compact [] [] 0)
   | .compactSlotMapLen =>
     match v with
     | .compactSlotMap _ _ _ liveLen => liftIntResult (checkedI64 (Int.ofNat liveLen))
@@ -910,10 +940,7 @@ def evalUnary (op : CoreUnOp) (v : Val) (resTy : Ty) : EvalResult :=
     match v with
     | .compactSlotMap uid _ _ _ => .ok (.secondaryMap uid [] 0)
     | _ => .internalError "type error in Core IR compactSecMapNew"
-  | .gcArenaNew =>
-    match v with
-    | .int siteUid => .ok (.gcArena siteUid [])
-    | _ => .ok (.gcArena 1 [])
+  | .gcArenaNew => .ok (.gcArena ids.arena [])
   | .gcArenaLen =>
     match v with
     | .gcArena _ es => liftIntResult (checkedI64 (Int.ofNat es.length))
@@ -1680,8 +1707,10 @@ def findIntBranch (n : Int) : List (Int × CoreExpr) -> Option CoreExpr
   | [] => none
   | (k, e) :: rest => if k == n then some e else findIntBranch n rest
 
-def evalCloStep (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
-    (cloVal : Val) (cArgs : List Val) : EvalResult :=
+abbrev EvalStep := ContainerIds -> ValEnv -> CoreExpr -> StepResult
+
+def evalCloStep (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
+    (cloVal : Val) (cArgs : List Val) : StepResult :=
   match cloVal with
   | .closure cloFnName capVals =>
     match lookupClo cloFnName prog.closures with
@@ -1692,21 +1721,21 @@ def evalCloStep (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       else
         let capEnv := (clo.captures.map Prod.fst).zip capVals
         let paramEnv := (clo.params.map Prod.fst).zip cArgs
-        step (paramEnv ++ capEnv) clo.body
+        step ids (paramEnv ++ capEnv) clo.body
   | .gcRemapFn oldUid newUid fwd =>
     match cArgs with
     | [.gcId idUid idx] =>
       if idUid != oldUid || idx < 0 then .trap .invalidHandle
       else
         match fwd.find? (fun (o, _) => o == idx.toNat) with
-        | some (_, nIdx) => .ok (.gcId newUid (Int.ofNat nIdx))
+        | some (_, nIdx) => .ok ids (.gcId newUid (Int.ofNat nIdx))
         | none => .trap .invalidHandle
     | _ => .internalError "type error in GcArena remap closure"
   | _ => .internalError "non-closure value in Core IR primCall"
 
 def evalGcAddNode (oldUid : Int) (oldLen : Nat)
     (fwd : List (Nat × Nat)) (order queue : List Nat) (v : Val) :
-    Except EvalResult (List (Nat × Nat) × List Nat × List Nat) :=
+    Except StepResult (List (Nat × Nat) × List Nat × List Nat) :=
   match v with
   | .gcId rUid rIdx =>
     if rUid != oldUid || rIdx < 0 || rIdx >= Int.ofNat oldLen then
@@ -1719,38 +1748,38 @@ def evalGcAddNode (oldUid : Int) (oldLen : Nat)
         .ok (fwd ++ [(idx, newIdx)], order ++ [idx], queue ++ [idx])
   | _ => .error (.internalError "non-GcId in GcArena.compact roots/children")
 
-def evalGcBfs (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+def evalGcBfs (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
     (oldUid : Int) (elems : List Val) (chFn : Val) :
     Nat -> List (Nat × Nat) -> List Nat -> List Nat ->
-    Except EvalResult (List (Nat × Nat) × List Nat)
+    Except StepResult (ContainerIds × List (Nat × Nat) × List Nat)
   | 0, _, _, _ => .error .outOfSteps
-  | _ + 1, fwd, ord, [] => .ok (fwd, ord)
+  | _ + 1, fwd, ord, [] => .ok (ids, fwd, ord)
   | fuel' + 1, fwd, ord, cur :: rest =>
     match elems[cur]? with
     | none => .error (.trap .invalidHandle)
     | some curVal =>
-      match evalCloStep prog step chFn [curVal] with
-      | .ok (.array childVals) =>
+      match evalCloStep prog step ids chFn [curVal] with
+      | .ok next (.array childVals) =>
         match childVals.foldlM (fun (f, o, qAcc) c => evalGcAddNode oldUid elems.length f o qAcc c) (fwd, ord, rest) with
         | .error res => .error res
-        | .ok (fwd1, ord1, q1) => evalGcBfs prog step oldUid elems chFn fuel' fwd1 ord1 q1
-      | .ok _ => .error (.internalError "GcArena.compact childrenFn must return Array (GcId a)")
+        | .ok (fwd1, ord1, q1) => evalGcBfs prog step next oldUid elems chFn fuel' fwd1 ord1 q1
+      | .ok _ _ => .error (.internalError "GcArena.compact childrenFn must return Array (GcId a)")
       | other => .error other
 
-def evalGcBuildNew (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+def evalGcBuildNew (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
     (elems : List Val) (rmFn remapIdClo : Val) :
-    List Nat -> List Val -> Except EvalResult (List Val)
-  | [], acc => .ok acc.reverse
+    List Nat -> List Val -> Except StepResult (ContainerIds × List Val)
+  | [], acc => .ok (ids, acc.reverse)
   | oldIdx :: rest, acc =>
     match elems[oldIdx]? with
     | none => .error (.trap .invalidHandle)
     | some oldVal =>
-      match evalCloStep prog step rmFn [oldVal, remapIdClo] with
-      | .ok nv => evalGcBuildNew prog step elems rmFn remapIdClo rest (nv :: acc)
+      match evalCloStep prog step ids rmFn [oldVal, remapIdClo] with
+      | .ok next nv => evalGcBuildNew prog step next elems rmFn remapIdClo rest (nv :: acc)
       | other => .error other
 
 def evalGcMapRoots (newUid : Int) (fwd : List (Nat × Nat)) :
-    List Val -> Except EvalResult (List Val)
+    List Val -> Except StepResult (List Val)
   | [] => .ok []
   | rv :: rest =>
     match rv with
@@ -1763,21 +1792,21 @@ def evalGcMapRoots (newUid : Int) (fwd : List (Nat × Nat)) :
       | none => .error (.trap .invalidHandle)
     | _ => .error (.internalError "non-GcId root in GcArena.compact")
 
-def evalParMapLoop (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
-    (fVal : Val) : List Val -> List Val -> EvalResult
-  | [], acc => .ok (.array acc.reverse)
+def evalParMapLoop (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
+    (fVal : Val) : List Val -> List Val -> StepResult
+  | [], acc => .ok ids (.array acc.reverse)
   | x :: xs, acc =>
-    match evalCloStep prog step fVal [x] with
-    | .ok y => evalParMapLoop prog step fVal xs (y :: acc)
+    match evalCloStep prog step ids fVal [x] with
+    | .ok next y => evalParMapLoop prog step next fVal xs (y :: acc)
     | other => other
 
-def evalSlotMapDrainLoop (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
-    (fnVal : Val) : List (Int × Option Val) -> Val -> EvalResult
-  | [], acc => .ok acc
-  | (_, none) :: rest, acc => evalSlotMapDrainLoop prog step fnVal rest acc
+def evalSlotMapDrainLoop (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
+    (fnVal : Val) : List (Int × Option Val) -> Val -> StepResult
+  | [], acc => .ok ids acc
+  | (_, none) :: rest, acc => evalSlotMapDrainLoop prog step ids fnVal rest acc
   | (_, some v) :: rest, acc =>
-    match evalCloStep prog step fnVal [acc, v] with
-    | .ok acc' => evalSlotMapDrainLoop prog step fnVal rest acc'
+    match evalCloStep prog step ids fnVal [acc, v] with
+    | .ok next acc' => evalSlotMapDrainLoop prog step next fnVal rest acc'
     | other => other
 
 /-- First live slot of `slots`, with its generation. The head of the list has index `i`. -/
@@ -1786,14 +1815,14 @@ def nextLiveSlot : List (Int × Option Val) -> Nat -> Option (Nat × Int)
   | (gen, some _) :: _, i => some (i, gen)
   | (_, none) :: rest, i => nextLiveSlot rest (i + 1)
 
-def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
-    (op : CorePrimOp) (argVals : List Val) (retTy : Ty) : EvalResult :=
+def evalPrimCall (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
+    (op : CorePrimOp) (argVals : List Val) (retTy : Ty) : StepResult :=
   match op with
   | .vecNew dim =>
     match dim, argVals with
-    | 2, [.float32 x, .float32 y] => checkFiniteVec2 x y
-    | 3, [.float32 x, .float32 y, .float32 z] => checkFiniteVec3 x y z
-    | 4, [.float32 x, .float32 y, .float32 z, .float32 w] => checkFiniteVec4 x y z w
+    | 2, [.float32 x, .float32 y] => (checkFiniteVec2 x y).withIds ids
+    | 3, [.float32 x, .float32 y, .float32 z] => (checkFiniteVec3 x y z).withIds ids
+    | 4, [.float32 x, .float32 y, .float32 z, .float32 w] => (checkFiniteVec4 x y z w).withIds ids
     | _, _ => .internalError "type/arity mismatch in Core IR vecNew"
   | .arenaTryGet =>
     match argVals with
@@ -1801,11 +1830,11 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .adt maybeName =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat es.length then
-          .ok (.ctor maybeName 0 [])
+          .ok ids (.ctor maybeName 0 [])
         else
           match es[idx.toNat]? with
-          | some v => .ok (.ctor maybeName 1 [v])
-          | none => .ok (.ctor maybeName 0 [])
+          | some v => .ok ids (.ctor maybeName 1 [v])
+          | none => .ok ids (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for Arena.tryGet"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .arenaNext =>
@@ -1819,8 +1848,8 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           | [.arenaId idUid idx] => if idUid != uid then none else some (idx.toNat + 1)
           | _ => some 0
         match start?.filter (· < es.length) with
-        | some idx => .ok (.ctor maybeName 1 [.arenaId uid (Int.ofNat idx)])
-        | none => .ok (.ctor maybeName 0 [])
+        | some idx => .ok ids (.ctor maybeName 1 [.arenaId uid (Int.ofNat idx)])
+        | none => .ok ids (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for Arena.next"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .slotMapGet =>
@@ -1829,13 +1858,13 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .adt maybeName =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-          .ok (.ctor maybeName 0 [])
+          .ok ids (.ctor maybeName 0 [])
         else
           match slots[idx.toNat]? with
           | some (slotGen, some v) =>
-            if slotGen == gen then .ok (.ctor maybeName 1 [v])
-            else .ok (.ctor maybeName 0 [])
-          | _ => .ok (.ctor maybeName 0 [])
+            if slotGen == gen then .ok ids (.ctor maybeName 1 [v])
+            else .ok ids (.ctor maybeName 0 [])
+          | _ => .ok ids (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for SlotMap.get"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .slotMapNext =>
@@ -1849,44 +1878,44 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           | [.slotId idUid idx _] => if idUid != uid then none else some (idx.toNat + 1)
           | _ => some 0
         match start?.bind (fun start => nextLiveSlot (slots.drop start) start) with
-        | some (idx, gen) => .ok (.ctor maybeName 1 [.slotId uid (Int.ofNat idx) gen])
-        | none => .ok (.ctor maybeName 0 [])
+        | some (idx, gen) => .ok ids (.ctor maybeName 1 [.slotId uid (Int.ofNat idx) gen])
+        | none => .ok ids (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for SlotMap.next"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .slotMapSet =>
     match argVals with
     | [.slotMap uid slots freeList liveLen, .slotId idUid idx gen, newVal] =>
       if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-        .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+        .ok ids (.tuple [.slotMap uid slots freeList liveLen, .bool false])
       else
         match slots[idx.toNat]? with
         | some (slotGen, some _) =>
           if slotGen == gen then
             let slots' := slots.set idx.toNat (slotGen, some newVal)
-            .ok (.tuple [.slotMap uid slots' freeList liveLen, .bool true])
+            .ok ids (.tuple [.slotMap uid slots' freeList liveLen, .bool true])
           else
-            .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+            .ok ids (.tuple [.slotMap uid slots freeList liveLen, .bool false])
         | _ =>
-          .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+          .ok ids (.tuple [.slotMap uid slots freeList liveLen, .bool false])
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .slotMapUpdate =>
     match argVals with
     | [.slotMap uid slots freeList liveLen, .slotId idUid idx gen, fnVal] =>
       if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-        .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+        .ok ids (.tuple [.slotMap uid slots freeList liveLen, .bool false])
       else
         match slots[idx.toNat]? with
         | some (slotGen, some oldVal) =>
           if slotGen == gen then
-            match evalCloStep prog step fnVal [oldVal] with
-            | .ok newVal =>
+            match evalCloStep prog step ids fnVal [oldVal] with
+            | .ok next newVal =>
               let slots' := slots.set idx.toNat (slotGen, some newVal)
-              .ok (.tuple [.slotMap uid slots' freeList liveLen, .bool true])
+              .ok next (.tuple [.slotMap uid slots' freeList liveLen, .bool true])
             | other => other
           else
-            .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+            .ok ids (.tuple [.slotMap uid slots freeList liveLen, .bool false])
         | _ =>
-          .ok (.tuple [.slotMap uid slots freeList liveLen, .bool false])
+          .ok ids (.tuple [.slotMap uid slots freeList liveLen, .bool false])
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .slotMapRemove =>
     match argVals with
@@ -1894,7 +1923,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .tuple [_, .adt maybeName] =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-          .ok (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+          .ok ids (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
         else
           match slots[idx.toNat]? with
           | some (slotGen, some v) =>
@@ -1902,22 +1931,22 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
               -- Stage 5: deterministic slot retirement on 32-bit generation exhaustion + FIFO freelist!
               if slotGen >= Int.ofNat u32Max then
                 let slots' := slots.set idx.toNat (slotGen, none)
-                .ok (.tuple [.slotMap uid slots' freeList (liveLen - 1), .ctor maybeName 1 [v]])
+                .ok ids (.tuple [.slotMap uid slots' freeList (liveLen - 1), .ctor maybeName 1 [v]])
               else
                 let nextGen := slotGen + 1
                 let slots' := slots.set idx.toNat (nextGen, none)
                 let free' := freeList ++ [idx.toNat]
-                .ok (.tuple [.slotMap uid slots' free' (liveLen - 1), .ctor maybeName 1 [v]])
+                .ok ids (.tuple [.slotMap uid slots' free' (liveLen - 1), .ctor maybeName 1 [v]])
             else
-              .ok (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+              .ok ids (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
           | _ =>
-            .ok (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+            .ok ids (.tuple [.slotMap uid slots freeList liveLen, .ctor maybeName 0 []])
       | _ => .internalError "unexpected return type for SlotMap.remove"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .slotMapDrain =>
     match argVals with
     | [.slotMap _ slots _ _, initVal, fnVal] =>
-      evalSlotMapDrainLoop prog step fnVal slots initVal
+      evalSlotMapDrainLoop prog step ids fnVal slots initVal
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSlotMapGet =>
     match argVals with
@@ -1925,13 +1954,13 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .adt maybeName =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-          .ok (.ctor maybeName 0 [])
+          .ok ids (.ctor maybeName 0 [])
         else
           match slots[idx.toNat]? with
           | some (slotGen, some v) =>
-            if slotGen == gen then .ok (.ctor maybeName 1 [v])
-            else .ok (.ctor maybeName 0 [])
-          | _ => .ok (.ctor maybeName 0 [])
+            if slotGen == gen then .ok ids (.ctor maybeName 1 [v])
+            else .ok ids (.ctor maybeName 0 [])
+          | _ => .ok ids (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for CompactSlotMap.get"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSlotMapNext =>
@@ -1945,44 +1974,44 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           | [.compactSlotId idUid idx _] => if idUid != uid then none else some (idx.toNat + 1)
           | _ => some 0
         match start?.bind (fun start => nextLiveSlot (slots.drop start) start) with
-        | some (idx, gen) => .ok (.ctor maybeName 1 [.compactSlotId uid (Int.ofNat idx) gen])
-        | none => .ok (.ctor maybeName 0 [])
+        | some (idx, gen) => .ok ids (.ctor maybeName 1 [.compactSlotId uid (Int.ofNat idx) gen])
+        | none => .ok ids (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for CompactSlotMap.next"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSlotMapSet =>
     match argVals with
     | [.compactSlotMap uid slots freeList liveLen, .compactSlotId idUid idx gen, newVal] =>
       if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-        .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+        .ok ids (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
       else
         match slots[idx.toNat]? with
         | some (slotGen, some _) =>
           if slotGen == gen then
             let slots' := slots.set idx.toNat (slotGen, some newVal)
-            .ok (.tuple [.compactSlotMap uid slots' freeList liveLen, .bool true])
+            .ok ids (.tuple [.compactSlotMap uid slots' freeList liveLen, .bool true])
           else
-            .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+            .ok ids (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
         | _ =>
-          .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+          .ok ids (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSlotMapUpdate =>
     match argVals with
     | [.compactSlotMap uid slots freeList liveLen, .compactSlotId idUid idx gen, fnVal] =>
       if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-        .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+        .ok ids (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
       else
         match slots[idx.toNat]? with
         | some (slotGen, some oldVal) =>
           if slotGen == gen then
-            match evalCloStep prog step fnVal [oldVal] with
-            | .ok newVal =>
+            match evalCloStep prog step ids fnVal [oldVal] with
+            | .ok next newVal =>
               let slots' := slots.set idx.toNat (slotGen, some newVal)
-              .ok (.tuple [.compactSlotMap uid slots' freeList liveLen, .bool true])
+              .ok next (.tuple [.compactSlotMap uid slots' freeList liveLen, .bool true])
             | other => other
           else
-            .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+            .ok ids (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
         | _ =>
-          .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
+          .ok ids (.tuple [.compactSlotMap uid slots freeList liveLen, .bool false])
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSlotMapRemove =>
     match argVals with
@@ -1990,7 +2019,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .tuple [_, .adt maybeName] =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-          .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+          .ok ids (.tuple [.compactSlotMap uid slots freeList liveLen, .ctor maybeName 0 []])
         else
           match slots[idx.toNat]? with
           | some (slotGen, some v) =>
@@ -1998,22 +2027,22 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
               -- Stage 5: deterministic slot retirement on 24-bit generation exhaustion (0xFFFFFF) + FIFO freelist!
               if slotGen >= 16777215 then
                 let slots' := slots.set idx.toNat (slotGen, none)
-                .ok (.tuple [.compactSlotMap uid slots' freeList (liveLen - 1), .ctor maybeName 1 [v]])
+                .ok ids (.tuple [.compactSlotMap uid slots' freeList (liveLen - 1), .ctor maybeName 1 [v]])
               else
                 let nextGen := slotGen + 1
                 let slots' := slots.set idx.toNat (nextGen, none)
                 let free' := freeList ++ [idx.toNat]
-                .ok (.tuple [.compactSlotMap uid slots' free' (liveLen - 1), .ctor maybeName 1 [v]])
+                .ok ids (.tuple [.compactSlotMap uid slots' free' (liveLen - 1), .ctor maybeName 1 [v]])
             else
-              .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+              .ok ids (.tuple [.compactSlotMap uid slots freeList liveLen, .ctor maybeName 0 []])
           | _ =>
-            .ok (.tuple [.compactSlotMap uid slots freeList liveLen, .ctor maybeName 0 []])
+            .ok ids (.tuple [.compactSlotMap uid slots freeList liveLen, .ctor maybeName 0 []])
       | _ => .internalError "unexpected return type for CompactSlotMap.remove"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSlotMapDrain =>
     match argVals with
     | [.compactSlotMap _ slots _ _, initVal, fnVal] =>
-      evalSlotMapDrainLoop prog step fnVal slots initVal
+      evalSlotMapDrainLoop prog step ids fnVal slots initVal
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .secMapSet =>
     match argVals with
@@ -2032,7 +2061,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           else
             let slots' := padded.set i (gen, some newVal)
             let liveLen' := if oldOpt.isSome then liveLen else liveLen + 1
-            .ok (.secondaryMap uid slots' liveLen')
+            .ok ids (.secondaryMap uid slots' liveLen')
         | none => .trap .invalidHandle
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .secMapGet =>
@@ -2041,13 +2070,13 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .adt maybeName =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-          .ok (.ctor maybeName 0 [])
+          .ok ids (.ctor maybeName 0 [])
         else
           match slots[idx.toNat]? with
           | some (slotGen, some v) =>
-            if slotGen == gen then .ok (.ctor maybeName 1 [v])
-            else .ok (.ctor maybeName 0 [])
-          | _ => .ok (.ctor maybeName 0 [])
+            if slotGen == gen then .ok ids (.ctor maybeName 1 [v])
+            else .ok ids (.ctor maybeName 0 [])
+          | _ => .ok ids (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for SecondaryMap.get"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .secMapRemove =>
@@ -2056,17 +2085,17 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .tuple [_, .adt maybeName] =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-          .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+          .ok ids (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
         else
           match slots[idx.toNat]? with
           | some (slotGen, some v) =>
             if slotGen == gen then
               let slots' := slots.set idx.toNat (slotGen, none)
-              .ok (.tuple [.secondaryMap uid slots' (liveLen - 1), .ctor maybeName 1 [v]])
+              .ok ids (.tuple [.secondaryMap uid slots' (liveLen - 1), .ctor maybeName 1 [v]])
             else
-              .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+              .ok ids (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
           | _ =>
-            .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+            .ok ids (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
       | _ => .internalError "unexpected return type for SecondaryMap.remove"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSecMapSet =>
@@ -2086,7 +2115,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
           else
             let slots' := padded.set i (gen, some newVal)
             let liveLen' := if oldOpt.isSome then liveLen else liveLen + 1
-            .ok (.secondaryMap uid slots' liveLen')
+            .ok ids (.secondaryMap uid slots' liveLen')
         | none => .trap .invalidHandle
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSecMapGet =>
@@ -2095,13 +2124,13 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .adt maybeName =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-          .ok (.ctor maybeName 0 [])
+          .ok ids (.ctor maybeName 0 [])
         else
           match slots[idx.toNat]? with
           | some (slotGen, some v) =>
-            if slotGen == gen then .ok (.ctor maybeName 1 [v])
-            else .ok (.ctor maybeName 0 [])
-          | _ => .ok (.ctor maybeName 0 [])
+            if slotGen == gen then .ok ids (.ctor maybeName 1 [v])
+            else .ok ids (.ctor maybeName 0 [])
+          | _ => .ok ids (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for CompactSecondaryMap.get"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .compactSecMapRemove =>
@@ -2110,17 +2139,17 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .tuple [_, .adt maybeName] =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat slots.length then
-          .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+          .ok ids (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
         else
           match slots[idx.toNat]? with
           | some (slotGen, some v) =>
             if slotGen == gen then
               let slots' := slots.set idx.toNat (slotGen, none)
-              .ok (.tuple [.secondaryMap uid slots' (liveLen - 1), .ctor maybeName 1 [v]])
+              .ok ids (.tuple [.secondaryMap uid slots' (liveLen - 1), .ctor maybeName 1 [v]])
             else
-              .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+              .ok ids (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
           | _ =>
-            .ok (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
+            .ok ids (.tuple [.secondaryMap uid slots liveLen, .ctor maybeName 0 []])
       | _ => .internalError "unexpected return type for CompactSecondaryMap.remove"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .gcArenaTryGet =>
@@ -2129,11 +2158,11 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       match retTy with
       | .adt maybeName =>
         if idUid != uid || idx < 0 || idx >= Int.ofNat es.length then
-          .ok (.ctor maybeName 0 [])
+          .ok ids (.ctor maybeName 0 [])
         else
           match es[idx.toNat]? with
-          | some v => .ok (.ctor maybeName 1 [v])
-          | none => .ok (.ctor maybeName 0 [])
+          | some v => .ok ids (.ctor maybeName 1 [v])
+          | none => .ok ids (.ctor maybeName 0 [])
       | _ => .internalError "unexpected return type for GcArena.tryGet"
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .gcArenaSet =>
@@ -2142,40 +2171,43 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       if idUid != uid || idx < 0 || idx >= Int.ofNat es.length then
         .trap .invalidHandle
       else
-        .ok (.gcArena uid (es.set idx.toNat newVal))
+        .ok ids (.gcArena uid (es.set idx.toNat newVal))
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .gcArenaCompact =>
     match argVals with
     | [.gcArena oldUid elems, .array rootVals, chFn, rmFn] =>
-      match rootVals.foldlM (fun (f, o, q) r => evalGcAddNode oldUid elems.length f o q r) ([], [], []) with
-      | .error res => res
-      | .ok (fwd0, ord0, q0) =>
-        match evalGcBfs prog step oldUid elems chFn (elems.length + rootVals.length + 16) fwd0 ord0 q0 with
+      match ids.advance .gcArenaNew with
+      | none => .trap .intOverflow
+      | some reserved =>
+        match rootVals.foldlM (fun (f, o, q) r => evalGcAddNode oldUid elems.length f o q r) ([], [], []) with
         | .error res => res
-        | .ok (fwdFin, ordFin) =>
-          let newUid := oldUid + 1000003
-          let remapIdClo := Val.gcRemapFn oldUid newUid fwdFin
-          match evalGcBuildNew prog step elems rmFn remapIdClo ordFin [] with
+        | .ok (fwd0, ord0, q0) =>
+          match evalGcBfs prog step reserved oldUid elems chFn (elems.length + rootVals.length + 16) fwd0 ord0 q0 with
           | .error res => res
-          | .ok newElems =>
-            match evalGcMapRoots newUid fwdFin rootVals with
+          | .ok (afterBfs, fwdFin, ordFin) =>
+            let newUid := Int.ofNat ids.arena
+            let remapIdClo := Val.gcRemapFn oldUid newUid fwdFin
+            match evalGcBuildNew prog step afterBfs elems rmFn remapIdClo ordFin [] with
             | .error res => res
-            | .ok newRoots => .ok (.tuple [.gcArena newUid newElems, .array newRoots])
+            | .ok (next, newElems) =>
+              match evalGcMapRoots newUid fwdFin rootVals with
+              | .error res => res
+              | .ok newRoots => .ok next (.tuple [.gcArena newUid newElems, .array newRoots])
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .parJoin =>
     match argVals with
     | [fVal, gVal] =>
-      match evalCloStep prog step fVal [.unit] with
-      | .ok v1 =>
-        match evalCloStep prog step gVal [.unit] with
-        | .ok v2 => .ok (.tuple [v1, v2])
+      match evalCloStep prog step ids fVal [.unit] with
+      | .ok next v1 =>
+        match evalCloStep prog step next gVal [.unit] with
+        | .ok finish v2 => .ok finish (.tuple [v1, v2])
         | other => other
       | other => other
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .parMap =>
     match argVals with
     | [.array elems, fVal] =>
-      evalParMapLoop prog step fVal elems []
+      evalParMapLoop prog step ids fVal elems []
     | _ => .internalError "type/arity mismatch in Core IR primCall"
   | .taskScope | .taskScopeWith | .taskSpawn | .chanSelect2 | .chanSelect2Timeout
   | .consoleReadLineCancel | .processRunCancel | .processRunBytes | .processSpawn
@@ -2186,8 +2218,8 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
     match argVals, retTy with
     | [.array es], .tuple [_, .adt maybeName] =>
       match es.reverse with
-      | [] => .ok (.tuple [.array [], .ctor maybeName 0 []])
-      | last :: revInit => .ok (.tuple [.array revInit.reverse, .ctor maybeName 1 [last]])
+      | [] => .ok ids (.tuple [.array [], .ctor maybeName 0 []])
+      | last :: revInit => .ok ids (.tuple [.array revInit.reverse, .ctor maybeName 1 [last]])
     | _, _ => .internalError "type/arity mismatch in Core IR arrayPop"
   | .arrayReplace =>
     match argVals with
@@ -2195,7 +2227,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       if idx < 0 || idx >= Int.ofNat es.length then .trap .indexOutOfBounds
       else
         match es[idx.toNat]? with
-        | some oldVal => .ok (.tuple [.array (es.set idx.toNat newVal), oldVal])
+        | some oldVal => .ok ids (.tuple [.array (es.set idx.toNat newVal), oldVal])
         | none => .trap .indexOutOfBounds
     | _ => .internalError "type/arity mismatch in Core IR arrayReplace"
   | .arraySlice =>
@@ -2204,25 +2236,25 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat es.length then
         .trap .indexOutOfBounds
       else
-        .ok (.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat)))
+        .ok ids (.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat)))
     | _ => .internalError "type/arity mismatch in Core IR arraySlice"
   | .arrayTrySlice =>
     match argVals, retTy with
     | [.array es, .int startIdx, .int endIdx], .adt maybeName =>
       if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat es.length then
-        .ok (.ctor maybeName 0 [])
+        .ok ids (.ctor maybeName 0 [])
       else
-        .ok (.ctor maybeName 1 [.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat))])
+        .ok ids (.ctor maybeName 1 [.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat))])
     | _, _ => .internalError "type/arity mismatch in Core IR arrayTrySlice"
   | .sliceTryGet =>
     match argVals, retTy with
     | [.slice es, .int idx], .adt maybeName =>
       if idx < 0 || idx >= Int.ofNat es.length then
-        .ok (.ctor maybeName 0 [])
+        .ok ids (.ctor maybeName 0 [])
       else
         match es[idx.toNat]? with
-        | some v => .ok (.ctor maybeName 1 [v])
-        | none => .ok (.ctor maybeName 0 [])
+        | some v => .ok ids (.ctor maybeName 1 [v])
+        | none => .ok ids (.ctor maybeName 0 [])
     | _, _ => .internalError "type/arity mismatch in Core IR sliceTryGet"
   | .sliceSub =>
     match argVals with
@@ -2230,15 +2262,15 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
       if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat es.length then
         .trap .indexOutOfBounds
       else
-        .ok (.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat)))
+        .ok ids (.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat)))
     | _ => .internalError "type/arity mismatch in Core IR sliceSub"
   | .sliceTrySub =>
     match argVals, retTy with
     | [.slice es, .int startIdx, .int endIdx], .adt maybeName =>
       if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat es.length then
-        .ok (.ctor maybeName 0 [])
+        .ok ids (.ctor maybeName 0 [])
       else
-        .ok (.ctor maybeName 1 [.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat))])
+        .ok ids (.ctor maybeName 1 [.slice ((es.drop startIdx.toNat).take (endIdx.toNat - startIdx.toNat))])
     | _, _ => .internalError "type/arity mismatch in Core IR sliceTrySub"
   | .stringSlice =>
     match argVals with
@@ -2252,7 +2284,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
         .trap .indexOutOfBounds
       else
         match String.fromUTF8? (bs.extract startIdx.toNat endIdx.toNat) with
-        | some sub => .ok (.strSlice sub)
+        | some sub => .ok ids (.strSlice sub)
         | none => .trap .indexOutOfBounds
     | _ => .internalError "type/arity mismatch in Core IR stringSlice"
   | .stringTrySlice =>
@@ -2264,11 +2296,11 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
         else if off == 0 || off == Int.ofNat bs.size then true
         else match bs.data[off.toNat]? with | some b => (b &&& 0xC0) != 0x80 | none => false
       if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat bs.size || !isBnd startIdx || !isBnd endIdx then
-        .ok (.ctor maybeName 0 [])
+        .ok ids (.ctor maybeName 0 [])
       else
         match String.fromUTF8? (bs.extract startIdx.toNat endIdx.toNat) with
-        | some sub => .ok (.ctor maybeName 1 [.strSlice sub])
-        | none => .ok (.ctor maybeName 0 [])
+        | some sub => .ok ids (.ctor maybeName 1 [.strSlice sub])
+        | none => .ok ids (.ctor maybeName 0 [])
     | _, _ => .internalError "type/arity mismatch in Core IR stringTrySlice"
   | .strSliceSub =>
     match argVals with
@@ -2282,7 +2314,7 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
         .trap .indexOutOfBounds
       else
         match String.fromUTF8? (bs.extract startIdx.toNat endIdx.toNat) with
-        | some sub => .ok (.strSlice sub)
+        | some sub => .ok ids (.strSlice sub)
         | none => .trap .indexOutOfBounds
     | _ => .internalError "type/arity mismatch in Core IR strSliceSub"
   | .strSliceTrySub =>
@@ -2294,42 +2326,45 @@ def evalPrimCall (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
         else if off == 0 || off == Int.ofNat bs.size then true
         else match bs.data[off.toNat]? with | some b => (b &&& 0xC0) != 0x80 | none => false
       if startIdx < 0 || endIdx < startIdx || endIdx > Int.ofNat bs.size || !isBnd startIdx || !isBnd endIdx then
-        .ok (.ctor maybeName 0 [])
+        .ok ids (.ctor maybeName 0 [])
       else
         match String.fromUTF8? (bs.extract startIdx.toNat endIdx.toNat) with
-        | some sub => .ok (.ctor maybeName 1 [.strSlice sub])
-        | none => .ok (.ctor maybeName 0 [])
+        | some sub => .ok ids (.ctor maybeName 1 [.strSlice sub])
+        | none => .ok ids (.ctor maybeName 0 [])
     | _, _ => .internalError "type/arity mismatch in Core IR strSliceTrySub"
   | .strSliceCharAt =>
     match argVals, retTy with
     | [.strSlice s, .int idx], .adt maybeName =>
       let bs := s.toUTF8
-      if idx < 0 || idx >= Int.ofNat bs.size then .ok (.ctor maybeName 0 [])
+      if idx < 0 || idx >= Int.ofNat bs.size then .ok ids (.ctor maybeName 0 [])
       else
         -- A suffix starting inside a multi-byte character is not valid UTF-8, so it yields `Nothing`.
         match (String.fromUTF8? (bs.extract idx.toNat bs.size)).bind (fun rest => rest.toList.head?) with
-        | some c => .ok (.ctor maybeName 1 [.char c])
-        | none => .ok (.ctor maybeName 0 [])
+        | some c => .ok ids (.ctor maybeName 1 [.char c])
+        | none => .ok ids (.ctor maybeName 0 [])
     | _, _ => .internalError "type/arity mismatch in Core IR strSliceCharAt"
 
-def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr) : EvalResult :=
+def evalExpr (budget : Nat) (prog : CoreProgram) (ids : ContainerIds) (env : ValEnv) (expr : CoreExpr) : StepResult :=
   match budget with
   | 0 => .outOfSteps
   | budget' + 1 =>
     match expr with
-    | .atom a => evalAtom env a
-    | .stringLit s => .ok (.string s)
+    | .atom a => (evalAtom env a).withIds ids
+    | .stringLit s => .ok ids (.string s)
     | .unary op arg resTy =>
       match evalAtom env arg with
-      | .ok v => evalUnary op v resTy
-      | other => other
+      | .ok v =>
+        match ids.advance op with
+        | none => .trap .intOverflow
+        | some next => (evalUnary op v resTy ids).withIds next
+      | other => other.withIds ids
     | .binary op lhs rhs _ =>
       match evalAtom env lhs with
       | .ok lv =>
         match evalAtom env rhs with
-        | .ok rv => evalBinary op lv rv
-        | other => other
-      | other => other
+        | .ok rv => (evalBinary op lv rv).withIds ids
+        | other => other.withIds ids
+      | other => other.withIds ids
     | .callDirect fnName args _ =>
       match lookupFn fnName prog.functions with
       | none => .internalError s!"unknown function `{fnName}` in Core IR callDirect"
@@ -2338,20 +2373,20 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
           .internalError s!"arity mismatch calling `{fnName}`"
         else
           match evalAtoms env args [] with
-          | .error res => res
+          | .error res => res.withIds ids
           | .ok argVals =>
             let callEnv := (fn.params.map Prod.fst).zip argVals
-            evalExpr budget' prog callEnv fn.body
+            evalExpr budget' prog ids callEnv fn.body
     | .callForeign cSym _ _ =>
       .internalError s!"Layer 4 foreign C call `{cSym}` is not supported in the pure Core IR interpreter (compile and run natively)"
     | .primCall op args retTy =>
       match evalAtoms env args [] with
-      | .error res => res
-      | .ok argVals => evalPrimCall prog (evalExpr budget' prog) op argVals retTy
+      | .error res => res.withIds ids
+      | .ok argVals => evalPrimCall prog (evalExpr budget' prog) ids op argVals retTy
     | .makeClosure cloFnName captures _ =>
       match evalAtoms env captures [] with
-      | .error res => res
-      | .ok capVals => .ok (.closure cloFnName capVals)
+      | .error res => res.withIds ids
+      | .ok capVals => .ok ids (.closure cloFnName capVals)
     | .callClosure callee args _ =>
       match evalAtom env callee with
       | .ok (.closure cloFnName capVals) =>
@@ -2364,96 +2399,96 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
             .internalError s!"arity mismatch calling closure `{cloFnName}`"
           else
             match evalAtoms env args [] with
-            | .error res => res
+            | .error res => res.withIds ids
             | .ok argVals =>
               let capEnv := (clo.captures.map Prod.fst).zip capVals
               let paramEnv := (clo.params.map Prod.fst).zip argVals
-              evalExpr budget' prog (paramEnv ++ capEnv) clo.body
+              evalExpr budget' prog ids (paramEnv ++ capEnv) clo.body
       | .ok (.gcRemapFn oldUid newUid fwd) =>
         match evalAtoms env args [] with
-        | .error res => res
+        | .error res => res.withIds ids
         | .ok [.gcId idUid idx] =>
           if idUid != oldUid || idx < 0 then .trap .invalidHandle
           else
             match fwd.find? (fun (o, _) => o == idx.toNat) with
-            | some (_, nIdx) => .ok (.gcId newUid (Int.ofNat nIdx))
+            | some (_, nIdx) => .ok ids (.gcId newUid (Int.ofNat nIdx))
             | none => .trap .invalidHandle
         | .ok _ => .internalError "type error in GcArena remap closure"
       | .ok _ => .internalError "non-closure value in Core IR callClosure"
-      | other => other
+      | other => other.withIds ids
     | .makeTuple elems _ =>
       match evalAtoms env elems [] with
-      | .error res => res
-      | .ok vals => .ok (.tuple vals)
+      | .error res => res.withIds ids
+      | .ok vals => .ok ids (.tuple vals)
     | .tupleProj target idx _ =>
       match evalAtom env target with
       | .ok (.tuple vals) =>
         match vals[idx]? with
-        | some v => .ok v
+        | some v => .ok ids v
         | none => .internalError s!"tuple projection index {idx} out of bounds"
       | .ok _ => .internalError "non-tuple in tupleProj"
-      | other => other
+      | other => other.withIds ids
     | .makeRecord monoName fields _ =>
       match evalAtoms env fields [] with
-      | .error res => res
-      | .ok vals => .ok (.record monoName vals)
+      | .error res => res.withIds ids
+      | .ok vals => .ok ids (.record monoName vals)
     | .recordProj target _ idx _ =>
       match evalAtom env target with
       | .ok (.record _ vals) =>
         match vals[idx]? with
-        | some v => .ok v
+        | some v => .ok ids v
         | none => .internalError s!"record projection index {idx} out of bounds"
       | .ok _ => .internalError "non-record in recordProj"
-      | other => other
+      | other => other.withIds ids
     | .recordSetInPlace target monoName idx val _ =>
       match evalAtom env target with
       | .ok (.record _ vals) =>
         match evalAtom env val with
         | .ok nv =>
           if idx >= vals.length then .internalError s!"recordSetInPlace index {idx} out of bounds"
-          else .ok (.record monoName (vals.set idx nv))
-        | other => other
+          else .ok ids (.record monoName (vals.set idx nv))
+        | other => other.withIds ids
       | .ok _ => .internalError "non-record in recordSetInPlace"
-      | other => other
+      | other => other.withIds ids
     | .makeCtor monoName tag fields _ =>
       match evalAtoms env fields [] with
-      | .error res => res
+      | .error res => res.withIds ids
       | .ok vals =>
         match prog.adts.find? (fun a => a.monoName == monoName) with
         | some madt =>
           match madt.repr with
           | .unboxedWrapper _ =>
             match vals with
-            | [v] => .ok v
+            | [v] => .ok ids v
             | _ => .internalError s!"arity mismatch constructing unboxed wrapper `{monoName}`"
-          | _ => .ok (.ctor monoName tag vals)
-        | none => .ok (.ctor monoName tag vals)
+          | _ => .ok ids (.ctor monoName tag vals)
+        | none => .ok ids (.ctor monoName tag vals)
     | .ctorTag target monoName =>
       match prog.adts.find? (fun a => a.monoName == monoName) with
       | some { repr := .unboxedWrapper _, .. } =>
         match evalAtom env target with
-        | .ok _ => .ok (.int 0)
-        | other => other
+        | .ok _ => .ok ids (.int 0)
+        | other => other.withIds ids
       | _ =>
         match evalAtom env target with
-        | .ok (.ctor _ tag _) => liftIntResult (checkedI64 (Int.ofNat tag))
+        | .ok (.ctor _ tag _) => (liftIntResult (checkedI64 (Int.ofNat tag))).withIds ids
         | .ok _ => .internalError "non-ctor in ctorTag"
-        | other => other
+        | other => other.withIds ids
     | .ctorProj target monoName _ idx _ =>
       match prog.adts.find? (fun a => a.monoName == monoName) with
-      | some { repr := .unboxedWrapper _, .. } => evalAtom env target
+      | some { repr := .unboxedWrapper _, .. } => (evalAtom env target).withIds ids
       | _ =>
         match evalAtom env target with
         | .ok (.ctor _ _ vals) =>
           match vals[idx]? with
-          | some v => .ok v
+          | some v => .ok ids v
           | none => .internalError s!"ctor projection index {idx} out of bounds"
         | .ok _ => .internalError "non-ctor in ctorProj"
-        | other => other
+        | other => other.withIds ids
     | .makeArray elems _ =>
       match evalAtoms env elems [] with
-      | .error res => res
-      | .ok vals => .ok (.array vals)
+      | .error res => res.withIds ids
+      | .ok vals => .ok ids (.array vals)
     | .arraySet arr idx val _ =>
       match evalAtom env arr with
       | .ok (.array es) =>
@@ -2462,12 +2497,12 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
           if i < 0 || i >= Int.ofNat es.length then .trap .indexOutOfBounds
           else
             match evalAtom env val with
-            | .ok nv => .ok (.array (es.set i.toNat nv))
-            | other => other
+            | .ok nv => .ok ids (.array (es.set i.toNat nv))
+            | other => other.withIds ids
         | .ok _ => .internalError "non-Int index in arraySet"
-        | other => other
+        | other => other.withIds ids
       | .ok _ => .internalError "non-Array in arraySet"
-      | other => other
+      | other => other.withIds ids
     | .arraySwap arr iAtom jAtom _ =>
       match evalAtom env arr with
       | .ok (.array es) =>
@@ -2480,26 +2515,26 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
             | some vi, some vj =>
               let es1 := es.set i.toNat vj
               let es2 := es1.set j.toNat vi
-              .ok (.array es2)
+              .ok ids (.array es2)
             | _, _ => .trap .indexOutOfBounds
         | .ok _, .ok _ => .internalError "non-Int index in arraySwap"
-        | .ok _, other => other
-        | other, _ => other
+        | .ok _, other => other.withIds ids
+        | other, _ => other.withIds ids
       | .ok _ => .internalError "non-Array in arraySwap"
-      | other => other
-    | .borrowVal target _ => evalAtom env target
-    | .takeOwned target _ => evalAtom env target
-    | .cloneVal target _ => evalAtom env target
-    | .dropVal _ _ => .ok .unit
-    | .freeShallow _ => .ok .unit
+      | other => other.withIds ids
+    | .borrowVal target _ => (evalAtom env target).withIds ids
+    | .takeOwned target _ => (evalAtom env target).withIds ids
+    | .cloneVal target _ => (evalAtom env target).withIds ids
+    | .dropVal _ _ => .ok ids .unit
+    | .freeShallow _ => .ok ids .unit
     | .letVal name _ rhs body =>
-      match evalExpr budget' prog env rhs with
-      | .ok v => evalExpr budget' prog ((name, v) :: env) body
+      match evalExpr budget' prog ids env rhs with
+      | .ok next v => evalExpr budget' prog next ((name, v) :: env) body
       | other => other
     | .caseBool scrut onTrue onFalse _ =>
       match evalAtom env scrut with
-      | .ok (.bool true) => evalExpr budget' prog env onTrue
-      | .ok (.bool false) => evalExpr budget' prog env onFalse
+      | .ok (.bool true) => evalExpr budget' prog ids env onTrue
+      | .ok (.bool false) => evalExpr budget' prog ids env onFalse
       | .ok _ => .internalError "non-Bool scrutinee in Core IR caseBool"
       | .trap r => .trap r
       | .outOfSteps => .outOfSteps
@@ -2508,51 +2543,13 @@ def evalExpr (budget : Nat) (prog : CoreProgram) (env : ValEnv) (expr : CoreExpr
       match evalAtom env scrut with
       | .ok (.int n) =>
         match findIntBranch n branches with
-        | some branchExpr => evalExpr budget' prog env branchExpr
-        | none => evalExpr budget' prog env defaultBranch
+        | some branchExpr => evalExpr budget' prog ids env branchExpr
+        | none => evalExpr budget' prog ids env defaultBranch
       | .ok _ => .internalError "non-Int scrutinee in Core IR caseInt"
       | .trap r => .trap r
       | .outOfSteps => .outOfSteps
       | .internalError m => .internalError m
     | .trap reason _ => .trap reason
-
-/-! ### Container IDs in the interpreter
-
-The interpreter numbers containers by the source position that creates them, while compiled code gives
-each new container a fresh number. The two agree unless one position creates several containers. -/
-
-/-- Functions called and closures created in `e`, and whether it creates a container itself. -/
-def CoreExpr.uses : Nat -> CoreExpr -> List String × Bool
-  | 0, _ => ([], true)
-  | fuel' + 1, e =>
-    let both (a b : List String × Bool) : List String × Bool := (a.1 ++ b.1, a.2 || b.2)
-    match e with
-    | .letVal _ _ rhs body => both (rhs.uses fuel') (body.uses fuel')
-    | .caseBool _ onTrue onFalse _ => both (onTrue.uses fuel') (onFalse.uses fuel')
-    | .caseInt _ branches dflt _ =>
-      branches.foldl (fun acc (_, b) => both acc (b.uses fuel')) (dflt.uses fuel')
-    | .callDirect fnName _ _ => ([fnName], false)
-    | .makeClosure cloFnName _ _ => ([cloFnName], false)
-    | .unary op _ _ =>
-      ([], op == .arenaNew || op == .slotMapNew || op == .compactSlotMapNew || op == .gcArenaNew)
-    | .primCall .gcArenaCompact _ _ => ([], true)
-    | _ => ([], false)
-
-/-- May one source position create several containers in a run of `prog`? True when a function that
-    creates one is reached from two call sites, from itself, or from a closure. -/
-def mayRepeatContainerIds (prog : CoreProgram) : Bool :=
-  let bodies : List (String × (List String × Bool)) :=
-    prog.functions.map (fun f => (f.name, f.body.uses 4096)) ++ prog.closures.map (fun c => (c.name, c.body.uses 4096))
-  let sites := bodies.flatMap (fun (_, called, _) => called)
-  let start := prog.closures.map (·.name) ++ (prog.functions.map (·.name)).filter (fun n => sites.count n > 1)
-  let rec grow : Nat -> List String -> List String
-    | 0, many => many
-    | n + 1, many =>
-      let next := bodies.foldl (fun acc (name, called, _) =>
-        if acc.contains name then called.foldl (fun acc g => if acc.contains g then acc else g :: acc) acc else acc) many
-      if next.length == many.length then many else grow n next
-  let many := grow bodies.length start
-  bodies.any fun (name, _, creates) => creates && many.contains name
 
 def evalMain (prog : CoreProgram) (budget : Nat := 300000) : EvalResult :=
   match lookupFn "main" prog.functions with
@@ -2561,6 +2558,6 @@ def evalMain (prog : CoreProgram) (budget : Nat := 300000) : EvalResult :=
     if !mainFn.params.isEmpty then
       .internalError "`main` takes parameters (e.g. `Console -> Console`); compile and run natively"
     else
-      evalExpr budget prog [] mainFn.body
+      (evalExpr budget prog {} [] mainFn.body).result
 
 end Xylem.Core

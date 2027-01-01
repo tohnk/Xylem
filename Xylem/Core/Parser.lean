@@ -615,6 +615,11 @@ mutual
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
       match st.peek.kind with
+      | .lowerIdent "loop" =>
+        match (st.peekAt 1).kind, (st.peekAt 2).kind with
+        | .vOpen, _ => parseLoop fuel' st.peek.span none { st with pos := st.pos + 2 } []
+        | .lowerIdent label, .vOpen => parseLoop fuel' st.peek.span (some label) { st with pos := st.pos + 3 } []
+        | _, _ => parseBinExpr fuel' 1 st
       | .kwLet => parseLet fuel' st
       | .kwCase => parseCase fuel' st
       | .backslash => parseLambda fuel' st
@@ -654,6 +659,33 @@ mutual
         match parsePatAtom fuel' st with
         | .error e => .error e
         | .ok (p, st1) => parseLambdaParams fuel' st1 (p :: acc)
+
+  def parseLoop (fuel : Nat) (start : Span) (label : Option String) (st : PState)
+      (acc : List (String × LetBind)) : Except ParseError (Expr × PState) :=
+    match fuel with
+    | 0 => .error { span := start, message := "internal parser fuel exhausted" }
+    | fuel' + 1 => do
+      let s := skipSemis fuel' st
+      match s.peek.kind with
+      | .lowerIdent name =>
+        if acc.any (·.1 == name) then
+          throw { span := s.peek.span, message := s!"duplicate loop binding `{name}`" }
+        let (_, rhs) <- expectTok .eq { s with pos := s.pos + 1 }
+        let (init, next) <- parseExpr fuel' rhs
+        let b : LetBind := { pat := .var name s.peek.span, rhs := init, span := Span.merge s.peek.span init.span }
+        parseLoop fuel' start label next ((name, b) :: acc)
+      | .kwDecreases | .vClose =>
+        let (measure, after) <- if s.peek.kind == .kwDecreases then do
+            let (d, after) <- parseExpr fuel' { s with pos := s.pos + 1 }
+            pure (some d, after)
+          else pure (none, s)
+        let (_, close) <- expectTok .vClose after
+        let (_, bodyStart) <- expectTok .kwIn close
+        let (body, next) <- parseExpr fuel' bodyStart
+        let sp := Span.merge start body.span
+        let (names, binds) := acc.reverse.unzip
+        return (.letIn binds (.loopIn label names measure body sp) sp, next)
+      | _ => throw { span := s.peek.span, message := "expected loop binding, `decreases`, or `in`" }
 
   def parseLet (fuel : Nat) (st : PState) : PResult Expr :=
     match fuel with
@@ -926,20 +958,19 @@ mutual
         match parseExpr fuel' st1 with
         | .error e => .error e
         | .ok (scrut, st2) =>
-          match expectTok .kwOf st2 with
-          | .error e => .error e
-          | .ok (_, st3) =>
-            match expectTok .vOpen st3 with
+          if st2.peek.kind == .kwOf then
+            .error { span := st2.peek.span, message := "`of` was removed; write `case value | pattern -> ...` (or run `xylem fmt`)" }
+          else if st2.peek.kind != .vOpen then
+            .error { span := st2.peek.span, message := "expected `|` before the first `case` pattern" }
+          else
+            match parseCaseArms fuel' { st2 with pos := st2.pos + 1 } [] with
             | .error e => .error e
-            | .ok (_, st4) =>
-              match parseCaseArms fuel' st4 [] with
-              | .error e => .error e
-              | .ok (arms, st5) =>
-                if arms.isEmpty then
-                  .error { span := caseTok.span, message := "`case` expression must contain at least one arm" }
-                else
-                  let endSpan := match arms.getLast? with | some a => a.span | none => scrut.span
-                  .ok (.caseOf scrut arms (Span.merge caseTok.span endSpan), st5)
+            | .ok (arms, st3) =>
+              if arms.isEmpty then
+                .error { span := caseTok.span, message := "`case` expression must contain at least one arm" }
+              else
+                let endSpan := match arms.getLast? with | some a => a.span | none => scrut.span
+                .ok (.caseOf scrut arms (Span.merge caseTok.span endSpan), st3)
 
   def parseCaseArms (fuel : Nat) (st : PState) (acc : List CaseArm) : PResult (List CaseArm) :=
     match fuel with
@@ -948,8 +979,10 @@ mutual
       let st1 := skipSemis fuel' st
       if st1.peek.kind == TokKind.vClose then
         .ok (acc.reverse, { st1 with pos := st1.pos + 1 })
+      else if st1.peek.kind != .pipe then
+        .error { span := st1.peek.span, message := "expected `|` before `case` pattern" }
       else
-        match parsePat fuel' st1 with
+        match parsePat fuel' { st1 with pos := st1.pos + 1 } with
         | .error e => .error e
         | .ok (pat, st2) =>
           if st2.peek.kind == TokKind.arrow then
@@ -960,23 +993,27 @@ mutual
               let arm : CaseArm :=
                 { pat := pat, guards := [], body := some body, span := Span.merge pat.span body.span }
               parseCaseArms fuel' st4 (arm :: acc)
-          else if st2.peek.kind == TokKind.pipe then
-            match parseGuardBlock fuel' st2 [] with
-            | .error e => .error e
-            | .ok (guards, st3) =>
+          else if st2.peek.kind == .vOpen || st2.peek.kind == .pipe then
+            show Except ParseError (List CaseArm × PState) from do
+              let block := st2.peek.kind == .vOpen
+              let start := if block then { st2 with pos := st2.pos + 1 } else st2
+              let (guards, st3) <- parseGuardBlock fuel' start [] (!block)
+              let st4 <- if block then (expectTok .vClose st3).map Prod.snd else pure st3
               let endSpan := match guards.getLast? with | some g => g.span | none => pat.span
               let arm : CaseArm :=
                 { pat := pat, guards := guards, body := none, span := Span.merge pat.span endSpan }
-              parseCaseArms fuel' st3 (arm :: acc)
+              parseCaseArms fuel' st4 (arm :: acc)
           else
             .error { span := st2.peek.span, message := s!"expected `->` or `|` guard in `case` arm, got {st2.peek.kind.describe}" }
 
-  def parseGuardBlock (fuel : Nat) (st : PState) (acc : List GuardBranch) :
+  def parseGuardBlock (fuel : Nat) (st : PState) (acc : List GuardBranch) (inlineGuards : Bool := false) :
       PResult (List GuardBranch) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
-      let st1 := skipSemis fuel' st
+      -- For inline pattern guards a separator at the pattern column
+      -- belongs to the next pattern, not to this guard block.
+      let st1 := if inlineGuards then st else skipSemis fuel' st
       if st1.peek.kind != TokKind.pipe then
         .ok (acc.reverse, st1)
       else
@@ -991,7 +1028,8 @@ mutual
             | .error e => .error e
             | .ok (body, st5) =>
               let br : GuardBranch := { cond := none, body := body, span := Span.merge pipeTok.span body.span }
-              parseGuardBlock fuel' st5 (br :: acc)
+              if inlineGuards then .ok ((br :: acc).reverse, st5)
+              else parseGuardBlock fuel' st5 (br :: acc) false
         else
           match parseExpr fuel' st2 with
           | .error e => .error e
@@ -1003,7 +1041,7 @@ mutual
               | .error e => .error e
               | .ok (body, st5) =>
                 let br : GuardBranch := { cond := some cond, body := body, span := Span.merge pipeTok.span body.span }
-                parseGuardBlock fuel' st5 (br :: acc)
+                parseGuardBlock fuel' st5 (br :: acc) inlineGuards
 
   def parseBinExpr (fuel : Nat) (minPrec : Nat) (st : PState) : PResult Expr :=
     match fuel with
@@ -1253,7 +1291,7 @@ mutual
             | .error err => .error err
             | .ok (rb, st2) => .ok (.arrayLit acc'.reverse (Span.merge startSpan rb.span), st2)
 
-  def parseAtom (fuel : Nat) (st : PState) : PResult Expr :=
+  def parseAtom (fuel : Nat) (st : PState) : Except ParseError (Expr × PState) :=
     match fuel with
     | 0 => .error { span := st.peek.span, message := "internal parser fuel exhausted" }
     | fuel' + 1 =>
@@ -1274,7 +1312,16 @@ mutual
       | .stringLit s => .ok (.stringLit s tok.span, { st with pos := st.pos + 1 })
       | .kwTrue => .ok (.boolLit true tok.span, { st with pos := st.pos + 1 })
       | .kwFalse => .ok (.boolLit false tok.span, { st with pos := st.pos + 1 })
-      | .lowerIdent name => .ok (.var name tok.span, { st with pos := st.pos + 1 })
+      | .lowerIdent name =>
+        -- Leave `recur { base | ... }` available as an ordinary call with a record update.
+        let fields := match (st.peekAt 2).kind, (st.peekAt 3).kind with
+          | .rBrace, _ | .lowerIdent _, .eq | .lowerIdent _, .comma | .lowerIdent _, .rBrace => true
+          | _, _ => false
+        if name == "recur" && (st.peekAt 1).kind == .lBrace && fields then do
+          let (.recordLit _ updates sp, next) <- parseRecordFields fuel' name tok.span { st with pos := st.pos + 2 } []
+            | throw { span := tok.span, message := "expected named `recur` updates" }
+          return (.recur updates sp, next)
+        else .ok (.var name tok.span, { st with pos := st.pos + 1 })
       | .upperIdent name =>
         let st1 := { st with pos := st.pos + 1 }
         if st1.peek.kind == TokKind.lBrace then

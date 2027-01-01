@@ -84,9 +84,9 @@ p v = helper v == helper v
   , ("recursive", "mk, again", ["p"], "import Std.Arena exposing (ArenaId)\n" ++ mkArena ++ r#"
 again : Int -> Int -> ArenaId Int
 again n v decreases n =
-  case n <= 0 of
-    True -> mk v
-    False -> again (n - 1) v
+  case n <= 0
+    | True -> mk v
+    | False -> again (n - 1) v
 
 p : Int -> Bool
 p v = again 2 v == again 2 v
@@ -113,9 +113,9 @@ mk v = Arena.alloc (Arena.new ()) v
 
 look : &Arena Int -> ArenaId Int -> Int
 look a i =
-  case Arena.tryGet a i of
-    Just x -> copy x
-    Nothing -> 0
+  case Arena.tryGet a i
+    | Just x -> copy x
+    | Nothing -> 0
 
 p : Int -> Bool
 p v =
@@ -229,9 +229,9 @@ def strictIdentityRejected : List (String × String × List (String × String)) 
   [ ("a branch the prover took for unreachable", "undischarged", [("V.xy", "core module V exposing (mk, f)\n\nimport Std.Arena exposing (ArenaId)\n" ++ mkArena ++ r#"
 f : Int -> Int
 f v =
-  case mk v == mk v of
-    True -> 1
-    False -> 10 / 0
+  case mk v == mk v
+    | True -> 1
+    | False -> 10 / 0
 "#)])
   , ("`core` code given a container-creating function", "always return the same result", [("V.xy", r#"core module V exposing (f)
 
@@ -241,9 +241,9 @@ f : (Int -> SlotId Int) -> Int
 f g =
   let a = g 1
       b = g 1
-  in case a == b of
-    True -> 1
-    False -> 10 / 0
+  in case a == b
+    | True -> 1
+    | False -> 10 / 0
 "#), ("Main.xy", r#"shell module Main exposing (main)
 
 import V
@@ -257,5 +257,63 @@ main c =
   in Console.print c &(String.fromInt n)
 "#)])
   ]
+
+def identityCallbacks : String := r#"core module Main exposing (main)
+
+import Std.Arena exposing (ArenaId)
+import Std.Par
+
+mk : Int -> ArenaId Int
+mk v =
+  let (_, i) = Arena.alloc (Arena.new ()) v
+  in i
+
+main : Bool
+main =
+  let (a, b) = Par.join (\() -> mk 1) (\() -> mk 1)
+      xs = Par.map &[1, 1] (\x -> mk (copy x))
+      c = copy (Array.get &xs 0)
+      d = copy (Array.get &xs 1)
+      e = mk 1
+  in a == a && a != b && b != c && c != d && d != e
+"#
+
+def identityAfterCopy : String := r#"core module Main exposing (main)
+
+import Std.Arena
+
+main : UInt64
+main =
+  let (a, i) = Arena.alloc (Arena.new ()) 4
+      b = copy a
+      (_, j) = Arena.alloc (Arena.new ()) 8
+  in case Arena.get &b i == Arena.get &a i
+    | True -> Hash.hash &j
+    | False -> Hash.hash &i
+"#
+
+def identityMapCallbacks : String := r#"core module Main exposing (main)
+
+import Std.Arena exposing (ArenaId)
+import Std.SlotMap
+import Std.CompactSlotMap
+
+mk : Int -> ArenaId Int
+mk v =
+  let (_, i) = Arena.alloc (Arena.new ()) v
+  in i
+
+main : Bool
+main =
+  let a = mk 5
+      (sm, i) = SlotMap.insert (SlotMap.new ()) a
+      (sm, _) = SlotMap.update sm i (\_ -> mk 5)
+      b = SlotMap.drain sm a (\_ v -> v)
+      (cm, j) = CompactSlotMap.insert (CompactSlotMap.new ()) b
+      (cm, _) = CompactSlotMap.update cm j (\_ -> mk 5)
+      (c, d) = CompactSlotMap.drain cm (a, b) (\_ v -> (v, mk 5))
+      e = mk 5
+  in a != b && b != c && c != d && d != e
+"#
 
 end Xylem.Tests

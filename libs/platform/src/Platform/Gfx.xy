@@ -27,9 +27,9 @@ data RenderBackend
 
 packVerticesLoop : &Array Types.Vertex -> Int -> Int -> Array Platform.RawVertex -> Array Platform.RawVertex
 packVerticesLoop src i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let v = Array.get src i
           rv = Platform.RawVertex
             { pos = v.pos
@@ -49,32 +49,32 @@ packMvp m = [m.c0, m.c1, m.c2, m.c3]
 beginFrame : &Window.Window -> &Math.Color -> Result Types.PlatError Unit
 beginFrame win clearCol =
   let rc = Platform.gfxBeginFrame (Window.handleId win) clearCol.r clearCol.g clearCol.b clearCol.a
-  in case rc == 0 of
-    True -> Ok ()
-    False -> Err (Types.GfxFailed rc)
+  in case
+    | rc == 0 -> Ok ()
+    | otherwise -> Err (Types.GfxFailed rc)
 
 drawVertices : &Window.Window -> &Array Types.Vertex -> &Math.Mat4 -> Int -> Result Types.PlatError Int
 drawVertices win verts mvp texId =
   let raw = packVertices verts
       mvpCols = packMvp mvp
       rc = Platform.gfxDrawVertices (Window.handleId win) &raw &mvpCols texId
-  in case rc >= 0 of
-    True -> Ok rc
-    False -> Err (Types.GfxFailed rc)
+  in case
+    | rc >= 0 -> Ok rc
+    | otherwise -> Err (Types.GfxFailed rc)
 
 endFrame : &Window.Window -> Result Types.PlatError Unit
 endFrame win =
   let rc = Platform.gfxEndFrame (Window.handleId win)
-  in case rc == 0 of
-    True -> Ok ()
-    False -> Err (Types.GfxFailed rc)
+  in case
+    | rc == 0 -> Ok ()
+    | otherwise -> Err (Types.GfxFailed rc)
 
 uploadTexture : &Window.Window -> &Image.Image -> Result Types.PlatError TextureId
 uploadTexture win img =
   let tid = Platform.gfxUploadTexture (Window.handleId win) img.width img.height &img.pixels
-  in case tid > 0 of
-    True -> Ok (TextureId { id = tid })
-    False -> Err (Types.GfxFailed tid)
+  in case
+    | tid > 0 -> Ok (TextureId { id = tid })
+    | otherwise -> Err (Types.GfxFailed tid)
 
 freeTexture : &Window.Window -> &TextureId -> Unit
 freeTexture win tid = Platform.gfxFreeTexture (Window.handleId win) tid.id
@@ -82,23 +82,23 @@ freeTexture win tid = Platform.gfxFreeTexture (Window.handleId win) tid.id
 presentPixels : &Window.Window -> Int -> Int -> &Array UInt32 -> Result Types.PlatError Unit
 presentPixels win w h rgbaU32 =
   let rc = Platform.gfxPresentPixels (Window.handleId win) w h rgbaU32
-  in case rc == 0 of
-    True -> Ok ()
-    False -> Err (Types.GfxFailed rc)
+  in case
+    | rc == 0 -> Ok ()
+    | otherwise -> Err (Types.GfxFailed rc)
 
 -- Offscreen Metal GPU render (no OS window required!) returning the rendered RGBA8 `Std.Image.Image` + backend tag.
 headlessRender :
   Int -> Int -> &Math.Color -> &Array Types.Vertex -> &Math.Mat4 ->
   Result Types.PlatError (Image.Image, RenderBackend)
 headlessRender w h clearCol verts mvp =
-  case w <= 0 || h <= 0 || w > 4096 || h > 4096 of
-    True -> Err (Types.GfxFailed (-1))
-    False ->
+  case
+    | w <= 0 || h <= 0 || w > 4096 || h > 4096 -> Err (Types.GfxFailed (-1))
+    | otherwise ->
       let raw = packVertices verts
           mvpCols = packMvp mvp
           outBuf = Array.replicate (w * h * 4) 0u8
           (pixels, status) = Platform.gfxHeadlessRender w h clearCol.r clearCol.g clearCol.b clearCol.a &raw &mvpCols outBuf
-      in case status of
-        1 -> Ok (Image.Image { width = w, height = h, pixels = pixels }, MetalGpu)
-        2 -> Ok (Image.Image { width = w, height = h, pixels = pixels }, CpuFallback)
-        code -> Err (Types.GfxFailed code)
+      in case status
+        | 1 -> Ok (Image.Image { width = w, height = h, pixels = pixels }, MetalGpu)
+        | 2 -> Ok (Image.Image { width = w, height = h, pixels = pixels }, CpuFallback)
+        | code -> Err (Types.GfxFailed code)

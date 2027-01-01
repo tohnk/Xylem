@@ -415,6 +415,7 @@ private structure EmitState where
   currentBlock : String
   lines : List String
   entryAllocas : List String := []
+  loopSelf : Option String := none
 
 private def emitLine (line : String) (st : EmitState) : EmitState :=
   { st with lines := line :: st.lines }
@@ -5412,6 +5413,8 @@ private def emitExpr (fuel : Nat) (prog : CoreProgram) (strTbl : StrTable) (vmap
         | some tc =>
           if retLlvm == tc.retLlvm && argLlvmTys == tc.callerParamLlvmTys then "musttail "
           else "tail "
+      if st.loopSelf == some fnName && tailPrefix != "musttail " then
+        throw s!"`recur` in `{fnName}` cannot be emitted as `musttail`; check outstanding drops and the call ABI"
       let callLine := s!"  {r} = {tailPrefix}call {retLlvm} {llvmFnName fnName}({String.intercalate ", " argStrs})"
       let st1 := emitLine callLine st
       .ok (finishLeaf tailCtx? r st1)
@@ -6144,8 +6147,6 @@ private def emitCloneHelper (prog : CoreProgram) (ty : Ty) : String :=
     | .arena elemTy | .gcArena elemTy =>
       let elemLlvm := llvmTy prog elemTy
       let (lenR, s) := freshReg "len" st0
-      let (uidR, s) := freshReg "uid" s
-      let (esz, s) := emitSizeOf elemLlvm s
       let (dstR, s) := freshReg "dst" s
       let (dummyId, s) := emitEntryAlloca "did" "i64" s
       let (loopLbl, s) := freshLbl "arn_cln_loop" s
@@ -6158,9 +6159,7 @@ private def emitCloneHelper (prog : CoreProgram) (ty : Ty) : String :=
       let (dstSlot, s) := freshReg "dslot" s
       let (nextI, s) := freshReg "ni" s
       let s := emitLine s!"  {lenR} = call i64 @xylem_arena_len(ptr %v)" s
-      let s := emitLine s!"  {uidR} = call i32 @xylem_arena_uid(ptr %v)" s
-      let s := emitLine s!"  {dstR} = call ptr @xylem_arena_new(i64 {esz})" s
-      let s := emitLine s!"  call void @xylem_arena_set_uid(ptr {dstR}, i32 {uidR})" s
+      let s := emitLine s!"  {dstR} = call ptr @xylem_arena_clone_shell(ptr %v)" s
       let s := emitLine s!"  br label %{loopLbl}" s
       let s := emitLabel loopLbl s
       let s := emitLine s!"  {iPhi} = phi i64 [ 0, %entry ], [ {nextI}, %{bodyLbl} ]" s
@@ -6471,7 +6470,8 @@ private def emitFunction (prog : CoreProgram) (strTbl : StrTable) (fn : CoreFn) 
   let paramDefs := fn.params.map (fun (n, t) => s!"{llvmParamAttr prog t} {llvmParamName n}")
   let initMap : VarMap := fn.params.map (fun (n, _) => (n, llvmParamName n))
   let header := s!"define {retLlvm} {llvmFnName fn.name}({String.intercalate ", " paramDefs}) \{"
-  let st0 : EmitState := { nextId := 0, currentBlock := "entry", lines := [] }
+  let st0 : EmitState :=
+    { nextId := 0, currentBlock := "entry", lines := [], loopSelf := if isLoopInstance fn.name then some fn.name else none }
   let tailCtx : TailCtx := { retLlvm := retLlvm, callerParamLlvmTys := callerParamLlvmTys }
   let (_, st1) <- emitExpr (llvmExprDepth fn.body + 1) prog strTbl initMap (some tailCtx) fn.body st0
   .ok (finishFunctionLines header st1)
@@ -6778,7 +6778,7 @@ def emitLlvmModule (prog : CoreProgram) (includeMainWrapper : Bool := true) : Ex
        , "declare ptr @xylem_debug_handle3(i64, i64, i64)"
        , "declare ptr @xylem_arena_new(i64)"
        , "declare i32 @xylem_arena_uid(ptr)"
-       , "declare void @xylem_arena_set_uid(ptr, i32)"
+       , "declare ptr @xylem_arena_clone_shell(ptr)"
        , "declare i64 @xylem_arena_len(ptr)"
        , "declare ptr @xylem_arena_alloc_slot(ptr, ptr)"
        , "declare ptr @xylem_arena_slot_ptr(ptr, i64)"

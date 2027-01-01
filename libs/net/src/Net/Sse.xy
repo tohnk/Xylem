@@ -33,30 +33,30 @@ processLine : SseParser -> &String -> Array SseEvent -> (SseParser, Array SseEve
 processLine (SseParser { pending, curEvent, curData, lastId }) line out =
   let sv = String.asSlice line
       n = StrSlice.len sv
-  in case n == 0 of
-    True ->
-      case Array.length &curData == 0 of
-        True ->
+  in case
+    | n == 0 ->
+      case
+        | Array.length &curData == 0 ->
           (SseParser { pending = pending, curEvent = "", curData = [], lastId = lastId }, out)
-        False ->
-          let evName = case String.length &curEvent == 0 of
-                True -> "message"
-                False -> curEvent
+        | otherwise ->
+          let evName = case
+                | String.length &curEvent == 0 -> "message"
+                | otherwise -> curEvent
               evData = String.join &curData &"\n"
               ev = SseEvent { event = evName, payload = evData, id = copy &lastId }
           in (SseParser { pending = pending, curEvent = "", curData = [], lastId = lastId }, Array.push out ev)
-    False ->
-      case StrSlice.byteAt sv 0 == 58u8 of -- ':' comment
-        True ->
+    | otherwise ->
+      case -- ':' comment
+        | StrSlice.byteAt sv 0 == 58u8 ->
           (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, out)
-        False ->
-          let (fieldName, fieldVal) = case String.indexOfSlice sv (String.asSlice &":") of
-                Nothing -> (StrSlice.toString sv, "")
-                Just ci ->
+        | otherwise ->
+          let (fieldName, fieldVal) = case String.indexOfSlice sv (String.asSlice &":")
+                | Nothing -> (StrSlice.toString sv, "")
+                | Just ci ->
                   let fname = StrSlice.toString (StrSlice.sub sv 0 ci)
-                      vStart = case ci + 1 < n && StrSlice.byteAt sv (ci + 1) == 32u8 of
-                        True -> ci + 2
-                        False -> ci + 1
+                      vStart = case
+                        | ci + 1 < n && StrSlice.byteAt sv (ci + 1) == 32u8 -> ci + 2
+                        | otherwise -> ci + 1
                       fval = StrSlice.toString (StrSlice.sub sv vStart n)
                   in (fname, fval)
           in case
@@ -71,27 +71,27 @@ processLine (SseParser { pending, curEvent, curData, lastId }) line out =
 
 findByteLoop : &Array Byte -> Byte -> Int -> Int -> Maybe Int
 findByteLoop bs target i rem decreases rem =
-  case rem <= 0 of
-    True -> Nothing
-    False ->
-      case copy (Array.get bs i) == target of
-        True -> Just i
-        False -> findByteLoop bs target (i + 1) (rem - 1)
+  case
+    | rem <= 0 -> Nothing
+    | otherwise ->
+      case
+        | copy (Array.get bs i) == target -> Just i
+        | otherwise -> findByteLoop bs target (i + 1) (rem - 1)
 
 drainLinesLoop : SseParser -> Int -> Array SseEvent -> (SseParser, Array SseEvent)
 drainLinesLoop st rem out decreases rem =
-  case rem <= 0 of
-    True -> (st, out)
-    False ->
+  case
+    | rem <= 0 -> (st, out)
+    | otherwise ->
       let SseParser { pending, curEvent, curData, lastId } = st
           plen = Array.length &pending
-      in case findByteLoop &pending 10u8 0 plen of
-        Nothing ->
+      in case findByteLoop &pending 10u8 0 plen
+        | Nothing ->
           (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, out)
-        Just nlIdx ->
-          let lineEnd = case nlIdx > 0 && copy (Array.get &pending (nlIdx - 1)) == 13u8 of
-                True -> nlIdx - 1
-                False -> nlIdx
+        | Just nlIdx ->
+          let lineEnd = case
+                | nlIdx > 0 && copy (Array.get &pending (nlIdx - 1)) == 13u8 -> nlIdx - 1
+                | otherwise -> nlIdx
               lineBytes = Slice.toArray (Array.slice &pending 0 lineEnd)
               restBytes = Slice.toArray (Array.slice &pending (nlIdx + 1) plen)
               nextBase = SseParser { pending = restBytes, curEvent = curEvent, curData = curData, lastId = lastId }
@@ -115,14 +115,14 @@ finish : SseParser -> Array SseEvent
 finish st =
   let SseParser { pending, curEvent, curData, lastId } = st
       (st1, out1) =
-        case Array.length &pending == 0 of
-          True ->
+        case
+          | Array.length &pending == 0 ->
             (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, [])
-          False ->
+          | otherwise ->
             let plen = Array.length &pending
-                lineEnd = case copy (Array.get &pending (plen - 1)) == 13u8 of
-                  True -> plen - 1
-                  False -> plen
+                lineEnd = case
+                  | copy (Array.get &pending (plen - 1)) == 13u8 -> plen - 1
+                  | otherwise -> plen
                 lineBytes = Slice.toArray (Array.slice &pending 0 lineEnd)
                 cleared = SseParser { pending = [], curEvent = curEvent, curData = curData, lastId = lastId }
                 lineStr = String.fromUtf8Lossy &lineBytes

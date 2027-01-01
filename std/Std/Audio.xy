@@ -28,9 +28,9 @@ data AudioErr
 
 byteOf : Int -> Byte
 byteOf n =
-  case Byte.fromInt (n % 256) of
-    Just b -> b
-    Nothing -> 0u8
+  case Byte.fromInt (n % 256)
+    | Just b -> b
+    | Nothing -> 0u8
 
 pushLe32 : Array Byte -> Int -> Array Byte
 pushLe32 buf v =
@@ -61,9 +61,9 @@ readLe16U bs off =
 readLe16S : &Array Byte -> Int -> Int
 readLe16S bs off =
   let u = readLe16U bs off
-  in case u >= 32768 of
-    True -> u - 65536
-    False -> u
+  in case
+    | u >= 32768 -> u - 65536
+    | otherwise -> u
 
 fourccEq : &Array Byte -> Int -> Int -> Int -> Int -> Int -> Bool
 fourccEq bs off c0 c1 c2 c3 =
@@ -76,9 +76,9 @@ fourccEq bs off c0 c1 c2 c3 =
 
 synthSineLoop : Int -> Float32 -> Float32 -> Int -> Int -> Array Float32 -> Array Float32
 synthSineLoop sr freq gain i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let t = Float32.fromInt i / Float32.fromInt sr
           phase = Math.tau () * (freq * t)
           s = Float32.sin phase * gain
@@ -86,60 +86,58 @@ synthSineLoop sr freq gain i rem acc decreases rem =
 
 synthSine : Int -> Float32 -> Float32 -> Float32 -> Wave
 synthSine sampleRate freqHz durationSec gain =
-  case sampleRate <= 0 || durationSec <= 0.0f32 of
-    True -> Wave { sampleRate = 44100, channels = 1, samples = [] }
-    False ->
-      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec)) of
-            Just n ->
-              case n < 0 of
-                True -> 0
-                False ->
-                  case n > 4410000 of
-                    True -> 4410000
-                    False -> n
-            Nothing -> 0
+  case
+    | sampleRate <= 0 || durationSec <= 0.0f32 -> Wave { sampleRate = 44100, channels = 1, samples = [] }
+    | otherwise ->
+      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec))
+            | Just n
+              | n < 0 -> 0
+              | otherwise ->
+                case
+                  | n > 4410000 -> 4410000
+                  | otherwise -> n
+            | Nothing -> 0
           g = Math.clampF32 gain 0.0f32 1.0f32
       in Wave { sampleRate = sampleRate, channels = 1, samples = synthSineLoop sampleRate freqHz g 0 count [] }
 
 synthSquareLoop : Int -> Float32 -> Float32 -> Int -> Int -> Array Float32 -> Array Float32
 synthSquareLoop sr freq gain i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let t = Float32.fromInt i / Float32.fromInt sr
           phase = Math.tau () * (freq * t)
-          s = case Float32.sin phase >= 0.0f32 of
-            True -> gain
-            False -> -gain
+          s = case
+            | Float32.sin phase >= 0.0f32 -> gain
+            | otherwise -> -gain
       in synthSquareLoop sr freq gain (i + 1) (rem - 1) (Array.push acc s)
 
 synthSquare : Int -> Float32 -> Float32 -> Float32 -> Wave
 synthSquare sampleRate freqHz durationSec gain =
-  case sampleRate <= 0 || durationSec <= 0.0f32 of
-    True -> Wave { sampleRate = 44100, channels = 1, samples = [] }
-    False ->
-      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec)) of
-            Just n ->
-              case n < 0 of
-                True -> 0
-                False ->
-                  case n > 4410000 of
-                    True -> 4410000
-                    False -> n
-            Nothing -> 0
+  case
+    | sampleRate <= 0 || durationSec <= 0.0f32 -> Wave { sampleRate = 44100, channels = 1, samples = [] }
+    | otherwise ->
+      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec))
+            | Just n
+              | n < 0 -> 0
+              | otherwise ->
+                case
+                  | n > 4410000 -> 4410000
+                  | otherwise -> n
+            | Nothing -> 0
           g = Math.clampF32 gain 0.0f32 1.0f32
       in Wave { sampleRate = sampleRate, channels = 1, samples = synthSquareLoop sampleRate freqHz g 0 count [] }
 
 -- Sine wave with smooth linear attack (first 10%) and decay (remaining 90%) envelope (click-free!).
 synthBeepLoop : Int -> Float32 -> Float32 -> Int -> Int -> Int -> Array Float32 -> Array Float32
 synthBeepLoop sr freq gain total i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let u = Float32.fromInt i / Float32.fromInt total
-          env = case u < 0.1f32 of
-            True -> u / 0.1f32
-            False -> (1.0f32 - u) / 0.9f32
+          env = case
+            | u < 0.1f32 -> u / 0.1f32
+            | otherwise -> (1.0f32 - u) / 0.9f32
           t = Float32.fromInt i / Float32.fromInt sr
           phase = Math.tau () * (freq * t)
           s = Float32.sin phase * (gain * env)
@@ -147,34 +145,33 @@ synthBeepLoop sr freq gain total i rem acc decreases rem =
 
 synthBeepEnvelope : Int -> Float32 -> Float32 -> Float32 -> Wave
 synthBeepEnvelope sampleRate freqHz durationSec gain =
-  case sampleRate <= 0 || durationSec <= 0.0f32 of
-    True -> Wave { sampleRate = 44100, channels = 1, samples = [] }
-    False ->
-      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec)) of
-            Just n ->
-              case n < 1 of
-                True -> 0
-                False ->
-                  case n > 4410000 of
-                    True -> 4410000
-                    False -> n
-            Nothing -> 0
+  case
+    | sampleRate <= 0 || durationSec <= 0.0f32 -> Wave { sampleRate = 44100, channels = 1, samples = [] }
+    | otherwise ->
+      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec))
+            | Just n
+              | n < 1 -> 0
+              | otherwise ->
+                case
+                  | n > 4410000 -> 4410000
+                  | otherwise -> n
+            | Nothing -> 0
           g = Math.clampF32 gain 0.0f32 1.0f32
-      in case count == 0 of
-        True -> Wave { sampleRate = sampleRate, channels = 1, samples = [] }
-        False -> Wave { sampleRate = sampleRate, channels = 1, samples = synthBeepLoop sampleRate freqHz g count 0 count [] }
+      in case
+        | count == 0 -> Wave { sampleRate = sampleRate, channels = 1, samples = [] }
+        | otherwise -> Wave { sampleRate = sampleRate, channels = 1, samples = synthBeepLoop sampleRate freqHz g count 0 count [] }
 
 -- === Multi-Voice Software Mixer ===
 
 mixLoop : Array Float32 -> &Array Float32 -> Int -> Float32 -> Int -> Int -> Array Float32
 mixLoop dst voice offset gain i rem decreases rem =
-  case rem <= 0 of
-    True -> dst
-    False ->
+  case
+    | rem <= 0 -> dst
+    | otherwise ->
       let dstIdx = offset + i
-      in case dstIdx < 0 || dstIdx >= Array.length &dst of
-        True -> mixLoop dst voice offset gain (i + 1) (rem - 1)
-        False ->
+      in case
+        | dstIdx < 0 || dstIdx >= Array.length &dst -> mixLoop dst voice offset gain (i + 1) (rem - 1)
+        | otherwise ->
           let cur = copy (Array.get &dst dstIdx)
               add = copy (Array.get voice i) * gain
               sum = Math.clampF32 (cur + add) (-1.0f32) 1.0f32
@@ -189,27 +186,26 @@ mixInto dst voice offset gain =
 
 encodePcm16Loop : &Array Float32 -> Int -> Int -> Array Byte -> Array Byte
 encodePcm16Loop samples i rem out decreases rem =
-  case rem <= 0 of
-    True -> out
-    False ->
+  case
+    | rem <= 0 -> out
+    | otherwise ->
       let s = Math.clampF32 (copy (Array.get samples i)) (-1.0f32) 1.0f32
           scaled = Float32.round (s * 32767.0f32)
-          pcm = case Float32.toInt scaled of
-            Just n ->
-              case
-                | n < -32768 -> -32768
-                | n > 32767 -> 32767
-                | otherwise -> n
-            Nothing -> 0
+          pcm = case Float32.toInt scaled
+            | Just n
+              | n < -32768 -> -32768
+              | n > 32767 -> 32767
+              | otherwise -> n
+            | Nothing -> 0
           out = pushLe16 out pcm
       in encodePcm16Loop samples (i + 1) (rem - 1) out
 
 encodeWav : &Wave -> Result AudioErr (Array Byte)
 encodeWav w =
   let nSamples = Array.length &w.samples
-  in case w.sampleRate <= 0 || w.sampleRate > 384000 || (w.channels != 1 && w.channels != 2) || nSamples % w.channels != 0 || nSamples > 1073741800 of
-    True -> Err InvalidWaveParams
-    False ->
+  in case
+    | w.sampleRate <= 0 || w.sampleRate > 384000 || (w.channels != 1 && w.channels != 2) || nSamples % w.channels != 0 || nSamples > 1073741800 -> Err InvalidWaveParams
+    | otherwise ->
       let dataSize = nSamples * 2
           byteRate = w.sampleRate * w.channels * 2
           blockAlign = w.channels * 2
@@ -234,9 +230,9 @@ encodeWav w =
 
 decodePcm16Loop : &Array Byte -> Int -> Int -> Array Float32 -> Array Float32
 decodePcm16Loop bs off rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let pcm = readLe16S bs off
           f = Math.clampF32 (Float32.fromInt pcm / 32767.0f32) (-1.0f32) 1.0f32
       in decodePcm16Loop bs (off + 2) (rem - 1) (Array.push acc f)
@@ -247,27 +243,27 @@ scanWavChunks :
   Int -> Int ->
   Result AudioErr (Int, Int, Int, Int)
 scanWavChunks bs pos rem gotFmt audioFmt ch sr bits dataOff dataSize decreases rem =
-  case rem <= 0 || pos + 8 > Array.length bs of
-    True ->
-      case gotFmt && dataOff >= 0 of
-        True ->
-          case audioFmt == 1 && bits == 16 && (ch == 1 || ch == 2) && sr > 0 && sr <= 384000 of
-            True -> Ok (sr, ch, dataOff, dataSize)
-            False -> Err UnsupportedWavFormat
-        False -> Err TruncatedWav
-    False ->
+  case
+    | rem <= 0 || pos + 8 > Array.length bs ->
+      case
+        | gotFmt && dataOff >= 0 ->
+          case
+            | audioFmt == 1 && bits == 16 && (ch == 1 || ch == 2) && sr > 0 && sr <= 384000 -> Ok (sr, ch, dataOff, dataSize)
+            | otherwise -> Err UnsupportedWavFormat
+        | otherwise -> Err TruncatedWav
+    | otherwise ->
       let cSize = readLe32U bs (pos + 4)
           payloadOff = pos + 8
-      in case payloadOff + cSize > Array.length bs of
-        True -> Err TruncatedWav
-        False ->
+      in case
+        | payloadOff + cSize > Array.length bs -> Err TruncatedWav
+        | otherwise ->
           let pad = cSize % 2
               nextPos = payloadOff + cSize + pad
           in case
             | fourccEq bs pos 102 109 116 32 -> -- "fmt "
-              case cSize < 16 of
-                True -> Err InvalidWavHeader
-                False ->
+              case
+                | cSize < 16 -> Err InvalidWavHeader
+                | otherwise ->
                   let fmt = readLe16U bs payloadOff
                       c = readLe16U bs (payloadOff + 2)
                       rate = readLe32U bs (payloadOff + 4)
@@ -281,16 +277,16 @@ scanWavChunks bs pos rem gotFmt audioFmt ch sr bits dataOff dataSize decreases r
 decodeWav : &Array Byte -> Result AudioErr Wave
 decodeWav bs =
   let n = Array.length bs
-  in case n < 44 of
-    True -> Err TruncatedWav
-    False ->
-      case fourccEq bs 0 82 73 70 70 && fourccEq bs 8 87 65 86 69 of
-        False -> Err InvalidWavHeader
-        True ->
+  in case
+    | n < 44 -> Err TruncatedWav
+    | otherwise ->
+      case
+        | not (fourccEq bs 0 82 73 70 70 && fourccEq bs 8 87 65 86 69) -> Err InvalidWavHeader
+        | otherwise ->
           let (sr, ch, dataOff, dataSize) = try scanWavChunks bs 12 64 False 0 0 0 0 (-1) 0
-          in case dataSize % (ch * 2) != 0 of
-            True -> Err TruncatedWav
-            False ->
+          in case
+            | dataSize % (ch * 2) != 0 -> Err TruncatedWav
+            | otherwise ->
               let samples = decodePcm16Loop bs dataOff (dataSize / 2) []
               in Ok (Wave { sampleRate = sr, channels = ch, samples = samples })
 
@@ -302,12 +298,12 @@ test_audio_wav_and_mixer () =
       mixBuf = mixInto mixBuf &tone.samples 0 1.0f32
       mixBuf = mixInto mixBuf &sq.samples 0 0.5f32
       mixed = Wave { sampleRate = 8000, channels = 1, samples = mixBuf }
-  in case encodeWav &mixed of
-    Err _ -> False
-    Ok wavBytes ->
-      case decodeWav &wavBytes of
-        Err _ -> False
-        Ok decoded ->
+  in case encodeWav &mixed
+    | Err _ -> False
+    | Ok wavBytes ->
+      case decodeWav &wavBytes
+        | Err _ -> False
+        | Ok decoded ->
           let okMeta = decoded.sampleRate == 8000 && decoded.channels == 1
                 && Array.length &decoded.samples == Array.length &mixed.samples
                 && Array.length &decoded.samples == 80
@@ -317,9 +313,9 @@ test_audio_wav_and_mixer () =
               -- Discriminating fuzz regressions:
               -- 1. Out-of-range sampleRate (7,121,988 Hz, caught by libFuzzer) must be rejected by decodeWav
               badSrWav = Array.set wavBytes 26 108u8
-              okBadSr = case decodeWav &badSrWav of
-                Err UnsupportedWavFormat -> True
-                _ -> False
+              okBadSr = case decodeWav &badSrWav
+                | Err UnsupportedWavFormat -> True
+                | _ -> False
               -- 2. Stereo WAV with odd sample count (dataSize = 2 bytes = half a frame) must be rejected
               badStereoWav =
                 [ 82u8, 73u8, 70u8, 70u8, 38u8, 0u8, 0u8, 0u8
@@ -327,13 +323,13 @@ test_audio_wav_and_mixer () =
                 , 16u8, 0u8, 0u8, 0u8, 1u8, 0u8, 2u8, 0u8
                 , 68u8, 172u8, 0u8, 0u8, 16u8, 177u8, 2u8, 0u8
                 , 4u8, 0u8, 16u8, 0u8, 100u8, 97u8, 116u8, 97u8
-                , 2u8, 0u8, 0u8, 0u8, 0u8, 0u8 ]
-              okBadStereo = case decodeWav &badStereoWav of
-                Err TruncatedWav -> True
-                _ -> False
+                , 2u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+              okBadStereo = case decodeWav &badStereoWav
+                | Err TruncatedWav -> True
+                | _ -> False
               -- 3. encodeWav rejects odd-length stereo Wave consistently
               oddStereo = Wave { sampleRate = 44100, channels = 2, samples = [0.0f32] }
-              okOddStereo = case encodeWav &oddStereo of
-                Err InvalidWaveParams -> True
-                _ -> False
+              okOddStereo = case encodeWav &oddStereo
+                | Err InvalidWaveParams -> True
+                | _ -> False
           in okMeta && okErr && okBadSr && okBadStereo && okOddStereo

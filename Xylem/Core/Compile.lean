@@ -85,6 +85,20 @@ def typeCheckModules (sources : List (String × String)) : Except CompileError (
     | some em => tmods ++ [em]
     | none => tmods
 
+/-- Check the actual ANF after drop hoisting. A loop self call is legal only on a
+    return edge; in particular never as the RHS of a let with a pending destructor. -/
+private def loopEdgesTail (fuel : Nat) (self : String) (tail : Bool) (e : CoreExpr) : Bool :=
+  match fuel with
+  | 0 => false
+  | n+1 =>
+    let go := loopEdgesTail n self tail
+    match e with
+    | .callDirect name .. => name != self || tail
+    | .letVal _ _ rhs body => loopEdgesTail n self false rhs && go body
+    | .caseBool _ yes no _ => go yes && go no
+    | .caseInt _ bs other _ => bs.all (go ·.2) && go other
+    | _ => true
+
 /-- Compile a set of `(fileName, sourceText)` modules into a single monomorphic `CoreProgram`
     with deterministic drops inserted. The entry module is the module defining `main` (or the last
     module in topological order if compiling libraries). -/
@@ -99,7 +113,15 @@ def compileModulesToCore (sources : List (String × String)) : Except CompileErr
 
   -- 5. Fail-closed deterministic affine drop insertion + early / pre-tail-call drop hoisting
   match insertProgramDropsChecked rawProg with
-  | .ok p => return hoistEarlyDropsProgram p
+  | .ok p =>
+    let result := hoistEarlyDropsProgram p
+    for f in result.functions do
+      if isLoopInstance f.name && !loopEdgesTail (coreExprDepth f.body + 1) f.name true f.body then
+        let base := (f.name.splitOn "$$").headD f.name
+        let src := orderedTMods.findSome? fun m => (m.functions.find? (·.name == base)).map (m.file, ·.span)
+        let (file, span) := src.getD ("<loop>", Span.point {offset := 0, line := 1, col := 1})
+        throw { file, span, message := "`recur` would leave a drop or cleanup after the call; transfer the owner or finish cleanup before continuing" }
+    return result
   | .error msg => throw { file := "<drop-reuse>", span := Span.point { offset := 0, line := 1, col := 1 }, message := msg }
 
 def compileToCore (source : String) : Except CompileError CoreProgram :=

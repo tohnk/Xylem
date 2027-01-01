@@ -989,12 +989,12 @@ typedef struct XyArena {
     uint8_t **slabs;
 } XyArena;
 
-XyArena *xylem_arena_new(int64_t elem_size) {
+static XyArena *xylem_arena_with_uid(int64_t elem_size, uint32_t uid) {
     if (elem_size <= 0) {
         elem_size = 1;
     }
     XyArena *a = (XyArena *)xylem_alloc((int64_t)sizeof(XyArena));
-    a->uid = xylem_next_arena_uid();
+    a->uid = uid;
     a->len = 0;
     a->elem_size = elem_size;
     a->slab_count = 0;
@@ -1003,12 +1003,17 @@ XyArena *xylem_arena_new(int64_t elem_size) {
     return a;
 }
 
-uint32_t xylem_arena_uid(const XyArena *a) {
-    return a->uid;
+XyArena *xylem_arena_new(int64_t elem_size) {
+    return xylem_arena_with_uid(elem_size, xylem_next_arena_uid());
 }
 
-void xylem_arena_set_uid(XyArena *a, uint32_t uid) {
-    a->uid = uid;
+/* Like slot map copies, an arena copy must not advance the ID sequence. */
+XyArena *xylem_arena_clone_shell(const XyArena *src) {
+    return xylem_arena_with_uid(src->elem_size, src->uid);
+}
+
+uint32_t xylem_arena_uid(const XyArena *a) {
+    return a->uid;
 }
 
 int64_t xylem_arena_len(const XyArena *a) {

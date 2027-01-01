@@ -599,6 +599,7 @@ structure OwnCtx where
   nextScope : Nat
   taskScopeBarrier : Option Nat := none
   inTrapCatchPure : Bool := false
+  loopSelf : Option String := none
 
 def isPlaceExpr : TExpr -> Bool
   | .localVar _ _ _ => true
@@ -618,6 +619,8 @@ structure RegionSink where
   /-- Set for values handed to a spawned task: loans on variables at this scope or deeper may never
       arrive, not even later through a channel, because the task can outlive them. -/
   taskBarrier? : Option Nat := none
+  /-- A back edge cannot hold a loan of the iteration frame it replaces. -/
+  recur : Bool := false
   span : Span
   deriving Repr
 
@@ -1984,6 +1987,11 @@ private def walkExpr (fuel : Nat) (ctx : OwnCtx) (env : OwnEnv) (liveAfter : Lis
           if tyContainsFnOrVar 64 ctx.file sp ctx.tenv [] ctx.subst (TExpr.ty envArg) then
             throw { file := ctx.file, span := sp, message := "`Trap.catchPure` environment cannot contain function values or opaque type variables (could smuggle `shell` effects)" }
       let (env1, argRTys) <- walkOperands (walkExpr fuel' argCtx) ctx sp env0 liveAfter (held ++ [calRTy]) args
+      if let .topRef name .. := callee then
+        if ctx.loopSelf == some name then
+          for arg in argRTys do
+            for r in ← liftRegion (collectRegionsAtPolarity 256 ctx.file sp true arg) do
+              addSink { region := r, allowedLts := [], isFnCap := false, onlyForbid := true, recur := true, span := sp }
       -- Structured concurrency safety: spawned tasks join when `Task.scope` exits, so
       -- `Task.spawn` (and any helper receiving a `Scope` handle) may NEVER borrow locals
       -- declared inside the scope (or any local inside a separate `Scope`-taking helper).
@@ -2133,10 +2141,13 @@ private def checkRegionReachability (file fnName : String) (st : RegionState) : 
   let anyLoan := reachFrom st (loans.map Prod.fst)
   for sink in st.sinks do
     let namedOnly := !sink.onlyForbid && !sink.allowOuterNonHrtb
-    if (namedOnly || sink.taskBarrier?.isSome) && anyLoan.getD sink.region true then
+    if (namedOnly || sink.taskBarrier?.isSome || sink.recur) && anyLoan.getD sink.region true then
       for (r, o) in loans do
         if let .localOwner vname _ _ := o then
           if (reachFrom st [r]).getD sink.region true then
+            if sink.recur then
+              throw { file, span := sink.span
+                    , message := s!"`recur` cannot carry a borrow of iteration-local `{vname}` across a constant-stack back edge; carry the owner instead" }
             match sink.taskBarrier? with
             | some barrier => if isLoanFrom barrier o then throw (taskBorrowError file sink.span barrier vname)
             | none =>
@@ -2174,8 +2185,12 @@ def checkModuleOwnership (tm : TModule) : Except OwnershipError Unit := do
   for f in tm.functions do
     let ctx : OwnCtx :=
       { file := tm.file, tenv := tenv, subst := tm.subst, linVars := f.linearVars, nextScope := 1
-      , taskScopeBarrier := none }
-    let ((), st) <- (checkFunction tm.file ctx f).run {}
-    checkRegionReachability tm.file f.displayName st
+      , taskScopeBarrier := none, loopSelf := if f.name.contains "$loop$" then some f.name else none }
+    let check := do
+      let ((), st) <- (checkFunction tm.file ctx f).run {}
+      checkRegionReachability tm.file f.displayName st
+    check.mapError fun e =>
+      if ctx.loopSelf.isNone then e else
+        { e with message := e.message.replace (loopParamSuffix ++ "`") "`" }
 
 end Xylem.Core

@@ -13,60 +13,60 @@ core module Std.Result exposing
 
 isOk : &Result (linear e) (linear a) -> Bool
 isOk r =
-  case r of
-    Ok _ -> True
-    Err _ -> False
+  case r
+    | Ok _ -> True
+    | Err _ -> False
 
 isErr : &Result (linear e) (linear a) -> Bool
 isErr r =
-  case r of
-    Ok _ -> False
-    Err _ -> True
+  case r
+    | Ok _ -> False
+    | Err _ -> True
 
 map : Result (linear e) (linear a) -> (linear a -> linear b) -> Result (linear e) (linear b)
 map r f =
-  case r of
-    Ok v -> Ok (f v)
-    Err e -> Err e
+  case r
+    | Ok v -> Ok (f v)
+    | Err e -> Err e
 
 mapErr : Result (linear e1) (linear a) -> (linear e1 -> linear e2) -> Result (linear e2) (linear a)
 mapErr r f =
-  case r of
-    Ok v -> Ok v
-    Err e -> Err (f e)
+  case r
+    | Ok v -> Ok v
+    | Err e -> Err (f e)
 
 andThen : Result (linear e) (linear a) -> (linear a -> Result (linear e) (linear b)) -> Result (linear e) (linear b)
 andThen r f =
-  case r of
-    Ok v -> f v
-    Err e -> Err e
+  case r
+    | Ok v -> f v
+    | Err e -> Err e
 
 orElse : Result (linear e1) (linear a) -> (linear e1 -> Result (linear e2) (linear a)) -> Result (linear e2) (linear a)
 orElse r f =
-  case r of
-    Ok v -> Ok v
-    Err e -> f e
+  case r
+    | Ok v -> Ok v
+    | Err e -> f e
 
 unwrapOr : Result e a -> a -> a
 unwrapOr r fallback =
-  case r of
-    Ok v -> v
-    Err _ -> fallback
+  case r
+    | Ok v -> v
+    | Err _ -> fallback
 
 unwrapOrElse : Result (linear e) (linear a) -> (linear e -> linear a) -> linear a
 unwrapOrElse r f =
-  case r of
-    Ok v -> v
-    Err e -> f e
+  case r
+    | Ok v -> v
+    | Err e -> f e
 
 toMaybe : Result e (linear a) -> Maybe (linear a)
 toMaybe r =
-  case r of
-    Ok v -> Just v
-    Err _ -> Nothing
+  case r
+    | Ok v -> Just v
+    | Err _ -> Nothing
 
 errToMaybe : Result (linear e) a -> Maybe (linear e)
 errToMaybe r =
-  case r of
-    Ok _ -> Nothing
-    Err e -> Just e
+  case r
+    | Ok _ -> Nothing
+    | Err e -> Just e

@@ -15,76 +15,81 @@ isWsByte b = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 
 trimStartLoop : StrSlice -> Int -> Int -> Int
 trimStartLoop sv idx rem decreases rem =
-  case rem <= 0 of
-    True -> idx
-    False ->
-      case isWsByte (StrSlice.byteAt sv idx) of
-        True -> trimStartLoop sv (idx + 1) (rem - 1)
-        False -> idx
+  case
+    | rem <= 0 -> idx
+    | otherwise ->
+      case
+        | isWsByte (StrSlice.byteAt sv idx) -> trimStartLoop sv (idx + 1) (rem - 1)
+        | otherwise -> idx
+
+-- Whitespace is ASCII, so neither trim loop can stop inside a UTF-8 character.
+-- Keep the original view if the byte range fails the boundary check.
+trimmedView : StrSlice 'a -> Int -> Int -> StrSlice 'a
+trimmedView sv start stop =
+  case StrSlice.trySub sv start stop
+    | Just part -> part
+    | Nothing -> sv
 
 -- Drop leading ASCII spaces, tabs, and line breaks.
 trimStart : StrSlice 'a -> StrSlice 'a
 trimStart sv =
   let n = StrSlice.len sv
-  in StrSlice.sub sv (trimStartLoop sv 0 n) n
+  in trimmedView sv (trimStartLoop sv 0 n) n
 
 trimEndLoop : StrSlice -> Int -> Int
 trimEndLoop sv endIdx decreases endIdx =
-  case endIdx <= 0 of
-    True -> 0
-    False ->
-      case isWsByte (StrSlice.byteAt sv (endIdx - 1)) of
-        True -> trimEndLoop sv (endIdx - 1)
-        False -> endIdx
+  case
+    | endIdx <= 0 -> 0
+    | otherwise ->
+      case
+        | isWsByte (StrSlice.byteAt sv (endIdx - 1)) -> trimEndLoop sv (endIdx - 1)
+        | otherwise -> endIdx
 
 -- Drop trailing ASCII spaces, tabs, and line breaks.
 trimEnd : StrSlice 'a -> StrSlice 'a
-trimEnd sv = StrSlice.sub sv 0 (trimEndLoop sv (StrSlice.len sv))
+trimEnd sv = trimmedView sv 0 (trimEndLoop sv (StrSlice.len sv))
 
 trim : StrSlice 'a -> StrSlice 'a
 trim sv = trimEnd (trimStart sv)
 
-matchesAt : StrSlice -> StrSlice -> Int -> Int -> Int -> Bool
-matchesAt sv needle pos i rem decreases rem =
-  case rem <= 0 of
-    True -> True
-    False ->
-      case StrSlice.byteAt sv (pos + i) == StrSlice.byteAt needle i of
-        True -> matchesAt sv needle pos (i + 1) (rem - 1)
-        False -> False
+-- A matched delimiter starts and ends on UTF-8 boundaries. Use the checked
+-- view operation so even an invalid offset cannot trap.
+pushSegment : StrSlice 'a -> Int -> Int -> Array (StrSlice 'a) -> Array (StrSlice 'a)
+pushSegment sv start stop acc =
+  case StrSlice.trySub sv start stop
+    | Just part -> Array.push acc part
+    | Nothing -> acc
 
-splitLoop : StrSlice 'a -> StrSlice -> Int -> Int -> Int -> Array (StrSlice 'a) -> Array (StrSlice 'a)
+splitLoop : StrSlice 'a -> Char -> Int -> Int -> Int -> Array (StrSlice 'a) -> Array (StrSlice 'a)
 splitLoop sv delim segStart pos rem acc decreases rem =
   let n = StrSlice.len sv
-      dlen = StrSlice.len delim
+      width = Char.utf8Length delim
   in case
-    | rem <= 0 || pos + dlen > n -> Array.push acc (StrSlice.sub sv segStart n)
-    | matchesAt sv delim pos 0 dlen ->
-      let next = pos + dlen
-      in splitLoop sv delim next next (rem - 1) (Array.push acc (StrSlice.sub sv segStart pos))
+    | rem <= 0 || pos >= n -> pushSegment sv segStart n acc
+    | width > 0 && width <= 4 && pos <= n - width && StrSlice.charAt sv pos == Just delim ->
+      let next = pos + width
+      in splitLoop sv delim next next (rem - 1) (pushSegment sv segStart pos acc)
     | otherwise -> splitLoop sv delim segStart (pos + 1) (rem - 1) acc
 
 -- Split on every occurrence of `delim`. Always returns at least one piece; adjacent delimiters give empty pieces.
 split : StrSlice 'a -> Char -> Array (StrSlice 'a)
-split sv delim =
-  let needle = String.pushChar "" delim
-  in splitLoop sv (String.asSlice &needle) 0 0 (StrSlice.len sv + 1) []
+split sv delim = splitLoop sv delim 0 0 (StrSlice.len sv) []
 
 -- The first character and the rest of the view, or `Nothing` at the end.
 nextChar : StrSlice 'a -> Maybe (Char, StrSlice 'a)
 nextChar sv =
-  case StrSlice.charAt sv 0 of
-    Nothing -> Nothing
-    Just c -> Just (c, StrSlice.sub sv (Char.utf8Length c) (StrSlice.len sv))
+  case StrSlice.charAt sv 0
+    | Nothing -> Nothing
+    | Just c -> Just (c, StrSlice.sub sv (Char.utf8Length c) (StrSlice.len sv))
 
 charsLoop : StrSlice -> Int -> Int -> Array Char -> Array Char
 charsLoop sv pos rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
-      case StrSlice.charAt sv pos of
-        Nothing -> acc
-        Just c -> charsLoop sv (pos + Char.utf8Length c) (rem - 1) (Array.push acc c)
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
+      case StrSlice.charAt sv pos
+        | Nothing -> acc
+        | Just c -> charsLoop sv (pos + Char.utf8Length c) (rem - 1) (Array.push acc c)
 
 chars : StrSlice -> Array Char
 chars sv = charsLoop sv 0 (StrSlice.len sv) []
@@ -100,9 +105,9 @@ test_strslice_ops () =
       okChars = chars (trim sv) == ['c', 'a', 'f', 'é', ' ', '🚀'] && Array.length &(chars (String.asSlice &"")) == 0
       okCharAt = StrSlice.charAt (trim sv) 3 == Just 'é' && StrSlice.charAt (trim sv) 4 == Nothing
         && StrSlice.charAt (trim sv) 10 == Nothing && StrSlice.charAt (trim sv) (-1) == Nothing
-      okNext = case nextChar (String.asSlice &"🚀x") of
-        Just (c, rest) -> c == '🚀' && StrSlice.toString rest == "x"
-        Nothing -> False
+      okNext = case nextChar (String.asSlice &"🚀x")
+        | Just (c, rest) -> c == '🚀' && StrSlice.toString rest == "x"
+        | Nothing -> False
       csv = ",a,,b,"
       parts = split (String.asSlice &csv) ','
       okSplit = Array.length &parts == 5

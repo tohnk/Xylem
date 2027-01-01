@@ -1,0 +1,7 @@
+proof Core.Query
+
+-- The statistics loops keep the original end index. The path loop counts down
+-- the number of segments instead. StrSlice is represented as String in HOL.
+traps_unless statsArrLoop (xs : Array JsonValue) (i : Int) (n : Int) (acc : JsonStats) (rem : Int) : 0 <= i /\ n <= Array.length xs
+traps_unless statsObjLoop (kvs : Array (String, JsonValue)) (i : Int) (n : Int) (acc : JsonStats) (rem : Int) : 0 <= i /\ n <= Array.length kvs
+traps_unless querySegments (cur : JsonValue) (segs : Array String) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length segs

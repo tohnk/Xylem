@@ -48,45 +48,45 @@ step : Ent -> Float32 -> Ent
 step e dt = { e | at = e.at + Vec2.scale e.vel dt }
 
 hurt : Ent -> Int32 -> Ent
-hurt e d = case d < 0i32 || d >= e.hp of
-  True -> { e | hp = 0i32 }
-  False -> { e | hp = e.hp - d }
+hurt e d = case d < 0i32 || d >= e.hp
+  | True -> { e | hp = 0i32 }
+  | False -> { e | hp = e.hp - d }
 
 heal : Ent -> Ent
-heal e = case e.hp < 100i32 && e.hp >= 0i32 of
-  True -> { e | hp = e.hp + 5i32 }
-  False -> e
+heal e = case e.hp < 100i32 && e.hp >= 0i32
+  | True -> { e | hp = e.hp + 5i32 }
+  | False -> e
 
 isDead : &Ent -> Bool
 isDead e = e.hp == 0i32
 
 spend : Ent -> UInt32 -> Maybe Ent
-spend e n = case n <= e.gold of
-  True -> Just ({ e | gold = e.gold - n })
-  False -> Nothing
+spend e n = case n <= e.gold
+  | True -> Just ({ e | gold = e.gold - n })
+  | False -> Nothing
 
 half : Int32 -> Int32 -> Int32
-half a b = case b == 0i32 || b == -1i32 of
-  True -> 0i32
-  False -> a / b
+half a b = case b == 0i32 || b == -1i32
+  | True -> 0i32
+  | False -> a / b
 
 flip : Vec2 -> Vec2
 flip v = { v | x = v.y, y = v.x }
 
 toSmall : Int -> Int32
-toSmall n = case Int32.fromInt n of
-  Just s -> s
-  Nothing -> 0i32
+toSmall n = case Int32.fromInt n
+  | Just s -> s
+  | Nothing -> 0i32
 
 cap : Int32 -> Int32
-cap n = case n of
-  0i32 -> 1i32
-  _ -> n
+cap n = case n
+  | 0i32 -> 1i32
+  | _ -> n
 
 score : UInt64 -> UInt64
-score x = case x < 1000u64 of
-  True -> x * 2u64 + 1u64
-  False -> x
+score x = case x < 1000u64
+  | True -> x * 2u64 + 1u64
+  | False -> x
 
 big : Int32
 big = Int32.maxValue
@@ -198,18 +198,18 @@ def gameClaimProof (claim : String) (steps : List String) (defs tactic : String)
 /-- Functions that strict mode must refuse, because they can trap: `(type, body of f a b)`. -/
 def canTrap : List (String × String) :=
   [ ("Int32", "a + b"), ("Int32", "a - b"), ("Int32", "a * b"), ("Int32", "a / b"), ("Int32", "a % b"), ("Int32", "-a - (b - b)")
-  , ("Int32", "case b == 0i32 of\n  True -> a\n  False -> a / b")
-  , ("Int32", "case a > 0i32 && b > 0i32 of\n  True -> a + b\n  False -> a")
-  , ("UInt32", "a + b"), ("UInt32", "a - b"), ("UInt32", "a % b"), ("UInt64", "a * b"), ("UInt64", "case a > b of\n  True -> b - a\n  False -> b")
+  , ("Int32", "case b == 0i32\n  | True -> a\n  | False -> a / b")
+  , ("Int32", "case a > 0i32 && b > 0i32\n  | True -> a + b\n  | False -> a")
+  , ("UInt32", "a + b"), ("UInt32", "a - b"), ("UInt32", "a % b"), ("UInt64", "a * b"), ("UInt64", "case a > b\n  | True -> b - a\n  | False -> b")
   , ("Float32", "a + b"), ("Float32", "a / b"), ("Float32", "Float32.sqrt a + (b - b)"), ("Vec2", "a + b"), ("Vec3", "Vec3.cross a b")
   , ("Vec4", "Vec4.scale a (Vec4.dot a b)") ]
 
 /-- Like `canTrap`, but guarded so that no input traps. -/
 def cannotTrap : List (String × String) :=
-  [ ("Int32", "case b > 0i32 of\n  True -> a % b\n  False -> a"), ("Int32", "case b == 0i32 || b == -1i32 of\n  True -> b\n  False -> a / b")
-  , ("Int32", "case a > -100i32 && a < 100i32 && b == 7i32 of\n  True -> (a + b) * 2i32 - a\n  False -> b")
-  , ("UInt32", "case a > b of\n  True -> a - b\n  False -> b - a"), ("UInt64", "case b of\n  0u64 -> a\n  _ -> a / b")
-  , ("Float32", "case a < b of\n  True -> -a\n  False -> Float32.abs b"), ("Vec3", "case a == b of\n  True -> -a\n  False -> { b | x = a.y }") ]
+  [ ("Int32", "case b > 0i32\n  | True -> a % b\n  | False -> a"), ("Int32", "case b == 0i32 || b == -1i32\n  | True -> b\n  | False -> a / b")
+  , ("Int32", "case a > -100i32 && a < 100i32 && b == 7i32\n  | True -> (a + b) * 2i32 - a\n  | False -> b")
+  , ("UInt32", "case a > b\n  | True -> a - b\n  | False -> b - a"), ("UInt64", "case b\n  | 0u64 -> a\n  | _ -> a / b")
+  , ("Float32", "case a < b\n  | True -> -a\n  | False -> Float32.abs b"), ("Vec3", "case a == b\n  | True -> -a\n  | False -> { b | x = a.y }") ]
 
 def binaryFunction (ty body : String) : String :=
   s!"core module Num exposing (f)\n\nf : {ty} -> {ty} -> {ty}\nf a b =\n  " ++ body.replace "\n" "\n  " ++ "\n"

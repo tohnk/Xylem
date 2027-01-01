@@ -118,27 +118,27 @@ pushF64BE buf v = pushU64BE buf (Float.toBits v)
 
 readU16LE : Slice 'a Byte -> Int -> Maybe Int
 readU16LE sl off =
-  case off >= 0 && off <= Slice.len sl - 2 of
-    False -> Nothing
-    True ->
+  case
+    | not (off >= 0 && off <= Slice.len sl - 2) -> Nothing
+    | otherwise ->
       let b0 = Byte.toInt (copy (Slice.get sl off))
           b1 = Byte.toInt (copy (Slice.get sl (off + 1)))
       in Just (Int.bitOr b0 (Int.shl b1 8))
 
 readU16BE : Slice 'a Byte -> Int -> Maybe Int
 readU16BE sl off =
-  case off >= 0 && off <= Slice.len sl - 2 of
-    False -> Nothing
-    True ->
+  case
+    | not (off >= 0 && off <= Slice.len sl - 2) -> Nothing
+    | otherwise ->
       let b0 = Byte.toInt (copy (Slice.get sl off))
           b1 = Byte.toInt (copy (Slice.get sl (off + 1)))
       in Just (Int.bitOr (Int.shl b0 8) b1)
 
 readU32LE : Slice 'a Byte -> Int -> Maybe UInt32
 readU32LE sl off =
-  case off >= 0 && off <= Slice.len sl - 4 of
-    False -> Nothing
-    True ->
+  case
+    | not (off >= 0 && off <= Slice.len sl - 4) -> Nothing
+    | otherwise ->
       let b0 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl off)))
           b1 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 1))))
           b2 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 2))))
@@ -148,9 +148,9 @@ readU32LE sl off =
 
 readU32BE : Slice 'a Byte -> Int -> Maybe UInt32
 readU32BE sl off =
-  case off >= 0 && off <= Slice.len sl - 4 of
-    False -> Nothing
-    True ->
+  case
+    | not (off >= 0 && off <= Slice.len sl - 4) -> Nothing
+    | otherwise ->
       let b0 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl off)))
           b1 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 1))))
           b2 = UInt32.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 2))))
@@ -160,21 +160,21 @@ readU32BE sl off =
 
 readI32LE : Slice 'a Byte -> Int -> Maybe Int32
 readI32LE sl off =
-  case readU32LE sl off of
-    Just u -> Just (Int32.fromUInt32 u)
-    Nothing -> Nothing
+  case readU32LE sl off
+    | Just u -> Just (Int32.fromUInt32 u)
+    | Nothing -> Nothing
 
 readI32BE : Slice 'a Byte -> Int -> Maybe Int32
 readI32BE sl off =
-  case readU32BE sl off of
-    Just u -> Just (Int32.fromUInt32 u)
-    Nothing -> Nothing
+  case readU32BE sl off
+    | Just u -> Just (Int32.fromUInt32 u)
+    | Nothing -> Nothing
 
 readU64LE : Slice 'a Byte -> Int -> Maybe UInt64
 readU64LE sl off =
-  case off >= 0 && off <= Slice.len sl - 8 of
-    False -> Nothing
-    True ->
+  case
+    | not (off >= 0 && off <= Slice.len sl - 8) -> Nothing
+    | otherwise ->
       let b0 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl off)))
           b1 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 1))))
           b2 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 2))))
@@ -189,9 +189,9 @@ readU64LE sl off =
 
 readU64BE : Slice 'a Byte -> Int -> Maybe UInt64
 readU64BE sl off =
-  case off >= 0 && off <= Slice.len sl - 8 of
-    False -> Nothing
-    True ->
+  case
+    | not (off >= 0 && off <= Slice.len sl - 8) -> Nothing
+    | otherwise ->
       let b0 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl off)))
           b1 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 1))))
           b2 = UInt64.wrappingFromInt (Byte.toInt (copy (Slice.get sl (off + 2))))
@@ -206,51 +206,51 @@ readU64BE sl off =
 
 readI64LE : Slice 'a Byte -> Int -> Maybe Int
 readI64LE sl off =
-  case readU64LE sl off of
-    Just u -> Just (UInt64.wrappingToInt u)
-    Nothing -> Nothing
+  case readU64LE sl off
+    | Just u -> Just (UInt64.wrappingToInt u)
+    | Nothing -> Nothing
 
 readI64BE : Slice 'a Byte -> Int -> Maybe Int
 readI64BE sl off =
-  case readU64BE sl off of
-    Just u -> Just (UInt64.wrappingToInt u)
-    Nothing -> Nothing
+  case readU64BE sl off
+    | Just u -> Just (UInt64.wrappingToInt u)
+    | Nothing -> Nothing
 
 readF32LE : Slice 'a Byte -> Int -> Maybe Float32
 readF32LE sl off =
-  case readU32LE sl off of
-    Just u -> Float32.fromBits u
-    Nothing -> Nothing
+  case readU32LE sl off
+    | Just u -> Float32.fromBits u
+    | Nothing -> Nothing
 
 readF32BE : Slice 'a Byte -> Int -> Maybe Float32
 readF32BE sl off =
-  case readU32BE sl off of
-    Just u -> Float32.fromBits u
-    Nothing -> Nothing
+  case readU32BE sl off
+    | Just u -> Float32.fromBits u
+    | Nothing -> Nothing
 
 readF64LE : Slice 'a Byte -> Int -> Maybe Float
 readF64LE sl off =
-  case readU64LE sl off of
-    Just u -> Float.fromBits u
-    Nothing -> Nothing
+  case readU64LE sl off
+    | Just u -> Float.fromBits u
+    | Nothing -> Nothing
 
 readF64BE : Slice 'a Byte -> Int -> Maybe Float
 readF64BE sl off =
-  case readU64BE sl off of
-    Just u -> Float.fromBits u
-    Nothing -> Nothing
+  case readU64BE sl off
+    | Just u -> Float.fromBits u
+    | Nothing -> Nothing
 
 hexDigitByte : Int -> Byte
 hexDigitByte n =
-  case n < 10 of
-    True -> Byte.wrappingFromInt (48 + n)
-    False -> Byte.wrappingFromInt (87 + n)
+  case
+    | n < 10 -> Byte.wrappingFromInt (48 + n)
+    | otherwise -> Byte.wrappingFromInt (87 + n)
 
 toHexLoop : Slice 'a Byte -> Int -> Int -> Array Byte -> Array Byte
 toHexLoop sl i n acc decreases n - i =
-  case i >= n of
-    True -> acc
-    False ->
+  case
+    | i >= n -> acc
+    | otherwise ->
       let b = Byte.toInt (copy (Slice.get sl i))
           hi = hexDigitByte (Int.lshr b 4)
           lo = hexDigitByte (Int.bitAnd b 15)
@@ -261,9 +261,9 @@ toHexLoop sl i n acc decreases n - i =
 toHex : Slice 'a Byte -> String
 toHex sl =
   let raw = toHexLoop sl 0 (Slice.len sl) []
-  in case String.fromUtf8 raw of
-    Ok s -> s
-    Err _ -> ""
+  in case String.fromUtf8 raw
+    | Ok s -> s
+    | Err _ -> ""
 
 parseHexNibble : Int -> Int
 parseHexNibble c =
@@ -275,65 +275,65 @@ parseHexNibble c =
 
 fromHexLoop : StrSlice 'a -> Int -> Int -> Array Byte -> Maybe (Array Byte)
 fromHexLoop s i n acc decreases n - i =
-  case i >= n of
-    True -> Just acc
-    False ->
+  case
+    | i >= n -> Just acc
+    | otherwise ->
       let hi = parseHexNibble (Byte.toInt (StrSlice.byteAt s i))
           lo = parseHexNibble (Byte.toInt (StrSlice.byteAt s (i + 1)))
-      in case hi < 0 || lo < 0 of
-        True -> Nothing
-        False ->
+      in case
+        | hi < 0 || lo < 0 -> Nothing
+        | otherwise ->
           let b = Byte.wrappingFromInt (Int.bitOr (Int.shl hi 4) lo)
           in fromHexLoop s (i + 2) n (Array.push acc b)
 
 fromHex : StrSlice 'a -> Maybe (Array Byte)
 fromHex s =
   let n = StrSlice.len s
-  in case n % 2 != 0 of
-    True -> Nothing
-    False -> fromHexLoop s 0 n []
+  in case
+    | n % 2 != 0 -> Nothing
+    | otherwise -> fromHexLoop s 0 n []
 
 sliceEqLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Bool
 sliceEqLoop a b i n decreases n - i =
-  case i >= n of
-    True -> True
-    False ->
-      case copy (Slice.get a i) == copy (Slice.get b i) of
-        True -> sliceEqLoop a b (i + 1) n
-        False -> False
+  case
+    | i >= n -> True
+    | otherwise ->
+      case
+        | copy (Slice.get a i) == copy (Slice.get b i) -> sliceEqLoop a b (i + 1) n
+        | otherwise -> False
 
 sliceEq : Slice 'a Byte -> Slice 'b Byte -> Bool
 sliceEq a b =
   let na = Slice.len a
       nb = Slice.len b
-  in case na == nb of
-    False -> False
-    True -> sliceEqLoop a b 0 na
+  in case
+    | not (na == nb) -> False
+    | otherwise -> sliceEqLoop a b 0 na
 
 startsWith : Slice 'a Byte -> Slice 'b Byte -> Bool
 startsWith hay prefix =
   let np = Slice.len prefix
-  in case Slice.len hay >= np of
-    False -> False
-    True -> sliceEqLoop hay prefix 0 np
+  in case
+    | not (Slice.len hay >= np) -> False
+    | otherwise -> sliceEqLoop hay prefix 0 np
 
 matchesAtLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Int -> Bool
 matchesAtLoop hay needle pos j n decreases n - j =
-  case j >= n of
-    True -> True
-    False ->
-      case copy (Slice.get hay (pos + j)) == copy (Slice.get needle j) of
-        True -> matchesAtLoop hay needle pos (j + 1) n
-        False -> False
+  case
+    | j >= n -> True
+    | otherwise ->
+      case
+        | copy (Slice.get hay (pos + j)) == copy (Slice.get needle j) -> matchesAtLoop hay needle pos (j + 1) n
+        | otherwise -> False
 
 indexOfLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Int -> Maybe Int
 indexOfLoop hay needle pos limit nLen decreases limit - pos + 1 =
-  case pos > limit of
-    True -> Nothing
-    False ->
-      case matchesAtLoop hay needle pos 0 nLen of
-        True -> Just pos
-        False -> indexOfLoop hay needle (pos + 1) limit nLen
+  case
+    | pos > limit -> Nothing
+    | otherwise ->
+      case
+        | matchesAtLoop hay needle pos 0 nLen -> Just pos
+        | otherwise -> indexOfLoop hay needle (pos + 1) limit nLen
 
 indexOf : Slice 'a Byte -> Slice 'b Byte -> Maybe Int
 indexOf hay needle =

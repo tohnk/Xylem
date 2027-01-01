@@ -1984,9 +1984,7 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
                     | _ => throw { span := sp, message := "arity mismatch for Box.get" }
   -- Stage 2: Arena (runtime-tagged `ArenaId`), SlotMap (`SlotId`), & GcArena (`GcId`)
   | .arenaNew =>
-    let siteUid := Int.ofNat (curSt.nextTemp + 1)
-    let st' := { curSt with nextTemp := curSt.nextTemp + 1 }
-    match args with | [_] => return (.unary .arenaNew (.intLit siteUid) retTy, st')
+    match args with | [u] => return (.unary .arenaNew u retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for Arena.new" }
   | .arenaAlloc =>
     match args with | [a, v] => return (.binary .arenaAlloc a v retTy, curSt)
@@ -2011,9 +2009,7 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     match args with | [a, b] => return (.binary .arenaIdCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for ArenaId.compare" }
   | .slotMapNew =>
-    let siteUid := Int.ofNat (curSt.nextTemp + 1)
-    let st' := { curSt with nextTemp := curSt.nextTemp + 1 }
-    match args with | [_] => return (.unary .slotMapNew (.intLit siteUid) retTy, st')
+    match args with | [u] => return (.unary .slotMapNew u retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for SlotMap.new" }
   | .slotMapInsert =>
     match args with | [sm, v] => return (.binary .slotMapInsert sm v retTy, curSt)
@@ -2044,9 +2040,7 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     match args with | [a, b] => return (.binary .slotIdCompare a b ordTy, s')
                     | _ => throw { span := sp, message := "arity mismatch for SlotId.compare" }
   | .compactSlotMapNew =>
-    let siteUid := Int.ofNat (curSt.nextTemp + 1)
-    let st' := { curSt with nextTemp := curSt.nextTemp + 1 }
-    match args with | [_] => return (.unary .compactSlotMapNew (.intLit siteUid) retTy, st')
+    match args with | [u] => return (.unary .compactSlotMapNew u retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for CompactSlotMap.new" }
   | .compactSlotMapInsert =>
     match args with | [sm, v] => return (.binary .compactSlotMapInsert sm v retTy, curSt)
@@ -2113,9 +2107,7 @@ def lowerBuiltinCall (pctx : ProgramCtx) (op : BuiltinOp) (args : List Atom) (re
     match args with | [sec] => return (.unary .secMapLen sec .int, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for CompactSecondaryMap.len" }
   | .gcArenaNew =>
-    let siteUid := Int.ofNat (curSt.nextTemp + 1)
-    let st' := { curSt with nextTemp := curSt.nextTemp + 1 }
-    match args with | [_] => return (.unary .gcArenaNew (.intLit siteUid) retTy, st')
+    match args with | [u] => return (.unary .gcArenaNew u retTy, curSt)
                     | _ => throw { span := sp, message := "arity mismatch for GcArena.new" }
   | .gcArenaAlloc =>
     match args with | [gc, v] => return (.binary .gcArenaAlloc gc v retTy, curSt)

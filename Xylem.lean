@@ -23,7 +23,10 @@ import Xylem.Core.Lower
 import Xylem.Core.DropReuse
 import Xylem.Core.Eval
 import Xylem.Core.Compile
+import Xylem.Core.Coverage
+import Xylem.Pure.Coverage
 import Xylem.Pure.Diag
+import Xylem.Pure.Fmt
 import Xylem.Pure.LlvmSmoke
 import Xylem.Pure.LlvmEmit
 import Xylem.Pure.SmtExport

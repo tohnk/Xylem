@@ -38,53 +38,53 @@ gridHeight () = 16
 
 isOpposite : Dir -> Dir -> Bool
 isOpposite a b =
-  case a of
-    DirUp ->
-      case b of
-        DirDown -> True
-        _ -> False
-    DirDown ->
-      case b of
-        DirUp -> True
-        _ -> False
-    DirLeft ->
-      case b of
-        DirRight -> True
-        _ -> False
-    DirRight ->
-      case b of
-        DirLeft -> True
-        _ -> False
+  case a
+    | DirUp ->
+      case b
+        | DirDown -> True
+        | _ -> False
+    | DirDown ->
+      case b
+        | DirUp -> True
+        | _ -> False
+    | DirLeft ->
+      case b
+        | DirRight -> True
+        | _ -> False
+    | DirRight ->
+      case b
+        | DirLeft -> True
+        | _ -> False
 
 -- Ignore instant 180-degree self-reversal turns.
 turnDir : Dir -> Dir -> Dir
 turnDir cur req =
-  case isOpposite cur req of
-    True -> cur
-    False -> req
+  case
+    | isOpposite cur req -> cur
+    | otherwise -> req
 
 inBounds : Int -> Int -> Bool
 inBounds x y = x >= 0 && x < 20 && y >= 0 && y < 16
 
 nextHeadX : Int -> Dir -> Int
 nextHeadX x dir =
-  case x < -100 || x > 100 of
-    True -> -1
-    False ->
-      case dir of
-        DirLeft -> x - 1
-        DirRight -> x + 1
-        _ -> x
+  case
+    | x < -100 || x > 100 -> -1
+    | otherwise ->
+      case dir
+        | DirLeft -> x - 1
+        | DirRight -> x + 1
+        | _ -> x
 
 nextHeadY : Int -> Dir -> Int
 nextHeadY y dir =
-  case y < -100 || y > 100 of
-    True -> -1
-    False ->
-      case dir of
-        DirUp -> y - 1
-        DirDown -> y + 1
-        _ -> y
+  case
+    | y < -100 || y > 100 -> -1
+    | otherwise ->
+      case dir
+        | DirUp -> y - 1
+        | DirDown -> y + 1
+        | _ -> y
 
 clampScore : Int -> Int
 clampScore s = Int.clamp s 0 1000000
@@ -96,9 +96,9 @@ maxScore : Int -> Int -> Int
 maxScore a b =
   let ca = clampScore a
       cb = clampScore b
-  in case ca >= cb of
-    True -> ca
-    False -> cb
+  in case
+    | ca >= cb -> ca
+    | otherwise -> cb
 
 -- Arcade speed ramp: starts at 140ms/tick and speeds up by 5ms per apple down to a 65ms floor.
 tickIntervalForApples : Int -> Int

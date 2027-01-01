@@ -1,0 +1,17 @@
+proof Std.Json
+
+traps_unless findObjField (kvs : Array (String, JsonValue)) (key : String) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length kvs
+
+-- StrSlice arguments are strings in HOL. Both cursors advance together.
+traps_unless matchLitLoop (sv : String) (pos : Int) (lit : String) (i : Int) (rem : Int) : 0 <= pos /\ 0 <= i /\ i + rem <= String.length lit
+traps_unless matchLit (sv : String) (pos : Int) (lit : String) : 0 <= pos
+
+-- The integer accumulator stays nonpositive so that Int.minValue is representable.
+traps_unless parseJsonIntNeg (sv : String) (i : Int) (rem : Int) (acc : Int) (isNeg : Bool) : 0 <= i /\ i + rem <= String.length sv /\ acc <= 0
+
+-- Stringification scans byte slices and arrays up to their original end.
+traps_unless pushSliceBytes (buf : Array Byte) (sv : String) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= String.length sv
+traps_unless hexCharByte (nib : Int) : nib <= 15
+traps_unless pushEscapedStringLoop (buf : Array Byte) (sv : String) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= String.length sv
+traps_unless stringifyArrLoop (xs : Array JsonValue) (i : Int) (n : Int) (buf : Array Byte) (rem : Int) : 0 <= i /\ n <= Array.length xs
+traps_unless stringifyObjLoop (kvs : Array (String, JsonValue)) (i : Int) (n : Int) (buf : Array Byte) (rem : Int) : 0 <= i /\ n <= Array.length kvs

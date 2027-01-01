@@ -10,22 +10,22 @@ core module Std.GcArena exposing
 -- Append the `ids` that are not in `seen` yet. `GcArena.get` traps on an ID that is not in `gc`.
 enqueue : &GcArena a -> &Array (GcId a) -> Int -> Int -> Array Bool -> Array (GcId a) -> (Array Bool, Array (GcId a))
 enqueue gc ids i rem seen queue decreases rem =
-  case rem <= 0 of
-    True -> (seen, queue)
-    False ->
+  case
+    | rem <= 0 -> (seen, queue)
+    | otherwise ->
       let id = copy (Array.get ids i)
           _ = GcArena.get gc id
           at = GcId.index id
-      in case copy (Array.get &seen at) of
-        True -> enqueue gc ids (i + 1) (rem - 1) seen queue
-        False -> enqueue gc ids (i + 1) (rem - 1) (Array.set seen at True) (Array.push queue id)
+      in case
+        | copy (Array.get &seen at) -> enqueue gc ids (i + 1) (rem - 1) seen queue
+        | otherwise -> enqueue gc ids (i + 1) (rem - 1) (Array.set seen at True) (Array.push queue id)
 
 -- `queue` never repeats an ID, so `rem` starting at the arena's length reaches all of it.
 visitLoop : &GcArena a -> (&a -> Array (GcId a)) -> linear b -> (linear b -> GcId a -> &a -> linear b) -> Array Bool -> Array (GcId a) -> Int -> Int -> linear b
 visitLoop gc children acc f seen queue i rem decreases rem =
-  case rem <= 0 || i >= Array.length &queue of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 || i >= Array.length &queue -> acc
+    | otherwise ->
       let id = copy (Array.get &queue i)
           node = GcArena.get gc id
           next = children node

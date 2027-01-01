@@ -1,6 +1,8 @@
 import Xylem.Core.Compile
 import Xylem.Core.Manifest
+import Xylem.Pure.Coverage
 import Xylem.Pure.Diag
+import Xylem.Pure.Fmt
 import Xylem.Pure.LlvmEmit
 import Xylem.Shell.Toolchain
 import Xylem.Shell.Hammer
@@ -188,7 +190,8 @@ def loadProjectGraph (projRoot : System.FilePath) : IO (Except String ResolvedPr
     directory, and `<stdDir>/`. -/
 def resolveImportedSources (initialSources : List (String × String))
     (projectRoot? : Option System.FilePath := none)
-    (extraSearchDirs : List System.FilePath := []) : IO (Except String (List (String × String))) := do
+    (extraSearchDirs : List System.FilePath := []) (prepare : String -> String := id) :
+    IO (Except String (List (String × String))) := do
   let stdDir? <- resolveStdDir
   let mut loaded : List (String × String) := initialSources
   let mut loadedModNames : List String := []
@@ -232,7 +235,7 @@ def resolveImportedSources (initialSources : List (String × String))
           foundPath? := some cand
           break
       if let some foundPath := foundPath? then
-        let src <- IO.FS.readFile foundPath
+        let src := prepare (<- IO.FS.readFile foundPath)
         let fpStr := foundPath.toString
         loaded := loaded ++ [(fpStr, src)]
         loadedModNames := modName :: loadedModNames
@@ -310,37 +313,45 @@ private def loadAndCompileFiles (filePaths : List String) :
       return .error d.format
 
 private structure ParsedArgs where
-  xyFiles : List String
-  cShims : List System.FilePath
-  outPath? : Option String
-  proofPath? : Option String
+  xyFiles : List String := []
+  cShims : List System.FilePath := []
+  outPath? : Option String := none
+  proofPath? : Option String := none
   filter? : Option String := none
   timeoutSec? : Option Nat := none
+  coverage : Bool := false
 
 private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
-  let rec goAll (accXy : List String) (accC : List System.FilePath) (outP : Option String)
-      (proofP : Option String) (filtP : Option String) (toP : Option Nat) : List String -> Except String ParsedArgs
-    | [] => .ok { xyFiles := accXy, cShims := accC, outPath? := outP, proofPath? := proofP, filter? := filtP, timeoutSec? := toP }
-    | "-o" :: p :: tail => goAll accXy accC (some p) proofP filtP toP tail
+  let rec goAll (args : ParsedArgs) : List String -> Except String ParsedArgs
+    | [] => .ok args
+    | "-o" :: p :: tail => goAll { args with outPath? := some p } tail
     | "-o" :: [] => .error "missing argument after `-o`"
-    | "--c-shim" :: p :: tail => goAll accXy (accC ++ [(p : System.FilePath)]) outP proofP filtP toP tail
+    | "--c-shim" :: p :: tail => goAll { args with cShims := args.cShims ++ [(p : System.FilePath)] } tail
     | "--c-shim" :: [] => .error "missing argument after `--c-shim`"
-    | "--proof" :: p :: tail => goAll accXy accC outP (some p) filtP toP tail
+    | "--proof" :: p :: tail => goAll { args with proofPath? := some p } tail
     | "--proof" :: [] => .error "missing argument after `--proof`"
-    | "--filter" :: p :: tail => goAll accXy accC outP proofP (some p) toP tail
+    | "--filter" :: p :: tail => goAll { args with filter? := some p } tail
     | "--filter" :: [] => .error "missing argument after `--filter`"
+    | "--coverage" :: tail =>
+      if args.coverage then .error "duplicate flag `--coverage`"
+      else goAll { args with coverage := true } tail
     | "--timeout" :: nStr :: tail =>
       match nStr.toNat? with
-      | some n => if n > 0 then goAll accXy accC outP proofP filtP (some n) tail else .error "`--timeout` must be a positive integer"
+      | some n => if n > 0 then goAll { args with timeoutSec? := some n } tail else .error "`--timeout` must be a positive integer"
       | none => .error s!"invalid `--timeout` value `{nStr}`"
     | "--timeout" :: [] => .error "missing argument after `--timeout`"
     | item :: tail =>
       if item.startsWith "-" then .error s!"unknown flag `{item}`"
-      else goAll (accXy ++ [item]) accC outP proofP filtP toP tail
-  goAll [] [] none none none none rest
+      else goAll { args with xyFiles := args.xyFiles ++ [item] } tail
+  goAll {} rest
 
 private def validateFlags (cmd : String) (allowOut allowCShim allowProof allowFilter : Bool)
     (p : ParsedArgs) (allowTimeout : Bool := false) : Except String ParsedArgs := do
+  if p.coverage then
+    if cmd != "verify" then throw s!"flag `--coverage` is not supported by `{cmd}`"
+    if p.proofPath?.isSome then throw "`--coverage` uses sibling proof files and cannot be combined with `--proof`"
+    if p.xyFiles.contains "std" && p.xyFiles != ["std"] then
+      throw "`verify --coverage std` cannot be combined with project files"
   if !allowOut && p.outPath?.isSome then
     throw s!"flag `-o` is not supported by `{cmd}`"
   if !allowCShim && !p.cShims.isEmpty then
@@ -465,8 +476,6 @@ private def runEval (filePaths : List String) : IO UInt32 := do
     IO.eprintln msg
     return 1
   | .ok (prog, _, _) =>
-    if mayRepeatContainerIds prog then
-      IO.eprintln "note: this program creates containers in code that can run more than once, and `xylem eval` gives them the same ID. If it compares IDs from different containers, or uses an ID with the wrong one, the compiled program can give a different answer; check with `xylem run`."
     match evalMain prog with
     | .ok v =>
       IO.println v.render
@@ -593,18 +602,110 @@ private def runExecute (parsed : ParsedArgs) : IO UInt32 := do
     if !res.stderr.isEmpty then IO.eprint res.stderr
     return res.exitCode
 
-private partial def collectXyFilesRecursive (dir : System.FilePath) : IO (List String) := do
+private partial def collectXyFilesRecursive (dir : System.FilePath) (skipGenerated := false) : IO (List String) := do
   if !(<- isUsableDir dir) then return []
   let entries <- dir.readDir
   let mut acc : List String := []
   for entry in entries do
     let p := entry.path
+    if skipGenerated then
+      if entry.fileName.startsWith "." || entry.fileName == "out" then continue
+      if ![.dir, .file].contains (<- p.symlinkMetadata).type then continue
     if (<- p.isDir) then
-      let sub <- collectXyFilesRecursive p
+      let sub <- collectXyFilesRecursive p skipGenerated
       acc := acc ++ sub
     else if p.extension == some "xy" then
       acc := acc ++ [p.toString]
   return acc
+
+/-- `std` denotes the same library used to resolve imports, independent of the current
+    project's entry point and manifest. It can contain modules that no project uses yet. -/
+private def coverageSources (paths : List String) :
+    IO (Except String (List (String × String) × ResolvedProjectConfig)) := do
+  if paths != ["std"] then return <- loadSourceFiles paths
+  let some dir <- resolveStdDir | return .error "standard library not found (set XYLEM_STD_DIR)"
+  let files := (<- collectXyFilesRecursive dir true).mergeSort
+  if files.isEmpty then return .error s!"no `.xy` files found in {dir}"
+  let sources <- files.mapM fun (fp : String) => do pure (fp, <- IO.FS.readFile fp)
+  return .ok (sources, {})
+
+private def runCoverage (paths : List String) : IO UInt32 := do
+  try
+    let stdlib := paths == ["std"]
+    let (sources, cfg) <- match <- coverageSources paths with
+      | .error e => throw <| IO.userError e
+      | .ok loaded => pure loaded
+    let proofs <- discoverSiblingProofs sources
+    match verificationCoverage sources proofs cfg.noTrapsInCore paths stdlib with
+    | .error msg => IO.eprintln msg; return 1
+    | .ok rows =>
+      IO.println (Coverage.render rows stdlib cfg.noTrapsInCore)
+      let failures := rows.filterMap (·.failure)
+      for e in failures do
+        if cfg.noTrapsInCore then IO.eprintln s!"{e.file}:{e.line}:1: error: {e.message}"
+        else
+          let brief := (e.message.splitOn "\n").headD e.message
+          IO.println s!"{e.file}:{e.line}:1: preview: {brief}"
+      return if cfg.noTrapsInCore && !failures.isEmpty then 1 else 0
+  catch e =>
+    IO.eprintln s!"error: {e}"
+    return 1
+
+/-- Imported files may still use the old grammar during a batch migration. Prepare
+    them in memory; only explicit format targets may be written. -/
+private def formatTypes (fp : String) (src : String) : IO (Option TModule) := do
+  if !Fmt.needsTypes src then return none
+  let dir <- resolveParentDir (<- IO.currentDir) fp
+  let root? := (<- findProjectManifest dir).map Prod.fst
+  let mut dirs := []
+  if let some root := root? then
+    if let .ok cfg <- loadProjectGraph root then dirs := cfg.searchDirs
+  let .ok sources <- resolveImportedSources [(fp, src)] root? dirs
+      (fun text => (Fmt.migrate text).toOption.getD text) | return none
+  let .ok mods := typeCheckModules sources | return none
+  return mods.find? (·.file == fp)
+
+private def runFmt (args : List String) : IO UInt32 := do
+  let check := args.contains "--check"
+  let paths := args.filter (· != "--check")
+  try
+    let mut files := []
+    let paths <- if paths.isEmpty then do
+        match <- findProjectManifest (<- IO.currentDir) with
+        | some (root, _) => pure [(root / "src").toString]
+        | none => pure ["."]
+      else pure paths
+    for arg in paths do
+      if arg.startsWith "-" then throw <| IO.userError s!"unknown fmt flag `{arg}`"
+      let p : System.FilePath := arg
+      match (<- p.symlinkMetadata).type with
+      | .dir => files := files ++ (<- collectXyFilesRecursive p true)
+      | .file =>
+        if p.extension != some "xy" then throw <| IO.userError s!"expected a `.xy` file or directory, got `{p}`"
+        files := p.toString :: files
+      | _ => throw <| IO.userError s!"not a regular file or directory: {p}"
+    if files.isEmpty then throw <| IO.userError "no `.xy` files found"
+    -- Validate the entire batch before touching even the first file.
+    let mut changes := #[]
+    for fp in files.eraseDups.mergeSort do
+      let input <- IO.FS.readFile fp
+      let result <- match Fmt.migrate input with
+        | .error e => pure (.error e)
+        | .ok src => do pure <| Fmt.style src (<- formatTypes fp src)
+      match result with
+      | .error e =>
+        IO.eprintln (Diag.format ⟨.error, fp, e.span, e.message⟩)
+        return 1
+      | .ok out => if out != input then changes := changes.push (fp, out)
+    for (fp, out) in changes do
+      if check then IO.println s!"would format {fp}"
+      else
+        IO.FS.writeFile fp out
+        IO.println s!"formatted {fp}"
+    return if check && !changes.isEmpty then 1 else 0
+  catch e =>
+    IO.eprintln s!"error: {e}"
+    return 1
 
 private def substrMatch (haystack needle : String) : Bool :=
   (haystack.splitOn needle).length > 1
@@ -722,9 +823,9 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
     if retBool then
       bodyLines := bodyLines ++
         [ s!"      ok = {callExpr}"
-        , s!"      (c, passed, failed) = case ok of"
-        , s!"        True -> (Console.print c &\"PASS {label}\", passed + 1, failed)"
-        , s!"        False -> (Console.print c &\"FAIL {label}\", passed, failed + 1)"
+        , s!"      (c, passed, failed) = case"
+        , s!"        | ok -> (Console.print c &\"PASS {label}\", passed + 1, failed)"
+        , s!"        | otherwise -> (Console.print c &\"FAIL {label}\", passed, failed + 1)"
         ]
     else
       bodyLines := bodyLines ++
@@ -811,6 +912,7 @@ def main (args : List String) : IO UInt32 := do
     return 0
   | ["check-toolchain"] =>
     runCheckToolchain
+  | "fmt" :: rest => runFmt rest
   | "check" :: rest =>
     match parseCliFlags rest >>= validateFlags "check" false false false false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
@@ -818,7 +920,7 @@ def main (args : List String) : IO UInt32 := do
   | "verify" :: rest =>
     match parseCliFlags rest >>= validateFlags "verify" false false true false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
-    | .ok p => runVerify p
+    | .ok p => if p.coverage then runCoverage p.xyFiles else runVerify p
   | "hammer" :: rest =>
     match parseCliFlags rest >>= fun p => validateFlags "hammer" false false true false p true with
     | .error err => IO.eprintln s!"error: {err}"; return 1

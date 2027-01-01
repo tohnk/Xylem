@@ -1,4 +1,4 @@
-format module Format.Metrics exposing (renderSummary)
+format module Format.Metrics exposing (renderSummary, test_overflow_report)
 
 import Core.Protocol
 
@@ -13,9 +13,9 @@ formatReceipt r =
 
 renderLoop : &Array Protocol.JobReceipt -> Int -> Int -> String -> String
 renderLoop rs i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let line = formatReceipt (Array.get rs i)
       in renderLoop rs (i + 1) (rem - 1) (String.append acc line)
 
@@ -27,6 +27,16 @@ renderSummary sum =
       h4 = String.append h3 " workers="
       h5 = String.append h4 (String.fromInt sum.distinctWorkers)
       h6 = String.append h5 " total="
-      h7 = String.append h6 (String.fromInt sum.totalScore)
+      total = case
+        | sum.scoreOverflow -> "overflow"
+        | otherwise -> String.fromInt sum.totalScore
+      h7 = String.append h6 total
       header = String.append h7 "\n"
   in renderLoop &sum.ranked 0 (Array.length &sum.ranked) header
+
+test_overflow_report : Unit -> Bool
+test_overflow_report () =
+  let a = Protocol.JobReceipt { jobId = 1, workerId = 1, score = Int.maxValue }
+      b = Protocol.JobReceipt { jobId = 2, workerId = 1, score = 1 }
+      summary = Protocol.summarizeReceipts [b, a] 0
+  in renderSummary &summary == "completed=2 failed=0 workers=1 total=overflow\njob#1 worker=1 score=9223372036854775807\njob#2 worker=1 score=1\n"

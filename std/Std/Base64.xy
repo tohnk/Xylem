@@ -18,9 +18,9 @@ data Base64Err
 
 byteOfInt : Int -> Byte
 byteOfInt n =
-  case Byte.fromInt n of
-    Just b -> b
-    Nothing -> 0u8
+  case Byte.fromInt n
+    | Just b -> b
+    | Nothing -> 0u8
 
 encChar : Int -> Bool -> Byte
 encChar idx urlSafe =
@@ -29,13 +29,13 @@ encChar idx urlSafe =
     | idx >= 26 && idx < 52 -> byteOfInt (97 + (idx - 26))
     | idx >= 52 && idx < 62 -> byteOfInt (48 + (idx - 52))
     | idx == 62 ->
-      case urlSafe of
-        True -> 45u8  -- '-'
-        False -> 43u8 -- '+'
+      case
+        | urlSafe -> 45u8  -- '-'
+        | otherwise -> 43u8 -- '+'
     | otherwise ->
-      case urlSafe of
-        True -> 95u8  -- '_'
-        False -> 47u8 -- '/'
+      case
+        | urlSafe -> 95u8  -- '_'
+        | otherwise -> 47u8 -- '/'
 
 decChar : Int -> Bool -> Int
 decChar b urlSafe =
@@ -51,9 +51,9 @@ decChar b urlSafe =
 
 encodeLoop : &Array Byte -> Int -> Int -> Bool -> Bool -> Array Byte -> Array Byte
 encodeLoop bs i rem urlSafe pad acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let b0 = Byte.toInt (copy (Array.get bs i))
       in case
         | rem >= 3 ->
@@ -76,37 +76,37 @@ encodeLoop bs i rem urlSafe pad acc decreases rem =
               acc = Array.push acc (encChar c0 urlSafe)
               acc = Array.push acc (encChar c1 urlSafe)
               acc = Array.push acc (encChar c2 urlSafe)
-          in case pad of
-            True -> Array.push acc 61u8
-            False -> acc
+          in case
+            | pad -> Array.push acc 61u8
+            | otherwise -> acc
         | otherwise ->
           let c0 = b0 / 4
               c1 = (b0 % 4) * 16
               acc = Array.push acc (encChar c0 urlSafe)
               acc = Array.push acc (encChar c1 urlSafe)
-          in case pad of
-            True -> Array.push (Array.push acc 61u8) 61u8
-            False -> acc
+          in case
+            | pad -> Array.push (Array.push acc 61u8) 61u8
+            | otherwise -> acc
 
 encode : &Array Byte -> String
 encode bs =
   let out = encodeLoop bs 0 (Array.length bs) False True []
-  in case String.fromUtf8 out of
-    Ok s -> s
-    Err _ -> ""
+  in case String.fromUtf8 out
+    | Ok s -> s
+    | Err _ -> ""
 
 encodeUrl : &Array Byte -> String
 encodeUrl bs =
   let out = encodeLoop bs 0 (Array.length bs) True False []
-  in case String.fromUtf8 out of
-    Ok s -> s
-    Err _ -> ""
+  in case String.fromUtf8 out
+    | Ok s -> s
+    | Err _ -> ""
 
 decodeLoop : StrSlice -> Int -> Int -> Int -> Bool -> Array Byte -> Result Base64Err (Array Byte)
 decodeLoop sv i totalLen rem urlSafe acc decreases rem =
-  case rem <= 0 of
-    True -> Ok acc
-    False ->
+  case
+    | rem <= 0 -> Ok acc
+    | otherwise ->
       let v0 = decChar (Byte.toInt (StrSlice.byteAt sv i)) urlSafe
           v1 = decChar (Byte.toInt (StrSlice.byteAt sv (i + 1))) urlSafe
       in case
@@ -114,9 +114,9 @@ decodeLoop sv i totalLen rem urlSafe acc decreases rem =
         | v1 < 0 -> Err (InvalidChar (i + 1))
         | rem == 2 ->
           -- Unpadded 2-char final quantum (URL-safe)
-          case (v1 % 16) != 0 of
-            True -> Err NonCanonicalBits
-            False -> Ok (Array.push acc (byteOfInt (v0 * 4 + v1 / 16)))
+          case
+            | (v1 % 16) != 0 -> Err NonCanonicalBits
+            | otherwise -> Ok (Array.push acc (byteOfInt (v0 * 4 + v1 / 16)))
         | rem == 3 ->
           -- Unpadded 3-char final quantum (URL-safe)
           let v2 = decChar (Byte.toInt (StrSlice.byteAt sv (i + 2))) urlSafe
@@ -162,23 +162,23 @@ decode : &String -> Result Base64Err (Array Byte)
 decode s =
   let sv = String.asSlice s
       n = StrSlice.len sv
-  in case n % 4 != 0 of
-    True -> Err InvalidLength
-    False -> decodeLoop sv 0 n n False []
+  in case
+    | n % 4 != 0 -> Err InvalidLength
+    | otherwise -> decodeLoop sv 0 n n False []
 
 decodeUrl : &String -> Result Base64Err (Array Byte)
 decodeUrl s =
   let sv = String.asSlice s
       n = StrSlice.len sv
-  in case n % 4 == 1 of
-    True -> Err InvalidLength
-    False -> decodeLoop sv 0 n n True []
+  in case
+    | n % 4 == 1 -> Err InvalidLength
+    | otherwise -> decodeLoop sv 0 n n True []
 
 strBytesLoop : StrSlice -> Int -> Int -> Array Byte -> Array Byte
 strBytesLoop sv i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False -> strBytesLoop sv (i + 1) (rem - 1) (Array.push acc (StrSlice.byteAt sv i))
+  case
+    | rem <= 0 -> acc
+    | otherwise -> strBytesLoop sv (i + 1) (rem - 1) (Array.push acc (StrSlice.byteAt sv i))
 
 encodeStr : &String -> String
 encodeStr s =
@@ -188,12 +188,12 @@ encodeStr s =
 
 decodeStr : &String -> String
 decodeStr s =
-  case decode s of
-    Err _ -> "!ERR!"
-    Ok bs ->
-      case String.fromUtf8 bs of
-        Ok out -> out
-        Err _ -> "!UTF8!"
+  case decode s
+    | Err _ -> "!ERR!"
+    | Ok bs ->
+      case String.fromUtf8 bs
+        | Ok out -> out
+        | Err _ -> "!UTF8!"
 
 test_base64_rfc4648 : Unit -> Bool
 test_base64_rfc4648 () =

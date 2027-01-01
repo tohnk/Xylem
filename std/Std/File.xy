@@ -11,12 +11,12 @@ shell module Std.File exposing
 closeWith : File -> Result IoError a -> Result IoError a
 closeWith f res =
   let closed = File.close f
-  in case res of
-    Err e -> Err e
-    Ok v ->
-      case closed of
-        Err e -> Err e
-        Ok () -> Ok v
+  in case res
+    | Err e -> Err e
+    | Ok v ->
+      case closed
+        | Err e -> Err e
+        | Ok () -> Ok v
 
 readText : &String -> Result IoError String
 readText path =

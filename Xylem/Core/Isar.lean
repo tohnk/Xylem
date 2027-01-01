@@ -10,6 +10,7 @@ SPEC.md Section 7).
   MUST produce a genuine `HolKernel.Thm` with `hyps == []` and matching `concl`.
 - Supports:
   * `proof <ModuleName>`
+  * `invariant <fn>.<loop> : <Formula>` (implicit state and capture binders)
   * `requires <fn> (<p1> : <T1>) ... : <Formula>`
   * `obligation <vcName> : by <tactic> | proof ... qed`
   * `discharge_all by <tactic>`
@@ -39,7 +40,7 @@ private inductive ITokKind where
   | strLit (s : String)
   | charLit (c : Char)
   | lParen | rParen | lBracket | rBracket
-  | colon | dot | comma | arrow | fatArrow
+  | colon | dot | comma | arrow | fatArrow | pipe
   | eq | neq | lt | le | gt | ge
   | plus | minus | star | slash | percent
   | andOp | orOp | tilde
@@ -159,6 +160,7 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
         match skipBlockCmt (rest.length + 1) 1 line rest with
         | some (line', rest') => go fuel' line' rest' acc
         | none => .error { file := "<proof>", line := line, message := "unterminated block comment in proof" }
+      | '|' :: rest => go fuel' line rest (ITok.mk .pipe line :: acc)
       | '-' :: '>' :: rest => go fuel' line rest (ITok.mk .arrow line :: acc)
       | '=' :: '>' :: rest => go fuel' line rest (ITok.mk .fatArrow line :: acc)
       | '/' :: '\\' :: rest => go fuel' line rest (ITok.mk .andOp line :: acc)
@@ -375,7 +377,7 @@ private def peekKw (kw : String) (st : IPState) : Bool :=
 private def isIsarKeyword (s : String) : Bool :=
   ["proof", "qed", "by", "fix", "assume", "have", "unfold", "rewrite", "obtain",
    "cases", "cases_or", "case", "induction", "induct_int", "show", "theorem",
-   "obligation", "requires", "traps_unless", "discharge_all", "then", "else", "forall", "exists", "if"].contains s
+   "obligation", "requires", "traps_unless", "invariant", "discharge_all", "otherwise", "forall", "exists", "if"].contains s
 
 /-- Normalize a module-qualified `.hol` type name (e.g. `Core.Wallet.Account` → `Account`)
     to match the unique short display name emitted by `HolExport` (`stripCanonPrefix`). -/
@@ -599,7 +601,7 @@ private def isTermStart (st : IPState) : Bool :=
   | .ident s =>
     !(["proof", "qed", "by", "fix", "assume", "have", "unfold", "rewrite", "obtain",
        "cases", "cases_or", "case", "induction", "induct_int", "show", "theorem",
-       "obligation", "requires", "traps_unless", "discharge_all", "then", "else", "from", "with"].contains s)
+       "obligation", "requires", "traps_unless", "invariant", "discharge_all", "otherwise", "from", "with"].contains s)
   | _ => false
 
 /-- A mention of a generic function, at the types of the arguments it is given. Type variables that only
@@ -642,9 +644,29 @@ private def numberHead? (name : String) : Option HolTerm :=
             else ((inferTyToHol 64 [] scheme.ty).toOption).map (.const op.holName)
   | _ => none
 
+/-- Term guards, not Isar's `case Ctor =>` proof branches. Only a guard head stops
+    at an unparenthesized `->`; parentheses still admit logical implication. -/
+private def parseGuardTerm (parse : IPState -> Bool -> Except VerifyError (HolTerm × IPState))
+    (stopAtArrow : Bool) (st : IPState) : Except VerifyError (HolTerm × IPState) :=
+  let rec branches (fuel : Nat) (s : IPState) : Except VerifyError (HolTerm × IPState) :=
+    match fuel with
+    | 0 => .error { file := s.file, line := s.peek.line, message := "too many guard branches" }
+    | n + 1 => do
+      let (_, s1) <- expectKind .pipe "`|` (guards must end with `| otherwise -> ...`)" s
+      if peekKw "otherwise" s1 then
+        let (_, s2) <- expectKind .arrow "`->` after `otherwise`" s1.advance
+        parse s2 stopAtArrow
+      else
+        let (cond, s2) <- parse s1 true
+        let (_, s3) <- expectKind .arrow "`->` after guard condition" s2
+        let (body, s4) <- parse s3 false
+        let (rest, s5) <- branches n s4
+        return (.ite cond body rest, s5)
+  branches (st.toks.size - st.pos) st
+
 /-- Parse a `HolTerm` expression using `thy` and active typed variable environment `varEnv`. -/
 private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String × HolTy))
-    (st : IPState) : Except VerifyError (HolTerm × IPState) :=
+    (st : IPState) (stopAtArrow : Bool := false) : Except VerifyError (HolTerm × IPState) :=
   match fuel with
   | 0 => .error { file := st.file, line := st.peek.line, message := "formula parser fuel exhausted" }
   | fuel' + 1 =>
@@ -654,7 +676,7 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
         .error { file := st.file, line := st.peek.line, message := "expected `(x : T)` binder after `forall`" }
       else do
         let (_, s2) <- expectKind .dot "`.`" s1
-        let (body, s3) <- parseHolTerm fuel' thy (bs.reverse ++ varEnv) s2
+        let (body, s3) <- parseHolTerm fuel' thy (bs.reverse ++ varEnv) s2 stopAtArrow
         return (HolTerm.mkForalls bs body, s3)
     else if peekKw "exists" st then do
       let (bs, s1) <- parseBinders 16 st.advance []
@@ -662,15 +684,13 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
         .error { file := st.file, line := st.peek.line, message := "expected `(x : T)` binder after `exists`" }
       else do
         let (_, s2) <- expectKind .dot "`.`" s1
-        let (body, s3) <- parseHolTerm fuel' thy (bs.reverse ++ varEnv) s2
+        let (body, s3) <- parseHolTerm fuel' thy (bs.reverse ++ varEnv) s2 stopAtArrow
         return (bs.foldr (fun (n, t) acc => .exists n t acc) body, s3)
-    else if peekKw "if" st then do
-      let (c, s1) <- parseHolTerm fuel' thy varEnv st.advance
-      let (_, s2) <- expectKw "then" s1
-      let (t1, s3) <- parseHolTerm fuel' thy varEnv s2
-      let (_, s4) <- expectKw "else" s3
-      let (t2, s5) <- parseHolTerm fuel' thy varEnv s4
-      return (.ite c t1 t2, s5)
+    else if peekKw "case" st then
+      parseGuardTerm (fun s stop => parseHolTerm fuel' thy varEnv s stop) stopAtArrow st.advance
+    else if peekKw "if" st then
+      .error { file := st.file, line := st.peek.line,
+               message := "use `case | condition -> value | otherwise -> fallback` instead of `if ... then ... else ...`" }
     else
       -- Precedence ladder: imp -> or -> and -> not -> cmp -> add -> mul -> neg -> app -> atom
       let parseAtom (s : IPState) : Except VerifyError (HolTerm × IPState) :=
@@ -999,7 +1019,7 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String �
 
       do
         let (l, s1) <- parseOr 32 st
-        if s1.peek.kind == .arrow then do
+        if !stopAtArrow && s1.peek.kind == .arrow then do
           let (r, s2) <- parseHolTerm fuel' thy varEnv s1.advance
           return (.imp l r, s2)
         else return (l, s1)
@@ -1189,6 +1209,19 @@ private def parseIsarDecls (fuel : Nat) (thy : HolTheory) (st : IPState) (acc : 
   | fuel' + 1 =>
     let ln := st.peek.line
     if st.peek.kind == .eof then .ok (acc.reverse, st)
+    else if peekKw "invariant" st then do
+      let (name, s1) <- expectIdent "`function.loop` after `invariant`" st.advance
+      let (_, s2) <- expectKind .colon "`:`" s1
+      let some f := thy.findDef name |
+        throw { file := st.file, line := ln, message := s!"unknown named loop `{name}`" }
+      let args := if f.isContainerMaker then f.params.drop 1 else f.params
+      if !name.contains '.' || args.isEmpty || !args.all (fun p => p.1.endsWith loopParamSuffix) then
+        throw { file := st.file, line := ln, message := "`invariant` expects a named loop `function.loop`" }
+      let params := args.map fun (n, t) => ((n.dropEnd loopParamSuffix.length).toString, t)
+      let (prop, s3) <- parseHolTerm 64 thy params.reverse s2
+      -- A mandatory precondition, not a theorem or a trap-only hint: the caller proves
+      -- initialization and each recursive edge proves preservation, even outside strict mode.
+      parseIsarDecls fuel' thy s3 (.requiresDecl name params prop ln false :: acc)
     else if peekKw "requires" st || peekKw "traps_unless" st then do
       let trapOnly := peekKw "traps_unless" st
       let (fnName, s1) <- expectIdent "function name after `requires` or `traps_unless`" st.advance
@@ -1212,7 +1245,7 @@ private def parseIsarDecls (fuel : Nat) (thy : HolTheory) (st : IPState) (acc : 
       let (pr, s4) <- parseIsarProof 64 thy [] s3
       parseIsarDecls fuel' thy s4 (.theoremDecl tname goal pr ln :: acc)
     else
-      .error { file := st.file, line := ln, message := "expected `requires`, `traps_unless`, `obligation`, `discharge_all`, or `theorem`" }
+      .error { file := st.file, line := ln, message := "expected `requires`, `traps_unless`, `invariant`, `obligation`, `discharge_all`, or `theorem`" }
 
 def parseIsarFile (file : String) (thy : HolTheory) (src : String) :
     Except VerifyError IsarFile := do
@@ -1595,6 +1628,18 @@ structure VerifiedModuleReport where
   theoremsProved : List (String × Thm)
   deriving Repr
 
+/-- Keep the original check through helper calls and module boundaries. Diagnostics and
+    coverage can then present the same failure without parsing one another's output. -/
+inductive TrapBlocker where
+  | check (file : String) (pos : Pos) (fnName kind : String)
+  | other (message : String)
+  deriving Repr, BEq
+
+instance : ToString TrapBlocker where
+  toString
+    | .check file pos _ kind => s!"{kind} check at {file}:{pos.line}"
+    | .other msg => msg
+
 /-- What is known about traps in the functions of a `core` module, by canonical name. -/
 structure TrapStatus where
   /-- Never trap, given their `traps_unless` or `requires` condition. -/
@@ -1603,7 +1648,7 @@ structure TrapStatus where
       different on each call, as one that creates containers does. -/
   survivesAny : List String := []
   /-- The rest, with the first check that could not be proved. -/
-  unproven : List (String × String) := []
+  unproven : List (String × TrapBlocker) := []
   deriving Repr
 
 /-- Bottom-up verified interface exported across module boundaries (Stage 8, SPEC.md Section 7).
@@ -2072,10 +2117,18 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
 trap check. Library modules cannot yet, so instead each library function is judged, and strict code may
 only call the ones that are proven. -/
 
+structure TrapChecks where
+  total : Nat
+  unresolved : List ProofObligation
+  /-- Signature information for diagnostics only, and only if the declared proofs checked.
+      A named strict obligation may not even exist in the relaxed set of obligations. -/
+  checkedSignatures : Option (HolTheory × List FnPrecond)
+  deriving Repr
+
 /-- Trap checks of `tm` that neither its proof file nor the automatic prover settles. With
     `unknownCallbacks`, nothing is assumed about functions the module is handed. -/
-def openTrapChecks (tm : TModule) (proofFile : String) (proofSrc? : Option String)
-    (upstreamIfaces : List VerifiedInterface) (unknownCallbacks : Bool) : Except String (List ProofObligation) := do
+def collectTrapChecks (tm : TModule) (proofFile : String) (proofSrc? : Option String)
+    (upstreamIfaces : List VerifiedInterface) (unknownCallbacks : Bool) : Except String TrapChecks := do
   let opts : HolExportOpts :=
     { emitTrapVcs := true, emitDecreasesVcs := true
     , upstreamPreconds := activePreconds true upstreamIfaces
@@ -2087,20 +2140,27 @@ def openTrapChecks (tm : TModule) (proofFile : String) (proofSrc? : Option Strin
   let decls <-
     match proofSrc? with
     | none => pure []
-    | some src =>
+    | some src => do
       let parseThy := { base.theory with
         defs := base.theory.defs ++ upstreamDefs ++ upstreamIfaces.flatMap (·.opaqueSigStubs) }
-      ((parseIsarFile proofFile parseThy src).mapError (·.message)).map (·.decls)
+      let parsed <- (parseIsarFile proofFile parseThy src).mapError (·.message)
+      if parsed.moduleName != tm.name then throw s!"proof module header does not match `{tm.name}`"
+      pure parsed.decls
   let preconds <- (validateIsarPreconds tm proofFile base.theory decls).mapError (·.message)
   let full <- exportModuleToHolWithOpts tm preconds opts
   let thy : HolTheory := { full.theory with defs := full.theory.defs ++ upstreamDefs }
   -- Proofs written for the ordinary checks need not fit the `unknownCallbacks` ones.
-  let start :=
+  let (start, signatures) :=
     match runIsarDecls tm proofFile thy full.obligations (upstreamIfaces.flatMap (·.theorems)) decls with
-    | .ok (vcs, thms, _) => (vcs, thms)
-    | .error _ => ([], [])
+    | .ok (vcs, thms, _) => ((vcs, thms), some (full.theory, preconds))
+    | .error _ => (([], []), none)
   let (done, _) <- (runAutoDischargeVCs tm thy full.obligations true start).mapError (·.message)
-  return full.obligations.filter (fun vc => !done.any (fun (n, _) => n == vc.name))
+  return { total := full.obligations.length, checkedSignatures := signatures
+         , unresolved := full.obligations.filter (fun vc => !done.any (fun (n, _) => n == vc.name)) }
+
+def openTrapChecks (tm : TModule) (proofFile : String) (proofSrc? : Option String)
+    (upstreamIfaces : List VerifiedInterface) (unknownCallbacks : Bool) : Except String (List ProofObligation) :=
+  (collectTrapChecks tm proofFile proofSrc? upstreamIfaces unknownCallbacks).map (·.unresolved)
 
 /-- First function in `names` that `f` mentions. -/
 def TFn.firstMention? (f : TFn) (names : List String) : Option (String × Span) :=
@@ -2110,22 +2170,22 @@ def TFn.firstMention? (f : TFn) (names : List String) : Option (String × Span) 
 /-- Functions of `tm` with an open check of their own or reached through a call, each with the reason.
     `upstreamBad` lists the imported functions that are not good enough. -/
 def trapFailures (tm : TModule) (openChecks : Except String (List ProofObligation))
-    (upstreamBad : List (String × String)) : List (String × String) :=
+    (upstreamBad : List (String × TrapBlocker)) : List (String × TrapBlocker) :=
   match openChecks with
-  | .error msg => tm.functions.map fun f => (f.name, msg)
+  | .error msg => tm.functions.map fun f => (f.name, .other msg)
   | .ok vcs =>
-    let own := tm.functions.filterMap fun f =>
+    let own : List (String × TrapBlocker) := tm.functions.filterMap fun f =>
       (vcs.find? (fun vc => vc.fnName == f.displayName)).map fun vc =>
-        (f.name, s!"{vc.kind} check at {tm.file}:{vc.span.startPos.line}")
-    let step (bad : List (String × String)) : List (String × String) :=
+        (f.name, .check tm.file vc.span.startPos vc.fnName vc.kind)
+    let step (bad : List (String × TrapBlocker)) : List (String × TrapBlocker) :=
       tm.functions.foldl (fun bad f =>
         if bad.any (·.1 == f.name) then bad
         else
           match f.firstMention? (bad.map Prod.fst) with
           | none => bad
           | some (callee, _) =>
-            (f.name, ((bad.find? (·.1 == callee)).map Prod.snd).getD "") :: bad) bad
-    let rec grow : Nat -> List (String × String) -> List (String × String)
+            (f.name, ((bad.find? (·.1 == callee)).map Prod.snd).getD (.other "it has not been checked")) :: bad) bad
+    let rec grow : Nat -> List (String × TrapBlocker) -> List (String × TrapBlocker)
       | 0, bad => bad
       | n + 1, bad =>
         let next := step bad
@@ -2135,23 +2195,19 @@ def trapFailures (tm : TModule) (openChecks : Except String (List ProofObligatio
 
 /-- Exported functions of imported `core` modules that fail `good`, with the reason. -/
 def upstreamFailures (upstreamIfaces : List VerifiedInterface) (good : TrapStatus -> List String) :
-    List (String × String) :=
+    List (String × TrapBlocker) :=
   (upstreamIfaces.filter (·.layer == .core)).flatMap fun i =>
     match i.trapStatus? with
-    | none => i.exportedFns.map (fun n => (n, "it has not been checked"))
+    | none => i.exportedFns.map (fun n => (n, .other "it has not been checked"))
     | some st =>
       (i.exportedFns.filter (fun n => !(good st).contains n)).map fun n =>
         (n, ((st.unproven.find? (·.1 == n)).map Prod.snd).getD
-          "it relies on the functions it is given returning the same result every time")
+          (.other "it relies on the functions it is given returning the same result every time"))
 
-/-- Judge every function of the `core` module `tm`. `verified` says that all its checks are already proved. -/
-def analyzeTrapSafety (tm : TModule) (proofFile? : Option String) (proofSrc? : Option String)
-    (upstreamIfaces : List VerifiedInterface) (verified : Bool) : TrapStatus :=
-  let proofFile := proofFile?.getD tm.file
-  let unproven :=
-    if verified then []
-    else trapFailures tm (openTrapChecks tm proofFile proofSrc? upstreamIfaces false)
-      (upstreamFailures upstreamIfaces (·.proven))
+/-- Finish the callback check given the first pass's failures. Coverage also uses this after
+    collecting the individual obligations in a module that failed strict verification. -/
+def finishTrapAnalysis (tm : TModule) (proofFile : String) (proofSrc? : Option String)
+    (upstreamIfaces : List VerifiedInterface) (unproven : List (String × TrapBlocker)) : TrapStatus :=
   let proven := (tm.functions.map (·.name)).filter (fun n => !unproven.any (·.1 == n))
   -- Generic code cannot call a value whose type is a variable, so only visible function types count.
   let givenFunctions := (tm.functions.filter fun f =>
@@ -2163,6 +2219,16 @@ def analyzeTrapSafety (tm : TModule) (proofFile? : Option String) (proofSrc? : O
   { proven := proven
   , survivesAny := proven.filter (fun n => !(givenFunctions.contains n && fragile.any (·.1 == n)))
   , unproven := unproven }
+
+/-- Judge every function of the `core` module `tm`. `verified` says that all its checks are already proved. -/
+def analyzeTrapSafety (tm : TModule) (proofFile? : Option String) (proofSrc? : Option String)
+    (upstreamIfaces : List VerifiedInterface) (verified : Bool) : TrapStatus :=
+  let proofFile := proofFile?.getD tm.file
+  let unproven :=
+    if verified then []
+    else trapFailures tm (openTrapChecks tm proofFile proofSrc? upstreamIfaces false)
+      (upstreamFailures upstreamIfaces (·.proven))
+  finishTrapAnalysis tm proofFile proofSrc? upstreamIfaces unproven
 
 /-- `Std.Int.abs` for the canonical name of `abs` exported by one of `ifaces`. -/
 def surfaceName (ifaces : List VerifiedInterface) (canon : String) : String :=
@@ -2186,7 +2252,7 @@ def checkStrictCalls (tm : TModule) (noTrapsInCore : Bool) (upstreamIfaces : Lis
       else tm.functions.findSome? (fun f => f.firstMention? (unproven.map Prod.fst))
     match badCall? with
     | some (callee, sp) =>
-      let reason := ((unproven.find? (·.1 == callee)).map Prod.snd).getD ""
+      let reason := ((unproven.find? (·.1 == callee)).map (toString ∘ Prod.snd)).getD ""
       fail sp s!"`no_traps_in_core` does not allow `{surfaceName upstreamIfaces callee}` here, because it is not proven to be free of traps yet ({reason})"
     | none =>
       let marked := tm.withContainerMakers (upstreamIfaces.flatMap (·.containerMakers))

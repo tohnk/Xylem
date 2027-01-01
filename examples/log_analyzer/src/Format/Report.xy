@@ -1,25 +1,27 @@
-format module Format.Report exposing (renderSummary)
+format module Format.Report exposing (renderSummary, test_overflow_report)
 
 import Core.Model
 
 formatRow : &Model.ServiceStats -> String
 formatRow st =
-  let avg = Model.safeAvgLatency st.totalLatencyMs st.total
+  let avg = case
+        | st.latencyOverflow -> "overflow"
+        | otherwise -> String.append (String.fromInt (Model.safeAvgLatency st.totalLatencyMs st.total)) "ms"
       s1 = String.append (copy st.name) ": total="
       s2 = String.append s1 (String.fromInt st.total)
       s3 = String.append s2 " errors="
       s4 = String.append s3 (String.fromInt st.errors)
       s5 = String.append s4 " avg="
-      s6 = String.append s5 (String.fromInt avg)
-      s7 = String.append s6 "ms max="
+      s6 = String.append s5 avg
+      s7 = String.append s6 " max="
       s8 = String.append s7 (String.fromInt st.maxLatencyMs)
   in String.append s8 "ms\n"
 
 renderRowsLoop : &Array Model.ServiceStats -> Int -> Int -> String -> String
 renderRowsLoop rows i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let line = formatRow (Array.get rows i)
       in renderRowsLoop rows (i + 1) (rem - 1) (String.append acc line)
 
@@ -32,3 +34,10 @@ renderSummary summary =
       h5 = String.append h4 (String.fromInt summary.distinctServices)
       header = String.append h5 "\n"
   in renderRowsLoop &summary.ranked 0 (Array.length &summary.ranked) header
+
+test_overflow_report : Unit -> Bool
+test_overflow_report () =
+  let row = Model.ServiceStats
+        { name = "db", total = 9223373, errors = 0, totalLatencyMs = Int.maxValue
+        , latencyOverflow = True, maxLatencyMs = 999999999999 }
+  in formatRow &row == "db: total=9223373 errors=0 avg=overflow max=999999999999ms\n"

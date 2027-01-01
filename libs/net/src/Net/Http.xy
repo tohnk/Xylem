@@ -43,42 +43,42 @@ readErrorMsg : Int -> String
 readErrorMsg handleId =
   let buf = Array.replicate 512 0u8
       (filled, n) = Net.streamErrorMsg handleId buf
-  in case n <= 0 of
-    True -> "http transport error"
-    False ->
+  in case
+    | n <= 0 -> "http transport error"
+    | otherwise ->
       let trimmed = Slice.toArray (Array.slice &filled 0 n)
-      in case String.fromUtf8 trimmed of
-        Ok s -> s
-        Err _ -> "http transport error"
+      in case String.fromUtf8 trimmed
+        | Ok s -> s
+        | Err _ -> "http transport error"
 
 addHeadersLoop : Int -> &Array (String, String) -> Int -> Int -> Result HttpError Unit
 addHeadersLoop handleId hdrs i rem decreases rem =
-  case rem <= 0 of
-    True -> Ok ()
-    False ->
+  case
+    | rem <= 0 -> Ok ()
+    | otherwise ->
       let pairRef = Array.get hdrs i
           (k, v) = copy pairRef
           rc = Net.streamAddHeader handleId (String.asSlice &k) (String.asSlice &v)
-      in case rc != 0 of
-        True -> Err (HttpInvalidRequest "invalid HTTP header name or value")
-        False -> addHeadersLoop handleId hdrs (i + 1) (rem - 1)
+      in case
+        | rc != 0 -> Err (HttpInvalidRequest "invalid HTTP header name or value")
+        | otherwise -> addHeadersLoop handleId hdrs (i + 1) (rem - 1)
 
 waitHeadersLoop : Int -> &CancelToken -> Bool -> Int -> Result HttpError Int
 partial waitHeadersLoop handleId tok hasDeadline deadlineMs =
-  case Cancel.isCancelled tok of
-    True -> Err HttpCancelled
-    False ->
-      let waitSlice = case hasDeadline of
-            False -> 50
-            True ->
+  case
+    | Cancel.isCancelled tok -> Err HttpCancelled
+    | otherwise ->
+      let waitSlice = case
+            | not hasDeadline -> 50
+            | otherwise ->
               let rem = deadlineMs - Time.monotonicMs ()
               in case
                 | rem <= 0 -> 0
                 | rem < 50 -> rem
                 | otherwise -> 50
-      in case hasDeadline && waitSlice <= 0 of
-        True -> Err HttpTimedOut
-        False ->
+      in case
+        | hasDeadline && waitSlice <= 0 -> Err HttpTimedOut
+        | otherwise ->
           let rc = Net.streamWaitHeaders handleId waitSlice
           in case
             | rc == 0 -> Ok (Net.streamStatus handleId)
@@ -92,58 +92,58 @@ partial waitHeadersLoop handleId tok hasDeadline deadlineMs =
 waitHeaders : &HttpStream -> &CancelToken -> Int -> Result HttpError Int
 waitHeaders st tok timeoutMs =
   let hasDeadline = timeoutMs >= 0
-      deadlineMs = case hasDeadline of
-        True -> Time.monotonicMs () + timeoutMs
-        False -> 0
+      deadlineMs = case
+        | hasDeadline -> Time.monotonicMs () + timeoutMs
+        | otherwise -> 0
   in waitHeadersLoop st.id tok hasDeadline deadlineMs
 
 openStreamRawWithCa : &String -> &String -> &Array (String, String) -> &Array Byte -> &String -> Int -> Result HttpError HttpStream
 openStreamRawWithCa method url headers body caBundlePath connectTimeoutMs =
   let hid = Net.streamNew (String.asSlice method) (String.asSlice url) connectTimeoutMs
-  in case hid <= 0 of
-    True -> Err (HttpInvalidRequest "invalid HTTP method/URL or too many active streams")
-    False ->
-      case addHeadersLoop hid headers 0 (Array.length headers) of
-        Err e ->
+  in case
+    | hid <= 0 -> Err (HttpInvalidRequest "invalid HTTP method/URL or too many active streams")
+    | otherwise ->
+      case addHeadersLoop hid headers 0 (Array.length headers)
+        | Err e ->
           let _ = Net.streamClose hid
           in Err e
-        Ok () ->
-          let brc = case Array.length body > 0 of
-                True -> Net.streamSetBody hid body
-                False -> 0
-          in case brc != 0 of
-            True ->
+        | Ok () ->
+          let brc = case
+                | Array.length body > 0 -> Net.streamSetBody hid body
+                | otherwise -> 0
+          in case
+            | brc != 0 ->
               let _ = Net.streamClose hid
               in Err (HttpInvalidRequest "failed to attach request body")
-            False ->
-              let crc = case String.length caBundlePath > 0 of
-                    True -> Net.streamSetCaBundle hid (String.asSlice caBundlePath)
-                    False -> 0
-              in case crc != 0 of
-                True ->
+            | otherwise ->
+              let crc = case
+                    | String.length caBundlePath > 0 -> Net.streamSetCaBundle hid (String.asSlice caBundlePath)
+                    | otherwise -> 0
+              in case
+                | crc != 0 ->
                   let _ = Net.streamClose hid
                   in Err (HttpInvalidRequest "invalid TLS CA bundle path")
-                False ->
+                | otherwise ->
                   let src = Net.streamStart hid
-                  in case src != 0 of
-                    True ->
+                  in case
+                    | src != 0 ->
                       let msg = readErrorMsg hid
                           _ = Net.streamClose hid
                       in Err (HttpTransportError (-src - 10) msg)
-                    False -> Ok (HttpStream { id = hid })
+                    | otherwise -> Ok (HttpStream { id = hid })
 
 openStreamWithCaCancel : &String -> &String -> &Array (String, String) -> &Array Byte -> &String -> &CancelToken -> Int -> Result HttpError HttpStream
 openStreamWithCaCancel method url headers body caBundlePath tok timeoutMs =
-  let connectMs = case timeoutMs > 0 of
-        True -> timeoutMs
-        False -> 30000
+  let connectMs = case
+        | timeoutMs > 0 -> timeoutMs
+        | otherwise -> 30000
       st = try openStreamRawWithCa method url headers body caBundlePath connectMs
-      waitMs = case timeoutMs > 0 of
-        True -> timeoutMs
-        False -> -1
-  in case waitHeaders &st tok waitMs of
-    Ok _ -> Ok st
-    Err e ->
+      waitMs = case
+        | timeoutMs > 0 -> timeoutMs
+        | otherwise -> -1
+  in case waitHeaders &st tok waitMs
+    | Ok _ -> Ok st
+    | Err e ->
       let () = close st
       in Err e
 
@@ -164,20 +164,20 @@ openStream method url headers body connectTimeoutMs =
 
 readChunkLoop : Int -> Int -> &CancelToken -> Bool -> Int -> Result HttpError (Array Byte)
 partial readChunkLoop handleId maxBytes tok hasDeadline deadlineMs =
-  case Cancel.isCancelled tok of
-    True -> Err HttpCancelled
-    False ->
-      let waitSlice = case hasDeadline of
-            False -> 50
-            True ->
+  case
+    | Cancel.isCancelled tok -> Err HttpCancelled
+    | otherwise ->
+      let waitSlice = case
+            | not hasDeadline -> 50
+            | otherwise ->
               let rem = deadlineMs - Time.monotonicMs ()
               in case
                 | rem <= 0 -> 0
                 | rem < 50 -> rem
                 | otherwise -> 50
-      in case hasDeadline && waitSlice <= 0 of
-        True -> Err HttpTimedOut
-        False ->
+      in case
+        | hasDeadline && waitSlice <= 0 -> Err HttpTimedOut
+        | otherwise ->
           let buf = Array.replicate maxBytes 0u8
               (filled, n) = Net.streamReadChunk handleId waitSlice buf
           in case
@@ -193,13 +193,13 @@ partial readChunkLoop handleId maxBytes tok hasDeadline deadlineMs =
 -- Checks `CancelToken` and `timeoutMs` (`< 0` = no timeout) continuously without blocking indefinitely.
 readChunk : &HttpStream -> Int -> &CancelToken -> Int -> Result HttpError (Array Byte)
 readChunk st maxBytes tok timeoutMs =
-  case maxBytes <= 0 of
-    True -> Ok []
-    False ->
+  case
+    | maxBytes <= 0 -> Ok []
+    | otherwise ->
       let hasDeadline = timeoutMs >= 0
-          deadlineMs = case hasDeadline of
-            True -> Time.monotonicMs () + timeoutMs
-            False -> 0
+          deadlineMs = case
+            | hasDeadline -> Time.monotonicMs () + timeoutMs
+            | otherwise -> 0
       in readChunkLoop st.id maxBytes tok hasDeadline deadlineMs
 
 status : &HttpStream -> Int
@@ -207,13 +207,13 @@ status st = Net.streamStatus st.id
 
 parseHeaderLines : &Array (StrSlice 'a) -> Int -> Int -> Array (String, String) -> Array (String, String)
 parseHeaderLines ls i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let line = copy (Array.get ls i)
-      in case String.indexOfSlice line (String.asSlice &":") of
-        Nothing -> parseHeaderLines ls (i + 1) (rem - 1) acc
-        Just colonIdx ->
+      in case String.indexOfSlice line (String.asSlice &":")
+        | Nothing -> parseHeaderLines ls (i + 1) (rem - 1) acc
+        | Just colonIdx ->
           let name = StrSlice.toString (StrSlice.trim (StrSlice.sub line 0 colonIdx))
               val = StrSlice.toString (StrSlice.trim (StrSlice.sub line (colonIdx + 1) (StrSlice.len line)))
           in parseHeaderLines ls (i + 1) (rem - 1) (Array.push acc (name, val))
@@ -222,13 +222,13 @@ responseHeaders : &HttpStream -> Array (String, String)
 responseHeaders st =
   let buf = Array.replicate 65536 0u8
       (filled, n) = Net.streamHeaders st.id buf
-  in case n <= 0 of
-    True -> []
-    False ->
+  in case
+    | n <= 0 -> []
+    | otherwise ->
       let raw = Slice.toArray (Array.slice &filled 0 n)
-      in case String.fromUtf8 raw of
-        Err _ -> []
-        Ok text ->
+      in case String.fromUtf8 raw
+        | Err _ -> []
+        | Ok text ->
           let ls = String.lines &text
           in parseHeaderLines &ls 0 (Array.length &ls) []
 
@@ -237,27 +237,27 @@ close (HttpStream { id }) = Net.streamClose id
 
 collectBodyLoop : &HttpStream -> &CancelToken -> Bool -> Int -> Array Byte -> Result HttpError (Array Byte)
 partial collectBodyLoop st tok hasDeadline deadlineMs acc =
-  let remMs = case hasDeadline of
-        False -> -1
-        True ->
+  let remMs = case
+        | not hasDeadline -> -1
+        | otherwise ->
           let r = deadlineMs - Time.monotonicMs ()
-          in case r <= 0 of
-            True -> 0
-            False -> r
-  in case hasDeadline && remMs <= 0 of
-    True -> Err HttpTimedOut
-    False ->
+          in case
+            | r <= 0 -> 0
+            | otherwise -> r
+  in case
+    | hasDeadline && remMs <= 0 -> Err HttpTimedOut
+    | otherwise ->
       let chunk = try readChunk st 16384 tok remMs
-      in case Array.length &chunk == 0 of
-        True -> Ok acc
-        False -> collectBodyLoop st tok hasDeadline deadlineMs (Array.append acc chunk)
+      in case
+        | Array.length &chunk == 0 -> Ok acc
+        | otherwise -> collectBodyLoop st tok hasDeadline deadlineMs (Array.append acc chunk)
 
 requestWithCa : &String -> &String -> &Array (String, String) -> &Array Byte -> &String -> &CancelToken -> Int -> Result HttpError HttpResponse
 requestWithCa method url headers body caBundlePath tok timeoutMs =
   let hasDeadline = timeoutMs >= 0
-      deadlineMs = case hasDeadline of
-        True -> Time.monotonicMs () + timeoutMs
-        False -> 0
+      deadlineMs = case
+        | hasDeadline -> Time.monotonicMs () + timeoutMs
+        | otherwise -> 0
       st = try openStreamWithCaCancel method url headers body caBundlePath tok timeoutMs
       defer close st
       respBody = try collectBodyLoop &st tok hasDeadline deadlineMs []

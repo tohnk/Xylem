@@ -22,84 +22,84 @@ record ShaState =
 
 u32OfInt : Int -> UInt32
 u32OfInt n =
-  case UInt32.fromInt n of
-    Just u -> u
-    Nothing -> 0u32
+  case UInt32.fromInt n
+    | Just u -> u
+    | Nothing -> 0u32
 
 byteOfInt : Int -> Byte
 byteOfInt n =
-  case Byte.fromInt n of
-    Just b -> b
-    Nothing -> 0u8
+  case Byte.fromInt n
+    | Just b -> b
+    | Nothing -> 0u8
 
 sha256K : Int -> UInt32
 sha256K i =
-  case i of
-    0  -> 0x428a2f98u32
-    1  -> 0x71374491u32
-    2  -> 0xb5c0fbcfu32
-    3  -> 0xe9b5dba5u32
-    4  -> 0x3956c25bu32
-    5  -> 0x59f111f1u32
-    6  -> 0x923f82a4u32
-    7  -> 0xab1c5ed5u32
-    8  -> 0xd807aa98u32
-    9  -> 0x12835b01u32
-    10 -> 0x243185beu32
-    11 -> 0x550c7dc3u32
-    12 -> 0x72be5d74u32
-    13 -> 0x80deb1feu32
-    14 -> 0x9bdc06a7u32
-    15 -> 0xc19bf174u32
-    16 -> 0xe49b69c1u32
-    17 -> 0xefbe4786u32
-    18 -> 0x0fc19dc6u32
-    19 -> 0x240ca1ccu32
-    20 -> 0x2de92c6fu32
-    21 -> 0x4a7484aau32
-    22 -> 0x5cb0a9dcu32
-    23 -> 0x76f988dau32
-    24 -> 0x983e5152u32
-    25 -> 0xa831c66du32
-    26 -> 0xb00327c8u32
-    27 -> 0xbf597fc7u32
-    28 -> 0xc6e00bf3u32
-    29 -> 0xd5a79147u32
-    30 -> 0x06ca6351u32
-    31 -> 0x14292967u32
-    32 -> 0x27b70a85u32
-    33 -> 0x2e1b2138u32
-    34 -> 0x4d2c6dfcu32
-    35 -> 0x53380d13u32
-    36 -> 0x650a7354u32
-    37 -> 0x766a0abbu32
-    38 -> 0x81c2c92eu32
-    39 -> 0x92722c85u32
-    40 -> 0xa2bfe8a1u32
-    41 -> 0xa81a664bu32
-    42 -> 0xc24b8b70u32
-    43 -> 0xc76c51a3u32
-    44 -> 0xd192e819u32
-    45 -> 0xd6990624u32
-    46 -> 0xf40e3585u32
-    47 -> 0x106aa070u32
-    48 -> 0x19a4c116u32
-    49 -> 0x1e376c08u32
-    50 -> 0x2748774cu32
-    51 -> 0x34b0bcb5u32
-    52 -> 0x391c0cb3u32
-    53 -> 0x4ed8aa4au32
-    54 -> 0x5b9cca4fu32
-    55 -> 0x682e6ff3u32
-    56 -> 0x748f82eeu32
-    57 -> 0x78a5636fu32
-    58 -> 0x84c87814u32
-    59 -> 0x8cc70208u32
-    60 -> 0x90befffau32
-    61 -> 0xa4506cebu32
-    62 -> 0xbef9a3f7u32
-    63 -> 0xc67178f2u32
-    _  -> 0u32
+  case i
+    | 0 -> 0x428a2f98u32
+    | 1 -> 0x71374491u32
+    | 2 -> 0xb5c0fbcfu32
+    | 3 -> 0xe9b5dba5u32
+    | 4 -> 0x3956c25bu32
+    | 5 -> 0x59f111f1u32
+    | 6 -> 0x923f82a4u32
+    | 7 -> 0xab1c5ed5u32
+    | 8 -> 0xd807aa98u32
+    | 9 -> 0x12835b01u32
+    | 10 -> 0x243185beu32
+    | 11 -> 0x550c7dc3u32
+    | 12 -> 0x72be5d74u32
+    | 13 -> 0x80deb1feu32
+    | 14 -> 0x9bdc06a7u32
+    | 15 -> 0xc19bf174u32
+    | 16 -> 0xe49b69c1u32
+    | 17 -> 0xefbe4786u32
+    | 18 -> 0x0fc19dc6u32
+    | 19 -> 0x240ca1ccu32
+    | 20 -> 0x2de92c6fu32
+    | 21 -> 0x4a7484aau32
+    | 22 -> 0x5cb0a9dcu32
+    | 23 -> 0x76f988dau32
+    | 24 -> 0x983e5152u32
+    | 25 -> 0xa831c66du32
+    | 26 -> 0xb00327c8u32
+    | 27 -> 0xbf597fc7u32
+    | 28 -> 0xc6e00bf3u32
+    | 29 -> 0xd5a79147u32
+    | 30 -> 0x06ca6351u32
+    | 31 -> 0x14292967u32
+    | 32 -> 0x27b70a85u32
+    | 33 -> 0x2e1b2138u32
+    | 34 -> 0x4d2c6dfcu32
+    | 35 -> 0x53380d13u32
+    | 36 -> 0x650a7354u32
+    | 37 -> 0x766a0abbu32
+    | 38 -> 0x81c2c92eu32
+    | 39 -> 0x92722c85u32
+    | 40 -> 0xa2bfe8a1u32
+    | 41 -> 0xa81a664bu32
+    | 42 -> 0xc24b8b70u32
+    | 43 -> 0xc76c51a3u32
+    | 44 -> 0xd192e819u32
+    | 45 -> 0xd6990624u32
+    | 46 -> 0xf40e3585u32
+    | 47 -> 0x106aa070u32
+    | 48 -> 0x19a4c116u32
+    | 49 -> 0x1e376c08u32
+    | 50 -> 0x2748774cu32
+    | 51 -> 0x34b0bcb5u32
+    | 52 -> 0x391c0cb3u32
+    | 53 -> 0x4ed8aa4au32
+    | 54 -> 0x5b9cca4fu32
+    | 55 -> 0x682e6ff3u32
+    | 56 -> 0x748f82eeu32
+    | 57 -> 0x78a5636fu32
+    | 58 -> 0x84c87814u32
+    | 59 -> 0x8cc70208u32
+    | 60 -> 0x90befffau32
+    | 61 -> 0xa4506cebu32
+    | 62 -> 0xbef9a3f7u32
+    | 63 -> 0xc67178f2u32
+    | _ -> 0u32
 
 -- Virtual padded byte at index `idx` without allocating a copy of the entire message!
 paddedByteAt : &Array Byte -> Int -> Int -> UInt64 -> Int -> Byte
@@ -126,21 +126,21 @@ loadWordBE msg msgLen totalLen bitLen off =
 
 initWLoop : &Array Byte -> Int -> Int -> UInt64 -> Int -> Int -> Int -> Array UInt32 -> Array UInt32
 initWLoop msg msgLen totalLen bitLen blockOff i rem ws decreases rem =
-  case rem <= 0 of
-    True -> ws
-    False ->
+  case
+    | rem <= 0 -> ws
+    | otherwise ->
       let w = loadWordBE msg msgLen totalLen bitLen (blockOff + i * 4)
       in initWLoop msg msgLen totalLen bitLen blockOff (i + 1) (rem - 1) (Array.set ws i w)
 
 expandWLoop : Int -> Int -> Array UInt32 -> Array UInt32
 expandWLoop i rem ws decreases rem =
-  case rem <= 0 of
-    True -> ws
-    False ->
+  case
+    | rem <= 0 -> ws
+    | otherwise ->
       let w15 = copy (Array.get &ws (i - 15))
-          w2  = copy (Array.get &ws (i - 2))
+          w2 = copy (Array.get &ws (i - 2))
           w16 = copy (Array.get &ws (i - 16))
-          w7  = copy (Array.get &ws (i - 7))
+          w7 = copy (Array.get &ws (i - 7))
           s0 = UInt32.bitXor (UInt32.bitXor (UInt32.rotr w15 7) (UInt32.rotr w15 18)) (UInt32.lshr w15 3)
           s1 = UInt32.bitXor (UInt32.bitXor (UInt32.rotr w2 17) (UInt32.rotr w2 19)) (UInt32.lshr w2 10)
           wi = UInt32.wrappingAdd (UInt32.wrappingAdd w16 s0) (UInt32.wrappingAdd w7 s1)
@@ -148,9 +148,9 @@ expandWLoop i rem ws decreases rem =
 
 compressLoop : &Array UInt32 -> Int -> Int -> ShaState -> ShaState
 compressLoop ws i rem st decreases rem =
-  case rem <= 0 of
-    True -> st
-    False ->
+  case
+    | rem <= 0 -> st
+    | otherwise ->
       let ShaState { h0 = a, h1 = b, h2 = c, h3 = d, h4 = e, h5 = f, h6 = g, h7 = h } = st
           s1 = UInt32.bitXor (UInt32.bitXor (UInt32.rotr e 6) (UInt32.rotr e 11)) (UInt32.rotr e 25)
           ch = UInt32.bitXor (UInt32.bitAnd e f) (UInt32.bitAnd (UInt32.bitNot e) g)
@@ -175,9 +175,9 @@ compressLoop ws i rem st decreases rem =
 -- Reuses a single pre-allocated 64-word scratch buffer `ws` in place across all blocks (zero per-block heap allocs).
 blocksLoop : &Array Byte -> Int -> Int -> UInt64 -> Int -> Int -> Array UInt32 -> ShaState -> ShaState
 blocksLoop msg msgLen totalLen bitLen blockOff remBlocks ws st decreases remBlocks =
-  case remBlocks <= 0 of
-    True -> st
-    False ->
+  case
+    | remBlocks <= 0 -> st
+    | otherwise ->
       let w16 = initWLoop msg msgLen totalLen bitLen blockOff 0 16 ws
           w64 = expandWLoop 16 48 w16
           ShaState { h0 = a0, h1 = a1, h2 = a2, h3 = a3, h4 = a4, h5 = a5, h6 = a6, h7 = a7 } = st
@@ -210,9 +210,9 @@ hashBytes : &Array Byte -> Array Byte
 hashBytes msg =
   let msgLen = Array.length msg
       remAfter9 = (msgLen + 9) % 64
-      totalLen = case remAfter9 == 0 of
-        True -> msgLen + 9
-        False -> msgLen + 9 + (64 - remAfter9)
+      totalLen = case
+        | remAfter9 == 0 -> msgLen + 9
+        | otherwise -> msgLen + 9 + (64 - remAfter9)
       numBlocks = totalLen / 64
       bitLen = UInt64.wrappingMul (UInt64.wrappingFromInt msgLen) 8u64
       initSt = ShaState
@@ -239,9 +239,9 @@ hashBytes msg =
 
 strToBytesLoop : StrSlice -> Int -> Int -> Array Byte -> Array Byte
 strToBytesLoop sv i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False -> strToBytesLoop sv (i + 1) (rem - 1) (Array.push acc (StrSlice.byteAt sv i))
+  case
+    | rem <= 0 -> acc
+    | otherwise -> strToBytesLoop sv (i + 1) (rem - 1) (Array.push acc (StrSlice.byteAt sv i))
 
 hashString : &String -> Array Byte
 hashString s =
@@ -251,15 +251,15 @@ hashString s =
 
 hexNib : Int -> Byte
 hexNib n =
-  case n < 10 of
-    True -> byteOfInt (48 + n)
-    False -> byteOfInt (87 + n)
+  case
+    | n < 10 -> byteOfInt (48 + n)
+    | otherwise -> byteOfInt (87 + n)
 
 toHexLoop : &Array Byte -> Int -> Int -> Array Byte -> Array Byte
 toHexLoop bs i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let v = Byte.toInt (copy (Array.get bs i))
           hi = v / 16
           lo = v % 16
@@ -270,9 +270,9 @@ toHexLoop bs i rem acc decreases rem =
 toHex : &Array Byte -> String
 toHex bs =
   let hexBytes = toHexLoop bs 0 (Array.length bs) []
-  in case String.fromUtf8 hexBytes of
-    Ok s -> s
-    Err _ -> ""
+  in case String.fromUtf8 hexBytes
+    | Ok s -> s
+    | Err _ -> ""
 
 hashBytesHex : &Array Byte -> String
 hashBytesHex bs =
@@ -287,9 +287,9 @@ hashStringHex s =
 test_sha256_vectors : Unit -> Bool
 test_sha256_vectors () =
   let hEmpty = hashStringHex &""
-      hAbc   = hashStringHex &"abc"
-      h56    = hashStringHex &"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-      dAbc   = hashString &"abc"
+      hAbc = hashStringHex &"abc"
+      h56 = hashStringHex &"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+      dAbc = hashString &"abc"
   in (hEmpty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
   && (hAbc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
   && (h56 == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")

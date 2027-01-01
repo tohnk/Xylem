@@ -566,7 +566,8 @@ def entryParamTypeHypsFor (ps : List (String × HolTy)) : List HolTerm :=
     | _ => numberParamHyps (.var pn pt) pt
 
 /-- Resolve the HOL constant name for a function `canonName`:
-    - Local functions in `tm.functions` use their dot-free `f.displayName`.
+    - Local functions use `f.displayName`; a lifted loop is `function.label` (lowercase first,
+      unlike module-qualified imports).
     - Imported functions preserve their injective module qualification (`$ → .`, e.g. `ModA.foo`),
       so imported functions NEVER collide with same-named local or sibling-module functions (`C3-S1-2`)! -/
 private def unescapeModName (s : String) : String :=
@@ -1131,7 +1132,7 @@ private def compileTupleRows (fuel : Nat) (cols : List TupleCol) (rows : List Tu
           | _ => .error "HOL export: refutable record patterns inside a tuple `case` are not supported in verified HOL export"
         | _, _ => .error "HOL export: tuple `case` pattern arity mismatch"
 
-/-- Rewrite a multi-arm `case` on a tuple (`case (x, y) of (Just a, Just b) -> ...; _ -> ...`) into one
+/-- Rewrite a multi-arm `case` on a tuple (`case (x, y) | (Just a, Just b) -> ... | _ -> ...`) into one
     irrefutable tuple destructuring around nested single-column cases. Returns `none` for any other
     `case`. Definition export and VC generation both translate the result, so they cannot disagree. -/
 private def desugarTupleCase? (s : Subst) (inScope : List String) (scrut : TExpr) (scrutTy : InferTy)

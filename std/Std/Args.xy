@@ -22,12 +22,12 @@ record ParsedArgs =
 
 findEqIdx : StrSlice -> Int -> Int -> Int
 findEqIdx sv i rem decreases rem =
-  case rem <= 0 of
-    True -> -1
-    False ->
-      case Byte.toInt (StrSlice.byteAt sv i) == 61 of
-        True -> i
-        False -> findEqIdx sv (i + 1) (rem - 1)
+  case
+    | rem <= 0 -> -1
+    | otherwise ->
+      case
+        | Byte.toInt (StrSlice.byteAt sv i) == 61 -> i
+        | otherwise -> findEqIdx sv (i + 1) (rem - 1)
 
 isValueOptName : &Array String -> &String -> Bool
 isValueOptName names key = Array.contains names key
@@ -37,53 +37,53 @@ parseLoop :
   Array String -> HashMap.HashMap String String -> Array String ->
   (Array String, HashMap.HashMap String String, Array String)
 parseLoop argv valOpts i rem afterDash flags opts pos decreases rem =
-  case rem <= 0 of
-    True -> (flags, opts, pos)
-    False ->
+  case
+    | rem <= 0 -> (flags, opts, pos)
+    | otherwise ->
       let raw = Array.get argv i
           sv = String.asSlice raw
-      in case afterDash of
-        True ->
+      in case
+        | afterDash ->
           parseLoop argv valOpts (i + 1) (rem - 1) True flags opts (Array.push pos (copy raw))
-        False ->
-          case raw == &"--" of
-            True ->
+        | otherwise ->
+          case
+            | raw == &"--" ->
               parseLoop argv valOpts (i + 1) (rem - 1) True flags opts pos
-            False ->
-              case String.startsWith raw &"-" && StrSlice.len sv > 1 of
-                False ->
+            | otherwise ->
+              case
+                | not (String.startsWith raw &"-" && StrSlice.len sv > 1) ->
                   parseLoop argv valOpts (i + 1) (rem - 1) False flags opts (Array.push pos (copy raw))
-                True ->
+                | otherwise ->
                   let eqIdx = findEqIdx sv 0 (StrSlice.len sv)
-                  in case eqIdx > 0 of
-                    True ->
-                      let k = case StrSlice.trySub sv 0 eqIdx of
-                            Just sl -> StrSlice.toString sl
-                            Nothing -> ""
-                          v = case StrSlice.trySub sv (eqIdx + 1) (StrSlice.len sv) of
-                            Just sl -> StrSlice.toString sl
-                            Nothing -> ""
+                  in case
+                    | eqIdx > 0 ->
+                      let k = case StrSlice.trySub sv 0 eqIdx
+                            | Just sl -> StrSlice.toString sl
+                            | Nothing -> ""
+                          v = case StrSlice.trySub sv (eqIdx + 1) (StrSlice.len sv)
+                            | Just sl -> StrSlice.toString sl
+                            | Nothing -> ""
                           opts = HashMap.insert opts k v
                       in parseLoop argv valOpts (i + 1) (rem - 1) False flags opts pos
-                    False ->
-                      case isValueOptName valOpts raw && (i + 1) < Array.length argv of
-                        True ->
+                    | otherwise ->
+                      case
+                        | isValueOptName valOpts raw && (i + 1) < Array.length argv ->
                           let nextVal = copy (Array.get argv (i + 1))
                               opts = HashMap.insert opts (copy raw) nextVal
                           in parseLoop argv valOpts (i + 2) (rem - 2) False flags opts pos
-                        False ->
-                          let flags = case Array.contains &flags raw of
-                                True -> flags
-                                False -> Array.push flags (copy raw)
+                        | otherwise ->
+                          let flags = case
+                                | Array.contains &flags raw -> flags
+                                | otherwise -> Array.push flags (copy raw)
                           in parseLoop argv valOpts (i + 1) (rem - 1) False flags opts pos
 
 parseWithValueOptions : &Array String -> &Array String -> ParsedArgs
 parseWithValueOptions argv valueOptNames =
   let n = Array.length argv
-  in case n == 0 of
-    True ->
+  in case
+    | n == 0 ->
       ParsedArgs { program = "", flags = [], options = HashMap.new (), positionals = [] }
-    False ->
+    | otherwise ->
       let prog = copy (Array.get argv 0)
           (flags, opts, pos) = parseLoop argv valueOptNames 1 (n - 1) False [] (HashMap.new ()) []
       in ParsedArgs { program = prog, flags = flags, options = opts, positionals = pos }
@@ -101,18 +101,18 @@ getOption args name = HashMap.get &args.options name
 
 getOptionOr : &ParsedArgs -> &String -> &String -> String
 getOptionOr args name fallback =
-  case HashMap.get &args.options name of
-    Just v -> copy v
-    Nothing -> copy fallback
+  case HashMap.get &args.options name
+    | Just v -> copy v
+    | Nothing -> copy fallback
 
 positionalCount : &ParsedArgs -> Int
 positionalCount args = Array.length &args.positionals
 
 positionalAt : &'a ParsedArgs -> Int -> Maybe (&'a String)
 positionalAt args idx =
-  case idx >= 0 && idx < Array.length &args.positionals of
-    True -> Just (Array.get &args.positionals idx)
-    False -> Nothing
+  case
+    | idx >= 0 && idx < Array.length &args.positionals -> Just (Array.get &args.positionals idx)
+    | otherwise -> Nothing
 
 test_args_parser : Unit -> Bool
 test_args_parser () =
@@ -124,10 +124,10 @@ test_args_parser () =
       okKey = getOptionOr &p &"--key" &"" == "alpha"
       okOut = getOptionOr &p &"-o" &"" == "out.txt"
       okPosN = positionalCount &p == 2
-      okPos0 = case positionalAt &p 0 of
-        Just s -> s == &"input.json"
-        Nothing -> False
-      okPos1 = case positionalAt &p 1 of
-        Just s -> s == &"--literal"
-        Nothing -> False
+      okPos0 = case positionalAt &p 0
+        | Just s -> s == &"input.json"
+        | Nothing -> False
+      okPos1 = case positionalAt &p 1
+        | Just s -> s == &"--literal"
+        | Nothing -> False
   in okProg && okFlag && okKey && okOut && okPosN && okPos0 && okPos1

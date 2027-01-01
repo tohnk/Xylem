@@ -20,18 +20,18 @@ record SceneFrame =
 
 pushGridLoop : Array Types.Vertex -> Int -> Int -> Int -> &Math.Color -> Array Types.Vertex
 pushGridLoop verts colIdx total cellSz col decreases total =
-  case total <= 0 of
-    True -> verts
-    False ->
+  case
+    | total <= 0 -> verts
+    | otherwise ->
       let x = Float32.fromInt (colIdx * cellSz)
           verts = Types.pushQuad2d verts x 0.0f32 1.0f32 240.0f32 col 0u32
       in pushGridLoop verts (colIdx + 1) (total - 1) cellSz col
 
 pushStarsLoop : Array Types.Vertex -> Rand.Rng -> Int -> &Math.Color -> Array Types.Vertex
 pushStarsLoop verts rng rem col decreases rem =
-  case rem <= 0 of
-    True -> verts
-    False ->
+  case
+    | rem <= 0 -> verts
+    | otherwise ->
       let (rng, sx) = Rand.nextIntRange rng 140 308
           (rng, sy) = Rand.nextIntRange rng 12 224
           verts = Types.pushQuad2d verts (Float32.fromInt sx) (Float32.fromInt sy) 4.0f32 4.0f32 col 0u32
@@ -58,17 +58,17 @@ buildFrame st uiIn =
       ctx = Widgets.panel ctx 8.0f32 8.0f32 116.0f32 224.0f32 &"ARENA"
       scoreLbl = String.append "PTS:" (String.fromInt st.score)
       ctx = Widgets.label ctx &scoreLbl 2.0f32
-      hpRatio = case st.maxHealth > 0 of
-        True -> Float32.fromInt st.health / Float32.fromInt st.maxHealth
-        False -> 0.0f32
+      hpRatio = case
+        | st.maxHealth > 0 -> Float32.fromInt st.health / Float32.fromInt st.maxHealth
+        | otherwise -> 0.0f32
       ctx = Widgets.progressBar ctx &"HP" hpRatio 10.0f32
       (ctx, boostClicked) = Widgets.button ctx &"BOOST" 26.0f32
       (ctx, sliderSpd) = Widgets.slider ctx &"SPD" (Float32.fromInt st.speed) 1.0f32 12.0f32 10.0f32
       uiVerts = Widgets.finish ctx
       allVerts = Array.append verts uiVerts
-      nextSpd = case Float32.toInt (Float32.round sliderSpd) of
-        Just n -> n
-        Nothing -> st.speed
+      nextSpd = case Float32.toInt (Float32.round sliderSpd)
+        | Just n -> n
+        | Nothing -> st.speed
   in SceneFrame { verts = allVerts, boostClicked = boostClicked, nextSpeed = nextSpd }
 
 synthCoinChime : Unit -> Audio.Wave

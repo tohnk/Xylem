@@ -4,4 +4,4 @@ version = "0.1.0"
 entry = "src/Main.xy"
 
 [verify]
-no_traps_in_core = false
+no_traps_in_core = true

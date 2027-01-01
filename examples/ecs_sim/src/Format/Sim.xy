@@ -58,9 +58,9 @@ initialBodies () =
 integrateBody : Float32 -> &Body -> Body
 integrateBody dt b =
   let nextPos =
-        case Rules.hasFlag b.flags (Rules.flagDynamic ()) of
-          True -> b.pos + Vec3.scale b.vel dt
-          False -> b.pos
+        case
+          | Rules.hasFlag b.flags (Rules.flagDynamic ()) -> b.pos + Vec3.scale b.vel dt
+          | otherwise -> b.pos
   in Body
     { entityId = b.entityId
     , pos = nextPos
@@ -82,12 +82,12 @@ sortBackToFront bodies =
 packItem : &Body -> RenderItem
 packItem b =
   let col =
-        case Rules.hasFlag b.flags (Rules.flagPlayer ()) of
-          True -> Vec4.new 0.0f32 1.0f32 0.0f32 1.0f32
-          False ->
-            case Rules.hasFlag b.flags (Rules.flagDynamic ()) of
-              True -> Vec4.new 1.0f32 0.0f32 0.0f32 1.0f32
-              False -> Vec4.new 0.5f32 0.5f32 0.5f32 1.0f32
+        case
+          | Rules.hasFlag b.flags (Rules.flagPlayer ()) -> Vec4.new 0.0f32 1.0f32 0.0f32 1.0f32
+          | otherwise ->
+            case
+              | Rules.hasFlag b.flags (Rules.flagDynamic ()) -> Vec4.new 1.0f32 0.0f32 0.0f32 1.0f32
+              | otherwise -> Vec4.new 0.5f32 0.5f32 0.5f32 1.0f32
   in RenderItem { pos = b.pos, color = col, entityId = b.entityId }
 
 buildRenderItems : &Array Body -> Array RenderItem
@@ -109,9 +109,9 @@ summarizeFrame bodies tick =
       first = Array.get bodies 0
       reward = Rules.safeReward (first.hp + tick * 5) n
       crossLen = Vec3.length (Vec3.cross (Vec3.new 1.0f32 0.0f32 0.0f32) (Vec3.new 0.0f32 1.0f32 0.0f32))
-      unitCross = case Float32.toInt crossLen of
-        Just v -> v
-        Nothing -> -1
+      unitCross = case Float32.toInt crossLen
+        | Just v -> v
+        | Nothing -> -1
       s1 = String.append "tick=" (String.fromInt tick)
       s2 = String.append s1 " bodies="
       s3 = String.append s2 (String.fromInt n)

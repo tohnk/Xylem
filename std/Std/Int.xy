@@ -3,6 +3,8 @@ core module Std.Int exposing
   , max
   , abs
   , clamp
+  , saturatingAdd
+  , saturatingSub
   , test_int_ops
   )
 
@@ -10,22 +12,22 @@ core module Std.Int exposing
 
 min : Int -> Int -> Int
 min a b =
-  case a <= b of
-    True -> a
-    False -> b
+  case
+    | a <= b -> a
+    | otherwise -> b
 
 max : Int -> Int -> Int
 max a b =
-  case a >= b of
-    True -> a
-    False -> b
+  case
+    | a >= b -> a
+    | otherwise -> b
 
 -- Traps on `Int.minValue`, whose magnitude does not fit in `Int`.
 abs : Int -> Int
 abs x =
-  case x < 0 of
-    True -> -x
-    False -> x
+  case
+    | x < 0 -> -x
+    | otherwise -> x
 
 -- Restrict `x` to `[lo, hi]` (expects `lo <= hi`).
 clamp : Int -> Int -> Int -> Int
@@ -35,10 +37,30 @@ clamp x lo hi =
     | x > hi -> hi
     | otherwise -> x
 
+-- Clamp to the nearest representable Int on overflow. Check before evaluating
+-- the operation, including when b = Int.minValue (which cannot be negated).
+saturatingAdd : Int -> Int -> Int
+saturatingAdd a b =
+  case
+    | b > 0 && a > Int.maxValue - b -> Int.maxValue
+    | b < 0 && a < Int.minValue - b -> Int.minValue
+    | otherwise -> a + b
+
+saturatingSub : Int -> Int -> Int
+saturatingSub a b =
+  case
+    | b > 0 && a < Int.minValue + b -> Int.minValue
+    | b < 0 && a > Int.maxValue + b -> Int.maxValue
+    | otherwise -> a - b
+
 test_int_ops : Unit -> Bool
 test_int_ops () =
   let okMinMax = min 3 9 == 3 && min 9 3 == 3 && max 3 9 == 9 && max (-3) (-9) == -3
       okAbs = abs (-42) == 42 && abs 42 == 42 && abs 0 == 0 && abs Int.maxValue == Int.maxValue
       okClamp = clamp (-5) 0 10 == 0 && clamp 15 0 10 == 10 && clamp 7 0 10 == 7
       okBounds = min Int.minValue 0 == Int.minValue && max Int.maxValue 0 == Int.maxValue
-  in okMinMax && okAbs && okClamp && okBounds
+      okAdd = saturatingAdd Int.maxValue 1 == Int.maxValue && saturatingAdd (-1) Int.minValue == Int.minValue
+        && saturatingAdd Int.maxValue Int.minValue == -1 && saturatingAdd 6 (-2) == 4
+      okSub = saturatingSub Int.minValue 1 == Int.minValue && saturatingSub 0 Int.minValue == Int.maxValue
+        && saturatingSub Int.minValue Int.minValue == 0 && saturatingSub 6 (-2) == 8
+  in okMinMax && okAbs && okClamp && okBounds && okAdd && okSub

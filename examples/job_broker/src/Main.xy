@@ -10,44 +10,52 @@ import Format.Metrics
 
 -- Worker pulls jobs from its `Channel`, evaluates via `Core.Protocol`, reports each receipt
 -- to the aggregator actor over `ReqChannel`, and closes all linear endpoints on exit.
-workerLoop :
+runWorker :
   Int ->
   Receiver Protocol.Job ->
   ReqSender (Result Protocol.BrokerErr Protocol.JobReceipt) Int ->
-  Int ->
-  (Receiver Protocol.Job, ReqSender (Result Protocol.BrokerErr Protocol.JobReceipt) Int, Int)
-partial workerLoop wid rx reqTx ackSum =
-  let (rx, mbJob) = Channel.recv rx
-  in case mbJob of
-    Nothing -> (rx, reqTx, ackSum)
-    Just job ->
-      let payload = case Protocol.evalJob &job of
-            Ok sc -> Ok (Protocol.JobReceipt { jobId = job.id, workerId = wid, score = sc })
-            Err err -> Err err
-          (reqTx, mbAck) = ReqChannel.call reqTx payload
-          ack = case mbAck of
-            Just n -> n
-            Nothing -> 0
-      in workerLoop wid rx reqTx (ackSum + ack)
+  Int
+partial runWorker wid rx reqTx =
+  loop rx = rx
+       reqTx = reqTx
+       ackSum = 0
+  in let (rx, mbJob) = Channel.recv rx
+     in case mbJob
+       | Nothing ->
+         let _ = Channel.closeReceiver rx
+             _ = ReqChannel.closeSender reqTx
+         in ackSum
+       | Just job ->
+         let payload = case Protocol.evalJob &job
+               | Ok sc -> Ok (Protocol.JobReceipt { jobId = job.id, workerId = wid, score = sc })
+               | Err err -> Err err
+             (reqTx, mbAck) = ReqChannel.call reqTx payload
+             ack = case mbAck
+               | Just n -> n
+               | Nothing -> 0
+         in recur { rx, reqTx, ackSum = ackSum + ack }
 
 -- Single-owner actor accepting `ReqChannel` messages until all worker senders close.
-aggregatorLoop :
+aggregate :
   ReqReceiver (Result Protocol.BrokerErr Protocol.JobReceipt) Int ->
-  Array Protocol.JobReceipt ->
-  Int ->
-  (ReqReceiver (Result Protocol.BrokerErr Protocol.JobReceipt) Int, Array Protocol.JobReceipt, Int)
-partial aggregatorLoop rrx receipts failed =
-  let (rrx, mbReq) = ReqChannel.accept rrx
-  in case mbReq of
-    Nothing -> (rrx, receipts, failed)
-    Just (msg, reply) ->
-      case msg of
-        Ok receipt ->
-          let _ = Oneshot.send reply 1
-          in aggregatorLoop rrx (Array.push receipts receipt) failed
-        Err _ ->
-          let _ = Oneshot.send reply 0
-          in aggregatorLoop rrx receipts (failed + 1)
+  (Array Protocol.JobReceipt, Int)
+partial aggregate rrx =
+  loop rrx = rrx
+       receipts = []
+       failed = 0
+  in let (rrx, mbReq) = ReqChannel.accept rrx
+     in case mbReq
+       | Nothing ->
+         let _ = ReqChannel.closeReceiver rrx
+         in (receipts, failed)
+       | Just (msg, reply) ->
+         case msg
+           | Ok receipt ->
+             let _ = Oneshot.send reply 1
+             in recur { rrx, receipts = Array.push receipts receipt }
+           | Err _ ->
+             let _ = Oneshot.send reply 0
+             in recur { rrx, failed = failed + 1 }
 
 -- Persist report with `try` + `defer File.close` + `errdefer` rollback marker!
 writeReport : &String -> &String -> Result IoError Unit
@@ -81,24 +89,20 @@ main c =
             -- Spawn two worker tasks owning their linear `Receiver`, `ReqSender`, and `Oneshot` `Reply`.
             sc = Task.spawn sc (rx1, rtx1, doneRep1) (\arg ->
               let (rx, rtx, rep) = arg
-                  (rx, rtx, acks) = workerLoop 1 rx rtx 0
-                  _ = Channel.closeReceiver rx
-                  _ = ReqChannel.closeSender rtx
+                  acks = runWorker 1 rx rtx
               in Oneshot.send rep acks)
             sc = Task.spawn sc (rx2, rtx2, doneRep2) (\arg ->
               let (rx, rtx, rep) = arg
-                  (rx, rtx, acks) = workerLoop 2 rx rtx 0
-                  _ = Channel.closeReceiver rx
-                  _ = ReqChannel.closeSender rtx
+                  acks = runWorker 2 rx rtx
               in Oneshot.send rep acks)
             -- Manage linear `Sender` endpoints inside a linear `SlotMap (Sender Protocol.Job)`!
             (pool, w1Id) = SlotMap.insert (SlotMap.new ()) tx1
             (pool, _w2Id) = SlotMap.insert pool tx2
             -- Remove worker 1 sender early, dispatch its jobs, and close it.
             (pool, mbTx1) = SlotMap.remove pool w1Id
-            _ = case mbTx1 of
-              Nothing -> ()
-              Just s1 ->
+            _ = case mbTx1
+              | Nothing -> ()
+              | Just s1 ->
                 let (s1, _ok1) = Channel.send s1 (Protocol.Job { id = 1, priority = Protocol.High, kind = Protocol.Compute 20, weight = 3 })
                     (s1, _ok2) = Channel.send s1 (Protocol.Job { id = 3, priority = Protocol.Normal, kind = Protocol.Failing, weight = 2 })
                 in Channel.closeSender s1
@@ -108,19 +112,18 @@ main c =
                   (s2, _ok4) = Channel.send s2 (Protocol.Job { id = 4, priority = Protocol.Normal, kind = Protocol.Compute 10, weight = 4 })
               in Channel.closeSender s2)
             -- Run central `ReqChannel` aggregator actor until both workers close their `ReqSender`s.
-            (rrx, receipts, failed) = aggregatorLoop rrx [] 0
-            _ = ReqChannel.closeReceiver rrx
+            (receipts, failed) = aggregate rrx
             acks1 = Oneshot.recv doneAw1
             acks2 = Oneshot.recv doneAw2
         in (sc, (Protocol.summarizeReceipts receipts failed, acks1 + acks2)))
       report = Metrics.renderSummary &summary
       outPath = "out/stress_job_broker_report.txt"
-      savedOk = case writeReport &outPath &report of
-        Ok () -> 1
-        Err _ -> 0
-      errDeferOk = case writeFromSource &"out/missing_broker_input.txt" &"out/stress_job_broker_rollback.txt" of
-        Err NotFound -> 1
-        _ -> 0
+      savedOk = case writeReport &outPath &report
+        | Ok () -> 1
+        | Err _ -> 0
+      errDeferOk = case writeFromSource &"out/missing_broker_input.txt" &"out/stress_job_broker_rollback.txt"
+        | Err NotFound -> 1
+        | _ -> 0
       Console.print !c &report
       line2 = String.append "acks=" (String.fromInt totalAcks)
       line2 = String.append line2 " saved="

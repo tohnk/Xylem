@@ -1,0 +1,6 @@
+proof Std.String
+
+traps_unless joinLoop (xs : Array String) (sep : String) (i : Int) (rem : Int) (acc : String) : 0 <= i /\ i + rem <= Array.length xs
+
+-- Accumulating negatively lets the parser accept Int.minValue without negating it.
+traps_unless parseNegDigits (sv : String) (i : Int) (rem : Int) (acc : Int) (isNeg : Bool) : 0 <= i /\ i + rem <= String.length sv /\ acc <= 0

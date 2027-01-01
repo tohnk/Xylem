@@ -18,15 +18,15 @@ isEmpty sm = SlotMap.len sm == 0
 
 foldLoop : &SlotMap (linear a) -> linear b -> (linear b -> SlotId (linear a) -> &(linear a) -> linear b) -> Maybe (SlotId (linear a)) -> Int -> linear b
 foldLoop sm acc f prev rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
-      case SlotMap.next sm prev of
-        Nothing -> acc
-        Just id ->
-          case SlotMap.get sm id of
-            Nothing -> acc
-            Just v -> foldLoop sm (f acc id v) f (Just id) (rem - 1)
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
+      case SlotMap.next sm prev
+        | Nothing -> acc
+        | Just id ->
+          case SlotMap.get sm id
+            | Nothing -> acc
+            | Just v -> foldLoop sm (f acc id v) f (Just id) (rem - 1)
 
 fold : &SlotMap (linear a) -> linear b -> (linear b -> SlotId (linear a) -> &(linear a) -> linear b) -> linear b
 fold sm init f = foldLoop sm init f Nothing (SlotMap.len sm)
@@ -36,45 +36,44 @@ ids sm = fold sm [] (\acc id _ -> Array.push acc id)
 
 findIdLoop : &SlotMap (linear a) -> (&(linear a) -> Bool) -> Maybe (SlotId (linear a)) -> Int -> Maybe (SlotId (linear a))
 findIdLoop sm pred prev rem decreases rem =
-  case rem <= 0 of
-    True -> Nothing
-    False ->
-      case SlotMap.next sm prev of
-        Nothing -> Nothing
-        Just id ->
-          case SlotMap.get sm id of
-            Nothing -> Nothing
-            Just v ->
-              case pred v of
-                True -> Just id
-                False -> findIdLoop sm pred (Just id) (rem - 1)
+  case
+    | rem <= 0 -> Nothing
+    | otherwise ->
+      case SlotMap.next sm prev
+        | Nothing -> Nothing
+        | Just id ->
+          case SlotMap.get sm id
+            | Nothing -> Nothing
+            | Just v
+              | pred v -> Just id
+              | otherwise -> findIdLoop sm pred (Just id) (rem - 1)
 
 findId : &SlotMap (linear a) -> (&(linear a) -> Bool) -> Maybe (SlotId (linear a))
 findId sm pred = findIdLoop sm pred Nothing (SlotMap.len sm)
 
 find : &'a SlotMap (linear a) -> (&(linear a) -> Bool) -> Maybe (&'a (linear a))
 find sm pred =
-  case findId sm pred of
-    Just id -> SlotMap.get sm id
-    Nothing -> Nothing
+  case findId sm pred
+    | Just id -> SlotMap.get sm id
+    | Nothing -> Nothing
 
 any : &SlotMap (linear a) -> (&(linear a) -> Bool) -> Bool
 any sm pred =
-  case findId sm pred of
-    Just _ -> True
-    Nothing -> False
+  case findId sm pred
+    | Just _ -> True
+    | Nothing -> False
 
 all : &SlotMap (linear a) -> (&(linear a) -> Bool) -> Bool
 all sm pred = not (any sm (\v -> not (pred v)))
 
 updateLoop : SlotMap (linear a) -> &(linear a -> linear a) -> Maybe (SlotId (linear a)) -> Int -> SlotMap (linear a)
 updateLoop sm f prev rem decreases rem =
-  case rem <= 0 of
-    True -> sm
-    False ->
-      case SlotMap.next &sm prev of
-        Nothing -> sm
-        Just id ->
+  case
+    | rem <= 0 -> sm
+    | otherwise ->
+      case SlotMap.next &sm prev
+        | Nothing -> sm
+        | Just id ->
           let (sm, _) = SlotMap.update sm id (\v -> f v)
           in updateLoop sm f (Just id) (rem - 1)
 
@@ -97,12 +96,12 @@ test_slotmap_loops () =
       okSum = fold &sm 0 (\acc _ v -> acc + copy v) == 42
       okFind = findId &sm (\v -> copy v > 11) == Just d
       okGet =
-        case find &sm (\v -> copy v > 11) of
-          Just v -> v == &31
-          Nothing -> False
+        case find &sm (\v -> copy v > 11)
+          | Just v -> v == &31
+          | Nothing -> False
       okAll = all &sm (\v -> copy v > 10) && not (all &sm (\v -> copy v > 11))
       okLive =
-        case SlotMap.get &sm a of
-          Just v -> v == &11
-          Nothing -> False
+        case SlotMap.get &sm a
+          | Just v -> v == &11
+          | Nothing -> False
   in okEmpty && okIds && okSum && okFind && okGet && okAll && okLive

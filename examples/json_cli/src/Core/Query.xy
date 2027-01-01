@@ -22,49 +22,58 @@ emptyStats : Unit -> JsonStats
 emptyStats () =
   JsonStats { nodes = 0, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 0, nulls = 0 }
 
+-- A parsed document has at most one node per input byte. For arbitrary
+-- JsonValue trees, saturate a counter rather than overflowing an Int.
+addCount : Int -> Int -> Int
+addCount a b =
+  case
+    | b > 0 && a > Int.maxValue - b -> Int.maxValue
+    | b < 0 && a < Int.minValue - b -> Int.minValue
+    | otherwise -> a + b
+
 addStats : JsonStats -> JsonStats -> JsonStats
 addStats a b =
   JsonStats
-    { nodes = a.nodes + b.nodes
-    , objects = a.objects + b.objects
-    , arrays = a.arrays + b.arrays
-    , strings = a.strings + b.strings
-    , numbers = a.numbers + b.numbers
-    , bools = a.bools + b.bools
-    , nulls = a.nulls + b.nulls
+    { nodes = addCount a.nodes b.nodes
+    , objects = addCount a.objects b.objects
+    , arrays = addCount a.arrays b.arrays
+    , strings = addCount a.strings b.strings
+    , numbers = addCount a.numbers b.numbers
+    , bools = addCount a.bools b.bools
+    , nulls = addCount a.nulls b.nulls
     }
 
 statsValue : &Json.JsonValue -> Int -> JsonStats
 statsValue v rem decreases rem =
-  case rem <= 0 of
-    True -> emptyStats ()
-    False ->
-      case v of
-        Json.JsonNull -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 0, nulls = 1 }
-        Json.JsonBool _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 1, nulls = 0 }
-        Json.JsonInt _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 1, bools = 0, nulls = 0 }
-        Json.JsonNum _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 1, bools = 0, nulls = 0 }
-        Json.JsonStr _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 1, numbers = 0, bools = 0, nulls = 0 }
-        Json.JsonArr xs ->
+  case
+    | rem <= 0 -> emptyStats ()
+    | otherwise ->
+      case v
+        | Json.JsonNull -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 0, nulls = 1 }
+        | Json.JsonBool _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 0, bools = 1, nulls = 0 }
+        | Json.JsonInt _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 1, bools = 0, nulls = 0 }
+        | Json.JsonNum _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 0, numbers = 1, bools = 0, nulls = 0 }
+        | Json.JsonStr _ -> JsonStats { nodes = 1, objects = 0, arrays = 0, strings = 1, numbers = 0, bools = 0, nulls = 0 }
+        | Json.JsonArr xs ->
           let base = JsonStats { nodes = 1, objects = 0, arrays = 1, strings = 0, numbers = 0, bools = 0, nulls = 0 }
           in statsArrLoop xs 0 (Array.length xs) base (rem - 1)
-        Json.JsonObj kvs ->
+        | Json.JsonObj kvs ->
           let base = JsonStats { nodes = 1, objects = 1, arrays = 0, strings = 0, numbers = 0, bools = 0, nulls = 0 }
           in statsObjLoop kvs 0 (Array.length kvs) base (rem - 1)
 
 statsArrLoop : &Array Json.JsonValue -> Int -> Int -> JsonStats -> Int -> JsonStats
 statsArrLoop xs i n acc rem decreases rem =
-  case rem <= 0 || i >= n of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 || i >= n -> acc
+    | otherwise ->
       let sub = statsValue (Array.get xs i) (rem - 1)
       in statsArrLoop xs (i + 1) n (addStats acc sub) (rem - 1)
 
 statsObjLoop : &Array (String, Json.JsonValue) -> Int -> Int -> JsonStats -> Int -> JsonStats
 statsObjLoop kvs i n acc rem decreases rem =
-  case rem <= 0 || i >= n of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 || i >= n -> acc
+    | otherwise ->
       let (_k, v) = Array.get kvs i
           sub = statsValue v (rem - 1)
       in statsObjLoop kvs (i + 1) n (addStats acc sub) (rem - 1)
@@ -88,39 +97,40 @@ formatStats st =
 -- Query a dotted object path like `"server.port"` or `"meta.tags"`.
 querySegments : &'a Json.JsonValue -> &Array (StrSlice 'b) -> Int -> Int -> Maybe (&'a Json.JsonValue)
 querySegments cur segs i rem decreases rem =
-  case rem <= 0 of
-    True -> Just cur
-    False ->
+  case
+    | rem <= 0 -> Just cur
+    | otherwise ->
       let key = StrSlice.toString (copy (Array.get segs i))
-      in case Json.getField cur &key of
-        Nothing -> Nothing
-        Just next -> querySegments next segs (i + 1) (rem - 1)
+      in case Json.getField cur &key
+        | Nothing -> Nothing
+        | Just next -> querySegments next segs (i + 1) (rem - 1)
 
 queryPath : &'a Json.JsonValue -> &String -> Maybe (&'a Json.JsonValue)
 queryPath root path =
   let sv = String.asSlice path
-  in case StrSlice.len sv == 0 of
-    True -> Just root
-    False ->
+  in case
+    | StrSlice.len sv == 0 -> Just root
+    | otherwise ->
       let segs = StrSlice.split sv '.'
       in querySegments root &segs 0 (Array.length &segs)
 
 test_query_stats_and_path : Unit -> Bool
 test_query_stats_and_path () =
   let raw = "{\"server\":{\"host\":\"localhost\",\"port\":8080},\"tls\":true,\"tags\":[\"a\",\"b\"]}"
-  in case Json.parse &raw of
-    Err _ -> False
-    Ok doc ->
+  in case Json.parse &raw
+    | Err _ -> False
+    | Ok doc ->
       let st = computeStats &doc
           okSt = st.nodes == 8 && st.objects == 2 && st.arrays == 1
               && st.strings == 3 && st.numbers == 1 && st.bools == 1 && st.nulls == 0
-          okHost = case queryPath &doc &"server.host" of
-            Just v ->
-              case Json.asStr v of
-                Just s -> s == &"localhost"
-                Nothing -> False
-            Nothing -> False
-          okMiss = case queryPath &doc &"server.missing" of
-            Nothing -> True
-            Just _ -> False
-      in okSt && okHost && okMiss
+          okHost = case queryPath &doc &"server.host"
+            | Just v ->
+              case Json.asStr v
+                | Just s -> s == &"localhost"
+                | Nothing -> False
+            | Nothing -> False
+          okMiss = case queryPath &doc &"server.missing"
+            | Nothing -> True
+            | Just _ -> False
+      in okSt && okHost && okMiss && Json.stringify &doc == raw
+        && addCount Int.maxValue 1 == Int.maxValue && addCount Int.minValue (-1) == Int.minValue

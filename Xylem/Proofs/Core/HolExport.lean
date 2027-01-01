@@ -794,10 +794,10 @@ private theorem toBytes_length_eq (elems : List Val) (bs : List Nat)
     Stage 2–7 slice, secondary-map, GC-arena, and handle-index operations):
     if `op.canTrap = false`, its lowered `CoreUnOp` NEVER returns `.trap` in `evalUnary`
     for ANY 64-bit-bounded runtime value (`ValFitsI64Len v`)! -/
-theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
+theorem builtinOp_canTrap_sound_unary (ids : ContainerIds) (op : BuiltinOp) (uop : CoreUnOp)
     (hMap : builtinToCoreUnOp? op = some uop) (hNoTrap : op.canTrap = false)
     (v : Val) (hFit : ValFitsI64Len v) (resTy : Ty) (tr : TrapReason) :
-    evalUnary uop v resTy ≠ .trap tr := by
+    evalUnary uop v resTy ids ≠ .trap tr := by
   cases op <;> simp [builtinToCoreUnOp?, BuiltinOp.canTrap] at hMap hNoTrap
   all_goals subst hMap
   all_goals try (rename_i w; cases w)
@@ -859,6 +859,19 @@ theorem builtinOp_canTrap_sound_unary (op : BuiltinOp) (uop : CoreUnOp)
   · -- `gcIdIndex`
     unfold ValFitsI64Len at hFit
     simp [liftIntResult, checkedI64, hFit]
+
+/-- The unary guarantee also holds for `evalExpr`, including the ID reservation
+    for a new container. Like packed indices below, the ID space must have room. -/
+theorem builtinOp_canTrap_sound_unary_expr (prog : CoreProgram) (budget : Nat)
+    (ids next : ContainerIds) (env : ValEnv) (op : BuiltinOp) (uop : CoreUnOp)
+    (hMap : builtinToCoreUnOp? op = some uop) (hNoTrap : op.canTrap = false)
+    (arg : Atom) (v : Val) (hArg : evalAtom env arg = .ok v) (hFit : ValFitsI64Len v)
+    (hAvail : ids.advance uop = some next) (resTy : Ty) (tr : TrapReason) :
+    evalExpr (budget + 1) prog ids env (.unary uop arg resTy) ≠ .trap tr := by
+  have h := builtinOp_canTrap_sound_unary ids op uop hMap hNoTrap v hFit resTy tr
+  simp only [evalExpr, hArg, hAvail]
+  cases he : evalUnary uop v resTy ids <;> simp [he, EvalResult.withIds] at h ⊢
+  exact h
 
 /-- Exhaustive semantic soundness of `BuiltinOp.canTrap` for binary builtins (including all
     Stage 2–7 slice, SlotMap, CompactSlotMap, and GcArena operations):
@@ -947,11 +960,11 @@ theorem valSafePrimArg_non_vacuity_witness :
     ValSafePrimArg (.array [.int 1, .int 2]) := by
   refine ⟨by unfold ValSafePrimArg; decide, trivial, trivial, trivial⟩
 
-private theorem evalCloStep_ne_trap (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+private theorem evalCloStep_ne_trap (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
     (cloVal : Val) (cArgs : List Val) (tr : TrapReason)
     (hSafe : ValSafePrimArg cloVal)
-    (hStep : ∀ env e, step env e ≠ .trap tr) :
-    evalCloStep prog step cloVal cArgs ≠ .trap tr := by
+    (hStep : ∀ s env e, step s env e ≠ .trap tr) :
+    evalCloStep prog step ids cloVal cArgs ≠ .trap tr := by
   cases cloVal with
   | closure fn caps =>
     unfold evalCloStep
@@ -960,62 +973,62 @@ private theorem evalCloStep_ne_trap (prog : CoreProgram) (step : ValEnv -> CoreE
     · simp
     · split
       · simp
-      · exact hStep _ _
+      · exact hStep _ _ _
   | gcRemapFn _ _ _ => cases hSafe
   | _ => simp [evalCloStep]
 
-private theorem evalSlotMapDrainLoop_ne_trap (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+private theorem evalSlotMapDrainLoop_ne_trap (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
     (fnVal : Val) (tr : TrapReason)
     (hSafe : ValSafePrimArg fnVal)
-    (hStep : ∀ env e, step env e ≠ .trap tr) :
+    (hStep : ∀ s env e, step s env e ≠ .trap tr) :
     ∀ (slots : List (Int × Option Val)) (acc : Val),
-      evalSlotMapDrainLoop prog step fnVal slots acc ≠ .trap tr
+      evalSlotMapDrainLoop prog step ids fnVal slots acc ≠ .trap tr
   | [], _ => by simp [evalSlotMapDrainLoop]
-  | (_, none) :: rest, acc => evalSlotMapDrainLoop_ne_trap prog step fnVal tr hSafe hStep rest acc
+  | (_, none) :: rest, acc => evalSlotMapDrainLoop_ne_trap prog step ids fnVal tr hSafe hStep rest acc
   | (_, some v) :: rest, acc => by
     unfold evalSlotMapDrainLoop
-    cases hClo : evalCloStep prog step fnVal [acc, v] with
-    | ok acc' => exact evalSlotMapDrainLoop_ne_trap prog step fnVal tr hSafe hStep rest acc'
+    cases hClo : evalCloStep prog step ids fnVal [acc, v] with
+    | ok next acc' => exact evalSlotMapDrainLoop_ne_trap prog step next fnVal tr hSafe hStep rest acc'
     | trap t =>
       intro hEq
       have hEqTr : t = tr := by injection hEq
       subst hEqTr
-      exact evalCloStep_ne_trap prog step fnVal [acc, v] t hSafe hStep hClo
+      exact evalCloStep_ne_trap prog step ids fnVal [acc, v] t hSafe hStep hClo
     | internalError _ => simp
     | outOfSteps => simp
 
-private theorem evalParMapLoop_ne_trap (prog : CoreProgram) (step : ValEnv -> CoreExpr -> EvalResult)
+private theorem evalParMapLoop_ne_trap (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
     (fVal : Val) (tr : TrapReason)
     (hSafe : ValSafePrimArg fVal)
-    (hStep : ∀ env e, step env e ≠ .trap tr) :
+    (hStep : ∀ s env e, step s env e ≠ .trap tr) :
     ∀ (elems acc : List Val),
-      evalParMapLoop prog step fVal elems acc ≠ .trap tr
+      evalParMapLoop prog step ids fVal elems acc ≠ .trap tr
   | [], _ => by simp [evalParMapLoop]
   | x :: xs, acc => by
     unfold evalParMapLoop
-    cases hClo : evalCloStep prog step fVal [x] with
-    | ok y => exact evalParMapLoop_ne_trap prog step fVal tr hSafe hStep xs (y :: acc)
+    cases hClo : evalCloStep prog step ids fVal [x] with
+    | ok next y => exact evalParMapLoop_ne_trap prog step next fVal tr hSafe hStep xs (y :: acc)
     | trap t =>
       intro hEq
       have hEqTr : t = tr := by injection hEq
       subst hEqTr
-      exact evalCloStep_ne_trap prog step fVal [x] t hSafe hStep hClo
+      exact evalCloStep_ne_trap prog step ids fVal [x] t hSafe hStep hClo
     | internalError _ => simp
     | outOfSteps => simp
 
 /-- **Exhaustive Semantic Soundness of `BuiltinOp.canTrap` for ALL `CorePrimOp`s (`evalPrimCall`):**
     If `op.canTrap = false`, its lowered `CorePrimOp` NEVER returns `.trap` in `evalPrimCall`
     for ANY admissible arguments (`∀ v ∈ argVals, ValSafePrimArg v`) and any non-trapping
-    callback evaluation (`∀ env e, step env e ≠ .trap tr`)!
+    callback evaluation (`∀ s env e, step s env e ≠ .trap tr`)!
     Together with `corePrimOp_covered_by_builtinToCorePrimOp`, this closes the entire
     `.primCall` trap-freedom verification gap across Stage 2–7! -/
 theorem builtinOp_canTrap_sound_primCall (prog : CoreProgram)
-    (step : ValEnv -> CoreExpr -> EvalResult)
+    (step : EvalStep) (ids : ContainerIds)
     (op : BuiltinOp) (pop : CorePrimOp) (argVals : List Val) (retTy : Ty) (tr : TrapReason)
     (hMap : builtinToCorePrimOp? op = some pop) (hNoTrap : op.canTrap = false)
     (hSafe : ∀ v ∈ argVals, ValSafePrimArg v)
-    (hStep : ∀ env e, step env e ≠ .trap tr) :
-    evalPrimCall prog step pop argVals retTy ≠ .trap tr := by
+    (hStep : ∀ s env e, step s env e ≠ .trap tr) :
+    evalPrimCall prog step ids pop argVals retTy ≠ .trap tr := by
   cases op <;> simp [builtinToCorePrimOp?, BuiltinOp.canTrap] at hMap hNoTrap
   all_goals subst hMap
   all_goals
@@ -1023,27 +1036,27 @@ theorem builtinOp_canTrap_sound_primCall (prog : CoreProgram)
     dsimp only
     repeat (any_goals first
       | simp
-      | (exact evalCloStep_ne_trap prog step _ _ tr (hSafe _ (by simp)) hStep)
-      | (exact evalSlotMapDrainLoop_ne_trap prog step _ tr (hSafe _ (by simp)) hStep _ _)
-      | (exact evalParMapLoop_ne_trap prog step _ tr (hSafe _ (by simp)) hStep _ _)
+      | (exact evalCloStep_ne_trap prog step _ _ _ tr (hSafe _ (by simp)) hStep)
+      | (exact evalSlotMapDrainLoop_ne_trap prog step ids _ tr (hSafe _ (by simp)) hStep _ _)
+      | (exact evalParMapLoop_ne_trap prog step ids _ tr (hSafe _ (by simp)) hStep _ _)
       | split)
   · -- `vecNew 2`
     rename_i x y
     have hx : (x.isNaN || x.isInf) = false := hSafe (.float32 x) (by simp)
     have hy : (y.isNaN || y.isInf) = false := hSafe (.float32 y) (by simp)
-    simp [checkFiniteVec2, hx, hy]
+    simp [EvalResult.withIds, checkFiniteVec2, hx, hy]
   · -- `vecNew 3`
     rename_i x y z
     have hx : (x.isNaN || x.isInf) = false := hSafe (.float32 x) (by simp)
     have hy : (y.isNaN || y.isInf) = false := hSafe (.float32 y) (by simp)
     have hz : (z.isNaN || z.isInf) = false := hSafe (.float32 z) (by simp)
-    simp [checkFiniteVec3, hx, hy, hz]
+    simp [EvalResult.withIds, checkFiniteVec3, hx, hy, hz]
   · -- `vecNew 4`
     rename_i x y z w
     have hx : (x.isNaN || x.isInf) = false := hSafe (.float32 x) (by simp)
     have hy : (y.isNaN || y.isInf) = false := hSafe (.float32 y) (by simp)
     have hz : (z.isNaN || z.isInf) = false := hSafe (.float32 z) (by simp)
     have hw : (w.isNaN || w.isInf) = false := hSafe (.float32 w) (by simp)
-    simp [checkFiniteVec4, hx, hy, hz, hw]
+    simp [EvalResult.withIds, checkFiniteVec4, hx, hy, hz, hw]
 
 end Xylem.Proofs.Core.HolExport

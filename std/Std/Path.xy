@@ -20,19 +20,19 @@ isAbsolute p = String.startsWith p &"/"
 
 stripTrailingSlashesLoop : StrSlice 'a -> Int -> Int -> Int
 stripTrailingSlashesLoop sv endIdx rem decreases rem =
-  case rem <= 0 || endIdx <= 1 of
-    True -> endIdx
-    False ->
-      case StrSlice.byteAt sv (endIdx - 1) == 47u8 of -- '/'
-        True -> stripTrailingSlashesLoop sv (endIdx - 1) (rem - 1)
-        False -> endIdx
+  case
+    | rem <= 0 || endIdx <= 1 -> endIdx
+    | otherwise ->
+      case -- '/'
+        | StrSlice.byteAt sv (endIdx - 1) == 47u8 -> stripTrailingSlashesLoop sv (endIdx - 1) (rem - 1)
+        | otherwise -> endIdx
 
 trimmedEnd : StrSlice 'a -> StrSlice 'a
 trimmedEnd sv =
   let n = StrSlice.len sv
-  in case n <= 1 of
-    True -> sv
-    False ->
+  in case
+    | n <= 1 -> sv
+    | otherwise ->
       let e = stripTrailingSlashesLoop sv n n
       in StrSlice.sub sv 0 e
 
@@ -46,19 +46,19 @@ join base child =
       let bsv = String.asSlice base
           bt = trimmedEnd bsv
           bStr = StrSlice.toString bt
-      in case bStr == "/" of
-        True -> String.append "/" (copy child)
-        False -> String.append (String.append bStr "/") (copy child)
+      in case
+        | bStr == "/" -> String.append "/" (copy child)
+        | otherwise -> String.append (String.append bStr "/") (copy child)
 
 joinAllLoop : &Array String -> Int -> Int -> String -> String
 joinAllLoop parts i rem acc decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
       let seg = Array.get parts i
-          nextAcc = case i == 0 of
-            True -> copy seg
-            False -> join &acc seg
+          nextAcc = case
+            | i == 0 -> copy seg
+            | otherwise -> join &acc seg
       in joinAllLoop parts (i + 1) (rem - 1) nextAcc
 
 joinAll : &Array String -> String
@@ -68,16 +68,16 @@ parent : &String -> String
 parent p =
   let sv = trimmedEnd (String.asSlice p)
       n = StrSlice.len sv
-  in case n == 0 of
-    True -> ""
-    False ->
-      case n == 1 && StrSlice.byteAt sv 0 == 47u8 of
-        True -> "/"
-        False ->
-          case String.lastIndexOfSlice sv (String.asSlice &"/") of
-            Nothing -> ""
-            Just 0 -> "/"
-            Just slashIdx ->
+  in case
+    | n == 0 -> ""
+    | otherwise ->
+      case
+        | n == 1 && StrSlice.byteAt sv 0 == 47u8 -> "/"
+        | otherwise ->
+          case String.lastIndexOfSlice sv (String.asSlice &"/")
+            | Nothing -> ""
+            | Just 0 -> "/"
+            | Just slashIdx ->
               let prefix = trimmedEnd (StrSlice.sub sv 0 slashIdx)
               in StrSlice.toString prefix
 
@@ -88,12 +88,12 @@ fileName : &String -> String
 fileName p =
   let sv = trimmedEnd (String.asSlice p)
       n = StrSlice.len sv
-  in case n == 0 || (n == 1 && StrSlice.byteAt sv 0 == 47u8) of
-    True -> ""
-    False ->
-      case String.lastIndexOfSlice sv (String.asSlice &"/") of
-        Nothing -> StrSlice.toString sv
-        Just slashIdx -> StrSlice.toString (StrSlice.sub sv (slashIdx + 1) n)
+  in case
+    | n == 0 || (n == 1 && StrSlice.byteAt sv 0 == 47u8) -> ""
+    | otherwise ->
+      case String.lastIndexOfSlice sv (String.asSlice &"/")
+        | Nothing -> StrSlice.toString sv
+        | Just slashIdx -> StrSlice.toString (StrSlice.sub sv (slashIdx + 1) n)
 
 basename : &String -> String
 basename p = fileName p
@@ -105,12 +105,11 @@ extension p =
   let fname = fileName p
       fsv = String.asSlice &fname
       n = StrSlice.len fsv
-  in case String.lastIndexOfSlice fsv (String.asSlice &".") of
-    Nothing -> ""
-    Just dotIdx ->
-      case dotIdx <= 0 || dotIdx == n - 1 of
-        True -> ""
-        False -> StrSlice.toString (StrSlice.sub fsv dotIdx n)
+  in case String.lastIndexOfSlice fsv (String.asSlice &".")
+    | Nothing -> ""
+    | Just dotIdx
+      | dotIdx <= 0 || dotIdx == n - 1 -> ""
+      | otherwise -> StrSlice.toString (StrSlice.sub fsv dotIdx n)
 
 stem : &String -> String
 stem p =
@@ -118,34 +117,34 @@ stem p =
       ext = extension p
       fnLen = String.length &fname
       extLen = String.length &ext
-  in case extLen == 0 of
-    True -> fname
-    False -> StrSlice.toString (StrSlice.sub (String.asSlice &fname) 0 (fnLen - extLen))
+  in case
+    | extLen == 0 -> fname
+    | otherwise -> StrSlice.toString (StrSlice.sub (String.asSlice &fname) 0 (fnLen - extLen))
 
 withExtension : &String -> &String -> String
 withExtension p newExt =
   let fname = fileName p
-  in case String.length &fname == 0 of
-    True -> copy p
-    False ->
+  in case
+    | String.length &fname == 0 -> copy p
+    | otherwise ->
       let par = parent p
           st = stem p
-          extNorm = case String.length newExt == 0 of
-            True -> ""
-            False ->
-              case String.startsWith newExt &"." of
-                True -> copy newExt
-                False -> String.append "." (copy newExt)
+          extNorm = case
+            | String.length newExt == 0 -> ""
+            | otherwise ->
+              case
+                | String.startsWith newExt &"." -> copy newExt
+                | otherwise -> String.append "." (copy newExt)
           newName = String.append st extNorm
-      in case String.length &par == 0 of
-        True -> newName
-        False -> join &par &newName
+      in case
+        | String.length &par == 0 -> newName
+        | otherwise -> join &par &newName
 
 normLoop : &Array (StrSlice 'a) -> Int -> Int -> Bool -> Array String -> Array String
 normLoop segs i rem abs stack decreases rem =
-  case rem <= 0 of
-    True -> stack
-    False ->
+  case
+    | rem <= 0 -> stack
+    | otherwise ->
       let seg = copy (Array.get segs i)
           segStr = StrSlice.toString seg
       in case
@@ -153,18 +152,18 @@ normLoop segs i rem abs stack decreases rem =
           normLoop segs (i + 1) (rem - 1) abs stack
         | segStr == ".." ->
           let slen = Array.length &stack
-          in case slen > 0 of
-            True ->
+          in case
+            | slen > 0 ->
               let top = Array.get &stack (slen - 1)
-              in case top == &".." of
-                True -> normLoop segs (i + 1) (rem - 1) abs (Array.push stack "..")
-                False ->
+              in case
+                | top == &".." -> normLoop segs (i + 1) (rem - 1) abs (Array.push stack "..")
+                | otherwise ->
                   let (stack2, _) = Array.pop stack
                   in normLoop segs (i + 1) (rem - 1) abs stack2
-            False ->
-              case abs of
-                True -> normLoop segs (i + 1) (rem - 1) abs stack
-                False -> normLoop segs (i + 1) (rem - 1) abs (Array.push stack "..")
+            | otherwise ->
+              case
+                | abs -> normLoop segs (i + 1) (rem - 1) abs stack
+                | otherwise -> normLoop segs (i + 1) (rem - 1) abs (Array.push stack "..")
         | otherwise ->
           normLoop segs (i + 1) (rem - 1) abs (Array.push stack segStr)
 
@@ -175,15 +174,15 @@ normalize p =
       segs = StrSlice.split sv '/'
       stack = normLoop &segs 0 (Array.length &segs) abs []
       joined = String.join &stack &"/"
-  in case abs of
-    True ->
-      case String.length &joined == 0 of
-        True -> "/"
-        False -> String.append "/" joined
-    False ->
-      case String.length &joined == 0 of
-        True -> "."
-        False -> joined
+  in case
+    | abs ->
+      case
+        | String.length &joined == 0 -> "/"
+        | otherwise -> String.append "/" joined
+    | otherwise ->
+      case
+        | String.length &joined == 0 -> "."
+        | otherwise -> joined
 
 test_path_ops : Unit -> Bool
 test_path_ops () =

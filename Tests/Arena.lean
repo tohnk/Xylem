@@ -12,34 +12,34 @@ import Std.Arena exposing (Arena, ArenaId)
 
 fill : Arena Int -> Int -> Int -> Arena Int
 fill arn v rem decreases rem =
-  case rem <= 0 of
-    True -> arn
-    False ->
+  case rem <= 0
+    | True -> arn
+    | False ->
       let (arn, _) = Arena.alloc arn v
       in fill arn (v + 1) (rem - 1)
 
 -- Every step moves on by exactly one position, and the items come in the order they were added.
 inOrder : &Arena Int -> Maybe (ArenaId Int) -> Int -> Int -> Int
 inOrder arn prev i rem decreases rem =
-  case rem <= 0 of
-    True -> -1
-    False ->
-      case Arena.next arn prev of
-        Nothing -> i
-        Just id ->
-          case ArenaId.index id == i && copy (Arena.get arn id) == i of
-            True -> inOrder arn (Just id) (i + 1) (rem - 1)
-            False -> -2
+  case rem <= 0
+    | True -> -1
+    | False ->
+      case Arena.next arn prev
+        | Nothing -> i
+        | Just id ->
+          case ArenaId.index id == i && copy (Arena.get arn id) == i
+            | True -> inOrder arn (Just id) (i + 1) (rem - 1)
+            | False -> -2
 
 -- Adds a copy of each item it visits, so the loop also reaches the copies.
 echo : Arena Int -> Maybe (ArenaId Int) -> Int -> Arena Int
 echo arn prev rem decreases rem =
-  case rem <= 0 of
-    True -> arn
-    False ->
-      case Arena.next &arn prev of
-        Nothing -> arn
-        Just id ->
+  case rem <= 0
+    | True -> arn
+    | False ->
+      case Arena.next &arn prev
+        | Nothing -> arn
+        | Just id ->
           let v = copy (Arena.get &arn id)
               (arn, _) = Arena.alloc arn (v * 10)
           in echo arn (Just id) (rem - 1)
@@ -86,26 +86,26 @@ pick ids seed = copy (Array.get ids (Int.rem (seed / 65536) (Array.length ids)))
 
 plant : GcArena Node -> Array (GcId Node) -> Int -> (GcArena Node, Array (GcId Node))
 plant gc ids rem decreases rem =
-  case rem <= 0 of
-    True -> (gc, ids)
-    False ->
+  case rem <= 0
+    | True -> (gc, ids)
+    | False ->
       let (gc, id) = GcArena.alloc gc (Node { value = 0, edges = [] })
       in plant gc (Array.push ids id) (rem - 1)
 
 link : GcArena Node -> &Array (GcId Node) -> Int -> Int -> GcArena Node
 link gc ids seed rem decreases rem =
-  case rem <= 0 of
-    True -> gc
-    False ->
+  case rem <= 0
+    | True -> gc
+    | False ->
       let s1 = step seed
           s2 = step s1
           s3 = step s2
           edges =
-            case Int.rem (s1 / 65536) 5 of
-              0 -> []
-              1 -> [pick ids s2]
-              2 -> [pick ids s2, pick ids s2, pick ids s3]
-              _ -> [pick ids s2, pick ids s3]
+            case Int.rem (s1 / 65536) 5
+              | 0 -> []
+              | 1 -> [pick ids s2]
+              | 2 -> [pick ids s2, pick ids s2, pick ids s3]
+              | _ -> [pick ids s2, pick ids s3]
           gc = GcArena.set gc (copy (Array.get ids (rem - 1))) (Node { value = rem, edges = edges })
       in link gc ids s3 (rem - 1)
 
@@ -113,8 +113,8 @@ link gc ids seed rem decreases rem =
 walk : &GcArena Node -> &Array (GcId Node) -> (Int, Int, Bool)
 walk gc roots =
   GcArena.foldReachable gc roots edgesOf (7, 0, True) (\acc id n ->
-    case acc of
-      (h, k, inOrder) -> (Int.rem (h * 31 + n.value) 1000003, k + 1, inOrder && GcId.index id == k))
+    case acc
+      | (h, k, inOrder) -> (Int.rem (h * 31 + n.value) 1000003, k + 1, inOrder && GcId.index id == k))
 
 graph : Int -> Int
 graph seed =
@@ -124,19 +124,19 @@ graph seed =
       (h, k, _) = walk &gc &roots
       (gc, roots) = GcArena.compact gc roots edgesOf remap
       (h2, k2, inOrder) = walk &gc &roots
-  in case h == h2 && k == k2 && k == GcArena.len &gc && inOrder of
-    True -> h * 31 + k
-    False -> -1
+  in case h == h2 && k == k2 && k == GcArena.len &gc && inOrder
+    | True -> h * 31 + k
+    | False -> -1
 
 graphs : Int -> Int -> Int
 graphs acc rem decreases rem =
-  case rem <= 0 of
-    True -> acc
-    False ->
+  case rem <= 0
+    | True -> acc
+    | False ->
       let g = graph (rem * 7919)
-      in case g < 0 of
-        True -> -rem
-        False -> graphs (Int.rem (acc * 31 + g) 1000003) (rem - 1)
+      in case g < 0
+        | True -> -rem
+        | False -> graphs (Int.rem (acc * 31 + g) 1000003) (rem - 1)
 
 main : Int
 main = graphs 1 40
@@ -193,9 +193,9 @@ record Node = { name : String, next : Maybe (GcId Node) }
 
 nextOf : &Node -> Array (GcId Node)
 nextOf n =
-  case n.next of
-    Just id -> [id]
-    Nothing -> []
+  case n.next
+    | Just id -> [id]
+    | Nothing -> []
 
 main : Console -> Console
 main c =
@@ -203,9 +203,9 @@ main c =
       (arn, _) = Arena.alloc arn (String.append "bo" "b")
       c = Arena.fold &arn c (\c _ s -> Console.print c s)
       hit =
-        case Arena.find &arn (\s -> String.length s == 3) of
-          Just s -> copy s
-          Nothing -> "none"
+        case Arena.find &arn (\s -> String.length s == 3)
+          | Just s -> copy s
+          | Nothing -> "none"
       (gc, tail) = GcArena.alloc (GcArena.new ()) (Node { name = String.append "ta" "il", next = Nothing })
       (gc, _) = GcArena.alloc gc (Node { name = String.append "garb" "age", next = Just tail })
       (gc, head) = GcArena.alloc gc (Node { name = String.append "he" "ad", next = Just tail })
@@ -226,9 +226,9 @@ f arn =
   let hit = Arena.find &arn (\s -> String.length s > 1)
       (arn, _) = Arena.alloc arn "new"
       n = Arena.len &arn
-  in case hit of
-    Just s -> n + String.length s
-    Nothing -> n
+  in case hit
+    | Just s -> n + String.length s
+    | Nothing -> n
 "#)
   , ("use a library loop without the import", "`Arena.fold` needs `import Std.Arena`", r#"core module Bad exposing (f)
 
@@ -254,9 +254,9 @@ g : &Arena Int -> Int
 g arn =
   let found = Arena.any arn (\v -> copy v > 3) && Arena.all arn (\v -> copy v > 3) && not (Arena.isEmpty arn)
       same = Arena.find arn (\v -> copy v > 3) == Nothing || Arena.findId arn (\v -> copy v > 3) == Nothing
-  in case found && same of
-    True -> Array.length &(Arena.ids arn)
-    False -> Arena.fold arn 0 (\_ _ v -> copy v)
+  in case found && same
+    | True -> Array.length &(Arena.ids arn)
+    | False -> Arena.fold arn 0 (\_ _ v -> copy v)
 "#, "")
   , ("`GcArena.foldReachable`", r#"core module V exposing (g)
 

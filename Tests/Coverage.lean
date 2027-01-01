@@ -121,6 +121,14 @@ private def testCli : IO Unit := IO.FS.withTempDir fun dir => do
     check s!"rejected flags {args}" (res.exitCode == 1 && res.stderr.contains "--coverage")
 
 def testCoverage : IO Unit := do
+  let tricky := "a path with \"quotes\" \\ λ🌳" ++ String.ofList ((List.range 32).map Char.ofNat)
+  let row : ModuleCoverage := { name := tricky, layer := .core }
+  let name := do
+    let root ← Lean.Json.parse (Coverage.renderJson [row] false false)
+    let mods ← root.getObjVal? "modules" >>= Lean.Json.getArr?
+    let some m := mods[0]? | throw "expected one module"
+    m.getObjVal? "name" >>= Lean.Json.getStr?
+  check "JSON preserves punctuation, control characters and Unicode" (name.toOption == some tricky)
   testCounts
   testCli
 

@@ -1999,6 +1999,12 @@ def runAutoDischargeVCs (tm : TModule) (thy : HolTheory) (obligations : List Pro
   else
     .ok init
 
+/-- `base` was exported with the same module and options before the proof file could be
+    parsed. Only changes to the active local preconditions can require a second export. -/
+def exportWithPreconditions (tm : TModule) (opts : HolExportOpts) (base : HolModuleExport)
+    (pcs : List FnPrecond) : Except String HolModuleExport :=
+  if pcs.isEmpty then .ok base else exportModuleToHolWithOpts tm pcs opts
+
 /-- End-to-end modular Stage 8 verification for one module in topological DAG order:
     - Enforces strict `requires` boundary on Layer 2 (`format`) and Layer 3 (`shell`) modules.
     - Supports `noTrapsInCore = false` (default: zero auto trap VCs; checks `requires` + explicit `.hol` theorems)
@@ -2077,9 +2083,9 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
   let allPreconds <- validateIsarPreconds tm proofFile baseExport.theory isar.decls
   let preconds := allPreconds.filter (fun pc => noTrapsInCore || !pc.trapOnly)
 
-  -- Second pass: export with validated preconditions to produce ALL VCs.
+  -- Reuse the first pass when there are no active local preconditions.
   let fullExport <-
-    match exportModuleToHolWithOpts tm preconds optsBase with
+    match exportWithPreconditions tm optsBase baseExport preconds with
     | .ok exp => .ok exp
     | .error msg => .error { file := tm.file, line := 1, message := msg }
   let thy : HolTheory :=
@@ -2148,7 +2154,7 @@ def collectTrapChecks (tm : TModule) (proofFile : String) (proofSrc? : Option St
       if parsed.moduleName != tm.name then throw s!"proof module header does not match `{tm.name}`"
       pure parsed.decls
   let preconds <- (validateIsarPreconds tm proofFile base.theory decls).mapError (·.message)
-  let full <- exportModuleToHolWithOpts tm preconds opts
+  let full <- exportWithPreconditions tm opts base preconds
   let thy : HolTheory := { full.theory with defs := full.theory.defs ++ upstreamDefs }
   -- Proofs written for the ordinary checks need not fit the `unknownCallbacks` ones.
   let (start, signatures) :=

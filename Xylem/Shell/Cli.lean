@@ -1,4 +1,3 @@
-import Lean.Data.Json.Printer
 import Xylem.Core.Compile
 import Xylem.Core.Manifest
 import Xylem.Pure.Coverage
@@ -647,7 +646,7 @@ private def runCoverage (paths : List String) (json : Bool) : IO UInt32 := do
     match verificationCoverage sources proofs cfg.noTrapsInCore paths stdlib with
     | .error msg => IO.eprintln msg; return 1
     | .ok rows =>
-      if json then IO.println (Coverage.asJson rows stdlib cfg.noTrapsInCore).compress
+      if json then IO.println (Coverage.renderJson rows stdlib cfg.noTrapsInCore)
       else IO.println (Coverage.render rows stdlib cfg.noTrapsInCore)
       let failures := rows.filterMap (·.failure)
       for e in failures do

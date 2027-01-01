@@ -750,6 +750,14 @@ theorem runAutoDischargeVCs_preserves_closed (tm : TModule) (thy : HolTheory)
   · injection hOk with hP
     have h2 := (Prod.mk.inj hP).2; subst h2; exact hInit
 
+/-- Reusing the first export preserves the entire theory and all obligations, not just counts. -/
+theorem exportWithPreconditions_eq (tm : TModule) (opts : HolExportOpts) (base : HolModuleExport)
+    (pcs : List FnPrecond) (h : exportModuleToHolWithOpts tm [] opts = .ok base) :
+    exportWithPreconditions tm opts base pcs = exportModuleToHolWithOpts tm pcs opts := by
+  cases pcs with
+  | nil => exact h.symm
+  | cons => rfl
+
 private theorem verifyModuleBody_theoremsProved_closed
     (tm : TModule) (proofFile? proofSrc? : Option String) (noTrapsInCore : Bool)
     (upstreamIfaces : List VerifiedInterface) (checkExplicitDecreases autoDischarge : Bool)
@@ -939,7 +947,7 @@ private theorem verifyModuleBody_core_rejects_undischarged_vc
   simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw,
     hCF, hCS, hCI, hCC, Option.isSome_none, Option.isNone_none,
     Bool.false_and, Bool.or_false, Bool.false_eq_true, ↓reduceIte,
-    List.filter_nil, hExp, hValNil, hRunNil, hAutoF]
+    List.filter_nil, exportWithPreconditions, List.isEmpty_nil, hExp, hValNil, hRunNil, hAutoF]
   cases hObs : exp.obligations with
   | nil => exact absurd hObs hNonEmpty
   | cons vc rest =>

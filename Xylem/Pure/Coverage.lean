@@ -1,4 +1,3 @@
-import Lean.Data.Json.Basic
 import Xylem.Core.Coverage
 
 namespace Xylem.Pure.Coverage
@@ -44,32 +43,46 @@ private def describe : TrapBlocker -> String
   | .check file pos fn kind => s!"{file}:{pos.line}:{pos.col}  {fn} [{kind}]"
   | .other msg => msg
 
-private def blockerJson : TrapBlocker -> Lean.Json
-  | .check file pos fn k => .mkObj [("file", file), ("line", pos.line), ("column", pos.col),
-      ("function", fn), ("kind", k)]
-  | .other msg => .mkObj [("kind", "analysis"), ("message", msg)]
+-- Keep the compiler independent of Lean's metaprogramming libraries. Only the tests
+-- import Lean's JSON parser, to round-trip this fixed output schema.
+private def quoteJson (s : String) : String :=
+  let body := s.foldl (fun acc c =>
+    if c == '"' || c == '\\' then (acc.push '\\').push c
+    else if c.toNat < 32 then
+      ((acc ++ "\\u00").push (Nat.digitChar (c.toNat / 16))).push (Nat.digitChar (c.toNat % 16))
+    else acc.push c) "\""
+  body.push '"'
 
-private def apiJson (entry : String × ApiCoverage) : Lean.Json :=
-  let fields : List (String × Lean.Json) := match entry.2 with
-    | .unconditional => [("status", "unconditional")]
-    | .conditional pc steady => [("status", "conditional"), ("condition", condition pc steady)]
-    | .unproven reason => [("status", "unproven"), ("blocker", blockerJson reason)]
-  .mkObj (("name", entry.1) :: fields)
+private def obj (fields : List (String × String)) : String :=
+  "{" ++ String.intercalate "," (fields.map fun (key, value) => quoteJson key ++ ":" ++ value) ++ "}"
 
-private def moduleJson (m : ModuleCoverage) : Lean.Json :=
-  let failure : Lean.Json := match m.failure with
-    | none => .null
-    | some e => .mkObj [("file", e.file), ("line", e.line), ("message", e.message)]
+private def arr (items : List String) : String := "[" ++ String.intercalate "," items ++ "]"
+
+private def blockerJson : TrapBlocker -> String
+  | .check file pos fn k => obj [("file", quoteJson file), ("line", toString pos.line),
+      ("column", toString pos.col), ("function", quoteJson fn), ("kind", quoteJson k)]
+  | .other msg => obj [("kind", quoteJson "analysis"), ("message", quoteJson msg)]
+
+private def apiJson (entry : String × ApiCoverage) : String :=
+  let fields := match entry.2 with
+    | .unconditional => [("status", quoteJson "unconditional")]
+    | .conditional pc steady => [("status", quoteJson "conditional"), ("condition", quoteJson (condition pc steady))]
+    | .unproven reason => [("status", quoteJson "unproven"), ("blocker", blockerJson reason)]
+  obj (("name", quoteJson entry.1) :: fields)
+
+private def moduleJson (m : ModuleCoverage) : String :=
+  let failure := match m.failure with
+    | none => "null"
+    | some e => obj [("file", quoteJson e.file), ("line", toString e.line), ("message", quoteJson e.message)]
   let openChecks := m.unresolved.map fun (name, reason) =>
-    Lean.Json.mkObj [("name", name), ("blocker", blockerJson reason)]
-  .mkObj [("name", m.name), ("layer", m.layer.name), ("api", .arr (m.api.map apiJson).toArray),
-    ("obligations", m.obligations.elim .null (fun n => .num n)),
-    ("unresolved", .arr openChecks.toArray), ("failure", failure)]
+    obj [("name", quoteJson name), ("blocker", blockerJson reason)]
+  obj [("name", quoteJson m.name), ("layer", quoteJson m.layer.name), ("api", arr (m.api.map apiJson)),
+    ("obligations", m.obligations.elim "null" toString), ("unresolved", arr openChecks), ("failure", failure)]
 
 /-- Machine-readable counterpart of the text report. Never infer success from a VC count. -/
-def asJson (rows : List ModuleCoverage) (stdlib strict : Bool) : Lean.Json :=
-  .mkObj [("version", 1), ("target", if stdlib then "std" else "project"),
-    ("strict", strict && !stdlib), ("modules", .arr (rows.map moduleJson).toArray)]
+def renderJson (rows : List ModuleCoverage) (stdlib strict : Bool) : String :=
+  obj [("version", "1"), ("target", quoteJson (if stdlib then "std" else "project")),
+    ("strict", toString (strict && !stdlib)), ("modules", arr (rows.map moduleJson))]
 
 private def summary (heading : String) (items : List (String × TrapBlocker)) : List String :=
   if items.isEmpty then []

@@ -32,7 +32,7 @@ def helpText : String :=
     , ""
     , "Commands:"
     , "  fmt [--check] [file.xy | directory ...]              Format Xylem sources or report changes without writing"
-    , "  check <file1.xy> [file2.xy ...]                      Parse, 4-layer check, typecheck, ownership, totality, and lower"
+    , "  check [file1.xy ...]                                 Check layers, types, ownership, totality, proofs and lowering"
     , "  verify [file1.xy ...] [--proof <mod.hol>]            Verify Layer 1 core / Layer 2 format obligations & theorems in LCF HOL"
     , "  verify --coverage [std | file1.xy ...]               Report strict readiness or public core standard library coverage"
     , "  hammer [file1.xy ...] [--proof <mod.hol>] [--timeout N] Run multi-solver Sledgehammer + LCF reconstruction on `by hammer` goals"
@@ -45,6 +45,9 @@ def helpText : String :=
     , "  check-toolchain                                      Verify local opt/clang LLVM toolchain"
     , "  --version                                            Print compiler version"
     , "  --help                                               Show this help message"
+    , ""
+    , "check, build, run, eval, emit-ll and test check sibling .hol proofs, including imports."
+    , "Proofs are optional. [verify] no_traps_in_core = true additionally requires core trap-freedom."
     ]
 
 end Xylem.Pure

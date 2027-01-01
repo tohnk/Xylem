@@ -216,7 +216,7 @@ def resolveImportedSources (initialSources : List (String × String))
         if !pendingImports.contains imp.moduleName then
           pendingImports := pendingImports ++ [imp.moduleName]
     | .error _ =>
-      -- Leave parse errors to be reported cleanly by `compileModulesToCore` with full spans.
+      -- Leave parse errors to be reported cleanly by `typeCheckModules` with full spans.
       pure ()
   if let some stdD := stdDir? then
     searchDirs := appendUniquePath searchDirs stdD
@@ -301,16 +301,25 @@ private def loadSourceFiles (filePaths : List String)
   | .error err => return .error err
   | .ok resolved => return .ok (resolved, projCfg)
 
+/-- All commands that compile or execute code, including generated test harnesses,
+    check sibling proofs from the entire resolved graph before lowering. -/
+private def checkSources (sources : List (String × String)) (cfg : ResolvedProjectConfig)
+    (explicitFiles : List String) : IO (Except String (List TModule)) := do
+  let proofs <- discoverSiblingProofs sources
+  return checkProject sources proofs cfg.noTrapsInCore explicitFiles
+
+private def compileSources (sources : List (String × String)) (cfg : ResolvedProjectConfig)
+    (explicitFiles : List String) : IO (Except String CoreProgram) := do
+  let checked <- checkSources sources cfg explicitFiles
+  return checked.bind fun tms => (lowerCheckedModules tms).mapError fun err =>
+    Diag.format { severity := .error, file := err.file, span := err.span, message := err.message }
+
 private def loadAndCompileFiles (filePaths : List String) :
-    IO (Except String (CoreProgram × List (String × String) × ResolvedProjectConfig)) := do
+    IO (Except String (CoreProgram × ResolvedProjectConfig)) := do
   match <- loadSourceFiles filePaths with
   | .error msg => return .error msg
   | .ok (sources, projCfg) =>
-    match compileModulesToCore sources with
-    | .ok prog => return .ok (prog, sources, projCfg)
-    | .error err =>
-      let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
-      return .error d.format
+    return (← compileSources sources projCfg filePaths).map (·, projCfg)
 
 private structure ParsedArgs where
   xyFiles : List String := []
@@ -466,7 +475,7 @@ private def runCheck (filePaths : List String) : IO UInt32 := do
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (prog, _, _) =>
+  | .ok (prog, _) =>
     IO.println s!"ok: {prog.moduleName} ({prog.layer.name}, {prog.functions.length} fn(s))"
     return 0
 
@@ -475,7 +484,7 @@ private def runEval (filePaths : List String) : IO UInt32 := do
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (prog, _, _) =>
+  | .ok (prog, _) =>
     match evalMain prog with
     | .ok v =>
       IO.println v.render
@@ -495,7 +504,7 @@ private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO 
   | .error msg =>
     IO.eprintln msg
     return 1
-  | .ok (prog, _, _) =>
+  | .ok (prog, _) =>
     let ll <-
       match emitLlvmModule prog true with
       | .ok s => pure s
@@ -534,17 +543,10 @@ private def runEmitLl (filePaths : List String) (outPath? : Option String) : IO 
 def buildFiles (filePaths : List String) (outBin : System.FilePath)
     (cShims : List System.FilePath := [])
     (extraFlags : Array String := #["-O2"]) : IO (Except String Unit) := do
-  let (prog, sources, projCfg) <-
+  let (prog, projCfg) <-
     match <- loadAndCompileFiles filePaths with
     | .ok p => pure p
     | .error msg => return .error msg
-  -- When `[verify] no_traps_in_core = true` in `xylem.toml`, `xylem build` automatically runs
-  -- full bottom-up verification before codegen so strict projects cannot emit unverified binaries.
-  if projCfg.noTrapsInCore then
-    let proofs <- discoverSiblingProofs sources
-    match verifyProjectModules sources proofs true filePaths with
-    | .error msg => return .error msg
-    | .ok _ => pure ()
   let tc <-
     match <- discoverToolchain with
     | .ok t => pure t
@@ -812,7 +814,8 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
           testCases := testCases ++ [(m.name, aliasName, fnName, takesUnit, retBool)]
 
   if testCases.isEmpty then
-    return .ok (0, 0, "0 tests discovered\n")
+    -- A filter selecting zero tests must not turn broken proofs into a green result.
+    return (← checkSources allSources projCfg targetFiles).map fun _ => (0, 0, "0 tests discovered\n")
 
   -- Synthesize a clean `shell` test runner module executing every discovered test.
   let importLines := modAliasList.map fun (mn, al) => s!"import {mn} as {al}"
@@ -845,11 +848,9 @@ def runTestsForPaths (filePaths : List String) (projectRoot? : Option System.Fil
     String.intercalate "\n" bodyLines ++ "\n"
 
   let prog <-
-    match compileModulesToCore (allSources ++ [("<test-runner>", runnerSrc)]) with
+    match <- compileSources (allSources ++ [("<test-runner>", runnerSrc)]) projCfg targetFiles with
     | .ok p => pure p
-    | .error err =>
-      let d : Diag := { severity := .error, file := err.file, span := err.span, message := err.message }
-      return .error d.format
+    | .error msg => return .error msg
   let tc <-
     match <- discoverToolchain with
     | .ok t => pure t

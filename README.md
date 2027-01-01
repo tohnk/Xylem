@@ -62,6 +62,48 @@ native stack space. For a named loop with a checked `.hol` invariant, see
 [the language spec](SPEC.md#24-local-iteration) and the log analyzer's
 [scan](examples/log_analyzer/src/Core/Model.xy) and [proof](examples/log_analyzer/src/Core/Model.hol).
 
+## Verification as you go
+
+**Proofs are optional to write, but not optional to check.** Start with just `.xy` files.
+Types, ownership, termination and layer boundaries apply from day one. Add a sibling `.hol`
+file when a particular behavior matters. For example, start with `Calc.xy`:
+
+```elm
+core module Calc exposing (value, divide)
+
+value : Int
+value = 42
+
+divide : Int -> Int -> Int
+divide x y = x / y
+```
+
+Add `Calc.hol` next to it:
+
+```text
+proof Calc
+theorem answer : value = 42 by simp [value]
+```
+
+`xylem check Calc.xy` now rejects changing `value` to `41`. It does **not** ask for a
+proof that `divide` is safe. `check`, `build`, `run`, `eval`, `emit-ll` and `test` check
+sibling proofs for every module they load, including imports. A declared `requires`
+contract also binds callers without proof files. `xylem verify` reports the results without
+generating code. Removing a theorem removes that guarantee; the compiler cannot infer your
+intent or check an unrelated file outside the loaded modules.
+
+Use `xylem verify --coverage` to preview strict checks. When ready, add to `xylem.toml`:
+
+```toml
+[verify]
+no_traps_in_core = true
+```
+
+Now `divide` must guard or prove its inputs safe, even though no theorem mentions it.
+Strict mode adds trap-freedom checks for all project `core` functions, including private
+helpers. It does not require a hand-written theorem per function or prove the whole program
+meets its intended specification.
+
 ## Verification coverage
 
 `verify --coverage` asks which `core` checks would pass under strict verification. It reads

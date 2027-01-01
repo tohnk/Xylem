@@ -21,6 +21,7 @@ import Tests.Generics
 import Tests.Strict
 import Tests.Formatting
 import Tests.Coverage
+import Tests.ProofGate
 
 open Xylem.Core
 open Xylem.Pure
@@ -11505,6 +11506,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("generics", testGenericProofSuite)
   , ("strict", testStrictLibrarySuite)
   , ("coverage", fun _ => Xylem.Tests.testCoverage)
+  , ("proofgate", fun _ => Xylem.Tests.testProofGate)
   ]
 
 def main (args : List String) : IO UInt32 := do

@@ -132,14 +132,12 @@ Every failure mode belongs to the highest tier it can statically inhabit:
      by `shell`). Only layer allowed foreign declarations and tiny C/OS shims; passes buffers via
      decoupled zero-copy views without exposing runtime internals and validates external data at
      the boundary.
-- **Modular formal verification & decoupled workflow.** Specifications and proofs live in **separate
-  Isar-style HOL files** beside `core` (and optionally `format`) modules, checked by Xylem's own
-  small LCF-style HOL kernel (avoiding Isabelle's silent partiality and UTF-8 warts, with SMT/ATP
-  automation planned later). Modules compose bottom-up via **verified interfaces** exporting proved
-  theorems, preconditions, and definitions. Authors choose contextually which behavioral theorems
-  to prove, with compiler-generated trap-freedom verification conditions available as an **opt-in**
-  project-wide setting—keeping regular development builds fast while enforcing verification at an
-  explicit verification gate.
+- **Modular verification as you go.** Start with ordinary `.xy` code. Add **separate Isar-style
+  HOL files** beside `core` (or optionally `format`) modules for the properties that matter.
+  Declared proofs are checked during compilation by Xylem's LCF-style HOL kernel. Modules compose
+  bottom-up via **verified interfaces** exporting proved theorems, preconditions and definitions.
+  A broken proof is a compilation error, even before opting into comprehensive trap-freedom checks
+  for project `core` code. No behavioral theorem is required just to sketch a program.
 - **Verified compiler core & backend.** Implemented and **formally verified in Lean 4**, targeting
   CompCert-style extrinsic soundness and semantic-preservation theorems across the full compiler
   core once the language surface stabilizes:

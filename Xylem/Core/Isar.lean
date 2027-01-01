@@ -1959,7 +1959,8 @@ def runIsarDecls (tm : TModule) (proofFile : String) (thy : HolTheory)
         if doneThms.any (fun (n, _) => n == tname) then
           .error { file := proofFile, line := ln, message := s!"duplicate `theorem` name `{tname}`" }
         else do
-          let th <- checkIsarProof 128 proofFile (thyAt doneVCs) [] availThms pr goal
+          let th <- (checkIsarProof 128 proofFile (thyAt doneVCs) [] availThms pr goal).mapError fun e =>
+            { e with message := s!"theorem `{tname}`: {e.message}" }
           if !th.hyps.isEmpty || !alphaEq 1024 th.concl goal then
             .error { file := proofFile, line := ln, message := s!"theorem `{tname}` proof did not discharge exact goal" }
           else

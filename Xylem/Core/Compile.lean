@@ -99,12 +99,8 @@ private def loopEdgesTail (fuel : Nat) (self : String) (tail : Bool) (e : CoreEx
     | .caseInt _ bs other _ => bs.all (go ·.2) && go other
     | _ => true
 
-/-- Compile a set of `(fileName, sourceText)` modules into a single monomorphic `CoreProgram`
-    with deterministic drops inserted. The entry module is the module defining `main` (or the last
-    module in topological order if compiling libraries). -/
-def compileModulesToCore (sources : List (String × String)) : Except CompileError CoreProgram := do
-  let orderedTMods <- typeCheckModules sources
-
+/-- Lower the same checked modules that were used for project verification. -/
+def lowerCheckedModules (orderedTMods : List TModule) : Except CompileError CoreProgram := do
   -- 4. Whole-program monomorphization + ANF lowering + in-place reuse
   let rawProg <-
     match lowerModules orderedTMods with
@@ -123,6 +119,12 @@ def compileModulesToCore (sources : List (String × String)) : Except CompileErr
         throw { file, span, message := "`recur` would leave a drop or cleanup after the call; transfer the owner or finish cleanup before continuing" }
     return result
   | .error msg => throw { file := "<drop-reuse>", span := Span.point { offset := 0, line := 1, col := 1 }, message := msg }
+
+/-- Compile a set of `(fileName, sourceText)` modules into a single monomorphic `CoreProgram`
+    with deterministic drops inserted. The entry module is the module defining `main` (or the last
+    module in topological order if compiling libraries). -/
+def compileModulesToCore (sources : List (String × String)) : Except CompileError CoreProgram :=
+  typeCheckModules sources >>= lowerCheckedModules
 
 def compileToCore (source : String) : Except CompileError CoreProgram :=
   compileModulesToCore [("<input>", source)]
@@ -274,6 +276,21 @@ def verifyProjectModule (proofs : List (String × String × String)) (noTrapsInC
     else none
   return (rep, { iface with trapStatus? := trapStatus? })
 
+/-- Shared by standalone verification and compilation. The input is the checked module DAG,
+    not a second parse/typecheck of the source files. -/
+def verifyTypedProject (orderedTMods : List TModule) (proofs : List (String × String × String))
+    (noTrapsInCore : Bool) (explicitFiles : List String) : Except String (List VerifiedModuleReport) := do
+  let judged := if noTrapsInCore then libraryModulesToJudge explicitFiles orderedTMods else []
+  let (reports, _) <-
+    orderedTMods.foldlM
+      (fun (acc : List VerifiedModuleReport × List VerifiedInterface) tm =>
+        let (reps, ifaces) := acc
+        match verifyProjectModule proofs noTrapsInCore explicitFiles judged ifaces tm with
+        | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
+        | .ok (rep, iface) => .ok (reps ++ [rep], ifaces ++ [iface]))
+      ([], [])
+  return reports
+
 /-- Bottom-up multi-module project verification across the full topological DAG (Stage 8, SPEC.md Section 7):
     - `proofs` maps each `.xy` source file path (or module name via header) to `(proofFilePath, proofSrc)`.
     - Verifies every module in topological order, threading `VerifiedInterface`s bottom-up.
@@ -292,16 +309,18 @@ def verifyProjectModules (sources : List (String × String))
     | .ok tms => .ok tms
     | .error e =>
       .error s!"{e.file}:{e.span.startPos.line}:{e.span.startPos.col}: error: {e.message}"
-  let judged := if noTrapsInCore then libraryModulesToJudge explicitFiles orderedTMods else []
-  let (reports, _) <-
-    orderedTMods.foldlM
-      (fun (acc : List VerifiedModuleReport × List VerifiedInterface) tm =>
-        let (reps, ifaces) := acc
-        match verifyProjectModule proofs noTrapsInCore explicitFiles judged ifaces tm with
-        | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
-        | .ok (rep, iface) => .ok (reps ++ [rep], ifaces ++ [iface]))
-      ([], [])
-  return reports
+  verifyTypedProject orderedTMods proofs noTrapsInCore explicitFiles
+
+/-- The compilation gate. A sketch with no sibling proofs needs no HOL export. Otherwise
+    check the same declarations, call-site contracts and strict obligations as `verify`,
+    including dependencies with no proof file of their own. -/
+def checkProject (sources : List (String × String)) (proofs : List (String × String × String))
+    (noTrapsInCore : Bool) (explicitFiles : List String) : Except String (List TModule) := do
+  let tms <- (typeCheckModules sources).mapError fun e =>
+    s!"{e.file}:{e.span.startPos.line}:{e.span.startPos.col}: error: {e.message}"
+  if noTrapsInCore || !proofs.isEmpty then
+    let _ <- verifyTypedProject tms proofs noTrapsInCore explicitFiles
+  return tms
 
 /-- Collect every `by hammer` placeholder and undischarged `core` obligation across a project's
     topological DAG, threading verified upstream interfaces bottom-up for Layer 3 `xylem hammer`. -/

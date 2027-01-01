@@ -111,7 +111,7 @@ theorem verifyProjectModules_verifies_every_module (sources : List (String × St
     (hOk : verifyProjectModules sources proofs noTrapsInCore explicitFiles = .ok reps) :
     reps.map (·.moduleName) = tms.map (·.name) ∧ reps.length = tms.length := by
   unfold verifyProjectModules at hOk
-  simp only [bind, Except.bind, pure, Except.pure, hTC] at hOk
+  simp only [bind, Except.bind, pure, Except.pure, hTC, verifyTypedProject] at hOk
   split at hOk
   · cases hOk
   · rename_i fin hFold
@@ -160,5 +160,17 @@ theorem verifyProjectModules_verifies_every_module (sources : List (String × St
     refine ⟨hNames, ?_⟩
     have hLen := congrArg List.length hNames
     simpa using hLen
+
+/-- With a proof file anywhere in the graph, or strict mode enabled, compilation cannot
+    pass the frontend when standalone project verification failed. -/
+theorem checkProject_rejects_failed_verification (sources : List (String × String))
+    (proofs : List (String × String × String)) (strict : Bool) (files : List String) (msg : String)
+    (gate : (strict || !proofs.isEmpty) = true)
+    (failed : verifyProjectModules sources proofs strict files = .error msg) :
+    checkProject sources proofs strict files = .error msg := by
+  unfold checkProject verifyProjectModules at *
+  cases h : typeCheckModules sources with
+  | error e => simp [h, Except.mapError, bind, Except.bind] at failed ⊢; exact failed
+  | ok tms => simp [h, gate, Except.mapError, bind, Except.bind] at failed ⊢; rw [failed]
 
 end Xylem.Proofs.Core.Compile

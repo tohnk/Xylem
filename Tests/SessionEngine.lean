@@ -17,6 +17,7 @@ private def mutations : List (String × String × String × String) :=
   , ("since_suffix", "Array.drop (copy &model.history) pos", "Array.drop (copy &model.history) 0", resume)
   , ("fresh_batch", "next.history == Array.append", "next.history != Array.append", resume)
   , ("batch_retry", "-> Duplicate", "-> Conflict", resume)
+  , ("accepted_entry", "phase = acceptedPhase &msg.event", "phase = Idle", order)
   , ("session_isolation", "s != model.session || ", "", order)
   , ("stale_generation", "g < model.generation", "g < 0 && g < model.generation", cancel)
   , ("reject_finish", "model.phase == Streaming && n == last", "model.phase == Streaming && n <= last", order)
@@ -69,7 +70,7 @@ private def views (bin : String) (path : System.FilePath) : IO Unit := do
 private def opaqueHtml (x : String) (dir : System.FilePath) : IO Unit := do
   IO.FS.createDirAll (dir / "src/Format")
   IO.FS.writeFile (dir / "xylem.toml") "[package]\nname=\"client\"\nversion=\"0.1.0\"\nentry=\"src/Bad.xy\"\n"
-  for file in ["Format/Html.xy", "Format/Style.xy"] do
+  for file in ["Format/Html.xy", "Format/Style.xy", "Format/Follow.xy"] do
     IO.FS.writeFile (dir / "src" / file) (<- IO.FS.readFile (src ++ file))
   let bad := dir / "src/Bad.xy"
   IO.FS.writeFile bad "format module Bad exposing (raw)\nimport Format.Html\nraw : Html.Html\nraw = Html.Fragment \"<script>\"\n"
@@ -116,7 +117,7 @@ private def shell : IO Unit := do
 
 def run : IO Unit := do
   let corpus <- loadSourceCorpus "Core.Session" xy (src ++ "Core/Session.hol") (<- dependencies ["Array"])
-  for name in ["fresh", "frame_number", "begin_generation", "duplicate_submit", "busy", "receive_delta", "reject_delta",
+  for name in ["fresh", "frame_number", "accepted_entry", "begin_generation", "duplicate_submit", "busy", "receive_delta", "reject_delta",
                 "finish", "reject_tool", "resume", "acknowledge_cancel", "reject_ack", "replay_empty", "replay_append",
                 "cursor_position", "since_end", "empty_batch", "invalid_base", "batch_conflict"] do
     discard <| corpus.requireLaw name

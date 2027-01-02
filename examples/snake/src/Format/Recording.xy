@@ -1,0 +1,109 @@
+format module Format.Recording exposing (save, replay, test_recording)
+
+import Std.Array
+import Std.Rand
+import Std.Json exposing (JsonValue(..))
+import Core.Rules exposing (Dir(..), Status(..))
+import Core.Game exposing (Msg(..), SnakeState, Cell)
+import Core.Play
+
+-- v1: [version, initial seed, inputs, expected final state]. Reconstruct
+-- exclusively from the seed and inputs. The final value is a comparison
+-- target, never a way to load an arbitrary state into the simulation.
+direction : &Dir -> JsonValue
+direction dir =
+  case dir
+    | DirUp -> JsonStr "up"
+    | DirDown -> JsonStr "down"
+    | DirLeft -> JsonStr "left"
+    | DirRight -> JsonStr "right"
+
+input : &Msg -> JsonValue
+input msg =
+  case msg
+    | Tick -> JsonStr "tick"
+    | TogglePause -> JsonStr "pause"
+    | Turn d -> direction &d
+    | Restart seed -> JsonArr [JsonStr "restart", JsonInt seed]
+
+cell : &Cell -> JsonValue
+cell c = JsonArr [JsonInt c.x, JsonInt c.y]
+
+-- Preserve all 64 RNG bits using a signed integer, not a JSON float.
+rngBits : &Rand.Rng -> JsonValue
+rngBits rng = JsonInt (UInt64.wrappingToInt rng.state)
+
+ending : &SnakeState -> JsonValue
+ending st =
+  let phase = case &st.status
+        | Playing -> "playing"
+        | Paused -> "paused"
+        | GameOver -> "over"
+  in JsonArr
+    [ JsonArr (Array.map &st.body cell), direction &st.dir, direction &st.queuedDir, cell &st.food
+    , JsonInt st.score, JsonInt st.bestScore, JsonStr phase, JsonInt st.tickCount
+    , rngBits &st.rng
+    ]
+
+save : Int -> &Play.Live -> Maybe String
+save seed live =
+  case &live.tape
+    | Play.Recording xs
+      | Array.length xs <= Play.capacity () && &(Game.replay (Game.newGame seed 0) xs) == live.game ->
+        Just (Json.stringify &(JsonArr [JsonInt 1, JsonInt seed, JsonArr (Array.map xs input), ending &live.game]))
+      | otherwise -> Nothing
+    | _ -> Nothing
+
+readInput : &JsonValue -> Maybe Msg
+readInput value =
+  case value
+    | JsonStr tag
+      | tag == &"tick" -> Just Tick
+      | tag == &"pause" -> Just TogglePause
+      | tag == &"up" -> Just (Turn DirUp)
+      | tag == &"down" -> Just (Turn DirDown)
+      | tag == &"left" -> Just (Turn DirLeft)
+      | tag == &"right" -> Just (Turn DirRight)
+      | otherwise -> Nothing
+    | JsonArr xs
+      | Array.length xs == 2 && Array.get xs 0 == &(JsonStr "restart") ->
+        let seed = try Json.asInt (Array.get xs 1)
+        in Just (Restart seed)
+      | otherwise -> Nothing
+    | _ -> Nothing
+
+collect : Maybe (Array Msg) -> &JsonValue -> Maybe (Array Msg)
+collect acc value =
+  let xs = try acc
+      msg = try readInput value
+  in Just (Array.push xs msg)
+
+replay : &String -> Maybe SnakeState
+replay raw =
+  case Json.parse raw
+    | Err _ -> Nothing
+    | Ok (JsonArr doc)
+      | Array.length &doc == 4 && Json.asInt (Array.get &doc 0) == Just 1 ->
+        let seed = try Json.asInt (Array.get &doc 1)
+            rows = try Json.asArr (Array.get &doc 2)
+        in case
+          | Array.length rows > Play.capacity () -> Nothing
+          | otherwise ->
+            let inputs = try Array.fold rows (Just []) collect
+                game = Game.replay (Game.newGame seed 0) &inputs
+            in case
+              | &(ending &game) == Array.get &doc 3 -> Just game
+              | otherwise -> Nothing
+      | otherwise -> Nothing
+    | _ -> Nothing
+
+test_recording : Unit -> Bool
+test_recording () =
+  let xs = [Turn DirLeft, Tick, Turn DirUp, TogglePause, Tick, TogglePause, Turn DirDown,
+            Restart Int.minValue, Tick, Restart Int.maxValue, Turn DirRight, Tick]
+      game = Game.replay (Game.newGame 339 0) &xs
+      live = Play.Live { game = copy &game, tape = Play.Recording xs, commands = [] }
+  in case save 339 &live
+    | Nothing -> False
+    | Just json -> replay &json == Just game && save 339 &(Play.start 339 False) == Nothing
+        && replay &"[1,339,[\"tick\"],[]]" == Nothing && replay &"[1,339,[]]" == Nothing

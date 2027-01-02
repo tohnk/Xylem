@@ -1,4 +1,4 @@
-format module Format.Request exposing (Route(..), parse, test_request)
+format module Format.Request exposing (Route(..), Feed(..), parse, test_request)
 
 import Core.Delivery
 import Std.Array
@@ -6,7 +6,8 @@ import Std.Char
 
 -- A deliberately small HTTP/1.1 subset, not a proxy. No URL decoding,
 -- arbitrary paths, user-supplied session IDs, bodies or connection reuse.
-data Route = Page | Snapshot | Events Int (Maybe Int) deriving (Eq, Debug)
+data Feed = Rows | Changes deriving (Eq, Debug)
+data Route = Page | Snapshot | Events Feed Int (Maybe Int) deriving (Eq, Debug)
 
 record Headers =
   { host : Maybe String
@@ -70,10 +71,14 @@ route line root last =
   in case
     | path == "" && last == Nothing -> Just Page
     | path == "snapshot" && last == Nothing -> Just Snapshot
+    | String.startsWith &path &"changes?after=" ->
+      let query = try String.stripPrefix &path &"changes?after="
+          after = try decimal &query
+      in Just (Events Changes after last)
     | otherwise ->
       let query = try String.stripPrefix &path &"events?after="
           after = try decimal &query
-      in Just (Events after last)
+      in Just (Events Rows after last)
 
 parse : &String -> &String -> &String -> Maybe Route
 parse host root raw =
@@ -98,8 +103,9 @@ test_request () =
                &(String.concat &["GET ", target, " HTTP/1.1\r\nhOst:127.0.0.1:81\r\n", extra, "\r\n"])
   in get "/key/" "Sec-Fetch-Site: none\r\n" == Just Page
      && get "/key/snapshot" "User-Agent: example/1.0\r\n" == Just Snapshot
-     && get "/key/events?after=2" "Origin: http://127.0.0.1:81\r\nlast-EVENT-id: 7\r\n" == Just (Events 2 (Just 7))
-     && get "/key/events?after=2" "" == Just (Events 2 Nothing) && get "/key/events?after=+2" "" == Nothing
+     && get "/key/events?after=2" "Origin: http://127.0.0.1:81\r\nlast-EVENT-id: 7\r\n" == Just (Events Rows 2 (Just 7))
+     && get "/key/events?after=2" "" == Just (Events Rows 2 Nothing) && get "/key/events?after=+2" "" == Nothing
+     && get "/key/changes?after=3" "" == Just (Events Changes 3 Nothing)
      && get "/else/" "" == Nothing && get "/key/" "Host: 127.0.0.1:81\r\n" == Nothing
      && get "/key/" "Host : bad\r\n" == Nothing && get "/key/" "X: a\rb\r\n" == Nothing
      && get "/key/" "Origin: null\r\n" == Nothing && get "/key/" "Content-Length: 0\r\n" == Nothing

@@ -168,18 +168,41 @@ comes first. A fourth argument can reduce the connection budget to 1–256;
 invalid requests and browser background requests count too. Restart with the
 same database to get a **new** link, not to resume a worker.
 
-The three `GET` targets below are relative to that URL, including its trailing
+### Watch an append
+
+While viewing session 7 from the example, run this **once in a second
+terminal** (the demo ends at cursor 9):
+
+```sh
+printf '%s\n' '[1,7,[[3,"submit",0,"Time?"],[3,"tool",1,"clock"]]]' > out/ask.json
+out/session append out/demo.sqlite 9 out/ask.json
+# Wait for “Waiting for tool result”, then supply a synthetic reply:
+printf '%s\n' '[1,7,[[3,"returned",1,"noon"],[3,"finish",1,""]]]' > out/answer.json
+out/session append out/demo.sqlite 11 out/answer.json
+```
+
+**Read only · live** means the browser is following the log. New entries
+appear below the existing ones without scrolling you away from the text
+you're reading. With scripts blocked or EventSource unavailable, the page
+is still a complete snapshot: reload to see new commits. **Disconnected**
+means the browser stopped retrying. The visible history stays put. If the
+listener has expired, start a new one and open its new URL.
+
+### Transport details
+
+The four `GET` targets below are relative to that URL, including its trailing
 slash. Use HTTP/1.1. No POST, session selection, path lookup, commands, tool
 execution or access to real Freehand data. `view FILE` remains entirely offline.
 
 | Target | Result |
 |---|---|
-| `./` | Read-only HTML from the current committed snapshot. |
+| `./` | HTML snapshot, progressively enhanced to follow new events. |
 | `snapshot` | Full v1 JSON. The number of rows in **this response** is its cursor. |
 | `events?after=N` | A short `text/event-stream` page strictly after cursor `N`. |
+| `changes?after=N` | Same IDs and limits, with a presentation update instead of a journal row. |
 
 `N` is a canonical nonnegative decimal (no leading zeros except `0`). Each
-message has `id: POSITION` and `data: [generation,tag,frame,text]`. Use a
+`events` message has `id: POSITION` and `data: [generation,tag,frame,text]`. Use a
 JSON reader that preserves 64-bit integers. A reconnect can use the original
 URL and a `Last-Event-ID` at least as large as `N`. Neither may be ahead of
 the database. An inconsistent cursor gets 409; don't skip forward on error.

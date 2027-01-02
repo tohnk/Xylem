@@ -92,6 +92,11 @@ theorem replay_single :
     Array.length xs = 1 /\ update (Array.get xs 0) st = (next, cmd) -> replay st xs = next
   by grind [replay, Std.Array.fold_singleton, restore]
 
+theorem replay_push :
+  forall (s : SnakeState) (xs : Array Msg) (m : Msg) (next : SnakeState) (cmd : Command).
+    update m (replay s xs) = (next, cmd) -> replay s (Array.push xs m) = next
+  by grind [replay, Std.Array.fold_push, restore]
+
 theorem turn :
   forall (s : SnakeState) (d : Dir).
     update (Turn d) s =

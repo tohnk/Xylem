@@ -585,6 +585,28 @@ proof
   by simp [foldLoop]
 qed
 
+-- Extend a replay log by one input. The new input is the last step,
+-- with no algebraic assumptions on the step function.
+theorem foldLoop_empty :
+  forall (xs : Array a) (i : Int) (acc : b) (f : b -> a -> b) (n : Int).
+    0 <= i /\ i <= Array.length xs /\ n = 0 -> foldLoop xs acc f i n = acc
+  by grind [foldLoop]
+
+theorem foldLoop_push :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (x : a) (i : Int) (acc : b) (f : b -> a -> b).
+    0 <= i /\ i <= Array.length xs /\ i + n = Array.length xs + 1 ->
+    foldLoop (Array.push xs x) acc f i n = f (foldLoop xs acc f i (n - 1)) x
+proof
+  induct_int n >= 0 with ih =>
+    by grind [foldLoop, foldLoop_empty]
+qed
+
+theorem fold_push :
+  forall (xs : Array a) (x : a) (acc : b) (f : b -> a -> b).
+    fold (Array.push xs x) acc f = f (fold xs acc f) x
+  by grind [fold_start, foldLoop_push]
+
 -- A log cursor is the length of an already consumed prefix. Forgetting
 -- that prefix must preserve the order of the entire remaining suffix.
 theorem dropPopLoop_length :

@@ -1,11 +1,12 @@
 import Tests.ProofBenchmark
 
 namespace Xylem.Tests.GameProofs
-open Xylem.Tests.ProofBenchmark
+open Xylem.Core Xylem.Pure Xylem.Tests.ProofBenchmark
 
 def src := "examples/snake/src/Core/"
 def rules := src ++ "Rules.xy"
 def xy := src ++ "Game.xy"
+def play := src ++ "Play.xy"
 
 -- Leave the top left square for the last apple. Food placement must stop
 -- even though the final board has no empty tile. Also exercise seeded replay
@@ -52,6 +53,70 @@ private def mutations : List (String × String × String × String) :=
   , ("spawn_search", "(startIdx % total) total", "(startIdx % total) 0", food)
   , ("cell_position", "Cell { x = i % w, y = i / w }", "Cell { x = i / w, y = i % w }", food) ]
 
+-- Many sub-millisecond samples at one end, catch-up steps at the other.
+-- Each schedule changes speed on its first successful tick.
+def timing := r#"core module Main exposing (main)
+import Core.Play exposing (Frame(..))
+import Core.Game
+
+samples : Int -> Int -> Frame -> Frame
+samples n dt frame decreases n =
+  case
+    | n <= 0 -> frame
+    | otherwise -> samples (n - 1) dt (Play.advance frame dt)
+
+main : Bool
+main =
+  let f = Frame { live = Play.start 339 True, carryNs = 0 }
+      a = samples 500 500000 (copy &f)
+      b = Play.advance (copy &f) 250000000
+      c = samples 10 25000000 (copy &f)
+      collision = samples 6 250000000 (copy &f)
+      slower = samples 90 16666666 (copy &f)
+      over = Play.advance (copy &f) 250000001
+      split = Play.advance (Play.advance f 250000000) 1
+  in Play.test_play_record () && Play.test_play_clock () && a == b && b == c
+    && b.live.commands == [Game.PlayEat] && b.carryNs == 110000000
+    && collision == Play.advance slower 60 && collision.live.game.tickCount == 10
+    && Array.get &collision.live.commands 9 == &Game.PlayCrash
+    && over != split && over == b
+"#
+
+private def testPlay (game : Corpus) : IO Unit := do
+  let deps := { game.deps with sources := game.deps.sources ++ [(xy, game.source)],
+                                proofs := game.deps.proofs ++ [(xy, game.hol, game.script)] }
+  let clock <- loadSourceCorpus "Core.Play" play (src ++ "Play.hol") deps
+  for name in ["recording_limit", "send_recorded", "frame_split", "drain_remainder", "frame_remainder"] do
+    discard <| clock.requireLaw name
+  rediscover clock fun t proof => do
+    if t.name == "send_recorded" then
+      let (vars, .imp fits (.imp update eq)) := peelForalls 8 t.goal
+        | throw <| IO.userError "missing recording premises"
+      -- Without space the tape becomes Full. Without the observation
+      -- the theorem would allow an arbitrary command on the live queue.
+      for keep in [fits, update] do
+        let goal := HolTerm.mkForalls vars (.imp keep eq)
+        if (replayHammerProof { t with goal } proof).toOption.isSome then
+          throw <| IO.userError "accepted send_recorded without both premises"
+  -- One more nanosecond already violates the claim. The differential
+  -- fixture above witnesses the 250 ms suspension cap, not clock drift.
+  let unbounded := clock.script.replace "a + b <= 250000000" "a + b <= 250000001"
+  match Xylem.Core.checkProject (deps.sources ++ [(play, clock.source)])
+      (deps.proofs ++ [(play, clock.hol, unbounded)]) false [play] with
+  | .error msg => unless msg.contains "theorem `frame_split`:" do throw <| IO.userError msg
+  | .ok _ => throw <| IO.userError "accepted an interval over the per-frame limit"
+  let recTest := "Play.test_play_record ()"
+  let timeTest := "Play.test_play_clock ()"
+  testMutants clock
+    [ ("recording_off", "| Off -> Off", "| Off -> Full", recTest)
+    , ("recording_full", "| Full -> Full", "| Full -> Off", recTest)
+    , ("recording_push", "Recording (Array.push xs (copy msg))", "Recording (Array.push (Array.push xs Tick) (copy msg))", recTest)
+    , ("send_update", "Array.push commands cmd", "Array.push (Array.push commands Silent) cmd", recTest)
+    , ("budget_bounds", "carry >= 140000000", "carry > 140000000", timeTest)
+    , ("budget_exact", "elapsed > 250000000 -> 250000000", "elapsed > 249999999 -> 249999999", timeTest)
+    , ("period_range", "score * 1000000", "score * 999999", timeTest)
+    , ("drain_split", "drain (ns - cost)", "drain 0", timeTest) ]
+
 def run : IO Unit := do
   let std <- dependencies ["Array", "Rand", "Int"]
   let hol := src ++ "Rules.hol"
@@ -59,7 +124,7 @@ def run : IO Unit := do
                           proofs := std.proofs ++ [(rules, hol, <- IO.FS.readFile hol)] }
   let corpus <- loadSourceCorpus "Core.Game" xy (src ++ "Game.hol") deps
   for name in ["collision_free", "advance_get", "tick_progress", "paused", "game_over", "replay_append",
-               "replay_empty", "turn", "pause", "resume", "collision", "normal_move", "eat", "head_nonempty", "head_empty",
+               "replay_empty", "replay_push", "turn", "pause", "resume", "collision", "normal_move", "eat", "head_nonempty", "head_empty",
                "search_free", "dispatch_tick"] do
     discard <| corpus.requireLaw name
   rediscover corpus
@@ -71,5 +136,6 @@ def run : IO Unit := do
   | .error msg => unless msg.contains "theorem `search_free`:" do throw <| IO.userError msg
   | .ok _ => throw <| IO.userError "accepted a free witness outside the scan"
   testMutants corpus mutations
+  testPlay corpus
 
 end Xylem.Tests.GameProofs

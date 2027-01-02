@@ -7535,11 +7535,13 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     , args := #["verify", "examples/snake/src/Main.xy"] }
   if snakeVerify.exitCode != 0
       || !containsSubstr snakeVerify.stdout "verified: Core.Rules (core, 9/9 obligations, 17 theorem(s))"
-      || !containsSubstr snakeVerify.stdout "verified: Core.Game (core, 26/26 obligations, 57 theorem(s))" then
+      || !containsSubstr snakeVerify.stdout "verified: Core.Game (core, 26/26 obligations, 58 theorem(s))"
+      || !containsSubstr snakeVerify.stdout "verified: Core.Play (core, 4/4 obligations, 18 theorem(s))" then
     throw <| IO.userError s!"FAIL [snake_verify]: exit={snakeVerify.exitCode} stdout=`{snakeVerify.stdout}` stderr=`{snakeVerify.stderr}`"
   let snakeUnit <- IO.Process.output
     { cmd := xylemBin.toString
     , args := #["test", "examples/snake/src/Core/Rules.xy", "examples/snake/src/Core/Game.xy",
+                "examples/snake/src/Core/Play.xy", "examples/snake/src/Format/Recording.xy",
                 "examples/snake/src/Format/Input.xy", "examples/snake/src/Format/Render.xy"] }
   if snakeUnit.exitCode != 0
       || !containsSubstr snakeUnit.stdout "PASS Core.Rules.test_snake_rules"
@@ -7547,6 +7549,9 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
       || !containsSubstr snakeUnit.stdout "PASS Core.Game.test_snake_tail"
       || !containsSubstr snakeUnit.stdout "PASS Core.Game.test_snake_replay"
       || !containsSubstr snakeUnit.stdout "PASS Core.Game.test_snake_food"
+      || !containsSubstr snakeUnit.stdout "PASS Core.Play.test_play_record"
+      || !containsSubstr snakeUnit.stdout "PASS Core.Play.test_play_clock"
+      || !containsSubstr snakeUnit.stdout "PASS Format.Recording.test_recording"
       || !containsSubstr snakeUnit.stdout "PASS Format.Input.test_snake_keys"
       || !containsSubstr snakeUnit.stdout "PASS Format.Render.test_snake_render" then
     throw <| IO.userError s!"FAIL [snake_test]: exit={snakeUnit.exitCode} stdout=`{snakeUnit.stdout}` stderr=`{snakeUnit.stderr}`"
@@ -7564,6 +7569,11 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
     throw <| IO.userError s!"FAIL [snake_headless_run]: exit={snakeRun.exitCode} stdout=`{snakeRun.stdout}` stderr=`{snakeRun.stderr}`"
   if !(<- System.FilePath.pathExists "out/snake_frame.qoi") then
     throw <| IO.userError "FAIL [snake_outputs]: expected out/snake_frame.qoi"
+  let recording <- IO.Process.output
+    { cmd := "python3", args := #["Tests/GameRecording.py", snakeBin.toString] }
+  if recording.exitCode != 0 then
+    throw <| IO.userError s!"FAIL [snake_recording]: {recording.stderr}{recording.stdout}"
+  IO.print recording.stdout
 
   -- Discriminating runtime regression test 1 (surfaced by stateful libFuzzer + ASan on runtime/xylem_rt.c):
   -- `xylem_debug_float` previously formatted `%f` into `char buf[64]` and passed the untruncated `snprintf`
@@ -11685,6 +11695,10 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
       runDifferentialModules tc "game_replay"
         [(rules, <- IO.FS.readFile rules), (game, <- IO.FS.readFile game), ("Main.xy", Xylem.Tests.GameProofs.scenarios)]
         (.ok (.bool true))
+      let play := Xylem.Tests.GameProofs.play
+      runDifferentialModules tc "game_cadence"
+        [(rules, <- IO.FS.readFile rules), (game, <- IO.FS.readFile game), (play, <- IO.FS.readFile play),
+         ("Main.xy", Xylem.Tests.GameProofs.timing)] (.ok (.bool true))
       Xylem.Tests.GameProofs.run)
   , ("differential", testDifferentialSuite)
   , ("native", testNativeShellAndFfiSuite)

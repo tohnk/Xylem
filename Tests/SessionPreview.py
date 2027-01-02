@@ -1,5 +1,8 @@
 """Read-only viewer: test only the short-lived loopback process we launch."""
 from contextlib import closing, contextmanager
+import base64
+import hashlib
+import html
 import http.client
 import json
 import os
@@ -69,6 +72,15 @@ def get(url, tail, media='text/plain', status=200, headers=None, on_headers=None
         data = response.read()
         length = response.getheader('Content-Length')
         assert length is None if media == 'text/event-stream' else length == str(len(data))
+        if media == 'text/html':
+            # Only the exact, constant adapter is executable. In particular
+            # the database contents are never interpolated into a script.
+            policy = response.getheader('Content-Security-Policy')
+            script, = re.findall(rb'<script>(.*?)</script>', data, re.S)
+            digest = base64.b64encode(hashlib.sha256(script).digest()).decode()
+            assert f"script-src 'sha256-{digest}'; connect-src 'self';" in policy
+            assert b'innerHTML' not in script and b'document.write' not in script
+            assert b"new EventSource('changes?after='" in script
         if status != 200:
             assert url.path.encode() not in data and b'Time?' not in data
         return data
@@ -89,6 +101,60 @@ def events(url, rows, after, last=None, on_headers=None):
         assert json.loads(data[6:]) == rows[i]
     assert sync == b'event: sync\ndata: %d' % (offset + len(frames))
     return frames
+
+
+def markup(value):
+    # Independently serialize the restricted append vocabulary. It must
+    # match the offline renderer, including apostrophes and NUL display.
+    if isinstance(value, str):
+        return html.escape(value.replace('\0', '�')).replace('&#x27;', '&#39;')
+    tag, attrs, children = value
+    assert tag in ['li', 'h2', 'div', 'span', 'code', 'p']
+    assert all(k in ['class', 'aria-label'] and isinstance(v, str) for k, v in attrs)
+    fields = ''.join(f' {k}="{markup(v)}"' for k, v in attrs)
+    inside = ''.join(map(markup, children))
+    return f'<{tag}{fields}>{inside}</{tag}>'
+
+
+def changes(url, rows, after=0, last=None):
+    start = after if last is None else last
+    headers = {'Last-Event-ID': str(last)} if last is not None else {}
+    data = get(url, f'changes?after={after}', 'text/event-stream', headers=headers)
+    hello, *frames, sync, end = data.decode().split('\n\n')
+    assert hello == 'retry: 1000\n: connected' and not end
+    assert len(frames) == min(64, len(rows) - start)
+    assert sync == f'event: sync\ndata: {start + len(frames)}'
+    items = []
+    for pos, frame in enumerate(frames, start + 1):
+        body, eid = frame.split('\n')
+        assert eid == f'id: {pos}' and body.startswith('data: ')
+        row, badge, count = json.loads(body[6:])
+        items.append(markup(row))
+        phase = {'submit': 'Streaming', 'delta': 'Streaming', 'tool': 'Waiting for tool result',
+                 'returned': 'Streaming', 'finish': 'Idle', 'cancel': 'Cancelling',
+                 'cancelled': 'Idle'}[rows[pos - 1][1]]
+        style = 'badge' if phase == 'Idle' else 'badge pending'
+        assert markup(badge) == f'<span class="{style}">{phase}</span>'
+        assert count == f'{pos} accepted event' + ('s' if pos > 1 else '')
+    return ''.join(items)
+
+
+def presentation(db, session, rows):
+    source = db.parent / 'source.json'
+    source.write_text(json.dumps([1, session, rows]), encoding='utf-8')
+    offline = run('view', source).decode()
+    assert '<script' not in offline and 'EventSource(' not in offline
+    beginning = offline.index('<main>')
+    main = offline[beginning:offline.index('</body>')]
+    with launch(db, 5 + (len(rows) + 63) // 64, session) as url:
+        live = get(url, '', 'text/html').decode()
+        assert main + '<script>' in live
+        items = ''.join(changes(url, rows, i) for i in range(0, len(rows), 64))
+        assert '<ol aria-label="Accepted events">' + items + '</ol>' in main
+        assert items.endswith(changes(url, rows, 1, len(rows) - 2))
+        get(url, 'changes?after=3', headers={'Last-Event-ID': '2'}, status=409)
+        get(url, 'changes?after=3', headers={'Origin': 'null'}, status=404)
+        get(url, 'changes?after=-1', status=404)
 
 
 def connect(url):
@@ -186,12 +252,27 @@ def exercise(root):
         msg = f'GET {url.path}events?after=0 HTTP/1.1\r\nHost: {url.netloc}\r\nLast-Event-ID: 3\r\nlast-event-ID: 3\r\n\r\n'
         assert raw(url, msg.encode()).startswith(b'HTTP/1.1 404 ')
     boundaries(db, rows)
+    presentation(db, 7, rows)
+    # A failed follow-up read after HTTP 200 is not a successful empty
+    # page. Preserve the last applied ID, then resume once storage is back.
+    with launch(db, 3, 8) as url:
+        with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+            def interrupt():
+                conn.execute('ALTER TABLE event_v1 RENAME TO offline_fixture')
+            partial = get(url, 'changes?after=1', 'text/event-stream', on_headers=interrupt)
+            assert partial == b'retry: 1000\n: connected\n\n'
+            get(url, 'changes?after=1', status=503)
+            conn.execute('ALTER TABLE offline_fixture RENAME TO event_v1')
+        tail = [[1, 'delta', 1, 'back online'], [1, 'finish', 1, '']]
+        append(db, 8, 1, tail)
+        assert 'back online' in changes(url, [[1, 'submit', 0, 'different session']] + tail, 1)
     # Halfway through a page, go away, reconnect with the last completed ID
     # and ensure the rest starts there. No ID is advanced by sync notices.
     g = 2**63 - 1
-    text = '💬\r\nid: 900\n\nevent: sync\n\x00</script>\u2028' + 'x' * 12000
+    text = '\'"&💬\r\nid: 900\n\nevent: sync\n\x00</script>\u2028' + 'x' * 12000
     large = [[g, 'submit', 0, text]] + [[g, 'delta', i, text] for i in range(1, 70)]
     append(db, 9, 0, large)
+    presentation(db, 9, large)
     with launch(db, 5, 9) as url:
         events(url, large, 0)
         with connect(url) as sock:
@@ -223,4 +304,4 @@ def exercise(root):
 
 with tempfile.TemporaryDirectory() as tmp:
     exercise(Path(tmp))
-print('session preview: bounded HTTP, isolation, SSE handoff, reconnect, pagination, restart and corruption passed')
+print('session preview: bounded HTTP, isolation, live vs offline view, SSE handoff, reconnect, pagination, restart and corruption passed')

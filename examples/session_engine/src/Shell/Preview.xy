@@ -63,8 +63,8 @@ reply peer deadline value =
   let _ = send peer deadline (Response.encode &value)
   in ()
 
-sendPage : &Socket -> Int -> &Model -> Int -> Int -> Unit
-sendPage peer deadline model first stop =
+sendPage : &Socket -> Int -> Request.Feed -> &Model -> Int -> Int -> Unit
+sendPage peer deadline feed model first stop =
   loop
     i = first
     decreases stop - i
@@ -73,14 +73,14 @@ sendPage peer deadline model first stop =
       let _ = send peer deadline (Response.sync i)
       in ()
     | i < 0 || i >= Session.cursor model -> ()
-    | send peer deadline (Response.event (i + 1) (Array.get &model.history i)) -> recur { i = i + 1 }
+    | send peer deadline (Response.event feed (i + 1) (Array.get &model.history i)) -> recur { i = i + 1 }
     | otherwise -> ()
 
 -- A short-lived subscription. For a caught-up reader, check again for a
 -- commit *after* flushing headers. Each check opens and closes a snapshot;
 -- no SQL lock or transaction is held while waiting for a client or timer.
-follow : &Socket -> Int -> &Setup -> Int -> Unit
-follow peer deadline config pos =
+follow : &Socket -> Int -> Request.Feed -> &Setup -> Int -> Unit
+follow peer deadline feed config pos =
   loop
     polls = 5
     decreases polls
@@ -98,7 +98,7 @@ follow peer deadline config pos =
             | Nothing -> ()
             | Just (first, stop)
               | first == stop -> recur { polls = polls - 1 }
-              | otherwise -> sendPage peer deadline &current first stop
+              | otherwise -> sendPage peer deadline feed &current first stop
 
 respond : &Socket -> Int -> &Setup -> Request.Route -> Unit
 respond peer deadline config request =
@@ -108,13 +108,13 @@ respond peer deadline config request =
       case request
         | Request.Page -> reply peer deadline (Response.Page model)
         | Request.Snapshot -> reply peer deadline (Response.Snapshot model)
-        | Request.Events after last ->
+        | Request.Events feed after last ->
           case Delivery.window (Session.cursor &model) after last
             | Nothing -> reply peer deadline Response.Conflict
             | Just (first, stop)
               | not (send peer deadline (Response.encode &Response.Stream)) -> ()
-              | first == stop -> follow peer deadline config first
-              | otherwise -> sendPage peer deadline &model first stop
+              | first == stop -> follow peer deadline feed config first
+              | otherwise -> sendPage peer deadline feed &model first stop
 
 handle : Socket -> &Setup -> Unit
 handle peer config =

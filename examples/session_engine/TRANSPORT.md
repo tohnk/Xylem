@@ -77,6 +77,42 @@ port forwarding, shared browser profile or real conversations.
 - [Native tests](../../Tests/SessionPreview.py) use a fresh temporary database
   and only their own short-lived loopback processes. They exercise the
   snapshot/subscription race, post-header commits, disconnect inside a page,
-  restart, pagination, isolation, corrupt storage, header boundaries, stalled
-  reads and writes, and clean exit. The regular `sessions` suite also checks
-  deliberately incorrect versions of five delivery rules.
+  restart, pagination, isolation, a storage outage after headers, corrupt
+  storage, header boundaries, stalled reads and writes, and clean exit. The
+  regular `sessions` suite also checks deliberately incorrect versions of
+  five delivery rules.
+
+## Incremental view and package decision (rounds 41–42)
+
+`GET ./` returns the **whole** snapshot. Only this response includes the
+[fixed browser adapter](src/Format/Follow.xy). Its content security policy
+allows that exact script by hash and same-origin connections. The offline
+export has no script or network dependency. A stored session is nonempty;
+in this view one direct child of the ordered list represents one accepted
+event. The initial child count therefore names the exact prefix on screen.
+
+`changes?after=N` uses the same selection, ID and sync rules as `events`,
+but each data value describes `[entry, phaseBadge, countLabel]`. This is
+private presentation data, **not** a recovery format. A text leaf becomes
+a text node. An element is `[tag, attributes, children]` with inert names
+checked again by the browser. The adapter never parses HTML strings. It
+normalizes CR/LF and NUL for parity with a freshly parsed page. Xylem sends
+large integer labels as text; only the bounded cursor needs JS arithmetic.
+
+On each message require the next consecutive ID and construct the new
+nodes before touching the page. Append to the existing list, replace the
+badge and count, and only then advance. Stop on a malformed update or sync
+mismatch. On stream failure close that source and retry from the applied ID
+at most three times without a successful sync. Ignore callbacks from old
+sources. A completed page gets a fresh URL from the new position, even if
+it contained no rows. Neither reading nor reconnecting issues a command.
+
+**Keep HTML local for now.** [The same entry and badge functions](src/Format/View.xy)
+accept two operations, text and element construction. This works for both
+opaque escaped HTML and a restricted JSON description without a virtual DOM,
+a duplicate browser model or special compiler support. But this is still one
+application: vocabulary, styling, document policy, script and replacement
+rules all reflect the journal. Before extracting a package, try a second
+independent page, separate safe fragment construction from document policy,
+and test both backends' escaping and nesting requirements. Do not generalize
+the follow protocol into arbitrary DOM instructions.

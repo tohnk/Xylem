@@ -22,11 +22,12 @@ There is no special compiler syntax or shared renderer.
 - **Session:** stream a simulated reply, handle a tool result, cancel a second
   turn, and render the saved journal to a self-contained, read-only HTML file.
   [Save or resume by event cursor](examples/session_engine#durable-sessions) with SQLite.
-  Optionally [preview a synthetic session on loopback](examples/session_engine#temporary-loopback-viewer).
+  Optionally [follow synthetic events in a local browser](examples/session_engine#temporary-loopback-viewer).
   Restoring a pending request never runs it. [Transition laws](examples/session_engine/src/Core/Session.hol).
 - **Game:** run a seeded simulation through typed turns, ticks and restarts.
-  Headless and interactive modes use the same update. Replay reconstructs the
-  generator and body without playing sounds. [Simulation laws](examples/snake/src/Core/Game.hol).
+  [Record an interactive run and replay it headlessly](examples/snake#record-and-replay),
+  including the generator and body, without playing sounds. [Simulation laws](examples/snake/src/Core/Game.hol)
+  and [frame timing](examples/snake/src/Core/Play.hol).
 
 After `lake build xylem`, try the first example without a server or credentials:
 

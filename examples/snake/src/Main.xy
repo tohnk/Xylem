@@ -2,7 +2,6 @@ shell module Main exposing (main)
 
 import Std.Process
 import Std.Time
-import Std.Args
 import Std.Math
 import Std.Image
 import Std.Audio
@@ -11,8 +10,10 @@ import Platform.Window
 import Platform.Gfx
 import Platform.Audio as PlatAudio
 import Ui.Widgets
-import Core.Rules
+import Core.Rules exposing (Status(..))
 import Core.Game
+import Core.Play exposing (Live(..), Frame(..))
+import Format.Recording
 import Format.Input
 import Format.Render
 
@@ -66,115 +67,120 @@ runHeadless c =
                                 (String.append ":verts=" (String.fromInt (Array.length &fr.verts))))))))
           in (Console.print c &msg, 0)
 
--- Only live input dispatches effects. All handles stay borrowed here;
--- the core model and recorded messages contain no platform resources.
-dispatch : &PlatAudio.AudioStream -> &Audio.Wave -> &Audio.Wave -> &Game.Msg -> Game.SnakeState -> Game.SnakeState
-dispatch audio eatSfx crashSfx msg st =
-  let (next, command) = Game.update msg st
-      _ = case command
-        | Game.PlayEat -> PlatAudio.push audio &eatSfx.samples
-        | Game.PlayCrash -> PlatAudio.push audio &crashSfx.samples
-        | Game.Silent -> 0
-  in next
+-- Keep the pointer in window coordinates. Only the immediate-mode UI sees
+-- scaled positions and clicks. Only resolved game messages enter the tape.
+pointer : Unit -> Widgets.UiInput
+pointer () = Widgets.UiInput { mouseX = 0.0f32, mouseY = 0.0f32, mouseDown = False, mouseClicked = False }
 
-applyEvents :
-  &PlatAudio.AudioStream -> &Audio.Wave -> &Audio.Wave -> &Array Types.Event ->
-  Game.SnakeState -> Float32 -> Float32 -> Bool ->
-  (Game.SnakeState, Float32, Float32, Bool, Bool, Bool, Bool)
-applyEvents audio eatSfx crashSfx evs initial x0 y0 down =
+applyEvents : &Array Types.Event -> Live -> Widgets.UiInput -> (Live, Widgets.UiInput, Bool, Bool)
+applyEvents evs initial mouse =
   loop
     i = 0
-    st = initial
-    mx = x0
-    my = y0
-    mDown = down
-    mClick = False
-    wantReset = False
-    quit = False
+    live = initial
+    pos = { mouse | mouseClicked = False }
+    reset = False
     decreases Array.length evs - i
   in case
-    | i >= Array.length evs -> (st, mx, my, mDown, mClick, wantReset, quit)
+    | i >= Array.length evs -> (live, pos, reset, False)
     | otherwise ->
       case Array.get evs i
-        | Types.CloseRequested -> recur { i = i + 1, quit = True }
+        | Types.CloseRequested -> (live, pos, reset, True)
         | Types.KeyDown key ->
-          case Input.keyAction key &st.status
-            | Input.Send msg -> recur { i = i + 1, st = dispatch audio eatSfx crashSfx &msg st }
-            | Input.Reset -> recur { i = i + 1, wantReset = True }
-            | Input.Quit -> recur { i = i + 1, quit = True }
+          case Input.keyAction key &live.game.status
+            | Input.Send msg -> recur { i = i + 1, live = Play.send &msg live }
+            | Input.Reset -> recur { i = i + 1, reset = True }
+            | Input.Quit -> (live, pos, reset, True)
             | Input.Ignore -> recur { i = i + 1 }
-        | Types.MouseMove x y -> recur { i = i + 1, mx = x, my = y }
-        | Types.MouseDown _ x y -> recur { i = i + 1, mx = x, my = y, mDown = True, mClick = True }
-        | Types.MouseUp _ x y -> recur { i = i + 1, mx = x, my = y, mDown = False }
+        | Types.MouseMove x y -> recur { i = i + 1, pos = { pos | mouseX = x, mouseY = y } }
+        | Types.MouseDown _ x y ->
+          recur { i = i + 1, pos = { pos | mouseX = x, mouseY = y, mouseDown = True, mouseClicked = True } }
+        | Types.MouseUp _ x y -> recur { i = i + 1, pos = { pos | mouseX = x, mouseY = y, mouseDown = False } }
         | _ -> recur { i = i + 1 }
+
+scale : Float32 -> Int -> Float32
+scale target size = case
+  | size > 0 -> target / Float32.fromInt size
+  | otherwise -> 1.0f32
+
+-- Resolve keyboard inputs first, then UI buttons, then admitted time.
+-- A restart discards the old game's partial tick and this frame's delta.
+step : Frame -> Widgets.UiInput -> &Array Types.Event -> Int -> Int -> Int -> Int -> (Frame, Widgets.UiInput, Maybe Render.RenderFrame)
+step (Frame { live, carryNs }) mouse evs w h seed elapsed =
+  let (live, pos, reset, quit) = applyEvents evs live mouse
+  in case
+    | quit -> (Frame { live, carryNs }, pos, Nothing)
+    | otherwise ->
+      let ui = { (copy &pos) | mouseX = pos.mouseX * scale 640.0f32 w, mouseY = pos.mouseY * scale 480.0f32 h }
+          view = Render.buildFrame &live.game ui
+          next = case
+            | reset || view.resetClicked -> Frame { live = Play.send &(Game.Restart seed) live, carryNs = 0 }
+            | otherwise ->
+              let live = case
+                    | view.pauseClicked -> Play.send &Game.TogglePause live
+                    | otherwise -> live
+              in Play.advance (Frame { live, carryNs }) elapsed
+      in (next, pos, Just view)
+
+-- The live shell is the only consumer of sound commands. Flush once per
+-- frame, not once per tick: a slow frame may produce several commands.
+flush : &PlatAudio.AudioStream -> &Audio.Wave -> &Audio.Wave -> &Array Game.Command -> Unit
+flush audio eat crash commands =
+  loop
+    i = 0
+    decreases Array.length commands - i
+  in case
+    | i >= Array.length commands -> ()
+    | otherwise ->
+      let _ = case Array.get commands i
+            | Game.PlayEat -> PlatAudio.push audio &eat.samples
+            | Game.PlayCrash -> PlatAudio.push audio &crash.samples
+            | Game.Silent -> 0
+      in recur { i = i + 1 }
+
+draw : &Window.Window -> &Render.RenderFrame -> Unit
+draw win view =
+  let bg = Math.colorRgba 0.05f32 0.07f32 0.11f32 1.0f32
+      mvp = Math.mat4Ortho 0.0f32 640.0f32 480.0f32 0.0f32 (-1.0f32) 1.0f32
+  in case Gfx.beginFrame win &bg
+    | Err _ -> ()
+    | Ok () ->
+      let _ = Gfx.drawVertices win &view.verts &mvp 0
+          _ = Gfx.endFrame win
+      in ()
 
 playLoop :
   &Window.Window -> &PlatAudio.AudioStream -> &Audio.Wave -> &Audio.Wave ->
-  Game.SnakeState -> Int -> Int -> Float32 -> Float32 -> Bool -> Unit
-partial playLoop win audio eatSfx crashSfx st lastTickNs accumMs mx my mDown =
+  Frame -> Int -> Widgets.UiInput -> Live
+partial playLoop win audio eat crash frame lastNs mouse =
   case
-    | Window.shouldClose win -> ()
+    | Window.shouldClose win ->
+      let Frame { live, carryNs = _ } = frame
+      in live
     | otherwise ->
-      let nowNs = Time.monotonicNs ()
-          dtMs = (nowNs - lastTickNs) / 1000000
-          dtClamped = case
-            | dtMs < 0 -> 0
-            | otherwise ->
-              case
-                | dtMs > 100 -> 100
-                | otherwise -> dtMs
+      let now = Time.monotonicNs ()
           evs = Window.pollEvents win
-          (st, mx, my, mDown, mClick, keyReset, quit) =
-            applyEvents audio eatSfx crashSfx &evs st mx my mDown
-      in case
-        | quit -> ()
-        | otherwise ->
-          let w = Window.width win
-              h = Window.height win
-              scaleX = case
-                | w > 0 -> 640.0f32 / Float32.fromInt w
-                | otherwise -> 1.0f32
-              scaleY = case
-                | h > 0 -> 480.0f32 / Float32.fromInt h
-                | otherwise -> 1.0f32
-              uiIn = Widgets.UiInput
-                { mouseX = mx * scaleX
-                , mouseY = my * scaleY
-                , mouseDown = mDown
-                , mouseClicked = mClick
-                }
-              fr = Render.buildFrame &st uiIn
-              wantReset = keyReset || fr.resetClicked
-              st = case
-                | wantReset -> dispatch audio eatSfx crashSfx &(Game.Restart (nowNs % 1000000)) st
-                | otherwise ->
-                  case
-                    | fr.pauseClicked -> dispatch audio eatSfx crashSfx &Game.TogglePause st
-                    | otherwise -> st
-              interval = Rules.tickIntervalMs st.score
-              nextAccum = case
-                | wantReset -> 0
-                | otherwise -> accumMs + dtClamped
-              (st, nextAccum) = case
-                | not (nextAccum >= interval) -> (st, nextAccum)
-                | otherwise ->
-                  (dispatch audio eatSfx crashSfx &Game.Tick st, nextAccum - interval)
-              bg = Math.colorRgba 0.05f32 0.07f32 0.11f32 1.0f32
-              mvp = Math.mat4Ortho 0.0f32 640.0f32 480.0f32 0.0f32 (-1.0f32) 1.0f32
-              _ = case Gfx.beginFrame win &bg
-                | Err _ -> ()
-                | Ok () ->
-                  let _ = Gfx.drawVertices win &fr.verts &mvp 0
-                      _ = Gfx.endFrame win
-                  in ()
-              frameMs = (Time.monotonicNs () - nowNs) / 1000000
+          (next, mouse, rendered) = step frame mouse &evs (Window.width win) (Window.height win) (now % 1000000) (now - lastNs)
+          Frame { live, carryNs } = next
+      in case rendered
+        | Nothing -> live
+        | Just view ->
+          let () = flush audio eat crash &live.commands
+              () = draw win &view
+              frameMs = (Time.monotonicNs () - now) / 1000000
               () = case
                 | frameMs < 16 -> Time.sleepMs (16 - frameMs)
                 | otherwise -> ()
-          in playLoop win audio eatSfx crashSfx st nowNs nextAccum mx my mDown
+              frame = Frame { live = { live | commands = [] }, carryNs }
+          in playLoop win audio eat crash frame now mouse
 
-runInteractive : Console -> (Console, Int)
-runInteractive c =
+save : Console -> Int -> &Live -> (Console, Int)
+save c seed live =
+  case Recording.save seed live
+    | Just json -> (Console.print c &json, 0)
+    | Nothing -> (Console.eprint c &"recording full or inconsistent; no recording saved", 1)
+
+runInteractive : Console -> Bool -> (Console, Int)
+runInteractive c capture =
   case Window.open &"Xylem Snake (100% Pure Xylem + Metal)" 640 480
     | Err err -> (Console.eprint c &(String.append "window open failed: " (Types.formatError &err)), 1)
     | Ok win ->
@@ -183,20 +189,72 @@ runInteractive c =
         | Err err -> (Console.eprint c &(String.append "audio open failed: " (Types.formatError &err)), 1)
         | Ok audio ->
           let defer PlatAudio.close audio
-              eatSfx = Render.synthEatSfx ()
-              crashSfx = Render.synthCrashSfx ()
+              eat = Render.synthEatSfx ()
+              crash = Render.synthCrashSfx ()
               t0 = Time.monotonicNs ()
-              st0 = Game.newGame (t0 % 1000000) 0
-              () = playLoop &win &audio &eatSfx &crashSfx st0 t0 0 0.0f32 0.0f32 False
-          in (c, 0)
+              seed = t0 % 1000000
+              frame = Frame { live = Play.start seed capture, carryNs = 0 }
+              live = playLoop &win &audio &eat &crash frame t0 (pointer ())
+          in case
+            | capture -> save c seed &live
+            | otherwise -> (c, 0)
+
+-- Exercise the real event translator, hit testing, dispatch and timing
+-- without opening a window, accessing the clock or playing any audio.
+scripted : Console -> (Console, Int)
+scripted c =
+  let first = Frame { live = Play.start 339 True, carryNs = 0 }
+      (a, pos, _) = step first (pointer ()) &[] 640 480 0 139999999
+      (b, pos, _) = step a pos &[] 640 480 0 135000001
+      keys = [Types.KeyDown Types.KeyW, Types.KeyDown Types.KeySpace]
+      (d, pos, _) = step b pos &keys 640 480 0 135000000
+      (e, pos, _) = step d pos &[Types.MouseDown 0 1120.0f32 332.0f32] 1280 960 0 135000000
+      release = [Types.MouseUp 0 560.0f32 166.0f32, Types.KeyDown (Types.KeyOther 15)]
+      (f, pos, _) = step e pos &release 640 480 99 250000000
+      (g, pos, _) = step f pos &[Types.KeyDown Types.KeyArrowDown] 640 480 0 140000000
+      (h, pos, _) = step g pos &[Types.MouseDown 0 560.0f32 202.0f32] 640 480 7 250000000
+      (i, pos, _) = step h pos &[Types.KeyDown Types.KeyArrowUp] 640 480 0 140000000
+      (end, _, _) = step i pos &[Types.KeyDown Types.KeyEscape] 640 480 0 200000000
+  in save c 339 &end.live
+
+readRecording : &String -> Result IoError (Maybe Game.SnakeState)
+readRecording path =
+  let f = try File.openRead path
+      defer File.close f
+      bytes = try File.readChunk !f 3145729
+      extra = try File.readChunk !f 1
+  in case
+    | Array.length &bytes > 3145728 || Array.length &extra != 0 -> Ok Nothing
+    | otherwise ->
+      case String.fromUtf8 bytes
+        | Ok text -> Ok (Recording.replay &text)
+        | Err i -> Err (InvalidUtf8 i)
+
+runReplay : Console -> &String -> (Console, Int)
+runReplay c path =
+  case readRecording path
+    | Ok (Just st) ->
+      let summary = String.concat &["replay_ok:score=", String.fromInt st.score, ":best=", String.fromInt st.bestScore,
+            ":ticks=", String.fromInt st.tickCount, ":status=", Status.debug &st.status]
+      in (Console.print c &summary, 0)
+    | _ -> (Console.eprint c &"invalid or unreadable recording (max 3 MiB), or replay mismatch", 1)
+
+usage : Console -> (Console, Int)
+usage c = (Console.eprint c &"usage: snake [--headless] [--record] | snake --replay FILE", 2)
 
 main : Console -> (Console, Int)
 main c =
-  let headless = case Process.args ()
-        | Err _ -> False
-        | Ok argv ->
-          let parsed = Args.parse &argv
-          in Args.hasFlag &parsed &"--headless"
-  in case
-    | headless -> runHeadless c
-    | otherwise -> runInteractive c
+  case Process.args ()
+    | Err _ -> usage c
+    | Ok args
+      | Array.length &args == 1 -> runInteractive c False
+      | Array.length &args == 2 && Array.get &args 1 == &"--headless" -> runHeadless c
+      | Array.length &args == 2 && Array.get &args 1 == &"--record" -> runInteractive c True
+      | Array.length &args == 3 ->
+        let a = Array.get &args 1
+            b = Array.get &args 2
+        in case
+          | a == &"--replay" -> runReplay c b
+          | (a == &"--headless" && b == &"--record") || (a == &"--record" && b == &"--headless") -> scripted c
+          | otherwise -> usage c
+      | otherwise -> usage c

@@ -1,6 +1,8 @@
-format module Format.Html exposing (Html, Tag(..), Attr(..), text, node, document, test_html)
+format module Format.Html exposing (Html, Tag(..), Attr(..), text, node, dom, document, preview, test_html)
 
 import Format.Style
+import Format.Follow
+import Std.Json exposing (JsonValue(..))
 
 -- Only inert elements and quoted attributes. In particular, no arbitrary
 -- names, event handlers, URLs, inline CSS, or raw fragment constructor.
@@ -21,6 +23,17 @@ name tag =
     | Span -> "span"
     | P -> "p"
     | Code -> "code"
+
+-- A string leaf always becomes a Text node, never HTML. This wire
+-- representation can only be consumed as data, not as a Fragment.
+domAttr : &Attr -> JsonValue
+domAttr attr =
+  case attr
+    | Class x -> JsonArr [JsonStr "class", JsonStr (copy x)]
+    | AriaLabel x -> JsonArr [JsonStr "aria-label", JsonStr (copy x)]
+
+dom : Tag -> Array Attr -> Array JsonValue -> JsonValue
+dom tag attrs children = JsonArr [JsonStr (name tag), JsonArr (Array.map &attrs domAttr), JsonArr children]
 
 append : String -> &String -> String
 append acc s = String.appendSlice acc (String.asSlice s)
@@ -64,14 +77,23 @@ node tag attrs children =
 
 -- The stylesheet is fixed at compile time. Neither a journal nor a view
 -- can put a string into the raw-text context inside <style>.
-document : &String -> Html -> String
-document title (Fragment body) =
-  String.concat
-    &[ "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
-     , "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+render : Bool -> &String -> Html -> String
+render live title (Fragment body) =
+  let (policy, script) = case
+        | live -> ("", String.concat &["<script>", Follow.script (), "</script>"])
+        | otherwise -> ("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">", "")
+  in String.concat
+    &[ "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">", policy
      , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-     , "<title>", escaped "" title, "</title>\n<style>\n", Style.sheet (), "</style></head>\n<body>", body, "</body></html>"
+     , "<title>", escaped "" title, "</title>\n<style>\n", Style.sheet (), "</style></head>\n<body>", body, script, "</body></html>"
      ]
+
+document : &String -> Html -> String
+document title body = render False title body
+
+-- The live document is only served alongside its HTTP policy header.
+preview : &String -> Html -> String
+preview title body = render True title body
 
 test_html : Unit -> Bool
 test_html () =

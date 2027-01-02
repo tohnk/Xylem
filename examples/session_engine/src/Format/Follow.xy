@@ -1,0 +1,80 @@
+format module Format.Follow exposing (script, policy)
+
+import Std.Sha256
+import Std.Base64
+
+-- Fixed browser glue, never interpolated with request or session data.
+-- Advance only after a complete append. Close the EventSource on every
+-- retry, including page restoration, and ignore stale callbacks.
+script : Unit -> String
+script () =
+  String.concat
+    &[ "(() => {\n"
+     , "  'use strict';\n"
+     , "  const list = document.querySelector('main > ol');\n"
+     , "  if (!list || !window.EventSource || location.protocol !== 'http:' || location.hostname !== '127.0.0.1') return;\n"
+     , "  const mode = document.querySelector('header .mode');\n"
+     , "  const count = document.querySelector('.heading .count');\n"
+     , "  let badge = document.querySelector('.heading .badge');\n"
+     , "  let cursor = list.children.length, stream, timer, failures = 0;\n"
+     , "  function node(value) {\n"
+     , "    if (typeof value === 'string') return document.createTextNode(value.replace(/\\0/g, '�').replace(/\\r\\n?/g, '\\n'));\n"
+     , "    const [tag, attrs, children] = value;\n"
+     , "    if (!['li','h2','div','span','p','code'].includes(tag)) throw Error();\n"
+     , "    const el = document.createElement(tag);\n"
+     , "    for (const [name, text] of attrs) {\n"
+     , "      if (!['class','aria-label'].includes(name) || typeof text !== 'string') throw Error();\n"
+     , "      el.setAttribute(name, text);\n"
+     , "    }\n"
+     , "    el.append(...children.map(node));\n"
+     , "    return el;\n"
+     , "  }\n"
+     , "  function stop(label) {\n"
+     , "    clearTimeout(timer);\n"
+     , "    if (stream) stream.close();\n"
+     , "    stream = null;\n"
+     , "    mode.textContent = label;\n"
+     , "  }\n"
+     , "  function connect() {\n"
+     , "    const start = cursor;\n"
+     , "    const source = stream = new EventSource('changes?after=' + cursor);\n"
+     , "    source.onopen = () => { if (source === stream) mode.textContent = 'Read only · live'; };\n"
+     , "    source.onmessage = e => {\n"
+     , "      if (source !== stream) return;\n"
+     , "      try {\n"
+     , "        if (e.lastEventId !== String(cursor + 1)) throw Error();\n"
+     , "        const [item, state, label] = JSON.parse(e.data);\n"
+     , "        const row = node(item), next = node(state);\n"
+     , "        if (row.localName !== 'li' || next.localName !== 'span' || typeof label !== 'string') throw Error();\n"
+     , "        badge.replaceWith(next);\n"
+     , "        badge = next;\n"
+     , "        count.textContent = label;\n"
+     , "        list.append(row);\n"
+     , "        cursor++;\n"
+     , "      } catch { stop('Update rejected'); }\n"
+     , "    };\n"
+     , "    source.addEventListener('sync', e => {\n"
+     , "      if (source !== stream) return;\n"
+     , "      if (e.data !== String(cursor)) return stop('Update rejected');\n"
+     , "      stop('Read only · live');\n"
+     , "      failures = 0;\n"
+     , "      timer = setTimeout(connect, cursor === start ? 500 : 30);\n"
+     , "    });\n"
+     , "    source.onerror = () => {\n"
+     , "      if (source !== stream) return;\n"
+     , "      if (++failures > 3) return stop('Disconnected');\n"
+     , "      stop('Reconnecting…');\n"
+     , "      timer = setTimeout(connect, failures * 600);\n"
+     , "    };\n"
+     , "  }\n"
+     , "  addEventListener('pagehide', () => stop('Read only'));\n"
+     , "  addEventListener('pageshow', () => { failures = 0; connect(); });\n"
+     , "})();\n"
+     ]
+
+-- Only this exact adapter may execute. No eval, inline event handlers,
+-- cross-origin connections or external script paths.
+policy : Unit -> String
+policy () =
+  let digest = Base64.encode &(Sha256.hashString &(script ()))
+  in String.concat &["script-src 'sha256-", digest, "'; connect-src 'self'; "]

@@ -71,16 +71,21 @@ the application integration tests.
 |---|---|
 | 31–35 | [Durable v1 sessions](#durable-cursors-and-transactional-acceptance-rounds-3135): resume, SQLite admission, retries, competing writers and recovery. |
 | 36–40 | [Read-only loopback](#read-only-loopback-rounds-3640): browser interaction review, access and resource limits, HTTP, SSE and reconnect. |
-| 41–45 | Evaluate progressive presentation and shared HTML, record and replay game inputs, and review the architecture. |
+| 41–45 | [Incremental rendering](#incremental-presentation-rounds-4142), [game input capture and timing](#game-inputs-and-frame-timing-rounds-4344), [integration review](#what-should-survive-a-restart-round-45). |
+
+These rounds add **52** behavioral theorems: 15 array, 10 session, 12 delivery
+and 15 game laws. The strict example cores now check 24/24 obligations for the
+session and 39/39 for the game. These counts do not include the application
+shells, SQLite, socket code or browser.
 
 ### Next application milestone
 
-Test progressive enhancement of the read-only viewer. Keep application decisions
-in Xylem and the offline export script-free. Evaluate whether the typed HTML
-renderer has enough independent users to justify a shared web package. Keep
-real tools, remote access and browser write capabilities separate decisions.
-For games, the corresponding next test is recording real interactive inputs and
-replaying them headlessly at a different frame cadence.
+Model the gap between a **durable request** and a **known outcome**. In a
+synthetic worker, interrupt each transition and demonstrate that recovery
+neither hides the request nor blindly retries it. Keep the viewer read-only.
+An interactive browser, real provider, tool runner or remote access needs an
+explicit permission and recovery design first. For games, the next separate
+experiment is replay inspection: seek to a tick without replaying sounds.
 
 ## Proof automation and standard-library proofs
 
@@ -1129,10 +1134,10 @@ still matters. This law does not prove reliable delivery or persistence.
 | Decision | Agent session | Game |
 |---|---|---|
 | What counts as input? | Route, generation, frame, payload, cancellation or result | Turn, tick, pause or restart seed |
-| What is recorded? | Accepted inputs, not rejected messages or commands | The ordered input sequence for replay; live recording isn't implemented |
+| What is recorded? | Accepted inputs, not rejected messages or commands | The input sequence for replay; [live capture added in round 43](#game-inputs-and-frame-timing-rounds-4344) |
 | How is time represented? | Explicit arrival order and worker acknowledgements | Explicit ticks, independent of drawing |
 | What can replay return? | A model, possibly still waiting, never a tool action | A model including the generator, never a sound |
-| What owns effects? | Live simulator; no actual service or tools | Live shell with platform handles |
+| What owns effects? | Live simulator; no real provider or tools | Live shell with platform handles |
 
 The two programs don't yet justify a generic event loop, a subscription manager,
 a common command type, a public HTML library or new compiler primitives. Factor a
@@ -1190,6 +1195,79 @@ separate from the native [loopback tests](Tests/SessionPreview.py), which
 exercise real sockets, SQLite, split requests, reconnects, slow readers and
 process lifetimes. This is a synthetic, local demo, **not** secure hosting,
 compatibility with Freehand sessions or a general-purpose HTTP library.
+
+### Incremental presentation (rounds 41–42)
+
+The [viewer](examples/session_engine#watch-an-append) can now follow commits
+without refreshing the page. Xylem uses one typed view for the initial
+HTML and for appended rows. The same `acceptedPhase` rule drives the model
+and the badge; one new behavioral law checks the accepted entry. Searching
+one extra nonrecursive helper in a constructor equation keeps these proofs
+quick to rediscover. The [adapter and package decision](examples/session_engine/TRANSPORT.md#incremental-view-and-package-decision-rounds-4142)
+keep the script fixed, the offline export script-free and the HTML code
+example-local. Test the abstraction against another page before publishing it.
+
+### Game inputs and frame timing (rounds 43–44)
+
+- **43 · Capture.** [Snake](examples/snake#record-and-replay) can record
+  keyboard and button actions as typed messages along with every clock
+  tick and resolved restart seed. The [tape](examples/snake/src/Format/Recording.xy)
+  stores inputs and a comparison target, never instructions to a device.
+  [Native tests](Tests/GameRecording.py) exercise the live handlers with
+  synthetic events, replay, malformed data and the 65,536-input and 3 MiB
+  limits. Saving is opt-in, all at once, on normal exit.
+- **44 · Cadence.** [The player](examples/snake/src/Core/Play.xy) carries
+  nanoseconds, spends the period in force before each tick, and queues
+  effects in order. [The frame split proof](examples/snake/src/Core/Play.hol)
+  compares two consecutive advances with one combined advance, including
+  score changes, carry, commands and tape. It requires a valid carry, no
+  intervening input or queue flush and a combined delta within the 250 ms
+  cap. [Tests](Tests/GameProofs.lean) include a split just beyond the cap
+  where the equality is false. This is not a timing guarantee about the OS.
+
+An additional [fold law](std/Std/Array.hol) connects the two operations:
+`fold (Array.push xs m) s f = f (fold xs s f) m`. Consequently one live
+step extends a matching recording while there is space, and only the live
+command queue gets the command. `grind` can now specialize a lemma using
+outputs in an observed constructor result, with each premise still checked.
+For splitting an interval, the base branch may leave the other worker call
+alone while the recursive branch steps both. Hammer can select the worker's
+range bounds and wrapper equations without a game-specific rule.
+
+### What should survive a restart? (round 45)
+
+The common abstraction is still **ordered inputs plus checked folds**. A
+session records only accepted events and acknowledges a committed prefix.
+The browser can discard its entire projection and build it again. A game
+records even ignored turns and paused ticks, because the tape describes
+**what was delivered**; a tape is not an event receipt. The shared proof
+pattern does not imply shared storage, a generic scheduler, a common view
+runtime or permission to rerun a command.
+
+Additional local checks, independent of normal CI:
+
+- In a fresh Firefox profile, followed the nine demo events one at a time,
+  then 147 further events in one commit across three stream pages. Earlier
+  nodes stayed in place. The resulting view matched a new load, including
+  an exact maximum integer label and literal markup. After shutdown the
+  last view remained visible and retries stopped.
+- Temporarily made the synthetic event table unavailable at cursor 3. Firefox
+  retained the three rows, reconnected and applied the next 1,021 in order
+  across 16 pages. The full 1,024-event view matched a fresh load. With
+  JavaScript disabled in a separate profile, loading the snapshot after a
+  restart produced the same content as the offline export.
+- Compared 512 seeded runs × 256 intervals, each advanced as one frame,
+  an uneven pair, 16,666,667 ns samples and 1 ms samples (with fractional
+  last samples). All four produced the same full frames, and all final
+  games survived recording and replay. A live tape filled to capacity
+  replayed successfully; one extra input prevented export.
+
+**Next question:** a crash after a tool request was committed can occur
+before execution, during execution or after the effect but before the
+result commit. The same prefix can describe all three. Start with a fake
+worker and explicit attempt IDs. Require a known outcome, a safe query or
+an explicit decision for an ambiguous attempt. A retryable database write
+is not a retry policy for an external action.
 
 ### Structural benchmark
 

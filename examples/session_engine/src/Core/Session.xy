@@ -6,6 +6,7 @@ core module Core.Session exposing
   , Command(..)
   , init
   , update
+  , acceptedPhase
   , replay
   , cursor
   , since
@@ -60,11 +61,24 @@ data Command
 init : Int -> Model
 init session = Model { session, generation = 0, received = 0, phase = Idle, history = [] }
 
+-- Only for a message known to have been accepted. This is also the
+-- phase shown when the browser applies that exact prefix of the journal.
+acceptedPhase : &Event -> Phase
+acceptedPhase event =
+  case event
+    | Submit _ -> Streaming
+    | Delta _ _ -> Streaming
+    | Tool _ _ -> Waiting
+    | Returned _ _ -> Streaming
+    | Finish _ -> Idle
+    | Cancel -> Cancelling
+    | Cancelled -> Idle
+
 -- Append exactly one accepted input. A rejected message leaves *all* of
 -- the model, including this journal, unchanged.
-accept : &Msg -> Model -> Int -> Phase -> Command -> (Model, Command)
-accept msg (Model { session, generation = _, received = _, phase = _, history }) n phase cmd =
-  (Model { session, generation = msg.generation, received = n, phase, history = Array.push history (copy msg) }, cmd)
+accept : &Msg -> Model -> Int -> Command -> (Model, Command)
+accept msg (Model { session, generation = _, received = _, phase = _, history }) n cmd =
+  (Model { session, generation = msg.generation, received = n, phase = acceptedPhase &msg.event, history = Array.push history (copy msg) }, cmd)
 
 -- Subtract from the validated frame number; never increment a cursor
 -- which may already be Int.maxValue.
@@ -81,29 +95,29 @@ update msg model =
     | g > model.generation ->
       case &msg.event
         | Submit text
-          | model.phase == Idle -> accept msg model 0 Streaming (Start s g (copy text))
+          | model.phase == Idle -> accept msg model 0 (Start s g (copy text))
           | otherwise -> (model, NoCmd)
         | _ -> (model, NoCmd)
     | otherwise ->
       case &msg.event
         | Submit _ -> (model, NoCmd)
         | Delta n _
-          | model.phase == Streaming && nextFrame n last -> accept msg model n Streaming NoCmd
+          | model.phase == Streaming && nextFrame n last -> accept msg model n NoCmd
           | otherwise -> (model, NoCmd)
         | Tool n name
-          | model.phase == Streaming && nextFrame n last -> accept msg model n Waiting (RunTool s g n (copy name))
+          | model.phase == Streaming && nextFrame n last -> accept msg model n (RunTool s g n (copy name))
           | otherwise -> (model, NoCmd)
         | Returned n _
-          | model.phase == Waiting && n == last -> accept msg model last Streaming NoCmd
+          | model.phase == Waiting && n == last -> accept msg model last NoCmd
           | otherwise -> (model, NoCmd)
         | Finish n
-          | model.phase == Streaming && n == last -> accept msg model last Idle NoCmd
+          | model.phase == Streaming && n == last -> accept msg model last NoCmd
           | otherwise -> (model, NoCmd)
         | Cancel
-          | model.phase == Streaming || model.phase == Waiting -> accept msg model last Cancelling (Stop s g)
+          | model.phase == Streaming || model.phase == Waiting -> accept msg model last (Stop s g)
           | otherwise -> (model, NoCmd)
         | Cancelled
-          | model.phase == Cancelling -> accept msg model last Idle NoCmd
+          | model.phase == Cancelling -> accept msg model last NoCmd
           | otherwise -> (model, NoCmd)
 
 restore : Model -> &Msg -> Model

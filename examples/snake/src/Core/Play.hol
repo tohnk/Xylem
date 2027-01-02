@@ -1,0 +1,86 @@
+proof Core.Play
+
+discharge_all by simp [Core.Rules.tickIntervalMs_bounded, period]
+
+theorem recording_off :
+  forall (m : Msg). remember m Off = Off
+  by grind [remember]
+
+theorem recording_full :
+  forall (m : Msg). remember m Full = Full
+  by grind [remember]
+
+theorem recording_push :
+  forall (m : Msg) (xs : Array Msg). Array.length xs < 65536 ->
+    remember m (Recording xs) = Recording (Array.push xs m)
+  by grind [remember, capacity]
+
+theorem recording_limit :
+  forall (m : Msg) (xs : Array Msg). 65536 <= Array.length xs ->
+    remember m (Recording xs) = Full
+  by grind [remember, capacity]
+
+theorem send_update :
+  forall (m : Msg) (s : SnakeState) (t : Tape) (x : SnakeState) (c : Command) (xs : Array Command).
+    Core.Game.update m s = (x, c) -> send m (Live s t xs) = Live x (remember m t) (Array.push xs c)
+  by grind [send]
+
+-- A matching recording remains a replay of the live game after any
+-- input that fits. The command goes to the live queue, not the tape.
+theorem send_recorded :
+  forall (s : SnakeState) (xs : Array Msg) (m : Msg) (next : SnakeState) (cmd : Command) (cs : Array Command).
+    Array.length xs < 65536 -> Core.Game.update m (Core.Game.replay s xs) = (next, cmd) ->
+    send m (Live (Core.Game.replay s xs) (Recording xs) cs) =
+      Live (Core.Game.replay s (Array.push xs m)) (Recording (Array.push xs m)) (Array.push cs cmd)
+  by grind [send_update, Core.Game.replay_push, recording_push]
+
+theorem budget_bounds :
+  forall (a : Int) (b : Int). 0 <= budget a b /\ budget a b < 390000000
+  by grind [budget]
+
+theorem budget_exact :
+  forall (a : Int) (b : Int). 0 <= a /\ a < 140000000 /\ 0 <= b /\ b <= 250000000 -> budget a b = a + b
+  by grind [budget]
+
+theorem period_range :
+  forall (s : Int). 65000000 <= period s /\ period s <= 140000000
+  by grind [period, Core.Rules.tickIntervalMs_bounded]
+
+theorem advance_exact :
+  forall (a : Int) (b : Int) (p : Live).
+    0 <= a /\ a < 140000000 /\ 0 <= b /\ b <= 250000000 ->
+    advance (Frame p a) b = drain (a + b) p
+  by grind [advance, budget]
+
+-- Repartitioning an admitted interval with no intervening input doesn't
+-- change the simulation, the recorded inputs or command order. This holds
+-- across score changes: the period may differ on every recursive call.
+theorem drain_split :
+  forall (a : Int). 0 <= a ->
+  forall (b : Int) (p : Live).
+    0 <= b /\ b <= 250000000 /\ a + b < 390000000 ->
+    advance (drain a p) b = drain (a + b) p
+proof
+  induct_int a >= 0 with ih =>
+    by grind [drain, period_range, advance_exact]
+qed
+
+theorem frame_split :
+  forall (p : Live) (c : Int) (a : Int) (b : Int).
+    0 <= c /\ c < 140000000 /\ 0 <= a /\ 0 <= b /\ a + b <= 250000000 ->
+    advance (advance (Frame p c) a) b = advance (Frame p c) (a + b)
+  by grind [advance_exact, drain_split]
+
+theorem drain_remainder :
+  forall (n : Int). 0 <= n -> forall (p : Live).
+    0 <= (drain n p).carryNs /\ (drain n p).carryNs < 140000000 /\
+    (drain n p).carryNs < period (drain n p).live.game.score
+proof
+  induct_int n >= 0 with ih =>
+    by grind [drain, period_range]
+qed
+
+theorem frame_remainder :
+  forall (p : Live) (c : Int) (a : Int).
+    0 <= (advance (Frame p c) a).carryNs /\ (advance (Frame p c) a).carryNs < 140000000
+  by grind [advance, budget_bounds, drain_remainder]

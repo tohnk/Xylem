@@ -1,52 +1,70 @@
-format module Format.View exposing (page, test_view)
+format module Format.View exposing (page, preview, change, test_view)
 
 import Core.Session exposing (Model, Phase(..), Msg, Event(..))
 import Format.Html exposing (Html, Tag(..), Attr(..), node, text)
+import Std.Json exposing (JsonValue(..))
 
-numbered : &String -> Int -> Html
-numbered label n = text &(String.concat &[copy label, String.fromInt n])
+-- Render to inert HTML for a snapshot or to a closed DOM description for
+-- an append. The labels, structure and formatting are defined only once.
+numbered : &String -> Int -> String
+numbered label n = String.concat &[copy label, String.fromInt n]
 
-badge : &Phase -> Html
-badge phase =
+badge : (&String -> a) -> (Tag -> Array Attr -> Array a -> a) -> &Phase -> a
+badge str el phase =
   let (style, state) = case phase
         | Idle -> ("badge", "Idle")
         | Streaming -> ("badge pending", "Streaming")
         | Waiting -> ("badge pending", "Waiting for tool result")
         | Cancelling -> ("badge pending", "Cancelling")
-  in node Span [Class style] [text &state]
+  in el Span [Class style] [str &state]
 
-line : String -> &String -> Html -> Maybe Int -> Html
-line style role content frame =
-  let cells = [node Span [Class "role"] [text role], content]
+countLabel : Int -> String
+countLabel count =
+  let suffix = case
+        | count == 1 -> " accepted event"
+        | otherwise -> " accepted events"
+  in String.concat &[String.fromInt count, suffix]
+
+line : &(&String -> a) -> &(Tag -> Array Attr -> Array a -> a) -> String -> &String -> a -> Maybe Int -> a
+line str el style role content frame =
+  let cells = [el Span [Class "role"] [str role], content]
       cells = case frame
         | Nothing -> cells
-        | Just n -> Array.push cells (node Span [Class "frame"] [numbered &"Frame " n])
-  in node Div [Class (String.concat &["line ", style])] cells
+        | Just n -> Array.push cells (el Span [Class "frame"] [str &(numbered &"Frame " n)])
+  in el Div [Class (String.concat &["line ", style])] cells
 
 -- A new generation always begins with an accepted submission. Show one
 -- list item per accepted input, including control messages and results.
-entry : &Msg -> Html
-entry msg =
+entry : (&String -> a) -> (Tag -> Array Attr -> Array a -> a) -> &Msg -> a
+entry str el msg =
   case &msg.event
     | Submit prompt ->
-      node Li []
-        [ node H2 [] [numbered &"Generation " msg.generation]
-        , line "prompt" &"User" (node P [] [text prompt]) Nothing
+      el Li []
+        [ el H2 [] [str &(numbered &"Generation " msg.generation)]
+        , line &str &el "prompt" &"User" (el P [] [str prompt]) Nothing
         ]
-    | Delta n value -> node Li [] [line "reply" &"Assistant" (node P [] [text value]) (Just n)]
-    | Tool n tool -> node Li [] [line "tool" &"Tool call" (node Code [] [text tool]) (Just n)]
-    | Returned n result -> node Li [] [line "tool" &"Tool result" (node Code [] [text result]) (Just n)]
-    | Finish n -> node Li [] [line "notice" &"System" (node P [] [text &"Response finished"]) (Just n)]
-    | Cancel -> node Li [] [line "notice" &"System" (node P [] [text &"Cancellation requested"]) Nothing]
-    | Cancelled -> node Li [] [line "notice" &"System" (node P [] [text &"Cancellation confirmed"]) Nothing]
+    | Delta n value -> el Li [] [line &str &el "reply" &"Assistant" (el P [] [str value]) (Just n)]
+    | Tool n tool -> el Li [] [line &str &el "tool" &"Tool call" (el Code [] [str tool]) (Just n)]
+    | Returned n result -> el Li [] [line &str &el "tool" &"Tool result" (el Code [] [str result]) (Just n)]
+    | Finish n -> el Li [] [line &str &el "notice" &"System" (el P [] [str &"Response finished"]) (Just n)]
+    | Cancel -> el Li [] [line &str &el "notice" &"System" (el P [] [str &"Cancellation requested"]) Nothing]
+    | Cancelled -> el Li [] [line &str &el "notice" &"System" (el P [] [str &"Cancellation confirmed"]) Nothing]
 
-page : &Model -> String
-page model =
-  let title = String.concat &["Session ", String.fromInt model.session]
-      count = Array.length &model.history
-      suffix = case
-        | count == 1 -> " accepted event"
-        | otherwise -> " accepted events"
+leaf : &String -> JsonValue
+leaf s = JsonStr (copy s)
+
+-- No model data becomes an element or attribute name. Exact generation
+-- labels reach the browser as text, without a round trip through Number.
+change : Int -> &Msg -> String
+change pos msg =
+  let item = entry leaf Html.dom msg
+      state = badge leaf Html.dom &(Session.acceptedPhase &msg.event)
+  in Json.stringify &(JsonArr [item, state, JsonStr (countLabel pos)])
+
+content : &Model -> (String, Html)
+content model =
+  let title = numbered &"Session " model.session
+      count = Session.cursor model
       header = node Header []
         [ node Span [Class "brand"] [text &"Xylem"]
         , node Span [Class "label"] [text &"Session journal"]
@@ -54,13 +72,23 @@ page model =
         ]
       heading = node Div [Class "heading"]
         [ node H1 [] [text &title]
-        , badge &model.phase
-        , node Span [Class "count"] [text &(String.concat &[String.fromInt count, suffix])]
+        , badge text node &model.phase
+        , node Span [Class "count"] [text &(countLabel count)]
         ]
       events = case
         | count == 0 -> node P [Class "empty"] [text &"No messages yet."]
-        | otherwise -> node Ol [AriaLabel "Accepted events"] (Array.map &model.history entry)
-  in Html.document &title (node Main [] [header, heading, events])
+        | otherwise -> node Ol [AriaLabel "Accepted events"] (Array.map &model.history (\msg -> entry text node msg))
+  in (title, node Main [] [header, heading, events])
+
+page : &Model -> String
+page model =
+  let (title, body) = content model
+  in Html.document &title body
+
+preview : &Model -> String
+preview model =
+  let (title, body) = content model
+  in Html.preview &title body
 
 test_view : Unit -> Bool
 test_view () =

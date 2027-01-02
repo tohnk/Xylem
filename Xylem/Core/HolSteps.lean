@@ -113,6 +113,7 @@ private def trigger : HolTerm -> HolTerm
   -- A result record can expose all its numeric fields together. Match
   -- the producer, not just the first projection: the caller might only
   -- need (normalize v).z.
+  | .and (.le _ (.matchCtor call@(.app ..) ..)) _
   | .and (.app (.const "Float.isFinite" _) (.matchCtor call@(.app ..) ..)) _
   | .and (.app (.const "Float32.isFinite" _) (.matchCtor call@(.app ..) ..)) _ => call
   -- On specialization both the endpoint and the bounded term may be
@@ -151,7 +152,17 @@ private def instanceAt (thy : HolTheory) (ctx : List HolTerm) (facts rules : Lis
   let typed <- atTypes rule pat t
   let (vars, goal) := conclusion 24 typed.concl
   let env <- matchHolTerm 64 vars (trigger goal) t []
-  guard (env.length == vars.length)
+  -- A transition law can name outputs (e.g. the next model and command)
+  -- only in a premise. Complete the substitution from one observed result,
+  -- never guessing values. `specialize` still proves every premise below.
+  let env <- if env.length == vars.length then some env else do
+    let (ps, _) := peelImps 8 (peelForalls 24 typed.concl).2
+    ps.findSome? fun p => do
+      guard (p matches .eq (.app ..) (.ctorApp ..))
+      ctx.findSome? fun obs => do
+        let args <- matchHolTerm 64 vars p obs env
+        guard (args.length == vars.length)
+        return args
   -- Earlier substitutions may freshen later binders, so remember positions.
   let args <- vars.mapM (fun (v, _) => env.lookup v)
   -- A higher-order rule may ask for the *whole* law about the
@@ -690,6 +701,14 @@ private def observeUpdate (thy : HolTheory) (ctx : List HolTerm) (defs : List St
   let (out, h) <- expand reader l
   return (out, <- Thm.trans rw h)
 
+/-- Use all fields of a checked range or postcondition, including bounds
+    for guards which disappear when taking a branch. -/
+private def rangeFacts (thy : HolTheory) (hyps : List HolTerm) (rules : List Thm) (term : HolTerm) : List Thm :=
+  let ranges := rules.filter fun h => (conclusion 24 h.concl).2 matches .and ..
+  if ranges.isEmpty then [] else
+    ((instances thy hyps ranges term).flatMap fun h => ((conjuncts 16 h).toOption).getD []).filter
+      fun h => !hyps.any (alphaEq 256 h.concl)
+
 /-- `budget` bounds branch depth separately from introductions and rewrites.
     An unfolding or rewrite is always transported back to the original goal. -/
 private def solve (thy : HolTheory) (lemmas : List Thm) :
@@ -765,6 +784,27 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
               if let .ok (u, h) := unfoldOne l then
                 if !alphaEq 1024 u l then
                   if let .ok rest := next [] hyps (.eq u r) then return <- Thm.trans h rest
+          -- In a fusion equation `f (loop a x) b = loop (a+b) x`, the
+          -- base branch can match the *unstepped* right side, whereas
+          -- the induction branch needs both calls to step in lockstep.
+          -- Split once at the left guard. Retain the usual path if the
+          -- first call doesn't yield a useful branch or the proof fails.
+          if let some worker := headName? r then
+            if defs.contains worker && headName? l != some worker &&
+                (termConstRefsChecked [] 48 l).contains worker && budget > 0 &&
+                hyps.any (fun h => h matches .forall ..) then
+              let fusion : Except String Thm := do
+                let (u, h) <- unfoldOne l
+                let (v, hv) <- reduce thy ctx u
+                let some c := findFirstIteCond 48 v | throw "no branch"
+                let bounds := rangeFacts thy hyps lemmas c
+                let branch (p : HolTerm) := do
+                  let sub := solve thy lemmas fuel (budget - 1) [] (p :: bounds.map (·.concl) ++ hyps)
+                  if let .ok proof := sub (.eq v r) then return proof
+                  let (w, hw) <- unfoldOne r
+                  Thm.trans (<- sub (.eq v w)) (<- Thm.sym hw)
+                cutDerivedThms bounds (<- Thm.trans (<- Thm.trans h hv) (<- Thm.byCases c (<- branch c) (<- branch c.not)))
+              if let .ok th := fusion then return th
         let (u, h) <- unfoldOne goal
         -- Only transport assumptions about the same call. Expanding
         -- e.g. a proved bound on `f (n - 1)` while stepping `f n` would
@@ -837,11 +877,8 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
       -- A range summary gives several facts about the same result (e.g.
       -- bounds AND a boundary witness). Make each available before trying
       -- to read a slice or applying a further guarded lemma.
-      let ranges := (lemmas ++ localRules).filter fun h => (conclusion 24 h.concl).2 matches .and ..
-      if !ranges.isEmpty then
-        let more := ((instances thy hyps ranges goal).flatMap fun h => ((conjuncts 16 h).toOption).getD []).filter
-          fun h => !hyps.any (alphaEq 256 h.concl)
-        if !more.isEmpty then return <- cutDerivedThms more (<- next [] (more.map (·.concl) ++ hyps) goal)
+      let more := rangeFacts thy hyps (lemmas ++ localRules) goal
+      if !more.isEmpty then return <- cutDerivedThms more (<- next [] (more.map (·.concl) ++ hyps) goal)
       if budget > 0 then
         if let some cond := findFirstIteCond 48 goal then
           let cond := innerGuard 8 cond
@@ -1065,7 +1102,7 @@ def prefersSteps (goal : HolTerm) (hyps : List HolTerm) : Bool :=
         (holTermTy? 64 l == some .int && !(collectDivModTerms 32 body).isEmpty)
    | _ => false) ||
   (body matches .eq _ (.not (.eq _ (.ctorApp ..)))) ||
-  (body matches .and (.le ..) (.le ..)) ||
+  (body matches .and (.le ..) (.le ..) | .and (.le _ (.matchCtor ..)) _) ||
   (finiteProducer? goal).isSome ||
   (resultRoot? goal).isSome || stringEquation goal || (arrayLhs? goal).isSome ||
     (termConstRefsChecked [] 128 goal).any (fun n => n.startsWith "Array." || n.startsWith "String." || n.startsWith "StrSlice." ||

@@ -1,0 +1,97 @@
+core module Core.Play exposing
+  ( Tape(..)
+  , Live(..)
+  , Frame(..)
+  , capacity
+  , start
+  , send
+  , advance
+  , test_play_record
+  , test_play_clock
+  )
+
+import Core.Game exposing (Msg(..), Command(..), SnakeState)
+import Core.Rules
+
+-- Capture is optional and bounded. Never publish a valid-looking prefix
+-- of a longer run when the recording buffer is exhausted.
+data Tape = Off | Recording (Array Msg) | Full deriving (Eq, Debug)
+-- Only the shell drains this per-frame queue. It is not part of a replay.
+record Live = { game : SnakeState, tape : Tape, commands : Array Command } deriving (Eq, Debug)
+record Frame = { live : Live, carryNs : Int } deriving (Eq, Debug)
+
+capacity : Unit -> Int
+capacity () = 65536
+
+start : Int -> Bool -> Live
+start seed capture =
+  let tape = case
+        | capture -> Recording []
+        | otherwise -> Off
+  in Live { game = Game.newGame seed 0, tape, commands = [] }
+
+remember : &Msg -> Tape -> Tape
+remember msg tape =
+  case tape
+    | Off -> Off
+    | Full -> Full
+    | Recording xs
+      | Array.length &xs >= capacity () -> Full
+      | otherwise -> Recording (Array.push xs (copy msg))
+
+-- Every live input passes through this single point, including ignored
+-- turns, paused ticks, and the resolved seed of a button or key restart.
+send : &Msg -> Live -> Live
+send msg (Live { game, tape, commands }) =
+  let (game, cmd) = Game.update msg game
+  in Live { game, tape = remember msg tape, commands = Array.push commands cmd }
+
+-- A suspension can contribute at most 250 ms. Carry all sub-millisecond
+-- precision between frames; a valid carry is smaller than one period.
+budget : Int -> Int -> Int
+budget carry elapsed =
+  let valid = case
+        | carry < 0 || carry >= 140000000 -> 0
+        | otherwise -> carry
+      admitted = case
+        | elapsed < 0 -> 0
+        | elapsed > 250000000 -> 250000000
+        | otherwise -> elapsed
+  in valid + admitted
+
+period : Int -> Int
+period score = Rules.tickIntervalMs score * 1000000
+
+-- Consume the period *before* each step, rechecking speed after each
+-- apple. Keep commands in simulation order even on a slow display.
+drain : Int -> Live -> Frame
+drain ns live decreases ns =
+  let cost = period live.game.score
+  in case
+    | ns < cost -> Frame { live, carryNs = ns }
+    | otherwise -> drain (ns - cost) (send &Tick live)
+
+advance : Frame -> Int -> Frame
+advance (Frame { live, carryNs }) elapsed = drain (budget carryNs elapsed) live
+
+test_play_record : Unit -> Bool
+test_play_record () =
+  let a = send &Tick (start 339 True)
+      b = send &TogglePause a
+      c = send &Tick b
+      d = send &(Restart 7) c
+      events = [Tick, TogglePause, Tick, Restart 7]
+      s = send &Tick (start 339 False)
+  in d.commands == [PlayEat, Silent, Silent, Silent] && d.game.bestScore == 10 && d.game == Game.replay (Game.newGame 339 0) &events
+     && d.tape == Recording events && s.tape == Off && s.game.score == 10 && remember &Tick Full == Full
+
+test_play_clock : Unit -> Bool
+test_play_clock () =
+  let first = Frame { live = start 339 True, carryNs = 25000000 }
+      one = advance (copy &first) 250000000
+      split = advance first 114999999
+      two = advance split 135000001
+  in one == two && one.carryNs == 0 && one.live.commands == [PlayEat, Silent]
+     && one.live.tape == Recording [Tick, Tick] && one.live.game.tickCount == 2
+     && budget Int.maxValue Int.maxValue == 250000000 && budget Int.minValue Int.minValue == 0
+     && budget 140000000 7 == 7 && budget 139999999 (-1) == 139999999

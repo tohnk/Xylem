@@ -20,6 +20,7 @@ private def required := ["mapLoop_length", "map_length", "mapLoop_get", "map_get
   "heapifyLoop_heap", "heap_parent", "heap_upper", "heap_max", "sortDrainLoop_sorted", "sortBy_sorted", "sort_sorted",
   "containsLoop_none", "contains_none",
   "foldLoop_suffix", "fold_start", "fold_first", "foldLoop_split", "fold_append", "fold_empty", "fold_singleton",
+  "foldLoop_empty", "foldLoop_push", "fold_push",
   "dropPopLoop_length", "dropPopLoop_get", "drop_length", "drop_get", "drop_append", "dropTailLoop_length",
   "dropTailLoop_get", "take_length", "take_get", "take_append", "take_drop", "drop_end"]
 

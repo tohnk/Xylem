@@ -170,6 +170,55 @@ session checks and interpreter execution to checked Python operations. Of
 (48 in a right operand, 36 in a guarded body, 24 in a later condition, 72
 in the fallback). No discrepancies.
 
+### Verified inputs while editing (rounds 66–70)
+
+- **66 · Distinguish types.** A singleton `Left.Flag = A` supplied a proof
+  of `forall (x : Flag). x = A`. In a separate module with its own
+  `Right.Flag = A | B`, `B = A by exact Left.unique` incorrectly passed.
+  HOL now preserves the defining module in types, constructors, matches,
+  projections, annotations and contracts. [Lean](Xylem/Proofs/Core/HolExport.lean)
+  checks the name decoder and shows successful nominal matching requires both
+  module and member identity (ordinary identifier restrictions). This is not
+  a proof of the full instantiation or interface machinery.
+- **67 · Preserve legitimate exports.** A private lifted loop has a dotted
+  local name. Supplying it to the kernel's qualification rule used to hide
+  every theorem of its module. Check privacy first, then qualify only exported
+  values. [Client tests](Tests/ProofGate.lean) cover positive and negative
+  imports; [Hammer](Tests/HammerPlan.lean) replays qualified induction binders.
+- **68 · Separate named and automatic use.** [The normal verifier](Xylem/Core/Compile.lean)
+  retains all qualified identifiers from the real proof lexer, including
+  unsuccessful lookups. A lexical error retains the full context. Strict
+  checks and library safety analysis, including the unknown-callback path,
+  additionally keep all possible [automatic rules](Xylem/Core/HolSteps.lean).
+  No restrictions to direct executable imports. Hammer discovery still sees
+  every available fact; ordinary replay still has to check the result.
+- **69 · Compare both snapshots.** The [session](Xylem/Shell/CheckSession.lean)
+  compares changed upstream interfaces after the **same** selection on both
+  sides. Everything except theorem lists remains an exact, ordered input.
+  [Lean](Xylem/Proofs/Core/Compile.lean) checks first-match lookup for every
+  selected name, equality of `proveRange` for every goal in automatic mode,
+  and congruence of the actual verifier given complete aligned differences.
+  It doesn't prove lexer/parser correspondence, structural `BEq`, or the IO
+  driver's bookkeeping. [57 snapshots](Tests/CheckSession.py) matched clean
+  processes including diagnostics. [Full-context differential checks](Tests/CheckSession.lean)
+  matched all intermediate reports and interfaces across the eight examples:
+  130 module checks and 13,676 omitted upstream theorem entries, counted
+  per consumer, not distinct theorems.
+- **70 · Remeasure.** Median wall time in ms for three independent sessions
+  with [`scripts/bench_check.py`](scripts/bench_check.py), same projects and
+  machine at rounds 65 and 70. The last two columns add the same unused
+  public arithmetic lemma. The defining module is always rechecked.
+
+| Project | Cold | Unchanged | View | Private core | Proof file | Public fact before | Public fact after |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Expression VM | 796 | 10 | 57 | 59 | 11 | 733 | 12 |
+| Session engine | 2885 | 31 | 87 | 251 | 195 | 1108 | 195 |
+| Snake | 4161 | 27 | 82 | 196 | 139 | 394 | 139 |
+
+Changing a definition, contract or automatic summary can still be expensive.
+A practical next measurement is the cost of a **used** public definition
+edit versus actual per-obligation proof time, not persistent caching.
+
 ### Engineering decisions and backlog
 
 - Keep explicit closure capture ownership, even for lambdas immediately passed
@@ -303,7 +352,7 @@ keeps three kinds of evidence:
   until CLI work starts and only the published result advances the browser
   cursor. This is **test evidence**, not proof of the database or transport.
 
-### Review and next choices
+### Review and next choices at round 60
 
 A separate local experiment interleaved 120 turns across four session IDs
 (including both integer extremes). A Python model tracked the expected event
@@ -330,6 +379,7 @@ Adding the public fact to `Core.Session` rechecked `Std.StrSlice`, `Std.Sha256`
 and `Std.String` among others. They occur **after** `Core.Session` in the
 verification order, not because they use it. This is a reason to investigate
 proof visibility and dependencies, not to assume direct imports suffice.
+See [rounds 66–70](#verified-inputs-while-editing-rounds-6670) for the follow-up.
 
 - **Formal foundations:** extend the arithmetic bridge to the guards in
   `Attempt.step`. Prove the path matches the selected branch and that an

@@ -1030,32 +1030,41 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
 def grind (thy : HolTheory) (defs : List String) (lemmas : List Thm) (hyps : List HolTerm) (goal : HolTerm) :=
   solve thy lemmas 48 8 defs hyps goal
 
+/-- The names that must occur in a VC for this summary to be considered.
+    Shared by strict proof search and the module dependency projection; a
+    theorem with no trigger is only ever available by explicit name. -/
+def rangeTrigger? (th : Thm) : Option (List String) := do
+  guard th.hyps.isEmpty
+  if let some name := resultRoot? th.concl then return [name]
+  let (_, body) := conclusion 24 th.concl
+  let pat <- match body with
+    | .eq (.eq call (.ctorApp ..)) _ => some call
+    -- Length equations (possibly guarded or proved by induction) can
+    -- discharge bounds on a caller's next read or chained transformation.
+    | .eq len@(.app (.const "Array.length" _) (.app ..)) _ => some len
+    | .app (.const "Float.isFinite" _) (.app ..)
+    | .app (.const "Float32.isFinite" _) (.app ..)
+    | .and (.app (.const "Float.isFinite" _) (.matchCtor (.app ..) ..)) _
+    | .and (.app (.const "Float32.isFinite" _) (.matchCtor (.app ..) ..)) _
+    | .and (.le ..) _
+    | .and (.app (.app (.const "Float.le" _) _) _) _
+    | .and (.app (.app (.const "Float32.le" _) _) _) _ => some (trigger body)
+    | _ => none
+  let refs := termConstRefsChecked [] 128 pat
+  guard (!refs.isEmpty)
+  return refs
+
+def rangeRule? (names : List String) (item : String × Thm) : Option Thm := do
+  let refs ← rangeTrigger? item.2
+  guard (refs.all names.contains)
+  return item.2
+
 /-- The final strict pass may use already checked range and result laws,
     not arbitrary unfolding. Restrict instantiation to applications in the
     obligation. Never assume a safety VC currently being checked. -/
 def proveRange (thy : HolTheory) (proved : List (String × Thm)) (goal : HolTerm) : Except String Thm := do
   let names := termConstRefsChecked [] 128 goal
-  let rules := proved.filterMap fun (_, th) => do
-    let (_, body) := conclusion 24 th.concl
-    if let some name := resultRoot? th.concl then
-      guard (names.contains name && th.hyps.isEmpty)
-      return th
-    let pat <- match body with
-      | .eq (.eq call (.ctorApp ..)) _ => some call
-      -- Length equations (possibly guarded or proved by induction) can
-      -- discharge bounds on a caller's next read or chained transformation.
-      | .eq len@(.app (.const "Array.length" _) (.app ..)) _ => some len
-      | .app (.const "Float.isFinite" _) (.app ..)
-      | .app (.const "Float32.isFinite" _) (.app ..)
-      | .and (.app (.const "Float.isFinite" _) (.matchCtor (.app ..) ..)) _
-      | .and (.app (.const "Float32.isFinite" _) (.matchCtor (.app ..) ..)) _
-      | .and (.le ..) _
-      | .and (.app (.app (.const "Float.le" _) _) _) _
-      | .and (.app (.app (.const "Float32.le" _) _) _) _ => some (trigger body)
-      | _ => none
-    let refs := termConstRefsChecked [] 128 pat
-    guard (!refs.isEmpty && refs.all names.contains && th.hyps.isEmpty)
-    return th
+  let rules := proved.filterMap (rangeRule? names)
   -- A projected field in a short-circuit float guard may require reducing
   -- a record match *before* arithmetic can refute the unreachable branch.
   -- This should not depend on an unrelated range law being in scope.

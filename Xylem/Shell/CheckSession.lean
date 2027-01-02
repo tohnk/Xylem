@@ -54,9 +54,18 @@ structure CheckSession where
 
 def CheckSession.empty : CheckSession := ⟨[], none, []⟩
 
+/-- The old and new prefixes have the same length; only retain pairs of
+    changed interfaces. A fresh check also selects by `theoremUse`. Compare
+    *both* projections to catch additions as well as deletions and changes. -/
+private def sameInputs (policy : ModulePolicy) (tm : TModule)
+    (changed : List (VerifiedInterface × VerifiedInterface)) : Bool :=
+  if changed.isEmpty then true else
+  let use := policy.theoremUse tm
+  changed.all fun (before, after) => use.select before == use.select after
+
 /-- On any source/path/order edit, rerun all frontend checks, including ownership and
-    totality. A module verification sees *all* previous interfaces, not just imports.
-    Keep the old suffix available only while that entire prefix remains identical. -/
+    totality. Keep walking the old graph at the same positions. Even when an earlier
+    module changed, a later module can have identical verification inputs. -/
 def CheckSession.check (prev : CheckSession) (sources : List (String × String))
     (proofs : List (String × String × String)) (strict : Bool) (files : List String)
     (timings := false) : IO (CheckSession × Except String CoreProgram) := do
@@ -76,10 +85,11 @@ def CheckSession.check (prev : CheckSession) (sources : List (String × String))
     let ps ← timePure timings "proof-index" indexProofs proofs
     let mut old := prev.checked
     let mut ifaces := []
+    let mut changed := []
     for tm in tms do
       let policy := modulePolicy ps strict files judged tm
       if let prior :: rest := old then
-        if prior.policy == policy && prior.tm == tm then
+        if prior.policy == policy && prior.tm == tm && sameInputs policy tm changed then
           if timings then IO.eprintln s!"check: reuse verify {tm.name}"
           next := prior :: next
           ifaces := ifaces ++ [prior.iface]
@@ -89,9 +99,9 @@ def CheckSession.check (prev : CheckSession) (sources : List (String × String))
       | .error e =>
         return (⟨sources, some tms, next.reverse⟩, .error e.render)
       | .ok (_, iface) =>
-        old := match old with
-          | prior :: rest => if prior.iface == iface then rest else []
-          | [] => []
+        if let prior :: rest := old then
+          if prior.iface != iface then changed := (prior.iface, iface) :: changed
+          old := rest
         next := { tm, policy, iface } :: next
         ifaces := ifaces ++ [iface]
   -- Deliberately repeat the whole-program checks (including the `recur` tail edge).

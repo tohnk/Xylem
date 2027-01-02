@@ -293,18 +293,44 @@ def TrapStatus.forExports (st : TrapStatus) (names : List String) : TrapStatus :
     survivesAny := st.survivesAny.filter names.contains
     unproven := st.unproven.filter (fun (n, _) => names.contains n) }
 
+/-- The two ways an earlier theorem can affect an ordinary check. Search
+    for new proofs (`hammer`) still gets the full unfiltered context. -/
+structure TheoremUse where
+  explicit : Option (List String)
+  automatic : Bool
+
+def ModulePolicy.judgesTraps (p : ModulePolicy) (tm : TModule) : Bool :=
+  p.strict && tm.layer == .core && (!p.library || p.judgeLibrary)
+
+def ModulePolicy.theoremUse (p : ModulePolicy) (tm : TModule) : TheoremUse :=
+  ⟨proofReferences p.proof.2, p.judgesTraps tm⟩
+
+def TheoremUse.keep (use : TheoremUse) (item : String × Thm) : Bool :=
+  use.explicit.all (·.contains item.1) || (use.automatic && (HolSteps.rangeTrigger? item.2).isSome)
+
+/-- Keep the order and *every* other input, notably definitions, opaque
+    signatures, contracts, container identities and both trap verdicts. -/
+def TheoremUse.select (use : TheoremUse) (i : VerifiedInterface) : VerifiedInterface :=
+  { i with theorems := i.theorems.filter use.keep }
+
 /-- Strict project modules must prove every trap check. Only judge a library's functions
     when reachable, keeping callback and ordinary trap checks distinct. -/
-def verifyWithPolicy (policy : ModulePolicy) (ifaces : List VerifiedInterface) (tm : TModule) :
+def verifySelected (policy : ModulePolicy) (ifaces : List VerifiedInterface) (tm : TModule) :
     Except VerifyError (VerifiedModuleReport × VerifiedInterface) := do
   let (pf?, psrc?) := policy.proof
   let mustProve := policy.strict && !policy.library
   let (rep, iface) <- verifyModuleWithInterface tm pf? psrc? mustProve ifaces mustProve mustProve
   let trapStatus? :=
-    if policy.strict && tm.layer == .core && (!policy.library || policy.judgeLibrary) then
+    if policy.judgesTraps tm then
       some ((analyzeTrapSafety tm pf? psrc? ifaces (verified := !policy.library)).forExports iface.exportedFns)
     else none
   return (rep, { iface with trapStatus? := trapStatus? })
+
+/-- Session checks and cold checks have exactly the same inputs. This is
+    deliberately not a restriction to imports of the executable module. -/
+def verifyWithPolicy (policy : ModulePolicy) (ifaces : List VerifiedInterface) (tm : TModule) :
+    Except VerifyError (VerifiedModuleReport × VerifiedInterface) :=
+  verifySelected policy (ifaces.map (policy.theoremUse tm).select) tm
 
 def verifyProjectModule (proofs : List (String × String × String)) (noTrapsInCore : Bool)
     (explicitFiles judged : List String) (ifaces : List VerifiedInterface) (tm : TModule) :

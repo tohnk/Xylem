@@ -14,6 +14,70 @@ binder shadowing, `HolTerm.inByte` well-typedness, and semantic soundness of
 Zero `sorry`, zero `admit`, zero custom axioms.
 -/
 
+/-! ### Nominal identity across verified interfaces -/
+
+private theorem decode_prefix (cs member acc : List Char) (h : '$' ∉ cs) :
+    holNameChars ((cs.foldr (fun c tail =>
+        if c == '_' then '_' :: '_' :: tail
+        else if c == '.' then '_' :: 'd' :: tail
+        else c :: tail) []) ++ '$' :: member) acc = acc.reverse ++ cs ++ '.' :: member := by
+  induction cs generalizing acc with
+  | nil => simp [holNameChars]
+  | cons c cs ih =>
+    simp only [List.mem_cons, not_or] at h
+    rw [List.foldr_cons]
+    simp only [beq_iff_eq] at ih
+    by_cases hu : c = '_'
+    · subst c; simp [holNameChars, ih _ h.2]
+    by_cases hd : c = '.'
+    · subst c; simp [holNameChars, ih _ h.2]
+    have h₁ : c ≠ '$' := Ne.symm h.1
+    simp [hu, hd, holNameChars, ih _ h.2]
+
+/-- The production HOL representation of a user type has its defining module,
+    even for nested module paths and names containing underscores. -/
+theorem holQualifiedName_qualify (m n : String) (h : '$' ∉ m.toList) :
+    holQualifiedName (qualifyName m false n) = m ++ "." ++ n := by
+  change holQualifiedName (escapeModName m ++ "$" ++ n) = _
+  apply String.toList_injective
+  simp only [holQualifiedName, String.toList_ofList, String.toList_append, List.append_assoc, escapeModName]
+  exact decode_prefix m.toList n.toList [] h
+
+private theorem split_member (xs ys as bs : List Char) (hx : '.' ∉ xs) (hy : '.' ∉ ys)
+    (eq : xs ++ '.' :: as = ys ++ '.' :: bs) : xs = ys ∧ as = bs := by
+  induction xs generalizing ys with
+  | nil => cases ys <;> simp_all
+  | cons x xs ih =>
+    cases ys with
+    | nil => injection eq with heq _; exact absurd (heq.symm ▸ List.Mem.head _) hx
+    | cons y ys =>
+      simp only [List.cons_append, List.cons.injEq] at eq
+      simp only [List.mem_cons, not_or] at hx hy
+      obtain ⟨rfl, rfl⟩ := ih ys hx.2 hy.2 eq.2
+      simp [eq.1]
+
+/-- A successful kernel match between nominal heads requires *both*
+    names to agree. Member identifiers are dot-free; modules need not be. -/
+theorem matchHolTy_nominal {m n m' n' : String} {fuel : Nat} {env env' : List (String × HolTy)}
+    {xs ys : List HolTy} (hm : '$' ∉ m.toList) (hm' : '$' ∉ m'.toList)
+    (hn : '.' ∉ n.toList) (hn' : '.' ∉ n'.toList)
+    (ok : matchHolTy fuel env (.adt (holQualifiedName (qualifyName m false n)) xs)
+      (.adt (holQualifiedName (qualifyName m' false n')) ys) = some env') : m = m' ∧ n = n' := by
+  rw [holQualifiedName_qualify _ _ hm, holQualifiedName_qualify _ _ hm'] at ok
+  cases fuel with
+  | zero => contradiction
+  | succ =>
+    rw [matchHolTy] at ok
+    split at ok
+    next h =>
+      have hRev := congrArg (fun s : String => s.toList.reverse) (eq_of_beq h)
+      simp only [String.toList_append, List.reverse_append, List.append_assoc] at hRev
+      have hN : '.' ∉ n.toList.reverse := by simpa using hn
+      have hN' : '.' ∉ n'.toList.reverse := by simpa using hn'
+      obtain ⟨hnn, hmm⟩ := split_member _ _ m.toList.reverse m'.toList.reverse hN hN' hRev
+      exact ⟨String.toList_injective (List.reverse_inj.mp hmm), String.toList_injective (List.reverse_inj.mp hnn)⟩
+    next => contradiction
+
 /-! ### 1. Fail-Closed Fuel Exhaustion Guarantees -/
 
 theorem inferTyToHol_fuel_zero_err (s : Subst) (t : InferTy) :

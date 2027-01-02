@@ -107,6 +107,67 @@ theorem forExports_preserves_verdict (st : TrapStatus) (ns : List String) (n : S
     (∀ b, (n, b) ∈ (st.forExports ns).unproven ↔ (n, b) ∈ st.unproven) := by
   simp [TrapStatus.forExports, h]
 
+/-! ### Ordered upstream dependencies -/
+
+private theorem selected_facts (use : TheoremUse) (env : List VerifiedInterface) :
+    (env.map use.select).flatMap VerifiedInterface.theorems =
+      (env.flatMap VerifiedInterface.theorems).filter use.keep := by
+  rw [List.flatMap_map, List.filter_flatMap]
+  rfl
+
+/-- For every potential named reference the proof lexer reports, first-match
+    lookup is unchanged, including shadowing by locals and unsuccessful lookup. -/
+theorem select_preserves_lookup (use : TheoremUse) (env : List VerifiedInterface)
+    (prior : List (String × Thm)) (n : String) (h : use.explicit.all (·.contains n)) :
+    (prior ++ (env.map use.select).flatMap VerifiedInterface.theorems).find? (·.1 == n) =
+    (prior ++ env.flatMap VerifiedInterface.theorems).find? (·.1 == n) := by
+  rw [List.find?_append, List.find?_append, selected_facts, List.find?_filter]
+  have eq : (fun a : String × Thm => decide (use.keep a = true ∧ (a.1 == n) = true)) =
+      (fun a => a.1 == n) := by
+    funext a
+    simp at h
+    by_cases ha : a.1 = n <;> simp [TheoremUse.keep, ha, h]
+  rw [eq]
+
+/-- For *any* generated obligation, not just previously successful searches,
+    the automatic prover receives exactly the same ordered list of rules. -/
+theorem select_preserves_proveRange (use : TheoremUse) (h : use.automatic)
+    (env : List VerifiedInterface) (prior : List (String × Thm)) (thy : HolTheory) (goal : HolTerm) :
+    HolSteps.proveRange thy (prior ++ (env.map use.select).flatMap VerifiedInterface.theorems) goal =
+    HolSteps.proveRange thy (prior ++ env.flatMap VerifiedInterface.theorems) goal := by
+  have eq (ns : List String) :
+      (fun x => if use.keep x then HolSteps.rangeRule? ns x else none) = HolSteps.rangeRule? ns := by
+    funext x
+    cases hr : HolSteps.rangeTrigger? x.2 with
+    | none => simp [HolSteps.rangeRule?, hr, bind]
+    | some => simp [TheoremUse.keep, h, hr]
+  simp only [HolSteps.proveRange, selected_facts, List.filterMap_append, List.filterMap_filter, eq]
+
+/-- Sufficient condition for reusing a successful node in an aligned prefix.
+    Equality is structural, not equality of theorem names, hashes or printed
+    formulas. This does not assume either run succeeds. -/
+theorem verifyWithPolicy_same_inputs (p : ModulePolicy) (tm : TModule)
+    (before after : List VerifiedInterface) (changes : List (VerifiedInterface × VerifiedInterface))
+    (len : before.length = after.length)
+    (cover : ∀ x ∈ before.zip after, x.1 = x.2 ∨ x ∈ changes)
+    (same : ∀ x ∈ changes, (p.theoremUse tm).select x.1 = (p.theoremUse tm).select x.2) :
+    verifyWithPolicy p before tm = verifyWithPolicy p after tm := by
+  let use := p.theoremUse tm
+  have eq : before.map use.select = after.map use.select := by
+    induction before generalizing after with
+    | nil => cases after <;> first | rfl | contradiction
+    | cons a as ih =>
+      cases after with
+      | nil => contradiction
+      | cons b bs =>
+        rw [List.zip_cons_cons] at cover
+        have head : use.select a = use.select b := by
+          rcases cover (a,b) (by simp) with h | h
+          · exact congrArg use.select h
+          · exact same _ h
+        rw [List.map_cons, List.map_cons, head, ih bs (Nat.succ.inj len) (fun x hx => cover x (.tail _ hx))]
+  exact congrArg (fun xs => verifySelected p xs tm) eq
+
 /-! ### 3. Multi-Module Project Verification DAG Completeness & Fail-Closedness -/
 
 theorem verifyProjectModules_fail_closed_typecheck (sources : List (String × String))
@@ -177,7 +238,7 @@ theorem verifyProjectModules_verifies_every_module (sources : List (String × St
         verifyWithPolicy policy ifaces tm = .ok (rep, iface) ->
         rep.moduleName = tm.name := by
       intro policy ifaces tm rep iface hV
-      unfold verifyWithPolicy at hV
+      unfold verifyWithPolicy verifySelected at hV
       simp only [bind, Except.bind, pure, Except.pure] at hV
       split at hV
       · cases hV

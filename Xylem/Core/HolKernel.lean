@@ -63,6 +63,10 @@ end
 
 instance : BEq HolTy := ⟨HolTy.beq⟩
 
+/-- Constructor labels are local to an ADT. Use this only for the label
+    and for resolving short source names, never for comparing types. -/
+def holTypeLabel (name : String) : String := (name.splitOn ".").getLast?.getD name
+
 def HolTy.render : HolTy -> String :=
   let rec go (fuel : Nat) (t : HolTy) : String :=
     match fuel with
@@ -295,7 +299,7 @@ def HolTerm.renderWithFields (fields : List (String × List String)) : HolTerm -
         let projection : Option String := do
           let [(ctor, ps, .var v _)] := arms | none
           let [(_, names)] := fields.filter (fun (n, _) => n == name) | none
-          guard (ctor == name && names.length == ps.length)
+          guard (ctor == holTypeLabel name && names.length == ps.length)
           let i <- ps.findIdx? (fun (n, _) => n == v)
           names[i]?
         let armStrs := arms.map fun (cn, ps, b) =>
@@ -427,6 +431,8 @@ structure HolFnDef where
 structure HolTheory where
   adts : List HolAdtDef
   defs : List HolFnDef
+  /-- Names only, to resolve short type annotations without revealing any constructors. -/
+  opaqueTypes : List String := []
   deriving Repr
 
 def HolTheory.empty : HolTheory := { adts := [], defs := [] }

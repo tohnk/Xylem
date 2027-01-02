@@ -193,6 +193,21 @@ def stripCanonPrefix (canon : String) : String :=
   | [_, rest] => rest
   | _ => canon
 
+/-- Decode a module prefix up to the first separator, leaving the member
+    untouched. An unqualified builtin stays unqualified. -/
+def holNameChars : List Char → List Char → List Char
+  | [], acc => acc.reverse
+  | '$' :: rest, acc => acc.reverse ++ '.' :: rest
+  | '_' :: '_' :: rest, acc => holNameChars rest ('_' :: acc)
+  | '_' :: 'd' :: rest, acc => holNameChars rest ('.' :: acc)
+  | c :: rest, acc => holNameChars rest (c :: acc)
+
+/-- Preserve the defining module all the way into HOL types, including
+    opaque names and type arguments. `Left.Flag` is not `Right.Flag` even if
+    each module separately has a unique short name and identical labels. -/
+def holQualifiedName (canon : String) : String :=
+  String.ofList (holNameChars canon.toList [])
+
 /-- Canonical Xylem surface name for every pure `BuiltinOp` (`SEAM-S1-3`: avoids leaking
     Lean `repr` strings and unifies direct calls with first-class builtin references). -/
 def BuiltinOp.holName : BuiltinOp -> String
@@ -506,7 +521,7 @@ def inferTyToHol (fuel : Nat) (s : Subst) (t : InferTy) : Except String HolTy :=
       .ok (.tuple hes)
     | .con name _ args => do
       let hargs <- args.mapM (inferTyToHol fuel' s)
-      .ok (.adt (stripCanonPrefix name) hargs)
+      .ok (.adt (holQualifiedName name) hargs)
     | .fn ps ret _ => do
       let r <- inferTyToHol fuel' s ret
       let hps <- ps.mapM (inferTyToHol fuel' s)
@@ -520,13 +535,13 @@ private def adtInfoToHol (adt : AdtInfo) : Except String HolAdtDef := do
   let ctors <- adt.ctors.mapM fun ci => do
     let fts <- ci.fieldTys.mapM (inferTyToHol 64 [])
     .ok ({ name := ci.name, fieldTys := fts } : HolCtorDef)
-  .ok { name := adt.displayName, typeParams := tvNames, ctors := ctors }
+  .ok { name := holQualifiedName adt.name, typeParams := tvNames, ctors := ctors }
 
 private def recordInfoToHol (r : RecordInfo) : Except String HolAdtDef := do
   let tvNames := r.typeParams.map (fun id => s!"a{id}")
   let fts <- r.fields.mapM (fun (_, fty) => inferTyToHol 64 [] fty)
   let ctor : HolCtorDef := { name := r.displayName, fieldTys := fts }
-  .ok { name := r.displayName, typeParams := tvNames, ctors := [ctor], recordFields := r.fields.map Prod.fst }
+  .ok { name := holQualifiedName r.name, typeParams := tvNames, ctors := [ctor], recordFields := r.fields.map Prod.fst }
 
 def dropShadowed (names : List String) (env : List (String × HolTerm)) : List (String × HolTerm) :=
   env.filter (fun (k, _) => !names.contains k)
@@ -570,30 +585,16 @@ def entryParamTypeHypsFor (ps : List (String × HolTy)) : List HolTerm :=
       unlike module-qualified imports).
     - Imported functions preserve their injective module qualification (`$ → .`, e.g. `ModA.foo`),
       so imported functions NEVER collide with same-named local or sibling-module functions (`C3-S1-2`)! -/
-private def unescapeModName (s : String) : String :=
-  let rec go : List Char -> List Char -> List Char
-    | [], acc => acc.reverse
-    | '_' :: '_' :: rest, acc => go rest ('_' :: acc)
-    | '_' :: 'd' :: rest, acc => go rest ('.' :: acc)
-    | c :: rest, acc => go rest (c :: acc)
-  String.ofList (go s.toList [])
-
 private def findFnDisplay (tm : TModule) (canonName : String) : String :=
   match tm.functions.find? (fun f => f.name == canonName) with
   | some f => f.displayName
-  | none =>
-    match canonName.splitOn "$" with
-    | [modPart, fnPart] => s!"{unescapeModName modPart}.{fnPart}"
-    | _ => canonName
+  | none => holQualifiedName canonName
 
-private def findAdtByDisplay (tm : TModule) (disp : String) : Option AdtInfo :=
-  tm.adts.find? (fun a => !a.isOpaqueExternal && a.displayName == disp)
+private def findAdtByHolName (tm : TModule) (name : String) : Option AdtInfo :=
+  tm.adts.find? (fun a => !a.isOpaqueExternal && holQualifiedName a.name == name)
 
-private def findRecordByCanonOrDisplay (tm : TModule) (name : String) : Option RecordInfo :=
-  let disp := stripCanonPrefix name
-  match tm.records.find? (fun r => !r.isOpaqueExternal && r.name == name) with
-  | some r => some r
-  | none => tm.records.find? (fun r => !r.isOpaqueExternal && r.displayName == disp)
+private def findVisibleRecord (tm : TModule) (name : String) : Option RecordInfo :=
+  tm.records.find? (fun r => !r.isOpaqueExternal && r.name == name)
 
 private def collectConNamesInTy (fuel : Nat) (s : Subst) (t : InferTy) (acc : List String) : List String :=
   match fuel with
@@ -718,13 +719,13 @@ private def extractTupleSubPats (s : Subst) (subPats : List TPat) :
 /-- `$Vec3`, the target of `v.x`, as a record of its components. -/
 private def vectorRecordInfo? (recName : String) : Option RecordInfo :=
   (vecDim? recName).map fun dim =>
-    { name := recName, displayName := s!"Vec{dim}", isLinear := false, lifetimeParams := [], typeParams := []
+    { name := s!"Vec{dim}", displayName := s!"Vec{dim}", isLinear := false, lifetimeParams := [], typeParams := []
     , fields := (vecComponentNames dim).map (·, .float32), hasEq := true, hasOrd := false }
 
 private def instantiateRecordFieldsHol (tm : TModule) (recName : String) (recArgs : List InferTy) :
     Except String (RecordInfo × List (String × HolTy)) := do
   let rinfo <-
-    match (vectorRecordInfo? recName).orElse fun _ => findRecordByCanonOrDisplay tm recName with
+    match (vectorRecordInfo? recName).orElse fun _ => findVisibleRecord tm recName with
     | some r => .ok r
     | none => .error s!"HOL export: unknown record `{stripCanonPrefix recName}`"
   if recArgs.length != rinfo.typeParams.length then
@@ -761,15 +762,15 @@ private def applyRecordUpdateStepsHol (tm : TModule) (acc : HolTerm) (accTy : Ho
       let ctorArgs :=
         ((List.range binders.length).zip binders).map fun (idx, (bn, fty)) =>
           if idx == step.fieldIdx then updatedField else .var bn fty
-      .ok (.matchCtor acc rinfo.displayName
-        [(rinfo.displayName, binders, .ctorApp rinfo.displayName rinfo.displayName ctorArgs accTy)]
+      .ok (.matchCtor acc (holQualifiedName rinfo.name)
+        [(rinfo.displayName, binders, .ctorApp (holQualifiedName rinfo.name) rinfo.displayName ctorArgs accTy)]
         accTy)
 
 private def extractRecordSubPats (tm : TModule) (tname : String) (recArgs : List InferTy)
     (fieldPats : List (String × Nat × TPat)) :
     Except String (RecordInfo × List (TPat × HolTy)) := do
   let rinfo <-
-    match findRecordByCanonOrDisplay tm tname with
+    match findVisibleRecord tm tname with
     | some r => .ok r
     | none => .error s!"HOL export: unknown record `{stripCanonPrefix tname}` in pattern"
   if recArgs.length != rinfo.typeParams.length then
@@ -826,7 +827,7 @@ private def bindIrrefSubPatsHol (fuel : Nat) (tm : TModule) (entries : List (TPa
             bindIrrefSubPatsHol fuel' tm subEntries resTy curEnv (pn :: curUsed)
           let nextWrap : HolTerm -> HolTerm := fun inner =>
             let bodyTy := match holTermTy? 1024 inner with | some t => t | none => resTy
-            wrapAcc (.matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, innerPs, innerWrap inner)] bodyTy)
+            wrapAcc (.matchCtor (.var pn hty) (holQualifiedName rinfo.name) [(rinfo.displayName, innerPs, innerWrap inner)] bodyTy)
           .ok (ps ++ [(pn, hty)], nextWrap, nextEnv, nextUsed)
         | _ => .error "HOL export: nested sub-patterns are not supported in verified HOL export")
       ([], id, env, used)
@@ -868,7 +869,7 @@ private def bindIrrefSubPatsVC (fuel : Nat) (tm : TModule) (entries : List (TPat
           let pn := freshBinder "_r" curUsed
           let (innerPs, innerExtra, innerHyps, nextEnv, nextUsed) <-
             bindIrrefSubPatsVC fuel' tm subEntries curEnv (pn :: curUsed)
-          let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp rinfo.displayName rinfo.displayName (innerPs.map (fun (n, t) => .var n t)) hty)
+          let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp (holQualifiedName rinfo.name) rinfo.displayName (innerPs.map (fun (n, t) => .var n t)) hty)
           .ok (ps ++ [(pn, hty)], extraAcc ++ innerPs ++ innerExtra,
             hypsAcc ++ paramTypeHypsFor innerPs ++ [eqHyp] ++ innerHyps, nextEnv, nextUsed)
         | _ => .error "HOL export: nested sub-patterns are not supported in verified HOL export")
@@ -1502,18 +1503,19 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
       else do
         let hty <- inferTyToHol 64 tm.subst ty
         .ok (if op.createsContainer then unknownFunction opSp hty else .const op.holName hty)
+    -- A module `M.T` may also declare a function named `compare` or `debug`.
     | .derivedCompareRef tname _ ty _ => do
       let hty <- inferTyToHol 64 tm.subst ty
-      .ok (.const s!"{stripCanonPrefix tname}.compare" hty)
+      .ok (.const s!"$derived.{holQualifiedName tname}.compare" hty)
     | .derivedDebugRef tname _ ty _ => do
       let hty <- inferTyToHol 64 tm.subst ty
-      .ok (.const s!"{stripCanonPrefix tname}.debug" hty)
+      .ok (.const s!"$derived.{holQualifiedName tname}.debug" hty)
     | .borrow target _ _ => texprToHol fuel' tm env used target
     | .copyExpr target _ _ _ => texprToHol fuel' tm env used target
     | .ctorVal cname tname _ args ty _ => do
       let hargs <- args.mapM (texprToHol fuel' tm env used)
       let hty <- inferTyToHol 64 tm.subst ty
-      .ok (.ctorApp (stripCanonPrefix tname) cname hargs hty)
+      .ok (.ctorApp (holQualifiedName tname) cname hargs hty)
     | .tupleLit elems ty _ => do
       let helems <- elems.mapM (texprToHol fuel' tm env used)
       let hty <- inferTyToHol 64 tm.subst ty
@@ -1526,7 +1528,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
       let dn := stripCanonPrefix tname
       let hfs <- fields.mapM (fun (_, fe) => texprToHol fuel' tm env used fe)
       let hty <- inferTyToHol 64 tm.subst ty
-      .ok (.ctorApp dn dn hfs hty)
+      .ok (.ctorApp (holQualifiedName tname) dn hfs hty)
     | .fieldAccess target _ recName recArgs fieldName fieldIdx ty _ => do
       let tH <- texprToHol fuel' tm env used target
       let fty <- inferTyToHol 64 tm.subst ty
@@ -1538,7 +1540,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
         if selTy != fty then
           .error s!"HOL export: field `{rinfo.displayName}.{fieldName}` type mismatch in projection"
         else
-          .ok (.matchCtor tH rinfo.displayName [(rinfo.displayName, binders, .var selName selTy)] selTy)
+          .ok (.matchCtor tH (holQualifiedName rinfo.name) [(rinfo.displayName, binders, .var selName selTy)] selTy)
     | .recordUpdate base _ _ updates ty _ => do
       let bH <- texprToHol fuel' tm env used base
       let rty <- inferTyToHol 64 tm.subst ty
@@ -1591,7 +1593,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
               let (hps, innerWrap, nextEnv, nextUsed) <- bindIrrefSubPatsHol 32 tm entries bodyTy curEnv (pn :: curUsed)
               let w : HolTerm -> HolTerm := fun inner =>
                 let innerTy := match holTermTy? 1024 inner with | some t => t | none => bodyTy
-                .lam pn hty (.matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, hps, innerWrap inner)] innerTy)
+                .lam pn hty (.matchCtor (.var pn hty) (holQualifiedName rinfo.name) [(rinfo.displayName, hps, innerWrap inner)] innerTy)
               .ok (w :: ws, nextEnv, nextUsed)
             | _ => .error "HOL export: unsupported nested/literal lambda parameter pattern")
           ([], env, used)
@@ -1717,7 +1719,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
               let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
               let (hps, innerWrap, nextEnv, nextUsed) <- bindIrrefSubPatsHol 32 tm entries bodyTy curEnv curUsed
               let w : HolTerm -> HolTerm := fun inner =>
-                .matchCtor rH rinfo.displayName [(rinfo.displayName, hps, innerWrap inner)] bodyTy
+                .matchCtor rH (holQualifiedName rinfo.name) [(rinfo.displayName, hps, innerWrap inner)] bodyTy
               .ok (w :: ws, nextEnv, nextUsed)
             | _ => .error "HOL export: unsupported destructuring pattern in `let` binding")
           ([], env, used)
@@ -1746,7 +1748,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
             let (hps, innerWrap, armEnv, armUsed) <- bindIrrefSubPatsHol 32 tm entries hResTy env used
             let bH <- translateArmBody armEnv armUsed singleArm
-            return .matchCtor sH rinfo.displayName [(rinfo.displayName, hps, innerWrap bH)] hResTy
+            return .matchCtor sH (holQualifiedName rinfo.name) [(rinfo.displayName, hps, innerWrap bH)] hResTy
           | _ => pure ()
         | _ => pure ()
         -- Case 2: ADT constructor match (with optional trailing wildcard/variable catch-all expanded over remaining ctors!)
@@ -1773,7 +1775,7 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             arms.any (fun a => match a.pat with | .ctor _ _ _ _ _ _ => true | _ => false)
           if isCtorOrCatchAll then
             let adtInfo <-
-              match findAdtByDisplay tm adtName with
+              match findAdtByHolName tm adtName with
               | some info => .ok info
               | none => .error s!"HOL export: unknown ADT `{adtName}` in `case` expression"
             if adtArgs.length != adtInfo.typeParams.length then
@@ -1875,7 +1877,7 @@ def entryFields? (adts : List HolAdtDef) (ty : HolTy) : Option (String × List H
   let r ← adts.find? (·.name == name)
   let [ctor] := r.ctors | none
   guard (!r.recordFields.isEmpty && r.recordFields.length == ctor.fieldTys.length &&
-    ctor.name == name && r.typeParams.length == args.length)
+    ctor.name == holTypeLabel name && r.typeParams.length == args.length)
   let fields ← (ctor.fieldTys.mapM (substHolTyChecked 64 (r.typeParams.zip args))).toOption
   return (name, fields)
 
@@ -1894,7 +1896,7 @@ def entryProjection? (adts : List HolAdtDef) (roots : List (String × HolTy)) :
     guard (names.length == fields.length && !hasDupStrings names)
     let i ← names.idxOf? selected
     let ft ← fields[i]?
-    return (.matchCtor t name [(name, names.zip fields, .var selected ft)] ft, ft)
+    return (.matchCtor t name [(holTypeLabel name, names.zip fields, .var selected ft)] ft, ft)
   | _ => none
 
 /-- Only scalar runtime facts. Don't assert an upper bound on the length of
@@ -2311,7 +2313,7 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
               let used := curAll.map Prod.fst
               let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
               let pTy <- inferTyToHol 64 tm.subst b.patTy
-              let eqHyp := HolTerm.eq rH (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) pTy)
+              let eqHyp := HolTerm.eq rH (.ctorApp (holQualifiedName rinfo.name) rinfo.displayName (hps.map (fun (n, t) => .var n t)) pTy)
               let allNew := hps ++ nestedExtra
               .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ allNew, curExtra ++ allNew,
                 curHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps)
@@ -2345,7 +2347,7 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
           | .record tname rargs fieldPats _ _ _ => do
             let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
             let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC 32 tm entries env usedNames
-            let eqHyp := HolTerm.eq sH (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) hScrutTy)
+            let eqHyp := HolTerm.eq sH (.ctorApp (holQualifiedName rinfo.name) rinfo.displayName (hps.map (fun (n, t) => .var n t)) hScrutTy)
             let allNew := hps ++ nestedExtra
             let aVCs <- walkArm armEnv (allBinders ++ allNew) (extraBinders ++ allNew)
               (pathHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps) singleArm
@@ -2386,7 +2388,7 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
             arms.any (fun a => match a.pat with | .ctor _ _ _ _ _ _ => true | _ => false)
           if isCtorOrCatchAll then
             let adtInfo <-
-              match findAdtByDisplay tm adtName with
+              match findAdtByHolName tm adtName with
               | some info => .ok info
               | none => .error s!"HOL VC generation: unknown ADT `{adtName}` in `case`"
             if adtArgs.length != adtInfo.typeParams.length then
@@ -2554,7 +2556,7 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
           let pn := freshBinder s!"_p{idx}" curUsed
           let (hps, innerWrap, nextEnv, nextUsed) <- bindIrrefSubPatsHol 32 tm entries hRet curEnv (pn :: curUsed)
           let w : HolTerm -> HolTerm := fun inner =>
-            .matchCtor (.var pn hty) rinfo.displayName [(rinfo.displayName, hps, innerWrap inner)] hRet
+            .matchCtor (.var pn hty) (holQualifiedName rinfo.name) [(rinfo.displayName, hps, innerWrap inner)] hRet
           .ok (paramsAcc ++ [(pn, hty)], w :: ws, nextEnv, nextUsed)
         | _ => .error s!"HOL export: unsupported parameter pattern in function `{f.displayName}`")
       ([], [], [], initUsed)
@@ -2684,7 +2686,7 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
                   let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
                   let pn := freshBinder s!"_p{idx}" curUsed
                   let (hps, nestedExtra, nestedHyps, nextEnv, nextUsed) <- bindIrrefSubPatsVC 32 tm entries curEnv (pn :: curUsed)
-                  let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp rinfo.displayName rinfo.displayName (hps.map (fun (n, t) => .var n t)) hty)
+                  let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp (holQualifiedName rinfo.name) rinfo.displayName (hps.map (fun (n, t) => .var n t)) hty)
                   .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps ++ nestedExtra, nextEnv,
                     hypsAcc ++ entryParamTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp] ++ nestedHyps, nextUsed)
                 | _ => .error s!"HOL VC generation: unsupported parameter pattern in `{f.displayName}`")
@@ -2728,7 +2730,8 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
     let defs := holDefs.map fun d => (independentCounter? tm ctx preconds d).getD d
     .ok { moduleName := tm.name
         , layer := tm.layer
-        , theory := { adts := holAdts ++ vectorAdts, defs := defs ++ numericDefs }
+        , theory := { adts := holAdts ++ vectorAdts, defs := defs ++ numericDefs
+                      opaqueTypes := extraOpaqueNames.map holQualifiedName }
         , obligations := obligations }
 
 /-- Export a typechecked `TModule` to `HolModuleExport` under `HolExportOpts` (Stage 8 modular

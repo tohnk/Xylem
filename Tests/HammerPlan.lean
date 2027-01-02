@@ -106,7 +106,7 @@ theorem fixed : forall (x : Side). 1 <= value x proof fix x : Side by hammer qed
     "missed a nested placeholder or mistook a comment for a case boundary"
   let result <- solve script ts
   check (result.contains "{- λ -}" && result.contains "-- preserve λ" && result.contains "induction y" &&
-    result.contains "(Tree a)" && result.contains "have fact" && result.contains "case Leaf (n_1 : Int)") result
+    result.contains "(Plan.Tree a)" && result.contains "have fact" && result.contains "case Leaf (n_1 : Int)") result
   let reports <- IO.ofExcept (verifyProjectModules [("Plan.xy", src)] [("Plan.xy", "Plan.hol", result)])
   check (reports.any (·.theoremsProved.length == 7)) "not all nested proofs replayed"
   -- Two binary splits need 1 + 2 + 4 nodes, not a fresh budget per branch.
@@ -114,7 +114,8 @@ theorem fixed : forall (x : Side). 1 <= value x proof fix x : Side by hammer qed
     (planHammerProof t 2 64).isNone && (planHammerProof t 10 0).isNone) "depth or node budget was reset"
   let some (proof, _) := planHammerProof tree | throw <| IO.userError "missing tree proof"
   for bad in [proof.render ++ " by arith", proof.render.replace "case Leaf" "case Node",
-      proof.render.replace "(Tree a)" "Int", proof.render.replace "by simp [rev]" "by hammer"] do
+      proof.render.replace "(Plan.Tree a)" "Int", proof.render.replace "Plan.Tree" "Other.Tree",
+      proof.render.replace "by simp [rev]" "by hammer"] do
     check (bad != proof.render && (replayHammerProof tree bad).toOption.isNone) s!"invalid plan replayed: {bad}"
   let [wrong] <- targets "proof Plan\ntheorem wrong : forall (t : Tree Int). rev t = t by hammer"
     | throw <| IO.userError "missing false target"

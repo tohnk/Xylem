@@ -299,6 +299,19 @@ private def lexIsar (src : String) : Except VerifyError (List ITok) :=
   let cs := src.toList
   go (cs.length * 2 + 16) 1 cs []
 
+/-- Imported facts have qualified names. Ordinary Isar looks them up by the
+    literal identifier supplied to a tactic, `obtain` or `cases_or`. Include
+    *all* dotted identifiers, even unsuccessful lookups; comments and string
+    literals are not identifiers. On a lexer error keep everything and let
+    the normal checker report the first error in the usual order. -/
+def proofReferences (src : Option String) : Option (List String) :=
+  match src with
+  | none => some []
+  | some s => (lexIsar s).toOption.map fun tokens => tokens.filterMap fun t =>
+    match t.kind with
+    | .ident n => if n.contains '.' then some n else none
+    | _ => none
+
 /-! ### 2. Isar Proof AST -/
 
 inductive IsarTactic where
@@ -355,6 +368,7 @@ private structure IPState where
   file : String
   toks : Array ITok
   pos : Nat
+  types : List String
 
 private def IPState.peek (st : IPState) : ITok :=
   match st.toks[st.pos]? with
@@ -394,13 +408,16 @@ private def isIsarKeyword (s : String) : Bool :=
    "cases", "cases_or", "case", "induction", "induct_int", "show", "theorem",
    "obligation", "requires", "traps_unless", "invariant", "discharge_all", "otherwise", "forall", "exists", "if"].contains s
 
-/-- Normalize a module-qualified `.hol` type name (e.g. `Core.Wallet.Account` → `Account`)
-    to match the unique short display name emitted by `HolExport` (`stripCanonPrefix`). -/
-private def normalizeHolAdtName (name : String) : String :=
-  match (name.splitOn ".").getLast? with
-  | some last =>
-    if !last.isEmpty && last.front.isUpper then last else name
-  | none => name
+/-- Resolve a unique short name in this module's type scope. An explicit
+    qualification is never discarded. No upstream constructor is added. -/
+private def resolveHolType (st : IPState) (name : String) : String :=
+  if name.contains '.' then name else
+  match st.types.filter (fun n => holTypeLabel n == name) with
+  | [qualified] => qualified
+  | _ => name
+
+private def proofStart (file : String) (thy : HolTheory) (tokens : List ITok) : IPState :=
+  { file, toks := tokens.toArray, pos := 0, types := thy.adts.map (·.name) ++ thy.opaqueTypes }
 
 private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy × IPState) :=
   match fuel with
@@ -475,13 +492,13 @@ private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy �
                     | "Int" => HolTy.int | "Bool" => .bool | "Byte" => .byte
                     | "Float" => .float | "String" => .string | "Char" => .char | "Unit" => .unit
                     | _ =>
-                      let norm := normalizeHolAdtName argN
+                      let norm := resolveHolType cur argN
                       if norm.front.isUpper then .adt norm [] else .tvar argN
                   collectArgs af' cur.advance (aTy :: acc)
               | _ => .ok (acc.reverse, cur)
           do
             let (args, s1) <- collectArgs 8 s.advance []
-            return (.adt (normalizeHolAdtName name) args, s1)
+            return (.adt (resolveHolType s name) args, s1)
         else
           .ok (.tvar name, s.advance)
       | _ => .error { file := s.file, line := s.peek.line, message := "expected HOL type" }
@@ -1359,7 +1376,7 @@ private def parseIsarDecls (fuel : Nat) (thy : HolTheory) (st : IPState) (acc : 
 def parseIsarFile (file : String) (thy : HolTheory) (src : String) :
     Except VerifyError IsarFile := do
   let toks <- lexIsar src
-  let st0 : IPState := { file := file, toks := toks.toArray, pos := 0 }
+  let st0 := proofStart file thy toks
   let (_, st1) <- expectKw "proof" st0
   let (modName, st2) <- expectIdent "module name after `proof`" st1
   let (decls, _) <- parseIsarDecls 256 thy st2 []
@@ -1895,7 +1912,9 @@ def buildVerifiedInterface (tm : TModule) (thy : HolTheory)
   let expTheorems : List (String × Thm) :=
     userTheorems.filterMap fun (tname, th) =>
       if th.hyps.isEmpty && !leaksPrivate th.concl then
-        match Thm.qualifyModuleConsts tm.name localDefNames th with
+        -- Dotted lifted helpers are private and already excluded by `leaksPrivate`.
+        -- Passing those names would make qualification reject *every* theorem.
+        match Thm.qualifyModuleConsts tm.name exportedValNames th with
         | .ok qTh => some (s!"{tm.name}.{tname}", qTh)
         | .error _ => none
       else none
@@ -2143,7 +2162,7 @@ def missingObligation (tm : TModule) (vc : ProofObligation) : VerifyError :=
     | "decreases" => "the recursion measure decreases within its domain"
     | "assertion" => "the assertion holds"
     | k => if k.startsWith "precondition_" then "the call satisfies its precondition" else "this check holds"
-  let fields := tm.records.map fun r => (r.displayName, r.fields.map Prod.fst)
+  let fields := tm.records.map fun r => (holQualifiedName r.name, r.fields.map Prod.fst)
   let render (t : HolTerm) := t.renderWithFields fields
   let rec explain (goal : HolTerm) (givens : List String) :=
     match goal with
@@ -2484,7 +2503,7 @@ structure HammerTarget where
 private def checkHammerScript (target : HammerTarget) (text : String) : Except String Thm := do
   let toks <- (lexIsar text).mapError (·.message)
   let env <- checkConsistentVarTypes 1024 (target.goal :: target.hyps.map Prod.snd)
-  let st := { file := target.file, toks := toks.toArray, pos := 0 : IPState }
+  let st := proofStart target.file target.theory toks
   let parseThy := { target.theory with defs := target.theory.defs ++ target.opaqueSignatures }
   let (pr, rest) <- (parseIsarProof 64 parseThy env st).mapError (·.message)
   if rest.peek.kind != .eof then throw "unexpected text after suggested proof"

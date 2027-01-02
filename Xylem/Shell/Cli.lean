@@ -249,7 +249,7 @@ def resolveImportedSources (initialSources : List (String × String))
       -- If not found, leave missing import error to `ModuleGraph` for uniform diagnostics.
   return .ok loaded
 
-private def discoverSiblingProofs (sources : List (String × String)) :
+def discoverSiblingProofs (sources : List (String × String)) :
     IO (List (String × String × String)) := do
   let mut proofs : List (String × String × String) := []
   for (xyPath, _) in sources do

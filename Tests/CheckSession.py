@@ -82,8 +82,39 @@ def run(root):
         check('theorem `answer`')  # same length and mtime
         calc.write_text(CALC)
         check()
-        client.write_text('proof Main\ntheorem from_dep : Calc.value = 42 by exact Calc.answer\n')
+        from_dep = 'proof Main\ntheorem from_dep : Calc.value = 42 by exact Calc.answer\n'
+        client.write_text(from_dep)
         check(reused=['Calc'])
+        # A changed interface need not invalidate an unrelated proof. Names
+        # inside either kind of comment or a string literal are not lookups.
+        extra = 'theorem unrelated : forall (n : Int). n + 0 = n by arith\n'
+        client.write_text(from_dep + '-- Calc.unrelated\n{- {- Calc.unrelated -} -}\n'
+                          'theorem str : "Calc.unrelated" = "Calc.unrelated" by refl\n')
+        check()
+        pf.write_text(PROOF + extra)
+        check(verified=['Calc'], reused=['Main'])
+        pf.write_text(PROOF)
+        check(verified=['Calc'], reused=['Main'])
+        pf.write_text(PROOF.replace('42', 'value'))
+        check('exact Calc.answer', verified=['Calc', 'Main'])  # same name, different statement
+        pf.write_text(PROOF)
+        check()
+        # A missing name in simp can become a theorem next time. Verify
+        # even if the first proof did not need it and the verdict is unchanged.
+        client.write_text(from_dep + 'theorem maybe : 1 = 1 by simp [Calc.unrelated]\n')
+        check()
+        pf.write_text(PROOF + extra)
+        check(verified=['Calc', 'Main'])
+        pf.write_text(PROOF)
+        check(verified=['Calc', 'Main'])
+        client.write_text(from_dep)
+        check()
+        # A local loop cannot change the availability of a public theorem.
+        calc.write_text(CALC + '\nhelper : Int -> Int\nhelper n = loop scan i = n decreases i in '
+                        'case | i <= 0 -> 0 | otherwise -> recur { i = i - 1 }\n')
+        check(verified=['Calc'], reused=['Main'])
+        calc.write_text(CALC)
+        check(verified=['Calc'], reused=['Main'])
         pf.unlink()
         check('Calc.answer')
         pf.write_text(PROOF)
@@ -116,6 +147,67 @@ def run(root):
         calc.unlink()
         check('Calc')
         calc.write_text(CALC)
+        check()
+        # The implicit final pass needs a range law about a function that
+        # cannot be unfolded in the client. There is no client proof file.
+        limit = '''core module Calc exposing (limit)
+privateValue : Int -> Int
+privateValue _x = 41
+limit : Int -> Int
+limit x = privateValue x
+'''
+        bound = ('proof Calc\ntheorem bounded : forall (x : Int). '
+                 '0 <= limit x /\\ limit x <= 41 by grind [limit, privateValue]\n')
+        advance = '''core module Main exposing (advance)
+import Calc
+advance : Int -> Int
+advance n = Calc.limit n + 1
+'''
+        calc.write_text(limit)
+        main.write_text(advance)
+        pf.write_text(bound)
+        check()
+        pf.write_text(bound + extra)
+        check(verified=['Calc'], reused=['Main'])
+        pf.write_text('proof Calc\n' + extra)
+        check('advance_int_overflow', verified=['Main'])
+        pf.write_text(bound)
+        check(verified=['Calc', 'Main'])
+        # The same dependency in the *library* safety pass. The new trap
+        # status blocks a transitive caller, even though no .xy file changed.
+        library = src / 'Std/Consumer.xy'
+        library.write_text(advance.replace('module Main', 'module Std.Consumer'))
+        main.write_text('core module Main exposing (main)\nimport Std.Consumer\n'
+                        'main : Int\nmain = Consumer.advance 1\n')
+        check()
+        pf.write_text(bound + extra)
+        check(verified=['Calc'], reused=['Std.Consumer', 'Main'])
+        pf.unlink()
+        check('not proven', verified=['Calc', 'Std.Consumer', 'Main'])
+        pf.write_text(bound)
+        check()
+        # A proof-only dependency can skip an unobserving module. Do not
+        # assume lookup is restricted to a client's direct executable imports.
+        other = src / 'Middle.xy'
+        other.write_text('core module Middle exposing (n)\nimport Calc\nn : Int\nn = Calc.value\n')
+        calc.write_text(CALC)
+        pf.write_text(PROOF)
+        main.write_text('core module Main exposing (main)\nimport Middle\nmain : Int\nmain = Middle.n\n')
+        client.write_text(from_dep)
+        check()
+        pf.write_text(PROOF + extra)
+        check(verified=['Calc'], reused=['Middle', 'Main'])
+        pf.write_text('proof Calc\n' + extra)
+        check('Calc.answer', verified=['Calc', 'Main'], reused=['Middle'])
+        pf.write_text(PROOF)
+        check()
+        # Executable definitions, unlike unmentioned theorems, stay in the key.
+        calc.write_text(CALC.replace('scale x = x', 'scale x = 1 - 1 + x'))
+        check(verified=['Calc', 'Middle', 'Main'])
+        client.unlink()
+        pf.unlink()
+        calc.write_text(CALC)
+        main.write_text(MAIN)
         check()
         # Changing the last caller can change the required safety analysis of the FIRST module.
         (src / 'Std/Demo.xy').write_text('core module Std.Demo exposing (neg)\nneg : Int -> Int\nneg x = -x\n')

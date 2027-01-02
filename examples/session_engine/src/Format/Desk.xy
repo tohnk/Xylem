@@ -1,0 +1,103 @@
+format module Format.Desk exposing (page, change, test_desk_page)
+
+import Core.Session exposing (Model, Msg, Event(..), Phase(..))
+import Format.Html exposing (Html, Tag(..), Attr(..), node, text)
+import Format.View
+import Std.Json exposing (JsonValue(..))
+import Std.Array
+
+-- No caller-supplied URL or user HTML. Use one line from the initial
+-- submission as a stable title, never a provider update or a tool result.
+shortTitle : StrSlice -> String
+shortTitle line =
+  let title = StrSlice.trim line
+      chars = StrSlice.chars title
+  in case
+    | Array.length &chars == 0 -> "Untitled session"
+    | Array.length &chars <= 48 -> StrSlice.toString title
+    | otherwise ->
+      let short = Array.fold &(Array.take chars 47) "" (\s ch -> String.pushChar s (copy ch))
+      in String.pushChar short '…'
+
+firstLine : &String -> String
+firstLine prompt =
+  let normalized = String.replace prompt &"\r" &"\n"
+      lines = String.lines &normalized
+  in case Array.first &lines
+    | Just line -> shortTitle (copy line)
+    | Nothing -> "Untitled session"
+
+topic : &Model -> String
+topic model =
+  case Array.first &model.history
+    | Nothing -> "Untitled session"
+    | Just msg ->
+      case &msg.event
+        | Submit prompt -> firstLine prompt
+        | _ -> "Untitled session"
+
+-- Idle alone can't distinguish a normal finish from cancellation. Derive
+-- the badge from the last accepted event, on both display paths.
+status : &Event -> (String, String)
+status event =
+  case Session.acceptedPhase event
+    | Streaming -> ("badge streaming", "Streaming")
+    | Waiting -> ("badge waiting", "Awaiting tool")
+    | Cancelling -> ("badge waiting", "Cancelling")
+    | Idle ->
+      case event
+        | Cancelled -> ("badge stopped", "Cancelled")
+        | _ -> ("badge complete", "Completed")
+
+badge : &Model -> Html
+badge model =
+  let (style, label) = case Array.last &model.history
+        | Just msg -> status &msg.event
+        | Nothing -> ("badge", "Idle")
+  in node Span [Class style] [text &label]
+
+change : Int -> &Msg -> String
+change pos msg =
+  let (style, label) = status &msg.event
+  in View.patch pos msg (Html.dom Span [Class style] [JsonStr label])
+
+tab : Int -> Int -> &Model -> Html
+tab session slot m =
+  Html.slotLink slot (m.session == session)
+    [ node Span [Class "topic"] [text &(topic m)]
+    , node Span [Class "meta"] [badge m, node Span [Class "sid"] [text &(String.fromInt m.session)]]
+    ]
+
+sidebar : Int -> &Array Model -> Html
+sidebar session models =
+  node Div [Class "rail"]
+    [ node Div [Class "brand"] [text &"Xylem", node Span [] [text &"Session desk"]]
+    , node Div [Class "navhead"] [text &"Sessions", node Span [] [text &(String.fromInt (Array.length models))]]
+    , node Nav [AriaLabel "Sessions"] (Array.mapIndexed models (\slot m -> tab session slot m))
+    , node P [Class "note"] [text &"Only the open session follows new events. Others refresh on navigation."]
+    ]
+
+page : Int -> &Array Model -> Maybe String
+page session models =
+  let current = try Array.find models (\m -> m.session == session)
+      title = String.append "Session " (String.fromInt session)
+      heading = node Div [Class "heading"]
+        [ node H1 [] [text &title]
+        , badge current
+        , node Span [Class "count"] [text &(View.countLabel (Session.cursor current))]
+        ]
+      header = node Header [] [heading, node Span [Class "mode"] [text &"Read only"]]
+      body = node Div [Class "desk"] [sidebar session models, node Main [] [header, View.entries current]]
+  in Just (Html.desk &title body)
+
+test_desk_page : Unit -> Bool
+test_desk_page () =
+  let submit = \id s -> Session.Msg { session = id, generation = 1, event = Submit s }
+      a = Session.replay (Session.init 10) &[submit 10 "Hello\nNot a title"]
+      b = Session.replay (Session.init 17) &[submit 17 "<b>世界</b>"]
+      models = [a, b]
+  in case page 17 &models
+    | Nothing -> False
+    | Just html ->
+      String.contains &html &"<a href=\"1\" aria-current=\"page\">" && String.contains &html &"<h1>Session 17</h1>"
+      && String.contains &html &"&lt;b&gt;世界&lt;/b&gt;" && not (String.contains &html &"Not a title") && page 12 &models == Nothing

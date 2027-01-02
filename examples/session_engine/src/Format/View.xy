@@ -1,4 +1,4 @@
-format module Format.View exposing (page, preview, change, test_view)
+format module Format.View exposing (page, preview, change, entries, countLabel, patch, test_view)
 
 import Core.Session exposing (Model, Phase(..), Msg, Event(..))
 import Format.Html exposing (Html, Tag(..), Attr(..), node, text)
@@ -55,11 +55,14 @@ leaf s = JsonStr (copy s)
 
 -- No model data becomes an element or attribute name. Exact generation
 -- labels reach the browser as text, without a round trip through Number.
+patch : Int -> &Msg -> JsonValue -> String
+patch pos msg state = Json.stringify &(JsonArr [entry leaf Html.dom msg, state, JsonStr (countLabel pos)])
+
 change : Int -> &Msg -> String
-change pos msg =
-  let item = entry leaf Html.dom msg
-      state = badge leaf Html.dom &(Session.acceptedPhase &msg.event)
-  in Json.stringify &(JsonArr [item, state, JsonStr (countLabel pos)])
+change pos msg = patch pos msg (badge leaf Html.dom &(Session.acceptedPhase &msg.event))
+
+entries : &Model -> Html
+entries model = node Ol [AriaLabel "Accepted events"] (Array.map &model.history (\msg -> entry text node msg))
 
 content : &Model -> (String, Html)
 content model =
@@ -77,7 +80,7 @@ content model =
         ]
       events = case
         | count == 0 -> node P [Class "empty"] [text &"No messages yet."]
-        | otherwise -> node Ol [AriaLabel "Accepted events"] (Array.map &model.history (\msg -> entry text node msg))
+        | otherwise -> entries model
   in (title, node Main [] [header, heading, events])
 
 page : &Model -> String

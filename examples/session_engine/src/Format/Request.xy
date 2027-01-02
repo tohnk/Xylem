@@ -1,4 +1,4 @@
-format module Format.Request exposing (Route(..), Feed(..), parse, test_request)
+format module Format.Request exposing (Route(..), Feed(..), Selection(..), parse, desk, test_request, test_desk)
 
 import Core.Delivery
 import Std.Array
@@ -6,14 +6,16 @@ import Std.Char
 
 -- A deliberately small HTTP/1.1 subset, not a proxy. No URL decoding,
 -- arbitrary paths, user-supplied session IDs, bodies or connection reuse.
-data Feed = Rows | Changes deriving (Eq, Debug)
+data Feed = Rows | Changes | Scoped deriving (Eq, Debug)
 data Route = Page | Snapshot | Events Feed Int (Maybe Int) deriving (Eq, Debug)
+
+data Selection = Open Int | Follow Int Int (Maybe Int) deriving (Eq, Debug)
 
 record Headers =
   { host : Maybe String
   , origin : Maybe String
   , site : Maybe String
-  , last : Maybe Int
+  , last : Maybe String
   }
 
 decimal : &String -> Maybe Int
@@ -45,9 +47,7 @@ field acc raw =
     | name == "host" && acc.host == Nothing -> Just ({ acc | host = Just value })
     | name == "origin" && acc.origin == Nothing -> Just ({ acc | origin = Just value })
     | name == "sec-fetch-site" && acc.site == Nothing -> Just ({ acc | site = Just value })
-    | name == "last-event-id" && acc.last == Nothing ->
-      let pos = try decimal &value
-      in Just ({ acc | last = Just pos })
+    | name == "last-event-id" && acc.last == Nothing -> Just ({ acc | last = Just value })
     | name == "host" || name == "origin" || name == "sec-fetch-site" || name == "last-event-id" -> Nothing
     | name == "content-length" || name == "transfer-encoding" || name == "trailer" || name == "expect" || name == "upgrade" -> Nothing
     | otherwise -> Just acc
@@ -64,24 +64,8 @@ headers lines =
       let next = try field acc (Array.get lines i)
       in recur { i = i + 1, acc = next }
 
-route : &String -> &String -> Maybe Int -> Maybe Route
-route line root last =
-  let rest = try String.stripPrefix line &(String.append "GET " (copy root))
-      path = try String.stripSuffix &rest &" HTTP/1.1\r"
-  in case
-    | path == "" && last == Nothing -> Just Page
-    | path == "snapshot" && last == Nothing -> Just Snapshot
-    | String.startsWith &path &"changes?after=" ->
-      let query = try String.stripPrefix &path &"changes?after="
-          after = try decimal &query
-      in Just (Events Changes after last)
-    | otherwise ->
-      let query = try String.stripPrefix &path &"events?after="
-          after = try decimal &query
-      in Just (Events Rows after last)
-
-parse : &String -> &String -> &String -> Maybe Route
-parse host root raw =
+request : &String -> &String -> &String -> Maybe (String, Maybe String)
+request host root raw =
   case
     | String.length raw > 8192 || not (String.endsWith raw &"\r\n\r\n") -> Nothing
     | otherwise ->
@@ -95,7 +79,67 @@ parse host root raw =
               origin = String.append "http://" (copy host)
           in case
             | not (Delivery.permit host &origin &supplied &source &site) -> Nothing
-            | otherwise -> route (Array.get &lines 0) root last
+            | otherwise ->
+              let rest = try String.stripPrefix (Array.get &lines 0) &(String.append "GET " (copy root))
+                  path = try String.stripSuffix &rest &" HTTP/1.1\r"
+              in Just (path, last)
+
+parse : &String -> &String -> &String -> Maybe Route
+parse host root raw =
+  let (path, value) = try request host root raw
+      last = try case value
+        | Nothing -> Just Nothing
+        | Just s ->
+          let n = try decimal &s
+          in Just (Just n)
+  in case
+    | path == "" && last == Nothing -> Just Page
+    | path == "snapshot" && last == Nothing -> Just Snapshot
+    | String.startsWith &path &"changes?after=" ->
+      let query = try String.stripPrefix &path &"changes?after="
+          after = try decimal &query
+      in Just (Events Changes after last)
+    | otherwise ->
+      let query = try String.stripPrefix &path &"events?after="
+          after = try decimal &query
+      in Just (Events Rows after last)
+
+-- The single-session viewer keeps numeric IDs and its original routes.
+-- A desk ID is an exact signed session number plus a nonnegative cursor.
+scoped : &String -> Maybe (Int, Int)
+scoped value =
+  let parts = String.splitOwned value ':'
+  in case
+    | Array.length &parts != 2 -> Nothing
+    | otherwise ->
+      let name = Array.get &parts 0
+          session = try String.parseInt name
+          pos = try decimal (Array.get &parts 1)
+      in case
+        | name == &(String.fromInt session) -> Just (session, pos)
+        | otherwise -> Nothing
+
+desk : &String -> &String -> &Array Int -> &String -> Maybe Selection
+desk host root sessions raw =
+  let (path, value) = try request host root raw
+      parts = String.splitOwned &path '/'
+      slot = try case
+        | path == "" -> Just 0
+        | Array.length &parts == 1 || Array.length &parts == 2 -> decimal (Array.get &parts 0)
+        | otherwise -> Nothing
+      last = try case value
+        | Nothing -> Just Nothing
+        | Just s ->
+          let id = try scoped &s
+          in Just (Just id)
+      (session, pos) = try Delivery.target sessions slot last
+  in case
+    | Array.length &parts == 2 ->
+      let query = try String.stripPrefix (Array.get &parts 1) &"changes?after="
+          after = try decimal &query
+      in Just (Follow session after pos)
+    | pos == Nothing -> Just (Open session)
+    | otherwise -> Nothing
 
 test_request : Unit -> Bool
 test_request () =
@@ -109,3 +153,13 @@ test_request () =
      && get "/else/" "" == Nothing && get "/key/" "Host: 127.0.0.1:81\r\n" == Nothing
      && get "/key/" "Host : bad\r\n" == Nothing && get "/key/" "X: a\rb\r\n" == Nothing
      && get "/key/" "Origin: null\r\n" == Nothing && get "/key/" "Content-Length: 0\r\n" == Nothing
+
+test_desk : Unit -> Bool
+test_desk () =
+  let get = \path extra -> desk &"h" &"/k/" &[42, -7]
+               &(String.concat &["GET /k/", path, " HTTP/1.1\r\nHost: h\r\n", extra, "\r\n"])
+  in get "" "" == Just (Open 42) && get "1" "" == Just (Open (-7)) && get "42" "" == Nothing
+     && get "1/changes?after=3" "Last-Event-ID: -7:4\r\n" == Just (Follow (-7) 3 (Just 4))
+     && get "1/changes?after=3" "Last-Event-ID: 42:4\r\n" == Nothing && get "1" "Last-Event-ID: -7:4\r\n" == Nothing
+     && get "0/changes?after=0" "" == Just (Follow 42 0 Nothing) && get "0" "Host: h\r\n" == Nothing
+     && get "1/snapshot" "" == Nothing && get "1/" "" == Nothing && get "01" "" == Nothing

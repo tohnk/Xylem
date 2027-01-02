@@ -34,8 +34,9 @@ def append(db, session, base, rows):
 
 
 @contextmanager
-def launch(db, budget, session=7):
-    proc = subprocess.Popen([BINARY, 'serve', db, str(session), str(budget)], env=ENV,
+def launch(db, budget, session=7, *, sessions=None):
+    args = ['serve', db, session, budget] if sessions is None else ['desk', db, budget, *sessions]
+    proc = subprocess.Popen([BINARY, *map(str, args)], env=ENV,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert select.select([proc.stdout], [], [], 8)[0], 'no viewer URL'
@@ -327,6 +328,7 @@ def exercise(root):
         get(url, 'events?after=1', status=503)
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    exercise(Path(tmp))
-print('session preview: bounded HTTP, isolation, live vs offline view, SSE handoff, reconnect, pagination, restart and corruption passed')
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        exercise(Path(tmp))
+    print('session preview: bounded HTTP, isolation, live vs offline view, SSE handoff, reconnect, pagination, restart and corruption passed')

@@ -81,7 +81,7 @@ private def views (bin : String) (path : System.FilePath) : IO Unit := do
 private def opaqueHtml (x : String) (dir : System.FilePath) : IO Unit := do
   IO.FS.createDirAll (dir / "src/Format")
   IO.FS.writeFile (dir / "xylem.toml") "[package]\nname=\"client\"\nversion=\"0.1.0\"\nentry=\"src/Bad.xy\"\n"
-  for file in ["Format/Html.xy", "Format/Style.xy", "Format/Follow.xy"] do
+  for file in ["Format/Html.xy", "Format/Style.xy", "Format/DeskStyle.xy", "Format/Follow.xy"] do
     IO.FS.writeFile (dir / "src" / file) (<- IO.FS.readFile (src ++ file))
   let bad := dir / "src/Bad.xy"
   IO.FS.writeFile bad "format module Bad exposing (raw)\nimport Format.Html\nraw : Html.Html\nraw = Html.Fragment \"<script>\"\n"
@@ -92,10 +92,10 @@ private def opaqueHtml (x : String) (dir : System.FilePath) : IO Unit := do
 private def shell : IO Unit := do
   let x := ".lake/build/bin/xylem"
   let tests <- runCli x #["test", xy, src ++ "Format/Journal.xy", src ++ "Format/Provider.xy",
-                           src ++ "Format/Html.xy", src ++ "Format/View.xy", src ++ "Core/Delivery.xy",
+                           src ++ "Format/Html.xy", src ++ "Format/View.xy", src ++ "Format/Desk.xy", src ++ "Core/Delivery.xy",
                            src ++ "Format/Request.xy", src ++ "Format/Response.xy", attempt, dispatch]
   for name in ["test_session_order", "test_session_cancel", "test_session_boundaries", "test_resume", "test_provider", "test_journal", "test_invalid_journal",
-               "test_html", "test_view", "test_permit", "test_window", "test_request", "test_response",
+               "test_html", "test_view", "test_permit", "test_window", "test_target", "test_desk_page", "test_desk", "test_request", "test_response",
                "test_attempt", "test_recovery", "test_stop", "test_dispatch"] do
     unless tests.stdout.contains name do throw <| IO.userError s!"missing {name}"
   IO.FS.withTempDir fun dir => do
@@ -105,6 +105,7 @@ private def shell : IO Unit := do
     IO.print (<- runCli "python3" #["Tests/SessionStore.py", bin]).stdout
     IO.print (<- runCli "python3" #["-B", "Tests/SessionAttempts.py", bin]).stdout
     IO.print (<- runCli "python3" #["Tests/SessionPreview.py", bin]).stdout
+    IO.print (<- runCli "python3" #["-B", "Tests/SessionDesk.py", bin]).stdout
     let live <- runCli bin #[]
     unless live.stdout == journal ++ "\n" do throw <| IO.userError s!"unexpected live journal: {live.stdout}"
     let replay := #["replay", path.toString]
@@ -170,17 +171,24 @@ def run : IO Unit := do
   rediscover corpus
   testMutants corpus mutations
   let policy <- loadSourceCorpus "Core.Delivery" (src ++ "Core/Delivery.xy") (src ++ "Core/Delivery.hol")
-  for law in ["site_mismatch", "same_origin", "open_link", "bounds_invalid", "complete_tail", "first_request", "no_future_id"] do
+  for law in ["site_mismatch", "same_origin", "open_link", "bounds_invalid", "complete_tail", "first_request", "no_future_id",
+              "reject_slot", "open_slot", "resume_slot", "reject_foreign", "reject_negative", "selected"] do
     discard <| policy.requireLaw law
   rediscover policy
   let permit := "Delivery.test_permit ()"
   let window := "Delivery.test_window ()"
+  let target := "Delivery.test_target ()"
   testMutants policy
     [ ("host_required", "host == supplied", "host != supplied", permit)
     , ("origin_mismatch", "origin == value", "origin != value", permit)
     , ("bounded_page", "pos + 64", "pos + 63", window)
     , ("no_rewind", " || pos < after", "", window)
-    , ("resume_from_last", "otherwise -> bounds head pos", "otherwise -> bounds head after", window) ]
+    , ("resume_from_last", "otherwise -> bounds head pos", "otherwise -> bounds head after", window)
+    , ("reject_slot", "Array.length sessions > 8", "Array.length sessions > 9", target)
+    , ("open_slot", "-> Just (session, Nothing)", "-> Nothing", target)
+    , ("resume_slot", "Just (session, Just pos)", "Just (session, Just 0)", target)
+    , ("reject_foreign", "claimed == session", "claimed <= session", target)
+    , ("reject_negative", " && pos >= 0", "", target) ]
   testWorkers corpus
   shell
 

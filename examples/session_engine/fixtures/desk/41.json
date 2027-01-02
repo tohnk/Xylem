@@ -1,0 +1,8 @@
+[1,41,[
+  [1,"submit",0,"Replay checkpoints\nCan you check why the move counter stops at two when I jump to tick three?"],
+  [1,"delta",1,"I’ll look at the recorded state at that tick and compare it with the previous one."],
+  [1,"tool",2,"inspect_replay  --tick 2  --tick 3"],
+  [1,"returned",2,"tick 2   input 3   moves 2   Running\ntick 3   input 5   moves 2   Paused"],
+  [1,"delta",3,"The pause arrived between the two ticks. The recording keeps every tick, but the snake only moves while the game is running. Both counters are correct."],
+  [1,"finish",3,""]
+]]

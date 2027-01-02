@@ -22,7 +22,8 @@ There is no special compiler syntax or shared renderer.
 - **Session:** stream a simulated reply, handle a tool result, cancel a second
   turn, and render the saved journal to a self-contained, read-only HTML file.
   [Save or resume by event cursor](examples/session_engine#durable-sessions) with SQLite.
-  Optionally [follow synthetic events in a local browser](examples/session_engine#temporary-loopback-viewer).
+  [Follow one synthetic session](examples/session_engine#temporary-loopback-viewer)
+  or [switch between conversations in the read-only browser desk](examples/session_engine#session-desk).
   [Schedule a synthetic clock and recover its result](examples/session_engine#synthetic-clock-worker)
   from the CLI. Restoring a pending request never runs it. [Transition laws](examples/session_engine/src/Core/Session.hol).
 - **Game:** run a seeded simulation through typed turns, ticks and restarts.

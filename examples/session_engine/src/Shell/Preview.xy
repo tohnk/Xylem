@@ -1,4 +1,4 @@
-shell module Shell.Preview exposing (serve)
+shell module Shell.Preview exposing (Access(..), serve)
 
 import Std.Time
 import Std.Os
@@ -13,7 +13,8 @@ import Shell.Store
 -- A single active peer. No reads from the network supply any part of
 -- the database path, session ID, origin or deadline.
 linear record Socket = { fd : Int }
-record Setup = { path : String, session : Int, host : String, root : String, until : Int }
+data Access = Single Int | Desk (Array Int)
+record Setup = { path : String, access : Access, host : String, root : String, until : Int }
 
 close : Socket -> Unit
 close (Socket { fd }) = Loopback.close fd
@@ -70,7 +71,7 @@ sendPage peer deadline feed model first stop =
     decreases stop - i
   in case
     | i >= stop ->
-      let _ = send peer deadline (Response.sync i)
+      let _ = send peer deadline (Response.sync feed model.session i)
       in ()
     | i < 0 || i >= Session.cursor model -> ()
     | send peer deadline (Response.event feed (i + 1) (Array.get &model.history i)) -> recur { i = i + 1 }
@@ -79,19 +80,19 @@ sendPage peer deadline feed model first stop =
 -- A short-lived subscription. For a caught-up reader, check again for a
 -- commit *after* flushing headers. Each check opens and closes a snapshot;
 -- no SQL lock or transaction is held while waiting for a client or timer.
-follow : &Socket -> Int -> Request.Feed -> &Setup -> Int -> Unit
-follow peer deadline feed config pos =
+follow : &Socket -> Int -> Request.Feed -> &String -> Int -> Int -> Unit
+follow peer deadline feed path session pos =
   loop
     polls = 5
     decreases polls
   in case
     | polls <= 0 ->
-      let _ = send peer deadline (Response.sync pos)
+      let _ = send peer deadline (Response.sync feed session pos)
       in ()
     | Time.monotonicMs () + 150 >= deadline -> ()
     | otherwise ->
       let () = Time.sleepMs 150
-      in case Store.read &config.path config.session
+      in case Store.read path session
         | Err _ -> ()
         | Ok current ->
           case Delivery.window (Session.cursor &current) pos Nothing
@@ -100,9 +101,9 @@ follow peer deadline feed config pos =
               | first == stop -> recur { polls = polls - 1 }
               | otherwise -> sendPage peer deadline feed &current first stop
 
-respond : &Socket -> Int -> &Setup -> Request.Route -> Unit
-respond peer deadline config request =
-  case Store.read &config.path config.session
+respond : &Socket -> Int -> &String -> Int -> Request.Route -> Unit
+respond peer deadline path session request =
+  case Store.read path session
     | Err _ -> reply peer deadline Response.Unavailable
     | Ok model ->
       case request
@@ -113,7 +114,7 @@ respond peer deadline config request =
             | Nothing -> reply peer deadline Response.Conflict
             | Just (first, stop)
               | not (send peer deadline (Response.encode &Response.Stream)) -> ()
-              | first == stop -> follow peer deadline feed config first
+              | first == stop -> follow peer deadline feed path session first
               | otherwise -> sendPage peer deadline feed &model first stop
 
 handle : Socket -> &Setup -> Unit
@@ -124,9 +125,20 @@ handle peer config =
   in case receive &peer (earlier (start + 1500) config.until)
     | Nothing -> ()
     | Just raw ->
-      case Request.parse &config.host &config.root &raw
-        | Nothing -> reply &peer deadline Response.NotFound
-        | Just request -> respond &peer deadline config request
+      case &config.access
+        | Single session ->
+          case Request.parse &config.host &config.root &raw
+            | Nothing -> reply &peer deadline Response.NotFound
+            | Just request -> respond &peer deadline &config.path (copy session) request
+        | Desk sessions ->
+          case Request.desk &config.host &config.root sessions &raw
+            | Nothing -> reply &peer deadline Response.NotFound
+            | Just (Request.Open session) ->
+              case Store.readMany &config.path sessions
+                | Err _ -> reply &peer deadline Response.Unavailable
+                | Ok models -> reply &peer deadline (Response.Workspace session models)
+            | Just (Request.Follow session after last) ->
+              respond &peer deadline &config.path session (Request.Events Request.Scoped after last)
 
 run : &Socket -> &Setup -> Int -> Unit
 run server config budget =
@@ -146,8 +158,8 @@ run server config budget =
 failed : Console -> (Console, Int)
 failed c = (Console.eprint c &"cannot open session preview", 1)
 
-start : Console -> &String -> Int -> Int -> &Array Byte -> (Console, Int)
-start c path session budget secret =
+start : Console -> &String -> Access -> Int -> &Array Byte -> (Console, Int)
+start c path access budget secret =
   let fd = Loopback.listen 4
   in case
     | fd < 0 -> failed c
@@ -159,7 +171,7 @@ start c path session budget secret =
           key = Bytes.toHex (Array.slice secret 0 24)
           root = String.concat &["/", key, "/"]
           location = String.concat &["http://", copy &host, copy &root]
-          config = Setup { path = copy path, session, host, root, until = Time.monotonicMs () + 300000 }
+          config = Setup { path = copy path, access, host, root, until = Time.monotonicMs () + 300000 }
       in case
         | port <= 0 -> failed c
         | otherwise ->
@@ -167,16 +179,26 @@ start c path session budget secret =
               () = run &server &config budget
           in (c, 0)
 
-serve : Console -> &String -> Int -> Int -> (Console, Int)
-serve c path session budget =
+available : &String -> &Access -> Bool
+available path access =
+  case access
+    | Single session ->
+      case Store.read path (copy session)
+        | Err _ -> False
+        | Ok _ -> True
+    | Desk sessions ->
+      case Store.readMany path sessions
+        | Err _ -> False
+        | Ok _ -> True
+
+serve : Console -> &String -> Access -> Int -> (Console, Int)
+serve c path access budget =
   case
     | budget < 1 || budget > 256 || path == &":memory:" || String.startsWith path &"file:" -> failed c
+    | not (available path &access) -> failed c
     | otherwise ->
-      case Store.read path session
+      case Os.randomBytes 24
+        | Ok secret
+          | Array.length &secret == 24 -> start c path access budget &secret
+          | otherwise -> failed c
         | Err _ -> failed c
-        | Ok _ ->
-          case Os.randomBytes 24
-            | Ok secret
-              | Array.length &secret == 24 -> start c path session budget &secret
-              | otherwise -> failed c
-            | Err _ -> failed c

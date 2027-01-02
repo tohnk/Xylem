@@ -1,4 +1,4 @@
-core module Core.Delivery exposing (permit, window, test_permit, test_window)
+core module Core.Delivery exposing (permit, window, target, test_permit, test_window, test_target)
 
 -- Call only after single-valued fields have been checked. The listener
 -- supplies the expected host and origin, never a request or proxy header.
@@ -44,3 +44,27 @@ test_window () =
      && window n 0 (Just (n - 64)) == Just (n - 64, n) && window n n Nothing == Just (n, n)
      && window n 1 (Just 0) == Nothing && window 9 1 (Just 10) == Nothing && window 9 10 Nothing == Nothing
      && window 9 Int.minValue (Just 0) == Nothing && window 9 Int.minValue Nothing == Nothing
+
+-- The URL names a slot, not a database key. On a reconnect the event
+-- ID is a claim about this slot, never authority to select another one.
+target : &Array Int -> Int -> Maybe (Int, Int) -> Maybe (Int, Maybe Int)
+target sessions slot last =
+  case
+    | slot < 0 || slot >= Array.length sessions || Array.length sessions > 8 -> Nothing
+    | otherwise ->
+      let session = copy (Array.get sessions slot)
+      in case last
+        | Nothing -> Just (session, Nothing)
+        | Just (claimed, pos)
+          | claimed == session && pos >= 0 -> Just (session, Just pos)
+          | otherwise -> Nothing
+
+test_target : Unit -> Bool
+test_target () =
+  let ids = [Int.minValue, Int.maxValue]
+  in target &ids 0 Nothing == Just (Int.minValue, Nothing)
+     && target &ids 1 (Just (Int.maxValue, 4)) == Just (Int.maxValue, Just 4)
+     && target &ids 1 (Just (Int.minValue, 4)) == Nothing && target &ids 1 (Just (Int.maxValue, -1)) == Nothing
+     && target &ids (-1) Nothing == Nothing && target &ids 2 Nothing == Nothing && target &[] 0 Nothing == Nothing
+     && target &[0, 1, 2, 3, 4, 5, 6, 7] 7 Nothing == Just (7, Nothing)
+     && target &[0, 1, 2, 3, 4, 5, 6, 7, 8] 0 Nothing == Nothing

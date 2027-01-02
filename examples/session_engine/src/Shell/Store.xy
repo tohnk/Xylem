@@ -1,4 +1,4 @@
-shell module Shell.Store exposing (Receipt(..), Mode(..), read, append, status, work, recover, retry)
+shell module Shell.Store exposing (Receipt(..), Mode(..), read, readMany, append, status, work, recover, retry)
 
 import Core.Session exposing (Model, Msg, Admission(..))
 import Core.Dispatch exposing (Plan(..))
@@ -87,16 +87,46 @@ restore db session =
       try sql (Db.bindInt &q 1 session)
   in rows &q session n
 
+existing : &Db -> Int -> Result StoreError Model
+existing db session =
+  let (model, _) = try restore db session
+  in case
+    | Session.cursor &model == 0 -> Err Missing
+    | otherwise -> Ok model
+
 read : &String -> Int -> Result StoreError Model
 read path session =
   let db = try sql (Db.openReadOnly path)
       defer Db.close db
       try sql (Db.exec &db &"PRAGMA busy_timeout=100; BEGIN;")
-      (model, _) = try restore &db session
+      model = try existing &db session
       try sql (Db.commit &db)
+  in Ok model
+
+-- Restore only the configured keys, in order, under ONE read transaction.
+-- Any missing or invalid log invalidates the whole page. No list query,
+-- worker access, or transaction held during rendering or a network write.
+readMany : &String -> &Array Int -> Result StoreError (Array Model)
+readMany path sessions =
+  let n = Array.length sessions
   in case
-    | Session.cursor &model == 0 -> Err Missing
-    | otherwise -> Ok model
+    | n < 1 || n > 8 -> Err Limit
+    | otherwise ->
+      let db = try sql (Db.openReadOnly path)
+          defer Db.close db
+          try sql (Db.exec &db &"PRAGMA busy_timeout=100; BEGIN;")
+          reader = &db
+          models = try loop
+            i = 0
+            acc = []
+            decreases n - i
+          in case
+            | i >= n -> Ok acc
+            | otherwise ->
+              let m = try existing reader (copy (Array.get sessions i))
+              in recur { i = i + 1, acc = Array.push acc m }
+          try sql (Db.commit &db)
+      in Ok models
 
 insertRows : &Db -> &Stmt -> Int -> Int -> &Array Msg -> Int -> Result StoreError Unit
 insertRows db q session pos batch used =

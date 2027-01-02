@@ -4,10 +4,11 @@ import Core.Session exposing (Model, Msg)
 import Format.Journal
 import Format.View
 import Format.Follow
+import Format.Desk
 import Format.Request exposing (Feed(..))
 
 -- No header or error text is supplied by a requester or by the journal.
-data Reply = NotFound | Conflict | Unavailable | Page Model | Snapshot Model | Stream
+data Reply = NotFound | Conflict | Unavailable | Page Model | Snapshot Model | Workspace Int (Array Model) | Stream
 
 headers : String -> String -> String
 headers status media =
@@ -34,8 +35,18 @@ encode reply =
     | Conflict -> fixed "409 Conflict" "text/plain" "Invalid cursor.\n"
     | Unavailable -> fixed "503 Service Unavailable" "text/plain" "Session unavailable.\n"
     | Page model -> fixed "200 OK" "text/html" (View.preview model)
+    | Workspace session models ->
+      case Desk.page session models
+        | Nothing -> fixed "503 Service Unavailable" "text/plain" "Session unavailable.\n"
+        | Just html -> fixed "200 OK" "text/html" html
     | Snapshot model -> fixed "200 OK" "application/json" (Journal.encode model)
     | Stream -> String.append (headers "200 OK" "text/event-stream") "\r\nretry: 1000\n: connected\n\n"
+
+eventId : Feed -> Int -> Int -> String
+eventId feed session pos =
+  case feed
+    | Scoped -> String.concat &[String.fromInt session, ":", String.fromInt pos]
+    | _ -> String.fromInt pos
 
 -- JSON protects CR and LF. A completed SSE record (blank line) advances
 -- Last-Event-ID, not the initial header, comment or final sync notice.
@@ -44,10 +55,11 @@ event feed pos msg =
   let dataValue = case feed
         | Rows -> Journal.encodeRow msg
         | Changes -> View.change pos msg
-  in String.concat &["data: ", dataValue, "\nid: ", String.fromInt pos, "\n\n"]
+        | Scoped -> Desk.change pos msg
+  in String.concat &["data: ", dataValue, "\nid: ", eventId feed msg.session pos, "\n\n"]
 
-sync : Int -> String
-sync pos = String.concat &["event: sync\ndata: ", String.fromInt pos, "\n\n"]
+sync : Feed -> Int -> Int -> String
+sync feed session pos = String.concat &["event: sync\ndata: ", eventId feed session pos, "\n\n"]
 
 test_response : Unit -> Bool
 test_response () =

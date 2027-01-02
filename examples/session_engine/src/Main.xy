@@ -128,7 +128,7 @@ usage : Console -> (Console, Int)
 usage c =
   let text = String.concat
         &[ "usage: session_engine [replay FILE | view FILE | (append|schedule) DB BASE FILE | read DB SESSION AFTER"
-         , " | serve DB SESSION [CONNECTIONS] | status DB SESSION GEN FRAME | (work|recover|retry) DB SESSION GEN FRAME ATTEMPT]"
+         , " | serve DB SESSION [CONNECTIONS] | desk DB CONNECTIONS SESSION... | status DB SESSION GEN FRAME | (work|recover|retry) DB SESSION GEN FRAME ATTEMPT]"
          ]
   in (Console.eprint c &text, 2)
 
@@ -165,6 +165,21 @@ worker c args =
                 | otherwise -> usage c
     | _ -> usage c
 
+-- IDs are chosen by the local operator only. Slot order is fixed until exit.
+sessionIds : &Array String -> Maybe (Array Int)
+sessionIds args =
+  loop
+    i = 4
+    ids = []
+    decreases Array.length args - i
+  in case
+    | i >= Array.length args -> Just ids
+    | otherwise ->
+      let id = try String.parseInt (Array.get args i)
+      in case
+        | Array.contains &ids &id -> Nothing
+        | otherwise -> recur { i = i + 1, ids = Array.push ids id }
+
 main : Console -> (Console, Int)
 main c =
   case Process.args ()
@@ -191,7 +206,11 @@ main c =
               | Array.length &argv == 5 -> String.parseInt (Array.get &argv 4)
               | otherwise -> Just 256
         in case (String.parseInt (Array.get &argv 3), budget)
-          | (Just s, Just n) -> Preview.serve c (Array.get &argv 2) s n
+          | (Just s, Just n) -> Preview.serve c (Array.get &argv 2) (Preview.Single s) n
+          | _ -> usage c
+      | Array.length &argv >= 5 && Array.length &argv <= 12 && Array.get &argv 1 == &"desk" ->
+        case (String.parseInt (Array.get &argv 3), sessionIds &argv)
+          | (Just n, Just ids) -> Preview.serve c (Array.get &argv 2) (Preview.Desk ids) n
           | _ -> usage c
       | Array.length &argv == 5 && Array.get &argv 1 == &"read" ->
         case (String.parseInt (Array.get &argv 3), String.parseInt (Array.get &argv 4))

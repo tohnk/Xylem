@@ -50,3 +50,38 @@ theorem resume_from_last :
 theorem no_future_id :
   forall (n : Int) (i : Int) (j : Int). n < j -> window n i (Just j) = (Nothing : Maybe (Int, Int))
   by grind [window, bounds_invalid]
+
+theorem reject_slot :
+  forall (ids : Array Int) (i : Int) (last : Maybe (Int, Int)).
+    i < 0 \/ Array.length ids <= i \/ 8 < Array.length ids ->
+    target ids i last = (Nothing : Maybe (Int, Maybe Int))
+  by grind [target]
+
+theorem open_slot :
+  forall (ids : Array Int) (i : Int).
+    0 <= i /\ i < Array.length ids /\ Array.length ids <= 8 ->
+    target ids i (Nothing : Maybe (Int, Int)) = Just (Array.get ids i, (Nothing : Maybe Int))
+  by grind [target]
+
+theorem resume_slot :
+  forall (ids : Array Int) (i : Int) (s : Int) (p : Int).
+    0 <= i /\ i < Array.length ids /\ Array.length ids <= 8 /\ s = Array.get ids i /\ 0 <= p ->
+    target ids i (Just (s, p)) = Just (s, Just p)
+  by grind [target]
+
+theorem reject_foreign :
+  forall (ids : Array Int) (i : Int) (s : Int) (p : Int).
+    ~(s = Array.get ids i) -> target ids i (Just (s, p)) = (Nothing : Maybe (Int, Maybe Int))
+  by grind [target]
+
+theorem reject_negative :
+  forall (ids : Array Int) (i : Int) (s : Int) (p : Int).
+    p < 0 -> target ids i (Just (s, p)) = (Nothing : Maybe (Int, Maybe Int))
+  by grind [target]
+
+theorem selected :
+  forall (ids : Array Int) (i : Int) (claimed : Int) (pos : Int).
+    target ids i (Just (claimed, pos)) =
+      (case | 0 <= i /\ i < Array.length ids /\ Array.length ids <= 8 /\ claimed = Array.get ids i /\ pos >= 0 -> Just (Array.get ids i, Just pos)
+            | otherwise -> (Nothing : Maybe (Int, Maybe Int)))
+  by grind [target]

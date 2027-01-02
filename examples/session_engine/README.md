@@ -1,6 +1,7 @@
 # Session engine
 
-A small server-side model with an optional [local viewer](#temporary-loopback-viewer).
+A small server-side model with a [single-session viewer](#temporary-loopback-viewer)
+and a [read-only session desk](#session-desk).
 The default demo needs no API key, network, tool process or browser. Try it from the
 repository root, after `lake build xylem`:
 
@@ -233,9 +234,8 @@ For **synthetic data only**, with the dedicated database from above:
 out/session serve out/demo.sqlite 7
 ```
 
-Open the printed address directly in a local browser. Only `serve` opens a
-listener. The fresh URL grants read access to **all** events in exactly this
-session. Don't share it, forward the port or use it with real data. The URL
+Open the printed address directly in a local browser. This `serve` URL grants
+read access to **all** events in exactly this session. Don't share it, forward the port or use it with real data. The URL
 can remain in terminal and browser history. Stop with Ctrl-C; otherwise
 network activity ends after five minutes or 256 accepted connections, whichever
 comes first. A fourth argument can reduce the connection budget to 1–256;
@@ -264,7 +264,7 @@ listener has expired, start a new one and open its new URL.
 
 ### Transport details
 
-The four `GET` targets below are relative to that URL, including its trailing
+The four `serve` targets below are `GET`s relative to that URL, including its trailing
 slash. Use HTTP/1.1. No POST, session selection, path lookup, commands, tool
 execution or access to real Freehand data. `view FILE` remains entirely offline.
 
@@ -291,3 +291,67 @@ apply cursors across distinct sessions, files or process URLs.
 [Transport notes](TRANSPORT.md) explain the interaction review, request limits
 and trust boundary. This is a deliberately narrow HTTP subset, not a deployable
 server, a complete WebUI or a security boundary against other local users.
+
+## Session desk
+
+Browse several synthetic sessions in one window. Build `out/session` as
+[above](#session-engine), then from the repository root:
+
+```sh
+# Start with a fresh directory. Keep this path for the second terminal.
+work=$(mktemp -d)
+echo "$work"
+for id in 41 57 63 82; do
+  out/session append "$work/demo.sqlite" 0 "examples/session_engine/fixtures/desk/$id.json"
+done
+out/session desk "$work/demo.sqlite" 256 41 57 63 82
+```
+
+Open the printed loopback URL directly in a local browser. **Anyone with
+that URL can read every event of all four sessions** until the process
+exits. Don't use real data or share the link. No account, cookies, remote
+assets, provider or running tools are involved. The [four fixtures](fixtures/desk)
+show a completed conversation, a streaming reply, a pending tool call and a
+cancelled turn. A badge describes the journal, not a running job.
+
+Select **Library proofs**. In a second terminal, set `work` to the directory
+printed above and finish the recorded reply:
+
+```sh
+printf '%s\n' '[1,57,[[1,"delta",2,"It also covers the empty prefix."],[1,"finish",2,""]]]' > "$work/finish.json"
+out/session append "$work/demo.sqlite" 2 "$work/finish.json"
+out/session read "$work/demo.sqlite" 57 2
+```
+
+The open timeline gains two entries and its badge changes to **Completed**.
+Switch sessions using the links or browser history. Only the selected
+session follows appends. Other badges reflect the last page load; reload
+for a fresh snapshot. Without JavaScript, all links and full snapshots still
+work. Refresh to see changes. A dropped stream reconnects to the **same**
+session at the displayed count. A new process needs a new link.
+
+`desk DB CONNECTIONS SESSION...` takes **one to eight distinct** existing
+signed 64-bit session IDs, in sidebar order. There is no database browser.
+`CONNECTIONS` must be 1–256 and counts all accepted connections, including
+reconnects. As for `serve`, the listener stops after at most five minutes
+or on Ctrl-C. Neither mode can append, issue commands or run tools. The
+[transport notes](TRANSPORT.md#scoped-navigation-rounds-8690) describe the
+separate routes and what happens when a session cannot be read.
+
+**SQLite note:** keep the dedicated file and its side files together.
+A third-party read/write connection can remove `-wal` and `-shm` on close;
+some system SQLite builds cannot then reopen the journal read-only. Use
+read-only inspection tools. The viewer fails closed rather than opening a
+writer or skipping SQLite locking. For these fixtures an identical `append`
+at the original base is a safe CLI retry; it reopens the writer without
+duplicating an event. Do not edit or replace live journals externally.
+
+The `sessions` suite includes [native tests](../../Tests/SessionDesk.py).
+For an optional real-browser check, use Node 22+, `sqlite3` and Firefox:
+
+```sh
+node Tests/SessionBrowser.mjs out/session
+```
+
+This launches a temporary headless profile and a fresh synthetic database;
+no npm install is needed. Set `FIREFOX` to the executable path if necessary.

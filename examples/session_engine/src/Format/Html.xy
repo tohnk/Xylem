@@ -1,18 +1,20 @@
-format module Format.Html exposing (Html, Tag(..), Attr(..), text, node, dom, document, preview, test_html)
+format module Format.Html exposing (Html, Tag(..), Attr(..), text, node, slotLink, dom, document, preview, desk, test_html)
 
 import Format.Style
+import Format.DeskStyle
 import Format.Follow
 import Std.Json exposing (JsonValue(..))
 
 -- Only inert elements and quoted attributes. In particular, no arbitrary
 -- names, event handlers, URLs, inline CSS, or raw fragment constructor.
 data Html = Fragment String
-data Tag = Main | Header | H1 | H2 | Ol | Li | Div | Span | P | Code
+data Tag = Nav | Main | Header | H1 | H2 | Ol | Li | Div | Span | P | Code
 data Attr = Class String | AriaLabel String
 
 name : Tag -> String
 name tag =
   case tag
+    | Nav -> "nav"
     | Main -> "main"
     | Header -> "header"
     | H1 -> "h1"
@@ -75,25 +77,38 @@ node tag attrs children =
       body = Array.fold &children (String.pushChar start '>') child
   in Fragment (String.pushChar (append (append body &"</") &t) '>')
 
+-- Navigation is only a decimal relative link. In particular it is not
+-- a general href attribute, nor part of the wire element vocabulary.
+slotLink : Int -> Bool -> Array Html -> Html
+slotLink slot current children =
+  let flag = case
+        | current -> " aria-current=\"page\""
+        | otherwise -> ""
+      start = String.concat &["<a href=\"", String.fromInt slot, "\"", flag, ">"]
+  in Fragment (append (Array.fold &children start child) &"</a>")
+
 -- The stylesheet is fixed at compile time. Neither a journal nor a view
 -- can put a string into the raw-text context inside <style>.
-render : Bool -> &String -> Html -> String
-render live title (Fragment body) =
+render : Bool -> String -> &String -> Html -> String
+render live sheet title (Fragment body) =
   let (policy, script) = case
         | live -> ("", String.concat &["<script>", Follow.script (), "</script>"])
         | otherwise -> ("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">", "")
   in String.concat
     &[ "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">", policy
      , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-     , "<title>", escaped "" title, "</title>\n<style>\n", Style.sheet (), "</style></head>\n<body>", body, script, "</body></html>"
+     , "<title>", escaped "" title, "</title>\n<style>\n", sheet, "</style></head>\n<body>", body, script, "</body></html>"
      ]
 
 document : &String -> Html -> String
-document title body = render False title body
+document title body = render False (Style.sheet ()) title body
 
 -- The live document is only served alongside its HTTP policy header.
 preview : &String -> Html -> String
-preview title body = render True title body
+preview title body = render True (Style.sheet ()) title body
+
+desk : &String -> Html -> String
+desk title body = render True (DeskStyle.sheet ()) title body
 
 test_html : Unit -> Bool
 test_html () =

@@ -21,7 +21,7 @@ Proof counts and trap coverage are useful regression indicators, not goals
 in isolation. Keep the policy that every declared proof must check, even in a
 sketch. Don't add surface language or runtime features just to fill a backlog.
 
-### Campaign 76–90
+### Campaign 76–90 (completed)
 
 | Rounds | Focus |
 |---|---|
@@ -305,6 +305,43 @@ proofs name `Core.Session.cursor` and `Core.Game.restore`. That's intended.
 The optimization targets edit latency, not cold verification: cold times
 were 811, 2933 and 4356 ms versus 808, 2923 and 4330 ms before selection.
 
+### Read-only session desk (rounds 86–90)
+
+[Run the demo](examples/session_engine#session-desk) with four synthetic
+conversations. No Freehand files, provider keys or browser commands.
+
+- **86 · Choose the scope.** The operator names one to eight distinct
+  durable session IDs. A fresh loopback URL grants read access to exactly
+  this set. No database enumeration. Keep the old single-session `serve`
+  command and its wire format separate. [Delivery](examples/session_engine/src/Core/Delivery.xy)
+  resolves the slot and checks the session of a reconnect.
+- **87 · One consistent read.** [Restore](examples/session_engine/src/Shell/Store.xy)
+  the selected logs in order in a single read-only transaction. No locks
+  span rendering, sending or sleeping. Missing and invalid logs fail the
+  page. An interrupted follow doesn't send a false sync. External SQLite
+  writers can remove WAL side files on close; don't open a writable
+  fallback or ignore locking to make a read succeed.
+- **88 · Render a conversation.** [Desk](examples/session_engine/src/Format/Desk.xy)
+  shows first-line titles, statuses, accepted events and tool frames on
+  desktop and mobile. Ordinary links give each selection its own document.
+  A page works without JavaScript. The active timeline and its status
+  follow new commits; inactive titles and badges are a snapshot.
+- **89 · Test switching.** Scope `id` and `sync` to `SESSION:POSITION`.
+  Never round a session ID through JS numbers. [Native tests](Tests/SessionDesk.py)
+  cover equal cursors, simultaneous commits, 64-event pages, interruptions,
+  all eight slots in a changing database, corruption and process restart.
+  [Firefox](Tests/SessionBrowser.mjs) compared 344 entries over 24 views
+  to both SQLite and CLI output, including history navigation, an outage,
+  130 new frames, 64-bit endpoints, stale callbacks and disabled script.
+- **90 · Check and review.** Native Hammer rediscovers the six new
+  [selection laws](examples/session_engine/src/Core/Delivery.hol), including
+  the exact result for any supplied resume pair. The [session suite](Tests/SessionEngine.lean)
+  now covers 81 behavioral statements across four application modules and
+  rejects 34 strict-safe mutations. The project passes 34 strict obligations
+  including `Net.Sse`. These statements cover pure decisions, not HTTP,
+  rendering, database behavior or event delivery. [Keep HTML local](examples/session_engine/TRANSPORT.md#scoped-navigation-rounds-8690):
+  two layouts share a timeline, but both still serve the same application.
+
 ### Engineering decisions and backlog
 
 - Keep explicit closure capture ownership, even for lambdas immediately passed
@@ -318,9 +355,9 @@ were 811, 2933 and 4356 ms versus 808, 2923 and 4330 ms before selection.
   primitive. Consider a checked invalid-ID path for `GcArena`; do not assume
   arbitrary IDs valid. Sorting and library progress are tracked below and in
   the [per-function baseline](Tests/stdlib-coverage.txt).
-- Revisit read-only multi-session presentation and test the HTML helpers
-  against another page before extracting a package. Keep editor support and
-  code-to-proof navigation in view as the checking API evolves.
+- Try the HTML helpers in a different application before extracting a
+  package. Define authorization and recovery before browser-issued actions.
+  Keep editor support and code-to-proof navigation in view as the checking API evolves.
 
 ## Elm-inspired application architecture
 

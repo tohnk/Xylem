@@ -22,13 +22,14 @@ An old browser URL must **not** authorize a new process after a restart.
 ## Boundaries chosen before adding a listener (round 37)
 
 This is an example for **local synthetic data**, not a reusable HTTP server.
-The operator chooses a trusted, dedicated SQLite path and one session on the
-command line. A local process with access to the file, terminal output or
+The operator chooses a trusted, dedicated SQLite path and one session
+(`serve`) or a fixed selection (`desk`, below) on the command line.
+A local process with access to the file, terminal output or
 browser history is outside this demo's trust boundary. Do not use a proxy,
 port forwarding, shared browser profile or real conversations.
 
-- Only the explicit `serve` mode binds a socket. Bind **IPv4 127.0.0.1, port
-  zero**. Print one URL on stdout. Its random path, from 24 OS-random bytes,
+- Only explicit `serve` and `desk` modes bind a socket. Bind **IPv4
+  127.0.0.1, port zero**. Print one URL on stdout. Its random path, from 24 OS-random bytes,
   grants read access until exit; never print it in errors or request logs.
   No cookies, CORS, redirects, external assets, analytics or cache. A URL
   capability can be copied or retained in history; it isn't user identity.
@@ -47,7 +48,7 @@ port forwarding, shared browser profile or real conversations.
 - The server is **never** a writer. Open the selected session read-only
   after request validation. Do not convert a failed read into a successful
   empty snapshot. The same store bounds and revalidation apply as for the
-  CLI. Keep paths, SQL errors and other sessions out of responses. The
+  CLI. Keep paths, SQL errors and unlisted sessions out of responses. The
   journal itself is sensitive, including every tool name and result.
 - A short SSE stream can go away at any byte. Finish each event with a
   blank line. Each ID must refer to exactly one accepted position, never
@@ -116,3 +117,56 @@ rules all reflect the journal. Before extracting a package, try a second
 independent page, separate safe fragment construction from document policy,
 and test both backends' escaping and nesting requirements. Do not generalize
 the follow protocol into arbitrary DOM instructions.
+
+## Scoped navigation (rounds 86–90)
+
+[Try the desk](README.md#session-desk). A single capability grants read
+access to the entire **explicit selection**, not all sessions in a database.
+The selection is fixed at startup. Slots are not additional secrets. All
+connection, header, cache and lifetime limits above still apply. Neither
+viewer accepts the other's stream routes; `desk` has no raw journal route.
+
+| Relative GET | Meaning |
+|---|---|
+| `./` | Full document for the first slot. |
+| `S` | Full document for slot `S`, canonical decimal `0`–`7` within the selection. |
+| `S/changes?after=N` | At most 64 presentation updates for that slot after position `N`. |
+
+- Validate one to eight distinct IDs before printing a URL. On a page
+  request [restore](src/Shell/Store.xy) every selected journal in order
+  under one **read-only transaction**, validating heads, limits and every
+  transition. A missing or invalid journal fails the whole page (503).
+  Render only after closing the transaction. Unselected slots contribute
+  their ID, status and at most 48 Unicode scalar values from the first
+  line of the first submission, including a truncation marker if needed.
+  Only the open timeline is transmitted in full.
+- Navigation uses ordinary relative links, not a tab variable and a
+  second cache of histories. A new document binds its link and session
+  text once. The [adapter](src/Format/Follow.xy) stops on `pagehide`,
+  reconnects on `pageshow` and ignores callbacks from a replaced source.
+  The next offset always comes from the applied prefix, not the last
+  attempted request. A follow reads only the chosen key; updates to other
+  slots first become visible on a fresh page load.
+- `id: SESSION:POSITION` uses canonical signed decimal session text and
+  a nonnegative cursor. A final `sync` carries this same pair in **data**,
+  without advancing the ID. Treat session text as text, not a JS number.
+  The selected slot determines the key, never a `Last-Event-ID`. If
+  supplied it must name that exact key, including when two logs have the
+  same length. Bad syntax, unconfigured slots and foreign IDs get the same
+  404. Rewinds or future positions get 409. A browser rejects wrong or
+  out-of-order updates before an append. As with `serve`, these cursors
+  assume append-only history and no file replacement or key reuse.
+- [Six additional laws](src/Core/Delivery.hol) specify the slot choice and
+  resume checks, including the complete decision on a supplied pair. The
+  [wire test](../../Tests/SessionDesk.py) compares native changes with fresh
+  HTML, CLI and SQLite reads. The [optional Firefox test](../../Tests/SessionBrowser.mjs)
+  observes real links, Back/Forward, reconnect, delayed callbacks and
+  script-free rendering. These are tests, not proofs of HTML, the database
+  or browser execution.
+
+**Keep the HTML helpers in the example.** The journal and desk reuse the
+same escaped timeline and restricted change format. The only new link
+constructor accepts an integer, not an arbitrary URL; links never appear
+in streamed nodes. A second layout for the same journal isn't independent
+evidence for a shared package. Separate document policy and test an unrelated
+page before generalizing the element vocabulary or navigation.

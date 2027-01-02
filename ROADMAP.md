@@ -69,6 +69,67 @@ The remaining high-value step is understanding which dependencies each proof
 actually needs, not trusting a serialized success bit. For the next five rounds,
 prioritize correctness of the exported assumptions over more cache machinery.
 
+### What the verification pipeline proves (round 51)
+
+The links are to Lean results, not just the compiler functions. Each row is a
+separate boundary. Passing the gates does **not** by itself prove refinement to
+a native machine execution.
+
+| Boundary | Checked now | Important missing implication |
+|---|---|---|
+| [Compile](Xylem/Proofs/Core/Compile.lean) | Propagate frontend failures, visit the typed DAG in order, preserve proof selection and public trap verdicts. | Consistency of all loader inputs and equivalence of the live session to clean checking. |
+| [Isar](Xylem/Proofs/Core/Isar.lean) | Reject outstanding core VCs, strip tainted definitions, withhold private implementation details, require closed theorem reports. | Exported facts and contracts mean the same thing after import, renaming and polymorphic instantiation. |
+| [HolKernel](Xylem/Proofs/Core/HolKernel.lean) | Refutation under explicit arithmetic model hypotheses, primitive trap lemmas and individual array laws against the interpreter. | A model of the entire logic and every rule, including all builtin observations. |
+| [HolExport](Xylem/Proofs/Core/HolExport.lean) | Closed exported bodies/goals, specific fail-closed cases, trap classification of primitive operations. | Full semantic correspondence for generated assumptions, conditions and definitions, especially callbacks, recursion and identities. |
+| [Eval](Xylem/Proofs/Core/Eval.lean) and [Lower](Xylem/Proofs/Core/Lower.lean) | Value typing and step results for supported IR, many individual lowering equations. | Whole typed programs lower with matching field layouts, scopes and behavior. A well-typed step can still trap. |
+| [Ownership](Xylem/Proofs/Core/Ownership.lean) | Local move/discharge checks, merging and region reachability. | Constructed regions cover every runtime flow across calls, captured values and channels. |
+
+### Runtime values and exported obligations (rounds 52–55)
+
+- **52–53 · Record parameters.** `s.item.x < Int.maxValue` is enough to
+  increment an `Int` field of a nested record. The exporter uses occurrences
+  in an obligation as hints, then **reconstructs** paths from the declared
+  parameters and visible, instantiated record layouts. It does not enumerate
+  recursive types. [Lean](Xylem/Proofs/Core/HolEntry.lean) proves every fact
+  so generated for `Int`, `Byte`, `Float` and `Float32`, assuming typed
+  interpreter inputs and agreement on layouts. No blanket bounds on HOL
+  variables, collection lengths or computed values. Vector component paths
+  through records are still separate work.
+- **54 · Boxes and bytes.** Explicit `Box` annotations and operations in
+  `.hol` erase the same indirection as the executable exporter. `Byte`
+  reuses the existing fixed-width rules (including both conversion directions),
+  without changing structural byte equality for strings. [Checked arithmetic
+  lemmas](Xylem/Proofs/Core/HolKernel.lean) cover the actual opcodes. This does
+  not model general wrapping arithmetic.
+- **55 · First compositional bridge.** [The Lean proof](Xylem/Proofs/Core/HolChecked.lean)
+  checks the outputs of `texprToHol` and `collectExprVCsAux` for trees of
+  `Int` literals, parameters, local aliases of input projections, `+`, `-`
+  and `*` within the translation depth limit. Given input and alias agreement,
+  a true path and the validity of **every** generated raw obligation with its
+  new assumptions, interpretation of the HOL term agrees with evaluation by
+  `evalBinary`, without traps. Not yet a proof about generating the aliases,
+  guards, calls, lowering the tree, or deriving semantic truth from kernel
+  acceptance. [Correspondence tests](Tests/HolEntry.lean) separately exercise
+  strict verification, false claims, generated arithmetic trees, intermediate
+  overflow and all 256 byte values against interpreter and native builds.
+  The [extended grid](scripts/check_arithmetic.py) runs 1,512 programs with
+  guarded nested fields, both tree shapes and all pairs of those three
+  operators. `python3 scripts/check_arithmetic.py` compares warm and cold
+  verdicts and diagnostics, plus interpreter results against Python integers.
+  Here 954 verified and 558 overflowed, including 43 whose **final** exact
+  answer would fit. This is a separate local experiment, not part of CI.
+- **Search regression.** A hosted strict replay of the erased `Std.StrSlice`
+  proofs timed out during discovery of `splitLoop_nonempty`. Hammer now tries
+  the push law of a scan's accumulator helper and integer equations for its
+  direct callees before instantiating other laws of the scan. In two local
+  runs of the [same suite](Tests/StringProofs.lean), `splitLoop_hit`,
+  `splitLoop_join` and `splitLoop_nonempty` went from 891/783/574 ms to
+  20/90/23 ms. No proof, deadline or kernel requirement was relaxed.
+
+Next formal target: guards and their path conditions. First take the new
+record and arithmetic support back to an application where the difference
+between permitted and impossible transitions matters.
+
 ### Engineering decisions and backlog
 
 - Keep explicit closure capture ownership, even for lambdas immediately passed

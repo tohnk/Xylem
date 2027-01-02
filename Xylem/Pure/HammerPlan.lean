@@ -668,6 +668,34 @@ private def recordLength (s : Focus) : Search Solved := do
   guard (!laws.isEmpty && !HolSteps.hasRecursiveDef t.theory [producer])
   inductionOn s (grindLeaf (producer :: laws)) v ty body
 
+/-- A recursive scan can delegate *both* building its accumulator and
+    computing a step size. Try just the helper's push law and integer
+    equations for direct callees. Other facts about the scan (including earlier
+    induction results) can be very costly to instantiate here. -/
+private def builderStep (s : Focus) : Search Solved := do
+  let t := s.target
+  let induct := t.goal matches .forall _ .int (.imp (.le _ (.var _ .int)) _)
+  let refs := (HolSteps.conclusionRefs t.goal).eraseDups
+  guard (induct || refs.contains "Array.push")
+  let [name] := refs.filter (fun n => HolSteps.hasRecursiveDef t.theory [n]) | failure
+  -- A base case doesn't take a step and usually needs no size law.
+  if !induct then
+    let .eq _ rhs := (HolSteps.conclusion 24 t.goal).2 | failure
+    guard (HolSteps.headName? rhs == some name)
+  let d <- need (t.theory.findDef name)
+  let deps := (termConstRefsChecked [] 96 d.body).filter (· != name)
+  let pushes := pushLaws t deps
+  guard (!pushes.isEmpty)
+  let equations := t.provedThms.filter fun (_, h) =>
+    match (peelForalls 24 h.concl).2 with
+    | .eq l _ => (HolSteps.headName? l).any deps.contains && holTermTy? 64 l == some .int
+    | _ => false
+  guard (!equations.isEmpty && equations.length <= 3)
+  let names := name :: pushes ++ equations.map Prod.fst
+  if induct then return <- strongInduction s (grindLeaf names)
+  let tactic := formatTacticCall "grind" names
+  return (.tactic tactic, <- need (replayHammerTactic t tactic).toOption)
+
 /-- A pointwise observation of a recursive builder or a comparison
     involving its output may only need the array laws of a *different*
     helper at the base case. Keep the recursive step to one unfolding. -/
@@ -754,6 +782,7 @@ private def search : Nat -> Focus -> Search Solved
     let t := s.target
     if depth > 0 && remaining > 1 then
       if let some done <- optional (recordLength s) then return done
+      if let some done <- optional (builderStep s) then return done
       if let some done <- optional (arrayInduction s) then return done
       if let some done <- optional (projectedInduction s) then return done
       if let some done <- optional (splitInduction s) then return done

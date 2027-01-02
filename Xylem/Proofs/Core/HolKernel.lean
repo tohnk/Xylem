@@ -1083,6 +1083,27 @@ theorem vc_byte_sub_no_trap {a b : Nat} (hVc : b ≤ a) :
     evalBinary .byteSub (.byte a) (.byte b) = .ok (.byte (a - b)) := by
   simp [evalBinary, hVc]
 
+/-- Remaining checked `Byte` operators, using the opcodes chosen by `Lower`.
+    The subtraction premise also justifies using difference in ℤ, not truncation. -/
+theorem vc_byte_arith_no_trap {a b : Nat} :
+    ((a : Int) + b ≤ 255 → evalBinary .byteAdd (.byte a) (.byte b) = .ok (.byte (a + b))) ∧
+    ((b : Int) ≤ a → evalBinary .byteSub (.byte a) (.byte b) = .ok (.byte (a - b)) ∧ ((a - b : Nat) : Int) = a - b) ∧
+    ((a : Int) * b ≤ 255 → evalBinary (.fixedMul .u8) (.byte a) (.byte b) = .ok (.byte (a * b))) ∧
+    ((b : Int) ≠ 0 → evalBinary (.fixedDiv .u8) (.byte a) (.byte b) = .ok (.byte (a / b)) ∧
+      evalBinary (.fixedMod .u8) (.byte a) (.byte b) = .ok (.byte (a % b))) := by
+  refine ⟨fun h => vc_byte_add_no_trap (by omega), fun h => ⟨vc_byte_sub_no_trap (by omega), by omega⟩,
+    fun h => ?_, fun h => ?_⟩
+  · have h : a * b ≤ 255 := Int.ofNat_le.mp (by simpa using h : Int.ofNat (a * b) ≤ Int.ofNat 255)
+    simp [evalBinary, h]
+  · have h : b ≠ 0 := by omega
+    simp [evalBinary, h]
+
+/-- The `fixedFromInt` split for `Byte` agrees with the two runtime constructors. -/
+theorem byte_fromInt_model (n : Int) (name : String) :
+    evalUnary .byteFromInt (.int n) (.adt name) =
+      if byteFormat.lo ≤ n ∧ n ≤ byteFormat.hi then .ok (.ctor name 1 [.byte n.toNat]) else .ok (.ctor name 0 []) := by
+  by_cases h : 0 ≤ n ∧ n ≤ 255 <;> simp [evalUnary, byteFormat, h]
+
 /-- `ofInt` in the model behind `HolFixedInt`: any fixed value will do for an `n` that does not fit. -/
 def fixedOfIntModel (f : HolFixedInt) (n : Int) : Int := if f.lo ≤ n ∧ n ≤ f.hi then n else f.lo
 

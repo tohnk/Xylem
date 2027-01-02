@@ -196,7 +196,10 @@ structure HolFixedInt where
   hi : Int
   deriving Repr
 
+def byteFormat : HolFixedInt := { toInt := "Byte.toInt", ofInt := "Byte.lit", lo := 0, hi := 255 }
+
 def holFixedInt? : HolTy -> Option HolFixedInt
+  | .byte => some byteFormat
   | .adt "Int32" [] => some { toInt := "Int32.toInt", ofInt := "Int32.ofInt", lo := i32Min, hi := i32Max }
   | .adt "UInt32" [] => some { toInt := "UInt32.toInt", ofInt := "UInt32.ofInt", lo := 0, hi := Int.ofNat u32Max }
   -- `UInt64.toInt` is the program's function, which returns a `Maybe`.
@@ -215,7 +218,6 @@ def holAtomBounds? (fn : String) (headTy : HolTy) : Option (Int × Option Int) :
   | "Array.length", .arrow (.array _) .int => some (0, none)
   | "Arena.len", .arrow (.arena _) .int => some (0, none)
   | "String.length", .arrow .string .int => some (0, none)
-  | "Byte.toInt", .arrow .byte .int => some (0, some 255)
   | "Char.toInt", .arrow .char .int => some (0, some 0x10FFFF)
   | "UInt64.wrappingToInt", .arrow (.adt "UInt64" []) .int => some (i64Min, some i64Max)
   | _, .arrow ty .int => (holFixedInt? ty).bind fun f => if fn == f.toInt then some (f.lo, some f.hi) else none
@@ -2345,7 +2347,7 @@ private def wordExpr : Nat -> HolTy -> HolTerm -> Except String (BitWires.Expr �
       if let .intLit n := x then
         let literal := match holFixedInt? ty with
           | some f => op == f.ofInt && f.lo <= n && n <= f.hi
-          | none => ty == .byte && op == "Byte.lit" && 0 <= n && n <= 255
+          | none => false
         if literal && src == .int then return (.lit (n % (2 ^ width : Int)).toNat, [])
       unless wordCast? op src dst do return <- atom
       let (arg, hs) <- wordExpr fuel src x
@@ -4382,14 +4384,21 @@ private def fixedValueFact (th : Thm) : Except String Thm := do
   let some ty := holTermTy? 1024 a | .error "not a fixed-width integer"
   let some f := holFixedInt? ty | .error "not a fixed-width integer"
   let valA := HolTerm.fixedToInt f ty a
-  if equal then
-    let thEq <- Thm.rewriteTerm th (.eq valA valA) (.eq valA (.fixedToInt f ty b))
-    Thm.eqMp thEq (<- Thm.refl valA)
-  else
-    let thImp <- fixedEqOfValues f ty a b
-    let differ := HolTerm.not (.eq valA (.fixedToInt f ty b))
-    let th1 <- Thm.impIntro thImp.concl (<- Thm.arithDecide [thImp.concl, th.concl] differ)
-    Thm.mp (<- Thm.impIntro th.concl (<- Thm.mp th1 thImp)) th
+  let fact ←
+    if equal then
+      let thEq <- Thm.rewriteTerm th (.eq valA valA) (.eq valA (.fixedToInt f ty b))
+      Thm.eqMp thEq (<- Thm.refl valA)
+    else
+      let thImp <- fixedEqOfValues f ty a b
+      let differ := HolTerm.not (.eq valA (.fixedToInt f ty b))
+      let th1 <- Thm.impIntro thImp.concl (<- Thm.arithDecide [thImp.concl, th.concl] differ)
+      Thm.mp (<- Thm.impIntro th.concl (<- Thm.mp th1 thImp)) th
+  -- Keep byte equality itself for string and bit proofs. Arithmetic also needs
+  -- the derived `Byte.toInt x ≠ 255`, not `Byte.toInt x ≠ Byte.toInt 255u8`.
+  if (a matches .app _ (.intLit _)) || (b matches .app _ (.intLit _)) then
+    let (_, eq) ← reduceArrayWithProof 4 [] fact.concl
+    Thm.eqMp eq fact
+  else return fact
 
 /-- Find the first `ite` condition occurring inside `t` (for automatic `Thm.byCases` splitting). -/
 def findFirstIteCond (fuel : Nat) (t : HolTerm) : Option HolTerm :=

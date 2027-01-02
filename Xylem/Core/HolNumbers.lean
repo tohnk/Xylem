@@ -7,7 +7,7 @@ What the number and vector operations of a program mean in proofs. The HOL expor
 `.hol` files share these definitions, so `e.hp - 5i32` is the same term in a program and in a theorem
 about it.
 
-- **`Int32`, `UInt32`, `UInt64`:** `a + b` is `ofInt (toInt a + toInt b)`, comparisons compare the
+- **`Byte`, `Int32`, `UInt32`, `UInt64`:** `a + b` is `ofInt (toInt a + toInt b)`, comparisons compare the
   values, and the trap condition is that the exact result fits (`HolFixedInt`).
 - **`Float32`:** like `Float`, operations are rounded, not real arithmetic. The trap condition is
   that the result is finite. Selectors can be unfolded without reasoning about rounding.
@@ -135,14 +135,10 @@ def HolTerm.fixedValue (f : HolFixedInt) (ty : HolTy) (t : HolTerm) : HolTerm :=
   | .app (.const c _) (.intLit n) => if c == f.ofInt && f.lo <= n && n <= f.hi then .intLit n else .fixedToInt f ty t
   | _ => .fixedToInt f ty t
 
-def HolTerm.byteBin (op : String) (a b : HolTerm) : HolTerm :=
-  .app (.app (.const s!"Byte.{op}" (.arrow .byte (.arrow .byte .byte))) a) b
-
 /-- `a op b` at the numeric or vector type `ty`. -/
 def holNumBin? (op : HolNumOp) (ty : HolTy) (a b : HolTerm) : Option HolTerm :=
   match ty with
   | .int => some (op.onInt a b)
-  | .byte => some (.byteBin op.name a b)
   | .float =>
     match op with
     | .add => some (.floatAdd a b)
@@ -173,7 +169,6 @@ def holNumLess? (orEq : Bool) (ty : HolTy) (a b : HolTerm) : Option HolTerm :=
   let onInt := if orEq then HolTerm.le else HolTerm.lt
   match ty with
   | .int => some (onInt a b)
-  | .byte => some (onInt (.byteToInt a) (.byteToInt b))
   | .float => some (if orEq then .floatLe a b else .floatLt a b)
   | _ =>
     match holFixedInt? ty with
@@ -182,6 +177,8 @@ def holNumLess? (orEq : Bool) (ty : HolTy) (a b : HolTerm) : Option HolTerm :=
 
 /-- `a == b` in a program. Fixed-width integers are compared by value, which lets arithmetic use the result. -/
 def holNumEq (ty : HolTy) (a b : HolTerm) : HolTerm :=
+  -- String byte-match and bit proofs use equality at Byte, not Int.
+  if ty == .byte then .eq a b else
   match holFixedInt? ty with
   | some f => .eq (a.fixedValue f ty) (b.fixedValue f ty)
   | none => .eq a b
@@ -208,8 +205,8 @@ def holNumSafe? (op : HolNumOp) (ty : HolTy) (a b : HolTerm) : Option (String ×
   | .int =>
     if isDiv then some ("div_by_zero", divides i64Min a b) else some ("int_overflow", .inI64 (op.onInt a b))
   | .byte =>
-    let a := HolTerm.byteToInt a
-    let b := HolTerm.byteToInt b
+    let a := a.fixedValue byteFormat .byte
+    let b := b.fixedValue byteFormat .byte
     match op with
     | .add | .mul => some ("byte_overflow", .le (op.onInt a b) (.intLit 255))
     | .sub => some ("byte_overflow", .le b a)
@@ -280,6 +277,9 @@ def uint64ToInt (x : HolTerm) : Option HolTerm :=
 def numberCall? (name : String) (args : List HolTerm) : Option HolTerm :=
   match name, args with
   | "Vec2.new", [_, _] | "Vec3.new", [_, _, _] | "Vec4.new", [_, _, _, _] => some (.vecNew args.length args)
+  | "Byte.fromInt", [n] => fixedFromInt .byte n
+  | "Byte.add", [a, b] => holNumBin? .add .byte a b
+  | "Byte.sub", [a, b] => holNumBin? .sub .byte a b
   | "Int32.fromInt", [n] => fixedFromInt (.adt "Int32" []) n
   | "UInt32.fromInt", [n] => fixedFromInt (.adt "UInt32" []) n
   | "UInt64.fromInt", [n] => fixedFromInt (.adt "UInt64" []) n

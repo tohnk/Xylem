@@ -136,9 +136,7 @@ private def fixedLiteral (file : String) (line : Nat) (n : Int) (ty : HolTy) : E
   | some f =>
     if f.lo <= n && n <= f.hi then .ok (.fixedOfInt f ty (.intLit n))
     else .error { file := file, line := line, message := s!"`{n}` does not fit in `{ty.render}`" }
-  | none =>
-    if ty == .byte && 0 <= n && n <= 255 then .ok (.byteLit n.toNat)
-    else .error { file := file, line := line, message := s!"`{n}` does not fit in `{ty.render}`" }
+  | none => .error { file := file, line := line, message := s!"`{n}` does not fit in `{ty.render}`" }
 
 private def buildFloatLit (intStr fracStr : String) (expSign : Int) (expStr : String) : Option Float :=
   let intVal := intStr.toNat?.getD 0
@@ -435,6 +433,7 @@ private def parseHolTy (fuel : Nat) (st : IPState) : Except VerifyError (HolTy Ã
       | .ident "Char" => .ok (.char, s.advance)
       | .ident "String" => .ok (.string, s.advance)
       | .ident "Unit" => .ok (.unit, s.advance)
+      | .ident "Box" => parseHolTy fuel' s.advance -- same value erasure as `inferTyToHol`
       | .ident "Array" => do
         let (elem, s1) <- parseHolTy fuel' s.advance
         return (.array elem, s1)
@@ -838,6 +837,7 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
                   let builtinHeads :=
                     ["inI64", "inByte", "isFinite", "Float.isFinite",
                      "Int.quot", "Int.rem", "Ord.compare", "Int.compare", "Bool.compare", "Unit.compare",
+                     "Box.new", "Box.get", "Box.unbox",
                      "Byte.toInt", "Byte.fromInt", "Byte.add", "Byte.sub", "Byte.compare",
                      "Char.fromInt", "Char.toInt", "Char.compare",
                      "Float.le", "Float.lt", "Float.gt", "Float.ge", "Float.compare",
@@ -908,6 +908,8 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
         | .const name (.tvar "_builtin"), [] =>
           .error { file := s.file, line := s.peek.line, message := s!"built-in HOL operator `{name}` requires arguments" }
         | _, [] => return (head, s2)
+        | .const "Box.new" (.tvar "_builtin"), [a] | .const "Box.unbox" (.tvar "_builtin"), [a]
+        | .const "Box.get" (.tvar "_builtin"), [a] => return (a, s2)
         | .const "inI64" (.tvar "_builtin"), [a] => return (HolTerm.inI64 a, s2)
         | .const "inByte" (.tvar "_builtin"), [a] => return (HolTerm.inByte a, s2)
         | .const "Byte.toInt" (.tvar "_builtin"), [a] => return (HolTerm.byteToInt a, s2)
@@ -944,12 +946,6 @@ private def parseHolTerm (fuel : Nat) (thy : HolTheory) (varEnv : List (String Ã
           return (.app (.app (.const "Bool.compare" (.arrow .bool (.arrow .bool (.adt "Ordering" [])))) a) b, s2)
         | .const "Unit.compare" (.tvar "_builtin"), [a, b] =>
           return (.app (.app (.const "Unit.compare" (.arrow .unit (.arrow .unit (.adt "Ordering" [])))) a) b, s2)
-        | .const "Byte.add" (.tvar "_builtin"), [a, b] =>
-          return (.app (.app (.const "Byte.add" (.arrow .byte (.arrow .byte .byte))) a) b, s2)
-        | .const "Byte.sub" (.tvar "_builtin"), [a, b] =>
-          return (.app (.app (.const "Byte.sub" (.arrow .byte (.arrow .byte .byte))) a) b, s2)
-        | .const "Byte.fromInt" (.tvar "_builtin"), [a] =>
-          return (.app (.const "Byte.fromInt" (.arrow .int (.adt "Maybe" [.byte]))) a, s2)
         | .const "Byte.compare" (.tvar "_builtin"), [a, b] =>
           return (.app (.app (.const "Byte.compare" (.arrow .byte (.arrow .byte (.adt "Ordering" [])))) a) b, s2)
         | .const "Char.fromInt" (.tvar "_builtin"), [a] =>

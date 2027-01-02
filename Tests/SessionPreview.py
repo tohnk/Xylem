@@ -209,11 +209,21 @@ def boundaries(db, rows):
         with connect(url) as sock:
             start = time.monotonic()
             while True:
-                sock.sendall(b'G')
+                # A write racing the deadline may leave unread data at the
+                # peer, causing TCP reset rather than EOF. Still check for
+                # any response bytes, and keep the absolute deadline.
+                try:
+                    sock.sendall(b'G')
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 if select.select([sock], [], [], 0.15)[0]:
-                    assert not sock.recv(100)
+                    try:
+                        assert not sock.recv(100)
+                    except ConnectionResetError:
+                        pass
                     break
                 assert time.monotonic() - start < 5
+            assert time.monotonic() - start < 5
     assert json.loads(run('read', db, 7, 0)) == [1, 7, rows]
 
 

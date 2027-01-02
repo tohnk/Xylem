@@ -33,6 +33,8 @@ import Xylem.Proofs.Core.DropReuse
 import Xylem.Proofs.Core.HoistDropsHeapSafety
 import Xylem.Proofs.Core.HolKernel
 import Xylem.Proofs.Core.HolExport
+import Xylem.Proofs.Core.HolEntry
+import Xylem.Proofs.Core.HolChecked
 import Xylem.Proofs.Core.Isar
 import Xylem.Proofs.Core.Compile
 import Xylem.Proofs.Core.Totality

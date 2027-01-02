@@ -1174,7 +1174,7 @@ private def fixedIntHolLit (w : IntWidth) (n : Int) : HolTerm :=
   | .i32 => fixedLit (.adt "Int32" [])
   | .u32 => fixedLit (.adt "UInt32" [])
   | .u64 => fixedLit (.adt "UInt64" [])
-  | .u8 => .app (.const "Byte.lit" (.arrow .int .byte)) (.intLit n)
+  | .u8 => fixedLit .byte
 
 private def isFixedWidthScalarAdt (adtName : String) : Bool :=
   adtName == "Int32" || adtName == "UInt32" || adtName == "UInt64"
@@ -1864,6 +1864,53 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
               | .charLit c _ => .ok (.ite (.eq sH (.charLit c)) bH acc)
               | _ => .error "HOL export: unsupported pattern before final arm in scalar `case`") lastH
 
+/-- Read only the *declared* shape of a visible record.
+    The occurrence in a VC is a hint about which field to look at, not evidence
+    about the field's type. In particular never traverse arbitrary constructors. -/
+def entryFields? (adts : List HolAdtDef) (ty : HolTy) : Option (String × List HolTy) := do
+  let .adt name args := ty | none
+  let r ← adts.find? (·.name == name)
+  let [ctor] := r.ctors | none
+  guard (!r.recordFields.isEmpty && r.recordFields.length == ctor.fieldTys.length &&
+    ctor.name == name && r.typeParams.length == args.length)
+  let fields ← (ctor.fieldTys.mapM (substHolTyChecked 64 (r.typeParams.zip args))).toOption
+  return (name, fields)
+
+/-- Reconstruct just the paths requested by an obligation, never a recursive
+    expansion of a type. A path must start at a runtime parameter. The only
+    subsequent operation is selecting a named field in declaration order. -/
+def entryProjection? (adts : List HolAdtDef) (roots : List (String × HolTy)) :
+    HolTerm → Option (HolTerm × HolTy)
+  | .var n _ => do
+    let ty ← roots.lookup n
+    return (.var n ty, ty)
+  | .matchCtor base _ [(_, bs, .var selected _)] _ => do
+    let (t, ty) ← entryProjection? adts roots base
+    let (name, fields) ← entryFields? adts ty
+    let names := bs.map Prod.fst
+    guard (names.length == fields.length && !hasDupStrings names)
+    let i ← names.idxOf? selected
+    let ft ← fields[i]?
+    return (.matchCtor t name [(name, names.zip fields, .var selected ft)] ft, ft)
+  | _ => none
+
+/-- Only scalar runtime facts. Don't assert an upper bound on the length of
+    a mathematical array, or the representability of a computed result. -/
+def entryFieldFact? (t : HolTerm) : HolTy → Option HolTerm
+  | .int => some (.inI64 t)
+  | .byte => some (.inByte t)
+  | .float => some (.isFinite t)
+  | .adt "Float32" [] => some (.isFinite32 t)
+  | _ => none
+
+def entryFieldHyps (adts : List HolAdtDef) (roots : List (String × HolTy))
+    (terms : List HolTerm) : List HolTerm :=
+  if !roots.any (fun (_, ty) => (entryFields? adts ty).isSome) then []
+  else (terms.foldl (fun acc t => collectSubterms 64 t acc) []).filterMap fun hint => do
+    let .matchCtor .. := hint | none
+    let (t, ty) ← entryProjection? adts roots hint
+    entryFieldFact? t ty
+
 structure RawVC where
   kind : String
   span : Span
@@ -1871,6 +1918,10 @@ structure RawVC where
   hyps : List HolTerm
   prop : HolTerm
   deriving Repr
+
+/-- Prepend, so the branch-specific context remains next to the goal. -/
+def RawVC.withEntryFields (adts : List HolAdtDef) (roots : List (String × HolTy)) (vc : RawVC) : RawVC :=
+  { vc with hyps := entryFieldHyps adts roots (vc.prop :: vc.hyps) ++ vc.hyps }
 
 /-- Options controlling Stage 8 modular HOL export & opt-in trap VCs (`no_traps_in_core`). -/
 structure HolExportOpts where
@@ -1884,6 +1935,7 @@ structure HolExportOpts where
 
 /-- The recursion graph belongs to the module, not the caller-supplied export options. -/
 structure VCContext extends HolExportOpts where
+  entryAdts : List HolAdtDef := []
   recursive : String -> String -> Except TotalityError Bool
 
 /-- Collect VCs across a `TExpr` under `HolExportOpts`:
@@ -1993,7 +2045,8 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
               .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ entryParamTypeHypsFor hps ++ nestedHyps)
             | _ => .error "HOL VC generation: unsupported lambda parameter pattern")
           (env, allBinders, extraBinders, pathHyps)
-      collectExprVCsAux opts fuel' tm caller callerDecH preconds lEnv lAll lExtra lHyps body
+      let vcs ← collectExprVCsAux opts fuel' tm caller callerDecH preconds lEnv lAll lExtra lHyps body
+      return vcs.map (RawVC.withEntryFields opts.entryAdts (lAll.drop allBinders.length))
     | .unary op arg ty sp => do
       let subVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps arg
       if !opts.emitTrapVcs then .ok subVCs
@@ -2590,6 +2643,7 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
       .ok (a ++ r)
     let holDefs <- tm.functions.mapM (exportFnDef tm preconds)
     let ctx : VCContext := { toHolExportOpts := opts
+                             entryAdts := holAdts
                              recursive := if opts.emitDecreasesVcs then recursiveCalls tm else fun _ _ => .ok true }
     let obligations <-
       if tm.layer != .core then .ok []
@@ -2648,7 +2702,7 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
                 let dVCs <- collectExprVCsAux ctx 512 tm f none preconds initEnv initAll initExtra baseHyps decExpr
                 .ok (some mEntry, dVCs)
             let bodyVCs <- collectExprVCsAux ctx 512 tm f callerDecH preconds initEnv initAll initExtra baseHyps f.body
-            let rawVCs := decMeasureVCs ++ bodyVCs
+            let rawVCs := (decMeasureVCs ++ bodyVCs).map (RawVC.withEntryFields holAdts initAll)
             let numbered <-
               ((List.range rawVCs.length).zip rawVCs).mapM fun (idx, rvc) => do
                 let vcName := s!"{f.displayName}_{rvc.kind}_{idx + 1}"

@@ -41,7 +41,7 @@ private def publicCoverage (iface : VerifiedInterface) (status : TrapStatus) :
       some (s!"{iface.moduleName}.{name}", result)
 
 private def coverageError (e : VerifyError) : String :=
-  s!"{e.file}:{e.line}:1: error: {e.message}"
+  e.render
 
 /-- Recover the rest of a failed module's checks for diagnostics. Keep the original strict
     failure even when all local obligations close (for instance, a blocked import). -/

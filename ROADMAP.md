@@ -4,6 +4,88 @@
 tracks implementation milestones. This document sets priorities for upcoming work, not new
 language rules or a list of features available today.
 
+## How to choose the next work
+
+Keep four tracks in view. At each five-round checkpoint ask which result
+would most improve the next real program. Every fifteen rounds reconsider
+the mix, including work the applications haven't prompted yet.
+
+| Track | Question | Useful evidence |
+|---|---|---|
+| Applications | Can we express the system we want? | Recover a session or replay a game without repeating a command. |
+| Language and tooling | Is it pleasant to change? | Time a small edit, diagnose a mistake and repair it. |
+| Formal foundations | What justifies the guarantee? | Connect actual checks to executable semantics, with explicit hypotheses. |
+| Empirical validation | What did we miss? | Compare clean and incremental checks, interpreter and native execution; reject incorrect variants. |
+
+Proof counts and trap coverage are useful regression indicators, not goals
+in isolation. Keep the policy that every declared proof must check, even in a
+sketch. Don't add surface language or runtime features just to fill a backlog.
+
+### Campaign 46–60
+
+| Rounds | Focus |
+|---|---|
+| 46–50 | Measure whole-project checking, avoid repeated verification in an in-memory session, test invalidation and improve diagnostics. |
+| 51–55 | Map proof boundaries, justify runtime record facts in Lean, test boxed types and bytes and start a compositional export proof. |
+| 56–60 | Test durable command identity and uncertain outcomes with a synthetic worker, including interruption, cancellation and retries. No new browser authority. |
+
+### Checking while editing (rounds 46–50)
+
+- **46–47.** `check --timings` separates loading, frontend, proof selection,
+  module checks and lowering. Resolve proof headers once per project and skip
+  constructing a transitive call graph when the taint set is empty. Lean checks
+  [proof file selection](Xylem/Proofs/Core/Compile.lean) and [equivalence to the
+  original taint filter](Xylem/Proofs/Core/Isar.lean). The big costs are actual
+  proof checks, not file I/O. Ordinary, strict and unknown-callback proof
+  contexts are different; don't reuse one for another.
+- **48–49.** [In-memory checking](README.md#rechecking-while-editing) compares
+  complete typed modules, resolved proof text and path, per-module policy and
+  ordered verified interfaces, with bitwise comparison of float literals. A
+  private function still has to pass, but no longer changes the public trap
+  report just by existing. A [Lean theorem](Xylem/Proofs/Core/Compile.lean)
+  checks that projecting the report preserves all exported verdicts. The
+  [session tests](Tests/CheckSession.py) compare errors and successes against
+  fresh processes. This is regression evidence, not a proof of the session
+  driver. No persistent trust, daemon, editor or native build cache.
+- **50.** A missing core obligation points at the operation in `.xy`, shows
+  the required condition, path assumptions and record projections, and keeps
+  the obligation name. Failure to prove is not evidence that the operation traps.
+
+Median milliseconds from three independent sessions per application on the
+local Apple silicon development machine, measured at this checkpoint with
+[`scripts/bench_check.py`](scripts/bench_check.py). Wall time includes reloading
+and lowering; cold includes startup. Each successive edit changes only one
+file in a disposable copy. The proof-file edit forces replay without changing
+any theorem, and the private core edit adds a function. No LLVM build or link.
+
+| Project | Cold | Unchanged | View | Private core | Proof file |
+|---|---:|---:|---:|---:|---:|
+| Expression VM | 750 | 9 | 53 | 55 | 10 |
+| Session engine | 2695 | 24 | 70 | 230 | 186 |
+| Snake | 3789 | 26 | 78 | 186 | 132 |
+
+Changes to an early public interface can still cost almost a full cold check.
+The remaining high-value step is understanding which dependencies each proof
+actually needs, not trusting a serialized success bit. For the next five rounds,
+prioritize correctness of the exported assumptions over more cache machinery.
+
+### Engineering decisions and backlog
+
+- Keep explicit closure capture ownership, even for lambdas immediately passed
+  to a function. Do not infer a different lifetime from non-escape analysis.
+- Continue region-flow soundness (including graph construction, not just
+  reachability), verified interface semantics, type inference and lowering.
+- Extend wrapping and bitwise reasoning from demonstrated gaps; existing
+  [bit comparisons](#bytes-benchmark) already support some operations. Keep
+  a reproducible slow comparison goal before optimizing proof search for it.
+- Benchmark `Array.reserve` on real buffer construction before adding a
+  primitive. Consider a checked invalid-ID path for `GcArena`; do not assume
+  arbitrary IDs valid. Sorting and library progress are tracked below and in
+  the [per-function baseline](Tests/stdlib-coverage.txt).
+- Revisit multi-session presentation, an HTML package and game replay
+  inspection after the next recovery milestone. Keep editor support and
+  code-to-proof navigation in view as the checking API evolves.
+
 ## Elm-inspired application architecture
 
 **One way to organize state and effects, not one way to draw a screen.** Make the

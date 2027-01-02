@@ -28,7 +28,11 @@ structure VerifyError where
   file : String
   line : Nat
   message : String
+  column : Nat := 1
   deriving Repr, BEq
+
+def VerifyError.render (e : VerifyError) : String :=
+  s!"{e.file}:{e.line}:{e.column}: error: {e.message}"
 
 /-! ### 1. Lightweight Proof-File Lexer -/
 
@@ -1921,13 +1925,20 @@ def closeTaintLoop (defRefMap : List (String × List String)) (steps : Nat)
     if newlyTainted.isEmpty then tainted
     else closeTaintLoop defRefMap s' (newlyTainted ++ tainted)
 
+/-- Most goals have no partial or pending definitions. In that case there is
+    no need to walk every imported function body to rebuild the call graph. -/
+def stripFromSeeds (thy : HolTheory) (seeds : List String) : HolTheory :=
+  if seeds.isEmpty then thy else
+  let allDefNames : List String := thy.defs.map (·.name)
+  let defRefMap : List (String × List String) :=
+    thy.defs.map fun d => (d.name, termConstRefsChecked allDefNames 1024 d.body)
+  let tainted := closeTaintLoop defRefMap (thy.defs.length + 1) seeds
+  { thy with defs := thy.defs.filter (fun d => !tainted.contains d.name) }
+
 /-- Strip all `partial` functions, recursive functions with undischarged `decreases` VCs, and
     every transitive caller of them from `thy.defs` before checking an obligation or theorem. -/
 def stripTaintedTheory (tm : TModule) (thy : HolTheory) (obligations : List ProofObligation)
     (doneVCs : List (String × Thm)) : HolTheory :=
-  let allDefNames : List String := thy.defs.map (·.name)
-  let defRefMap : List (String × List String) :=
-    thy.defs.map fun d => (d.name, termConstRefsChecked allDefNames 1024 d.body)
   let partialDefNames : List String :=
     tm.functions.filterMap fun f => if f.isPartial then some f.displayName else none
   let pendingDecFns : List String :=
@@ -1935,8 +1946,7 @@ def stripTaintedTheory (tm : TModule) (thy : HolTheory) (obligations : List Proo
       if vc.kind == "decreases" && !(doneVCs.any (fun (n, _) => n == vc.name)) then
         some vc.fnName
       else none
-  let tainted := closeTaintLoop defRefMap (thy.defs.length + 1) (partialDefNames ++ pendingDecFns)
-  { thy with defs := thy.defs.filter (fun d => !tainted.contains d.name) }
+  stripFromSeeds thy (partialDefNames ++ pendingDecFns)
 
 /-- Are the two type lists equal up to renaming type variables? Proof files name them as they like. -/
 def sameUpToTypeVars (xs ys : List HolTy) : Bool :=
@@ -2123,6 +2133,35 @@ def withEarlyTermination (auto : Bool) (vcs : List ProofObligation) (decls : Lis
       return IsarDecl.obligationDecl vc.name (.byTactic .arith 1) 1
     early ++ decls
 
+/-- Display only. Keep the exact obligation name for an explicit proof. Distinguish
+    *not established* from a witness of failure. The checker uses the original goal. -/
+def missingObligation (tm : TModule) (vc : ProofObligation) : VerifyError :=
+  let why := match vc.kind with
+    | "int_overflow" => "the result fits its integer type"
+    | "byte_overflow" => "the result fits in a Byte (0 to 255)"
+    | "div_by_zero" => "the divisor is nonzero and the operation cannot overflow"
+    | "float_finite" => "the floating-point operation is defined and finite"
+    | "index_bounds" | "slice_bounds" => "the bounds are valid"
+    | "handle_valid" => "the handle is valid"
+    | "invalid_shift" => "the shift count is in range"
+    | "decreases" => "the recursion measure decreases within its domain"
+    | "assertion" => "the assertion holds"
+    | k => if k.startsWith "precondition_" then "the call satisfies its precondition" else "this check holds"
+  let fields := tm.records.map fun r => (r.displayName, r.fields.map Prod.fst)
+  let render (t : HolTerm) := t.renderWithFields fields
+  let rec explain (goal : HolTerm) (givens : List String) :=
+    match goal with
+    | .forall _ _ body => explain body givens
+    | .imp hyp body => explain body (render hyp :: givens)
+    | rest =>
+      let shown := (givens.take 8).reverse
+      let more := if givens.length > 8 then s!"\n    … {givens.length - 8} earlier assumptions" else ""
+      let context := if shown.isEmpty then "" else
+        "\n  Known on this path:" ++ more ++ String.join (shown.map ("\n    " ++ ·))
+      s!"  Required: {render rest}{context}"
+  { file := tm.file, line := vc.span.startPos.line, column := vc.span.startPos.col
+    message := s!"cannot establish that {why} in `{vc.fnName}`.\n{explain vc.goal []}\n  undischarged Layer 1 `core` proof obligation `{vc.name}` [{vc.kind}]" }
+
 /-- End-to-end modular Stage 8 verification for one module in topological DAG order:
     - Enforces strict `requires` boundary on Layer 2 (`format`) and Layer 3 (`shell`) modules.
     - Supports `noTrapsInCore = false` (default: zero auto trap VCs; checks `requires` + explicit `.hol` theorems)
@@ -2224,8 +2263,7 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
   if tm.layer == .core then
     match fullExport.obligations.find? (fun vc => !(dischargedVCs.any (fun (n, _) => n == vc.name))) with
     | some missing =>
-      throw { file := proofFile, line := 1
-            , message := s!"undischarged Layer 1 `core` proof obligation `{missing.name}` [{missing.kind}] at {tm.file}:{missing.span.startPos.line}:{missing.span.startPos.col}:\n  {missing.goal.render}" }
+      throw (missingObligation tm missing)
     | none => pure ()
 
   let iface0 <- buildVerifiedInterface tm fullExport.theory allPreconds userTheorems
@@ -2373,7 +2411,7 @@ def checkStrictCalls (tm : TModule) (noTrapsInCore : Bool) (upstreamIfaces : Lis
   if !noTrapsInCore then .ok ()
   else
     let fail (sp : Span) (msg : String) : Except VerifyError Unit :=
-      .error { file := tm.file, line := sp.startPos.line, message := msg }
+      .error { file := tm.file, line := sp.startPos.line, column := sp.startPos.col, message := msg }
     let unproven := upstreamFailures upstreamIfaces (·.proven)
     let badCall? :=
       if tm.layer != .core then none

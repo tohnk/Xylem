@@ -279,6 +279,20 @@ private theorem filter_length_le {α : Type} (p : α -> Bool) (xs : List α) :
     simp only [List.filter_cons, List.length_cons]
     cases p x <;> simp only [↓reduceIte, Bool.false_eq_true, List.length_cons] <;> omega
 
+/-- Skipping the graph walk without roots is extensionally the full taint filter. -/
+theorem stripFromSeeds_eq (thy : HolTheory) (seeds : List String) :
+    stripFromSeeds thy seeds =
+      let refs := thy.defs.map fun d => (d.name, termConstRefsChecked (thy.defs.map (·.name)) 1024 d.body)
+      let tainted := closeTaintLoop refs (thy.defs.length + 1) seeds
+      { thy with defs := thy.defs.filter (fun d => !tainted.contains d.name) } := by
+  cases seeds with
+  | cons => rfl
+  | nil =>
+    have noRoots (refs : List (String × List String)) (n : Nat) : closeTaintLoop refs (n+1) [] = [] := by
+      rw [closeTaintLoop]
+      simp
+    simp [stripFromSeeds, noRoots, List.filter_eq_self.mpr]
+
 /-- Every `partial` function in `tm` is guaranteed to be stripped from `stripTaintedTheory`. -/
 theorem stripTaintedTheory_strips_partial (tm : TModule) (thy : HolTheory)
     (obligations : List ProofObligation) (doneVCs : List (String × Thm))
@@ -286,7 +300,7 @@ theorem stripTaintedTheory_strips_partial (tm : TModule) (thy : HolTheory)
     ∀ d ∈ (stripTaintedTheory tm thy obligations doneVCs).defs, d.name ≠ f.displayName := by
   intro d hd hEq
   unfold stripTaintedTheory at hd
-  dsimp only at hd
+  simp only [stripFromSeeds_eq] at hd
   rcases List.mem_filter.mp hd with ⟨_, hNotTaint⟩
   let defRefMap := thy.defs.map fun df => (df.name, termConstRefsChecked (thy.defs.map (·.name)) 1024 df.body)
   let initTainted :=
@@ -314,7 +328,7 @@ theorem stripTaintedTheory_strips_undischarged_decreases (tm : TModule) (thy : H
     ∀ d ∈ (stripTaintedTheory tm thy obligations doneVCs).defs, d.name ≠ vc.fnName := by
   intro d hd hEq
   unfold stripTaintedTheory at hd
-  dsimp only at hd
+  simp only [stripFromSeeds_eq] at hd
   rcases List.mem_filter.mp hd with ⟨_, hNotTaint⟩
   let defRefMap := thy.defs.map fun df => (df.name, termConstRefsChecked (thy.defs.map (·.name)) 1024 df.body)
   let initTainted :=
@@ -345,7 +359,7 @@ theorem stripTaintedTheory_closed_under_calls (tm : TModule) (thy : HolTheory)
     (hCalls : d'.name ∈ termConstRefsChecked (thy.defs.map (·.name)) 1024 d.body) :
     d' ∈ (stripTaintedTheory tm thy obligations doneVCs).defs := by
   unfold stripTaintedTheory at hdSurv ⊢
-  dsimp only at hdSurv ⊢
+  simp only [stripFromSeeds_eq] at hdSurv ⊢
   rcases List.mem_filter.mp hdSurv with ⟨hdIn, hNotTaintD⟩
   apply List.mem_filter.mpr
   refine ⟨hd'In, ?_⟩

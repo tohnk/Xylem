@@ -136,6 +136,26 @@ Strict mode adds trap-freedom checks for all project `core` functions, including
 helpers. It does not require a hand-written theorem per function or prove the whole program
 meets its intended specification.
 
+## Rechecking while editing
+
+```sh
+xylem check --session                    # check now; press Enter after saving
+xylem check --timings src/Main.xy        # one cold check with phase and module costs
+xylem check --session --timings          # see which verifications run again
+```
+
+The session reads the project again on each line of standard input. It prints one
+`ok: …` or `failed` line per request; diagnostics and optional timings go to stderr.
+End input (Ctrl-D on an empty line) to exit with the last result. This is **not**
+a file watcher. It never runs the program. Use a normal one-shot check in CI.
+
+There is no disk cache. Changing executable source reruns type, ownership and
+totality checks. A successful module verification can be reused only for the same
+typed tree, proof, policy and preceding verified interfaces. A changed interface
+invalidates the whole remaining sequence, even modules that don't directly import
+it. Every successful check still goes through whole-program lowering and drops.
+For measurements, run `python3 scripts/bench_check.py` after building `xylem`.
+
 ## Finding a proof with `xylem hammer`
 
 Not sure how to prove `answer`? In the example above, replace `by simp [value]` with

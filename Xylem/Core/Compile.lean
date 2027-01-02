@@ -233,7 +233,7 @@ def verifyModulesWithProof (sources : List (String × String)) (proofFile : Stri
       | none => .error "no modules to verify"
   match verifyModuleWithProof targetMod proofFile proofSrc noTrapsInCore with
   | .ok rep => .ok rep
-  | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
+  | .error e => .error e.render
 
 /-- A library module, as opposed to one of the files being verified. -/
 def isLibraryModule (explicitFiles : List String) (tm : TModule) : Bool :=
@@ -261,32 +261,69 @@ def proofFor? (proofs : List (String × String × String)) (tm : TModule) : Opti
         | none => none
   (found?.map Prod.fst, found?.map Prod.snd)
 
-/-- Verify one module of a project. Its own `core` modules must prove every trap check under
-    `noTrapsInCore`; a library module only gets its functions judged, if `judged` lists it. -/
-def verifyProjectModule (proofs : List (String × String × String)) (noTrapsInCore : Bool)
-    (explicitFiles judged : List String) (ifaces : List VerifiedInterface) (tm : TModule) :
+/-- Resolve proof headers once, rather than scanning the entire contents of every proof
+    for *each* module with no sibling file. Sibling priority and first-match order matter. -/
+structure ProjectProofs where
+  siblings : List (String × String × String)
+  headers : List (String × String × String)
+
+def indexProofs (proofs : List (String × String × String)) : ProjectProofs :=
+  ⟨proofs, proofs.filterMap fun (_, pf, src) => (extractProofHeaderName src).map (·, pf, src)⟩
+
+def ProjectProofs.resolve (ps : ProjectProofs) (tm : TModule) : Option String × Option String :=
+  let found := (ps.siblings.lookup tm.file).orElse fun _ => ps.headers.lookup tm.name
+  (found.map Prod.fst, found.map Prod.snd)
+
+/-- All per-module verification inputs apart from the typed tree and the ordered upstream
+    interfaces. In particular, a change in a *later* caller can change `judgeLibrary`. -/
+structure ModulePolicy where
+  proof : Option String × Option String
+  strict : Bool
+  library : Bool
+  judgeLibrary : Bool
+  deriving BEq
+
+def modulePolicy (ps : ProjectProofs) (strict : Bool) (files judged : List String) (tm : TModule) : ModulePolicy :=
+  ⟨ps.resolve tm, strict, isLibraryModule files tm, judged.contains tm.name⟩
+
+/-- Analyze *all* functions before projecting to the interface. Private callees can
+    block public callers, but their own verdicts are not imported functions. -/
+def TrapStatus.forExports (st : TrapStatus) (names : List String) : TrapStatus :=
+  { proven := st.proven.filter names.contains
+    survivesAny := st.survivesAny.filter names.contains
+    unproven := st.unproven.filter (fun (n, _) => names.contains n) }
+
+/-- Strict project modules must prove every trap check. Only judge a library's functions
+    when reachable, keeping callback and ordinary trap checks distinct. -/
+def verifyWithPolicy (policy : ModulePolicy) (ifaces : List VerifiedInterface) (tm : TModule) :
     Except VerifyError (VerifiedModuleReport × VerifiedInterface) := do
-  let (pf?, psrc?) := proofFor? proofs tm
-  let isLibrary := isLibraryModule explicitFiles tm
-  let mustProve := noTrapsInCore && !isLibrary
+  let (pf?, psrc?) := policy.proof
+  let mustProve := policy.strict && !policy.library
   let (rep, iface) <- verifyModuleWithInterface tm pf? psrc? mustProve ifaces mustProve mustProve
   let trapStatus? :=
-    if noTrapsInCore && tm.layer == .core && (!isLibrary || judged.contains tm.name) then
-      some (analyzeTrapSafety tm pf? psrc? ifaces (verified := !isLibrary))
+    if policy.strict && tm.layer == .core && (!policy.library || policy.judgeLibrary) then
+      some ((analyzeTrapSafety tm pf? psrc? ifaces (verified := !policy.library)).forExports iface.exportedFns)
     else none
   return (rep, { iface with trapStatus? := trapStatus? })
+
+def verifyProjectModule (proofs : List (String × String × String)) (noTrapsInCore : Bool)
+    (explicitFiles judged : List String) (ifaces : List VerifiedInterface) (tm : TModule) :
+    Except VerifyError (VerifiedModuleReport × VerifiedInterface) :=
+  verifyWithPolicy ⟨proofFor? proofs tm, noTrapsInCore, isLibraryModule explicitFiles tm,
+    judged.contains tm.name⟩ ifaces tm
 
 /-- Shared by standalone verification and compilation. The input is the checked module DAG,
     not a second parse/typecheck of the source files. -/
 def verifyTypedProject (orderedTMods : List TModule) (proofs : List (String × String × String))
     (noTrapsInCore : Bool) (explicitFiles : List String) : Except String (List VerifiedModuleReport) := do
   let judged := if noTrapsInCore then libraryModulesToJudge explicitFiles orderedTMods else []
+  let ps := indexProofs proofs
   let (reports, _) <-
     orderedTMods.foldlM
       (fun (acc : List VerifiedModuleReport × List VerifiedInterface) tm =>
         let (reps, ifaces) := acc
-        match verifyProjectModule proofs noTrapsInCore explicitFiles judged ifaces tm with
-        | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
+        match verifyWithPolicy (modulePolicy ps noTrapsInCore explicitFiles judged tm) ifaces tm with
+        | .error e => .error e.render
         | .ok (rep, iface) => .ok (reps ++ [rep], ifaces ++ [iface]))
       ([], [])
   return reports
@@ -344,7 +381,7 @@ def collectProjectHammerTargets (sources : List (String × String))
         let modTargets <-
           match collectHammerTargets tm pf? psrc? mustProve ifaces mustProve with
           | .ok ts => .ok ts
-          | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
+          | .error e => .error e.render
         let nextIfaces :=
           match verifyProjectModule proofs noTrapsInCore explicitFiles judged ifaces tm with
           | .ok (_, iface) => ifaces ++ [iface]

@@ -4,6 +4,7 @@ import Xylem.Pure.Coverage
 import Xylem.Pure.Diag
 import Xylem.Pure.Fmt
 import Xylem.Pure.LlvmEmit
+import Xylem.Shell.CheckSession
 import Xylem.Shell.Toolchain
 import Xylem.Shell.Hammer
 
@@ -330,6 +331,8 @@ private structure ParsedArgs where
   timeoutSec? : Option Nat := none
   jobs? : Option Nat := none
   solvers? : Option String := none
+  session : Bool := false
+  timings : Bool := false
   coverage : Bool := false
   json : Bool := false
 
@@ -344,6 +347,12 @@ private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
     | "--proof" :: [] => .error "missing argument after `--proof`"
     | "--filter" :: p :: tail => goAll { args with filter? := some p } tail
     | "--filter" :: [] => .error "missing argument after `--filter`"
+    | "--session" :: tail =>
+      if args.session then .error "duplicate flag `--session`"
+      else goAll { args with session := true } tail
+    | "--timings" :: tail =>
+      if args.timings then .error "duplicate flag `--timings`"
+      else goAll { args with timings := true } tail
     | "--json" :: tail =>
       if args.json then .error "duplicate flag `--json`"
       else goAll { args with json := true } tail
@@ -371,6 +380,8 @@ private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
 
 private def validateFlags (cmd : String) (allowOut allowCShim allowProof allowFilter : Bool)
     (p : ParsedArgs) (allowTimeout : Bool := false) : Except String ParsedArgs := do
+  if p.session && cmd != "check" then throw "`--session` is only supported by `check`"
+  if p.timings && cmd != "check" then throw "`--timings` is only supported by `check`"
   if p.json && !p.coverage then throw "`--json` requires `verify --coverage`"
   if p.coverage then
     if cmd != "verify" then throw s!"flag `--coverage` is not supported by `{cmd}`"
@@ -497,7 +508,7 @@ private def runHammer (parsed : ParsedArgs) : IO UInt32 := do
       match collectHammerTargets tm pf? src? mustProve ifaces (single || mustProve) (!single) with
       | .ok ts => pure ts
       | .error e =>
-        IO.eprintln s!"{e.file}:{e.line}:1: error: {e.message}"
+        IO.eprintln e.render
         return 1
     let mut found := []
     if !targets.isEmpty && total == 0 then
@@ -535,7 +546,7 @@ private def runHammer (parsed : ParsedArgs) : IO UInt32 := do
                    else verifyProjectModule updated strict parsed.xyFiles judged ifaces tm
     match checked with
     | .error e =>
-      IO.eprintln s!"hammer: offline replay failed: {e.file}:{e.line}:1: error: {e.message}"
+      IO.eprintln s!"hammer: offline replay failed: {e.render}"
       return 1
     | .ok (_, iface) =>
       ifaces := ifaces ++ [iface]
@@ -545,14 +556,35 @@ private def runHammer (parsed : ParsedArgs) : IO UInt32 := do
   else IO.println s!"hammer: {total} goal(s) replayed offline; no files changed"
   return 0
 
-private def runCheck (filePaths : List String) : IO UInt32 := do
-  match <- loadAndCompileFiles filePaths with
-  | .error msg =>
-    IO.eprintln msg
-    return 1
-  | .ok (prog, _) =>
-    IO.println s!"ok: {prog.moduleName} ({prog.layer.name}, {prog.functions.length} fn(s))"
-    return 0
+private def checkOnce (p : ParsedArgs) (prev : CheckSession) : IO (CheckSession × Except String CoreProgram) := do
+  match ← timedCheck p.timings "load" (loadSourceFiles p.xyFiles) with
+  | .error msg => return (prev, .error msg)
+  | .ok (sources, cfg) =>
+    if !p.timings && !p.session then return (prev, ← compileSources sources cfg p.xyFiles)
+    let proofs ← timedCheck p.timings "proof-files" (discoverSiblingProofs sources)
+    prev.check sources proofs cfg.noTrapsInCore p.xyFiles p.timings
+
+/-- Start immediately; a newline requests another snapshot. No polling, daemon, socket,
+    code execution or on-disk trust. EOF returns the result of the last request. -/
+private def runCheck (p : ParsedArgs) : IO UInt32 := do
+  let mut session := CheckSession.empty
+  let mut status : UInt32 := 0
+  repeat
+    let (next, result) ← try timedCheck p.timings "total" (checkOnce p session)
+      catch e => pure (session, .error (toString e))
+    session := next
+    match result with
+    | .error msg =>
+      IO.eprintln msg
+      if p.session then IO.println "failed"
+      status := 1
+    | .ok prog =>
+      IO.println s!"ok: {prog.moduleName} ({prog.layer.name}, {prog.functions.length} fn(s))"
+      status := 0
+    if !p.session then break
+    (← IO.getStdout).flush
+    if (← (← IO.getStdin).getLine).isEmpty then break
+  return status
 
 private def runEval (filePaths : List String) : IO UInt32 := do
   match <- loadAndCompileFiles filePaths with
@@ -720,10 +752,10 @@ private def runCoverage (paths : List String) (json : Bool) : IO UInt32 := do
       else IO.println (Coverage.render rows stdlib cfg.noTrapsInCore)
       let failures := rows.filterMap (·.failure)
       for e in failures do
-        if cfg.noTrapsInCore then IO.eprintln s!"{e.file}:{e.line}:1: error: {e.message}"
+        if cfg.noTrapsInCore then IO.eprintln e.render
         else if !json then
           let brief := (e.message.splitOn "\n").headD e.message
-          IO.println s!"{e.file}:{e.line}:1: preview: {brief}"
+          IO.println s!"{e.file}:{e.line}:{e.column}: preview: {brief}"
       return if cfg.noTrapsInCore && !failures.isEmpty then 1 else 0
   catch e =>
     IO.eprintln s!"error: {e}"
@@ -993,7 +1025,7 @@ def main (args : List String) : IO UInt32 := do
   | "check" :: rest =>
     match parseCliFlags rest >>= validateFlags "check" false false false false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
-    | .ok p => runCheck p.xyFiles
+    | .ok p => runCheck p
   | "verify" :: rest =>
     match parseCliFlags rest >>= validateFlags "verify" false false true false with
     | .error err => IO.eprintln s!"error: {err}"; return 1

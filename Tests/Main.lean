@@ -22,6 +22,7 @@ import Tests.Strict
 import Tests.Formatting
 import Tests.Coverage
 import Tests.ProofGate
+import Tests.CheckSession
 import Tests.Hammer
 import Tests.HammerPlan
 import Tests.IntProofs
@@ -11723,6 +11724,7 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("strict", testStrictLibrarySuite)
   , ("coverage", fun _ => Xylem.Tests.testCoverage)
   , ("proofgate", fun _ => Xylem.Tests.testProofGate)
+  , ("checksession", fun _ => Xylem.Tests.testCheckSession)
   ]
 
 def main (args : List String) : IO UInt32 := do

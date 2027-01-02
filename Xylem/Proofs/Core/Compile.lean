@@ -65,6 +65,48 @@ theorem extractProofHeaderName_missing_header :
     extractProofHeaderName "-- only comments\n{- block -}\n" = none := by
   decide
 
+/-- The header index cannot change the proof text (or path) chosen for any module,
+    even with conflicting headers, duplicate files or comments before a header. -/
+theorem resolve_indexProofs (ps : List (String × String × String)) (tm : TModule) :
+    (indexProofs ps).resolve tm = proofFor? ps tm := by
+  have first (xs : List (String × String × String)) :
+      xs.lookup tm.file = (xs.find? (fun (xy, _, _) => xy == tm.file)).map Prod.snd := by
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      rcases x with ⟨xy, pf, src⟩
+      by_cases h : xy = tm.file
+      · simp [h]
+      · have neq : (tm.file == xy) = false := beq_eq_false_iff_ne.mpr (Ne.symm h)
+        simp [List.lookup, neq, h, ih]
+  have fallback (xs : List (String × String × String)) :
+      (indexProofs xs).headers.lookup tm.name = xs.findSome? (fun (_, pf, src) =>
+        match extractProofHeaderName src with
+        | some hdr => if hdr == tm.name then some (pf, src) else none
+        | none => none) := by
+    induction xs with
+    | nil => rfl
+    | cons x xs ih =>
+      rcases x with ⟨xy, pf, src⟩
+      cases h : extractProofHeaderName src with
+      | none => simpa [indexProofs, h] using ih
+      | some hdr =>
+        by_cases hn : hdr = tm.name
+        · simp [indexProofs, h, hn]
+        · have neq : (tm.name == hdr) = false := beq_eq_false_iff_ne.mpr (Ne.symm hn)
+          simpa [indexProofs, h, hn, List.lookup, neq] using ih
+  unfold ProjectProofs.resolve proofFor?
+  rw [fallback, show (indexProofs ps).siblings = ps from rfl, first]
+  cases ps.find? (fun (xy, _, _) => xy == tm.file) <;> rfl
+
+/-- The imported trap verdict, callback verdict and blockers of each exported name
+    survive projection, even if its blocker originates in a private helper. -/
+theorem forExports_preserves_verdict (st : TrapStatus) (ns : List String) (n : String) (h : n ∈ ns) :
+    (n ∈ (st.forExports ns).proven ↔ n ∈ st.proven) ∧
+    (n ∈ (st.forExports ns).survivesAny ↔ n ∈ st.survivesAny) ∧
+    (∀ b, (n, b) ∈ (st.forExports ns).unproven ↔ (n, b) ∈ st.unproven) := by
+  simp [TrapStatus.forExports, h]
+
 /-! ### 3. Multi-Module Project Verification DAG Completeness & Fail-Closedness -/
 
 theorem verifyProjectModules_fail_closed_typecheck (sources : List (String × String))
@@ -130,12 +172,12 @@ theorem verifyProjectModules_verifies_every_module (sources : List (String × St
       unfold verifyModuleBody at hV
       simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw] at hV
       repeat (any_goals first | rfl | cases hV | split at hV)
-    have hStepName : ∀ (judged : List String) (ifaces : List VerifiedInterface) (tm : TModule)
+    have hStepName : ∀ (policy : ModulePolicy) (ifaces : List VerifiedInterface) (tm : TModule)
         (rep : VerifiedModuleReport) (iface : VerifiedInterface),
-        verifyProjectModule proofs noTrapsInCore explicitFiles judged ifaces tm = .ok (rep, iface) ->
+        verifyWithPolicy policy ifaces tm = .ok (rep, iface) ->
         rep.moduleName = tm.name := by
-      intro judged ifaces tm rep iface hV
-      unfold verifyProjectModule at hV
+      intro policy ifaces tm rep iface hV
+      unfold verifyWithPolicy at hV
       simp only [bind, Except.bind, pure, Except.pure] at hV
       split at hV
       · cases hV

@@ -1,0 +1,9 @@
+ffi module Ffi.Loopback exposing (listen, port, accept, receive, send, close)
+
+-- Each deadline uses the same absolute millisecond clock as Std.Time.
+foreign listen "xy_preview_listen" : Int -> Int
+foreign port "xy_preview_port" : Int -> Int
+foreign accept "xy_preview_accept" : Int -> Int -> Int
+foreign receive "xy_preview_receive" : Int -> Int -> Array Byte -> (Array Byte, Int)
+foreign send "xy_preview_send" : Int -> Int -> StrSlice -> Int
+foreign close "xy_preview_close" : Int -> Unit

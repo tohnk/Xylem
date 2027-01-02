@@ -1,0 +1,182 @@
+shell module Shell.Preview exposing (serve)
+
+import Std.Time
+import Std.Os
+import Std.Bytes
+import Ffi.Loopback
+import Core.Delivery
+import Core.Session exposing (Model)
+import Format.Request
+import Format.Response
+import Shell.Store
+
+-- A single active peer. No reads from the network supply any part of
+-- the database path, session ID, origin or deadline.
+linear record Socket = { fd : Int }
+record Setup = { path : String, session : Int, host : String, root : String, until : Int }
+
+close : Socket -> Unit
+close (Socket { fd }) = Loopback.close fd
+
+earlier : Int -> Int -> Int
+earlier a b = case
+  | a < b -> a
+  | otherwise -> b
+
+-- Search just the new bytes plus three bytes of overlap, so split CRLFs
+-- work without rescanning an unfinished request on each read.
+receive : &Socket -> Int -> Maybe String
+receive peer deadline =
+  let marker = [13u8, 10u8, 13u8, 10u8]
+  in loop
+    buf = []
+    reads = 8192
+    decreases reads
+  in case
+    | reads <= 0 || Array.length &buf >= 8192 -> Nothing
+    | otherwise ->
+      let remaining = 8192 - Array.length &buf
+          (part, n) = Loopback.receive peer.fd deadline (Array.replicate (earlier 2048 remaining) 0u8)
+      in case
+        | n <= 0 || n > Array.length &part || n > remaining -> Nothing
+        | otherwise ->
+          let old = Array.length &buf
+              start = case
+                | old < 3 -> 0
+                | otherwise -> old - 3
+              buf = Array.append buf (Slice.toArray (Array.slice &part 0 n))
+              end = Array.length &buf
+          in case Bytes.indexOf (Array.slice &buf start end) (Array.slice &marker 0 4)
+            | Nothing -> recur { buf, reads = reads - 1 }
+            | Just i
+              | start + i + 4 != end -> Nothing
+              | otherwise ->
+                case String.fromUtf8 buf
+                  | Ok s -> Just s
+                  | Err _ -> Nothing
+
+send : &Socket -> Int -> String -> Bool
+send peer deadline payload = Loopback.send peer.fd deadline (String.asSlice &payload) == 0
+
+reply : &Socket -> Int -> Response.Reply -> Unit
+reply peer deadline value =
+  let _ = send peer deadline (Response.encode &value)
+  in ()
+
+sendPage : &Socket -> Int -> &Model -> Int -> Int -> Unit
+sendPage peer deadline model first stop =
+  loop
+    i = first
+    decreases stop - i
+  in case
+    | i >= stop ->
+      let _ = send peer deadline (Response.sync i)
+      in ()
+    | i < 0 || i >= Session.cursor model -> ()
+    | send peer deadline (Response.event (i + 1) (Array.get &model.history i)) -> recur { i = i + 1 }
+    | otherwise -> ()
+
+-- A short-lived subscription. For a caught-up reader, check again for a
+-- commit *after* flushing headers. Each check opens and closes a snapshot;
+-- no SQL lock or transaction is held while waiting for a client or timer.
+follow : &Socket -> Int -> &Setup -> Int -> Unit
+follow peer deadline config pos =
+  loop
+    polls = 5
+    decreases polls
+  in case
+    | polls <= 0 ->
+      let _ = send peer deadline (Response.sync pos)
+      in ()
+    | Time.monotonicMs () + 150 >= deadline -> ()
+    | otherwise ->
+      let () = Time.sleepMs 150
+      in case Store.read &config.path config.session
+        | Err _ -> ()
+        | Ok current ->
+          case Delivery.window (Session.cursor &current) pos Nothing
+            | Nothing -> ()
+            | Just (first, stop)
+              | first == stop -> recur { polls = polls - 1 }
+              | otherwise -> sendPage peer deadline &current first stop
+
+respond : &Socket -> Int -> &Setup -> Request.Route -> Unit
+respond peer deadline config request =
+  case Store.read &config.path config.session
+    | Err _ -> reply peer deadline Response.Unavailable
+    | Ok model ->
+      case request
+        | Request.Page -> reply peer deadline (Response.Page model)
+        | Request.Snapshot -> reply peer deadline (Response.Snapshot model)
+        | Request.Events after last ->
+          case Delivery.window (Session.cursor &model) after last
+            | Nothing -> reply peer deadline Response.Conflict
+            | Just (first, stop)
+              | not (send peer deadline (Response.encode &Response.Stream)) -> ()
+              | first == stop -> follow peer deadline config first
+              | otherwise -> sendPage peer deadline &model first stop
+
+handle : Socket -> &Setup -> Unit
+handle peer config =
+  let defer close peer
+      start = Time.monotonicMs ()
+      deadline = earlier (start + 3500) config.until
+  in case receive &peer (earlier (start + 1500) config.until)
+    | Nothing -> ()
+    | Just raw ->
+      case Request.parse &config.host &config.root &raw
+        | Nothing -> reply &peer deadline Response.NotFound
+        | Just request -> respond &peer deadline config request
+
+run : &Socket -> &Setup -> Int -> Unit
+run server config budget =
+  loop
+    left = budget
+    decreases left
+  in case
+    | left <= 0 -> ()
+    | otherwise ->
+      let fd = Loopback.accept server.fd config.until
+      in case
+        | fd < 0 -> ()
+        | otherwise ->
+          let () = handle (Socket { fd }) config
+          in recur { left = left - 1 }
+
+failed : Console -> (Console, Int)
+failed c = (Console.eprint c &"cannot open session preview", 1)
+
+start : Console -> &String -> Int -> Int -> &Array Byte -> (Console, Int)
+start c path session budget secret =
+  let fd = Loopback.listen 4
+  in case
+    | fd < 0 -> failed c
+    | otherwise ->
+      let server = Socket { fd }
+          defer close server
+          port = Loopback.port server.fd
+          host = String.append "127.0.0.1:" (String.fromInt port)
+          key = Bytes.toHex (Array.slice secret 0 24)
+          root = String.concat &["/", key, "/"]
+          location = String.concat &["http://", copy &host, copy &root]
+          config = Setup { path = copy path, session, host, root, until = Time.monotonicMs () + 300000 }
+      in case
+        | port <= 0 -> failed c
+        | otherwise ->
+          let c = Console.print c &location
+              () = run &server &config budget
+          in (c, 0)
+
+serve : Console -> &String -> Int -> Int -> (Console, Int)
+serve c path session budget =
+  case
+    | budget < 1 || budget > 256 || path == &":memory:" || String.startsWith path &"file:" -> failed c
+    | otherwise ->
+      case Store.read path session
+        | Err _ -> failed c
+        | Ok _ ->
+          case Os.randomBytes 24
+            | Ok secret
+              | Array.length &secret == 24 -> start c path session budget &secret
+              | otherwise -> failed c
+            | Err _ -> failed c

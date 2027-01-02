@@ -80,15 +80,17 @@ private def opaqueHtml (x : String) (dir : System.FilePath) : IO Unit := do
 private def shell : IO Unit := do
   let x := ".lake/build/bin/xylem"
   let tests <- runCli x #["test", xy, src ++ "Format/Journal.xy", src ++ "Format/Provider.xy",
-                           src ++ "Format/Html.xy", src ++ "Format/View.xy"]
+                           src ++ "Format/Html.xy", src ++ "Format/View.xy", src ++ "Core/Delivery.xy",
+                           src ++ "Format/Request.xy", src ++ "Format/Response.xy"]
   for name in ["test_session_order", "test_session_cancel", "test_session_boundaries", "test_resume", "test_provider", "test_journal", "test_invalid_journal",
-               "test_html", "test_view"] do
+               "test_html", "test_view", "test_permit", "test_window", "test_request", "test_response"] do
     unless tests.stdout.contains name do throw <| IO.userError s!"missing {name}"
   IO.FS.withTempDir fun dir => do
     let bin := (dir / "session").toString
     let path := dir / "events.json"
     discard <| runCli x #["build", src ++ "Main.xy", "-o", bin]
     IO.print (<- runCli "python3" #["Tests/SessionStore.py", bin]).stdout
+    IO.print (<- runCli "python3" #["Tests/SessionPreview.py", bin]).stdout
     let live <- runCli bin #[]
     unless live.stdout == journal ++ "\n" do throw <| IO.userError s!"unexpected live journal: {live.stdout}"
     let replay := #["replay", path.toString]
@@ -120,6 +122,18 @@ def run : IO Unit := do
     discard <| corpus.requireLaw name
   rediscover corpus
   testMutants corpus mutations
+  let policy <- loadSourceCorpus "Core.Delivery" (src ++ "Core/Delivery.xy") (src ++ "Core/Delivery.hol")
+  for law in ["site_mismatch", "same_origin", "open_link", "bounds_invalid", "complete_tail", "first_request", "no_future_id"] do
+    discard <| policy.requireLaw law
+  rediscover policy
+  let permit := "Delivery.test_permit ()"
+  let window := "Delivery.test_window ()"
+  testMutants policy
+    [ ("host_required", "host == supplied", "host != supplied", permit)
+    , ("origin_mismatch", "origin == value", "origin != value", permit)
+    , ("bounded_page", "pos + 64", "pos + 63", window)
+    , ("no_rewind", " || pos < after", "", window)
+    , ("resume_from_last", "otherwise -> bounds head pos", "otherwise -> bounds head after", window) ]
   shell
 
 end Xylem.Tests.SessionEngine

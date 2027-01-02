@@ -1,7 +1,7 @@
-# Offline session engine
+# Session engine
 
-A small server-side model, not a Freehand client or an HTTP server. No API
-key, network, clock, tool process or browser is needed. Try it from the
+A small server-side model with an optional [local viewer](#temporary-loopback-viewer).
+The default demo needs no API key, network, tool process or browser. Try it from the
 repository root, after `lake build xylem`:
 
 ```sh
@@ -43,7 +43,7 @@ Use a different output file from the input: shell redirection truncates first.
 [`Format.Html`](src/Format/Html.xy) provides opaque fragments, a fixed list
 of tags, `class` and `aria-label`. Titles, text and quoted attribute values
 are escaped; a NUL displays as U+FFFD. There is no raw markup, script,
-external asset, interactive control or server. Styles are fixed. This is a
+external asset, interactive control or server in the offline export. Styles are fixed. This is a
 small typed renderer for this example, not a validator for all HTML nesting
 rules or a sanitizer for arbitrary HTML, CSS or links. **The export includes
 all recorded text and tool results.** Treat it as privately as the journal.
@@ -150,3 +150,47 @@ no compaction, authentication, redaction or compatibility with real Freehand
 files. [Integration tests](../../Tests/SessionStore.py) use temporary files,
 interrupt a writer, force insert and commit failures, race independent CLI
 processes, and check isolation after deliberately damaging one session.
+
+## Temporary loopback viewer
+
+For **synthetic data only**, with the dedicated database from above:
+
+```sh
+out/session serve out/demo.sqlite 7
+```
+
+Open the printed address directly in a local browser. Only `serve` opens a
+listener. The fresh URL grants read access to **all** events in exactly this
+session. Don't share it, forward the port or use it with real data. The URL
+can remain in terminal and browser history. Stop with Ctrl-C; otherwise
+network activity ends after five minutes or 256 accepted connections, whichever
+comes first. A fourth argument can reduce the connection budget to 1–256;
+invalid requests and browser background requests count too. Restart with the
+same database to get a **new** link, not to resume a worker.
+
+The three `GET` targets below are relative to that URL, including its trailing
+slash. Use HTTP/1.1. No POST, session selection, path lookup, commands, tool
+execution or access to real Freehand data. `view FILE` remains entirely offline.
+
+| Target | Result |
+|---|---|
+| `./` | Read-only HTML from the current committed snapshot. |
+| `snapshot` | Full v1 JSON. The number of rows in **this response** is its cursor. |
+| `events?after=N` | A short `text/event-stream` page strictly after cursor `N`. |
+
+`N` is a canonical nonnegative decimal (no leading zeros except `0`). Each
+message has `id: POSITION` and `data: [generation,tag,frame,text]`. Use a
+JSON reader that preserves 64-bit integers. A reconnect can use the original
+URL and a `Last-Event-ID` at least as large as `N`. Neither may be ahead of
+the database. An inconsistent cursor gets 409; don't skip forward on error.
+
+An SSE response carries **at most 64** events. When caught up, the viewer
+waits briefly for new commits. A final `event: sync` has no new ID; its data
+is the last position sent or the starting cursor if empty, **not** necessarily
+the latest database head. Reopen from the last complete, applied event even
+if a stream ends without `sync`. Do not advance on a partial message. Never
+apply cursors across distinct sessions, files or process URLs.
+
+[Transport notes](TRANSPORT.md) explain the interaction review, request limits
+and trust boundary. This is a deliberately narrow HTTP subset, not a deployable
+server, a complete WebUI or a security boundary against other local users.

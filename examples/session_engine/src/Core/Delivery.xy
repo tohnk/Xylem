@@ -1,0 +1,46 @@
+core module Core.Delivery exposing (permit, window, test_permit, test_window)
+
+-- Call only after single-valued fields have been checked. The listener
+-- supplies the expected host and origin, never a request or proxy header.
+permit : &String -> &String -> &String -> &Maybe String -> &Maybe String -> Bool
+permit host origin supplied source site =
+  let own = case source
+        | Nothing -> True
+        | Just value -> origin == value
+      local = case site
+        | Nothing -> True
+        | Just value -> value == &"same-origin" || value == &"none"
+  in host == supplied && own && local
+
+-- A validated half-open range of array indices. Its upper bound is also
+-- the last *one-based* event ID. Do not add to an unvalidated cursor.
+bounds : Int -> Int -> Maybe (Int, Int)
+bounds head pos =
+  case
+    | pos < 0 || pos > head -> Nothing
+    | head - pos > 64 -> Just (pos, pos + 64)
+    | otherwise -> Just (pos, head)
+
+-- The EventSource URL is fixed across automatic reconnects; Last-Event-ID
+-- can advance that initial offset but cannot rewind it.
+window : Int -> Int -> Maybe Int -> Maybe (Int, Int)
+window head after last =
+  case last
+    | Nothing -> bounds head after
+    | Just pos
+      | after < 0 || pos < after -> Nothing
+      | otherwise -> bounds head pos
+
+test_permit : Unit -> Bool
+test_permit () =
+  let ok = \host origin site -> permit &"h" &"o" host origin site
+  in ok &"h" &Nothing &Nothing && ok &"h" &(Just "o") &(Just "same-origin") && ok &"h" &Nothing &(Just "none")
+     && not (ok &"x" &Nothing &Nothing) && not (ok &"h" &(Just "x") &Nothing) && not (ok &"h" &Nothing &(Just "same-site"))
+
+test_window : Unit -> Bool
+test_window () =
+  let n = Int.maxValue
+  in window n 0 Nothing == Just (0, 64) && window n 0 (Just (n - 65)) == Just (n - 65, n - 1)
+     && window n 0 (Just (n - 64)) == Just (n - 64, n) && window n n Nothing == Just (n, n)
+     && window n 1 (Just 0) == Nothing && window 9 1 (Just 10) == Nothing && window 9 10 Nothing == Nothing
+     && window 9 Int.minValue (Just 0) == Nothing && window 9 Int.minValue Nothing == Nothing

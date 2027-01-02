@@ -3,6 +3,7 @@ shell module Main exposing (main)
 import Std.Process
 import Std.Array
 import Shell.Store
+import Shell.Preview
 import Net.Sse
 import Core.Session exposing (Event(..), Msg(..), Model(..), Phase(..), Command(..))
 import Format.Provider
@@ -120,7 +121,7 @@ readFrom c db s pos =
         | Just events -> (Console.print c &(Journal.encodeBatch s &events), 0)
 
 usage : Console -> (Console, Int)
-usage c = (Console.eprint c &"usage: session_engine [replay FILE | view FILE | append DB BASE FILE | read DB SESSION AFTER]", 2)
+usage c = (Console.eprint c &"usage: session_engine [replay FILE | view FILE | append DB BASE FILE | read DB SESSION AFTER | serve DB SESSION [CONNECTIONS]]", 2)
 
 main : Console -> (Console, Int)
 main c =
@@ -139,6 +140,13 @@ main c =
             | n >= 0 -> save c (Array.get &argv 2) n (Array.get &argv 4)
             | otherwise -> usage c
           | Nothing -> usage c
+      | (Array.length &argv == 4 || Array.length &argv == 5) && Array.get &argv 1 == &"serve" ->
+        let budget = case
+              | Array.length &argv == 5 -> String.parseInt (Array.get &argv 4)
+              | otherwise -> Just 256
+        in case (String.parseInt (Array.get &argv 3), budget)
+          | (Just s, Just n) -> Preview.serve c (Array.get &argv 2) s n
+          | _ -> usage c
       | Array.length &argv == 5 && Array.get &argv 1 == &"read" ->
         case (String.parseInt (Array.get &argv 3), String.parseInt (Array.get &argv 4))
           | (Just s, Just n) -> readFrom c (Array.get &argv 2) s n

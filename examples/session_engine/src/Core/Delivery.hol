@@ -1,0 +1,52 @@
+proof Core.Delivery
+
+theorem host_required :
+  forall (h : String) (o : String) (x : String) (a : Maybe String) (b : Maybe String).
+    ~(h = x) -> ~(permit h o x a b)
+  by grind [permit]
+
+theorem origin_mismatch :
+  forall (h : String) (o : String) (x : String) (y : String) (b : Maybe String).
+    ~(o = y) -> ~(permit h o x (Just y) b)
+  by grind [permit]
+
+theorem site_mismatch :
+  forall (h : String) (o : String) (x : String) (a : Maybe String) (y : String).
+    ~(y = "same-origin") /\ ~(y = "none") -> ~(permit h o x a (Just y))
+  by grind [permit]
+
+theorem open_link :
+  forall (h : String) (o : String). permit h o h (Nothing : Maybe String) (Just "none")
+  by grind [permit]
+
+theorem same_origin :
+  forall (h : String) (o : String). permit h o h (Just o) (Just "same-origin")
+  by grind [permit]
+
+theorem bounds_invalid :
+  forall (n : Int) (i : Int). i < 0 \/ n < i -> bounds n i = (Nothing : Maybe (Int, Int))
+  by grind [bounds]
+
+theorem complete_tail :
+  forall (n : Int) (i : Int). 0 <= i /\ i <= n /\ n - i <= 64 -> bounds n i = Just (i, n)
+  by grind [bounds]
+
+theorem bounded_page :
+  forall (n : Int) (i : Int). 0 <= i /\ 64 < n - i -> bounds n i = Just (i, i + 64)
+  by grind [bounds]
+
+theorem first_request :
+  forall (n : Int) (i : Int). window n i (Nothing : Maybe Int) = bounds n i
+  by grind [window]
+
+theorem no_rewind :
+  forall (n : Int) (i : Int) (j : Int). i < 0 \/ j < i -> window n i (Just j) = (Nothing : Maybe (Int, Int))
+  by grind [window]
+
+theorem resume_from_last :
+  forall (n : Int) (i : Int) (j : Int). 0 <= i /\ i <= j -> window n i (Just j) = bounds n j
+  by grind [window]
+
+theorem no_future_id :
+  forall (n : Int) (i : Int) (j : Int). n < j -> window n i (Just j) = (Nothing : Maybe (Int, Int))
+  by grind [window, bounds_invalid]

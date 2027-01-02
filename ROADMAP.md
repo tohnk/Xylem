@@ -8,7 +8,7 @@ language rules or a list of features available today.
 
 **One way to organize state and effects, not one way to draw a screen.** Make the
 Elm Architecture an idiomatic option in Xylem through ordinary libraries and examples.
-The first two applications are an [offline session engine](examples/session_engine), a
+The first two applications are a [session engine](examples/session_engine), a
 step toward a server-first Freehand port, and [Snake](examples/snake). Keep the language
 small. Don't add keywords, a fifth layer, an effect system or a compulsory runtime.
 
@@ -16,7 +16,7 @@ small. Don't add keywords, a fifth layer, an effect system or a compulsory runti
 |---|---|---|---|
 | `core` | Own the model; turn typed messages into a new model and descriptions of work. | Submission, streaming, cancellation, request IDs | Seed, input, simulation ticks, collision rules |
 | `format` | Decode boundary events and build a view from a borrow of the model. | Wire records, escaped HTML | Input mapping, geometry, immediate-mode widgets |
-| `shell` | Own linear resources, order events, manage subscriptions and run commands. | Persistence, workers, eventual HTTP service | Clock, window, GPU submission, audio |
+| `shell` | Own linear resources, order events, manage subscriptions and run commands. | Persistence, loopback viewer | Clock, window, GPU submission, audio |
 | `ffi` | Keep OS and device bindings small and reusable. | Transport and database bindings | Graphics and audio bindings |
 
 Both examples use this shape (substitute the application's own type names):
@@ -48,7 +48,7 @@ library only where both applications demonstrate the need for it.
 For Freehand, the server should own durable session state; browser-only details such as
 scroll position and focus can stay local. Aim for Xylem application code over reusable
 platform adapters. Keep semantic HTML and native game rendering separate. Test against
-synthetic events first. A production HTTP listener, browser transport and compatibility
+synthetic events first. A production HTTP listener, full browser transport and compatibility
 with the original WebUI need their own design and tests, starting local-only. Do not
 assume a new compiler backend, a public agent endpoint or a full UI framework.
 
@@ -70,16 +70,15 @@ the application integration tests.
 | Checkpoint | Scope |
 |---|---|
 | 31–35 | [Durable v1 sessions](#durable-cursors-and-transactional-acceptance-rounds-3135): resume, SQLite admission, retries, competing writers and recovery. |
-| 36–40 | Review browser interactions, design access and resource limits, and test a read-only loopback transport. |
+| 36–40 | [Read-only loopback](#read-only-loopback-rounds-3640): browser interaction review, access and resource limits, HTTP, SSE and reconnect. |
 | 41–45 | Evaluate progressive presentation and shared HTML, record and replay game inputs, and review the architecture. |
 
 ### Next application milestone
 
-Evaluate a loopback-only, read-only snapshot and bounded event stream. Design
-origin checks, access control, connection lifetime, backpressure and slow-client
-limits before introducing a listener. Compare the original WebUI's interaction
-requirements before committing to browser transport, template generation or a
-shared web package. Keep tool execution and any remote access separate decisions.
+Test progressive enhancement of the read-only viewer. Keep application decisions
+in Xylem and the offline export script-free. Evaluate whether the typed HTML
+renderer has enough independent users to justify a shared web package. Keep
+real tools, remote access and browser write capabilities separate decisions.
 For games, the corresponding next test is recording real interactive inputs and
 replaying them headlessly at a different frame cadence.
 
@@ -1174,6 +1173,23 @@ Additional local comparisons at this checkpoint (not proof or CI requirements):
   truncation, limits and corruption. The store assumes a trusted dedicated
   file and small synthetic logs. These tests do not prove SQLite, power-loss
   durability or exactly-once external work. A pending action is still unknown.
+
+### Read-only loopback (rounds 36–40)
+
+The [interaction review and transport boundaries](examples/session_engine/TRANSPORT.md)
+led to an **opt-in**, single-session [viewer](examples/session_engine#temporary-loopback-viewer).
+A short-lived URL on IPv4 loopback gives a committed HTML or v1 JSON snapshot
+and bounded SSE pages. Only an accepted event advances the per-session cursor.
+The first page covers commits between snapshot and subscription; reconnects
+can advance from a complete `Last-Event-ID` but not rewind or skip into the
+future. There is no new authority to submit, cancel or execute anything.
+
+Twelve [checked delivery laws](examples/session_engine/src/Core/Delivery.hol)
+cover origin, site, host and page selection. Offline proof rediscovery is
+separate from the native [loopback tests](Tests/SessionPreview.py), which
+exercise real sockets, SQLite, split requests, reconnects, slow readers and
+process lifetimes. This is a synthetic, local demo, **not** secure hosting,
+compatibility with Freehand sessions or a general-purpose HTTP library.
 
 ### Structural benchmark
 

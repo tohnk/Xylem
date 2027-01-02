@@ -1,0 +1,105 @@
+format module Format.Request exposing (Route(..), parse, test_request)
+
+import Core.Delivery
+import Std.Array
+import Std.Char
+
+-- A deliberately small HTTP/1.1 subset, not a proxy. No URL decoding,
+-- arbitrary paths, user-supplied session IDs, bodies or connection reuse.
+data Route = Page | Snapshot | Events Int (Maybe Int) deriving (Eq, Debug)
+
+record Headers =
+  { host : Maybe String
+  , origin : Maybe String
+  , site : Maybe String
+  , last : Maybe Int
+  }
+
+decimal : &String -> Maybe Int
+decimal s =
+  let n = try String.parseInt s
+  in case
+    | n >= 0 && s == &(String.fromInt n) -> Just n
+    | otherwise -> Nothing
+
+visible : &Char -> Bool
+visible ch = Char.toInt (copy ch) >= 32 && Char.toInt (copy ch) <= 126
+
+fieldName : &Char -> Bool
+fieldName ch = Char.isAlphaNum (copy ch) || ch == &'-'
+
+-- Validate even ignored lines *before* trimming. A second instance of
+-- any routing or security field is an error, regardless of case or value.
+field : Headers -> &String -> Maybe Headers
+field acc raw =
+  let line = try String.stripSuffix raw &"\r"
+      i = try String.indexOf &line &":"
+      slice = String.asSlice &line
+      key = try StrSlice.trySub slice 0 i
+      val = try StrSlice.trySub slice (i + 1) (String.length &line)
+      name = String.toLower &(StrSlice.toString key)
+      value = StrSlice.toString (StrSlice.trim val)
+  in case
+    | i == 0 || not (Array.all &(String.chars &name) fieldName) || not (Array.all &(StrSlice.chars val) visible) -> Nothing
+    | name == "host" && acc.host == Nothing -> Just ({ acc | host = Just value })
+    | name == "origin" && acc.origin == Nothing -> Just ({ acc | origin = Just value })
+    | name == "sec-fetch-site" && acc.site == Nothing -> Just ({ acc | site = Just value })
+    | name == "last-event-id" && acc.last == Nothing ->
+      let pos = try decimal &value
+      in Just ({ acc | last = Just pos })
+    | name == "host" || name == "origin" || name == "sec-fetch-site" || name == "last-event-id" -> Nothing
+    | name == "content-length" || name == "transfer-encoding" || name == "trailer" || name == "expect" || name == "upgrade" -> Nothing
+    | otherwise -> Just acc
+
+headers : &Array String -> Maybe Headers
+headers lines =
+  loop
+    i = 1
+    acc = Headers { host = Nothing, origin = Nothing, site = Nothing, last = Nothing }
+    decreases Array.length lines - i
+  in case
+    | i >= Array.length lines - 1 -> Just acc
+    | otherwise ->
+      let next = try field acc (Array.get lines i)
+      in recur { i = i + 1, acc = next }
+
+route : &String -> &String -> Maybe Int -> Maybe Route
+route line root last =
+  let rest = try String.stripPrefix line &(String.append "GET " (copy root))
+      path = try String.stripSuffix &rest &" HTTP/1.1\r"
+  in case
+    | path == "" && last == Nothing -> Just Page
+    | path == "snapshot" && last == Nothing -> Just Snapshot
+    | otherwise ->
+      let query = try String.stripPrefix &path &"events?after="
+          after = try decimal &query
+      in Just (Events after last)
+
+parse : &String -> &String -> &String -> Maybe Route
+parse host root raw =
+  case
+    | String.length raw > 8192 || not (String.endsWith raw &"\r\n\r\n") -> Nothing
+    | otherwise ->
+      let block = try String.stripSuffix raw &"\r\n"
+          lines = String.splitOwned &block '\n'
+      in case
+        | Array.length &lines < 3 || Array.length &lines > 50 -> Nothing
+        | otherwise ->
+          let Headers { host = actual, origin = source, site, last } = try headers &lines
+              supplied = try actual
+              origin = String.append "http://" (copy host)
+          in case
+            | not (Delivery.permit host &origin &supplied &source &site) -> Nothing
+            | otherwise -> route (Array.get &lines 0) root last
+
+test_request : Unit -> Bool
+test_request () =
+  let get = \target extra -> parse &"127.0.0.1:81" &"/key/"
+               &(String.concat &["GET ", target, " HTTP/1.1\r\nhOst:127.0.0.1:81\r\n", extra, "\r\n"])
+  in get "/key/" "Sec-Fetch-Site: none\r\n" == Just Page
+     && get "/key/snapshot" "User-Agent: example/1.0\r\n" == Just Snapshot
+     && get "/key/events?after=2" "Origin: http://127.0.0.1:81\r\nlast-EVENT-id: 7\r\n" == Just (Events 2 (Just 7))
+     && get "/key/events?after=2" "" == Just (Events 2 Nothing) && get "/key/events?after=+2" "" == Nothing
+     && get "/else/" "" == Nothing && get "/key/" "Host: 127.0.0.1:81\r\n" == Nothing
+     && get "/key/" "Host : bad\r\n" == Nothing && get "/key/" "X: a\rb\r\n" == Nothing
+     && get "/key/" "Origin: null\r\n" == Nothing && get "/key/" "Content-Length: 0\r\n" == Nothing

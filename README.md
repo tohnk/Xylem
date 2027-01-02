@@ -13,7 +13,7 @@ proof automation and the standard library.
 
 ## Two applications, one update pattern
 
-Both the [offline session engine](examples/session_engine) and [Snake](examples/snake)
+Both the [session engine](examples/session_engine) and [Snake](examples/snake)
 use the [Elm-inspired application pattern](ROADMAP.md#elm-inspired-application-architecture).
 `core` borrows one message and consumes the old model. It returns a model and a
 command **value**. The live `shell` may execute that command. Replay discards it.
@@ -22,6 +22,7 @@ There is no special compiler syntax or shared renderer.
 - **Session:** stream a simulated reply, handle a tool result, cancel a second
   turn, and render the saved journal to a self-contained, read-only HTML file.
   [Save or resume by event cursor](examples/session_engine#durable-sessions) with SQLite.
+  Optionally [preview a synthetic session on loopback](examples/session_engine#temporary-loopback-viewer).
   Restoring a pending request never runs it. [Transition laws](examples/session_engine/src/Core/Session.hol).
 - **Game:** run a seeded simulation through typed turns, ticks and restarts.
   Headless and interactive modes use the same update. Replay reconstructs the

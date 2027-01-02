@@ -1,0 +1,33 @@
+format module Format.Provider exposing (frame, test_provider)
+
+import Core.Session exposing (Msg(..), Event(..))
+import Net.Sse exposing (SseEvent(..))
+import Std.Json
+
+-- The worker supplies the route. A provider cannot submit a prompt,
+-- announce its own tool result or acknowledge a local cancellation.
+frame : Int -> Int -> &SseEvent -> Maybe Msg
+frame session generation incoming =
+  case Json.parse &incoming.payload
+    | Err _ -> Nothing
+    | Ok json ->
+      let fields = try Json.asArr &json
+      in case
+        | Array.length fields != 2 -> Nothing
+        | otherwise ->
+          let n = try Json.asInt (Array.get fields 0)
+              text = try Json.asStr (Array.get fields 1)
+              event = try case
+                | incoming.event == &"delta" -> Just (Delta n (copy text))
+                | incoming.event == &"tool" -> Just (Tool n (copy text))
+                | incoming.event == &"finish" && text == &"" -> Just (Finish n)
+                | otherwise -> Nothing
+          in Just (Msg { session, generation, event })
+
+test_provider : Unit -> Bool
+test_provider () =
+  let read = \event payload -> frame 7 2 &(SseEvent { event, payload, id = "other" })
+  in read "delta" "[1,\"hi\"]" == Just (Msg { session = 7, generation = 2, event = Delta 1 "hi" })
+     && read "submit" "[0,\"x\"]" == Nothing && read "returned" "[1,\"no\"]" == Nothing
+     && read "cancelled" "[0,\"\"]" == Nothing && read "finish" "[]" == Nothing
+     && read "finish" "[0,\"extra\"]" == Nothing && read "tool" "[0.5,\"bad\"]" == Nothing

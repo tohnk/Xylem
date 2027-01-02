@@ -1,0 +1,10 @@
+[package]
+name = "session_engine"
+version = "0.1.0"
+entry = "src/Main.xy"
+
+[dependencies]
+net = "../../libs/net"
+
+[verify]
+no_traps_in_core = true

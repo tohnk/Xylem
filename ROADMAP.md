@@ -184,19 +184,20 @@ identifying unsupported translations remains separate from library verification.
 ### Array benchmark
 
 Run `.lake/build/bin/xylem_test arrayproofs` after the build above. The
-[54 theorems](std/Std/Array.hol) include 23 proofs by strong integer induction.
+[61 theorems](std/Std/Array.hol) include 25 proofs by strong integer induction.
 The author supplies the statements, including the invariants. The
 [benchmark](Tests/ArrayProofs.lean) removes **all** their proofs before search,
-not just the final tactic in each block. Native Hammer solves **54/54 in file order**.
+not just the final tactic in each block. Native Hammer solves **61/61 in file order**.
 Unlike the independent integer and ADT benchmarks, a later goal can use the replayed
 solutions of earlier goals. No stored solution, induction choice or external solver
 is supplied. The rebuilt file passes all 129 strict checks with the whole module,
-including its self-test, in scope. A second run rediscovers all 54 with the real CLI
+including its self-test, in scope. A second run rediscovers all 61 with the real CLI
 and `--solvers none` in a temporary strict project, with safety facts also in scope.
 
 | Operation | What the public laws establish |
 |---|---|
 | `map` | Same length and the mapped value at every valid index; identity and composition by array extensionality. |
+| `fold` | Empty input, singleton and splitting at an arbitrary concatenation boundary. |
 | `mapIndexed` | Same length; the callback receives the original zero-based index and value. |
 | `contains` | False exactly when no in-bounds element equals the needle. |
 | `reverse` | Same length, the reflected index `length - 1 - i`, and reversing twice is the identity. |
@@ -222,7 +223,7 @@ sorted suffix. The heap root then dominates every element: follow the parent at
 `(j - 1) / 2` by strong induction. Each drain step extends the sorted suffix by one.
 This does not prove stability among equivalent elements.
 
-**Regression checks.** All 19 wrong implementations must pass strict checks with
+**Regression checks.** All 20 wrong implementations must pass strict checks with
 only the safety contracts, fail their designated behavioral theorem and give a
 wrong result on a concrete program in the Core interpreter. Replacing a swap with
 an overwrite tests permutation; returning the input unchanged passes permutation
@@ -952,6 +953,69 @@ current model. No new conversion axiom or unwieldy public condition was added.
 (335 unconditional, nine conditional), up from 333/360. The 37 new Math and Audio
 laws replay offline. Of the 16 remaining functions, 12 are in Math, three in Audio
 and one in GcArena. This is a safety count, not full behavioral coverage.
+
+### Incremental event streams (rounds 21–22)
+
+The [SSE parser](libs/net/src/Net/Sse.xy) used to search an unfinished line
+again on every read, then copy the remaining chunk on every newline. Nine
+of 27 strict checks were open. It now folds over only the new bytes, decoding
+a line on LF and stripping a single trailing CR. `finish` still explicitly
+flushes a final unterminated event. All **15/15** strict obligations close,
+including those for an optional response limit. No public precondition.
+
+- [Array.fold](std/Std/Array.hol): seven new laws, including splitting a
+  left fold at **any** input boundary, without requiring commutativity.
+  Hammer tries the worker's suffix law and the wrapper's first step together
+  during induction, instead of expanding both implementations.
+- [Net.Sse](libs/net/src/Net/Sse.hol): 21 laws. In particular,
+  `feedInto acc (Array.append xs ys) = feedInto (feedInto acc xs) ys`.
+  The accumulator is **both** the parser state and ordered output array.
+  This covers splits inside UTF-8, CRLF and incomplete events. It does not
+  by itself say that the byte transition implements every part of WHATWG SSE.
+- [Tests](Tests/Streaming.lean) compare every two-way split of a mixed fixture,
+  single bytes, immediate delivery via `feedBytes`, exact expected events,
+  EOF, limits and deliberately broken implementations. In a local smoke test
+  (16,000 `data: x` events in one chunk, ten native runs including process
+  startup), median wall time was 83.5 ms before and 7.7 ms after. Not a CI
+  threshold or a network benchmark.
+
+For a **finite** model response start with `Sse.limited maxBytes` and thread
+only the returned state through `feedLimited`; dispatch does not replenish
+it. Every byte counts, including comments. Stop on `Err ResponseTooLarge`:
+that entire chunk was rejected, not a partial success. Call `finishLimited`
+only on successful EOF. This caps admitted input, not process memory or the
+size of a chunk already read. Existing unbounded APIs are for streams with
+limits enforced separately. No automatic reconnect, retry handling, bare-CR
+framing or full browser EventSource semantics are claimed.
+
+### Offline sessions, cancellation and recovery (rounds 23–25)
+
+The [session engine](examples/session_engine) is the first end-to-end application
+of the architecture above. A simulated provider, one tool result and a cancelled
+turn produce a v1 journal. The shell interprets **new** commands only. Loading a
+journal reconstructs a model, never a command queue. A journal ending at a tool
+request stays in `Waiting`. No external calls, subprocesses or real user data.
+
+- **23 · Transitions.** One `Core.Session` model per session. Strictly increasing
+  submissions when idle, contiguous deltas, no duplicate completion, no cross-talk
+  between generations or sessions. Route information comes from the worker, not
+  from SSE data. The sample transport does not implement Freehand's wire format.
+- **24 · Ordering.** Tool results must match the outstanding sequence number.
+  Cancellation of a stream or outstanding tool emits one `Stop` description.
+  All input except the matching acknowledgement is ignored while cancelling.
+  These are safety properties, not guarantees that a worker eventually replies.
+- **25 · Recovery.** Reuse `Std.Array.fold_append` to prove arbitrary splits of
+  replay, including accepted history. When the input length is known, Hammer
+  tries a corresponding imported equation and just the wrapper's callback before
+  expanding a state transition supplied as a premise. JSON loading requires that
+  replay accept the exact recorded rows. Integrity, crash recovery and concurrent
+  persistence still need a storage design.
+
+[22 behavioral laws](examples/session_engine/src/Core/Session.hol) and 17 strict
+checks (two in the model and tests, 15 in SSE). [Regressions](Tests/SessionEngine.lean)
+include interleaved sessions, malformed journals, stale completions, replay of a
+pending live command, and changes that pass trap checks but break behavior. This
+is not proof of the format layer or of live network or tool orchestration.
 
 ### Structural benchmark
 

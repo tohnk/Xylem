@@ -1,0 +1,124 @@
+proof Core.Session
+
+theorem fresh :
+  forall (s : Int). init s = Model s 0 0 Idle ([] : Array Msg)
+  by grind [init]
+
+theorem frame_number :
+  forall (n : Int) (k : Int). nextFrame n k = (0 < n /\ n = k + 1)
+  by grind [nextFrame]
+
+theorem session_isolation :
+  forall (s : Int) (other : Int) (g : Int) (old : Int) (k : Int) (p : Phase) (h : Array Msg) (ev : Event).
+    ~(other = s) -> update (Msg other g ev) (Model s old k p h) = (Model s old k p h, NoCmd)
+  by grind [update]
+
+theorem stale_generation :
+  forall (s : Int) (g : Int) (old : Int) (k : Int) (p : Phase) (h : Array Msg) (ev : Event).
+    g < old -> update (Msg s g ev) (Model s old k p h) = (Model s old k p h, NoCmd)
+  by grind [update]
+
+theorem begin_generation :
+  forall (s : Int) (g : Int) (old : Int) (k : Int) (h : Array Msg) (x : String).
+    old < g -> update (Msg s g (Submit x)) (Model s old k Idle h) =
+      (Model s g 0 Streaming (Array.push h (Msg s g (Submit x))), Start s g x)
+  by grind [update, accept]
+
+theorem duplicate_submit :
+  forall (s : Int) (g : Int) (k : Int) (p : Phase) (h : Array Msg) (x : String).
+    update (Msg s g (Submit x)) (Model s g k p h) = (Model s g k p h, NoCmd)
+  by grind [update]
+
+theorem busy :
+  forall (s : Int) (g : Int) (old : Int) (k : Int) (p : Phase) (h : Array Msg) (x : String).
+    ~(p = Idle) -> update (Msg s g (Submit x)) (Model s old k p h) = (Model s old k p h, NoCmd)
+  by grind [update]
+
+theorem receive_delta :
+  forall (s : Int) (g : Int) (k : Int) (n : Int) (h : Array Msg) (x : String).
+    0 < n /\ n = k + 1 -> update (Msg s g (Delta n x)) (Model s g k Streaming h) =
+      (Model s g n Streaming (Array.push h (Msg s g (Delta n x))), NoCmd)
+  by grind [update, nextFrame, accept]
+
+theorem reject_delta :
+  forall (s : Int) (g : Int) (old : Int) (k : Int) (n : Int) (p : Phase) (h : Array Msg) (x : String).
+    ~(g = old) \/ ~(p = Streaming) \/ n <= 0 \/ ~(n = k + 1) ->
+    update (Msg s g (Delta n x)) (Model s old k p h) = (Model s old k p h, NoCmd)
+  by grind [update, nextFrame]
+
+theorem finish :
+  forall (s : Int) (g : Int) (k : Int) (h : Array Msg).
+    update (Msg s g (Finish k)) (Model s g k Streaming h) =
+      (Model s g k Idle (Array.push h (Msg s g (Finish k))), NoCmd)
+  by grind [update, accept]
+
+theorem reject_finish :
+  forall (s : Int) (g : Int) (old : Int) (k : Int) (n : Int) (p : Phase) (h : Array Msg).
+    ~(g = old) \/ ~(p = Streaming) \/ ~(n = k) ->
+    update (Msg s g (Finish n)) (Model s old k p h) = (Model s old k p h, NoCmd)
+  by grind [update]
+
+-- An in-flight request is identified by the accepted frame number. A
+-- duplicate frame cannot start a second tool, even after its result.
+theorem request_tool :
+  forall (s : Int) (g : Int) (k : Int) (n : Int) (h : Array Msg) (x : String).
+    0 < n /\ n = k + 1 -> update (Msg s g (Tool n x)) (Model s g k Streaming h) =
+      (Model s g n Waiting (Array.push h (Msg s g (Tool n x))), RunTool s g n x)
+  by grind [update, nextFrame, accept]
+
+theorem reject_tool :
+  forall (s : Int) (g : Int) (old : Int) (k : Int) (n : Int) (p : Phase) (h : Array Msg) (x : String).
+    ~(g = old) \/ ~(p = Streaming) \/ n <= 0 \/ ~(n = k + 1) ->
+    update (Msg s g (Tool n x)) (Model s old k p h) = (Model s old k p h, NoCmd)
+  by grind [update, nextFrame]
+
+theorem resume :
+  forall (s : Int) (g : Int) (k : Int) (h : Array Msg) (x : String).
+    update (Msg s g (Returned k x)) (Model s g k Waiting h) =
+      (Model s g k Streaming (Array.push h (Msg s g (Returned k x))), NoCmd)
+  by grind [update, accept]
+
+theorem reject_result :
+  forall (s : Int) (g : Int) (old : Int) (k : Int) (n : Int) (p : Phase) (h : Array Msg) (x : String).
+    ~(g = old) \/ ~(p = Waiting) \/ ~(n = k) ->
+    update (Msg s g (Returned n x)) (Model s old k p h) = (Model s old k p h, NoCmd)
+  by grind [update]
+
+theorem cancel_active :
+  forall (s : Int) (g : Int) (k : Int) (p : Phase) (h : Array Msg).
+    p = Streaming \/ p = Waiting -> update (Msg s g Cancel) (Model s g k p h) =
+      (Model s g k Cancelling (Array.push h (Msg s g Cancel)), Stop s g)
+  by grind [update, accept]
+
+theorem reject_cancel :
+  forall (s : Int) (g : Int) (old : Int) (k : Int) (p : Phase) (h : Array Msg).
+    ~(g = old) \/ (~(p = Streaming) /\ ~(p = Waiting)) ->
+    update (Msg s g Cancel) (Model s old k p h) = (Model s old k p h, NoCmd)
+  by grind [update]
+
+theorem acknowledge_cancel :
+  forall (s : Int) (g : Int) (k : Int) (h : Array Msg).
+    update (Msg s g Cancelled) (Model s g k Cancelling h) =
+      (Model s g k Idle (Array.push h (Msg s g Cancelled)), NoCmd)
+  by grind [update, accept]
+
+theorem reject_ack :
+  forall (s : Int) (g : Int) (old : Int) (k : Int) (p : Phase) (h : Array Msg).
+    ~(g = old) \/ ~(p = Cancelling) ->
+    update (Msg s g Cancelled) (Model s old k p h) = (Model s old k p h, NoCmd)
+  by grind [update]
+
+-- Replay exposes the state only, even for transitions returning a command.
+theorem replay_append :
+  forall (m : Model) (xs : Array Msg) (ys : Array Msg).
+    replay m (Array.append xs ys) = replay (replay m xs) ys
+  by grind [replay, Std.Array.fold_append]
+
+theorem replay_empty :
+  forall (m : Model) (xs : Array Msg). Array.length xs = 0 -> replay m xs = m
+  by grind [replay, Std.Array.fold_empty]
+
+theorem replay_single :
+  forall (m : Model) (xs : Array Msg) (next : Model) (cmd : Command).
+    Array.length xs = 1 /\ update (Array.get xs 0) m = (next, cmd) -> replay m xs = next
+  by grind [replay, Std.Array.fold_singleton, restore]

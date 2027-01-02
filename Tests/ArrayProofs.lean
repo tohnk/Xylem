@@ -18,7 +18,8 @@ private def required := ["mapLoop_length", "map_length", "mapLoop_get", "map_get
   "push_append", "singleton_append_empty", "filterLoop_prepend", "filterLoop_step", "filter_empty", "filter_push",
   "siftDownLoop_frame", "siftDown_frame", "siftDownLoop_upper", "siftDown_upper", "siftDownLoop_heap", "siftDown_heap",
   "heapifyLoop_heap", "heap_parent", "heap_upper", "heap_max", "sortDrainLoop_sorted", "sortBy_sorted", "sort_sorted",
-  "containsLoop_none", "contains_none"]
+  "containsLoop_none", "contains_none",
+  "foldLoop_suffix", "fold_start", "fold_first", "foldLoop_split", "fold_append", "fold_empty", "fold_singleton"]
 
 -- Kernel-level negative checks: array equality needs both size and all
 -- in-bounds reads. `pop` needs a real nonempty premise and a valid Maybe.
@@ -129,7 +130,9 @@ qed
 -- These are generic edits, not changes to a specialized model of the library.
 -- The fourth column is executable Xylem: an independent witness to the failure.
 private def mutations : List (String × String × String × String) :=
-  [ ("contains_none", "containsLoop xs needle 0 (Array.length xs)", "containsLoop xs needle 0 0",
+  [ ("foldLoop_suffix", "let next = f acc (Array.get src i)", "let next = f acc (Array.get src 0)",
+      "Array.fold &[1, 2] 0 (\\acc x -> acc + copy x) == 3")
+  , ("contains_none", "containsLoop xs needle 0 (Array.length xs)", "containsLoop xs needle 0 0",
       "Array.contains &[1, 2] &2")
   , ("map_length", "mapLoop src f 0 (Array.length src) []", "mapLoop src f 0 0 []",
       "Array.length &(Array.map &[1] (\\x -> copy x)) == 1")

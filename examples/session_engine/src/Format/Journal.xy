@@ -1,0 +1,88 @@
+format module Format.Journal exposing (encode, load, test_journal, test_invalid_journal)
+
+import Core.Session exposing (Event(..), Msg(..), Model(..))
+import Std.Json exposing (JsonValue(..))
+import Std.Array
+
+-- v1: [version, session, [[generation, tag, frame, text], ...]]. Only
+-- accepted inputs are durable. Neither commands nor cached state are read
+-- from disk. Unused fields have one canonical representation.
+row : &Msg -> JsonValue
+row msg =
+  let (tag, n, text) = case &msg.event
+        | Submit x -> ("submit", 0, copy x)
+        | Delta i x -> ("delta", i, copy x)
+        | Tool i x -> ("tool", i, copy x)
+        | Returned i x -> ("returned", i, copy x)
+        | Finish i -> ("finish", i, "")
+        | Cancel -> ("cancel", 0, "")
+        | Cancelled -> ("cancelled", 0, "")
+  in JsonArr [JsonInt msg.generation, JsonStr tag, JsonInt n, JsonStr text]
+
+encode : &Model -> String
+encode model =
+  let doc = JsonArr [JsonInt 1, JsonInt model.session, JsonArr (Array.map &model.history row)]
+  in Json.stringify &doc
+
+readEvent : &String -> Int -> &String -> Maybe Event
+readEvent tag n x =
+  case
+    | tag == &"submit" && n == 0 -> Just (Submit (copy x))
+    | tag == &"delta" -> Just (Delta n (copy x))
+    | tag == &"tool" -> Just (Tool n (copy x))
+    | tag == &"returned" -> Just (Returned n (copy x))
+    | tag == &"finish" && x == &"" -> Just (Finish n)
+    | tag == &"cancel" && n == 0 && x == &"" -> Just Cancel
+    | tag == &"cancelled" && n == 0 && x == &"" -> Just Cancelled
+    | otherwise -> Nothing
+
+readRow : Int -> Maybe (Array Msg) -> &JsonValue -> Maybe (Array Msg)
+readRow session acc v =
+  let xs = try acc
+      fields = try Json.asArr v
+  in case
+    | Array.length fields != 4 -> Nothing
+    | otherwise ->
+      let generation = try Json.asInt (Array.get fields 0)
+          tag = try Json.asStr (Array.get fields 1)
+          n = try Json.asInt (Array.get fields 2)
+          x = try Json.asStr (Array.get fields 3)
+          event = try readEvent tag n x
+      in Just (Array.push xs (Msg { session, generation, event }))
+
+readDoc : &JsonValue -> Maybe Model
+readDoc doc =
+  let fields = try Json.asArr doc
+  in case
+    | Array.length fields != 3 || Json.asInt (Array.get fields 0) != Just 1 -> Nothing
+    | otherwise ->
+      let s = try Json.asInt (Array.get fields 1)
+          rows = try Json.asArr (Array.get fields 2)
+          journal = try Array.fold rows (Just []) (\acc v -> readRow s acc v)
+          model = Session.replay (Session.init s) &journal
+      in case
+        | model.history == journal -> Just model
+        | otherwise -> Nothing
+
+load : &String -> Maybe Model
+load raw =
+  case Json.parse raw
+    | Err _ -> Nothing
+    | Ok doc -> readDoc &doc
+
+test_journal : Unit -> Bool
+test_journal () =
+  let a = \event -> Msg { session = 7, generation = Int.maxValue, event }
+      m = Session.replay (Session.init 7) &[a (Submit "α\n\"test\""), a (Delta 1 "😀"), a (Tool 2 "clock"), a (Returned 2 "noon"), a (Finish 2)]
+      bytes = encode &m
+      active = Session.replay (Session.init 7) &[a (Submit ""), a Cancel]
+      cancelled = Session.replay (copy &active) &[a Cancelled]
+  in load &bytes == Just m && load &(encode &active) == Just active && load &(encode &cancelled) == Just cancelled
+     && load &"[1,9,[]]" == Just (Session.init 9)
+
+test_invalid_journal : Unit -> Bool
+test_invalid_journal () =
+  let bad = \s -> load s == Nothing
+  in bad &"[" && bad &"[]" && bad &"[2,1,[]]" && bad &"[1,1.0,[]]" && bad &"[1,1,[[]]]"
+     && bad &"[1,1,[[1,\"start\",0,\"\"]]]" && bad &"[1,1,[[1,\"submit\",1,\"x\"]]]"
+     && bad &"[1,1,[[1,\"delta\",1,\"late\"]]]" && bad &"[1,1,[[1,\"submit\",0,\"x\"],[1,\"submit\",0,\"x\"]]]"

@@ -522,3 +522,65 @@ theorem contains_none :
   forall (xs : Array a) (x : a).
     (~contains xs x) = (forall (j : Int). 0 <= j /\ j < Array.length xs -> ~(Array.get xs j = x))
   by grind [contains, containsLoop_none]
+
+-- Streaming/replay: process two batches as one even for a noncommutative
+-- transition. The right batch starts at the translated cursor. Until we
+-- reach it, consume the same prefix of xs on both sides of the split.
+theorem foldLoop_suffix :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (ys : Array a) (j : Int) (acc : b) (f : b -> a -> b).
+    Array.length xs <= j /\ j + n <= Array.length xs + Array.length ys ->
+    foldLoop (Array.append xs ys) acc f j n = foldLoop ys acc f (j - Array.length xs) n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [foldLoop]
+qed
+
+theorem fold_start :
+  forall (xs : Array a) (acc : b) (f : b -> a -> b).
+    fold xs acc f = foldLoop xs acc f 0 (Array.length xs)
+  by grind [fold]
+
+theorem fold_first :
+  forall (xs : Array a) (acc : b) (f : b -> a -> b).
+    fold xs acc f = (case | Array.length xs <= 0 -> acc
+                           | otherwise -> foldLoop xs (f acc (Array.get xs 0)) f 1 (Array.length xs - 1))
+proof
+  fix xs : Array a
+  fix acc : b
+  fix f : b -> a -> b
+  unfold fold
+  by grind [foldLoop]
+qed
+
+theorem foldLoop_split :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (ys : Array a) (i : Int) (acc : b) (f : b -> a -> b).
+    0 <= i /\ i <= Array.length xs /\ i + n = Array.length xs + Array.length ys ->
+    foldLoop (Array.append xs ys) acc f i n = fold ys (foldLoop xs acc f i (Array.length xs - i)) f
+proof
+  induct_int n >= 0 with ih =>
+    by grind [foldLoop, foldLoop_suffix, fold_first]
+qed
+
+theorem fold_append :
+  forall (xs : Array a) (ys : Array a) (acc : b) (f : b -> a -> b).
+    fold (Array.append xs ys) acc f = fold ys (fold xs acc f) f
+  by grind [fold_start, foldLoop_split]
+
+theorem fold_empty :
+  forall (xs : Array a) (acc : b) (f : b -> a -> b).
+    Array.length xs = 0 -> fold xs acc f = acc
+  by grind [fold_first]
+
+theorem fold_singleton :
+  forall (xs : Array a) (acc : b) (f : b -> a -> b).
+    Array.length xs = 1 -> fold xs acc f = f acc (Array.get xs 0)
+proof
+  fix xs : Array a
+  fix acc : b
+  fix f : b -> a -> b
+  assume one : Array.length xs = 1
+  unfold fold
+  by simp [foldLoop]
+qed

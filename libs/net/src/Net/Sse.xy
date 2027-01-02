@@ -2,13 +2,20 @@ core module Net.Sse exposing
   ( SseEvent(..)
   , SseParser(..)
   , new
+  , feedInto
   , feedBytes
   , feedChunk
   , finish
+  , Limited
+  , LimitError(..)
+  , limited
+  , remaining
+  , feedLimited
+  , finishLimited
   , test_sse_parser
   )
 
--- Pure incremental WHATWG Server-Sent Events (`text/event-stream`) parser.
+-- Pure incremental Server-Sent Events (`text/event-stream`) parser.
 -- Buffers raw bytes up to LF (`\n`), handling CRLF, multi-line `data:`, comments,
 -- and UTF-8 sequences split across arbitrary `Http.readChunk` boundaries.
 
@@ -29,106 +36,120 @@ new : Unit -> SseParser
 new () =
   SseParser { pending = [], curEvent = "", curData = [], lastId = "" }
 
+dispatch : SseParser -> Array SseEvent -> (SseParser, Array SseEvent)
+dispatch (SseParser { pending, curEvent, curData, lastId }) out =
+  let empty = SseParser { pending, curEvent = "", curData = [], lastId = copy &lastId }
+  in case
+    | Array.length &curData == 0 -> (empty, out)
+    | otherwise ->
+      let event = case
+            | String.length &curEvent == 0 -> "message"
+            | otherwise -> curEvent
+          payload = String.join &curData &"\n"
+      in (empty, Array.push out (SseEvent { event, payload, id = lastId }))
+
+setField : SseParser -> String -> String -> SseParser
+setField st field value =
+  case
+    | field == "data" ->
+      let SseParser { pending, curEvent, curData, lastId } = st
+      in SseParser { pending, curEvent, curData = Array.push curData value, lastId }
+    | field == "event" -> { st | curEvent = value }
+    | field == "id" -> { st | lastId = value }
+    | otherwise -> st
+
 processLine : SseParser -> &String -> Array SseEvent -> (SseParser, Array SseEvent)
-processLine (SseParser { pending, curEvent, curData, lastId }) line out =
+processLine st line out =
   let sv = String.asSlice line
       n = StrSlice.len sv
   in case
-    | n == 0 ->
-      case
-        | Array.length &curData == 0 ->
-          (SseParser { pending = pending, curEvent = "", curData = [], lastId = lastId }, out)
-        | otherwise ->
-          let evName = case
-                | String.length &curEvent == 0 -> "message"
-                | otherwise -> curEvent
-              evData = String.join &curData &"\n"
-              ev = SseEvent { event = evName, payload = evData, id = copy &lastId }
-          in (SseParser { pending = pending, curEvent = "", curData = [], lastId = lastId }, Array.push out ev)
+    | n == 0 -> dispatch st out
+    | StrSlice.byteAt sv 0 == 58u8 -> (st, out)
     | otherwise ->
-      case -- ':' comment
-        | StrSlice.byteAt sv 0 == 58u8 ->
-          (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, out)
-        | otherwise ->
-          let (fieldName, fieldVal) = case String.indexOfSlice sv (String.asSlice &":")
-                | Nothing -> (StrSlice.toString sv, "")
-                | Just ci ->
-                  let fname = StrSlice.toString (StrSlice.sub sv 0 ci)
-                      vStart = case
-                        | ci + 1 < n && StrSlice.byteAt sv (ci + 1) == 32u8 -> ci + 2
-                        | otherwise -> ci + 1
-                      fval = StrSlice.toString (StrSlice.sub sv vStart n)
-                  in (fname, fval)
-          in case
-            | fieldName == "data" ->
-              (SseParser { pending = pending, curEvent = curEvent, curData = Array.push curData fieldVal, lastId = lastId }, out)
-            | fieldName == "event" ->
-              (SseParser { pending = pending, curEvent = fieldVal, curData = curData, lastId = lastId }, out)
-            | fieldName == "id" ->
-              (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = fieldVal }, out)
-            | otherwise ->
-              (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, out)
+      let (field, value) = case String.indexOfSlice sv (String.asSlice &":")
+            | Nothing -> (StrSlice.toString sv, "")
+            | Just ci ->
+              let name = StrSlice.toString (StrSlice.sub sv 0 ci)
+                  start = case
+                    | ci + 1 < n && StrSlice.byteAt sv (ci + 1) == 32u8 -> ci + 2
+                    | otherwise -> ci + 1
+              in (name, StrSlice.toString (StrSlice.sub sv start n))
+      in (setField st field value, out)
 
-findByteLoop : &Array Byte -> Byte -> Int -> Int -> Maybe Int
-findByteLoop bs target i rem decreases rem =
-  case
-    | rem <= 0 -> Nothing
-    | otherwise ->
-      case
-        | copy (Array.get bs i) == target -> Just i
-        | otherwise -> findByteLoop bs target (i + 1) (rem - 1)
+-- Decode only complete lines. A CR can arrive in a different chunk from
+-- the LF. Keep undecoded bytes (including a trailing CR) until then.
+decodeLine : &Array Byte -> String
+decodeLine bs =
+  let n = Array.length bs
+  in case
+    | n > 0 && copy (Array.get bs (n - 1)) == 13u8 ->
+      let trimmed = Slice.toArray (Array.slice bs 0 (n - 1))
+      in String.fromUtf8Lossy &trimmed
+    | otherwise -> String.fromUtf8Lossy bs
 
-drainLinesLoop : SseParser -> Int -> Array SseEvent -> (SseParser, Array SseEvent)
-drainLinesLoop st rem out decreases rem =
-  case
-    | rem <= 0 -> (st, out)
-    | otherwise ->
-      let SseParser { pending, curEvent, curData, lastId } = st
-          plen = Array.length &pending
-      in case findByteLoop &pending 10u8 0 plen
-        | Nothing ->
-          (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, out)
-        | Just nlIdx ->
-          let lineEnd = case
-                | nlIdx > 0 && copy (Array.get &pending (nlIdx - 1)) == 13u8 -> nlIdx - 1
-                | otherwise -> nlIdx
-              lineBytes = Slice.toArray (Array.slice &pending 0 lineEnd)
-              restBytes = Slice.toArray (Array.slice &pending (nlIdx + 1) plen)
-              nextBase = SseParser { pending = restBytes, curEvent = curEvent, curData = curData, lastId = lastId }
-              lineStr = String.fromUtf8Lossy &lineBytes
-              (st2, out2) = processLine nextBase &lineStr out
-          in drainLinesLoop st2 (rem - 1) out2
+step : (SseParser, Array SseEvent) -> &Byte -> (SseParser, Array SseEvent)
+step (st, out) byte =
+  let b = copy byte
+      SseParser { pending, curEvent, curData, lastId } = st
+  in case
+    | b == 10u8 ->
+      let line = decodeLine &pending
+          empty = SseParser { pending = [], curEvent, curData, lastId }
+      in processLine empty &line out
+    | otherwise -> (SseParser { pending = Array.push pending b, curEvent, curData, lastId }, out)
+
+-- Traverse just the new chunk, once. Never rescan the previous prefix or
+-- copy the whole remaining chunk at each newline.
+-- The batch includes both the parser and events already collected.
+feedInto : (SseParser, Array SseEvent) -> &Array Byte -> (SseParser, Array SseEvent)
+feedInto acc chunk = Array.fold chunk acc step
 
 feedBytes : SseParser -> &Array Byte -> (SseParser, Array SseEvent)
-feedBytes (SseParser { pending, curEvent, curData, lastId }) chunk =
-  let merged = Array.append pending (copy chunk)
-      n = Array.length &merged
-      st = SseParser { pending = merged, curEvent = curEvent, curData = curData, lastId = lastId }
-  in drainLinesLoop st (n + 1) []
+feedBytes st chunk = feedInto (st, []) chunk
 
 feedChunk : SseParser -> &String -> (SseParser, Array SseEvent)
 feedChunk st chunk =
   let bs = String.toBytes chunk
   in feedBytes st &bs
 
+-- Xylem's explicit EOF flushes a final unterminated line and event.
 finish : SseParser -> Array SseEvent
 finish st =
-  let SseParser { pending, curEvent, curData, lastId } = st
-      (st1, out1) =
-        case
-          | Array.length &pending == 0 ->
-            (SseParser { pending = pending, curEvent = curEvent, curData = curData, lastId = lastId }, [])
-          | otherwise ->
-            let plen = Array.length &pending
-                lineEnd = case
-                  | copy (Array.get &pending (plen - 1)) == 13u8 -> plen - 1
-                  | otherwise -> plen
-                lineBytes = Slice.toArray (Array.slice &pending 0 lineEnd)
-                cleared = SseParser { pending = [], curEvent = curEvent, curData = curData, lastId = lastId }
-                lineStr = String.fromUtf8Lossy &lineBytes
-            in processLine cleared &lineStr []
+  let (st1, out1) = case
+        | Array.length &st.pending == 0 -> (st, [])
+        | otherwise -> step (st, []) &10u8
       (_st2, out2) = processLine st1 &"" out1
   in out2
+
+-- Opt-in cap for a finite response. Count raw input, including comments,
+-- delimiters and incomplete UTF-8. Do not reset the budget on dispatch.
+-- An oversized chunk fails as a whole; stop reading rather than retrying
+-- with a fresh budget. This is not a bound on total heap allocation.
+record Limited = { left : Int, parser : SseParser }
+
+data LimitError = ResponseTooLarge deriving (Eq, Debug)
+
+limited : Int -> Limited
+limited bytes =
+  let n = case
+        | bytes < 0 -> 0
+        | otherwise -> bytes
+  in Limited { left = n, parser = new () }
+
+remaining : &Limited -> Int
+remaining stream = stream.left
+
+feedLimited : Limited -> &Array Byte -> Result LimitError (Limited, Array SseEvent)
+feedLimited (Limited { left, parser = st }) chunk =
+  let n = Array.length chunk
+  in case
+    | n > left -> Err ResponseTooLarge
+    | otherwise ->
+      let (next, out) = feedBytes st chunk
+      in Ok (Limited { left = left - n, parser = next }, out)
+
+finishLimited : Limited -> Array SseEvent
+finishLimited (Limited { left = _, parser }) = finish parser
 
 test_sse_parser : Unit -> Bool
 test_sse_parser () =

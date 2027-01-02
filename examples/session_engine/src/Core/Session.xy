@@ -1,0 +1,153 @@
+core module Core.Session exposing
+  ( Event(..)
+  , Msg(..)
+  , Phase(..)
+  , Model(..)
+  , Command(..)
+  , init
+  , update
+  , replay
+  , test_session_order
+  , test_session_cancel
+  , test_session_boundaries
+  )
+
+import Std.Array
+
+-- One model per session. Generation numbers belong to the caller and must
+-- increase on submission. Only provider frames (Delta, Tool) consume a
+-- sequence number. Finish names the last one, not a new frame.
+data Event
+  = Submit String
+  | Delta Int String
+  | Tool Int String
+  | Returned Int String
+  | Finish Int
+  | Cancel
+  | Cancelled
+  deriving (Eq, Debug)
+
+record Msg =
+  { session : Int
+  , generation : Int
+  , event : Event
+  } deriving (Eq, Debug)
+
+data Phase = Idle | Streaming | Waiting | Cancelling deriving (Eq, Debug)
+
+record Model =
+  { session : Int
+  , generation : Int
+  , received : Int
+  , phase : Phase
+  , history : Array Msg
+  } deriving (Eq, Debug)
+
+-- Data, never a callback or a handle. The shell could interpret this in
+-- live mode. A tool is identified by (session, generation, frame number).
+data Command
+  = NoCmd
+  | Start Int Int String
+  | RunTool Int Int Int String
+  | Stop Int Int
+  deriving (Eq, Debug)
+
+init : Int -> Model
+init session = Model { session, generation = 0, received = 0, phase = Idle, history = [] }
+
+-- Append exactly one accepted input. A rejected message leaves *all* of
+-- the model, including this journal, unchanged.
+accept : &Msg -> Model -> Int -> Phase -> Command -> (Model, Command)
+accept msg (Model { session, generation = _, received = _, phase = _, history }) n phase cmd =
+  (Model { session, generation = msg.generation, received = n, phase, history = Array.push history (copy msg) }, cmd)
+
+-- Subtract from the validated frame number; never increment a cursor
+-- which may already be Int.maxValue.
+nextFrame : Int -> Int -> Bool
+nextFrame n last = n > 0 && n - 1 == last
+
+update : &Msg -> Model -> (Model, Command)
+update msg model =
+  let s = msg.session
+      g = msg.generation
+      last = model.received
+  in case
+    | s != model.session || g < model.generation -> (model, NoCmd)
+    | g > model.generation ->
+      case &msg.event
+        | Submit text
+          | model.phase == Idle -> accept msg model 0 Streaming (Start s g (copy text))
+          | otherwise -> (model, NoCmd)
+        | _ -> (model, NoCmd)
+    | otherwise ->
+      case &msg.event
+        | Submit _ -> (model, NoCmd)
+        | Delta n _
+          | model.phase == Streaming && nextFrame n last -> accept msg model n Streaming NoCmd
+          | otherwise -> (model, NoCmd)
+        | Tool n name
+          | model.phase == Streaming && nextFrame n last -> accept msg model n Waiting (RunTool s g n (copy name))
+          | otherwise -> (model, NoCmd)
+        | Returned n _
+          | model.phase == Waiting && n == last -> accept msg model last Streaming NoCmd
+          | otherwise -> (model, NoCmd)
+        | Finish n
+          | model.phase == Streaming && n == last -> accept msg model last Idle NoCmd
+          | otherwise -> (model, NoCmd)
+        | Cancel
+          | model.phase == Streaming || model.phase == Waiting -> accept msg model last Cancelling (Stop s g)
+          | otherwise -> (model, NoCmd)
+        | Cancelled
+          | model.phase == Cancelling -> accept msg model last Idle NoCmd
+          | otherwise -> (model, NoCmd)
+
+restore : Model -> &Msg -> Model
+restore model msg =
+  let (next, _) = update msg model
+  in next
+
+replay : Model -> &Array Msg -> Model
+replay model messages = Array.fold messages model restore
+
+-- An interleaved log can be replayed independently for each session.
+test_session_order : Unit -> Bool
+test_session_order () =
+  let a = \ev -> Msg { session = 7, generation = 3, event = ev }
+      other = Msg { session = 2, generation = 3, event = Submit "other" }
+      prompt = a (Submit "status?")
+      delta = a (Delta 1 "looking")
+      tool = a (Tool 2 "clock")
+      answer = a (Returned 2 "noon")
+      done = a (Finish 2)
+      (m, start) = update &prompt (init 7)
+      (m, _) = update &delta m
+      (waiting, run) = update &tool m
+      prefix = [copy &prompt, copy &other, a (Submit "duplicate"), a (Tool 2 "gap"), copy &delta, copy &tool]
+      suffix = [copy &tool, a (Returned 1 "wrong"), copy &done, copy &answer, copy &answer, copy &tool,
+                a (Finish 1), copy &done, done, a (Delta 3 "late")]
+      all = Array.append (copy &prefix) (copy &suffix)
+      restored = replay (init 7) &all
+  in start == Start 7 3 "status?" && run == RunTool 7 3 2 "clock" && replay (init 7) &prefix == copy &waiting
+     && replay waiting &suffix == copy &restored && restored.phase == Idle
+     && restored.history == [prompt, delta, tool, answer, a (Finish 2)] && (replay (init 2) &all).history == [other]
+
+test_session_cancel : Unit -> Bool
+test_session_cancel () =
+  let a = \ev -> Msg { session = 1, generation = 1, event = ev }
+      b = \ev -> Msg { session = 1, generation = 2, event = ev }
+      waiting = replay (init 1) &[a (Submit "first"), a (Tool 1 "clock")]
+      (m, stop) = update &(a Cancel) waiting
+      racing = [a Cancel, a (Returned 1 "late"), a (Tool 2 "new"), a (Finish 1), b (Submit "busy"), b Cancelled]
+      ready = replay (copy &m) &[a Cancelled, b (Submit "next")]
+      stale = [a Cancelled, a Cancel, a (Delta 1 "old"), a (Finish 0)]
+  in stop == Stop 1 1 && m.phase == Cancelling && replay (copy &m) &racing == m
+     && ready.generation == 2 && ready.received == 0 && ready.phase == Streaming && replay (copy &ready) &stale == ready
+
+test_session_boundaries : Unit -> Bool
+test_session_boundaries () =
+  let a = \ev -> Msg { session = 0, generation = Int.maxValue, event = ev }
+      start = replay (init 0) &[a (Submit "test")]
+      m = { start | received = Int.maxValue - 1 }
+      (m, _) = update &(a (Delta Int.maxValue "last")) m
+      bad = [a (Delta Int.minValue "bad"), a (Tool 0 "bad"), a (Tool Int.maxValue "duplicate")]
+  in m.received == Int.maxValue && replay (copy &m) &bad == m

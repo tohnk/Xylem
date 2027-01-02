@@ -1,0 +1,80 @@
+shell module Main exposing (main)
+
+import Std.Process
+import Std.Array
+import Net.Sse
+import Core.Session exposing (Event(..), Msg(..), Model(..), Phase(..), Command(..))
+import Format.Provider
+import Format.Journal
+
+-- Only the synthetic live path interprets commands. The fixture replies
+-- to a single known tool with a constant; it never runs external code.
+receive : Int -> Int -> Maybe Model -> &Sse.SseEvent -> Maybe Model
+receive session generation acc frame =
+  let m = try acc
+      msg = try Provider.frame session generation frame
+      (m, cmd) = Session.update &msg m
+  in case cmd
+    | NoCmd -> Just m
+    | RunTool s g n name
+      | name == "clock" ->
+        let result = Msg { session = s, generation = g, event = Returned n "12:00" }
+            (m, _) = Session.update &result m
+        in Just m
+      | otherwise -> Nothing
+    | _ -> Nothing
+
+chunk : Int -> Int -> Model -> Sse.Limited -> &String -> Maybe (Model, Sse.Limited)
+chunk s g m stream bytes =
+  case Sse.feedLimited stream &(String.toBytes bytes)
+    | Err _ -> Nothing
+    | Ok (st, events) ->
+      let next = try Array.fold &events (Just m) (\acc frame -> receive s g acc frame)
+      in Just (next, st)
+
+demo : Unit -> Maybe Model
+demo () =
+  let begin = Msg { session = 7, generation = 1, event = Submit "Time?" }
+      (m, cmd) = Session.update &begin (Session.init 7)
+  in case cmd
+    | Start s g _ ->
+      let a = "event: delta\ndata: [1,\"Checking…\"]\n\nevent: tool\nda"
+          b = "ta: [2,\"clock\"]\n\nevent: delta\ndata: [3,\"Noon\"]\n\nevent: finish\ndata: [3,\"\"]"
+          (m, st) = try chunk s g m (Sse.limited 1024) &a
+          (m, st) = try chunk s g m st &b
+          m = try Array.fold &(Sse.finishLimited st) (Just m) (\acc frame -> receive s g acc frame)
+          (m, _) = Session.update &(Msg { session = s, generation = 2, event = Submit "Again?" }) m
+          (m, stop) = Session.update &(Msg { session = s, generation = 2, event = Cancel }) m
+      in case stop
+        | Stop id gen ->
+          let ack = Msg { session = id, generation = gen, event = Cancelled }
+              (m, _) = Session.update &ack m
+          in Just m
+        | _ -> Nothing
+    | _ -> Nothing
+
+-- This path has no access to the live command interpreter. An unfinished
+-- session stays unfinished: recovery is not consent to retry a request.
+replayFile : Console -> &String -> (Console, Int)
+replayFile c path =
+  case File.readText path
+    | Err err -> (Console.eprint c &(IoError.debug &err), 1)
+    | Ok raw ->
+      case Journal.load &raw
+        | Nothing -> (Console.eprint c &"invalid session journal", 1)
+        | Just m ->
+          let summary = String.concat &["session=", String.fromInt m.session, " generation=", String.fromInt m.generation,
+                                         " phase=", Phase.debug &m.phase, " accepted=", String.fromInt (Array.length &m.history)]
+          in (Console.print c &summary, 0)
+
+main : Console -> (Console, Int)
+main c =
+  case Process.args ()
+    | Err err -> (Console.eprint c &(IoError.debug &err), 1)
+    | Ok argv
+      | Array.length &argv == 1 ->
+        case demo ()
+          | Just m -> (Console.print c &(Journal.encode &m), 0)
+          | Nothing -> (Console.eprint c &"simulation failed", 1)
+      | Array.length &argv == 3 && Array.get &argv 1 == &"replay" -> replayFile c (Array.get &argv 2)
+      | otherwise -> (Console.eprint c &"usage: session_engine [replay FILE]", 2)

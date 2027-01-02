@@ -8,8 +8,13 @@ algebraic effects, no Perceus GC/RC), compiler-enforced 4-layer architecture (`c
 `shell` / `ffi`), direct LLVM IR codegen, and separate Isar-style HOL specifications and proofs.
 
 See [THESIS.md](THESIS.md) for the design philosophy, [SPEC.md](SPEC.md) for the language and
-compiler specification, and [ROADMAP.md](ROADMAP.md) for upcoming work on proof automation
-and the standard library.
+compiler specification, and [ROADMAP.md](ROADMAP.md) for application architecture,
+proof automation and the standard library.
+
+Try the [offline session engine](examples/session_engine): a simulated response arrives
+in SSE chunks, a tool request gets a synthetic answer, and a second turn is cancelled.
+Save the journal and replay it without reissuing commands. Its [checked transitions](examples/session_engine/src/Core/Session.hol)
+use ordinary Xylem functions, not a special application runtime.
 
 ## Branching and migration
 

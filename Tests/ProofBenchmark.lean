@@ -67,14 +67,12 @@ def strict (xy hol source script : String) (deps : Dependencies := {})
 /-- Take statement and proof boundaries from the parser. The proof starts on
     its own line; it may be a tactic or an entire nested `proof ... qed` block.
     Replace *all* proofs before discovery, including earlier possible answers. -/
-def loadCorpus (mod : String) (deps : Dependencies := {}) (strictClient? : Option String := none) : IO Corpus := do
-  let xy := s!"std/Std/{mod}.xy"
-  let hol := s!"std/Std/{mod}.hol"
+def loadSourceCorpus (mod xy hol : String) (deps : Dependencies := {}) (strictClient? : Option String := none) : IO Corpus := do
   let source <- IO.FS.readFile xy
   let script <- IO.FS.readFile hol
   let sources := deps.sources ++ [(xy, source)]
   let reports <- IO.ofExcept (verifyProjectModules sources (deps.proofs ++ [(xy, hol, script)]) false [xy])
-  let some original := reports.find? (·.moduleName == s!"Std.{mod}")
+  let some original := reports.find? (·.moduleName == mod)
     | throw <| IO.userError s!"{xy}: missing module report"
   let r <- strict xy hol source script deps strictClient?
   unless r.moduleName == (if strictClient?.isSome then "Client" else original.moduleName) do throw <| IO.userError s!"{xy}: wrong strict module"
@@ -123,6 +121,9 @@ def loadCorpus (mod : String) (deps : Dependencies := {}) (strictClient? : Optio
     unless sameImports && t.hyps.isEmpty && alphaEq 1024 t.goal th.concl do
       throw <| IO.userError s!"{t.name}: goal or context changed"
   return { deps, strictClient?, name := original.moduleName, xy, hol, source, script, contracts, challenge, laws, targets }
+
+def loadCorpus (mod : String) (deps : Dependencies := {}) (strictClient? : Option String := none) : IO Corpus :=
+  loadSourceCorpus s!"Std.{mod}" s!"std/Std/{mod}.xy" s!"std/Std/{mod}.hol" deps strictClient?
 
 private def benchmark (corpus : Corpus) (solver? : Option ExternalSolver) : IO Unit := do
   let label := (solver?.map (·.name)).getD "native"

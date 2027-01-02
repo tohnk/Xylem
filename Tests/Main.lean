@@ -27,6 +27,8 @@ import Tests.HammerPlan
 import Tests.IntProofs
 import Tests.AdtProofs
 import Tests.ArrayProofs
+import Tests.Streaming
+import Tests.SessionEngine
 import Tests.StringProofs
 import Tests.PathProofs
 import Tests.BytesProofs
@@ -11661,6 +11663,14 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("audioproofs", fun tc => do
       runDifferentialCase tc "audio_boundaries" Xylem.Tests.AudioProofs.boundaries (.ok (.bool true))
       Xylem.Tests.AudioProofs.run)
+  , ("streaming", fun tc => do
+      let xy := Xylem.Tests.Streaming.xy
+      runDifferentialModules tc "streaming" [(xy, <- IO.FS.readFile xy), ("Main.xy", Xylem.Tests.Streaming.boundaries)] (.ok (.bool true))
+      Xylem.Tests.Streaming.run)
+  , ("sessions", fun tc => do
+      let xy := Xylem.Tests.SessionEngine.xy
+      runDifferentialModules tc "sessions" [(xy, <- IO.FS.readFile xy), ("Main.xy", Xylem.Tests.SessionEngine.scenarios)] (.ok (.bool true))
+      Xylem.Tests.SessionEngine.run)
   , ("differential", testDifferentialSuite)
   , ("native", testNativeShellAndFfiSuite)
   , ("sqlite", fun _ => testStage9SqliteSuite)

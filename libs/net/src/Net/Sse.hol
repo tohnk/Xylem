@@ -1,0 +1,105 @@
+proof Net.Sse
+
+theorem new_empty : new () = SseParser ([] : Array Byte) "" ([] : Array String) ""
+  by grind [new]
+
+theorem step_buffer :
+  forall (bs : Array Byte) (ev : String) (data : Array String) (id : String) (out : Array SseEvent) (b : Byte).
+    ~(b = 10u8) -> step (SseParser bs ev data id, out) b = (SseParser (Array.push bs b) ev data id, out)
+  by grind [step]
+
+theorem step_lf :
+  forall (bs : Array Byte) (ev : String) (data : Array String) (id : String) (out : Array SseEvent).
+    step (SseParser bs ev data id, out) 10u8 = processLine (SseParser ([] : Array Byte) ev data id) (decodeLine bs) out
+  by grind [step]
+
+theorem dispatch_empty :
+  forall (bs : Array Byte) (ev : String) (id : String) (out : Array SseEvent).
+    dispatch (SseParser bs ev ([] : Array String) id) out = (SseParser bs "" ([] : Array String) id, out)
+  by grind [dispatch]
+
+theorem dispatch_data :
+  forall (bs : Array Byte) (ev : String) (data : Array String) (id : String) (out : Array SseEvent).
+    0 < Array.length data -> dispatch (SseParser bs ev data id) out =
+      (SseParser bs "" ([] : Array String) id,
+        Array.push out (SseEvent (case | String.length ev = 0 -> "message" | otherwise -> ev) (Std.String.join data "\n") id))
+  by grind [dispatch]
+
+theorem comment :
+  forall (bs : Array Byte) (ev : String) (data : Array String) (id : String) (out : Array SseEvent) (line : String).
+    0 < String.length line /\ String.byteAt line 0 = 58u8 ->
+    processLine (SseParser bs ev data id) line out = (SseParser bs ev data id, out)
+  by grind [processLine]
+
+theorem data_line :
+  forall (bs : Array Byte) (ev : String) (data : Array String) (id : String) (s : String).
+    setField (SseParser bs ev data id) "data" s = SseParser bs ev (Array.push data s) id
+  by grind [setField]
+
+theorem event_line :
+  forall (bs : Array Byte) (ev : String) (data : Array String) (id : String) (s : String).
+    setField (SseParser bs ev data id) "event" s = SseParser bs s data id
+  by grind [setField]
+
+theorem id_line :
+  forall (bs : Array Byte) (ev : String) (data : Array String) (id : String) (s : String).
+    setField (SseParser bs ev data id) "id" s = SseParser bs ev data s
+  by grind [setField]
+
+theorem field_ignored :
+  forall (st : SseParser) (name : String) (s : String).
+    ~(name = "data") /\ ~(name = "event") /\ ~(name = "id") -> setField st name s = st
+  by grind [setField]
+
+theorem blank :
+  forall (st : SseParser) (out : Array SseEvent) (line : String). String.length line = 0 -> processLine st line out = dispatch st out
+  by grind [processLine]
+
+theorem feedBytes_into :
+  forall (st : SseParser) (xs : Array Byte). feedBytes st xs = feedInto (st, ([] : Array SseEvent)) xs
+  by grind [feedBytes]
+
+-- Chunks compose. This equality includes the exact event sequence as well
+-- as pending line bytes, partial event data and the most recent ID.
+theorem feedInto_append :
+  forall (xs : Array Byte) (ys : Array Byte) (acc : (SseParser, Array SseEvent)).
+    feedInto acc (Array.append xs ys) = feedInto (feedInto acc xs) ys
+  by grind [feedInto, Std.Array.fold_append]
+
+theorem feedInto_empty :
+  forall (xs : Array Byte) (acc : (SseParser, Array SseEvent)).
+    Array.length xs = 0 -> feedInto acc xs = acc
+  by grind [feedInto, Std.Array.fold_empty]
+
+theorem feedInto_one :
+  forall (xs : Array Byte) (acc : (SseParser, Array SseEvent)).
+    Array.length xs = 1 -> feedInto acc xs = step acc (Array.get xs 0)
+  by grind [feedInto, Std.Array.fold_singleton]
+
+theorem feedBytes_append :
+  forall (xs : Array Byte) (ys : Array Byte) (st : SseParser).
+    feedBytes st (Array.append xs ys) = feedInto (feedBytes st xs) ys
+  by grind [feedBytes, feedInto_append]
+
+theorem remaining_budget :
+  forall (n : Int) (st : SseParser). remaining (Limited n st) = n
+  by grind [remaining]
+
+theorem limited_initial :
+  forall (n : Int). remaining (limited n) = (case | n < 0 -> 0 | otherwise -> n)
+  by grind [limited, remaining_budget]
+
+theorem oversized :
+  forall (n : Int) (st : SseParser) (xs : Array Byte).
+    n < Array.length xs -> feedLimited (Limited n st) xs = (Err ResponseTooLarge : Result LimitError (Limited, Array SseEvent))
+  by grind [feedLimited]
+
+theorem within_budget :
+  forall (n : Int) (st : SseParser) (xs : Array Byte) (next : SseParser) (out : Array SseEvent).
+    Array.length xs <= n -> feedBytes st xs = (next, out) ->
+      feedLimited (Limited n st) xs = (Ok (Limited (n - Array.length xs) next, out) : Result LimitError (Limited, Array SseEvent))
+  by grind [feedLimited]
+
+theorem finish_budget :
+  forall (n : Int) (st : SseParser). finishLimited (Limited n st) = finish st
+  by grind [finishLimited]

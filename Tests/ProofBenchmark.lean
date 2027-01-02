@@ -93,7 +93,7 @@ def loadSourceCorpus (mod xy hol : String) (deps : Dependencies := {}) (strictCl
   let mut spans := #[]
   for decl in parsed.decls do
     match decl with
-    | .requiresDecl .. | .dischargeAllDecl (.simp []) _ =>
+    | .requiresDecl .. | .dischargeAllDecl (.simp _) _ =>
       unless spans.isEmpty do throw <| IO.userError s!"{hol}: expected contracts before theorems"
     | .theoremDecl name _ pr start =>
       let line := match pr with | .byTactic _ n | .block _ n => n

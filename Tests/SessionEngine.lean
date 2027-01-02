@@ -29,10 +29,55 @@ private def runCli (bin : String) (args : Array String) (code : UInt32 := 0) : I
 
 private def journal := r#"[1,7,[[1,"submit",0,"Time?"],[1,"delta",1,"Checking…"],[1,"tool",2,"clock"],[1,"returned",2,"12:00"],[1,"delta",3,"Noon"],[1,"finish",3,""],[2,"submit",0,"Again?"],[2,"cancel",0,""],[2,"cancelled",0,""]]]"#
 
+private def pending := r#"[1,9,[[2,"submit",0,"x"],[2,"tool",1,"clock"]]]"#
+
+-- One untrusted string in each payload position, including an entity,
+-- a JSON-escaped NUL and a literal quote. IDs must not pass through Float.
+private def quoted := r#"[1,-9223372036854775808,[[9223372036854775807,"submit",0,"</p><img src=x> & \"'😀\nline two"],[9223372036854775807,"delta",1,"&lt;\u0000"],[9223372036854775807,"tool",2,"</code>"],[9223372036854775807,"returned",2,"<script>"],[9223372036854775807,"finish",2,""]]]"#
+
+private def views (bin : String) (path : System.FilePath) : IO Unit := do
+  let render := fun (input : String) (count : Nat) (expected : List String) => do
+    IO.FS.writeFile path input
+    let args := #["view", path.toString]
+    let out <- runCli bin args
+    let page := out.stdout
+    unless out.stderr.isEmpty && page.startsWith "<!doctype html>" && page.endsWith "</body></html>\n" &&
+        page.contains "default-src 'none'" && !page.contains "<script" && !page.contains "<img" &&
+        (page.splitOn "<li>").length == count + 1 && (page.splitOn "</li>").length == count + 1 &&
+        (<- runCli bin args).stdout == page && (<- IO.FS.readFile path) == input do
+      throw <| IO.userError "session_engine: unsafe, incomplete or non-repeatable journal view"
+    let mut rest := page
+    for text in expected do
+      let _ :: tail@(_ :: _) := rest.splitOn text
+        | throw <| IO.userError s!"session_engine: missing or out-of-order content: {text}"
+      rest := String.intercalate text tail
+    return page
+  discard <| render journal 9 ["<h1>Session 7</h1>", ">Idle<", "9 accepted events", "Generation 1", "Time?", "Checking…",
+    "Frame 1", "<code>clock</code>", "Frame 2", "<code>12:00</code>", "Frame 2", "Noon", "Frame 3", "Response finished",
+    "Generation 2", "Again?", "Cancellation requested", "Cancellation confirmed"]
+  let waiting <- render pending 2 ["Waiting for tool result", "Generation 2", "Tool call", "<code>clock</code>"]
+  if waiting.contains "12:00" || waiting.contains "Tool result" then throw <| IO.userError "view answered a pending tool"
+  discard <| render quoted 5 ["Session -9223372036854775808", "Generation 9223372036854775807",
+    "&lt;/p&gt;&lt;img src=x&gt; &amp; &quot;&#39;😀\nline two", "&amp;lt;�", "&lt;/code&gt;", "&lt;script&gt;"]
+  discard <| render "[1,0,[]]" 0 ["0 accepted events", "No messages yet."]
+
+private def opaqueHtml (x : String) (dir : System.FilePath) : IO Unit := do
+  IO.FS.createDirAll (dir / "src/Format")
+  IO.FS.writeFile (dir / "xylem.toml") "[package]\nname=\"client\"\nversion=\"0.1.0\"\nentry=\"src/Bad.xy\"\n"
+  for file in ["Format/Html.xy", "Format/Style.xy"] do
+    IO.FS.writeFile (dir / "src" / file) (<- IO.FS.readFile (src ++ file))
+  let bad := dir / "src/Bad.xy"
+  IO.FS.writeFile bad "format module Bad exposing (raw)\nimport Format.Html\nraw : Html.Html\nraw = Html.Fragment \"<script>\"\n"
+  let out <- runCli x #["check", bad.toString] 1
+  unless (out.stderr ++ out.stdout).contains "cannot construct `Html.Fragment`" do
+    throw <| IO.userError s!"wrong failure for raw fragment: {out.stderr}{out.stdout}"
+
 private def shell : IO Unit := do
   let x := ".lake/build/bin/xylem"
-  let tests <- runCli x #["test", xy, src ++ "Format/Journal.xy", src ++ "Format/Provider.xy"]
-  for name in ["test_session_order", "test_session_cancel", "test_session_boundaries", "test_provider", "test_journal", "test_invalid_journal"] do
+  let tests <- runCli x #["test", xy, src ++ "Format/Journal.xy", src ++ "Format/Provider.xy",
+                           src ++ "Format/Html.xy", src ++ "Format/View.xy"]
+  for name in ["test_session_order", "test_session_cancel", "test_session_boundaries", "test_provider", "test_journal", "test_invalid_journal",
+               "test_html", "test_view"] do
     unless tests.stdout.contains name do throw <| IO.userError s!"missing {name}"
   IO.FS.withTempDir fun dir => do
     let bin := (dir / "session").toString
@@ -48,15 +93,18 @@ private def shell : IO Unit := do
         throw <| IO.userError s!"not a read-only restore: {r.stdout}{r.stderr}"
     check live.stdout "session=7 generation=2 phase=Idle accepted=9"
     -- This is precisely the tool the live simulator would automatically answer.
-    check r#"[1,9,[[2,"submit",0,"x"],[2,"tool",1,"clock"]]]"# "session=9 generation=2 phase=Waiting accepted=2"
+    check pending "session=9 generation=2 phase=Waiting accepted=2"
+    views bin path
+    opaqueHtml x dir
     for bad in [journal.dropEnd 1 |>.toString, journal.replace "\"returned\",2" "\"returned\",1",
                 journal.replace "\"delta\",3" "\"delta\",1", journal.replace "\"cancelled\"" "\"cancel\""] do
       IO.FS.writeFile path bad
-      let r <- runCli bin replay 1
-      unless r.stdout.isEmpty && r.stderr == "invalid session journal\n" do
-        throw <| IO.userError s!"unexpected journal failure: {r.stdout}{r.stderr}"
-    discard <| runCli bin #["replay"] 2
-    IO.println "session_engine: live SSE, pending tool, replay and invalid journals passed"
+      for args in [replay, #["view", path.toString]] do
+        let r <- runCli bin args 1
+        unless r.stdout.isEmpty && r.stderr == "invalid session journal\n" do
+          throw <| IO.userError s!"unexpected journal failure: {r.stdout}{r.stderr}"
+    for cmd in ["replay", "view"] do discard <| runCli bin #[cmd] 2
+    IO.println "session_engine: live SSE, pending tool, replay, escaped views and invalid journals passed"
 
 def run : IO Unit := do
   let corpus <- loadSourceCorpus "Core.Session" xy (src ++ "Core/Session.hol") (<- dependencies ["Array"])

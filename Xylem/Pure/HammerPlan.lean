@@ -195,14 +195,24 @@ private def direct (t : HammerTarget) : Option Solved := do
           -- A constructor can depend on sizes supplied by an opaque
           -- dependency. Instantiate its closed equations, not the code
           -- calculating the other fields.
-          let constants := t.provedThms.filter fun (_, h) =>
-            match h.concl with
-            | .eq l (.intLit _) => (HolSteps.headName? l).any refs.contains
-            | _ => false
-          if !constants.isEmpty && !HolSteps.hasRecursiveDef t.theory [d.name] then
-            if let some answer := tactic (formatTacticCall "grind" (d.name :: (constants.take 4).map Prod.fst)) then
-              return answer
+          let constantsFor (names : List String) := (t.provedThms.filterMap fun (name, h) => do
+            let .eq l (.intLit _) := h.concl | none
+            let producer <- HolSteps.headName? l
+            guard (names.contains producer)
+            return (name, producer)).take 4
+          let constants := constantsFor refs
           let helpers := refs.filter fun n => (t.theory.findDef n).isSome
+          if !constants.isEmpty && !HolSteps.hasRecursiveDef t.theory [d.name] then
+            if let some answer := tactic (formatTacticCall "grind" (d.name :: constants.map Prod.fst)) then return answer
+            -- A wrapper can check one closed bound while a constructor
+            -- helper uses another (e.g. size and stride). Don't count
+            -- producers of the known constants as helpers to unfold.
+            if let [helper] := helpers.filter fun n => !constants.any (·.2 == n) then
+              if let some h := t.theory.findDef helper then
+                if !HolSteps.hasRecursiveDef t.theory [helper] then
+                  let laws := constantsFor (refs ++ termConstRefsChecked [] 96 h.body)
+                  if let some answer := tactic (formatTacticCall "grind" (d.name :: helper :: laws.map Prod.fst)) then
+                    return answer
           if helpers.length <= 2 && !HolSteps.hasRecursiveDef t.theory (d.name :: helpers) then
             if let some answer := tactic (formatTacticCall "grind" (d.name :: helpers)) then return answer
       if (calls.length == 2 || (projection && calls.length == 1)) && !HolSteps.hasRecursiveDef t.theory names then

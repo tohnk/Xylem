@@ -11,21 +11,42 @@ mkdir -p out
 out/session > out/session.json
 out/session replay out/session.json
 # session=7 generation=2 phase=Idle accepted=9
+out/session view out/session.json > out/session.html
 ```
 
 `out/session` emits a v1 JSON journal on standard output. In the first turn,
 a synthetic stream delivers text and requests a `clock` tool. The live demo
 supplies a constant result, receives more text and finishes. The second turn
-is cancelled. `replay` only reads the file. For example:
+is cancelled. `replay` and `view` only read the file. For example:
 
 ```sh
 printf '%s\n' '[1,9,[[2,"submit",0,"x"],[2,"tool",1,"clock"]]]' > out/pending.json
 out/session replay out/pending.json
 # session=9 generation=2 phase=Waiting accepted=2
+out/session view out/pending.json > out/pending.html
 ```
 
 The clock is **not** answered again. Finishing recovery is not permission
 to retry an external operation.
+
+## Read the journal in a browser
+
+Open `out/session.html` from disk. It shows the current phase and one entry
+per accepted event. Generations start at submissions. The frame number on a
+result identifies its tool call; the one on a finish identifies the last
+provider frame. `out/pending.html` ends at the request, not a new result.
+A phase like **Waiting for tool result** reports recorded state, not a
+running worker. Invalid input gives a nonzero exit and no HTML on stdout.
+Use a different output file from the input: shell redirection truncates first.
+
+[`Format.View`](src/Format/View.xy) only borrows the restored model.
+[`Format.Html`](src/Format/Html.xy) provides opaque fragments, a fixed list
+of tags, `class` and `aria-label`. Titles, text and quoted attribute values
+are escaped; a NUL displays as U+FFFD. There is no raw markup, script,
+external asset, interactive control or server. Styles are fixed. This is a
+small typed renderer for this example, not a validator for all HTML nesting
+rules or a sanitizer for arbitrary HTML, CSS or links. **The export includes
+all recorded text and tool results.** Treat it as privately as the journal.
 
 ## Where the decisions live
 

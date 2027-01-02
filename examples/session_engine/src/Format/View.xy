@@ -1,0 +1,75 @@
+format module Format.View exposing (page, test_view)
+
+import Core.Session exposing (Model, Phase(..), Msg, Event(..))
+import Format.Html exposing (Html, Tag(..), Attr(..), node, text)
+
+numbered : &String -> Int -> Html
+numbered label n = text &(String.concat &[copy label, String.fromInt n])
+
+badge : &Phase -> Html
+badge phase =
+  let (style, state) = case phase
+        | Idle -> ("badge", "Idle")
+        | Streaming -> ("badge pending", "Streaming")
+        | Waiting -> ("badge pending", "Waiting for tool result")
+        | Cancelling -> ("badge pending", "Cancelling")
+  in node Span [Class style] [text &state]
+
+line : String -> &String -> Html -> Maybe Int -> Html
+line style role content frame =
+  let cells = [node Span [Class "role"] [text role], content]
+      cells = case frame
+        | Nothing -> cells
+        | Just n -> Array.push cells (node Span [Class "frame"] [numbered &"Frame " n])
+  in node Div [Class (String.concat &["line ", style])] cells
+
+-- A new generation always begins with an accepted submission. Show one
+-- list item per accepted input, including control messages and results.
+entry : &Msg -> Html
+entry msg =
+  case &msg.event
+    | Submit prompt ->
+      node Li []
+        [ node H2 [] [numbered &"Generation " msg.generation]
+        , line "prompt" &"User" (node P [] [text prompt]) Nothing
+        ]
+    | Delta n value -> node Li [] [line "reply" &"Assistant" (node P [] [text value]) (Just n)]
+    | Tool n tool -> node Li [] [line "tool" &"Tool call" (node Code [] [text tool]) (Just n)]
+    | Returned n result -> node Li [] [line "tool" &"Tool result" (node Code [] [text result]) (Just n)]
+    | Finish n -> node Li [] [line "notice" &"System" (node P [] [text &"Response finished"]) (Just n)]
+    | Cancel -> node Li [] [line "notice" &"System" (node P [] [text &"Cancellation requested"]) Nothing]
+    | Cancelled -> node Li [] [line "notice" &"System" (node P [] [text &"Cancellation confirmed"]) Nothing]
+
+page : &Model -> String
+page model =
+  let title = String.concat &["Session ", String.fromInt model.session]
+      count = Array.length &model.history
+      suffix = case
+        | count == 1 -> " accepted event"
+        | otherwise -> " accepted events"
+      header = node Header []
+        [ node Span [Class "brand"] [text &"Xylem"]
+        , node Span [Class "label"] [text &"Session journal"]
+        , node Span [Class "mode"] [text &"Read only"]
+        ]
+      heading = node Div [Class "heading"]
+        [ node H1 [] [text &title]
+        , badge &model.phase
+        , node Span [Class "count"] [text &(String.concat &[String.fromInt count, suffix])]
+        ]
+      events = case
+        | count == 0 -> node P [Class "empty"] [text &"No messages yet."]
+        | otherwise -> node Ol [AriaLabel "Accepted events"] (Array.map &model.history entry)
+  in Html.document &title (node Main [] [header, heading, events])
+
+test_view : Unit -> Bool
+test_view () =
+  let blank = page &(Session.init 7)
+      msg = Session.Msg { session = 7, generation = 13, event = Submit "<em>😀 & hi</em>" }
+      (model, _) = Session.update &msg (Session.init 7)
+      active = page &model
+      (m, _) = Session.update &(Session.Msg { session = 7, generation = 13, event = Cancel }) model
+  in String.contains &blank &"No messages yet." && not (String.contains &blank &"<ol")
+     && String.contains &active &"1 accepted event<" && String.contains &active &"Streaming"
+     && String.contains &active &"Generation 13" && String.contains &active &"&lt;em&gt;😀 &amp; hi&lt;/em&gt;"
+     && String.contains &(page &m) &"Cancelling"

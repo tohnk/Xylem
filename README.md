@@ -11,10 +11,33 @@ See [THESIS.md](THESIS.md) for the design philosophy, [SPEC.md](SPEC.md) for the
 compiler specification, and [ROADMAP.md](ROADMAP.md) for application architecture,
 proof automation and the standard library.
 
-Try the [offline session engine](examples/session_engine): a simulated response arrives
-in SSE chunks, a tool request gets a synthetic answer, and a second turn is cancelled.
-Save the journal and replay it without reissuing commands. Its [checked transitions](examples/session_engine/src/Core/Session.hol)
-use ordinary Xylem functions, not a special application runtime.
+## Two applications, one update pattern
+
+Both the [offline session engine](examples/session_engine) and [Snake](examples/snake)
+use the [Elm-inspired application pattern](ROADMAP.md#elm-inspired-application-architecture).
+`core` borrows one message and consumes the old model. It returns a model and a
+command **value**. The live `shell` may execute that command. Replay discards it.
+There is no special compiler syntax or shared renderer.
+
+- **Session:** stream a simulated reply, handle a tool result, cancel a second
+  turn, and render the saved journal to a self-contained, read-only HTML file.
+  Restoring a pending request never runs it. [Transition laws](examples/session_engine/src/Core/Session.hol).
+- **Game:** run a seeded simulation through typed turns, ticks and restarts.
+  Headless and interactive modes use the same update. Replay reconstructs the
+  generator and body without playing sounds. [Simulation laws](examples/snake/src/Core/Game.hol).
+
+After `lake build xylem`, try the first example without a server or credentials:
+
+```sh
+mkdir -p out
+.lake/build/bin/xylem build examples/session_engine/src/Main.xy -o out/session
+out/session > out/session.json
+out/session view out/session.json > out/session.html
+```
+
+Open `out/session.html` in a browser. Both examples use the same checked
+[`Array.fold` law](std/Std/Array.hol): replaying an input log in two batches
+produces the same final model as replaying it in one, in the same order.
 
 ## Branching and migration
 

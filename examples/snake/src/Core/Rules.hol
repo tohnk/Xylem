@@ -1,6 +1,6 @@
 proof Core.Rules
 
-discharge_all by simp [clampScore, Std.Int.clamp]
+discharge_all by simp [clampScore, Std.Int.clamp, gridWidth, gridHeight]
 
 theorem turnDir_blocks_left_right : turnDir DirLeft DirRight = DirLeft by simp [turnDir, isOpposite]
 
@@ -32,3 +32,12 @@ proof
   unfold tickIntervalForApples
   by arith
 qed
+
+theorem grid_width : gridWidth () = 20
+  by simp [gridWidth]
+
+theorem grid_height : gridHeight () = 16
+  by simp [gridHeight]
+
+theorem grid_size : gridSize () = 320
+  by grind [gridSize, gridWidth, gridHeight]

@@ -12,17 +12,20 @@ import Platform.Gfx
 import Platform.Audio as PlatAudio
 import Ui.Widgets
 import Core.Rules
-import Format.Game
+import Core.Game
+import Format.Input
 import Format.Render
 
 runHeadless : Console -> (Console, Int)
 runHeadless c =
-  -- Deterministic scripted game: place apple right ahead of snake, eat it, turn up, render 640x480 on Metal GPU!
+  -- Exercise live command descriptions and replay the same inputs without audio.
   let st0 = Game.newGame 99 0
       st = { st0 | food = Game.Cell { x = 11, y = 8 } }
-      (st, ev1) = Game.stepSnake st
-      st = Game.queueTurn st Rules.DirUp
-      (st, ev2) = Game.stepSnake st
+      turn = Game.Turn Rules.DirUp
+      restored = Game.replay (copy &st) &[Game.Tick, copy &turn, Game.Tick]
+      (st, ev1) = Game.update &Game.Tick st
+      (st, evTurn) = Game.update &turn st
+      (st, ev2) = Game.update &Game.Tick st
       inp = Widgets.UiInput { mouseX = 0.0f32, mouseY = 0.0f32, mouseDown = False, mouseClicked = False }
       fr = Render.buildFrame &st inp
       bg = Math.colorRgba 0.05f32 0.07f32 0.11f32 1.0f32
@@ -50,7 +53,8 @@ runHeadless c =
             | Gfx.MetalGpu -> "metal"
             | Gfx.CpuFallback -> "cpu"
       in case
-        | not (ev1 == Game.EvAte && ev2 == Game.EvNone && st.score == 10 && Array.length &st.body == 4
+        | not (ev1 == Game.PlayEat && evTurn == Game.Silent && ev2 == Game.Silent
+              && st == restored && st.score == 10 && Array.length &st.body == 4
               && okHeadPx && okQoi && okSfx) -> (Console.eprint c &"snake headless verification failed", 1)
         | otherwise ->
           let msg = String.append "snake_ok:backend="
@@ -62,37 +66,47 @@ runHeadless c =
                                 (String.append ":verts=" (String.fromInt (Array.length &fr.verts))))))))
           in (Console.print c &msg, 0)
 
-applyEventsLoop :
-  &Array Types.Event -> Int -> Int ->
-  Game.SnakeState -> Float32 -> Float32 -> Bool -> Bool -> Bool -> Bool ->
+-- Only live input dispatches effects. All handles stay borrowed here;
+-- the core model and recorded messages contain no platform resources.
+dispatch : &PlatAudio.AudioStream -> &Audio.Wave -> &Audio.Wave -> &Game.Msg -> Game.SnakeState -> Game.SnakeState
+dispatch audio eatSfx crashSfx msg st =
+  let (next, command) = Game.update msg st
+      _ = case command
+        | Game.PlayEat -> PlatAudio.push audio &eatSfx.samples
+        | Game.PlayCrash -> PlatAudio.push audio &crashSfx.samples
+        | Game.Silent -> 0
+  in next
+
+applyEvents :
+  &PlatAudio.AudioStream -> &Audio.Wave -> &Audio.Wave -> &Array Types.Event ->
+  Game.SnakeState -> Float32 -> Float32 -> Bool ->
   (Game.SnakeState, Float32, Float32, Bool, Bool, Bool, Bool)
-applyEventsLoop evs i rem st mx my mDown mClick wantReset quit decreases rem =
-  case
-    | rem <= 0 -> (st, mx, my, mDown, mClick, wantReset, quit)
+applyEvents audio eatSfx crashSfx evs initial x0 y0 down =
+  loop
+    i = 0
+    st = initial
+    mx = x0
+    my = y0
+    mDown = down
+    mClick = False
+    wantReset = False
+    quit = False
+    decreases Array.length evs - i
+  in case
+    | i >= Array.length evs -> (st, mx, my, mDown, mClick, wantReset, quit)
     | otherwise ->
       case Array.get evs i
-        | Types.CloseRequested -> applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick wantReset True
-        | Types.KeyDown Types.KeyEscape -> applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick wantReset True
-        | Types.KeyDown Types.KeyArrowUp -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirUp) mx my mDown mClick wantReset quit
-        | Types.KeyDown Types.KeyW -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirUp) mx my mDown mClick wantReset quit
-        | Types.KeyDown Types.KeyArrowDown -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirDown) mx my mDown mClick wantReset quit
-        | Types.KeyDown Types.KeyS -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirDown) mx my mDown mClick wantReset quit
-        | Types.KeyDown Types.KeyArrowLeft -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirLeft) mx my mDown mClick wantReset quit
-        | Types.KeyDown Types.KeyA -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirLeft) mx my mDown mClick wantReset quit
-        | Types.KeyDown Types.KeyArrowRight -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirRight) mx my mDown mClick wantReset quit
-        | Types.KeyDown Types.KeyD -> applyEventsLoop evs (i + 1) (rem - 1) (Game.queueTurn st Rules.DirRight) mx my mDown mClick wantReset quit
-        | Types.KeyDown Types.KeySpace -> applyEventsLoop evs (i + 1) (rem - 1) (Game.togglePause st) mx my mDown mClick wantReset quit
-        | Types.KeyDown Types.KeyEnter ->
-          let wantReset = case st.status
-                | Rules.GameOver -> True
-                | _ -> wantReset
-          in applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick wantReset quit
-        | Types.KeyDown (Types.KeyOther 15) -> -- macOS 'R' key
-          applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick True quit
-        | Types.MouseMove x y -> applyEventsLoop evs (i + 1) (rem - 1) st x y mDown mClick wantReset quit
-        | Types.MouseDown _ x y -> applyEventsLoop evs (i + 1) (rem - 1) st x y True True wantReset quit
-        | Types.MouseUp _ x y -> applyEventsLoop evs (i + 1) (rem - 1) st x y False mClick wantReset quit
-        | _ -> applyEventsLoop evs (i + 1) (rem - 1) st mx my mDown mClick wantReset quit
+        | Types.CloseRequested -> recur { i = i + 1, quit = True }
+        | Types.KeyDown key ->
+          case Input.keyAction key &st.status
+            | Input.Send msg -> recur { i = i + 1, st = dispatch audio eatSfx crashSfx &msg st }
+            | Input.Reset -> recur { i = i + 1, wantReset = True }
+            | Input.Quit -> recur { i = i + 1, quit = True }
+            | Input.Ignore -> recur { i = i + 1 }
+        | Types.MouseMove x y -> recur { i = i + 1, mx = x, my = y }
+        | Types.MouseDown _ x y -> recur { i = i + 1, mx = x, my = y, mDown = True, mClick = True }
+        | Types.MouseUp _ x y -> recur { i = i + 1, mx = x, my = y, mDown = False }
+        | _ -> recur { i = i + 1 }
 
 playLoop :
   &Window.Window -> &PlatAudio.AudioStream -> &Audio.Wave -> &Audio.Wave ->
@@ -111,7 +125,7 @@ partial playLoop win audio eatSfx crashSfx st lastTickNs accumMs mx my mDown =
                 | otherwise -> dtMs
           evs = Window.pollEvents win
           (st, mx, my, mDown, mClick, keyReset, quit) =
-            applyEventsLoop &evs 0 (Array.length &evs) st mx my mDown False False False
+            applyEvents audio eatSfx crashSfx &evs st mx my mDown
       in case
         | quit -> ()
         | otherwise ->
@@ -132,10 +146,10 @@ partial playLoop win audio eatSfx crashSfx st lastTickNs accumMs mx my mDown =
               fr = Render.buildFrame &st uiIn
               wantReset = keyReset || fr.resetClicked
               st = case
-                | wantReset -> Game.newGame (nowNs % 1000000) st.bestScore
+                | wantReset -> dispatch audio eatSfx crashSfx &(Game.Restart (nowNs % 1000000)) st
                 | otherwise ->
                   case
-                    | fr.pauseClicked -> Game.togglePause st
+                    | fr.pauseClicked -> dispatch audio eatSfx crashSfx &Game.TogglePause st
                     | otherwise -> st
               interval = Rules.tickIntervalMs st.score
               nextAccum = case
@@ -144,12 +158,7 @@ partial playLoop win audio eatSfx crashSfx st lastTickNs accumMs mx my mDown =
               (st, nextAccum) = case
                 | not (nextAccum >= interval) -> (st, nextAccum)
                 | otherwise ->
-                  let (st2, tickEv) = Game.stepSnake st
-                      _ = case tickEv
-                        | Game.EvAte -> PlatAudio.push audio &eatSfx.samples
-                        | Game.EvDied -> PlatAudio.push audio &crashSfx.samples
-                        | Game.EvNone -> 0
-                  in (st2, nextAccum - interval)
+                  (dispatch audio eatSfx crashSfx &Game.Tick st, nextAccum - interval)
               bg = Math.colorRgba 0.05f32 0.07f32 0.11f32 1.0f32
               mvp = Math.mat4Ortho 0.0f32 640.0f32 480.0f32 0.0f32 (-1.0f32) 1.0f32
               _ = case Gfx.beginFrame win &bg

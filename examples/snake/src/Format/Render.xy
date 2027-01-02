@@ -12,7 +12,7 @@ import Platform.Types
 import Ui.Font
 import Ui.Widgets
 import Core.Rules
-import Format.Game
+import Core.Game
 
 record RenderFrame =
   { verts : Array Types.Vertex

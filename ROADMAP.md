@@ -8,9 +8,9 @@ language rules or a list of features available today.
 
 **One way to organize state and effects, not one way to draw a screen.** Make the
 Elm Architecture an idiomatic option in Xylem through ordinary libraries and examples.
-Start with two applications: an offline model of an agent session, as a step toward a
-server-first Freehand port, and [Snake](examples/snake). Keep the language small. Don't
-add keywords, a fifth layer, an effect system or a compulsory application runtime.
+The first two applications are an [offline session engine](examples/session_engine), a
+step toward a server-first Freehand port, and [Snake](examples/snake). Keep the language
+small. Don't add keywords, a fifth layer, an effect system or a compulsory runtime.
 
 | Layer | Responsibility | Session example | Game example |
 |---|---|---|---|
@@ -19,11 +19,25 @@ add keywords, a fifth layer, an effect system or a compulsory application runtim
 | `shell` | Own linear resources, order events, manage subscriptions and run commands. | Persistence, workers, eventual HTTP service | Clock, window, GPU submission, audio |
 | `ffi` | Keep OS and device bindings small and reusable. | Transport and database bindings | Graphics and audio bindings |
 
-A useful starting shape is `update : Msg -> Model -> (Model, Array Command)` and
-`view : &Model -> View`. Commands are data, not closures over handles. A transition
-with at most one command can use `Maybe` or a small sum type. A simulation can batch
-inputs and reuse owned buffers. Neither a command array per entity nor a virtual DOM
-per frame is required. Keep simulation time distinct from presentation time.
+Both examples use this shape (substitute the application's own type names):
+
+```elm
+update : &Msg -> Model -> (Model, Command)
+
+restore : Model -> &Msg -> Model
+restore model msg =
+  let (next, _) = update msg model
+  in next
+
+replay : Model -> &Array Msg -> Model
+replay model messages = Array.fold messages model restore
+```
+
+Borrowing a message lets a caller retain its log. Consume the model so owned buffers
+can be reused. Commands are data, not closures over handles. Both examples use a sum
+with an explicit no-op; return an `Array Command` when one input can request several
+operations. Views borrow the model and may take additional presentation inputs.
+Neither a command array per entity nor a virtual DOM per frame is required.
 
 Record **inputs**, including external results, seeds and ticks, in order. Replay must
 reconstruct the model without running an old tool, starting a second request or playing
@@ -40,18 +54,34 @@ assume a new compiler backend, a public agent endpoint or a full UI framework.
 
 ### Application campaign: rounds 16–30
 
-- **16–20 · Numerical foundations:** check caller contracts and intermediate overflow;
-  investigate interpolation, normalization, quaternions and audio on real inputs. Keep
-  compatibility tests for previously successful results and witnesses for genuine traps.
-- **21–25 · Streaming and sessions:** verify the incremental SSE parser, then drive a
-  small session model with synthetic messages. Exercise cancellation, replay and storage
-  without accounts, provider requests or execution of recorded tools.
-- **26–30 · Games and presentation:** move simulation rules into `core`, reuse the same
-  transitions for headless and interactive play, test deterministic replay and try an
-  escaped, typed HTML view. Evaluate which patterns should become libraries.
+| Completed work | Evidence and limits |
+|---|---|
+| 16–20 · Numerical foundations | [Operation-based contracts](#checked-angle-and-rectangle-contracts-round-16), stable interpolation and normalization, [mixer and synthesis](#mixer-overlap-and-synthesis-bounds-round-20). 344/360 strict-compatible standard-library exports. |
+| 21–25 · Streaming and sessions | [Incremental SSE](#incremental-event-streams-rounds-2122) and an [offline session](#offline-sessions-cancellation-and-recovery-rounds-2325) with cancellation and a validated journal. No real provider or tool invocation. |
+| 26–30 · Games and presentation | [Replayable game](#a-replayable-game-not-a-shared-renderer-rounds-2628), [typed HTML view](#a-read-only-journal-view-round-29) and [architecture review](#what-the-applications-share-round-30). Separate presentation and scheduling. |
 
-At each checkpoint run the full regression suite and record what is checked, what is
-only exercised by examples, and what still requires a design decision.
+The campaign added 121 named behavioral theorems: 37 numerical, 7 array, 21
+streaming, 22 session and 34 game laws. Native Hammer rediscovered all of them
+offline. These are separate from the strict trap-safety obligations and from
+the application integration tests.
+
+### Next application milestone
+
+Test **resuming a session without repeating work** across a process restart or a
+browser disconnect. First specify a versioned event cursor, independent of provider
+frame numbers (a result shares its request's frame; some events have no frame).
+Use the existing SQLite package and synthetic events. Store accepted inputs in
+order; test duplicate delivery, rollback and the boundary between persisting an
+intent and sending a command. A pending operation after a crash is *unknown*,
+not permission to retry. Don't promise exactly-once external execution.
+
+Then evaluate a loopback-only, read-only snapshot and bounded event stream. Design
+origin checks, access control, connection lifetime, backpressure and slow-client
+limits before introducing a listener. Compare the original WebUI's interaction
+requirements before committing to browser transport, template generation or a
+shared web package. Keep tool execution and any remote access separate decisions.
+For games, the corresponding next test is recording real interactive inputs and
+replaying them headlessly at a different frame cadence.
 
 ## Proof automation and standard-library proofs
 
@@ -764,12 +794,11 @@ across `std`. No matrix code changed.
   `(Math.mat4RotateZ a).c0.y` by an arbitrary finite `g` via `rotateZ_gain`.
   [Tests](Tests/MathProofs.lean) remove that theorem and separately double
   the product. Both variants must fail.
-- Run `.lake/build/bin/xylem_test numericaltraps` for concrete finite-input
-  counterexamples, one per remaining Math export. Each must report the
-  non-finite trap in Core Eval and both optimized and sanitized native builds.
-  For example `Math.lerpF32 (-3.0e38f32) 3.0e38f32 0.5f32` overflows in the
-  subtraction **before** taking the midpoint. A constraint on `t` alone
-  cannot make that implementation safe.
+- At round 14, `.lake/build/bin/xylem_test numericaltraps` included a finite-input
+  counterexample per remaining Math export, checked in Core Eval and both
+  optimized and sanitized native builds. For example, the original
+  `Math.lerpF32 (-3.0e38f32) 3.0e38f32 0.5f32` overflowed in the subtraction
+  **before** taking the midpoint. That case now succeeds ([round 17](#interpolation-across-extreme-endpoints-round-17)).
 
 ### Numerical contracts and mixer boundaries (round 15)
 
@@ -802,8 +831,9 @@ fails even for a safe client. Ordinary mode still needs no trap-only proof.
   a two-sample voice at `Int.maxValue`, even though neither sample belongs
   in the output. Start both indices inside the overlap instead. The [Lean
   placement proof](Xylem/Proofs/Core/Audio.lean) checks the correspondence
-  with mathematical indices. The only remaining mixer obligations are
-  floating-point multiplication and addition, both **before** clamping.
+  with mathematical indices. The outstanding obligations at round 15 were
+  multiplication and addition **before** clamping. [Round 20](#mixer-overlap-and-synthesis-bounds-round-20)
+  supplies the checked overlap condition.
 - [Five mixer laws](std/Std/Audio.hol) cover disjoint placement, length and
   every output sample on return. To discover the wrapper's proof, Hammer
   tries a proved `Array.get` or `Array.length` observation of the recursive
@@ -817,9 +847,9 @@ fails even for a safe client. Ordinary mode still needs no trap-only proof.
 **Rounds 11–15 checkpoint:** 327 → 333 of 360 strict-compatible exports
 (92.5%): 331 unconditional, `Int.abs` and `Date.toUnixMs` conditional. All
 81 new laws replay offline (52 Audio, 29 Math); 32 new mutations are rejected.
-Each of the 27 remaining exports has a concrete trap in its current domain:
+Each of the 27 remaining exports had a concrete trap at that checkpoint:
 
-- **22 Math, 4 Audio:** `xylem_test numericaltraps` runs 30 finite-input
+- **22 Math, 4 Audio:** `xylem_test numericaltraps` ran 30 finite-input
   examples in the interpreter and both native builds. Duration can overflow
   before a sample-count cap, and phase before a waveform is evaluated.
 - **1 GcArena:** the existing [traversal tests](Tests/Arena.lean) cover both
@@ -1031,6 +1061,96 @@ In one local comparison the four searches went from 1,425 to 95 ms
 (`civilFromDays_exact`), 1,475 to 16 ms (`filterLoop_prepend`), 1,016 to
 111 ms (`readU64LE_push`) and 1,040 to 177 ms (`writeDigest_length`).
 These are individual timings, not thresholds. No timeout or CI changes.
+
+### A replayable game, not a shared renderer (rounds 26–28)
+
+[Snake](examples/snake) now keeps the entire simulation in `core`. The same
+`update : &Msg -> SnakeState -> (SnakeState, Command)` that drives the live
+window also runs in the interpreter, headless checks and deterministic replay.
+
+- **26 · Simulation.** [Rules](examples/snake/src/Core/Rules.hol) supplies
+  dimensions to [Game](examples/snake/src/Core/Game.hol). Only the retained
+  prefix of the old body participates in collision checks and movement. A
+  normal move may enter the vacating tail. A move that grows cannot. A
+  model restored at `Int.maxValue` now saturates the attempted-move count
+  rather than trapping. The core passes 35/35 strict checks, formerly eight
+  in Rules alone, with 34 new behavioral laws across the two modules.
+- **27 · Actions.** [Input](examples/snake/src/Format/Input.xy) translates
+  platform keys, [Render](examples/snake/src/Format/Render.xy) builds vertices
+  and reports widget responses. Only the [shell](examples/snake/src/Main.xy)
+  knows the clock, audio device or GPU. The shell dispatches `Tick` at the
+  gameplay interval; a `Restart` message contains its seed. Paused and finished
+  ticks preserve the complete state and return `Silent`.
+- **28 · Replay.** The empty, single-message and split replay laws use the
+  same checked folds as the session engine. Headless execution compares the
+  live transitions to replay, including the generator state. A replay never
+  dispatches a sound. Timing and device behavior aren't part of this proof.
+
+An extra check on food placement made the scan easier to specify: keep the
+cursor increasing and wrap only the coordinates. An occupied result implies
+that **every** cursor in the inspected interval maps to an occupied square.
+A witness `j` in the interval refutes that universal. The 320-step window
+covers the whole board (the final fallback repeats the starting tile).
+`grind` checks the witness against the guard; [a shortened search](Tests/GameProofs.lean)
+with the same promise must fail. Hammer can reuse checked dimensions from
+both a wrapper and its coordinate helper. This is not a proof of global
+playability, reachability by legal moves or the distribution of food.
+
+### A read-only journal view (round 29)
+
+[Build the example and open the HTML file](examples/session_engine#read-the-journal-in-a-browser).
+`view FILE` and `replay FILE` share a loader. The view shows the **restored model**,
+not unchecked rows, a provider response or commands. A pending tool stays
+pending. A malformed or inconsistent journal produces no document. Neither
+path runs a worker. All recorded text is present; escaping isn't redaction.
+
+- [`Format.Html`](examples/session_engine/src/Format/Html.xy) exposes an opaque
+  fragment type, closed tag and attribute names, and escaping for text, title
+  and quoted attribute values. One fixed stylesheet. No script or link API.
+- [`Format.View`](examples/session_engine/src/Format/View.xy) borrows the model
+  and labels accepted messages in order, including generation, frame and
+  cancellation events. It emits a static, responsive page, not the Freehand UI.
+- [Native regressions](Tests/SessionEngine.lean) check repeatable output, event
+  order, empty history, incomplete recovery, Unicode, markup as literal text,
+  exact 64-bit IDs and invalid input. An importer trying to construct raw
+  markup must fail to type-check. These are tests of `format` and `shell`,
+  not a proof of browser behavior. This example holds the entire journal
+  and page in memory. Streaming export and resource limits remain separate problems.
+
+### What the applications share (round 30)
+
+**Share the update convention and the fold laws. Keep scheduling, commands and
+views local.** [Session](examples/session_engine/src/Core/Session.xy) and
+[Game](examples/snake/src/Core/Game.xy) each need just a `restore` function that
+keeps the first half of an update, and a fold. `Std.Array.fold_append` proves that
+batch boundaries don't affect the final state in either application, or the
+parser state and accumulated events in [SSE](libs/net/src/Net/Sse.hol). Order
+still matters. This law does not prove reliable delivery or persistence.
+
+| Decision | Agent session | Game |
+|---|---|---|
+| What counts as input? | Route, generation, frame, payload, cancellation or result | Turn, tick, pause or restart seed |
+| What is recorded? | Accepted inputs, not rejected messages or commands | The ordered input sequence for replay; live recording isn't implemented |
+| How is time represented? | Explicit arrival order and worker acknowledgements | Explicit ticks, independent of drawing |
+| What can replay return? | A model, possibly still waiting, never a tool action | A model including the generator, never a sound |
+| What owns effects? | Live simulator; no actual service or tools | Live shell with platform handles |
+
+The two programs don't yet justify a generic event loop, a subscription manager,
+a common command type, a public HTML library or new compiler primitives. Factor a
+library when a second client needs the **same behavior**, not just the same names.
+
+Additional local comparisons at this checkpoint (not proof or CI requirements):
+
+- Against the pre-migration simulation, 1,024 seeds × 256 messages agreed after
+  each transition on all state fields and the corresponding sound decision. Each
+  final model also matched replay. This does not include the intentionally fixed
+  `Int.maxValue` counter case, which has its own regression.
+- A separate HTML parser checked 4,772 events across 128 generated journals,
+  covering all four phases, text including markup and Unicode, frame IDs and
+  generation order. All 256 histories extended by a duplicate submission or a
+  missing frame were rejected. Desktop and phone-width Firefox renders were
+  inspected locally. The permanent [session](Tests/SessionEngine.lean) and
+  [game](Tests/GameProofs.lean) suites keep small, deterministic regressions.
 
 ### Structural benchmark
 

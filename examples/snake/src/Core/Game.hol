@@ -1,0 +1,221 @@
+proof Core.Game
+
+-- Only private helpers need conditions on indices. The wrappers
+-- establish these at entry; recursive calls preserve the unread suffix.
+traps_unless bodyContainsLoop (body : Array Cell) (target : Cell) (i : Int) (rem : Int) :
+  0 <= i /\ i + rem <= Array.length body
+traps_unless advanceBodyLoop (old : Array Cell) (i : Int) (rem : Int) (acc : Array Cell) :
+  0 <= i /\ i + rem <= Array.length old
+
+traps_unless cellAt (idx : Int) : 0 <= idx /\ idx <= 639
+traps_unless findFreeCellLoop (body : Array Cell) (idx : Int) (rem : Int) :
+  0 <= idx /\ 0 <= rem /\ idx + rem <= 639
+
+discharge_all by simp [Core.Rules.grid_width, Core.Rules.grid_size, retained]
+
+-- Contact with any retained segment, not the vacated tail, is a collision.
+theorem scan_clear :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Cell) (c : Cell) (i : Int).
+    0 <= i /\ i + n <= Array.length xs ->
+    (~bodyContainsLoop xs c i n) = (forall (j : Int). i <= j /\ j < i + n -> ~(Array.get xs j = c))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [bodyContainsLoop]
+qed
+
+theorem collision_free :
+  forall (xs : Array Cell) (c : Cell) (n : Int). 0 <= n /\ n <= Array.length xs ->
+    (~bodyContains xs c n) = (forall (j : Int). 0 <= j /\ j < n -> ~(Array.get xs j = c))
+  by grind [bodyContains, scan_clear]
+
+theorem keep_tail :
+  forall (n : Int). 0 <= n -> retained n True = n
+  by grind [retained]
+
+theorem drop_tail :
+  forall (n : Int). 0 < n -> retained n False = n - 1
+  by grind [retained]
+
+theorem advance_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Cell) (i : Int) (acc : Array Cell).
+    0 <= i /\ i + n <= Array.length xs ->
+    Array.length (advanceBodyLoop xs i n acc) = Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [advanceBodyLoop]
+qed
+
+theorem advance_get :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Cell) (i : Int) (acc : Array Cell) (j : Int).
+    0 <= i /\ i + n <= Array.length xs /\ 0 <= j /\ j < Array.length acc + n ->
+    Array.get (advanceBodyLoop xs i n acc) j =
+      (case | j < Array.length acc -> Array.get acc j | otherwise -> Array.get xs (i + j - Array.length acc))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [advanceBodyLoop]
+qed
+
+theorem tick_saturates :
+  nextTick 9223372036854775807 = 9223372036854775807
+  by grind [nextTick]
+
+theorem tick_progress :
+  forall (n : Int). n < 9223372036854775807 -> nextTick n = n + 1
+  by grind [nextTick]
+
+theorem paused :
+  forall (st : SnakeState). st.status = Paused -> update Tick st = (st, Silent)
+  by grind [update, tick]
+
+theorem game_over :
+  forall (st : SnakeState). st.status = GameOver -> update Tick st = (st, Silent)
+  by grind [update, tick]
+
+theorem restart :
+  forall (st : SnakeState) (seed : Int). update (Restart seed) st = (newGame seed st.bestScore, Silent)
+  by grind [update]
+
+theorem replay_append :
+  forall (st : SnakeState) (xs : Array Msg) (ys : Array Msg).
+    replay st (Array.append xs ys) = replay (replay st xs) ys
+  by grind [replay, Std.Array.fold_append]
+
+theorem replay_empty :
+  forall (st : SnakeState) (xs : Array Msg). Array.length xs = 0 -> replay st xs = st
+  by grind [replay, Std.Array.fold_empty]
+
+theorem replay_single :
+  forall (st : SnakeState) (xs : Array Msg) (next : SnakeState) (cmd : Command).
+    Array.length xs = 1 /\ update (Array.get xs 0) st = (next, cmd) -> replay st xs = next
+  by grind [replay, Std.Array.fold_singleton, restore]
+
+theorem turn :
+  forall (s : SnakeState) (d : Dir).
+    update (Turn d) s =
+      (SnakeState s.body s.dir (Core.Rules.turnDir s.dir d) s.food s.score s.bestScore s.status s.tickCount s.rng, Silent)
+proof
+  induction s
+    case SnakeState (xs : Array Cell) (dir : Dir) (queued : Dir) (food : Cell) (score : Int) (best : Int) (phase : Status) (count : Int) (rng : Rng) =>
+      by grind [update]
+qed
+
+theorem pause :
+  forall (s : SnakeState). s.status = Playing -> update TogglePause s =
+    (SnakeState s.body s.dir s.queuedDir s.food s.score s.bestScore Paused s.tickCount s.rng, Silent)
+proof
+  induction s
+    case SnakeState (xs : Array Cell) (dir : Dir) (queued : Dir) (food : Cell) (score : Int) (best : Int) (phase : Status) (count : Int) (rng : Rng) =>
+      by grind [update]
+qed
+
+theorem resume :
+  forall (s : SnakeState). s.status = Paused -> update TogglePause s =
+    (SnakeState s.body s.dir s.queuedDir s.food s.score s.bestScore Playing s.tickCount s.rng, Silent)
+proof
+  induction s
+    case SnakeState (xs : Array Cell) (dir : Dir) (queued : Dir) (food : Cell) (score : Int) (best : Int) (phase : Status) (count : Int) (rng : Rng) =>
+      by grind [update]
+qed
+
+theorem wall :
+  forall (s : SnakeState) (c : Cell). ~Core.Rules.inBounds c.x c.y -> move s c =
+    (SnakeState s.body s.dir s.queuedDir s.food s.score s.bestScore GameOver s.tickCount s.rng, PlayCrash)
+proof
+  induction s
+    case SnakeState (xs : Array Cell) (dir : Dir) (queued : Dir) (food : Cell) (score : Int) (best : Int) (phase : Status) (count : Int) (rng : Rng) =>
+      by grind [move]
+qed
+
+theorem collision :
+  forall (s : SnakeState) (c : Cell).
+    bodyContains s.body c (retained (Array.length s.body) (c = s.food)) -> move s c =
+    (SnakeState s.body s.dir s.queuedDir s.food s.score s.bestScore GameOver s.tickCount s.rng, PlayCrash)
+proof
+  induction s
+    case SnakeState (xs : Array Cell) (dir : Dir) (queued : Dir) (food : Cell) (score : Int) (best : Int) (phase : Status) (count : Int) (rng : Rng) =>
+      by grind [move]
+qed
+
+theorem normal_move :
+  forall (s : SnakeState) (c : Cell).
+    Core.Rules.inBounds c.x c.y /\ ~(c = s.food) /\ ~bodyContains s.body c (retained (Array.length s.body) (c = s.food)) -> move s c =
+    (SnakeState (advanceBodyLoop s.body 0 (retained (Array.length s.body) (c = s.food)) (Array.push ([] : Array Cell) c)) s.dir s.queuedDir s.food s.score s.bestScore s.status s.tickCount s.rng, Silent)
+proof
+  induction s
+    case SnakeState (xs : Array Cell) (dir : Dir) (queued : Dir) (food : Cell) (score : Int) (best : Int) (phase : Status) (count : Int) (rng : Rng) =>
+      by grind [move]
+qed
+
+theorem eat :
+  forall (s : SnakeState).
+    Core.Rules.inBounds s.food.x s.food.y /\ ~bodyContains s.body s.food (Array.length s.body) ->
+    move s s.food = grow s (advanceBodyLoop s.body 0 (Array.length s.body) (Array.push ([] : Array Cell) s.food))
+  by grind [move, retained]
+
+theorem grow_score :
+  forall (xs : Array Cell) (d : Dir) (q : Dir) (old : Cell) (score : Int) (best : Int)
+         (phase : Status) (count : Int) (rng : Rng) (ys : Array Cell) (c : Cell) (r : Rng).
+    spawnFood ys rng = (c, r) ->
+    grow (SnakeState xs d q old score best phase count rng) ys =
+      (SnakeState ys d q c (Core.Rules.stepScore score) (Core.Rules.maxScore best (Core.Rules.stepScore score))
+        (case | 320 <= Array.length ys -> GameOver | otherwise -> Playing) count r, PlayEat)
+  by grind [grow, Core.Rules.grid_size]
+
+theorem head_nonempty :
+  forall (xs : Array Cell). 0 < Array.length xs -> headCell xs = Array.get xs 0
+  by grind [headCell]
+
+theorem head_empty :
+  forall (xs : Array Cell). Array.length xs = 0 -> headCell xs = Cell 10 8
+  by grind [headCell]
+
+theorem playing_tick :
+  forall (xs : Array Cell) (d : Dir) (q : Dir) (food : Cell) (score : Int) (best : Int) (count : Int) (rng : Rng).
+    tick (SnakeState xs d q food score best Playing count rng) =
+      move (SnakeState xs (Core.Rules.turnDir d q) (Core.Rules.turnDir d q) food score best Playing (nextTick count) rng)
+        (Cell (Core.Rules.nextHeadX (headCell xs).x (Core.Rules.turnDir d q))
+              (Core.Rules.nextHeadY (headCell xs).y (Core.Rules.turnDir d q)))
+  by grind [tick]
+
+theorem dispatch_tick :
+  forall (s : SnakeState). update Tick s = tick s
+  by grind [update]
+
+-- Include the last fallback candidate. An occupied result is possible
+-- exactly when there is no free tile in the whole inspected interval.
+theorem occupied_scan :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Cell) (i : Int).
+    0 <= i /\ i + n <= 639 ->
+    bodyContains xs (findFreeCellLoop xs i n) (Array.length xs) =
+      (forall (j : Int). i <= j /\ j <= i + n -> bodyContains xs (cellAt j) (Array.length xs))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [findFreeCellLoop]
+qed
+
+theorem cell_period :
+  forall (i : Int). 0 <= i /\ i < 320 -> cellAt (i + 320) = cellAt i
+  by grind [cellAt, Core.Rules.grid_size]
+
+-- For a free tile at index k take j = k if k >= i, else j = k + 320.
+-- cell_period above and cell_position below connect the two passes.
+theorem search_free :
+  forall (xs : Array Cell) (i : Int) (j : Int).
+    0 <= i /\ i < 320 /\ i <= j /\ j <= i + 320 ->
+    ~bodyContains xs (cellAt j) (Array.length xs) ->
+    ~bodyContains xs (findFreeCellLoop xs i 320) (Array.length xs)
+  by grind [occupied_scan]
+
+theorem spawn_search :
+  forall (xs : Array Cell) (rng : Rng) (r : Rng) (k : Int).
+    Std.Rand.nextIntRange rng 0 (Core.Rules.gridSize () - 1) = (r, k) ->
+    spawnFood xs rng = (findFreeCellLoop xs (k % Core.Rules.gridSize ()) (Core.Rules.gridSize ()), r)
+  by grind [spawnFood]
+
+theorem cell_position :
+  forall (j : Int). 0 <= j /\ j < 320 -> cellAt j = Cell (j % 20) (j / 20)
+  by grind [cellAt, onBoard, Core.Rules.grid_size, Core.Rules.grid_width]

@@ -29,6 +29,7 @@ import Tests.AdtProofs
 import Tests.ArrayProofs
 import Tests.Streaming
 import Tests.SessionEngine
+import Tests.GameProofs
 import Tests.StringProofs
 import Tests.PathProofs
 import Tests.BytesProofs
@@ -7532,14 +7533,21 @@ private def testNativeShellAndFfiSuite (tc : Toolchain) : IO Unit := do
   let snakeVerify <- IO.Process.output
     { cmd := xylemBin.toString
     , args := #["verify", "examples/snake/src/Main.xy"] }
-  if snakeVerify.exitCode != 0 || !containsSubstr snakeVerify.stdout "verified: Core.Rules (core, 8/8 obligations, 13 theorem(s))" then
+  if snakeVerify.exitCode != 0
+      || !containsSubstr snakeVerify.stdout "verified: Core.Rules (core, 9/9 obligations, 17 theorem(s))"
+      || !containsSubstr snakeVerify.stdout "verified: Core.Game (core, 26/26 obligations, 57 theorem(s))" then
     throw <| IO.userError s!"FAIL [snake_verify]: exit={snakeVerify.exitCode} stdout=`{snakeVerify.stdout}` stderr=`{snakeVerify.stderr}`"
   let snakeUnit <- IO.Process.output
     { cmd := xylemBin.toString
-    , args := #["test", "examples/snake/src/Core/Rules.xy", "examples/snake/src/Format/Game.xy", "examples/snake/src/Format/Render.xy"] }
+    , args := #["test", "examples/snake/src/Core/Rules.xy", "examples/snake/src/Core/Game.xy",
+                "examples/snake/src/Format/Input.xy", "examples/snake/src/Format/Render.xy"] }
   if snakeUnit.exitCode != 0
       || !containsSubstr snakeUnit.stdout "PASS Core.Rules.test_snake_rules"
-      || !containsSubstr snakeUnit.stdout "PASS Format.Game.test_snake_gameplay"
+      || !containsSubstr snakeUnit.stdout "PASS Core.Game.test_snake_gameplay"
+      || !containsSubstr snakeUnit.stdout "PASS Core.Game.test_snake_tail"
+      || !containsSubstr snakeUnit.stdout "PASS Core.Game.test_snake_replay"
+      || !containsSubstr snakeUnit.stdout "PASS Core.Game.test_snake_food"
+      || !containsSubstr snakeUnit.stdout "PASS Format.Input.test_snake_keys"
       || !containsSubstr snakeUnit.stdout "PASS Format.Render.test_snake_render" then
     throw <| IO.userError s!"FAIL [snake_test]: exit={snakeUnit.exitCode} stdout=`{snakeUnit.stdout}` stderr=`{snakeUnit.stderr}`"
   let snakeBin : System.FilePath := "out/snake"
@@ -11671,6 +11679,13 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
       let xy := Xylem.Tests.SessionEngine.xy
       runDifferentialModules tc "sessions" [(xy, <- IO.FS.readFile xy), ("Main.xy", Xylem.Tests.SessionEngine.scenarios)] (.ok (.bool true))
       Xylem.Tests.SessionEngine.run)
+  , ("gameproofs", fun tc => do
+      let rules := Xylem.Tests.GameProofs.rules
+      let game := Xylem.Tests.GameProofs.xy
+      runDifferentialModules tc "game_replay"
+        [(rules, <- IO.FS.readFile rules), (game, <- IO.FS.readFile game), ("Main.xy", Xylem.Tests.GameProofs.scenarios)]
+        (.ok (.bool true))
+      Xylem.Tests.GameProofs.run)
   , ("differential", testDifferentialSuite)
   , ("native", testNativeShellAndFfiSuite)
   , ("sqlite", fun _ => testStage9SqliteSuite)

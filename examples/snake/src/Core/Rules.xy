@@ -3,6 +3,7 @@ core module Core.Rules exposing
   , Status(..)
   , gridWidth
   , gridHeight
+  , gridSize
   , isOpposite
   , turnDir
   , inBounds
@@ -35,6 +36,9 @@ gridWidth () = 20
 
 gridHeight : Unit -> Int
 gridHeight () = 16
+
+gridSize : Unit -> Int
+gridSize () = gridWidth () * gridHeight ()
 
 isOpposite : Dir -> Dir -> Bool
 isOpposite a b =

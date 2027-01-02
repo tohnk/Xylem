@@ -1,0 +1,82 @@
+format module Format.Html exposing (Html, Tag(..), Attr(..), text, node, document, test_html)
+
+import Format.Style
+
+-- Only inert elements and quoted attributes. In particular, no arbitrary
+-- names, event handlers, URLs, inline CSS, or raw fragment constructor.
+data Html = Fragment String
+data Tag = Main | Header | H1 | H2 | Ol | Li | Div | Span | P | Code
+data Attr = Class String | AriaLabel String
+
+name : Tag -> String
+name tag =
+  case tag
+    | Main -> "main"
+    | Header -> "header"
+    | H1 -> "h1"
+    | H2 -> "h2"
+    | Ol -> "ol"
+    | Li -> "li"
+    | Div -> "div"
+    | Span -> "span"
+    | P -> "p"
+    | Code -> "code"
+
+append : String -> &String -> String
+append acc s = String.appendSlice acc (String.asSlice s)
+
+escapeChar : String -> &Char -> String
+escapeChar acc ch =
+  let c = copy ch
+  in case
+    | c == '&' -> append acc &"&amp;"
+    | c == '<' -> append acc &"&lt;"
+    | c == '>' -> append acc &"&gt;"
+    | c == '"' -> append acc &"&quot;"
+    | Char.toInt c == 39 -> append acc &"&#39;"
+    | Char.toInt c == 0 -> String.pushChar acc '�'
+    | otherwise -> String.pushChar acc c
+
+escaped : String -> &String -> String
+escaped acc s = Array.fold &(String.chars s) acc escapeChar
+
+text : &String -> Html
+text s = Fragment (escaped "" s)
+
+attribute : String -> &Attr -> String
+attribute acc attr =
+  let (key, value) = case attr
+        | Class x -> (" class=\"", x)
+        | AriaLabel x -> (" aria-label=\"", x)
+  in String.pushChar (escaped (append acc &key) value) '"'
+
+child : String -> &Html -> String
+child acc html =
+  case html
+    | Fragment s -> append acc s
+
+node : Tag -> Array Attr -> Array Html -> Html
+node tag attrs children =
+  let t = name tag
+      start = Array.fold &attrs (append "<" &t) attribute
+      body = Array.fold &children (String.pushChar start '>') child
+  in Fragment (String.pushChar (append (append body &"</") &t) '>')
+
+-- The stylesheet is fixed at compile time. Neither a journal nor a view
+-- can put a string into the raw-text context inside <style>.
+document : &String -> Html -> String
+document title (Fragment body) =
+  String.concat
+    &[ "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+     , "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+     , "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+     , "<title>", escaped "" title, "</title>\n<style>\n", Style.sheet (), "</style></head>\n<body>", body, "</body></html>"
+     ]
+
+test_html : Unit -> Bool
+test_html () =
+  let payload = "\"'>&<😀\n&amp;"
+      page = document &"</title><script>" (node P [Class "a", AriaLabel (copy &payload)] [text &payload])
+  in String.contains &page &"<title>&lt;/title&gt;&lt;script&gt;</title>"
+     && String.contains &page &"<p class=\"a\" aria-label=\"&quot;&#39;&gt;&amp;&lt;😀\n&amp;amp;\">&quot;&#39;&gt;&amp;&lt;😀\n&amp;amp;</p>"
+     && not (String.contains &page &"<script>")

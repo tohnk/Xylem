@@ -906,6 +906,11 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
       if let .not (.eq a b) := goal then
         if let .ok ne := Thm.ctorDistinct thy a b then return ne
       if let .not _ := goal then
+        -- An observation already in scope can refute a quantified
+        -- summary, e.g. one missing item refutes an occupied interval.
+        -- Specialize at the observed point, retaining the interval guard.
+        if goal matches .not (.forall _ .int (.imp ..)) then
+          if let .ok h := contradiction ctx goal then return h
         -- A failed search excludes even a single-element match. Only
         -- instantiate at reads in this branch, with their bounds proved.
         for rule in localRules do

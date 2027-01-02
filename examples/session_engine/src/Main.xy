@@ -6,6 +6,7 @@ import Net.Sse
 import Core.Session exposing (Event(..), Msg(..), Model(..), Phase(..), Command(..))
 import Format.Provider
 import Format.Journal
+import Format.View
 
 -- Only the synthetic live path interprets commands. The fixture replies
 -- to a single known tool with a constant; it never runs external code.
@@ -53,19 +54,21 @@ demo () =
         | _ -> Nothing
     | _ -> Nothing
 
--- This path has no access to the live command interpreter. An unfinished
--- session stays unfinished: recovery is not consent to retry a request.
-replayFile : Console -> &String -> (Console, Int)
-replayFile c path =
+summary : &Model -> String
+summary m =
+  String.concat &["session=", String.fromInt m.session, " generation=", String.fromInt m.generation,
+                 " phase=", Phase.debug &m.phase, " accepted=", String.fromInt (Array.length &m.history)]
+
+-- Both views receive only the reconstructed model, not the live command
+-- interpreter. Recovery is not consent to retry a request.
+readJournal : Console -> &String -> (&Model -> String) -> (Console, Int)
+readJournal c path render =
   case File.readText path
     | Err err -> (Console.eprint c &(IoError.debug &err), 1)
     | Ok raw ->
       case Journal.load &raw
         | Nothing -> (Console.eprint c &"invalid session journal", 1)
-        | Just m ->
-          let summary = String.concat &["session=", String.fromInt m.session, " generation=", String.fromInt m.generation,
-                                         " phase=", Phase.debug &m.phase, " accepted=", String.fromInt (Array.length &m.history)]
-          in (Console.print c &summary, 0)
+        | Just m -> (Console.print c &(render &m), 0)
 
 main : Console -> (Console, Int)
 main c =
@@ -76,5 +79,6 @@ main c =
         case demo ()
           | Just m -> (Console.print c &(Journal.encode &m), 0)
           | Nothing -> (Console.eprint c &"simulation failed", 1)
-      | Array.length &argv == 3 && Array.get &argv 1 == &"replay" -> replayFile c (Array.get &argv 2)
-      | otherwise -> (Console.eprint c &"usage: session_engine [replay FILE]", 2)
+      | Array.length &argv == 3 && Array.get &argv 1 == &"replay" -> readJournal c (Array.get &argv 2) summary
+      | Array.length &argv == 3 && Array.get &argv 1 == &"view" -> readJournal c (Array.get &argv 2) View.page
+      | otherwise -> (Console.eprint c &"usage: session_engine [replay FILE | view FILE]", 2)

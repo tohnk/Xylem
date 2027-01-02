@@ -1,0 +1,40 @@
+format module Format.Input exposing (Action(..), keyAction, test_snake_keys)
+
+import Core.Game
+import Core.Rules
+import Platform.Types
+
+-- Only Send enters the simulation immediately. Reset waits for the shell
+-- to supply the same seed for a keyboard or button restart in this frame.
+data Action = Send Game.Msg | Reset | Quit | Ignore deriving (Eq, Debug)
+
+keyAction : &Types.KeyCode -> &Rules.Status -> Action
+keyAction key status =
+  case key
+    | Types.KeyEscape -> Quit
+    | Types.KeyArrowUp -> Send (Game.Turn Rules.DirUp)
+    | Types.KeyW -> Send (Game.Turn Rules.DirUp)
+    | Types.KeyArrowDown -> Send (Game.Turn Rules.DirDown)
+    | Types.KeyS -> Send (Game.Turn Rules.DirDown)
+    | Types.KeyArrowLeft -> Send (Game.Turn Rules.DirLeft)
+    | Types.KeyA -> Send (Game.Turn Rules.DirLeft)
+    | Types.KeyArrowRight -> Send (Game.Turn Rules.DirRight)
+    | Types.KeyD -> Send (Game.Turn Rules.DirRight)
+    | Types.KeySpace -> Send Game.TogglePause
+    | Types.KeyEnter ->
+      case status
+        | Rules.GameOver -> Reset
+        | _ -> Ignore
+    | Types.KeyOther 15 -> Reset -- macOS R
+    | _ -> Ignore
+
+test_snake_keys : Unit -> Bool
+test_snake_keys () =
+  keyAction &Types.KeyArrowUp &Rules.Playing == Send (Game.Turn Rules.DirUp)
+    && keyAction &Types.KeyS &Rules.Paused == Send (Game.Turn Rules.DirDown)
+    && keyAction &Types.KeySpace &Rules.Playing == Send Game.TogglePause
+    && keyAction &Types.KeyEnter &Rules.Playing == Ignore
+    && keyAction &Types.KeyEnter &Rules.GameOver == Reset
+    && keyAction &(Types.keyCodeFromMac 15) &Rules.Paused == Reset
+    && keyAction &Types.KeyEscape &Rules.Playing == Quit
+    && keyAction &(Types.KeyOther 20) &Rules.Playing == Ignore

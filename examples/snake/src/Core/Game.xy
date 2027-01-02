@@ -1,0 +1,274 @@
+core module Core.Game exposing
+  ( Cell(..)
+  , Msg(..)
+  , Command(..)
+  , SnakeState(..)
+  , newGame
+  , update
+  , replay
+  , test_snake_gameplay
+  , test_snake_tail
+  , test_snake_replay
+  , test_snake_food
+  )
+
+import Std.Array
+import Std.Rand
+import Core.Rules
+
+record Cell =
+  { x : Int
+  , y : Int
+  } deriving (Eq, Debug)
+
+data Msg = Turn Rules.Dir | TogglePause | Restart Int | Tick deriving (Eq, Debug)
+
+data Command
+  = Silent
+  | PlayEat
+  | PlayCrash
+  deriving (Eq, Debug)
+
+record SnakeState =
+  { body : Array Cell
+  , dir : Rules.Dir
+  , queuedDir : Rules.Dir
+  , food : Cell
+  , score : Int
+  , bestScore : Int
+  , status : Rules.Status
+  , tickCount : Int
+  , rng : Rand.Rng
+  } deriving (Eq, Debug)
+
+bodyContainsLoop : &Array Cell -> &Cell -> Int -> Int -> Bool
+bodyContainsLoop body target i rem decreases rem =
+  case
+    | rem <= 0 -> False
+    | Array.get body i == target -> True
+    | otherwise -> bodyContainsLoop body target (i + 1) (rem - 1)
+
+bodyContains : &Array Cell -> &Cell -> Int -> Bool
+bodyContains body target checkLen =
+  let n = Array.length body
+      lim = case
+        | checkLen < n -> checkLen
+        | otherwise -> n
+  in bodyContainsLoop body target 0 lim
+
+-- Use a monotone scan cursor. Only the coordinate conversion wraps;
+-- after 320 occupied cells the fallback is the original starting tile.
+onBoard : Int -> Cell
+onBoard i =
+  let w = Rules.gridWidth ()
+  in Cell { x = i % w, y = i / w }
+
+cellAt : Int -> Cell
+cellAt idx =
+  let total = Rules.gridSize ()
+  in case
+    | idx >= total -> onBoard (idx - total)
+    | otherwise -> onBoard idx
+
+findFreeCellLoop : &Array Cell -> Int -> Int -> Cell
+findFreeCellLoop body idx rem decreases rem =
+  let cell = cellAt idx
+  in case
+    | rem <= 0 -> cell
+    | not (bodyContains body &cell (Array.length body)) -> cell
+    | otherwise -> findFreeCellLoop body (idx + 1) (rem - 1)
+
+spawnFood : &Array Cell -> Rand.Rng -> (Cell, Rand.Rng)
+spawnFood body rng =
+  let total = Rules.gridSize ()
+      (rng, startIdx) = Rand.nextIntRange rng 0 (total - 1)
+      cell = findFreeCellLoop body (startIdx % total) total
+  in (cell, rng)
+
+newGame : Int -> Int -> SnakeState
+newGame seedVal bestScore =
+  let body =
+        [ Cell { x = 10, y = 8 }
+        , Cell { x = 9, y = 8 }
+        , Cell { x = 8, y = 8 }
+        ]
+      rng0 = Rand.seedInt seedVal
+      (food, rng1) = spawnFood &body rng0
+  in SnakeState
+    { body = body
+    , dir = Rules.DirRight
+    , queuedDir = Rules.DirRight
+    , food = food
+    , score = 0
+    , bestScore = Rules.clampScore bestScore
+    , status = Rules.Playing
+    , tickCount = 0
+    , rng = rng1
+    }
+
+-- Prepend new head cell and keep `keepCount` segments from the old body.
+advanceBodyLoop : &Array Cell -> Int -> Int -> Array Cell -> Array Cell
+advanceBodyLoop old i rem acc decreases rem =
+  case
+    | rem <= 0 -> acc
+    | otherwise ->
+      let seg = copy (Array.get old i)
+      in advanceBodyLoop old (i + 1) (rem - 1) (Array.push acc seg)
+
+-- The counter records attempted moves, including a collision. It is not
+-- used as a clock, so it can saturate even in an externally built model.
+nextTick : Int -> Int
+nextTick n =
+  case
+    | n == Int.maxValue -> n
+    | otherwise -> n + 1
+
+-- The last segment vacates its square unless this tick also grows the body.
+-- Use the same prefix both to detect collisions and to build the new body.
+retained : Int -> Bool -> Int
+retained n grow =
+  case
+    | grow -> n
+    | n <= 0 -> 0
+    | otherwise -> n - 1
+
+headCell : &Array Cell -> Cell
+headCell body =
+  case
+    | Array.length body > 0 -> copy (Array.get body 0)
+    | otherwise -> Cell { x = 10, y = 8 }
+
+grow : SnakeState -> Array Cell -> (SnakeState, Command)
+grow st body =
+  let score = Rules.stepScore st.score
+      bestScore = Rules.maxScore st.bestScore score
+      (food, rng) = spawnFood &body (copy &st.rng)
+      status = case
+        | Array.length &body >= Rules.gridSize () -> Rules.GameOver
+        | otherwise -> Rules.Playing
+  in ({ st | body = body, score = score, bestScore = bestScore, food = food, rng = rng, status = status }, PlayEat)
+
+move : SnakeState -> Cell -> (SnakeState, Command)
+move st target =
+  let ate = &target == &st.food
+      keep = retained (Array.length &st.body) ate
+  in case
+    | not (Rules.inBounds target.x target.y) || bodyContains &st.body &target keep ->
+      ({ st | status = Rules.GameOver }, PlayCrash)
+    | otherwise ->
+      let body = advanceBodyLoop &st.body 0 keep (Array.push [] target)
+      in case
+        | not ate -> ({ st | body = body }, Silent)
+        | otherwise -> grow st body
+
+tick : SnakeState -> (SnakeState, Command)
+tick st =
+  case &st.status
+    | Rules.Playing ->
+      let dir = Rules.turnDir (copy &st.dir) (copy &st.queuedDir)
+          head = headCell &st.body
+          target = Cell { x = Rules.nextHeadX head.x (copy &dir), y = Rules.nextHeadY head.y (copy &dir) }
+          tickCount = nextTick st.tickCount
+      in move { st | dir = copy &dir, queuedDir = dir, tickCount = tickCount } target
+    | _ -> (st, Silent)
+
+-- One Tick means one attempt to move, independent of drawing or wall time.
+-- A reset's seed is input, not an implicit clock read.
+update : &Msg -> SnakeState -> (SnakeState, Command)
+update msg st =
+  case msg
+    | Turn dir -> ({ st | queuedDir = Rules.turnDir (copy &st.dir) (copy dir) }, Silent)
+    | TogglePause ->
+      let status = case &st.status
+            | Rules.Playing -> Rules.Paused
+            | Rules.Paused -> Rules.Playing
+            | Rules.GameOver -> Rules.GameOver
+      in ({ st | status = status }, Silent)
+    | Restart seed -> (newGame seed st.bestScore, Silent)
+    | Tick -> tick st
+
+restore : SnakeState -> &Msg -> SnakeState
+restore st msg =
+  let (next, _) = update msg st
+  in next
+
+replay : SnakeState -> &Array Msg -> SnakeState
+replay st messages = Array.fold messages st restore
+
+test_snake_gameplay : Unit -> Bool
+test_snake_gameplay () =
+  let st0 = newGame 42 0
+      -- Place food right in front of head at `(11, 8)` to test eating + growth deterministically.
+      st = { st0 | food = Cell { x = 11, y = 8 } }
+      -- Attempt forbidden 180-degree reversal left -> ignored, still moves right and eats food!
+      (st, _) = update &(Turn Rules.DirLeft) st
+      (st, ev1) = update &Tick st
+      okEat = ev1 == PlayEat && st.score == 10 && st.bestScore == 10 && Array.length &st.body == 4
+      -- Turn up and take one step.
+      (st, _) = update &(Turn Rules.DirUp) st
+      (st, ev2) = update &Tick st
+      head2 = headCell &st.body
+      okTurn = ev2 == Silent && head2 == Cell { x = 11, y = 7 } && Array.length &st.body == 4
+      -- Pause prevents stepping.
+      tBefore = st.tickCount
+      (stP, _) = update &TogglePause st
+      (stP, evP) = update &Tick stP
+      okPause = stP.status == Rules.Paused && evP == Silent && stP.tickCount == tBefore
+      -- Wall collision triggers GameOver.
+      wallSt = SnakeState
+        { body = [Cell { x = 19, y = 5 }, Cell { x = 18, y = 5 }]
+        , dir = Rules.DirRight
+        , queuedDir = Rules.DirRight
+        , food = Cell { x = 0, y = 0 }
+        , score = 20
+        , bestScore = 20
+        , status = Rules.Playing
+        , tickCount = 5
+        , rng = Rand.seedInt 7
+        }
+      (wallDead, evDead) = update &Tick wallSt
+      okWall = evDead == PlayCrash && wallDead.status == Rules.GameOver
+  in okEat && okTurn && okPause && okWall
+
+test_snake_tail : Unit -> Bool
+test_snake_tail () =
+  -- Moving right into a vacating tail is safe. If it is a middle segment
+  -- instead, the body stays intact and we get exactly one crash command.
+  let a = Cell { x = 1, y = 1 }
+      b = Cell { x = 1, y = 2 }
+      c = Cell { x = 2, y = 2 }
+      d = Cell { x = 2, y = 1 }
+      init = newGame 2 0
+      tail = { init | body = [copy &a, copy &b, copy &c, copy &d], food = Cell { x = 4, y = 4 }, tickCount = Int.maxValue }
+      blocked = { (copy &tail) | body = [copy &a, copy &b, copy &c, copy &d, Cell { x = 3, y = 1 }] }
+      (moved, first) = update &Tick tail
+      (dead, crash) = update &Tick (copy &blocked)
+      (after, again) = update &Tick (copy &dead)
+  in moved.body == [d, a, b, c] && first == Silent && moved.tickCount == Int.maxValue
+    && dead.status == Rules.GameOver && dead.body == blocked.body && crash == PlayCrash
+    && after == dead && again == Silent
+
+test_snake_replay : Unit -> Bool
+test_snake_replay () =
+  let st = newGame 7 0
+      first = { st | food = Cell { x = 11, y = 8 } }
+      prefix = [Tick, TogglePause, Tick]
+      suffix = [TogglePause, Turn Rules.DirUp, Tick, Restart 99, Tick]
+      journal = Array.append (copy &prefix) (copy &suffix)
+      paused = replay (copy &first) &prefix
+      restored = replay (copy &first) &journal
+      (expected, _) = update &Tick (newGame 99 10)
+  in paused.score == 10 && paused.status == Rules.Paused && paused.tickCount == 1
+    && restored == replay paused &suffix && restored == expected
+    && replay first &journal == expected
+
+test_snake_food : Unit -> Bool
+test_snake_food () =
+  -- For this seed the first candidate is square 319. A blocked final
+  -- square must wrap, without another draw, through two occupied tiles.
+  let last = Cell { x = 19, y = 15 }
+      rng = Rand.seedInt 148
+      (initial, first) = spawnFood &[] (copy &rng)
+      occupied = [copy &last, Cell { x = 0, y = 0 }, Cell { x = 1, y = 0 }]
+      (after, next) = spawnFood &occupied rng
+  in initial == last && after == Cell { x = 2, y = 0 } && next == first

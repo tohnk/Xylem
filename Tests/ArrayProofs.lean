@@ -19,7 +19,9 @@ private def required := ["mapLoop_length", "map_length", "mapLoop_get", "map_get
   "siftDownLoop_frame", "siftDown_frame", "siftDownLoop_upper", "siftDown_upper", "siftDownLoop_heap", "siftDown_heap",
   "heapifyLoop_heap", "heap_parent", "heap_upper", "heap_max", "sortDrainLoop_sorted", "sortBy_sorted", "sort_sorted",
   "containsLoop_none", "contains_none",
-  "foldLoop_suffix", "fold_start", "fold_first", "foldLoop_split", "fold_append", "fold_empty", "fold_singleton"]
+  "foldLoop_suffix", "fold_start", "fold_first", "foldLoop_split", "fold_append", "fold_empty", "fold_singleton",
+  "dropPopLoop_length", "dropPopLoop_get", "drop_length", "drop_get", "drop_append", "dropTailLoop_length",
+  "dropTailLoop_get", "take_length", "take_get", "take_append", "take_drop", "drop_end"]
 
 -- Kernel-level negative checks: array equality needs both size and all
 -- in-bounds reads. `pop` needs a real nonempty premise and a valid Maybe.
@@ -39,7 +41,14 @@ private def testRules (c : Corpus) : IO Unit := do
   let pop <- IO.ofExcept (Thm.arrPopNonempty target.theory .int ys)
   let [.lt (.intLit 0) len] := pop.hyps | throw <| IO.userError "unguarded pop"
   check (alphaEq 128 len (.arrLen .int ys)) "pop of a different array"
-  let .exists w (.array .int) _ := pop.concl | throw <| IO.userError "missing prefix witness"
+  let .exists w (.array .int) (.and _ (.and (.forall k .int (.imp bounds preserved)) _)) := pop.concl
+    | throw <| IO.userError "missing prefix witness"
+  let rest := HolTerm.var w (.array .int)
+  let index := HolTerm.var k .int
+  check (k != w && alphaEq 128 bounds (.and (.le (.intLit 0) index) (.lt index (.arrLen .int rest))) &&
+    alphaEq 128 preserved (.eq (.arrGet .int rest index) (.arrGet .int ys index))) "unguarded pop prefix"
+  let captured <- IO.ofExcept (Thm.arrPopNonempty target.theory .int xs)
+  check ((freeVarNames 128 captured.concl).contains "j") "captured pop source"
   check (w != "rest" && (Thm.arrPopNonempty HolTheory.empty .int ys).toOption.isNone) "pop scope or type"
 
   let pushed <- IO.ofExcept (Thm.arrPopPush target.theory .int xs (.intLit 3))
@@ -130,7 +139,11 @@ qed
 -- These are generic edits, not changes to a specialized model of the library.
 -- The fourth column is executable Xylem: an independent witness to the failure.
 private def mutations : List (String × String × String × String) :=
-  [ ("foldLoop_suffix", "let next = f acc (Array.get src i)", "let next = f acc (Array.get src 0)",
+  [ ("drop_get", "dropPopLoop xs (len - k) []", "reverse (dropPopLoop xs (len - k) [])",
+      "Array.drop [0, 1, 2] 1 == [1, 2]")
+  , ("take_get", "in dropTailLoop xs (len - k)", "in reverse (dropTailLoop xs (len - k))",
+      "Array.take [0, 1, 2] 2 == [0, 1]")
+  , ("foldLoop_suffix", "let next = f acc (Array.get src i)", "let next = f acc (Array.get src 0)",
       "Array.fold &[1, 2] 0 (\\acc x -> acc + copy x) == 3")
   , ("contains_none", "containsLoop xs needle 0 (Array.length xs)", "containsLoop xs needle 0 0",
       "Array.contains &[1, 2] &2")

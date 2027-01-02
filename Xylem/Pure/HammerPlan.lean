@@ -192,6 +192,17 @@ private def direct (t : HammerTarget) : Option Solved := do
       if let [d] := calls then
         if !projection then
           let refs := (termConstRefsChecked [] 96 d.body).eraseDups
+          -- A premise can expose a composite input to a helper in a
+          -- branch, e.g. take applied to the result of an append. Use
+          -- equations connecting the helper to that input directly.
+          let given := termConstRefsChecked [] 96 t.goal
+          let bridges := t.provedThms.filter fun (_, h) =>
+            match HolSteps.arrayLhs? h.concl with
+            | some call => (HolSteps.headName? call).any fun f =>
+                refs.contains f && !given.contains f && (termConstRefsChecked [] 48 call).any given.contains
+            | none => false
+          if !bridges.isEmpty && bridges.length <= 4 && !HolSteps.hasRecursiveDef t.theory [d.name] then
+            if let some answer := tactic (formatTacticCall "grind" (d.name :: bridges.map Prod.fst)) then return answer
           -- A constructor can depend on sizes supplied by an opaque
           -- dependency. Instantiate its closed equations, not the code
           -- calculating the other fields.
@@ -229,6 +240,14 @@ private def direct (t : HammerTarget) : Option Solved := do
           | _ => []
         let defs := if shared.length == 1 then names ++ shared else names
         if let some answer := tactic (formatTacticCall "grind" defs) then return answer
+  -- Extensional equality of composite arrays: try the length and read
+  -- laws of the visible producers together before unfolding any builder.
+  -- A split/rejoin can need *both* sets of laws, even for a primitive root.
+  if (HolSteps.arrayLhs? t.goal).isSome then
+    let refs := termConstRefsChecked [] 96 (HolSteps.conclusion 32 t.goal).2
+    let laws := t.provedThms.filter fun (_, th) => (observation? th.concl).any fun (_, f) => refs.contains f
+    if !laws.isEmpty && laws.length <= 6 then
+      if let some answer := tactic (formatTacticCall "grind" (laws.map Prod.fst)) then return answer
   -- A symbolic case tree producing a sequence is expensive to compare
   -- extensionally with an opaque call. Try its defining equation first.
   if let some lhs := HolSteps.arrayLhs? t.goal then

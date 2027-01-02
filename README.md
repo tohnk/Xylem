@@ -21,6 +21,7 @@ There is no special compiler syntax or shared renderer.
 
 - **Session:** stream a simulated reply, handle a tool result, cancel a second
   turn, and render the saved journal to a self-contained, read-only HTML file.
+  [Save or resume by event cursor](examples/session_engine#durable-sessions) with SQLite.
   Restoring a pending request never runs it. [Transition laws](examples/session_engine/src/Core/Session.hol).
 - **Game:** run a seeded simulation through typed turns, ticks and restarts.
   Headless and interactive modes use the same update. Replay reconstructs the

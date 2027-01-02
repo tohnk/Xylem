@@ -1437,10 +1437,12 @@ theorem arrReplace_matches_eval (prog : CoreProgram) (step : EvalStep) (ids : Co
     Bool.or_self, Bool.false_eq_true, ↓reduceIte, List.getElem?_eq_getElem h]
 
 /-- `Thm.arrPopNonempty`: the very prefix returned by `evalPrimCall` witnesses
-    the existential, and the removed value is the last in-bounds read. -/
+    the existential. All surviving reads agree; the last read is removed. -/
 theorem arrPopNonempty_matches_eval (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
     (elem : Ty) (maybe : String) {xs : List Val} (h : 0 < (xs.length : Int)) :
     ∃ rest : List Val, ∃ last : Val, (rest.length : Int) = xs.length - 1 ∧
+      (∀ i : Int, 0 ≤ i ∧ i < (rest.length : Int) →
+        evalBinary .arrayGet (.array rest) (.int i) = evalBinary .arrayGet (.array xs) (.int i)) ∧
       evalBinary .arrayGet (.array xs) (.int (xs.length - 1)) = .ok last ∧
       evalPrimCall prog step ids .arrayPop [.array xs] (.tuple [.array elem, .adt maybe]) =
         .ok ids (.tuple [.array rest, .ctor maybe 1 [last]]) := by
@@ -1448,8 +1450,11 @@ theorem arrPopNonempty_matches_eval (prog : CoreProgram) (step : EvalStep) (ids 
   | nil => simp at hr; subst xs; simp at h
   | cons x rs =>
     have hx : xs = rs.reverse ++ [x] := by simpa using congrArg List.reverse hr
-    refine ⟨rs.reverse, x, ?_, ?_, ?_⟩
+    refine ⟨rs.reverse, x, ?_, ?_, ?_, ?_⟩
     · simp [hx]
+    · rintro i ⟨lo, hi⟩
+      rw [hx, evalArrayGet_inBounds lo hi, evalArrayGet_inBounds lo (by rw [List.length_append]; omega),
+        List.getElem_append_left (by omega)]
     · rw [evalArrayGet_inBounds (by omega) (by omega)]
       simp [hx]
     · simp only [evalPrimCall, hr]

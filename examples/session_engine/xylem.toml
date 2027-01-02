@@ -5,6 +5,7 @@ entry = "src/Main.xy"
 
 [dependencies]
 net = "../../libs/net"
+sqlite = "../../libs/sqlite"
 
 [verify]
 no_traps_in_core = true

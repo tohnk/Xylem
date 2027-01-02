@@ -868,10 +868,12 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
           let w := freshAvoid v ((goal :: hyps).flatMap (freeVarNames 1024))
           let pair <- Thm.assume (<- substTermChecked 1024 v (.var w ty) body)
           let size <- Thm.conjLeft pair
-          let rw := rewriteTermWithThms 48 ctx [<- Thm.conjRight pair] false
+          let result <- Thm.conjRight pair
+          let reads <- Thm.conjLeft result
+          let rw := rewriteTermWithThms 48 ctx [<- Thm.conjRight result] false
           let (g, eq) <- rw goal
-          let sub <- transport (size.concl :: hyps) rw g eq (solve thy lemmas fuel (budget - 1) [])
-          return <- Thm.existsElim w ty ex (<- cutThm size sub)
+          let sub <- transport (size.concl :: reads.concl :: hyps) rw g eq (solve thy lemmas fuel (budget - 1) [])
+          return <- Thm.existsElim w ty ex (<- cutThm size (<- cutThm reads sub))
       let facts := instances thy hyps (lemmas ++ localRules) goal
       if !facts.isEmpty then
         -- Prefer an exact equation (or a two-link chain) to rewriting

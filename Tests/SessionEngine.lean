@@ -7,12 +7,17 @@ def src := "examples/session_engine/src/"
 def xy := src ++ "Core/Session.xy"
 
 def scenarios := "core module Main exposing (main)\nimport Core.Session\n\nmain : Bool\nmain = " ++
-  "Session.test_session_order () && Session.test_session_cancel () && Session.test_session_boundaries ()\n"
+  "Session.test_session_order () && Session.test_session_cancel () && Session.test_session_boundaries () && Session.test_resume ()\n"
 
 private def mutations : List (String × String × String × String) :=
   let order := "Session.test_session_order ()"
   let cancel := "Session.test_session_cancel ()"
-  [ ("session_isolation", "s != model.session || ", "", order)
+  let resume := "Session.test_resume ()"
+  [ ("since_invalid", "pos > cursor model", "pos < 0", resume)
+  , ("since_suffix", "Array.drop (copy &model.history) pos", "Array.drop (copy &model.history) 0", resume)
+  , ("fresh_batch", "next.history == Array.append", "next.history != Array.append", resume)
+  , ("batch_retry", "-> Duplicate", "-> Conflict", resume)
+  , ("session_isolation", "s != model.session || ", "", order)
   , ("stale_generation", "g < model.generation", "g < 0 && g < model.generation", cancel)
   , ("reject_finish", "model.phase == Streaming && n == last", "model.phase == Streaming && n <= last", order)
   , ("request_tool", "RunTool s g n", "RunTool s n g", order)
@@ -76,13 +81,14 @@ private def shell : IO Unit := do
   let x := ".lake/build/bin/xylem"
   let tests <- runCli x #["test", xy, src ++ "Format/Journal.xy", src ++ "Format/Provider.xy",
                            src ++ "Format/Html.xy", src ++ "Format/View.xy"]
-  for name in ["test_session_order", "test_session_cancel", "test_session_boundaries", "test_provider", "test_journal", "test_invalid_journal",
+  for name in ["test_session_order", "test_session_cancel", "test_session_boundaries", "test_resume", "test_provider", "test_journal", "test_invalid_journal",
                "test_html", "test_view"] do
     unless tests.stdout.contains name do throw <| IO.userError s!"missing {name}"
   IO.FS.withTempDir fun dir => do
     let bin := (dir / "session").toString
     let path := dir / "events.json"
     discard <| runCli x #["build", src ++ "Main.xy", "-o", bin]
+    IO.print (<- runCli "python3" #["Tests/SessionStore.py", bin]).stdout
     let live <- runCli bin #[]
     unless live.stdout == journal ++ "\n" do throw <| IO.userError s!"unexpected live journal: {live.stdout}"
     let replay := #["replay", path.toString]
@@ -109,7 +115,8 @@ private def shell : IO Unit := do
 def run : IO Unit := do
   let corpus <- loadSourceCorpus "Core.Session" xy (src ++ "Core/Session.hol") (<- dependencies ["Array"])
   for name in ["fresh", "frame_number", "begin_generation", "duplicate_submit", "busy", "receive_delta", "reject_delta",
-                "finish", "reject_tool", "resume", "acknowledge_cancel", "reject_ack", "replay_empty", "replay_append"] do
+                "finish", "reject_tool", "resume", "acknowledge_cancel", "reject_ack", "replay_empty", "replay_append",
+                "cursor_position", "since_end", "empty_batch", "invalid_base", "batch_conflict"] do
     discard <| corpus.requireLaw name
   rediscover corpus
   testMutants corpus mutations

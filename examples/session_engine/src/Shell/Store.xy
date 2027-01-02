@@ -1,0 +1,176 @@
+shell module Shell.Store exposing (StoreError(..), Receipt(..), read, append)
+
+import Core.Session exposing (Model, Msg, Admission(..))
+import Format.Journal
+import Sqlite.Db exposing (Db, Stmt, SqlValue(..), StepResult(..))
+
+-- Small, append-only synthetic sessions. V1 cursor 0 is before the first
+-- event. A separate high water mark detects even a missing final row.
+data StoreError = Database Db.SqlError | Missing | Corrupt | Limit | Rejected deriving (Debug)
+data Receipt = Saved Int | Retried Int deriving (Debug)
+
+sql : Result Db.SqlError (linear a) -> Result StoreError (linear a)
+sql result =
+  case result
+    | Err e -> Err (Database e)
+    | Ok value -> Ok value
+
+schema : Unit -> String
+schema () =
+  String.concat
+    &[ "CREATE TABLE IF NOT EXISTS session_v1 (session INTEGER PRIMARY KEY, head INTEGER NOT NULL CHECK(head > 0));"
+     , "CREATE TABLE IF NOT EXISTS event_v1 (session INTEGER NOT NULL REFERENCES session_v1(session),"
+     , " pos INTEGER NOT NULL CHECK(pos > 0), payload TEXT NOT NULL, PRIMARY KEY(session, pos)) WITHOUT ROWID;"
+     ]
+
+head : &Db -> Int -> Result StoreError Int
+head db session =
+  let q = try sql (Db.prepare db &"SELECT head FROM session_v1 WHERE session = ?;")
+      defer Db.finalize q
+      try sql (Db.bindInt &q 1 session)
+      step = try sql (Db.step &q)
+  in case step
+    | StepDone -> Ok 0
+    | StepRow ->
+      let v = try sql (Db.columnValue &q 0)
+      in case v
+        | SqlInt n
+          | n > 1024 -> Err Limit
+          | n > 0 -> Ok n
+          | otherwise -> Err Corrupt
+        | _ -> Err Corrupt
+
+-- Never skip a malformed row. Validate both the physical log and the
+-- transition sequence; the supplied high water mark is not a snapshot.
+rows : &Stmt -> Int -> Int -> Result StoreError (Model, Int)
+rows q session count =
+  loop
+    model = Session.init session
+    bytes = 0
+    left = count
+    decreases left
+  in case sql (Db.step q)
+    | Err e -> Err e
+    | Ok StepDone
+      | left == 0 -> Ok (model, bytes)
+      | otherwise -> Err Corrupt
+    | Ok StepRow
+      | left <= 0 -> Err Corrupt
+      | otherwise ->
+        let id = try sql (Db.columnValue q 0)
+            dataValue = try sql (Db.columnValue q 1)
+            pos = Session.cursor &model + 1
+        in case dataValue
+          | SqlText raw
+            | id != SqlInt pos -> Err Corrupt
+            | String.length &raw > 1048576 - bytes -> Err Limit
+            | otherwise ->
+              case Journal.parseRow session &raw
+                | Nothing -> Err Corrupt
+                | Just msg ->
+                  let (model, _) = Session.update &msg model
+                  in case
+                    | Session.cursor &model != pos -> Err Corrupt
+                    | otherwise -> recur { model, bytes = bytes + String.length &raw, left = left - 1 }
+          | _ -> Err Corrupt
+
+-- Called inside a single read or write transaction. Cap the size *before*
+-- copying a payload across the database boundary.
+restore : &Db -> Int -> Result StoreError (Model, Int)
+restore db session =
+  let n = try head db session
+      query = String.concat
+        &[ "SELECT pos, CASE WHEN typeof(payload)='text' AND length(CAST(payload AS BLOB)) <= 16384 THEN payload END"
+         , " FROM event_v1 WHERE session = ? ORDER BY pos;"
+         ]
+      q = try sql (Db.prepare db &query)
+      defer Db.finalize q
+      try sql (Db.bindInt &q 1 session)
+  in rows &q session n
+
+read : &String -> Int -> Result StoreError Model
+read path session =
+  let db = try sql (Db.openReadOnly path)
+      defer Db.close db
+      try sql (Db.exec &db &"PRAGMA busy_timeout=100; BEGIN;")
+      (model, _) = try restore &db session
+      try sql (Db.commit &db)
+  in case
+    | Session.cursor &model == 0 -> Err Missing
+    | otherwise -> Ok model
+
+-- Both statements must affect exactly one row, even if the database has
+-- a trigger that ignores an operation without reporting an SQL error.
+write : &Db -> &Stmt -> Result StoreError Unit
+write db q =
+  let step = try sql (Db.step q)
+  in case
+    | step == StepDone && Db.changes db == 1 -> Ok ()
+    | otherwise -> Err Corrupt
+
+insertRows : &Db -> &Stmt -> Int -> Int -> &Array Msg -> Int -> Result StoreError Unit
+insertRows db q session pos batch used =
+  loop
+    i = 0
+    bytes = used
+    decreases Array.length batch - i
+  in case
+    | i >= Array.length batch -> Ok ()
+    | otherwise ->
+      let raw = Journal.encodeRow (Array.get batch i)
+          n = String.length &raw
+      in case
+        | n > 16384 || n > 1048576 - bytes -> Err Limit
+        | otherwise ->
+          let try sql (Db.bindInt q 1 session)
+              try sql (Db.bindInt q 2 (pos + i + 1))
+              try sql (Db.bindText q 3 &raw)
+              try write db q
+              try sql (Db.reset q)
+          in recur { i = i + 1, bytes = bytes + n }
+
+insert : &Db -> Int -> Int -> Int -> &Array Msg -> Int -> Result StoreError Unit
+insert db session pos endPos batch used =
+  let up = try sql (Db.prepare db &"INSERT INTO session_v1(session, head) VALUES(?, ?) ON CONFLICT(session) DO UPDATE SET head=excluded.head;")
+      defer Db.finalize up
+      try sql (Db.bindInt &up 1 session)
+      try sql (Db.bindInt &up 2 endPos)
+      try write db &up
+      q = try sql (Db.prepare db &"INSERT INTO event_v1(session, pos, payload) VALUES(?, ?, ?);")
+      defer Db.finalize q
+  in insertRows db &q session pos batch used
+
+stage : &Db -> Int -> Int -> &Array Msg -> Result StoreError Receipt
+stage db session pos batch =
+  let try sql (Db.exec db &(schema ()))
+      (model, bytes) = try restore db session
+  in case Session.admit &model pos batch
+    | Conflict -> Err Rejected
+    | Duplicate -> Ok (Retried (Session.cursor &model))
+    | Append next ->
+      let endPos = Session.cursor &next
+      in case
+        | endPos > 1024 -> Err Limit
+        | otherwise ->
+          let try insert db session pos endPos batch bytes
+          in Ok (Saved endPos)
+
+-- Serialize before reading the prefix. No acknowledgement escapes on
+-- commit failure; closing an uncommitted connection also rolls it back.
+append : &String -> Int -> Int -> &Array Msg -> Result StoreError Receipt
+append path session pos batch =
+  case
+    | path == &":memory:" || String.startsWith path &"file:" -> Err Rejected
+    | Array.length batch > 1024 -> Err Limit
+    | otherwise ->
+      let db = try sql (Db.open path)
+          defer Db.close db
+          try sql (Db.exec &db &"PRAGMA synchronous=FULL;")
+          try sql (Db.begin &db)
+      in case stage &db session pos batch
+        | Err err ->
+          let _ = Db.rollback &db
+          in Err err
+        | Ok receipt ->
+          let try sql (Db.commit &db)
+          in Ok receipt

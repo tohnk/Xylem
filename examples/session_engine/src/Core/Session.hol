@@ -122,3 +122,52 @@ theorem replay_single :
   forall (m : Model) (xs : Array Msg) (next : Model) (cmd : Command).
     Array.length xs = 1 /\ update (Array.get xs 0) m = (next, cmd) -> replay m xs = next
   by grind [replay, Std.Array.fold_singleton, restore]
+
+-- The v1 position is independent of both generation and provider frame.
+theorem cursor_position :
+  forall (s : Int) (g : Int) (k : Int) (p : Phase) (h : Array Msg).
+    cursor (Model s g k p h) = Array.length h
+  by grind [cursor]
+
+theorem since_invalid :
+  forall (m : Model) (i : Int). i < 0 \/ cursor m < i -> since m i = (Nothing : Maybe (Array Msg))
+  by grind [since]
+
+theorem since_suffix :
+  forall (s : Int) (g : Int) (k : Int) (p : Phase) (xs : Array Msg) (ys : Array Msg).
+    since (Model s g k p (Array.append xs ys)) (Array.length xs) = Just ys
+  by grind [since, cursor, Std.Array.drop_append]
+
+theorem since_end :
+  forall (s : Int) (g : Int) (k : Int) (p : Phase) (h : Array Msg).
+    since (Model s g k p h) (Array.length h) = Just ([] : Array Msg)
+  by grind [since, cursor_position, Std.Array.drop_end]
+
+theorem empty_batch :
+  forall (m : Model) (i : Int) (xs : Array Msg). Array.length xs = 0 -> admit m i xs = Conflict
+  by grind [admit]
+
+theorem fresh_batch :
+  forall (s : Int) (g : Int) (k : Int) (p : Phase) (h : Array Msg) (xs : Array Msg)
+         (g1 : Int) (k1 : Int) (p1 : Phase) (h1 : Array Msg).
+    0 < Array.length xs /\ replay (Model s g k p h) xs = Model s g1 k1 p1 h1 ->
+    admit (Model s g k p h) (cursor (Model s g k p h)) xs =
+      (case | h1 = Array.append h xs -> Append (Model s g1 k1 p1 h1) | otherwise -> Conflict)
+  by grind [admit]
+
+theorem invalid_base :
+  forall (m : Model) (i : Int) (xs : Array Msg).
+    i < 0 \/ cursor m < i -> admit m i xs = Conflict
+  by grind [admit, since_invalid, cursor]
+
+theorem batch_retry :
+  forall (m : Model) (i : Int) (batch : Array Msg) (rest : Array Msg).
+    i < cursor m /\ 0 < Array.length batch /\ since m i = Just (Array.append batch rest) ->
+    admit m i batch = Duplicate
+  by grind [admit, Std.Array.take_append]
+
+theorem batch_conflict :
+  forall (m : Model) (i : Int) (rest : Array Msg) (batch : Array Msg).
+    i < cursor m /\ since m i = Just rest /\ ~(Std.Array.take rest (Array.length batch) = batch) ->
+    admit m i batch = Conflict
+  by grind [admit]

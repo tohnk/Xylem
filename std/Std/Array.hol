@@ -584,3 +584,79 @@ proof
   unfold fold
   by simp [foldLoop]
 qed
+
+-- A log cursor is the length of an already consumed prefix. Forgetting
+-- that prefix must preserve the order of the entire remaining suffix.
+theorem dropPopLoop_length :
+  forall (n : Int). 0 <= n -> forall (xs : Array a) (acc : Array a).
+    n <= Array.length xs -> Array.length (dropPopLoop xs n acc) = n + Array.length acc
+proof
+  induct_int n >= 0 with ih =>
+    by grind [dropPopLoop, reverse_length]
+qed
+
+theorem dropPopLoop_get :
+  forall (n : Int). 0 <= n -> forall (xs : Array a) (acc : Array a) (j : Int).
+    n <= Array.length xs /\ 0 <= j /\ j < n + Array.length acc ->
+    Array.get (dropPopLoop xs n acc) j =
+      (case | j < n -> Array.get xs (Array.length xs - n + j)
+            | otherwise -> Array.get acc (Array.length acc + n - 1 - j))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [dropPopLoop, reverse_get]
+qed
+
+theorem drop_length :
+  forall (xs : Array a) (n : Int). 0 <= n /\ n <= Array.length xs ->
+    Array.length (drop xs n) = Array.length xs - n
+  by grind [drop, dropPopLoop_length, reverse_length]
+
+theorem drop_get :
+  forall (xs : Array a) (n : Int) (j : Int). 0 <= n /\ 0 <= j /\ n + j < Array.length xs ->
+    Array.get (drop xs n) j = Array.get xs (n + j)
+  by grind [drop, dropPopLoop_get]
+
+theorem drop_append :
+  forall (xs : Array a) (ys : Array a).
+    drop (Array.append xs ys) (Array.length xs) = ys
+  by grind [drop_length, drop_get]
+
+theorem dropTailLoop_length :
+  forall (n : Int). 0 <= n -> forall (xs : Array a).
+    n <= Array.length xs -> Array.length (dropTailLoop xs n) = Array.length xs - n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [dropTailLoop]
+qed
+
+theorem dropTailLoop_get :
+  forall (n : Int). 0 <= n -> forall (xs : Array a) (j : Int).
+    0 <= j /\ j + n < Array.length xs -> Array.get (dropTailLoop xs n) j = Array.get xs j
+proof
+  induct_int n >= 0 with ih =>
+    by grind [dropTailLoop]
+qed
+
+theorem take_length :
+  forall (xs : Array a) (n : Int). 0 <= n /\ n <= Array.length xs ->
+    Array.length (take xs n) = n
+  by grind [take, dropTailLoop_length, reverse_length]
+
+theorem take_get :
+  forall (xs : Array a) (n : Int) (j : Int). 0 <= j /\ j < n /\ n <= Array.length xs ->
+    Array.get (take xs n) j = Array.get xs j
+  by grind [take, dropTailLoop_get]
+
+theorem take_append :
+  forall (xs : Array a) (ys : Array a).
+    take (Array.append xs ys) (Array.length xs) = xs
+  by grind [take_length, take_get]
+
+theorem take_drop :
+  forall (xs : Array a) (n : Int). 0 <= n /\ n <= Array.length xs ->
+    Array.append (take xs n) (drop xs n) = xs
+  by grind [take_length, take_get, drop_length, drop_get]
+
+theorem drop_end :
+  forall (xs : Array a). drop xs (Array.length xs) = ([] : Array a)
+  by grind [drop_length]

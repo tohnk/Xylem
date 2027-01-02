@@ -7,6 +7,11 @@ core module Core.Session exposing
   , init
   , update
   , replay
+  , cursor
+  , since
+  , Admission(..)
+  , admit
+  , test_resume
   , test_session_order
   , test_session_cancel
   , test_session_boundaries
@@ -109,6 +114,37 @@ restore model msg =
 replay : Model -> &Array Msg -> Model
 replay model messages = Array.fold messages model restore
 
+-- A cursor counts *all* accepted inputs, including results and controls.
+-- Never clamp a future cursor: it may indicate a stale or truncated log.
+cursor : &Model -> Int
+cursor model = Array.length &model.history
+
+since : &Model -> Int -> Maybe (Array Msg)
+since model pos =
+  case
+    | pos < 0 || pos > cursor model -> Nothing
+    | otherwise -> Just (Array.drop (copy &model.history) pos)
+
+-- A retry can arrive after further commits. Acknowledge an exact match
+-- at its original position, but never splice a stale batch into a log.
+data Admission = Conflict | Duplicate | Append Model deriving (Eq, Debug)
+
+admit : &Model -> Int -> &Array Msg -> Admission
+admit model pos batch =
+  case
+    | Array.length batch == 0 -> Conflict
+    | pos == cursor model ->
+      let next = replay (copy model) batch
+      in case
+        | next.history == Array.append (copy &model.history) (copy batch) -> Append next
+        | otherwise -> Conflict
+    | otherwise ->
+      case since model pos
+        | Nothing -> Conflict
+        | Just rest
+          | Array.take rest (Array.length batch) == copy batch -> Duplicate
+          | otherwise -> Conflict
+
 -- An interleaved log can be replayed independently for each session.
 test_session_order : Unit -> Bool
 test_session_order () =
@@ -151,3 +187,18 @@ test_session_boundaries () =
       (m, _) = update &(a (Delta Int.maxValue "last")) m
       bad = [a (Delta Int.minValue "bad"), a (Tool 0 "bad"), a (Tool Int.maxValue "duplicate")]
   in m.received == Int.maxValue && replay (copy &m) &bad == m
+
+test_resume : Unit -> Bool
+test_resume () =
+  let a = \event -> Msg { session = 7, generation = 3, event }
+      before = [a (Submit "hi"), a (Tool 1 "clock")]
+      after = [a (Returned 1 "noon"), a (Finish 1)]
+      waiting = replay (init 7) &before
+      done = replay (copy &waiting) &after
+  in cursor &done == 4 && since &done 2 == Just (copy &after) && since &done 4 == Just []
+     && since &done Int.minValue == Nothing && since &done Int.maxValue == Nothing
+     && admit &waiting 2 &after == Append (copy &done) && admit &done 0 &before == Duplicate
+     && admit &done 2 &after == Duplicate && admit &done 1 &after == Conflict
+     && admit &waiting 1 &[a (Tool 1 "clock"), a (Returned 1 "noon")] == Conflict
+     && admit &waiting 2 &[a (Returned 1 "noon"), a (Finish 2)] == Conflict
+     && admit &done 2 &[a (Returned 1 "other")] == Conflict && admit &done 4 &[] == Conflict

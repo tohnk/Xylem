@@ -1,4 +1,4 @@
-format module Format.Journal exposing (encode, load, test_journal, test_invalid_journal)
+format module Format.Journal exposing (encode, load, encodeBatch, parseBatch, encodeRow, parseRow, test_journal, test_invalid_journal)
 
 import Core.Session exposing (Event(..), Msg(..), Model(..))
 import Std.Json exposing (JsonValue(..))
@@ -19,10 +19,16 @@ row msg =
         | Cancelled -> ("cancelled", 0, "")
   in JsonArr [JsonInt msg.generation, JsonStr tag, JsonInt n, JsonStr text]
 
-encode : &Model -> String
-encode model =
-  let doc = JsonArr [JsonInt 1, JsonInt model.session, JsonArr (Array.map &model.history row)]
+encodeRow : &Msg -> String
+encodeRow msg = Json.stringify &(row msg)
+
+encodeBatch : Int -> &Array Msg -> String
+encodeBatch session messages =
+  let doc = JsonArr [JsonInt 1, JsonInt session, JsonArr (Array.map messages row)]
   in Json.stringify &doc
+
+encode : &Model -> String
+encode model = encodeBatch model.session &model.history
 
 readEvent : &String -> Int -> &String -> Maybe Event
 readEvent tag n x =
@@ -36,10 +42,9 @@ readEvent tag n x =
     | tag == &"cancelled" && n == 0 && x == &"" -> Just Cancelled
     | otherwise -> Nothing
 
-readRow : Int -> Maybe (Array Msg) -> &JsonValue -> Maybe (Array Msg)
-readRow session acc v =
-  let xs = try acc
-      fields = try Json.asArr v
+readRow : Int -> &JsonValue -> Maybe Msg
+readRow session v =
+  let fields = try Json.asArr v
   in case
     | Array.length fields != 4 -> Nothing
     | otherwise ->
@@ -48,9 +53,23 @@ readRow session acc v =
           n = try Json.asInt (Array.get fields 2)
           x = try Json.asStr (Array.get fields 3)
           event = try readEvent tag n x
-      in Just (Array.push xs (Msg { session, generation, event }))
+      in Just (Msg { session, generation, event })
 
-readDoc : &JsonValue -> Maybe Model
+parseRow : Int -> &String -> Maybe Msg
+parseRow session raw =
+  case Json.parse raw
+    | Err _ -> Nothing
+    | Ok v -> readRow session &v
+
+addRow : Int -> Maybe (Array Msg) -> &JsonValue -> Maybe (Array Msg)
+addRow session acc v =
+  let xs = try acc
+      msg = try readRow session v
+  in Just (Array.push xs msg)
+
+-- Batches starting after cursor zero are not standalone histories. Decode
+-- their shape here, but decide admission only against the locked prefix.
+readDoc : &JsonValue -> Maybe (Int, Array Msg)
 readDoc doc =
   let fields = try Json.asArr doc
   in case
@@ -58,17 +77,22 @@ readDoc doc =
     | otherwise ->
       let s = try Json.asInt (Array.get fields 1)
           rows = try Json.asArr (Array.get fields 2)
-          journal = try Array.fold rows (Just []) (\acc v -> readRow s acc v)
-          model = Session.replay (Session.init s) &journal
-      in case
-        | model.history == journal -> Just model
-        | otherwise -> Nothing
+          journal = try Array.fold rows (Just []) (\acc v -> addRow s acc v)
+      in Just (s, journal)
 
-load : &String -> Maybe Model
-load raw =
+parseBatch : &String -> Maybe (Int, Array Msg)
+parseBatch raw =
   case Json.parse raw
     | Err _ -> Nothing
     | Ok doc -> readDoc &doc
+
+load : &String -> Maybe Model
+load raw =
+  let (s, journal) = try parseBatch raw
+      model = Session.replay (Session.init s) &journal
+  in case
+    | model.history == journal -> Just model
+    | otherwise -> Nothing
 
 test_journal : Unit -> Bool
 test_journal () =

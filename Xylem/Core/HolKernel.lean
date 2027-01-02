@@ -2100,7 +2100,7 @@ def Thm.arrExt (elemTy : HolTy) (xs ys : HolTerm) : Except String Thm := do
 
 /-- On a nonempty array `pop` returns a shorter array and the last element.
     Introduce the prefix existentially; no new constant or arbitrary witness.
-    Deliberately makes no claim about the remaining elements. -/
+    Only reads strictly inside that prefix are preserved. -/
 def Thm.arrPopNonempty (thy : HolTheory) (elemTy : HolTy) (xs : HolTerm) : Except String Thm := do
   let aty := HolTy.array elemTy
   let opt := HolTy.adt "Maybe" [elemTy]
@@ -2108,11 +2108,17 @@ def Thm.arrPopNonempty (thy : HolTheory) (elemTy : HolTy) (xs : HolTerm) : Excep
   let popped := HolTerm.app (.const "Array.pop" (.arrow aty pair)) xs
   let len := HolTerm.arrLen elemTy xs
   let idx := HolTerm.sub len (.intLit 1)
-  let name := freshAvoid "rest" (<- freeVarNamesChecked 1024 xs)
+  let used <- freeVarNamesChecked 1024 xs
+  let name := freshAvoid "rest" used
   let rest := HolTerm.var name aty
   let last := HolTerm.ctorApp "Maybe" "Just" [.arrGet elemTy xs idx] opt
   let result := HolTerm.ctorApp "_Tuple" "_Tuple" [rest, last] pair
-  let concl := HolTerm.exists name aty (.and (.eq (.arrLen elemTy rest) idx) (.eq popped result))
+  let j := freshAvoid "j" (name :: used)
+  let i := HolTerm.var j .int
+  let size := HolTerm.arrLen elemTy rest
+  let reads := HolTerm.forall j .int (.imp (.and (.le (.intLit 0) i) (.lt i size))
+    (.eq (.arrGet elemTy rest i) (.arrGet elemTy xs i)))
+  let concl := HolTerm.exists name aty (.and (.eq size idx) (.and reads (.eq popped result)))
   let _ <- holTermWellTyped (some thy) concl
   return Thm.mk [.lt (.intLit 0) len] concl
 

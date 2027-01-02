@@ -2,6 +2,7 @@ shell module Main exposing (main)
 
 import Std.Process
 import Std.Array
+import Shell.Store
 import Net.Sse
 import Core.Session exposing (Event(..), Msg(..), Model(..), Phase(..), Command(..))
 import Format.Provider
@@ -70,6 +71,57 @@ readJournal c path render =
         | Nothing -> (Console.eprint c &"invalid session journal", 1)
         | Just m -> (Console.print c &(render &m), 0)
 
+-- A CLI batch is a regular local file, at most 2 MiB including whitespace.
+-- Check the complete read rather than accepting a valid truncated prefix.
+loadBatch : &String -> Result IoError (Maybe (Int, Array Msg))
+loadBatch path =
+  let f = try File.openRead path
+      defer File.close f
+      bytes = try File.readChunk !f 2097153
+      extra = try File.readChunk !f 1
+  in case
+    | Array.length &bytes > 2097152 || Array.length &extra != 0 -> Ok Nothing
+    | otherwise ->
+      case String.fromUtf8 bytes
+        | Ok text -> Ok (Journal.parseBatch &text)
+        | Err i -> Err (InvalidUtf8 i)
+
+storeFailure : Console -> Store.StoreError -> (Console, Int)
+storeFailure c err =
+  let reason = case err
+        | Store.Database _ -> "database error"
+        | Store.Missing -> "unknown session"
+        | Store.Corrupt -> "corrupt session"
+        | Store.Limit -> "session limit exceeded"
+        | Store.Rejected -> "batch conflict"
+  in (Console.eprint c &reason, 1)
+
+save : Console -> &String -> Int -> &String -> (Console, Int)
+save c db pos file =
+  case loadBatch file
+    | Ok (Just (s, batch)) ->
+      case Store.append db s pos &batch
+        | Err err -> storeFailure c err
+        | Ok receipt ->
+          let (tag, n) = case receipt
+                | Store.Saved i -> ("saved", i)
+                | Store.Retried i -> ("duplicate", i)
+              result = String.concat &[tag, " session=", String.fromInt s, " cursor=", String.fromInt n]
+          in (Console.print c &result, 0)
+    | _ -> (Console.eprint c &"invalid or unreadable batch (max 2 MiB)", 1)
+
+readFrom : Console -> &String -> Int -> Int -> (Console, Int)
+readFrom c db s pos =
+  case Store.read db s
+    | Err err -> storeFailure c err
+    | Ok model ->
+      case Session.since &model pos
+        | Nothing -> (Console.eprint c &"invalid session cursor", 1)
+        | Just events -> (Console.print c &(Journal.encodeBatch s &events), 0)
+
+usage : Console -> (Console, Int)
+usage c = (Console.eprint c &"usage: session_engine [replay FILE | view FILE | append DB BASE FILE | read DB SESSION AFTER]", 2)
+
 main : Console -> (Console, Int)
 main c =
   case Process.args ()
@@ -81,4 +133,14 @@ main c =
           | Nothing -> (Console.eprint c &"simulation failed", 1)
       | Array.length &argv == 3 && Array.get &argv 1 == &"replay" -> readJournal c (Array.get &argv 2) summary
       | Array.length &argv == 3 && Array.get &argv 1 == &"view" -> readJournal c (Array.get &argv 2) View.page
-      | otherwise -> (Console.eprint c &"usage: session_engine [replay FILE | view FILE]", 2)
+      | Array.length &argv == 5 && Array.get &argv 1 == &"append" ->
+        case String.parseInt (Array.get &argv 3)
+          | Just n
+            | n >= 0 -> save c (Array.get &argv 2) n (Array.get &argv 4)
+            | otherwise -> usage c
+          | Nothing -> usage c
+      | Array.length &argv == 5 && Array.get &argv 1 == &"read" ->
+        case (String.parseInt (Array.get &argv 3), String.parseInt (Array.get &argv 4))
+          | (Just s, Just n) -> readFrom c (Array.get &argv 2) s n
+          | _ -> usage c
+      | otherwise -> usage c

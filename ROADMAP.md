@@ -65,17 +65,17 @@ streaming, 22 session and 34 game laws. Native Hammer rediscovered all of them
 offline. These are separate from the strict trap-safety obligations and from
 the application integration tests.
 
+### Application campaign: rounds 31–45
+
+| Checkpoint | Scope |
+|---|---|
+| 31–35 | [Durable v1 sessions](#durable-cursors-and-transactional-acceptance-rounds-3135): resume, SQLite admission, retries, competing writers and recovery. |
+| 36–40 | Review browser interactions, design access and resource limits, and test a read-only loopback transport. |
+| 41–45 | Evaluate progressive presentation and shared HTML, record and replay game inputs, and review the architecture. |
+
 ### Next application milestone
 
-Test **resuming a session without repeating work** across a process restart or a
-browser disconnect. First specify a versioned event cursor, independent of provider
-frame numbers (a result shares its request's frame; some events have no frame).
-Use the existing SQLite package and synthetic events. Store accepted inputs in
-order; test duplicate delivery, rollback and the boundary between persisting an
-intent and sending a command. A pending operation after a crash is *unknown*,
-not permission to retry. Don't promise exactly-once external execution.
-
-Then evaluate a loopback-only, read-only snapshot and bounded event stream. Design
+Evaluate a loopback-only, read-only snapshot and bounded event stream. Design
 origin checks, access control, connection lifetime, backpressure and slow-client
 limits before introducing a listener. Compare the original WebUI's interaction
 requirements before committing to browser transport, template generation or a
@@ -1151,6 +1151,29 @@ Additional local comparisons at this checkpoint (not proof or CI requirements):
   missing frame were rejected. Desktop and phone-width Firefox renders were
   inspected locally. The permanent [session](Tests/SessionEngine.lean) and
   [game](Tests/GameProofs.lean) suites keep small, deterministic regressions.
+
+### Durable cursors and transactional acceptance (rounds 31–35)
+
+- **31 · Cursor.** The length of the accepted prefix is a v1 position within
+  one session, independent of provider frames. [Nine session laws](examples/session_engine/src/Core/Session.hol)
+  include exact suffix, invalid positions, fresh admission, stale conflicts
+  and retries. [Twelve array laws](std/Std/Array.hol) establish prefix and
+  suffix order, sizes, and rejoining at an in-range split. `grind` now uses
+  guarded agreement of surviving reads after a pop, with the corresponding
+  [Lean interpreter proof](Xylem/Proofs/Core/HolKernel.lean). Hammer tries
+  length/read laws of composite arrays together and matches imported
+  equations exposed by constructor premises before expanding helpers.
+- **32–33 · Storage and admission.** [The example](examples/session_engine#durable-sessions)
+  uses bound SQLite parameters. Under the writer lock, restore the whole
+  accepted log and run the pure batch decision. Publish head and rows
+  atomically, **then** return a receipt. Reads use a single snapshot. No
+  command interpreter is reachable from append or recovery.
+- **34–35 · Failure and isolation.** [Independent client processes](Tests/SessionStore.py)
+  check a killed writer, a lost reply, failed inserts, deferred commit
+  failure, concurrent retries and conflicts, generation and session bounds,
+  truncation, limits and corruption. The store assumes a trusted dedicated
+  file and small synthetic logs. These tests do not prove SQLite, power-loss
+  durability or exactly-once external work. A pending action is still unknown.
 
 ### Structural benchmark
 

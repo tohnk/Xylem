@@ -293,25 +293,38 @@ def TrapStatus.forExports (st : TrapStatus) (names : List String) : TrapStatus :
     survivesAny := st.survivesAny.filter names.contains
     unproven := st.unproven.filter (fun (n, _) => names.contains n) }
 
-/-- The two ways an earlier theorem can affect an ordinary check. Search
+/-- Imported proof lookups during checking. Search
     for new proofs (`hammer`) still gets the full unfiltered context. -/
-structure TheoremUse where
+structure ProofUse where
   explicit : Option (List String)
   automatic : Bool
 
 def ModulePolicy.judgesTraps (p : ModulePolicy) (tm : TModule) : Bool :=
   p.strict && tm.layer == .core && (!p.library || p.judgeLibrary)
 
-def ModulePolicy.theoremUse (p : ModulePolicy) (tm : TModule) : TheoremUse :=
+def ModulePolicy.proofUse (p : ModulePolicy) (tm : TModule) : ProofUse :=
   ⟨proofReferences p.proof.2, p.judgesTraps tm⟩
 
-def TheoremUse.keep (use : TheoremUse) (item : String × Thm) : Bool :=
+def ProofUse.keep (use : ProofUse) (item : String × Thm) : Bool :=
   use.explicit.all (·.contains item.1) || (use.automatic && (HolSteps.rangeTrigger? item.2).isSome)
 
-/-- Keep the order and *every* other input, notably definitions, opaque
-    signatures, contracts, container identities and both trap verdicts. -/
-def TheoremUse.select (use : TheoremUse) (i : VerifiedInterface) : VerifiedInterface :=
-  { i with theorems := i.theorems.filter use.keep }
+/-- Isar looks up definitions and opaque signatures by literal identifier,
+    including every candidate for the base of a field projection (`A.r.x`).
+    Tactics unfold only named premises. The automatic pass can additionally
+    unfold built-in vector operations; these are installed locally, but
+    conservatively preserve those names too. Lexer failure means keep all. -/
+def ProofUse.readsDef (use : ProofUse) (n : String) : Bool :=
+  use.explicit.all (fun ids => ids.any fun id => id == n || id.startsWith (n ++ ".")) ||
+    (use.automatic && HolSteps.rangeDefinition n)
+
+/-- Always keep the executable checks' inputs: exported canonical names,
+    contracts, container identities and both trap verdicts. A call itself
+    does not inspect an imported equation. Never edit or normalize binders
+    in a retained definition. Preserve order and opacity for both lookups. -/
+def ProofUse.select (use : ProofUse) (i : VerifiedInterface) : VerifiedInterface :=
+  { i with theorems := i.theorems.filter use.keep
+           exposedDefs := i.exposedDefs.filter fun d => use.readsDef d.name
+           opaqueSigStubs := i.opaqueSigStubs.filter fun d => use.readsDef d.name }
 
 /-- Strict project modules must prove every trap check. Only judge a library's functions
     when reachable, keeping callback and ordinary trap checks distinct. -/
@@ -330,7 +343,7 @@ def verifySelected (policy : ModulePolicy) (ifaces : List VerifiedInterface) (tm
     deliberately not a restriction to imports of the executable module. -/
 def verifyWithPolicy (policy : ModulePolicy) (ifaces : List VerifiedInterface) (tm : TModule) :
     Except VerifyError (VerifiedModuleReport × VerifiedInterface) :=
-  verifySelected policy (ifaces.map (policy.theoremUse tm).select) tm
+  verifySelected policy (ifaces.map (policy.proofUse tm).select) tm
 
 def verifyProjectModule (proofs : List (String × String × String)) (noTrapsInCore : Bool)
     (explicitFiles judged : List String) (ifaces : List VerifiedInterface) (tm : TModule) :

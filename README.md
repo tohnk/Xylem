@@ -161,16 +161,18 @@ a file watcher. It never runs the program. Use a normal one-shot check in CI.
 
 There is no disk cache. Changing executable source reruns type, ownership and
 totality checks. A successful module verification can be reused only for the same
-typed tree, proof, policy and ordered upstream inputs. Editing a theorem still
-rechecks its own module. A later module can be reused if neither its named
-references nor any potential automatic safety summaries change. Definitions,
-opaque signatures, contracts, container identities and trap verdicts are still
-compared in full. Every successful check still runs whole-program lowering and
-drop checks.
+typed tree, proof, policy and ordered upstream inputs. Editing a public function always
+rechecks its own module. A caller that only uses its type and contract need
+not recheck a proof just because that function's body changed. A proof that
+mentions the function, even as the base of a field projection, keeps the
+whole definition including parameter names. The same distinction applies to
+opaque signatures. Checks keep named facts, potential automatic safety rules,
+all contracts, container identities and trap verdicts. Every successful check
+still runs whole-program lowering and drop checks.
 
 For measurements, run `python3 scripts/bench_check.py` after building `xylem`.
-The last two edits distinguish adding an unused theorem from renaming a
-parameter of a public definition used by other modules. Add `--timings` to
+The last three edits distinguish adding an unused theorem, renaming a public
+parameter and actually changing executable behavior. Add `--timings` to
 see which modules are rechecked. All edits take place in temporary copies.
 
 ## Finding a proof with `xylem hammer`

@@ -261,6 +261,50 @@ See [the follow-up measurement](#review-and-next-choices-at-round-75) for a
   the closed-certificate check. These are not a model of all HOL primitives,
   a proof of termination-VC generation, or a proof of all of `HolExport`.
 
+### Editing public definitions (rounds 81–85)
+
+- **81 · Distinguish calling from unfolding.** A typed call, a call-site
+  contract and a tactic that unfolds the callee need different information.
+  Keep the frontend and final lowering checks. A change to a public body
+  alone need not reverify every later module.
+- **82 · Preserve lookups.** [Proof selection](Xylem/Core/Compile.lean)
+  keeps equations and parser-only signatures for every dotted proof
+  identifier and possible projection base. `A.r.x` may require `A.r`, not
+  `A.rx`. Keep implicit vector lookups for automatic checking. Lexer errors
+  retain everything; named facts and potential automatic rules work as
+  before. Always retain exported identities, preconditions, makers and both
+  trap verdicts. No renaming or normalization of retained definitions.
+- **83 · Check both sides.** [Lean](Xylem/Proofs/Core/Compile.lean) proves
+  first-match lookup preservation, including misses and local shadowing,
+  in the parser and kernel theories separately, and covers the explicit and
+  vector lookup criteria. The aligned-prefix reuse theorem now uses these
+  inputs. It does not establish completeness of the lexer-based dependency
+  analysis or the implementation of structural equality.
+- **84 · Compare to the full environment.** [75 snapshots](Tests/CheckSession.py)
+  matched fresh checks, including diagnostics for changed definitions and
+  broken proofs. They also matched clean checks with the round-80 binary.
+  [Direct comparison](Tests/CheckSession.lean) with *no* selection matched
+  18 client cases (including errors in both policies) and 132 module checks
+  over eight examples. Across those consumers, selection omitted 14,573
+  theorem, 8,767 equation and 5,271 opaque signature entries. Counts are
+  per use, not distinct declarations.
+- **85 · Change the program.** [Benchmark](scripts/bench_check.py) on the
+  same projects at rounds 80 and 85. Medians of three independent sessions
+  in ms with `--timings`; columns count verified modules, not typed modules.
+  The final edit changes the scaling divisor, the pending-tool check or the
+  game tick ramp, respectively, without editing any proof.
+
+| Project | Public rename (ms) | Modules | Public body (ms) | Modules |
+|---|---:|---:|---:|---:|
+| Expression VM | 812 → 62 | 13 → 1 | 808 → 60 | 13 → 1 |
+| Session engine | 1188 → 274 | 20 → 2 | 133 → 109 | 14 → 1 |
+| Snake | 563 → 311 | 12 → 2 | 657 → 96 | 16 → 1 |
+
+`Core.Dispatch` and `Core.History` still recheck after the renames: their
+proofs name `Core.Session.cursor` and `Core.Game.restore`. That's intended.
+The optimization targets edit latency, not cold verification: cold times
+were 811, 2933 and 4356 ms versus 808, 2923 and 4330 ms before selection.
+
 ### Engineering decisions and backlog
 
 - Keep explicit closure capture ownership, even for lambdas immediately passed

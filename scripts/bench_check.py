@@ -26,6 +26,15 @@ PUBLIC_RENAMES = {
              'restore game msg =\n  let (next, _) = update msg game'),
 }
 
+# Change executable behavior, without weakening any proof or altering a
+# public signature. Each replacement must still pass the project's checks.
+PUBLIC_BODIES = {
+    'expr_vm': ('Ast', '(x * factor) / 10', '(x * factor) / 11'),
+    'session_engine': ('Dispatch', 'pos == n && m.phase == Waiting',
+                       'pos == n && k.frame > 0 && m.phase == Waiting'),
+    'snake': ('Rules', '140 - apples * 5', '140 - apples * 4'),
+}
+
 
 def measure(name, timings):
     view, old, new, core = CASES[name]
@@ -78,10 +87,17 @@ def measure(name, timings):
                 raise ValueError(f'update benchmark rename for {xy}')
             xy.write_text(text.replace(before, after))
             public_rename = recheck()
+            mod, before, after = PUBLIC_BODIES[name]
+            body = src / 'Core' / (mod + '.xy')
+            text = body.read_text()
+            if text.count(before) != 1:
+                raise ValueError(f'update benchmark edit for {body}')
+            body.write_text(text.replace(before, after))
+            public_body = recheck()
             proc.stdin.close()
             if proc.wait(timeout=10):
                 raise RuntimeError(f'{name} session failed')
-        return cold, same, presentation, private_fn, proof, public_fact, public_rename
+        return cold, same, presentation, private_fn, proof, public_fact, public_rename, public_body
 
 
 if __name__ == '__main__':
@@ -91,7 +107,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('--runs must be positive')
-    print(f'Median ms ({args.runs} independent sessions): cold, unchanged, view, private core, proof file, public fact, public rename')
+    print(f'Median ms ({args.runs} independent sessions): cold, unchanged, view, private core, proof file, public fact, public rename, public body')
     for case in CASES:
         times = [measure(case, args.timings) for _ in range(args.runs)]
         print(f'{case:16}', *(f'{statistics.median(t):8.1f}' for t in zip(*times)), flush=True)

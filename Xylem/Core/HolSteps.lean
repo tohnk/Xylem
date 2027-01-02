@@ -1062,6 +1062,10 @@ def rangeRule? (names : List String) (item : String × Thm) : Option Thm := do
   guard (refs.all names.contains)
   return item.2
 
+/-- The only definitions the automatic strict pass can request by name. -/
+def rangeDefinition (n : String) : Bool :=
+  ["Vec2", "Vec3", "Vec4"].any fun v => n == v ++ ".length" || n == v ++ ".scale"
+
 /-- The final strict pass may use already checked range and result laws,
     not arbitrary unfolding. Restrict instantiation to applications in the
     obligation. Never assume a safety VC currently being checked. -/
@@ -1076,8 +1080,7 @@ def proveRange (thy : HolTheory) (proved : List (String × Thm)) (goal : HolTerm
   if rules.isEmpty && !names.contains "String.isBoundary" && !guardedFloat then throw "no range summary"
   -- The guard and reciprocal name the vector primitive. Its checked HOL
   -- definition exposes the same sum of squares as the length check.
-  let vec := names.filter fun n =>
-    ["Vec2", "Vec3", "Vec4"].any fun v => n == v ++ ".length" || n == v ++ ".scale"
+  let vec := names.filter rangeDefinition
   grind thy vec rules [] goal
 
 def conclusionRefs (goal : HolTerm) := termConstRefsChecked [] 128 (conclusion 24 goal).2

@@ -109,7 +109,7 @@ theorem forExports_preserves_verdict (st : TrapStatus) (ns : List String) (n : S
 
 /-! ### Ordered upstream dependencies -/
 
-private theorem selected_facts (use : TheoremUse) (env : List VerifiedInterface) :
+private theorem selected_facts (use : ProofUse) (env : List VerifiedInterface) :
     (env.map use.select).flatMap VerifiedInterface.theorems =
       (env.flatMap VerifiedInterface.theorems).filter use.keep := by
   rw [List.flatMap_map, List.filter_flatMap]
@@ -117,7 +117,7 @@ private theorem selected_facts (use : TheoremUse) (env : List VerifiedInterface)
 
 /-- For every potential named reference the proof lexer reports, first-match
     lookup is unchanged, including shadowing by locals and unsuccessful lookup. -/
-theorem select_preserves_lookup (use : TheoremUse) (env : List VerifiedInterface)
+theorem select_preserves_lookup (use : ProofUse) (env : List VerifiedInterface)
     (prior : List (String × Thm)) (n : String) (h : use.explicit.all (·.contains n)) :
     (prior ++ (env.map use.select).flatMap VerifiedInterface.theorems).find? (·.1 == n) =
     (prior ++ env.flatMap VerifiedInterface.theorems).find? (·.1 == n) := by
@@ -126,12 +126,12 @@ theorem select_preserves_lookup (use : TheoremUse) (env : List VerifiedInterface
       (fun a => a.1 == n) := by
     funext a
     simp at h
-    by_cases ha : a.1 = n <;> simp [TheoremUse.keep, ha, h]
+    by_cases ha : a.1 = n <;> simp [ProofUse.keep, ha, h]
   rw [eq]
 
 /-- For *any* generated obligation, not just previously successful searches,
     the automatic prover receives exactly the same ordered list of rules. -/
-theorem select_preserves_proveRange (use : TheoremUse) (h : use.automatic)
+theorem select_preserves_proveRange (use : ProofUse) (h : use.automatic)
     (env : List VerifiedInterface) (prior : List (String × Thm)) (thy : HolTheory) (goal : HolTerm) :
     HolSteps.proveRange thy (prior ++ (env.map use.select).flatMap VerifiedInterface.theorems) goal =
     HolSteps.proveRange thy (prior ++ env.flatMap VerifiedInterface.theorems) goal := by
@@ -140,8 +140,59 @@ theorem select_preserves_proveRange (use : TheoremUse) (h : use.automatic)
     funext x
     cases hr : HolSteps.rangeTrigger? x.2 with
     | none => simp [HolSteps.rangeRule?, hr, bind]
-    | some => simp [TheoremUse.keep, h, hr]
+    | some => simp [ProofUse.keep, h, hr]
   simp only [HolSteps.proveRange, selected_facts, List.filterMap_append, List.filterMap_filter, eq]
+
+/-- Selecting equations keeps both the first hit and the first miss. In
+    particular, a local name wins even if an import has the same spelling. -/
+private theorem keep_lookup (use : ProofUse) (prior defs : List HolFnDef)
+    (n : String) (h : use.readsDef n) :
+    (prior ++ defs.filter (fun d => use.readsDef d.name)).find? (·.name == n) =
+    (prior ++ defs).find? (·.name == n) := by
+  rw [List.find?_append, List.find?_append, List.find?_filter]
+  have eq : (fun d : HolFnDef => decide (use.readsDef d.name = true ∧ (d.name == n) = true)) =
+      (fun d => d.name == n) := by
+    funext d
+    by_cases hd : d.name = n <;> simp [hd, h]
+  rw [eq]
+
+/-- Preserve the *different* theories used by the parser and by the
+    kernel. No opaque signature becomes an equation. -/
+theorem select_preserves_findDef (use : ProofUse) (env : List VerifiedInterface)
+    (thy : HolTheory) (n : String) (h : use.readsDef n) :
+    let full := env.flatMap VerifiedInterface.exposedDefs
+    let selected := (env.map use.select).flatMap VerifiedInterface.exposedDefs
+    ({thy with defs := thy.defs ++ selected} : HolTheory).findDef n =
+      ({thy with defs := thy.defs ++ full} : HolTheory).findDef n ∧
+    ({thy with defs := thy.defs ++ selected ++ (env.map use.select).flatMap VerifiedInterface.opaqueSigStubs} : HolTheory).findDef n =
+      ({thy with defs := thy.defs ++ full ++ env.flatMap VerifiedInterface.opaqueSigStubs} : HolTheory).findDef n := by
+  have eq : (env.map use.select).flatMap VerifiedInterface.exposedDefs =
+      (env.flatMap VerifiedInterface.exposedDefs).filter (fun d => use.readsDef d.name) := by
+    rw [List.flatMap_map, List.filter_flatMap]; rfl
+  have op : (env.map use.select).flatMap VerifiedInterface.opaqueSigStubs =
+      (env.flatMap VerifiedInterface.opaqueSigStubs).filter (fun d => use.readsDef d.name) := by
+    rw [List.flatMap_map, List.filter_flatMap]; rfl
+  simp only [HolTheory.findDef, eq, op, List.append_assoc, ← List.filter_append]
+  exact ⟨keep_lookup use _ _ _ h, keep_lookup use _ _ _ h⟩
+
+/-- A name used by a tactic or a candidate base of a projected identifier.
+    Unknown lexing results must preserve all lookups. -/
+theorem readsDef_of_reference (use : ProofUse) (id n : String)
+    (ref : use.explicit.all (·.contains id)) (hit : id = n ∨ id.startsWith (n ++ ".")) :
+    use.readsDef n := by
+  unfold ProofUse.readsDef
+  rw [Bool.or_eq_true]; left
+  cases hu : use.explicit with
+  | none => rfl
+  | some names =>
+    simp [hu] at ref
+    exact List.any_eq_true.mpr ⟨id, ref, by simpa using hit⟩
+
+/-- Whatever the strict goal, selection keeps every definition that the
+    automatic range pass may unfold, even without a proof file. -/
+theorem readsDef_of_range (use : ProofUse) (auto : use.automatic) (goal : HolTerm) (n : String)
+    (h : n ∈ (termConstRefsChecked [] 128 goal).filter HolSteps.rangeDefinition) : use.readsDef n := by
+  simp [ProofUse.readsDef, auto, (List.mem_filter.mp h).2]
 
 /-- Sufficient condition for reusing a successful node in an aligned prefix.
     Equality is structural, not equality of theorem names, hashes or printed
@@ -150,9 +201,9 @@ theorem verifyWithPolicy_same_inputs (p : ModulePolicy) (tm : TModule)
     (before after : List VerifiedInterface) (changes : List (VerifiedInterface × VerifiedInterface))
     (len : before.length = after.length)
     (cover : ∀ x ∈ before.zip after, x.1 = x.2 ∨ x ∈ changes)
-    (same : ∀ x ∈ changes, (p.theoremUse tm).select x.1 = (p.theoremUse tm).select x.2) :
+    (same : ∀ x ∈ changes, (p.proofUse tm).select x.1 = (p.proofUse tm).select x.2) :
     verifyWithPolicy p before tm = verifyWithPolicy p after tm := by
-  let use := p.theoremUse tm
+  let use := p.proofUse tm
   have eq : before.map use.select = after.map use.select := by
     induction before generalizing after with
     | nil => cases after <;> first | rfl | contradiction

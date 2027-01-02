@@ -55,12 +55,12 @@ structure CheckSession where
 def CheckSession.empty : CheckSession := ⟨[], none, []⟩
 
 /-- The old and new prefixes have the same length; only retain pairs of
-    changed interfaces. A fresh check also selects by `theoremUse`. Compare
+    changed interfaces. A fresh check also selects by `proofUse`. Compare
     *both* projections to catch additions as well as deletions and changes. -/
 private def sameInputs (policy : ModulePolicy) (tm : TModule)
     (changed : List (VerifiedInterface × VerifiedInterface)) : Bool :=
   if changed.isEmpty then true else
-  let use := policy.theoremUse tm
+  let use := policy.proofUse tm
   changed.all fun (before, after) => use.select before == use.select after
 
 /-- On any source/path/order edit, rerun all frontend checks, including ownership and

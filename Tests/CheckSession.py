@@ -201,11 +201,73 @@ advance n = Calc.limit n + 1
         check('Calc.answer', verified=['Calc', 'Main'], reused=['Middle'])
         pf.write_text(PROOF)
         check()
-        # Executable definitions, unlike unmentioned theorems, stay in the key.
+        # The client *mentions* Calc.value, not the other member of Calc.
         calc.write_text(CALC.replace('scale x = x', 'scale x = 1 - 1 + x'))
-        check(verified=['Calc', 'Middle', 'Main'])
-        client.unlink()
+        check(verified=['Calc'], reused=['Middle', 'Main'])
+        calc.write_text(CALC)
+        check(verified=['Calc'], reused=['Middle', 'Main'])
+        # No direct import and no theorem name. An executable call through
+        # Middle doesn't read a body; unfolding the very same call does.
         pf.unlink()
+        chain = ('proof Main\ntheorem chain : main = 42\nproof\n'
+                 '  unfold main\n  unfold Middle.n\n  unfold Calc.value\n  by refl\nqed\n')
+        client.write_text(chain)
+        check()
+        changed = CALC.replace('42', '41')
+        calc.write_text(changed)
+        check('theorem `chain`', verified=['Calc', 'Main'], reused=['Middle'])
+        calc.write_text(CALC)
+        check()
+        # Previously transparent; type and value unchanged, but the body
+        # now mentions a private helper. A parser stub cannot be unfolded.
+        opaque = CALC.replace('value = 42', 'value = secret') + 'secret : Int\nsecret = 42\n'
+        calc.write_text(opaque)
+        check('theorem `chain`', verified=['Calc', 'Main'], reused=['Middle'])
+        client.write_text('proof Main\ntheorem visible : Calc.value = Calc.value by refl\n')
+        check()
+        calc.write_text(CALC)
+        check(verified=['Calc', 'Main'], reused=['Middle'])
+        # Comments and quoted strings don't create dependencies. Main and
+        # Middle still run the changed code; the frontend always lowers anew.
+        client.write_text('proof Main\n{- Calc.value -}\ntheorem text : "Calc.value" = "Calc.value" by refl\n')
+        check()
+        calc.write_text(changed)
+        check(verified=['Calc'], reused=['Middle', 'Main'])
+        client.write_text('proof Main\ntheorem v : main = 41 by grind [main, Middle.n, Calc.value]\n')
+        check()
+        calc.write_text(CALC)
+        check('theorem `v`', verified=['Calc', 'Main'], reused=['Middle'])
+        # Only the full dotted projection occurs in the proof. All candidate
+        # bases are lookups, for opaque and transparent definitions alike.
+        point = '''core module Calc exposing (value, point, Cell(..), Item(..))
+record Cell = { n : Int }
+record Item = { cell : Cell }
+point : Item
+point = Item { cell = Cell { n = 1 } }
+value : Int
+value = 42
+'''
+        calc.write_text(point)
+        main.write_text('core module Main exposing (main)\nimport Calc\n'
+                        'main : Int\nmain = Calc.value\n')
+        client.write_text('proof Main\ntheorem read : Calc.point.cell.n = Calc.point.cell.n by refl\n')
+        check()
+        calc.write_text(point.replace('n = 1', 'n = 2'))
+        check(verified=['Calc', 'Main'])
+        calc.write_text(point.replace('point = Item', 'point = secret\nsecret : Item\nsecret = Item'))
+        check(verified=['Calc', 'Main'])
+        calc.write_text(point.replace('point : Item', 'point : Int -> Item').replace('point =', 'point _ ='))
+        check('Calc.point.cell.n', verified=['Calc', 'Main'])
+        # A retained equation is structurally compared, including binders.
+        main.write_text(MAIN)
+        calc.write_text(CALC)
+        client.write_text('proof Main\ntheorem scaled : Calc.scale 42 = 42 by simp [Calc.scale]\n')
+        check()
+        calc.write_text(CALC.replace('scale x = x', 'scale y = y'))
+        check(verified=['Calc', 'Main'])
+        calc.write_text(CALC.replace('scale x = x', 'scale _ = 0'))
+        check('theorem `scaled`', verified=['Calc', 'Main'])
+        client.unlink()
         calc.write_text(CALC)
         main.write_text(MAIN)
         check()

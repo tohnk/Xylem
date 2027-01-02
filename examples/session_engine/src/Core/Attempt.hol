@@ -1,0 +1,78 @@
+proof Core.Attempt
+
+theorem first_ticket :
+  forall (k : Key). queued k = Job (Ticket k 1) Queued
+  by grind [queued]
+
+theorem wrong_ticket :
+  forall (t : Ticket) (u : Ticket) (a : Action) (p : Stage).
+    ~(t = u) -> step t a (Job u p) = Deny
+  by grind [step]
+
+theorem invalid_ticket :
+  forall (k : Key) (n : Int) (a : Action) (p : Stage).
+    n <= 0 -> step (Ticket k n) a (Job (Ticket k n) p) = Deny
+  by grind [step]
+
+theorem claim_once :
+  forall (k : Key) (n : Int) (p : Stage).
+    0 < n -> step (Ticket k n) Claim (Job (Ticket k n) p) =
+      (case | p = Queued -> Advance (Job (Ticket k n) Uncertain) | otherwise -> Deny)
+  by grind [step]
+
+theorem tick_once :
+  forall (k : Key) (n : Int) (p : Stage).
+    0 < n -> step (Ticket k n) Tick (Job (Ticket k n) p) =
+      (case | p = Uncertain -> Advance (Job (Ticket k n) Recorded) | otherwise -> Deny)
+  by grind [step]
+
+theorem publish_receipt :
+  forall (k : Key) (n : Int). 0 < n ->
+    step (Ticket k n) Publish (Job (Ticket k n) Recorded) = Advance (Job (Ticket k n) Completed)
+  by grind [step]
+
+theorem duplicate_publication :
+  forall (k : Key) (n : Int). 0 < n ->
+    step (Ticket k n) Publish (Job (Ticket k n) Completed) = AlreadyPublished
+  by grind [step]
+
+theorem refuse_publication :
+  forall (t : Ticket) (p : Stage). ~(p = Recorded) /\ ~(p = Completed) -> step t Publish (Job t p) = Deny
+  by grind [step]
+
+theorem fresh_attempt :
+  forall (k : Key) (n : Int). 0 < n /\ n < 9223372036854775807 ->
+    step (Ticket k n) Retry (Job (Ticket k n) Uncertain) = Advance (Job (Ticket k (n + 1)) Queued)
+  by grind [step]
+
+theorem no_wrap :
+  forall (k : Key). step (Ticket k 9223372036854775807) Retry (Job (Ticket k 9223372036854775807) Uncertain) = Deny
+  by grind [step]
+
+theorem no_retry :
+  forall (t : Ticket) (p : Stage). ~(p = Uncertain) -> step t Retry (Job t p) = Deny
+  by grind [step]
+
+theorem fence_old_worker :
+  forall (k : Key) (n : Int) (m : Int) (a : Action) (p : Stage).
+    n < m -> step (Ticket k n) a (Job (Ticket k m) p) = Deny
+  by grind [step]
+
+theorem stop_queued :
+  forall (k : Key) (n : Int). 0 < n ->
+    step (Ticket k n) StopWork (Job (Ticket k n) Queued) = Advance (Job (Ticket k n) Stopped)
+  by grind [step]
+
+theorem stop_claimed :
+  forall (k : Key) (n : Int). 0 < n ->
+    step (Ticket k n) StopWork (Job (Ticket k n) Uncertain) = Advance (Job (Ticket k n) Stopped)
+  by grind [step]
+
+theorem keep_receipt :
+  forall (k : Key) (n : Int). 0 < n ->
+    step (Ticket k n) StopWork (Job (Ticket k n) Recorded) = Advance (Job (Ticket k n) StoppedAfterTick)
+  by grind [step]
+
+theorem final_state :
+  forall (t : Ticket) (p : Stage). ~(p = Queued) /\ ~(p = Uncertain) /\ ~(p = Recorded) -> step t StopWork (Job t p) = Deny
+  by grind [step]

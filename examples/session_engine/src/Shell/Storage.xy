@@ -1,0 +1,39 @@
+shell module Shell.Storage exposing (StoreError(..), sql, write, execute, writer)
+
+import Sqlite.Db exposing (Db, Stmt, StepResult(..))
+
+data StoreError = Database Db.SqlError | Missing | Corrupt | Limit | Rejected | Unscheduled | Denied deriving (Debug)
+
+sql : Result Db.SqlError (linear a) -> Result StoreError (linear a)
+sql result =
+  case result
+    | Err e -> Err (Database e)
+    | Ok value -> Ok value
+
+-- Require exactly one changed row, including with an IGNORE trigger.
+write : &Db -> &Stmt -> Result StoreError Unit
+write db q =
+  let step = try sql (Db.step q)
+  in case
+    | step == StepDone && Db.changes db == 1 -> Ok ()
+    | otherwise -> Err Corrupt
+
+execute : &Db -> &String -> &Array Db.SqlValue -> Result StoreError Unit
+execute db query values =
+  let q = try sql (Db.prepare db query)
+      defer Db.finalize q
+      try sql (Db.bindAll &q values)
+  in write db &q
+
+-- Caller closes the connection on every path. An error before commit
+-- rolls back via close; no transaction spans two worker steps.
+writer : &String -> Result StoreError Db
+writer path =
+  case
+    | path == &":memory:" || String.startsWith path &"file:" -> Err Rejected
+    | otherwise ->
+      let db = try sql (Db.open path)
+          errdefer Db.close db
+          try sql (Db.exec &db &"PRAGMA synchronous=FULL;")
+          try sql (Db.begin &db)
+      in Ok db

@@ -1,0 +1,118 @@
+shell module Shell.Queue exposing (schema, enqueue, lookup, protect, advance)
+
+import Core.Attempt exposing (Key(..), Ticket(..), Job(..), Stage(..), Action(..), Decision(..))
+import Core.Session exposing (Model, Msg, Event(..), Phase(..))
+import Core.Dispatch
+import Shell.Storage exposing (StoreError(..), sql, execute)
+import Sqlite.Db exposing (Db, SqlValue(..), StepResult(..))
+
+-- Every operation here is inside the caller's transaction. One mutable
+-- ticket per command. The simulated clock's only effect is the insertion
+-- of one immutable, uniquely keyed receipt, NOT a real-world operation.
+schema : Unit -> String
+schema () =
+  String.concat
+    &[ "CREATE TABLE IF NOT EXISTS task_v1 (session INTEGER NOT NULL, generation INTEGER NOT NULL CHECK(generation>0),"
+     , " frame INTEGER NOT NULL CHECK(frame>0), pos INTEGER NOT NULL, attempt INTEGER NOT NULL CHECK(attempt>0),"
+     , " stage INTEGER NOT NULL CHECK(stage BETWEEN 0 AND 5), PRIMARY KEY(session,generation,frame), UNIQUE(session,pos),"
+     , " FOREIGN KEY(session,pos) REFERENCES event_v1(session,pos)) WITHOUT ROWID;"
+     , "CREATE TABLE IF NOT EXISTS clock_v1 (session INTEGER NOT NULL, generation INTEGER NOT NULL, frame INTEGER NOT NULL,"
+     , " attempt INTEGER NOT NULL, result TEXT NOT NULL, PRIMARY KEY(session,generation,frame),"
+     , " FOREIGN KEY(session,generation,frame) REFERENCES task_v1(session,generation,frame)) WITHOUT ROWID;"
+     ]
+
+code : &Stage -> Int
+code stage =
+  case stage
+    | Queued -> 0
+    | Uncertain -> 1
+    | Recorded -> 2
+    | Completed -> 3
+    | Stopped -> 4
+    | StoppedAfterTick -> 5
+
+decode : SqlValue -> Result StoreError Stage
+decode v =
+  case v
+    | SqlInt 0 -> Ok Queued
+    | SqlInt 1 -> Ok Uncertain
+    | SqlInt 2 -> Ok Recorded
+    | SqlInt 3 -> Ok Completed
+    | SqlInt 4 -> Ok Stopped
+    | SqlInt 5 -> Ok StoppedAfterTick
+    | _ -> Err Corrupt
+
+enqueue : &Db -> &Key -> Int -> Result StoreError Unit
+enqueue db key pos =
+  let job = Attempt.queued (copy key)
+  in execute db &"INSERT INTO task_v1(session,generation,frame,pos,attempt,stage) VALUES(?,?,?,?,?,?);"
+       &[SqlInt key.session, SqlInt key.generation, SqlInt key.frame, SqlInt pos, SqlInt job.ticket.attempt, SqlInt (code &job.stage)]
+
+-- Only one possible response in this fixture. Require its exact contents
+-- and producing attempt before exposing a recorded or published state.
+receiptMatches : &Stage -> Int -> SqlValue -> SqlValue -> Bool
+receiptMatches stage attempt owner text =
+  case
+    | stage == &Recorded || stage == &Completed || stage == &StoppedAfterTick -> owner == SqlInt attempt && text == SqlText Dispatch.answer
+    | otherwise -> owner == SqlNull && text == SqlNull
+
+lookup : &Db -> &Model -> &Key -> Result StoreError (Maybe Job)
+lookup db m k =
+  let query = String.concat
+        &[ "SELECT t.pos,t.attempt,t.stage,c.attempt,CASE WHEN length(CAST(c.result AS BLOB))<=16 THEN c.result END"
+         , " FROM task_v1 t LEFT JOIN clock_v1 c USING(session,generation,frame) WHERE t.session=? AND t.generation=? AND t.frame=?;"
+         ]
+      q = try sql (Db.prepare db &query)
+      defer Db.finalize q
+      try sql (Db.bindAll &q &[SqlInt k.session, SqlInt k.generation, SqlInt k.frame])
+      found = try sql (Db.step &q)
+  in case found
+    | StepDone -> Ok Nothing
+    | StepRow ->
+      let pos = try sql (Db.columnValue &q 0)
+          n = try sql (Db.columnValue &q 1)
+          stage = try decode (try sql (Db.columnValue &q 2))
+          owner = try sql (Db.columnValue &q 3)
+          text = try sql (Db.columnValue &q 4)
+      in case (pos, n)
+        | (SqlInt i, SqlInt attempt)
+          | attempt <= 0 || not (Dispatch.consistent m k i &stage) || not (receiptMatches &stage attempt owner text) -> Err Corrupt
+          | otherwise -> Ok (Just (Job { ticket = Ticket { key = copy k, attempt }, stage }))
+        | _ -> Err Corrupt
+
+persist : &Db -> &Job -> &Job -> Result StoreError Unit
+persist db old next =
+  let k = &old.ticket.key
+      values = [SqlInt k.session, SqlInt k.generation, SqlInt k.frame, SqlInt old.ticket.attempt]
+      try execute db &"UPDATE task_v1 SET attempt=?5,stage=?6 WHERE session=?1 AND generation=?2 AND frame=?3 AND attempt=?4 AND stage=?7;"
+        &(Array.append (copy &values) [SqlInt next.ticket.attempt, SqlInt (code &next.stage), SqlInt (code &old.stage)])
+  in case &next.stage
+    | Recorded -> execute db &"INSERT INTO clock_v1(session,generation,frame,attempt,result) VALUES(?,?,?,?,?);" &(Array.push values (SqlText Dispatch.answer))
+    | _ -> Ok ()
+
+advance : &Db -> &Job -> &Ticket -> Action -> Result StoreError Decision
+advance db job ticket action =
+  case Attempt.step ticket action job
+    | Deny -> Err Denied
+    | AlreadyPublished -> Ok AlreadyPublished
+    | Advance next ->
+      let try persist db job &next
+      in Ok (Advance next)
+
+-- When waiting, the first newly accepted event must be a result or a
+-- cancellation. Only the ticketed publication path can supply the former
+-- for a scheduled command. An ordinary journal still accepts either.
+protect : &Db -> &Model -> &Array Msg -> Result StoreError Unit
+protect db m batch =
+  case
+    | m.phase != Waiting -> Ok ()
+    | otherwise ->
+      let k = Key { session = m.session, generation = m.generation, frame = m.received }
+          pending = try lookup db m &k
+      in case pending
+        | Nothing -> Ok ()
+        | Just job
+          | Array.length batch == 0 || (Array.get batch 0).event != &Cancel -> Err Denied
+          | otherwise ->
+            let _ = try advance db &job &job.ticket StopWork
+            in Ok ()

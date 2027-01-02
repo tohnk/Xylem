@@ -1,0 +1,96 @@
+core module Core.Attempt exposing
+  ( Key(..)
+  , Ticket(..)
+  , Stage(..)
+  , Job(..)
+  , Action(..)
+  , Decision(..)
+  , queued
+  , step
+  , test_attempt
+  , test_recovery
+  , test_stop
+  )
+
+-- A tool has one durable identity. A ticket authorizes at most one
+-- attempt, not whichever attempt happens to be current when it arrives.
+record Key = { session : Int, generation : Int, frame : Int } deriving (Eq, Debug)
+record Ticket = { key : Key, attempt : Int } deriving (Eq, Debug)
+
+data Stage = Queued | Uncertain | Recorded | Completed | Stopped | StoppedAfterTick deriving (Eq, Debug)
+record Job = { ticket : Ticket, stage : Stage } deriving (Eq, Debug)
+
+data Action = Claim | Tick | Publish | Retry | StopWork deriving (Eq, Debug)
+data Decision = Deny | AlreadyPublished | Advance Job deriving (Eq, Debug)
+
+queued : Key -> Job
+queued key = Job { ticket = Ticket { key, attempt = 1 }, stage = Queued }
+
+-- Run under the same lock as the indicated write. The only simulated
+-- effect is inserting a clock receipt. A stale ticket cannot do that,
+-- even if a worker wakes up after its attempt was explicitly replaced.
+step : &Ticket -> Action -> &Job -> Decision
+step ticket action job =
+  case
+    | job.ticket.attempt <= 0 -> Deny
+    | ticket == &job.ticket ->
+      case action
+        | Claim
+          | job.stage == Queued -> Advance (Job { ticket = copy ticket, stage = Uncertain })
+          | otherwise -> Deny
+        | Tick
+          | job.stage == Uncertain -> Advance (Job { ticket = copy ticket, stage = Recorded })
+          | otherwise -> Deny
+        | Publish
+          | job.stage == Completed -> AlreadyPublished
+          | job.stage == Recorded -> Advance (Job { ticket = copy ticket, stage = Completed })
+          | otherwise -> Deny
+        | Retry
+          | job.stage != Uncertain || job.ticket.attempt == Int.maxValue -> Deny
+          | otherwise ->
+            let fresh = Ticket { key = copy &job.ticket.key, attempt = job.ticket.attempt + 1 }
+            in Advance (Job { ticket = fresh, stage = Queued })
+        | StopWork
+          | job.stage == Recorded -> Advance (Job { ticket = copy ticket, stage = StoppedAfterTick })
+          | job.stage == Queued || job.stage == Uncertain -> Advance (Job { ticket = copy ticket, stage = Stopped })
+          | otherwise -> Deny
+    | otherwise -> Deny
+
+example : Int -> Ticket
+example attempt = Ticket { key = Key { session = -1, generation = 9, frame = 2 }, attempt }
+
+atStage : Int -> Stage -> Job
+atStage n stage = Job { ticket = example n, stage }
+
+test_attempt : Unit -> Bool
+test_attempt () =
+  let t = example 1
+      start = queued (copy &t.key)
+      claimed = atStage 1 Uncertain
+      result = atStage 1 Recorded
+      done = atStage 1 Completed
+  in start == atStage 1 Queued && step &t Claim &start == Advance (copy &claimed) && step &t Claim &claimed == Deny
+     && step &t Tick &start == Deny && step &t Publish &claimed == Deny && step &t Tick &claimed == Advance (copy &result)
+     && step &t Tick &result == Deny && step &t Publish &result == Advance (copy &done)
+     && step &t Publish &done == AlreadyPublished && step &t Tick &done == Deny && step &t StopWork &done == Deny
+
+test_recovery : Unit -> Bool
+test_recovery () =
+  let t = example 1
+      old = atStage 1 Uncertain
+      next = atStage 2 Queued
+      high = Int.maxValue
+      other = Ticket { key = Key { session = -2, generation = 9, frame = 2 }, attempt = 1 }
+  in step &t Retry &old == Advance (copy &next) && step &t Claim &next == Deny && step &t Tick &(atStage 2 Uncertain) == Deny
+     && step &other Tick &old == Deny && step &t Retry &(atStage 1 Recorded) == Deny && step &t Retry &(atStage 1 Queued) == Deny
+     && step &(example 0) Claim &(atStage 0 Queued) == Deny && step &(example high) Retry &(atStage high Uncertain) == Deny
+     && step &(example (high - 1)) Retry &(atStage (high - 1) Uncertain) == Advance (atStage high Queued)
+
+test_stop : Unit -> Bool
+test_stop () =
+  let t = example 1
+      early = atStage 1 Stopped
+      late = atStage 1 StoppedAfterTick
+  in step &t StopWork &(atStage 1 Queued) == Advance (copy &early) && step &t StopWork &(atStage 1 Uncertain) == Advance (copy &early)
+     && step &t StopWork &(atStage 1 Recorded) == Advance (copy &late) && step &t Publish &late == Deny
+     && step &t Tick &early == Deny && step &t Retry &early == Deny && step &t Claim &late == Deny

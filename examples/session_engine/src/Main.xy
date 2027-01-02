@@ -2,6 +2,8 @@ shell module Main exposing (main)
 
 import Std.Process
 import Std.Array
+import Core.Attempt exposing (Key(..), Ticket(..), Job, Stage(..))
+import Shell.Storage
 import Shell.Store
 import Shell.Preview
 import Net.Sse
@@ -10,7 +12,7 @@ import Format.Provider
 import Format.Journal
 import Format.View
 
--- Only the synthetic live path interprets commands. The fixture replies
+-- The in-memory demo is separate from the durable synthetic worker. The fixture replies
 -- to a single known tool with a constant; it never runs external code.
 receive : Int -> Int -> Maybe Model -> &Sse.SseEvent -> Maybe Model
 receive session generation acc frame =
@@ -87,21 +89,23 @@ loadBatch path =
         | Ok text -> Ok (Journal.parseBatch &text)
         | Err i -> Err (InvalidUtf8 i)
 
-storeFailure : Console -> Store.StoreError -> (Console, Int)
+storeFailure : Console -> Storage.StoreError -> (Console, Int)
 storeFailure c err =
   let reason = case err
-        | Store.Database _ -> "database error"
-        | Store.Missing -> "unknown session"
-        | Store.Corrupt -> "corrupt session"
-        | Store.Limit -> "session limit exceeded"
-        | Store.Rejected -> "batch conflict"
+        | Storage.Database _ -> "database error"
+        | Storage.Missing -> "unknown session"
+        | Storage.Corrupt -> "corrupt session"
+        | Storage.Limit -> "session limit exceeded"
+        | Storage.Rejected -> "batch conflict"
+        | Storage.Unscheduled -> "no scheduled clock"
+        | Storage.Denied -> "attempt conflict; check status"
   in (Console.eprint c &reason, 1)
 
-save : Console -> &String -> Int -> &String -> (Console, Int)
-save c db pos file =
+save : Console -> Store.Mode -> &String -> Int -> &String -> (Console, Int)
+save c mode db pos file =
   case loadBatch file
     | Ok (Just (s, batch)) ->
-      case Store.append db s pos &batch
+      case Store.append db mode s pos &batch
         | Err err -> storeFailure c err
         | Ok receipt ->
           let (tag, n) = case receipt
@@ -121,7 +125,45 @@ readFrom c db s pos =
         | Just events -> (Console.print c &(Journal.encodeBatch s &events), 0)
 
 usage : Console -> (Console, Int)
-usage c = (Console.eprint c &"usage: session_engine [replay FILE | view FILE | append DB BASE FILE | read DB SESSION AFTER | serve DB SESSION [CONNECTIONS]]", 2)
+usage c =
+  let text = String.concat
+        &[ "usage: session_engine [replay FILE | view FILE | (append|schedule) DB BASE FILE | read DB SESSION AFTER"
+         , " | serve DB SESSION [CONNECTIONS] | status DB SESSION GEN FRAME | (work|recover|retry) DB SESSION GEN FRAME ATTEMPT]"
+         ]
+  in (Console.eprint c &text, 2)
+
+report : Console -> Result Storage.StoreError Job -> (Console, Int)
+report c outcome =
+  case outcome
+    | Err err -> storeFailure c err
+    | Ok job ->
+      let k = &job.ticket.key
+          line = String.concat &[Stage.debug &job.stage, " session=", String.fromInt k.session, " generation=", String.fromInt k.generation,
+                               " frame=", String.fromInt k.frame, " attempt=", String.fromInt job.ticket.attempt]
+      in (Console.print c &line, 0)
+
+worker : Console -> &Array String -> (Console, Int)
+worker c args =
+  let op = Array.get args 1
+      db = Array.get args 2
+      num = \i -> String.parseInt (Array.get args i)
+  in case (num 3, num 4, num 5)
+    | (Just session, Just generation, Just frame) ->
+      let key = Key { session, generation, frame }
+      in case
+        | Array.length args == 6 && op == &"status" -> report c (Store.status db &key)
+        | Array.length args != 7 -> usage c
+        | otherwise ->
+          case num 6
+            | Nothing -> usage c
+            | Just attempt ->
+              let ticket = Ticket { key, attempt }
+              in case
+                | op == &"work" -> report c (Store.work db &ticket)
+                | op == &"recover" -> report c (Store.recover db &ticket)
+                | op == &"retry" -> report c (Store.retry db &ticket)
+                | otherwise -> usage c
+    | _ -> usage c
 
 main : Console -> (Console, Int)
 main c =
@@ -134,10 +176,14 @@ main c =
           | Nothing -> (Console.eprint c &"simulation failed", 1)
       | Array.length &argv == 3 && Array.get &argv 1 == &"replay" -> readJournal c (Array.get &argv 2) summary
       | Array.length &argv == 3 && Array.get &argv 1 == &"view" -> readJournal c (Array.get &argv 2) View.page
-      | Array.length &argv == 5 && Array.get &argv 1 == &"append" ->
+      | Array.length &argv == 5 && (Array.get &argv 1 == &"append" || Array.get &argv 1 == &"schedule") ->
         case String.parseInt (Array.get &argv 3)
           | Just n
-            | n >= 0 -> save c (Array.get &argv 2) n (Array.get &argv 4)
+            | n >= 0 ->
+              let mode = case
+                    | Array.get &argv 1 == &"schedule" -> Store.Schedule
+                    | otherwise -> Store.JournalOnly
+              in save c mode (Array.get &argv 2) n (Array.get &argv 4)
             | otherwise -> usage c
           | Nothing -> usage c
       | (Array.length &argv == 4 || Array.length &argv == 5) && Array.get &argv 1 == &"serve" ->
@@ -151,4 +197,5 @@ main c =
         case (String.parseInt (Array.get &argv 3), String.parseInt (Array.get &argv 4))
           | (Just s, Just n) -> readFrom c (Array.get &argv 2) s n
           | _ -> usage c
+      | Array.length &argv == 6 || Array.length &argv == 7 -> worker c &argv
       | otherwise -> usage c

@@ -11690,6 +11690,11 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("sessions", fun tc => do
       let xy := Xylem.Tests.SessionEngine.xy
       runDifferentialModules tc "sessions" [(xy, <- IO.FS.readFile xy), ("Main.xy", Xylem.Tests.SessionEngine.scenarios)] (.ok (.bool true))
+      let attempt := Xylem.Tests.SessionEngine.attempt
+      let dispatch := Xylem.Tests.SessionEngine.dispatch
+      runDifferentialModules tc "session_attempts"
+        [(xy, <- IO.FS.readFile xy), (attempt, <- IO.FS.readFile attempt), (dispatch, <- IO.FS.readFile dispatch),
+         ("Main.xy", Xylem.Tests.SessionEngine.workers)] (.ok (.bool true))
       Xylem.Tests.SessionEngine.run)
   , ("gameproofs", fun tc => do
       let rules := Xylem.Tests.GameProofs.rules

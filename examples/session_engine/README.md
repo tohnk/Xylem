@@ -69,8 +69,8 @@ all recorded text and tool results.** Treat it as privately as the journal.
   `delta`, `tool` or `finish` with JSON `[frame, text]` data. The worker
   supplies the route, not the wire. It cannot send a `Returned` via SSE.
 - [`Main`](src/Main.xy) folds events from a 1 KiB response through `update`,
-  using two input chunks and an explicit EOF flush. It only simulates work.
-  In a real application the shell would own sockets, workers and storage.
+  using two input chunks and an explicit EOF flush. The default demo only
+  simulates work. The optional CLI commands below use real SQLite storage.
 
 ## Journal files
 
@@ -133,7 +133,7 @@ out/session read out/demo.sqlite 7 9  # [1,7,[]]
   writer that also displays events should still read from its last seen
   cursor. Retry an uncertain commit with exactly the original base and data.
 
-[`Shell.Store`](src/Shell/Store.xy) takes a `BEGIN IMMEDIATE` writer lock
+The `append` path in [`Shell.Store`](src/Shell/Store.xy) takes a `BEGIN IMMEDIATE` writer lock
 before replaying and validating the prefix. It stores the per-session head
 and rows in one transaction (`synchronous=FULL`), acknowledges only after
 commit, and never dispatches effects. A separate read transaction sees one
@@ -150,6 +150,80 @@ no compaction, authentication, redaction or compatibility with real Freehand
 files. [Integration tests](../../Tests/SessionStore.py) use temporary files,
 interrupt a writer, force insert and commit failures, race independent CLI
 processes, and check isolation after deliberately damaging one session.
+
+## Synthetic clock worker
+
+This is a CLI-only experiment in **recovering a result without repeating an
+operation**. It does not run a program, consult a real clock or call a provider.
+The entire simulated effect is an SQLite receipt containing `12:00`. Use a
+new local database, the same version of the CLI for all writers, and fake data.
+
+```sh
+printf '%s\n' '[1,23,[[1,"submit",0,"Time?"]]]' > out/start.json
+printf '%s\n' '[1,23,[[1,"tool",1,"clock"]]]' > out/clock.json
+out/session append out/clock.sqlite 0 out/start.json
+out/session schedule out/clock.sqlite 1 out/clock.json
+out/session status out/clock.sqlite 23 1 1
+# Queued session=23 generation=1 frame=1 attempt=1
+out/session work out/clock.sqlite 23 1 1 1
+# Completed session=23 generation=1 frame=1 attempt=1
+out/session recover out/clock.sqlite 23 1 1 1   # acknowledges the same completion
+out/session read out/clock.sqlite 23 2
+# [1,23,[[1,"returned",1,"12:00"]]]
+```
+
+The returned event puts the session back in `Streaming`. A later `finish`
+can end that generation. The key is **session, generation, tool frame**;
+the final argument to a write is the **attempt number**. Neither the frame
+nor the attempt is a journal cursor. A ticket identifies work, not a user
+or permission to access this file.
+
+- `schedule DB BASE FILE` accepts **one** clock request when the live update
+  issues the corresponding `RunTool`. It commits the input and first ticket
+  together. Retrying the identical schedule at its original base confirms the
+  existing job, even after completion. It never requeues it. Space must remain
+  for the result and finish, or cancellation and acknowledgement. The
+  store requires three free event slots and 256 free payload bytes before
+  accepting the tool.
+- Plain `append` is still journal-only. You cannot upgrade an old request by
+  replaying it through `schedule`, or append your own result for a scheduled
+  request. JSON export and import do **not** transfer worker state.
+- `work DB SESSION GEN FRAME ATTEMPT` makes three independent commits: claim
+  the queued ticket, record the effect, then publish the matching result and
+  mark completion together. The browser only sees committed journal events.
+
+### If a process stops
+
+First read `status DB SESSION GEN FRAME`. Use that exact key and attempt for
+any subsequent command. Another writer may win between the read and write;
+on a conflict, check status again. Nothing runs on startup or reconnect.
+
+| Status | Next step |
+|---|---|
+| `Queued` | `work` can claim this attempt. |
+| `Uncertain` | Claimed, no committed receipt. **Only for this fixture**, `retry` replaces the attempt with a new queued one; it does not run it. Read the new number before using `work`. |
+| `Recorded` | `recover` publishes the recorded result. No new tick, claim or retry. |
+| `Completed` | Already published. `recover` confirms this without another event. |
+| `Stopped` / `StoppedAfterTick` | Cancelled before / after recording the effect. No further work. A receipt, if present, is retained. |
+
+To cancel while waiting, `append` a matching `cancel` at the current head.
+The ticket stops in the same transaction. The session owner must still supply
+`cancelled`, either in that batch or later. If publication won the race,
+re-read the journal before making a new decision. Cancellation cannot undo
+an effect that already happened.
+
+**Why retry works here:** a worker must hold the same writer lock while it
+checks its current ticket and inserts its unique receipt. Replacing the
+attempt makes all older tickets fail. With a real external service, a missing
+local receipt does **not** show that the effect didn't happen. You'd need a
+service-specific status query, an idempotency guarantee or an explicit human
+decision. Don't generalize this into an exactly-once claim.
+
+The [attempt](src/Core/Attempt.hol) and [dispatch](src/Core/Dispatch.hol)
+laws check the pure decisions. [Process tests](../../Tests/SessionAttempts.py)
+exercise [the store](src/Shell/Store.xy) and [the queue](src/Shell/Queue.xy)
+with competing writers, interrupted transactions and failed commits. The
+proofs don't cover SQLite, platform durability or the CLI.
 
 ## Temporary loopback viewer
 

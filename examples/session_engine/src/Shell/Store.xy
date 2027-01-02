@@ -1,19 +1,17 @@
-shell module Shell.Store exposing (StoreError(..), Receipt(..), read, append)
+shell module Shell.Store exposing (Receipt(..), Mode(..), read, append, status, work, recover, retry)
 
 import Core.Session exposing (Model, Msg, Admission(..))
+import Core.Dispatch exposing (Plan(..))
+import Core.Attempt exposing (Key, Ticket, Job, Action(..))
+import Shell.Storage exposing (StoreError(..), sql, write, writer)
+import Shell.Queue
 import Format.Journal
 import Sqlite.Db exposing (Db, Stmt, SqlValue(..), StepResult(..))
 
 -- Small, append-only synthetic sessions. V1 cursor 0 is before the first
 -- event. A separate high water mark detects even a missing final row.
-data StoreError = Database Db.SqlError | Missing | Corrupt | Limit | Rejected deriving (Debug)
+data Mode = JournalOnly | Schedule
 data Receipt = Saved Int | Retried Int deriving (Debug)
-
-sql : Result Db.SqlError (linear a) -> Result StoreError (linear a)
-sql result =
-  case result
-    | Err e -> Err (Database e)
-    | Ok value -> Ok value
 
 schema : Unit -> String
 schema () =
@@ -21,6 +19,7 @@ schema () =
     &[ "CREATE TABLE IF NOT EXISTS session_v1 (session INTEGER PRIMARY KEY, head INTEGER NOT NULL CHECK(head > 0));"
      , "CREATE TABLE IF NOT EXISTS event_v1 (session INTEGER NOT NULL REFERENCES session_v1(session),"
      , " pos INTEGER NOT NULL CHECK(pos > 0), payload TEXT NOT NULL, PRIMARY KEY(session, pos)) WITHOUT ROWID;"
+     , Queue.schema ()
      ]
 
 head : &Db -> Int -> Result StoreError Int
@@ -99,15 +98,6 @@ read path session =
     | Session.cursor &model == 0 -> Err Missing
     | otherwise -> Ok model
 
--- Both statements must affect exactly one row, even if the database has
--- a trigger that ignores an operation without reporting an SQL error.
-write : &Db -> &Stmt -> Result StoreError Unit
-write db q =
-  let step = try sql (Db.step q)
-  in case
-    | step == StepDone && Db.changes db == 1 -> Ok ()
-    | otherwise -> Err Corrupt
-
 insertRows : &Db -> &Stmt -> Int -> Int -> &Array Msg -> Int -> Result StoreError Unit
 insertRows db q session pos batch used =
   loop
@@ -140,37 +130,112 @@ insert db session pos endPos batch used =
       defer Db.finalize q
   in insertRows db &q session pos batch used
 
-stage : &Db -> Int -> Int -> &Array Msg -> Result StoreError Receipt
-stage db session pos batch =
+requireJob : &Db -> &Model -> &Key -> Result StoreError Job
+requireJob db m key =
+  case try Queue.lookup db m key
+    | Nothing -> Err Unscheduled
+    | Just job -> Ok job
+
+-- A lost schedule acknowledgement can be retried at its original base,
+-- but replaying a journal-only entry never grants permission to run it.
+stage : &Db -> Mode -> Int -> Int -> &Array Msg -> Result StoreError Receipt
+stage db mode session pos batch =
   let try sql (Db.exec db &(schema ()))
       (model, bytes) = try restore db session
-  in case Session.admit &model pos batch
-    | Conflict -> Err Rejected
-    | Duplicate -> Ok (Retried (Session.cursor &model))
-    | Append next ->
-      let endPos = Session.cursor &next
-      in case
-        | endPos > 1024 -> Err Limit
-        | otherwise ->
-          let try insert db session pos endPos batch bytes
-          in Ok (Saved endPos)
+  in case mode
+    | Schedule ->
+      case Dispatch.schedule &model pos batch
+        | Reject -> Err Rejected
+        | Confirm key ->
+          let _ = try requireJob db &model &key
+          in Ok (Retried (Session.cursor &model))
+        | ScheduleClock key next ->
+          let endPos = Session.cursor &next
+          in case
+            -- Reserve space for tool + result + finish (or cancel/ack),
+            -- even with maximum-width identifiers.
+            | endPos > 1022 || bytes > 1048576 - 256 -> Err Limit
+            | otherwise ->
+              let try insert db session pos endPos batch bytes
+                  try Queue.enqueue db &key endPos
+              in Ok (Saved endPos)
+    | JournalOnly ->
+      case Session.admit &model pos batch
+        | Conflict -> Err Rejected
+        | Duplicate -> Ok (Retried (Session.cursor &model))
+        | Append next ->
+          let endPos = Session.cursor &next
+          in case
+            | endPos > 1024 -> Err Limit
+            | otherwise ->
+              let try Queue.protect db &model batch
+                  try insert db session pos endPos batch bytes
+              in Ok (Saved endPos)
 
--- Serialize before reading the prefix. No acknowledgement escapes on
--- commit failure; closing an uncommitted connection also rolls it back.
-append : &String -> Int -> Int -> &Array Msg -> Result StoreError Receipt
-append path session pos batch =
+append : &String -> Mode -> Int -> Int -> &Array Msg -> Result StoreError Receipt
+append path mode session pos batch =
   case
-    | path == &":memory:" || String.startsWith path &"file:" -> Err Rejected
     | Array.length batch > 1024 -> Err Limit
     | otherwise ->
-      let db = try sql (Db.open path)
+      let db = try writer path
           defer Db.close db
-          try sql (Db.exec &db &"PRAGMA synchronous=FULL;")
-          try sql (Db.begin &db)
-      in case stage &db session pos batch
-        | Err err ->
-          let _ = Db.rollback &db
-          in Err err
-        | Ok receipt ->
-          let try sql (Db.commit &db)
-          in Ok receipt
+          receipt = try stage &db mode session pos batch
+          try sql (Db.commit &db)
+      in Ok receipt
+
+status : &String -> &Key -> Result StoreError Job
+status path key =
+  let db = try sql (Db.openReadOnly path)
+      defer Db.close db
+      try sql (Db.exec &db &"BEGIN;")
+      (model, _) = try restore &db key.session
+      job = try requireJob &db &model key
+      try sql (Db.commit &db)
+  in Ok job
+
+-- Publish the known clock response through normal event admission. Never
+-- accept user-supplied results for a scheduled tool. The task transition
+-- and the returned event either both commit or both roll back.
+publish : &Db -> &Model -> Int -> &Key -> Result StoreError Unit
+publish db m bytes key =
+  let batch = [Dispatch.result key]
+      pos = Session.cursor m
+  in case Session.admit m pos &batch
+    | Append next
+      | pos < 1024 -> insert db key.session pos (Session.cursor &next) &batch bytes
+      | otherwise -> Err Limit
+    | _ -> Err Corrupt
+
+commitStep : &String -> &Ticket -> Action -> Result StoreError Job
+commitStep path ticket action =
+  let db = try writer path
+      defer Db.close db
+      (model, bytes) = try restore &db ticket.key.session
+      job = try requireJob &db &model &ticket.key
+      decision = try Queue.advance &db &job ticket action
+  in case decision
+    | Attempt.Deny -> Err Denied
+    | Attempt.AlreadyPublished ->
+      let try sql (Db.commit &db)
+      in Ok job
+    | Attempt.Advance next ->
+      let try case next.stage
+            | Attempt.Completed -> publish &db &model bytes &ticket.key
+            | _ -> Ok ()
+          try sql (Db.commit &db)
+      in Ok next
+
+work : &String -> &Ticket -> Result StoreError Job
+work path ticket =
+  let _ = try commitStep path ticket Claim
+      _ = try commitStep path ticket Tick
+  in commitStep path ticket Publish
+
+-- Neither recovery path can tick. Requeueing an uncertain attempt is
+-- safe ONLY because a stale worker must take the same lock, pass the
+-- current ticket check and write its entire effect in that transaction.
+recover : &String -> &Ticket -> Result StoreError Job
+recover path ticket = commitStep path ticket Publish
+
+retry : &String -> &Ticket -> Result StoreError Job
+retry path ticket = commitStep path ticket Retry

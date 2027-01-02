@@ -21,7 +21,7 @@ Proof counts and trap coverage are useful regression indicators, not goals
 in isolation. Keep the policy that every declared proof must check, even in a
 sketch. Don't add surface language or runtime features just to fill a backlog.
 
-### Campaign 46–60
+### Campaign 46–60 (completed)
 
 | Rounds | Focus |
 |---|---|
@@ -66,8 +66,8 @@ any theorem, and the private core edit adds a function. No LLVM build or link.
 
 Changes to an early public interface can still cost almost a full cold check.
 The remaining high-value step is understanding which dependencies each proof
-actually needs, not trusting a serialized success bit. For the next five rounds,
-prioritize correctness of the exported assumptions over more cache machinery.
+actually needs, not trusting a serialized success bit. Rounds 51–55 therefore prioritized
+correctness of the exported assumptions over more cache machinery.
 
 ### What the verification pipeline proves (round 51)
 
@@ -126,9 +126,8 @@ a native machine execution.
   `splitLoop_join` and `splitLoop_nonempty` went from 891/783/574 ms to
   20/90/23 ms. No proof, deadline or kernel requirement was relaxed.
 
-Next formal target: guards and their path conditions. First take the new
-record and arithmetic support back to an application where the difference
-between permitted and impossible transitions matters.
+Next formal target: guards and their path conditions. The session worker below
+uses the new record and arithmetic support.
 
 ### Engineering decisions and backlog
 
@@ -144,7 +143,7 @@ between permitted and impossible transitions matters.
   arbitrary IDs valid. Sorting and library progress are tracked below and in
   the [per-function baseline](Tests/stdlib-coverage.txt).
 - Revisit multi-session presentation, an HTML package and game replay
-  inspection after the next recovery milestone. Keep editor support and
+  inspection after the synthetic worker milestone. Keep editor support and
   code-to-proof navigation in view as the checking API evolves.
 
 ## Elm-inspired application architecture
@@ -217,18 +216,93 @@ the application integration tests.
 | 41–45 | [Incremental rendering](#incremental-presentation-rounds-4142), [game input capture and timing](#game-inputs-and-frame-timing-rounds-4344), [integration review](#what-should-survive-a-restart-round-45). |
 
 These rounds add **52** behavioral theorems: 15 array, 10 session, 12 delivery
-and 15 game laws. The strict example cores now check 24/24 obligations for the
+and 15 game laws. At round 45, strict checking covered 24/24 obligations for the
 session and 39/39 for the game. These counts do not include the application
 shells, SQLite, socket code or browser.
 
-### Next application milestone
+### A command and its outcome (rounds 56–60)
 
-Model the gap between a **durable request** and a **known outcome**. In a
-synthetic worker, interrupt each transition and demonstrate that recovery
-neither hides the request nor blindly retries it. Keep the viewer read-only.
-An interactive browser, real provider, tool runner or remote access needs an
-explicit permission and recovery design first. For games, the next separate
-experiment is replay inspection: seek to a tick without replaying sounds.
+**The same journal ending in `Tool` can mean several things.** It can be
+an inert recording, a live request not yet claimed, an interrupted attempt,
+or work whose result hasn't reached the session. Don't infer which one from
+`Waiting` or from a reconnect. The [synthetic clock example](examples/session_engine#synthetic-clock-worker)
+keeps three kinds of evidence:
+
+| Record | Identifies | What it means |
+|---|---|---|
+| Journal | Session + cursor | What the session has accepted. Replay and the viewer read only this. |
+| Task | Session + generation + tool frame | A live decision to schedule, the current attempt and its stage. |
+| Clock receipt | Same command key, with producing attempt | The **entire** simulated effect. Can outlive cancellation. |
+
+- **56 · Identity.** [Attempt](examples/session_engine/src/Core/Attempt.xy)
+  checks the exact ticket on every transition, including retry and publication.
+  Retry increments the attempt without wrapping. The nested `job.ticket.attempt`
+  bound uses the new record facts; no helper needed to pass a separate `Int`.
+- **57 · Scheduling.** [Dispatch](examples/session_engine/src/Core/Dispatch.xy)
+  requires an actual `RunTool` from the live transition at the head. Commit
+  the request and first ticket together, or neither. A duplicate can confirm
+  an existing ticket but never turn an inert log into an executable request.
+- **58 · Interruption.** [Store](examples/session_engine/src/Shell/Store.xy)
+  separates claim, effect and publication. Only an explicit `work` can tick.
+  An uncertain attempt can be replaced **in this example** because the
+  ticket check and the whole effect share a writer lock and transaction.
+  `recover` can only publish an existing receipt or confirm completion.
+- **59 · Cancellation.** A cancellation at the pending cursor stops work
+  atomically with the event. Keep the receipt if a tick committed. If
+  publication wins, the stale cancellation conflicts. A duplicate publication
+  does not append a second result. An old worker cannot target a newer turn.
+- **60 · Evidence.** Native Hammer rediscovers [16 attempt laws](examples/session_engine/src/Core/Attempt.hol)
+  and [15 dispatch laws](examples/session_engine/src/Core/Dispatch.hol), including
+  the connection to the session's request and return transitions. The
+  [suite](Tests/SessionEngine.lean) rejects 11 strict-safe mutations with
+  interpreter counterexamples. The project checks 33/33 strict obligations.
+  [Process tests](Tests/SessionAttempts.py) kill writers during each of four
+  transactions, force commit failures and race competing clients. The
+  [loopback tests](Tests/SessionPreview.py) confirm a request stays queued
+  until CLI work starts and only the published result advances the browser
+  cursor. This is **test evidence**, not proof of the database or transport.
+
+### Review and next choices
+
+A separate local experiment interleaved 120 turns across four session IDs
+(including both integer extremes). A Python model tracked the expected event
+sequence, ticket, stage, request position and clock receipt. It matched the CLI
+and SQLite across 720 events and 180 jobs, including 118 replaced attempts.
+Of 114 receipts, 82 were published and 32 retained after cancellation. This
+longer run is not in CI; the suite above covers the individual boundaries.
+
+The [checking benchmark](scripts/bench_check.py) was rerun at round 60 with
+both new worker modules. The last column adds a **public** arithmetic lemma
+without editing executable code or referencing the lemma anywhere. The
+preceding column edits the same proof file without changing any theorem.
+Medians in milliseconds, three independent sessions per example:
+
+| Project | Cold | Unchanged | View | Private core | Proof file | Public fact |
+|---|---:|---:|---:|---:|---:|---:|
+| Expression VM | 787 | 10 | 56 | 60 | 11 | 731 |
+| Session engine | 2853 | 30 | 86 | 253 | 193 | 1097 |
+| Snake | 4128 | 27 | 82 | 193 | 136 | 391 |
+
+The unchanged, view, private core and proof-only checks met their initial
+targets of 50, 150, 300 and 500 ms. Cold checking remains expensive.
+Adding the public fact to `Core.Session` rechecked `Std.StrSlice`, `Std.Sha256`
+and `Std.String` among others. They occur **after** `Core.Session` in the
+verification order, not because they use it. This is a reason to investigate
+proof visibility and dependencies, not to assume direct imports suffice.
+
+- **Formal foundations:** extend the arithmetic bridge to the guards in
+  `Attempt.step`. Prove the path matches the selected branch and that an
+  unsafe unselected branch creates no executed operation. Continue from
+  there to verified interfaces and ownership flows, not a claim about all IR.
+- **Tooling and validation:** identify the exact interface dependencies of
+  a verification. Keep cold comparisons and test changed proof contexts
+  before allowing finer reuse. Preserve the normal mandatory-proof policy.
+- **Applications:** the session journal and task store solve different
+  problems. Don't build a general scheduler or an interactive browser yet.
+  A real external tool needs explicit permission and a way to reconcile
+  uncertain effects; absence of a local receipt isn't enough. A useful
+  independent test of the architecture is a game replay inspector that can
+  seek without playing sounds. Multi-session presentation can stay read-only.
 
 ## Proof automation and standard-library proofs
 
@@ -1405,7 +1479,7 @@ Additional local checks, independent of normal CI:
   games survived recording and replay. A live tape filled to capacity
   replayed successfully; one extra input prevented export.
 
-**Next question:** a crash after a tool request was committed can occur
+**Question for rounds 56–60:** a crash after a tool request was committed can occur
 before execution, during execution or after the effect but before the
 result commit. The same prefix can describe all three. Start with a fake
 worker and explicit attempt IDs. Require a known outcome, a safe query or

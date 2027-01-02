@@ -59,10 +59,13 @@ def measure(name, timings):
             # Force full proof replay without changing the exposed theorems.
             hol.write_text(hol.read_text() + '\n-- bench: isolated proof file edit\n')
             proof = recheck()
+            # Change the verified interface, without changing any code or caller.
+            hol.write_text(hol.read_text() + '\ntheorem bench_public : forall (n : Int). (n + 1) - 1 = n by arith\n')
+            public_fact = recheck()
             proc.stdin.close()
             if proc.wait(timeout=10):
                 raise RuntimeError(f'{name} session failed')
-        return cold, same, presentation, private_fn, proof
+        return cold, same, presentation, private_fn, proof, public_fact
 
 
 if __name__ == '__main__':
@@ -72,7 +75,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('--runs must be positive')
-    print(f'Median ms ({args.runs} independent sessions): cold, unchanged, view, private core, proof file')
+    print(f'Median ms ({args.runs} independent sessions): cold, unchanged, view, private core, proof file, public fact')
     for case in CASES:
         times = [measure(case, args.timings) for _ in range(args.runs)]
         print(f'{case:16}', *(f'{statistics.median(t):8.1f}' for t in zip(*times)), flush=True)

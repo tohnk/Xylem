@@ -1,0 +1,73 @@
+core module Core.Dispatch exposing (Plan(..), schedule, answer, result, consistent, test_dispatch)
+
+import Core.Attempt exposing (Key(..), Stage(..))
+import Core.Session exposing (Model(..), Phase(..), Event(..), Msg(..), Command(..))
+
+-- No Plan is stored or replayed as an executable command. A duplicate
+-- can only ask the store to confirm a previously scheduled transaction.
+data Plan = Reject | Confirm Key | ScheduleClock Key Model deriving (Eq, Debug)
+
+live : &Msg -> Model -> Plan
+live msg model =
+  let (next, cmd) = Session.update msg model
+  in case cmd
+    | RunTool session generation frame name
+      | name == "clock" -> ScheduleClock (Key { session, generation, frame }) next
+      | otherwise -> Reject
+    | _ -> Reject
+
+confirm : &Msg -> Plan
+confirm msg =
+  case &msg.event
+    | Tool n name
+      | name == &"clock" -> Confirm (Key { session = msg.session, generation = msg.generation, frame = copy n })
+      | otherwise -> Reject
+    | _ -> Reject
+
+-- Exactly one clock request at the current base can create work. Only
+-- the live path observes a command. Even an exact replay cannot queue it.
+schedule : &Model -> Int -> &Array Msg -> Plan
+schedule model pos batch =
+  case
+    | Array.length batch != 1 -> Reject
+    | pos == Session.cursor model -> live (Array.get batch 0) (copy model)
+    | otherwise ->
+      case Session.admit model pos batch
+        | Session.Duplicate -> confirm (Array.get batch 0)
+        | _ -> Reject
+
+answer : String
+answer = "12:00"
+
+result : &Key -> Msg
+result key = Msg { session = key.session, generation = key.generation, event = Returned key.frame answer }
+
+-- A stored ticket must identify this exact request in the replayed
+-- history. A terminal job must have been settled by the *next* accepted
+-- message; a nonterminal one must still be the current head.
+consistent : &Model -> &Key -> Int -> &Stage -> Bool
+consistent m k pos stage =
+  let n = Array.length &m.history
+  in case
+    | pos <= 0 || pos > n -> False
+    | Array.get &m.history (pos - 1) != &(Msg { session = k.session, generation = k.generation, event = Tool k.frame "clock" }) -> False
+    | stage == &Completed -> pos < n && Array.get &m.history pos == &(result k)
+    | stage == &Stopped || stage == &StoppedAfterTick ->
+      pos < n && Array.get &m.history pos == &(Msg { session = k.session, generation = k.generation, event = Cancel })
+    | otherwise -> pos == n && m.phase == Waiting && m.generation == k.generation && m.received == k.frame
+
+test_dispatch : Unit -> Bool
+test_dispatch () =
+  let key = Key { session = 7, generation = 2, frame = 1 }
+      msg = \event -> Msg { session = 7, generation = 2, event }
+      m = Session.replay (Session.init 7) &[msg (Submit "now?")]
+      batch = [msg (Tool 1 "clock")]
+      pending = Session.replay (copy &m) &batch
+      done = Session.replay (copy &pending) &[result &key]
+  in schedule &m 1 &batch == ScheduleClock (copy &key) (copy &pending) && schedule &pending 2 &batch == Reject
+     && schedule &m 1 &[msg (Tool 1 "other")] == Reject && schedule &m 1 &[msg (Tool 2 "clock")] == Reject
+     && schedule &m 1 &[msg (Tool 1 "clock"), result &key] == Reject && schedule &done 1 &batch == Confirm (copy &key)
+     && schedule &done 0 &batch == Reject && schedule &done 2 &batch == Reject
+     && consistent &pending &key 2 &Queued && not (consistent &pending &key 2 &Completed)
+     && consistent &done &key 2 &Completed && not (consistent &done &key 2 &Recorded) && not (consistent &done &key 1 &Completed)
+     && not (consistent &done &key Int.minValue &Queued) && not (consistent &done &key Int.maxValue &Completed)

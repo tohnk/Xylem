@@ -30,16 +30,16 @@ def fixture(path, session, events):
     return path
 
 
-def kill_writer(db, writer, batch):
-    # Slow down the second insert in a real transaction, not the application.
+def interrupt(db, args, trigger, observe):
+    # Slow down an actual SQLite transaction, not the application.
     # Observe the write lock before terminating it. A fresh reader during the
     # transaction must also see the previous, *committed* prefix.
-    db.execute('''CREATE TRIGGER hold AFTER INSERT ON event_v1 WHEN NEW.pos=4 BEGIN
+    db.execute(f'''CREATE TRIGGER hold AFTER {trigger} BEGIN
         SELECT sum(i) FROM (WITH RECURSIVE wait(i) AS
           (SELECT 0 UNION ALL SELECT i+1 FROM wait WHERE i<100000000) SELECT i FROM wait);
         END''')
     db.execute('PRAGMA busy_timeout=0')
-    with subprocess.Popen([BINARY, 'append', writer, '2', batch], env=ENV,
+    with subprocess.Popen([BINARY, *map(str, args)], env=ENV,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             deadline = time.monotonic() + 8
@@ -50,10 +50,12 @@ def kill_writer(db, writer, batch):
                     db.rollback()
                 except sqlite3.OperationalError as e:
                     assert 'locked' in str(e), e
-                    break
+                    # A worker uses multiple transactions. Wait until we
+                    # see the requested prefix, not just any held lock.
+                    if observe():
+                        break
             else:
                 raise AssertionError('never observed writer')
-            assert run('read', writer, 7, 2) == doc(7, [])
             assert proc.poll() is None
         finally:
             if proc.poll() is None:
@@ -73,7 +75,8 @@ def exercise(root):
     assert run('read', path, s, 0) == doc(s, events[:2])
     tail = fixture(root / 'tail', s, events[2:])
     with closing(sqlite3.connect(path, isolation_level=None)) as db:
-        kill_writer(db, path, tail)
+        interrupt(db, ('append', path, 2, tail), 'INSERT ON event_v1 WHEN NEW.pos=4',
+                  lambda: run('read', path, 7, 2) == doc(7, []))
         assert run('read', path, s, 0) == doc(s, events[:2])
         # Abort, silent ignored row, and a constraint that fails only at
         # COMMIT. Neither the head nor a prefix of the batch may survive.
@@ -148,6 +151,7 @@ def exercise(root):
             assert run('append', path, 0, fixture(bad, s, events)).startswith('saved ')
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    exercise(Path(tmp))
-print('session store: cursors, restart, interrupted writer, rollback, concurrent delivery, limits and corruption passed')
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        exercise(Path(tmp))
+    print('session store: cursors, restart, interrupted writer, rollback, concurrent delivery, limits and corruption passed')

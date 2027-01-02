@@ -23,7 +23,8 @@ There is no special compiler syntax or shared renderer.
   turn, and render the saved journal to a self-contained, read-only HTML file.
   [Save or resume by event cursor](examples/session_engine#durable-sessions) with SQLite.
   Optionally [follow synthetic events in a local browser](examples/session_engine#temporary-loopback-viewer).
-  Restoring a pending request never runs it. [Transition laws](examples/session_engine/src/Core/Session.hol).
+  [Schedule a synthetic clock and recover its result](examples/session_engine#synthetic-clock-worker)
+  from the CLI. Restoring a pending request never runs it. [Transition laws](examples/session_engine/src/Core/Session.hol).
 - **Game:** run a seeded simulation through typed turns, ticks and restarts.
   [Record an interactive run and replay it headlessly](examples/snake#record-and-replay),
   including the generator and body, without playing sounds. [Simulation laws](examples/snake/src/Core/Game.hol)

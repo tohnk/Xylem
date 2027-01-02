@@ -9,6 +9,17 @@ def xy := src ++ "Core/Session.xy"
 def scenarios := "core module Main exposing (main)\nimport Core.Session\n\nmain : Bool\nmain = " ++
   "Session.test_session_order () && Session.test_session_cancel () && Session.test_session_boundaries () && Session.test_resume ()\n"
 
+def attempt := src ++ "Core/Attempt.xy"
+def dispatch := src ++ "Core/Dispatch.xy"
+
+def workers := r#"core module Main exposing (main)
+import Core.Attempt
+import Core.Dispatch
+
+main : Bool
+main = Attempt.test_attempt () && Attempt.test_recovery () && Attempt.test_stop () && Dispatch.test_dispatch ()
+"#
+
 private def mutations : List (String × String × String × String) :=
   let order := "Session.test_session_order ()"
   let cancel := "Session.test_session_cancel ()"
@@ -82,15 +93,17 @@ private def shell : IO Unit := do
   let x := ".lake/build/bin/xylem"
   let tests <- runCli x #["test", xy, src ++ "Format/Journal.xy", src ++ "Format/Provider.xy",
                            src ++ "Format/Html.xy", src ++ "Format/View.xy", src ++ "Core/Delivery.xy",
-                           src ++ "Format/Request.xy", src ++ "Format/Response.xy"]
+                           src ++ "Format/Request.xy", src ++ "Format/Response.xy", attempt, dispatch]
   for name in ["test_session_order", "test_session_cancel", "test_session_boundaries", "test_resume", "test_provider", "test_journal", "test_invalid_journal",
-               "test_html", "test_view", "test_permit", "test_window", "test_request", "test_response"] do
+               "test_html", "test_view", "test_permit", "test_window", "test_request", "test_response",
+               "test_attempt", "test_recovery", "test_stop", "test_dispatch"] do
     unless tests.stdout.contains name do throw <| IO.userError s!"missing {name}"
   IO.FS.withTempDir fun dir => do
     let bin := (dir / "session").toString
     let path := dir / "events.json"
     discard <| runCli x #["build", src ++ "Main.xy", "-o", bin]
     IO.print (<- runCli "python3" #["Tests/SessionStore.py", bin]).stdout
+    IO.print (<- runCli "python3" #["-B", "Tests/SessionAttempts.py", bin]).stdout
     IO.print (<- runCli "python3" #["Tests/SessionPreview.py", bin]).stdout
     let live <- runCli bin #[]
     unless live.stdout == journal ++ "\n" do throw <| IO.userError s!"unexpected live journal: {live.stdout}"
@@ -115,6 +128,39 @@ private def shell : IO Unit := do
     for cmd in ["replay", "view"] do discard <| runCli bin #[cmd] 2
     IO.println "session_engine: live SSE, pending tool, replay, escaped views and invalid journals passed"
 
+private def testWorkers (session : Corpus) : IO Unit := do
+  let state <- loadSourceCorpus "Core.Attempt" attempt (src ++ "Core/Attempt.hol")
+  for name in ["first_ticket", "invalid_ticket", "fence_old_worker", "publish_receipt", "refuse_publication",
+               "no_wrap", "stop_queued", "final_state"] do
+    discard <| state.requireLaw name
+  rediscover state
+  let work := "Attempt.test_attempt ()"
+  let retry := "Attempt.test_recovery ()"
+  let stop := "Attempt.test_stop ()"
+  testMutants state
+    [ ("wrong_ticket", "ticket == &job.ticket", "ticket == ticket", retry)
+    , ("claim_once", "job.stage == Queued ->", "job.stage != Queued ->", work)
+    , ("tick_once", "job.stage == Uncertain -> Advance (Job { ticket = copy ticket, stage = Recorded",
+        "job.stage == Queued -> Advance (Job { ticket = copy ticket, stage = Recorded", work)
+    , ("duplicate_publication", "-> AlreadyPublished", "-> Deny", work)
+    , ("fresh_attempt", "job.ticket.attempt + 1", "job.ticket.attempt + 0", retry)
+    , ("no_retry", "job.stage != Uncertain || ", "", retry)
+    , ("stop_claimed", " || job.stage == Uncertain", "", stop)
+    , ("keep_receipt", "stage = StoppedAfterTick", "stage = Stopped", stop) ]
+  let deps := { session.deps with
+    sources := session.deps.sources ++ [(xy, session.source), (attempt, state.source)]
+    proofs := session.deps.proofs ++ [(xy, session.hol, session.script), (attempt, state.hol, state.script)] }
+  let link <- loadSourceCorpus "Core.Dispatch" dispatch (src ++ "Core/Dispatch.hol") deps
+  for name in ["no_command", "other_tool", "at_head", "confirm_clock", "reject_conflict", "identified_result",
+               "invalid_position", "request_clock", "clock_resumes", "cannot_claim_completion", "no_stale_clock", "no_live_duplicate"] do
+    discard <| link.requireLaw name
+  rediscover link
+  let live := "Dispatch.test_dispatch ()"
+  testMutants link
+    [ ("clock_command", "name == \"clock\"", "name == \"other\"", live)
+    , ("singleton_only", "Array.length batch != 1", "Array.length batch < 1", live)
+    , ("replay_only", "Session.Duplicate -> confirm (Array.get batch 0)", "Session.Duplicate -> Reject", live) ]
+
 def run : IO Unit := do
   let corpus <- loadSourceCorpus "Core.Session" xy (src ++ "Core/Session.hol") (<- dependencies ["Array"])
   for name in ["fresh", "frame_number", "accepted_entry", "begin_generation", "duplicate_submit", "busy", "receive_delta", "reject_delta",
@@ -135,6 +181,7 @@ def run : IO Unit := do
     , ("bounded_page", "pos + 64", "pos + 63", window)
     , ("no_rewind", " || pos < after", "", window)
     , ("resume_from_last", "otherwise -> bounds head pos", "otherwise -> bounds head after", window) ]
+  testWorkers corpus
   shell
 
 end Xylem.Tests.SessionEngine

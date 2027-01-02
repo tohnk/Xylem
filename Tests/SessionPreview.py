@@ -263,6 +263,21 @@ def exercise(root):
         assert raw(url, msg.encode()).startswith(b'HTTP/1.1 404 ')
     boundaries(db, rows)
     presentation(db, 7, rows)
+    # A scheduled clock is private to the CLI. The stream sees only
+    # accepted journal events, not claims, receipts or the queue itself.
+    append(db, 10, 0, rows[:2])
+    f = root / 'clock.json'
+    f.write_text(json.dumps([1, 10, rows[2:3]]))
+    run('schedule', db, 2, f)
+    with launch(db, 5, 10) as url:
+        assert json.loads(get(url, 'snapshot', 'application/json')) == [1, 10, rows[:3]]
+        for path in ['status', 'work', 'retry']:
+            get(url, path, status=404)
+        assert run('status', db, 10, 1, 2).startswith(b'Queued ')
+        events(url, rows[:4], 3, on_headers=lambda: run('work', db, 10, 1, 2, 1))
+    with launch(db, 1, 10) as url:
+        assert json.loads(get(url, 'snapshot', 'application/json')) == [1, 10, rows[:4]]
+    assert run('status', db, 10, 1, 2).startswith(b'Completed ')
     # A failed follow-up read after HTTP 200 is not a successful empty
     # page. Preserve the last applied ID, then resume once storage is back.
     with launch(db, 3, 8) as url:

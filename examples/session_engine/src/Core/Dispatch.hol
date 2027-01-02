@@ -1,0 +1,79 @@
+proof Core.Dispatch
+
+theorem no_command :
+  forall (m : Model) (x : Msg) (next : Model).
+    Core.Session.update x m = (next, NoCmd) -> live x m = Reject
+  by grind [live]
+
+theorem clock_command :
+  forall (m : Model) (x : Msg) (next : Model) (s : Int) (g : Int) (n : Int).
+    Core.Session.update x m = (next, RunTool s g n "clock") ->
+    live x m = ScheduleClock (Key s g n) next
+  by grind [live]
+
+theorem other_tool :
+  forall (m : Model) (x : Msg) (next : Model) (s : Int) (g : Int) (n : Int) (tool : String).
+    ~(tool = "clock") -> Core.Session.update x m = (next, RunTool s g n tool) -> live x m = Reject
+  by grind [live]
+
+theorem singleton_only :
+  forall (m : Model) (i : Int) (xs : Array Msg). ~(Array.length xs = 1) -> schedule m i xs = Reject
+  by grind [schedule]
+
+theorem at_head :
+  forall (m : Model) (xs : Array Msg). Array.length xs = 1 ->
+    schedule m (Core.Session.cursor m) xs = live (Array.get xs 0) m
+  by grind [schedule]
+
+theorem confirm_clock :
+  forall (s : Int) (g : Int) (n : Int). confirm (Msg s g (Tool n "clock")) = Confirm (Key s g n)
+  by grind [confirm]
+
+theorem replay_only :
+  forall (m : Model) (i : Int) (xs : Array Msg).
+    ~(i = Core.Session.cursor m) /\ Array.length xs = 1 -> Core.Session.admit m i xs = Duplicate ->
+    schedule m i xs = confirm (Array.get xs 0)
+  by grind [schedule]
+
+theorem reject_conflict :
+  forall (m : Model) (i : Int) (xs : Array Msg).
+    ~(i = Core.Session.cursor m) -> Core.Session.admit m i xs = Conflict -> schedule m i xs = Reject
+  by grind [schedule]
+
+theorem identified_result :
+  forall (s : Int) (g : Int) (n : Int). result (Key s g n) = Msg s g (Returned n "12:00")
+  by grind [result, answer]
+
+theorem invalid_position :
+  forall (s : Int) (g : Int) (n : Int) (p : Phase) (xs : Array Msg) (k : Key) (i : Int) (st : Stage).
+    i <= 0 \/ Array.length xs < i -> ~(consistent (Model s g n p xs) k i st)
+  by grind [consistent]
+
+theorem request_clock :
+  forall (s : Int) (g : Int) (k : Int) (n : Int) (xs : Array Msg).
+    0 < n /\ n = k + 1 ->
+      live (Msg s g (Tool n "clock")) (Model s g k Streaming xs) =
+        ScheduleClock (Key s g n) (Model s g n Waiting (Array.push xs (Msg s g (Tool n "clock"))))
+  by grind [live, Core.Session.request_tool]
+
+theorem clock_resumes :
+  forall (s : Int) (g : Int) (n : Int) (xs : Array Msg).
+    Core.Session.update (result (Key s g n)) (Model s g n Waiting xs) =
+      (Model s g n Streaming (Array.push xs (result (Key s g n))), NoCmd)
+  by grind [identified_result, Core.Session.resume]
+
+-- Even if the request matches, the journal must already contain the result.
+theorem cannot_claim_completion :
+  forall (s : Int) (g : Int) (n : Int) (p : Phase) (xs : Array Msg) (k : Key).
+    ~(consistent (Model s g n p xs) k (Array.length xs) Completed)
+  by grind [consistent]
+
+theorem no_stale_clock :
+  forall (s : Int) (g : Int) (n : Int) (old : Int) (k : Int) (p : Phase) (xs : Array Msg).
+    g < old -> live (Msg s g (Tool n "clock")) (Model s old k p xs) = Reject
+  by grind [live, Core.Session.stale_generation]
+
+theorem no_live_duplicate :
+  forall (s : Int) (g : Int) (n : Int) (xs : Array Msg).
+    live (Msg s g (Tool n "clock")) (Model s g n Waiting xs) = Reject
+  by grind [live, Core.Session.reject_tool]

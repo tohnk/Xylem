@@ -1,0 +1,52 @@
+format module Format.Inspect exposing (Report(..), inspect, test_inspect)
+
+import Std.Json exposing (JsonValue(..))
+import Core.Game exposing (SnakeState)
+import Core.History exposing (History)
+import Format.Recording
+
+-- There is no live model, clock, input dispatch or command queue here.
+-- The shell may draw one still, but only after the entire request succeeds.
+record Report = { json : String, still : Maybe (String, SnakeState) }
+
+cursor : &History -> &String -> &String -> Maybe Int
+cursor h mode raw =
+  let n = try String.parseInt raw
+  in case
+    | n < 0 || raw != &(String.fromInt n) -> Nothing
+    | mode == &"--input" -> Just n
+    | mode == &"--tick" -> History.tickInput h n
+    | otherwise -> Nothing
+
+-- Preserve request order and duplicates. Cap the response at 256 states.
+inspect : &History -> &Array String -> Maybe Report
+inspect h args =
+  let n = Array.length args
+      draw = n == 4 && Array.get args 2 == &"--bmp"
+  in case
+    | n > 512 || n % 2 != 0 -> Nothing
+    | otherwise ->
+      loop
+        i = 0
+        samples = []
+        still = Nothing
+        decreases n - i
+      in case
+        | i >= n ->
+          let doc = JsonObj [("inputs", JsonInt (History.inputCount h)), ("ticks", JsonInt (History.tickCount h)), ("samples", JsonArr samples)]
+          in Just (Report { json = Json.stringify &doc, still })
+        | otherwise ->
+          let pos = try cursor h (Array.get args i) (Array.get args (i + 1))
+              st = try History.atInput h pos
+              sample = JsonArr [JsonInt pos, Recording.ending &st]
+              next = Array.push samples sample
+          in case
+            | draw -> recur { i = i + 4, samples = next, still = Just (copy (Array.get args 3), st) }
+            | otherwise -> recur { i = i + 2, samples = next }
+
+test_inspect : Unit -> Bool
+test_inspect () =
+  let h = History.build 339 [Game.TogglePause, Game.Tick, Game.TogglePause, Game.Tick]
+  in case inspect &h &["--tick", "2", "--bmp", "frame.bmp"]
+    | Just (Report { still = Just (path, st), json = _ }) -> path == "frame.bmp" && st.score == 10 && st.tickCount == 1
+    | _ -> False

@@ -1,0 +1,175 @@
+proof Core.History
+
+traps_unless walk (xs : Array Msg) (st : SnakeState) (i : Int) (n : Int) :
+  0 <= i /\ i + n <= Array.length xs
+traps_unless blocks (xs : Array Msg) (st : SnakeState) (b : Int) (n : Int) (acc : Array SnakeState) :
+  0 <= b /\ (b + n) * 64 <= Array.length xs
+traps_unless positions (xs : Array Msg) (i : Int) (n : Int) (acc : Array Int) :
+  0 <= i /\ i + n <= Array.length xs
+
+discharge_all by simp [stride, inputCount, tickCount]
+
+-- State after i inputs is the invariant of the short walk. Only the
+-- ordinary replay law knows how a message changes the game.
+theorem replay_step :
+  forall (s : SnakeState) (xs : Array Msg) (i : Int). 0 <= i /\ i < Array.length xs ->
+    Core.Game.restore (Core.Game.replay s (Std.Array.take xs i)) (Array.get xs i) =
+      Core.Game.replay s (Std.Array.take xs (i + 1))
+  by grind [Std.Array.take_step, Core.Game.replay_restore]
+
+theorem walk_prefix :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Msg) (s : SnakeState) (i : Int).
+    0 <= i /\ i + n <= Array.length xs ->
+    walk xs (Core.Game.replay s (Std.Array.take xs i)) i n =
+      Core.Game.replay s (Std.Array.take xs (i + n))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [walk, replay_step]
+qed
+
+theorem walk_block :
+  forall (xs : Array Msg) (s : SnakeState) (b : Int).
+    0 <= b /\ (b + 1) * 64 <= Array.length xs ->
+    walk xs (Core.Game.replay s (Std.Array.take xs (b * 64))) (b * stride ()) (stride ()) =
+      Core.Game.replay s (Std.Array.take xs ((b + 1) * 64))
+  by grind [stride, walk_prefix]
+
+-- The accumulator keeps an arbitrary prefix of b earlier checkpoints.
+-- Each complete block contributes one more, including the starting state
+-- at offset zero even if the tape is empty.
+theorem blocks_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Msg) (st : SnakeState) (b : Int) (acc : Array SnakeState).
+    0 <= b /\ (b + n) * 64 <= Array.length xs ->
+    Array.length (blocks xs st b n acc) = Array.length acc + n + 1
+proof
+  induct_int n >= 0 with ih =>
+    by grind [blocks]
+qed
+
+theorem blocks_get :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Msg) (s : SnakeState) (b : Int) (acc : Array SnakeState) (j : Int).
+    0 <= b /\ (b + n) * 64 <= Array.length xs /\ Array.length acc = b /\ 0 <= j /\ j <= b + n ->
+    Array.get (blocks xs (Core.Game.replay s (Std.Array.take xs (b * 64))) b n acc) j =
+      (case | j < b -> Array.get acc j
+            | otherwise -> Core.Game.replay s (Std.Array.take xs (j * 64)))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [blocks, walk_block]
+qed
+
+theorem replay_start :
+  forall (s : SnakeState) (xs : Array Msg).
+    Core.Game.replay s (Std.Array.take xs (0 * 64)) = s
+proof
+  fix s : SnakeState
+  fix xs : Array Msg
+  have empty : Array.length (Std.Array.take xs (0 * 64)) = 0 by grind [Std.Array.take_length]
+  by grind [Core.Game.replay_empty]
+qed
+
+theorem checkpoint :
+  forall (xs : Array Msg) (s : SnakeState) (b : Int).
+    0 <= b /\ b * 64 <= Array.length xs ->
+    Array.get (blocks xs s 0 (Array.length xs / 64) ([] : Array SnakeState)) b =
+      Core.Game.replay s (Std.Array.take xs (b * 64))
+proof
+  fix xs : Array Msg
+  fix s : SnakeState
+  fix b : Int
+  assume valid : 0 <= b /\ b * 64 <= Array.length xs
+  have read : Array.get (blocks xs (Core.Game.replay s (Std.Array.take xs (0 * 64))) 0 (Array.length xs / 64) ([] : Array SnakeState)) b =
+    Core.Game.replay s (Std.Array.take xs (b * 64)) by grind [blocks_get]
+  by grind [replay_start]
+qed
+
+-- Public contract: compare the entire model, including queued direction,
+-- scores across restarts and all RNG bits. There is no premise about how
+-- the game was played or about the contents of any stored snapshot.
+theorem seek :
+  forall (seed : Int) (xs : Array Msg) (i : Int).
+    0 <= i /\ i <= Array.length xs ->
+    atInput (build seed xs) i = Just (Core.Game.replay (Core.Game.newGame seed 0) (Std.Array.take xs i))
+  by grind [atInput, build, inputCount, stride, blocks_length, checkpoint, walk_prefix]
+
+theorem input_count :
+  forall (seed : Int) (xs : Array Msg). inputCount (build seed xs) = Array.length xs
+  by grind [inputCount, build]
+
+theorem outside :
+  forall (h : History) (i : Int). i < 0 \/ inputCount h < i -> atInput h i = (Nothing : Maybe SnakeState)
+  by grind [atInput, inputCount]
+
+theorem finish :
+  forall (seed : Int) (xs : Array Msg).
+    atInput (build seed xs) (inputCount (build seed xs)) = Just (Core.Game.replay (Core.Game.newGame seed 0) xs)
+  by grind [input_count, seek, Std.Array.take_all]
+
+-- The ordinal is a count of Tick messages, not the game's move counter.
+-- Characterize it by the empty tape and what happens on each append.
+theorem positions_empty :
+  forall (xs : Array Msg) (i : Int) (n : Int) (acc : Array Int). n = 0 -> positions xs i n acc = acc
+  by grind [positions]
+
+theorem positions_last :
+  forall (xs : Array Msg) (i : Int) (n : Int) (acc : Array Int).
+    0 <= i /\ i < Array.length xs /\ n = 1 ->
+    positions xs i n acc = (case | Array.get xs i = Tick -> Array.push acc (i + 1) | otherwise -> acc)
+  by grind [positions, positions_empty]
+
+theorem positions_push :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Msg) (i : Int) (acc : Array Int) (m : Msg).
+    0 <= i /\ i <= Array.length xs /\ i + n = Array.length xs + 1 ->
+    positions (Array.push xs m) i n acc =
+      (case | m = Tick -> Array.push (positions xs i (n - 1) acc) (Array.length xs + 1)
+            | otherwise -> positions xs i (n - 1) acc)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [positions, positions_empty]
+qed
+
+theorem ticks_extend :
+  forall (seed : Int) (xs : Array Msg) (m : Msg).
+    (build seed (Array.push xs m)).ticks =
+      (case | m = Tick -> Array.push (build seed xs).ticks (Array.length xs + 1)
+            | otherwise -> (build seed xs).ticks)
+  by grind [build, positions_push]
+
+theorem tick_initial :
+  forall (h : History). tickInput h 0 = Just 0
+  by grind [tickInput]
+
+theorem tick_outside :
+  forall (h : History) (k : Int). k < 0 \/ tickCount h < k -> tickInput h k = (Nothing : Maybe Int)
+  by grind [tickInput, tickCount]
+
+theorem tick_empty :
+  forall (seed : Int). tickCount (build seed ([] : Array Msg)) = 0
+  by grind [tickCount, build, positions_empty]
+
+theorem tick_count_push :
+  forall (seed : Int) (xs : Array Msg) (m : Msg).
+    tickCount (build seed (Array.push xs m)) =
+      (case | m = Tick -> tickCount (build seed xs) + 1 | otherwise -> tickCount (build seed xs))
+  by grind [tickCount, ticks_extend]
+
+theorem tick_push :
+  forall (seed : Int) (xs : Array Msg).
+    tickInput (build seed (Array.push xs Tick)) (tickCount (build seed xs) + 1) = Just (Array.length xs + 1)
+  by grind [tickInput, tickCount, ticks_extend]
+
+theorem tick_lookup :
+  forall (h : History) (k : Int). 0 <= k /\ k <= tickCount h ->
+    tickInput h k = (case | k = 0 -> Just 0 | otherwise -> Just (Array.get h.ticks (k - 1)))
+  by grind [tickInput, tickCount]
+
+-- The old upper bound matters: the next tick can become valid on append.
+-- Negative ordinals never become valid, so no lower bound is needed here.
+theorem tick_stable :
+  forall (seed : Int) (xs : Array Msg) (m : Msg) (k : Int).
+    k <= tickCount (build seed xs) ->
+    tickInput (build seed (Array.push xs m)) k = tickInput (build seed xs) k
+  by grind [tickInput, tickCount, ticks_extend, tick_count_push]

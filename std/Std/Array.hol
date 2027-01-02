@@ -669,6 +669,18 @@ theorem take_get :
     Array.get (take xs n) j = Array.get xs j
   by grind [take, dropTailLoop_get]
 
+-- Extend a prefix by one element, without opening take's implementation.
+-- In particular, these laws let clients replay through a cursor and stop
+-- at exactly the end of the original array.
+theorem take_step :
+  forall (xs : Array a) (i : Int). 0 <= i /\ i < Array.length xs ->
+    take xs (i + 1) = Array.push (take xs i) (Array.get xs i)
+  by grind [take_get, take_length]
+
+theorem take_all :
+  forall (xs : Array a). take xs (Array.length xs) = xs
+  by grind [take_length, take_get]
+
 theorem take_append :
   forall (xs : Array a) (ys : Array a).
     take (Array.append xs ys) (Array.length xs) = xs

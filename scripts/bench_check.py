@@ -15,6 +15,16 @@ CASES = {
     'session_engine': ('Style', '#006d60', '#006e61', 'Session'),
     'snake': ('Render', 'boardX () = 16.0', 'boardX () = 17.0', 'Game'),
 }
+# A behavior-preserving parameter rename still changes an exported definition
+# used in another core module. Do not confuse it with an unused proof edit.
+PUBLIC_RENAMES = {
+    'Ast': ('checkedScale val factor = (val * factor) / 10',
+            'checkedScale x factor = (x * factor) / 10'),
+    'Session': ('cursor model = Array.length &model.history',
+                'cursor m = Array.length &m.history'),
+    'Game': ('restore st msg =\n  let (next, _) = update msg st',
+             'restore game msg =\n  let (next, _) = update msg game'),
+}
 
 
 def measure(name, timings):
@@ -62,10 +72,16 @@ def measure(name, timings):
             # Change the verified interface, without changing any code or caller.
             hol.write_text(hol.read_text() + '\ntheorem bench_public : forall (n : Int). (n + 1) - 1 = n by arith\n')
             public_fact = recheck()
+            before, after = PUBLIC_RENAMES[core]
+            text = xy.read_text()
+            if text.count(before) != 1:
+                raise ValueError(f'update benchmark rename for {xy}')
+            xy.write_text(text.replace(before, after))
+            public_rename = recheck()
             proc.stdin.close()
             if proc.wait(timeout=10):
                 raise RuntimeError(f'{name} session failed')
-        return cold, same, presentation, private_fn, proof, public_fact
+        return cold, same, presentation, private_fn, proof, public_fact, public_rename
 
 
 if __name__ == '__main__':
@@ -75,7 +91,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('--runs must be positive')
-    print(f'Median ms ({args.runs} independent sessions): cold, unchanged, view, private core, proof file, public fact')
+    print(f'Median ms ({args.runs} independent sessions): cold, unchanged, view, private core, proof file, public fact, public rename')
     for case in CASES:
         times = [measure(case, args.timings) for _ in range(args.runs)]
         print(f'{case:16}', *(f'{statistics.median(t):8.1f}' for t in zip(*times)), flush=True)

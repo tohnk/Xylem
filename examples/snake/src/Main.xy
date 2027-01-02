@@ -1,5 +1,6 @@
 shell module Main exposing (main)
 
+import Std.Array
 import Std.Process
 import Std.Time
 import Std.Math
@@ -13,9 +14,17 @@ import Ui.Widgets
 import Core.Rules exposing (Status(..))
 import Core.Game
 import Core.Play exposing (Live(..), Frame(..))
+import Core.History
 import Format.Recording
+import Format.Inspect
 import Format.Input
 import Format.Render
+
+renderStill : &Render.RenderFrame -> Result Types.PlatError (Image.Image, Gfx.RenderBackend)
+renderStill fr =
+  let bg = Math.colorRgba 0.05f32 0.07f32 0.11f32 1.0f32
+      mvp = Math.mat4Ortho 0.0f32 640.0f32 480.0f32 0.0f32 (-1.0f32) 1.0f32
+  in Gfx.headlessRender 640 480 &bg &fr.verts &mvp
 
 runHeadless : Console -> (Console, Int)
 runHeadless c =
@@ -27,11 +36,8 @@ runHeadless c =
       (st, ev1) = Game.update &Game.Tick st
       (st, evTurn) = Game.update &turn st
       (st, ev2) = Game.update &Game.Tick st
-      inp = Widgets.UiInput { mouseX = 0.0f32, mouseY = 0.0f32, mouseDown = False, mouseClicked = False }
-      fr = Render.buildFrame &st inp
-      bg = Math.colorRgba 0.05f32 0.07f32 0.11f32 1.0f32
-      mvp = Math.mat4Ortho 0.0f32 640.0f32 480.0f32 0.0f32 (-1.0f32) 1.0f32
-  in case Gfx.headlessRender 640 480 &bg &fr.verts &mvp
+      fr = Render.buildFrame &st (pointer ())
+  in case renderStill &fr
     | Err err ->
       let c = Console.eprint c &(String.append "snake render error: " (Types.formatError &err))
       in (c, 1)
@@ -217,7 +223,7 @@ scripted c =
       (end, _, _) = step i pos &[Types.KeyDown Types.KeyEscape] 640 480 0 200000000
   in save c 339 &end.live
 
-readRecording : &String -> Result IoError (Maybe Game.SnakeState)
+readRecording : &String -> Result IoError (Maybe (History.History, Game.SnakeState))
 readRecording path =
   let f = try File.openRead path
       defer File.close f
@@ -227,20 +233,53 @@ readRecording path =
     | Array.length &bytes > 3145728 || Array.length &extra != 0 -> Ok Nothing
     | otherwise ->
       case String.fromUtf8 bytes
-        | Ok text -> Ok (Recording.replay &text)
+        | Ok text -> Ok (Recording.load &text)
         | Err i -> Err (InvalidUtf8 i)
 
-runReplay : Console -> &String -> (Console, Int)
-runReplay c path =
-  case readRecording path
-    | Ok (Just st) ->
-      let summary = String.concat &["replay_ok:score=", String.fromInt st.score, ":best=", String.fromInt st.bestScore,
-            ":ticks=", String.fromInt st.tickCount, ":status=", Status.debug &st.status]
-      in (Console.print c &summary, 0)
-    | _ -> (Console.eprint c &"invalid or unreadable recording (max 3 MiB), or replay mismatch", 1)
-
 usage : Console -> (Console, Int)
-usage c = (Console.eprint c &"usage: snake [--headless] [--record] | snake --replay FILE", 2)
+usage c = (Console.eprint c &"usage: snake [--headless] [--record] | snake --replay FILE | snake --inspect FILE [--input N | --tick N]... [--bmp NEW_FILE]", 2)
+
+-- Empty pointer, no audio device, no dispatch of the HUD's button values.
+-- Refuse an existing path, including the input recording itself.
+writeStill : &String -> &Game.SnakeState -> Bool
+writeStill path st =
+  case
+    | File.exists path -> False
+    | otherwise ->
+      let fr = Render.buildFrame st (pointer ())
+      in case renderStill &fr
+        | Err _ -> False
+        | Ok (img, _) ->
+          case Image.encodeBmp &img
+            | Err _ -> False
+            | Ok bytes ->
+              case File.writeFileBytes path &bytes
+                | Err _ -> False
+                | Ok () -> True
+
+runInspect : Console -> &History.History -> &Array String -> (Console, Int)
+runInspect c h opts =
+  case Inspect.inspect h opts
+    | Nothing -> (Console.eprint c &"invalid inspection options or cursor outside recording", 2)
+    | Just report ->
+      let ok = case &report.still
+            | Just (path, st) -> writeStill path st
+            | Nothing -> True
+      in case
+        | not ok -> (Console.eprint c &"cannot render or write BMP (use a new file)", 1)
+        | otherwise -> (Console.print c &report.json, 0)
+
+runReplay : Console -> &String -> Maybe (Array String) -> (Console, Int)
+runReplay c path options =
+  case readRecording path
+    | Ok (Just (h, st)) ->
+      case options
+        | Just opts -> runInspect c &h &opts
+        | Nothing ->
+          let summary = String.concat &["replay_ok:score=", String.fromInt st.score, ":best=", String.fromInt st.bestScore,
+                ":ticks=", String.fromInt st.tickCount, ":status=", Status.debug &st.status]
+          in (Console.print c &summary, 0)
+    | _ -> (Console.eprint c &"invalid or unreadable recording (max 3 MiB), or replay mismatch", 1)
 
 main : Console -> (Console, Int)
 main c =
@@ -250,11 +289,14 @@ main c =
       | Array.length &args == 1 -> runInteractive c False
       | Array.length &args == 2 && Array.get &args 1 == &"--headless" -> runHeadless c
       | Array.length &args == 2 && Array.get &args 1 == &"--record" -> runInteractive c True
+      | Array.length &args >= 3 && Array.get &args 1 == &"--inspect" ->
+        let path = copy (Array.get &args 2)
+        in runReplay c &path (Just (Array.drop args 3))
       | Array.length &args == 3 ->
         let a = Array.get &args 1
             b = Array.get &args 2
         in case
-          | a == &"--replay" -> runReplay c b
+          | a == &"--replay" -> runReplay c b Nothing
           | (a == &"--headless" && b == &"--record") || (a == &"--record" && b == &"--headless") -> scripted c
           | otherwise -> usage c
       | otherwise -> usage c

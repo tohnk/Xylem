@@ -27,8 +27,10 @@ There is no special compiler syntax or shared renderer.
   from the CLI. Restoring a pending request never runs it. [Transition laws](examples/session_engine/src/Core/Session.hol).
 - **Game:** run a seeded simulation through typed turns, ticks and restarts.
   [Record an interactive run and replay it headlessly](examples/snake#record-and-replay),
-  including the generator and body, without playing sounds. [Simulation laws](examples/snake/src/Core/Game.hol)
-  and [frame timing](examples/snake/src/Core/Play.hol).
+  including the generator and body, without playing sounds. [Inspect a tick or
+  input and render a still](examples/snake#inspect-a-recording). See the
+  [simulation laws](examples/snake/src/Core/Game.hol), [frame timing](examples/snake/src/Core/Play.hol)
+  and [agreement with sequential replay](examples/snake/src/Core/History.hol).
 
 After `lake build xylem`, try the first example without a server or credentials:
 
@@ -158,7 +160,11 @@ references nor any potential automatic safety summaries change. Definitions,
 opaque signatures, contracts, container identities and trap verdicts are still
 compared in full. Every successful check still runs whole-program lowering and
 drop checks.
+
 For measurements, run `python3 scripts/bench_check.py` after building `xylem`.
+The last two edits distinguish adding an unused theorem from renaming a
+parameter of a public definition used by other modules. Add `--timings` to
+see which modules are rechecked. All edits take place in temporary copies.
 
 ## Finding a proof with `xylem hammer`
 

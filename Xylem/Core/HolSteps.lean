@@ -134,6 +134,9 @@ private def trigger : HolTerm -> HolTerm
 -- A sum can relate several recursive calls; matching just one of them
 -- would leave the other accumulators uninstantiated.
 private def canTrigger : HolTerm -> Bool
+  -- Rewrite a record field on a computed result before splitting the
+  -- record into unknown fields. matchHolTerm checks the entire projection.
+  | .matchCtor (.app ..) _ [(_, _, .var ..)] _ => true
   | .app .. | .add .. | .sub .. | .eq (.app ..) (.ctorApp ..) => true
   | _ => false
 

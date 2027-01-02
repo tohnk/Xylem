@@ -1,0 +1,95 @@
+core module Core.History exposing
+  ( History
+  , build
+  , inputCount
+  , tickCount
+  , tickInput
+  , atInput
+  , test_history
+  )
+
+import Std.Array
+import Core.Game exposing (Msg(..), SnakeState)
+
+-- The only constructor is here. A recording supplies messages, never
+-- positions or game states. Each cursor counts already consumed inputs.
+record History =
+  { inputs : Array Msg
+  , states : Array SnakeState
+  , ticks : Array Int
+  }
+
+stride : Unit -> Int
+stride () = 64
+
+-- Neither building nor reading a checkpoint constructs a live player.
+walk : &Array Msg -> SnakeState -> Int -> Int -> SnakeState
+walk xs st i n decreases n =
+  case
+    | n <= 0 -> st
+    | otherwise -> walk xs (Game.restore st (Array.get xs i)) (i + 1) (n - 1)
+
+-- Save the initial state and the end of every complete block. Computing
+-- from the preceding block avoids replaying the same prefix repeatedly.
+blocks : &Array Msg -> SnakeState -> Int -> Int -> Array SnakeState -> Array SnakeState
+blocks xs st b n acc decreases n =
+  case
+    | n <= 0 -> Array.push acc st
+    | otherwise ->
+      let next = walk xs (copy &st) (b * stride ()) (stride ())
+      in blocks xs next (b + 1) (n - 1) (Array.push acc st)
+
+-- Every recorded Tick counts, including a pause or a finished game.
+positions : &Array Msg -> Int -> Int -> Array Int -> Array Int
+positions xs i n acc decreases n =
+  case
+    | n <= 0 -> acc
+    | otherwise ->
+      let next = case
+            | Array.get xs i == &Tick -> Array.push acc (i + 1)
+            | otherwise -> acc
+      in positions xs (i + 1) (n - 1) next
+
+build : Int -> Array Msg -> History
+build seed xs =
+  let size = Array.length &xs
+      states = blocks &xs (Game.newGame seed 0) 0 (size / stride ()) []
+      ticks = positions &xs 0 size []
+  in History { inputs = xs, states, ticks }
+
+inputCount : &History -> Int
+inputCount h = Array.length &h.inputs
+
+tickCount : &History -> Int
+tickCount h = Array.length &h.ticks
+
+tickInput : &History -> Int -> Maybe Int
+tickInput h k =
+  case
+    | k == 0 -> Just 0
+    | k < 0 || k > tickCount h -> Nothing
+    | otherwise -> Just (copy (Array.get &h.ticks (k - 1)))
+
+atInput : &History -> Int -> Maybe SnakeState
+atInput h cursor =
+  let b = cursor / stride ()
+  in case
+    | cursor < 0 || cursor > inputCount h || b >= Array.length &h.states -> Nothing
+    | otherwise ->
+      let st = copy (Array.get &h.states b)
+      in Just (walk &h.inputs st (b * stride ()) (cursor % stride ()))
+
+-- Query out of order on both sides of a checkpoint. The first tick
+-- eats an apple, the second is paused, and the third follows a restart.
+test_history : Unit -> Bool
+test_history () =
+  let before = Array.replicate 62 TogglePause
+      xs = Array.append before [Tick, TogglePause, Tick, Restart 99, Tick]
+      h = build 339 (copy &xs)
+      expected = \n -> Just (Game.replay (Game.newGame 339 0) &(Array.take (copy &xs) n))
+  in inputCount &h == 67 && tickCount &h == 3
+     && tickInput &h 0 == Just 0 && tickInput &h 1 == Just 63 && tickInput &h 2 == Just 65 && tickInput &h 3 == Just 67
+     && atInput &h 67 == expected 67 && atInput &h 64 == expected 64 && atInput &h 63 == expected 63
+     && atInput &h 0 == Just (Game.newGame 339 0) && atInput &h 65 == expected 65 && atInput &h 66 == expected 66
+     && atInput &h Int.minValue == Nothing && atInput &h 68 == Nothing
+     && tickInput &h (-1) == Nothing && tickInput &h Int.maxValue == Nothing

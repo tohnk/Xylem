@@ -5,6 +5,7 @@ core module Core.Game exposing
   , SnakeState(..)
   , newGame
   , update
+  , restore
   , replay
   , test_snake_gameplay
   , test_snake_tail

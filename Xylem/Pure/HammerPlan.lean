@@ -83,6 +83,97 @@ private def boundsFor (t : HammerTarget) (refs : List String) :=
     | .eq (.app (.const "Array.length" _) call) _ => (HolSteps.headName? call).any refs.contains
     | _ => false
 
+/-- Fuse two operations through a push. E.g. a prefix extension exposes
+    a push to a fold. For an observed transition, first take its equation
+    returning the requested constructor; the equation may name another
+    producer. Do not replace a known output with an unrelated helper. -/
+private def pushChain (t : HammerTarget) (lhs rhs : HolTerm) : Option (List String) := do
+  let head <- HolSteps.headName? lhs
+  let refs := termConstRefsChecked [] 96 t.goal
+  guard (refs.contains "Array.push" ||
+    (refs.contains "Array.get" && (HolSteps.headName? rhs).any (termConstRefsChecked [] 96 lhs).contains))
+  let entries := match rhs with
+    | .ctorApp adt ctor .. => t.provedThms.filter fun (_, th) =>
+        match (HolSteps.conclusion 24 th.concl).2 with
+        | .eq l (.ctorApp ty c ..) => HolSteps.headName? l == some head && ty == adt && c == ctor
+        | _ => false
+    | _ => []
+  guard (entries.length <= 2 && (!entries.isEmpty || !refs.contains "Array.push"))
+  let visible := "Array.push" :: refs ++ entries.flatMap (fun (_, h) => HolSteps.conclusionRefs h.concl)
+  let laws := t.provedThms.filter fun (_, h) =>
+    (HolSteps.conclusionRefs h.concl).contains "Array.push" && (termConstRefsChecked [] 96 h.concl).all visible.contains
+  let names := (entries ++ laws).map Prod.fst |>.eraseDups
+  guard (names.length >= 2 && names.length <= 5)
+  return names
+
+/-- Prefer a published equation for a computed field over inlining its
+    producer. An observer may also check a bound computed by a second
+    observer; include its update law, but not the builder's implementation. -/
+private def projectedUpdate (t : HammerTarget) (lhs : HolTerm) : Option (List String) := do
+  let calls := (termConstRefsChecked [] 96 lhs).eraseDups
+  guard (calls.contains "Array.push")
+  if let .matchCtor x _ [(_, _, .var ..)] _ := lhs then
+    let d <- (HolSteps.headName? x).bind t.theory.findDef
+    let deps := termConstRefsChecked [] 96 d.body
+    let laws := t.provedThms.filter fun (_, th) =>
+      match (HolSteps.conclusion 24 th.concl).2 with
+      | .eq l _ => (HolSteps.headName? l).any deps.contains && (termConstRefsChecked [] 48 l).contains "Array.push"
+      | _ => false
+    guard (!laws.isEmpty && !HolSteps.hasRecursiveDef t.theory [d.name])
+    return d.name :: (laws.take 3).map Prod.fst
+  let reader <- (HolSteps.headName? lhs).bind t.theory.findDef
+  let (layout, writer) <- t.provedThms.findSome? fun (n, h) => do
+    let .eq (.matchCtor x _ [(_, _, .var ..)] _) _ := (HolSteps.conclusion 24 h.concl).2 | none
+    let w <- HolSteps.headName? x
+    guard (w != reader.name && calls.contains w && (termConstRefsChecked [] 48 x).contains "Array.push")
+    return (n, w)
+  let names := (calls ++ termConstRefsChecked [] 96 reader.body).eraseDups.filter fun n =>
+    n != writer && (t.theory.findDef n).isSome
+  guard (names.length <= 3 && !HolSteps.hasRecursiveDef t.theory names)
+  let bounds := t.provedThms.filter fun (_, th) =>
+    match (HolSteps.conclusion 24 th.concl).2 with
+    | .eq l _ => (HolSteps.headName? l).any (fun n => n != reader.name && names.contains n) &&
+        (termConstRefsChecked [] 48 l).contains "Array.push"
+    | _ => false
+  return names ++ layout :: (bounds.take 2).map Prod.fst
+
+/-- A lookup in a freshly built value can involve two *different* loops:
+    one for the builder and one for the lookup. Keep both opaque. Expose
+    only their entry points, shared arithmetic and size helpers. -/
+private def lookupPlans (t : HammerTarget) (lhs : HolTerm) : List (List String) := Id.run do
+  let calls := termConstRefsChecked [] 96 lhs
+  let defs := calls.eraseDups.filterMap t.theory.findDef
+  if !(2 <= defs.length && defs.length <= 3) || HolSteps.hasRecursiveDef t.theory (defs.map (·.name)) then return []
+  let mut plans := []
+  -- Repeated producer: the argument may itself be another observation
+  -- of the same value. Follow equations for these calls one step further.
+  if defs.any (fun d => calls.count d.name > 1) then
+    let direct := t.provedThms.filter fun (_, th) =>
+      match (HolSteps.conclusion 24 th.concl).2 with
+      | .eq l _ =>
+        let refs := (termConstRefsChecked [] 48 l).eraseDups
+        refs.length > 1 && refs.all calls.contains
+      | _ => false
+    if direct.length >= 2 && direct.length <= 4 then
+      let reach := direct.flatMap fun (_, th) => HolSteps.conclusionRefs th.concl
+      let extra := t.provedThms.filter fun (_, th) =>
+        match (peelForalls 24 th.concl).2 with
+        | .eq l _ => (HolSteps.headName? l).any (fun n => !calls.contains n && reach.contains n) &&
+            (termConstRefsChecked [] 48 l).all reach.contains
+        | _ => false
+      plans := [direct.map Prod.fst ++ (extra.take 4).map Prod.fst]
+  if defs.length != 2 then return plans
+  let deps := (defs.flatMap fun d => termConstRefsChecked [] 96 d.body).eraseDups.filter fun n => (t.theory.findDef n).isSome
+  let (workers, helpers) := deps.partition (fun n => HolSteps.hasRecursiveDef t.theory [n])
+  if workers.length < 2 || helpers.length > 2 then return plans
+  let laws := t.provedThms.filter fun (_, h) =>
+    if let some (_, f) := observation? h.concl then workers.contains f
+    else match (HolSteps.conclusion 24 h.concl).2 with
+      | .eq l _ => (HolSteps.headName? l).any workers.contains
+      | _ => false
+  if laws.isEmpty then return plans
+  return plans ++ [defs.map (·.name) ++ helpers ++ (laws.take 8).map Prod.fst]
+
 /-- Retain the one-line fast path at every node. Try `exact` before unfolding
     definitions, so a published lemma can stand in for its implementation. -/
 private def direct (t : HammerTarget) : Option Solved := do
@@ -180,6 +271,28 @@ private def direct (t : HammerTarget) : Option Solved := do
   -- projected field. Try the calls on the left together, adding a
   -- shared helper only if it isn't already named in the premises.
   if let .eq lhs rhs := (HolSteps.conclusion 32 t.goal).2 then
+    if let some names := pushChain t lhs rhs then
+      if let some answer := tactic (formatTacticCall "grind" names) then return answer
+    if let some names := projectedUpdate t lhs then
+      if let some answer := tactic (formatTacticCall "grind" names) then return answer
+    if rhs matches .ctorApp .. then
+      for names in lookupPlans t lhs do
+        if let some answer := tactic (formatTacticCall "grind" names) then return answer
+    -- Specialize a recursive law at a named constant without stepping the
+    -- recursion, or expose just the observer for a guarded projection.
+    if let some d := (HolSteps.headName? lhs).bind t.theory.findDef then
+      if HolSteps.hasRecursiveDef t.theory [d.name] then
+        let constants := (termConstRefsChecked [] 48 lhs).eraseDups.filter fun n =>
+          (t.theory.findDef n).any (fun c => c.body matches .intLit _)
+        if !constants.isEmpty then
+          let laws := t.provedThms.filter fun (_, th) =>
+            match (HolSteps.conclusion 24 th.concl).2 with
+            | .eq l _ => HolSteps.headName? l == some d.name
+            | _ => false
+          if !laws.isEmpty then
+            if let some answer := tactic (formatTacticCall "grind" (constants ++ (laws.take 3).map Prod.fst)) then return answer
+      else if (rhs matches .ctorApp _ _ [] _ | .ite ..) && (d.body matches .ite ..) then
+        if let some answer := tactic (formatTacticCall "grind" [d.name]) then return answer
     -- When the result names a continuation and the premises already
     -- describe other calls, expand only the helper(s) absent from the
     -- statement. Inlining either continuation can duplicate case trees.
@@ -656,6 +769,40 @@ private def grindLeaf (names : List String) : Next := fun _ => do
   set (remaining - 1)
   pure (.tactic (formatTacticCall "grind" names))
 
+/-- A builder's induction invariant may name its seed as `fold init empty`
+    rather than `init`. If a read law has that extra producer, use a proved
+    identity for it *backwards*, only in the builder argument. Pick bindings
+    only when the goal supplies a single variable of each required type.
+    Both the intermediate read and its use must replay in the original goal. -/
+private def seededRead (s : Focus) : Search Solved := do
+  let t := s.target
+  let some ("Array.get", worker) := observation? t.goal | failure
+  let (vs, p) := peelForalls 16 t.goal
+  let ([guardTerm], .eq lhs rhs) := peelImps 2 p | failure
+  let producer <- need (HolSteps.headName? rhs)
+  guard (!(termConstRefsChecked [] 96 lhs).contains producer)
+  let (read, _) <- need (t.provedThms.find? fun (_, h) =>
+    observation? h.concl == some ("Array.get", worker) && match (HolSteps.conclusion 24 h.concl).2 with
+    | .eq l _ => (termConstRefsChecked [] 96 l).contains producer
+    | _ => false)
+  let (identity, arg, value) <- need (t.provedThms.findSome? fun (n, h) => do
+    let (bs, .eq call (.var _ _)) := peelForalls 8 h.concl | none
+    guard (HolSteps.headName? call == some producer)
+    let env <- bs.mapM fun (b, ty) => do
+      let [(v, _)] := vs.filter (·.2 == ty) | none
+      return (b, HolTerm.var v ty)
+    let .eq x (.var a _) := (← (instForallThm h bs env).toOption).concl | none
+    return (n, a, x))
+  let expanded <- need (substTermChecked 96 arg value lhs).toOption
+  guard (!alphaEq 256 expanded lhs)
+  let readProof <- grindLeaf [read] s
+  let useProof <- grindLeaf [identity] s
+  let used := namesInUse t ++ vs.map Prod.fst
+  let fixes := String.join (vs.map fun (v, ty) => s!"fix {v} : {ty.render}\n")
+  let steps := s!"assume {freshAvoid "h" used} : {guardTerm.render}\n" ++
+    s!"have {freshAvoid "step" used} : {(HolTerm.eq expanded rhs).render} {readProof.render}\n{useProof.render}"
+  block t (fixes ++ steps)
+
 /-- For an array built from a record's fields, expose the record before
     applying layout equations. Otherwise none of the pushes are visible. -/
 private def recordLength (s : Focus) : Search Solved := do
@@ -708,6 +855,18 @@ private def arrayInduction (s : Focus) : Search Solved := do
   guard ((freeVarNames 128 lhs).contains v)
   let worker <- need (t.theory.findDef name)
   let deps := (termConstRefsChecked [] 96 worker.body).filter (· != name)
+  -- An accumulator may be the result of processing a prefix. Look for
+  -- an equation extending that same result through a direct helper call,
+  -- rather than expanding the result function in every induction branch.
+  if let .eq _ rhs := (HolSteps.conclusion 32 body).2 then
+    let shared := (termConstRefsChecked [] 96 rhs).filter fun n => n != name && refs.contains n
+    let steps := t.provedThms.filter fun (_, h) =>
+      match (HolSteps.conclusion 32 h.concl).2 with
+      | .eq l r => (HolSteps.headName? l).any deps.contains && (HolSteps.headName? r).any fun f =>
+          shared.contains f && (termConstRefsChecked [] 64 l).contains f
+      | _ => false
+    if !steps.isEmpty && steps.length <= 3 then
+      if let some done <- optional (strongInduction s (grindLeaf (name :: steps.map Prod.fst))) then return done
   -- Extending a fold with a push introduces one extra worker call
   -- in the base case. Try its identity-on-accumulator law first.
   if refs.contains "Array.push" then
@@ -781,6 +940,7 @@ private def search : Nat -> Focus -> Search Solved
     set (remaining - 1)
     let t := s.target
     if depth > 0 && remaining > 1 then
+      if let some done <- optional (seededRead s) then return done
       if let some done <- optional (recordLength s) then return done
       if let some done <- optional (builderStep s) then return done
       if let some done <- optional (arrayInduction s) then return done

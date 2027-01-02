@@ -22,7 +22,7 @@ private def required := ["mapLoop_length", "map_length", "mapLoop_get", "map_get
   "foldLoop_suffix", "fold_start", "fold_first", "foldLoop_split", "fold_append", "fold_empty", "fold_singleton",
   "foldLoop_empty", "foldLoop_push", "fold_push",
   "dropPopLoop_length", "dropPopLoop_get", "drop_length", "drop_get", "drop_append", "dropTailLoop_length",
-  "dropTailLoop_get", "take_length", "take_get", "take_append", "take_drop", "drop_end"]
+  "dropTailLoop_get", "take_length", "take_get", "take_step", "take_all", "take_append", "take_drop", "drop_end"]
 
 -- Kernel-level negative checks: array equality needs both size and all
 -- in-bounds reads. `pop` needs a real nonempty premise and a valid Maybe.

@@ -21,7 +21,7 @@ Proof counts and trap coverage are useful regression indicators, not goals
 in isolation. Keep the policy that every declared proof must check, even in a
 sketch. Don't add surface language or runtime features just to fill a backlog.
 
-### Campaign 61–75
+### Campaign 61–75 (completed)
 
 | Rounds | Focus |
 |---|---|
@@ -216,8 +216,8 @@ in the fallback). No discrepancies.
 | Snake | 4161 | 27 | 82 | 196 | 139 | 394 | 139 |
 
 Changing a definition, contract or automatic summary can still be expensive.
-A practical next measurement is the cost of a **used** public definition
-edit versus actual per-obligation proof time, not persistent caching.
+See [the follow-up measurement](#review-and-next-choices-at-round-75) for a
+**used** public definition edit.
 
 ### Engineering decisions and backlog
 
@@ -232,8 +232,8 @@ edit versus actual per-obligation proof time, not persistent caching.
   primitive. Consider a checked invalid-ID path for `GcArena`; do not assume
   arbitrary IDs valid. Sorting and library progress are tracked below and in
   the [per-function baseline](Tests/stdlib-coverage.txt).
-- Revisit multi-session presentation, an HTML package and game replay
-  inspection after the synthetic worker milestone. Keep editor support and
+- Revisit read-only multi-session presentation and test the HTML helpers
+  against another page before extracting a package. Keep editor support and
   code-to-proof navigation in view as the checking API evolves.
 
 ## Elm-inspired application architecture
@@ -395,6 +395,102 @@ See [rounds 66–70](#verified-inputs-while-editing-rounds-6670) for the follow-
   independent test of the architecture is a game replay inspector that can
   seek without playing sounds. Multi-session presentation can stay read-only.
 
+### Inspecting a game without replaying effects (rounds 71–75)
+
+- **71 · Define the cursor.** [Snake inspection](examples/snake#inspect-a-recording)
+  distinguishes an input cursor, a count of recorded `Tick` messages and
+  the game's own move counter. In the scripted example the third `Tick`
+  arrives at input 5 while paused. The move counter is still 2. `--input 0`
+  and `--tick 0` both select the initial state.
+- **72 · Rebuild, don't trust.** [History](examples/snake/src/Core/History.xy)
+  keeps the initial state, one snapshot per 64 inputs and a table mapping
+  tick numbers to cursors. The index is opaque and derived from the seed
+  and messages, not decoded from disk. [Loading](examples/snake/src/Format/Recording.xy)
+  checks the entire ending using the same final lookup that clients use.
+  The recording format and `--replay` output are unchanged.
+- **73 · Prove the result.** [The 22 history laws](examples/snake/src/Core/History.hol)
+  relate each walk and each checkpoint to the sequential fold. For *any*
+  seed, tape and in-range cursor `i`, `atInput (build seed xs) i` returns
+  exactly the replay of `take xs i` from the initial game. The equality is
+  of the **whole state**, including both directions and the generator. The
+  tick table starts empty; appending a tick records the new end and other
+  messages leave it alone. Old lookups stay stable under either append.
+  A [client proof](Tests/GameProofs.lean) uses `seek` without the private
+  loops. All 67 strict obligations pass, including 28 in `Core.History`.
+- **74 · Use the ordinary view.** [The inspector](examples/snake/src/Format/Inspect.xy)
+  answers up to 256 ordered queries sharing one validation. The [shell](examples/snake/src/Main.xy)
+  can draw one selection as a BMP through the regular frame builder, without
+  a window, audio stream or live command queue. The CLI, JSON parser, file
+  handling and pixels are **tested**, not part of the core proof.
+- **75 · Generalize.** Two prefix laws moved to [Std.Array](std/Std/Array.hol);
+  [Game](examples/snake/src/Core/Game.hol) exports the one-step replay law.
+  [Hammer](Xylem/Pure/HammerPlan.lean) can connect a push to its consumer,
+  use a prior prefix equation under induction, and introduce an intermediate
+  read with an equivalent starting value. [Grind](Xylem/Core/HolSteps.lean)
+  can use a field equation on a computed record before splitting it. No game
+  names, new kernel rules or longer deadlines. Native search rediscovers
+  22/22 history proofs, including four inductions, and 78/78 array proofs.
+  Ten wrong but strict-safe history implementations fail the intended law
+  and produce interpreter counterexamples.
+
+[Native tests](Tests/GameRecording.py) validate the maximum 65,536-input
+recording, malformed suffixes even on initial-state requests, backward and
+repeated seeks and sampled pixels in the BMP. The local `--extended` run
+compared all 12,752 shuffled queries with a separate Python simulation,
+including exact signed 64-bit generator state. No disagreements.
+
+A separate local experiment compared two native builds. Both parsed and
+validated the same file and built the index. In the control, only the
+sample lookup changed: start `walk` at zero instead of at the nearest
+checkpoint. The tape was 8,192 repetitions of a restart with seed 339 and
+seven ticks. For a batch, choose one input uniformly in each 256-input
+interval, then shuffle (`random.Random(75)` in Python). Both builds had to
+match the independent model. Medians of five alternating trials after one
+warmup each, including launch, read, validation and JSON output, no BMP:
+
+| Requested input cursors | Walk from zero | Indexed | Simulation steps after validation, before → after |
+|---|---:|---:|---:|
+| Final input only | 15.6 ms | 13.7 ms | 65,536 → 0 |
+| 256 shuffled inputs | 302.2 ms | 14.2 ms | 8,388,282 → 8,122 |
+
+This measures **batch** throughput, not a claim that opening a file or
+replaying once is 21× faster. Each independent invocation still validates
+all messages; once indexed, every lookup needs at most 63 more steps.
+
+### Review and next choices at round 75
+
+The final [full-environment comparison](Tests/CheckSession.lean) agreed on
+132 checks with 14,454 upstream theorem entries omitted across consumers.
+The [editing benchmark](scripts/bench_check.py) now ends with a parameter
+rename in a public function called by another core module: `Ast.checkedScale`,
+`Session.cursor` or `Game.restore`. No change to its behavior is needed.
+Median wall time in ms, three independent sessions with `--timings` on
+the final examples (including the new game index):
+
+| Project | Cold | Unchanged | View | Private core | Proof file | Unused fact | Public rename |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Expression VM | 790 | 10 | 57 | 58 | 11 | 12 | 783 |
+| Session engine | 2855 | 30 | 86 | 254 | 192 | 195 | 1175 |
+| Snake | 4310 | 31 | 89 | 200 | 139 | 141 | 567 |
+
+The renames rechecked 13, 20 and 12 modules respectively. In the session
+engine, `Std.String`, `Std.Sha256` and `Std.StrSlice` alone took about
+875 ms. Unlike theorem lists, an earlier module's exported definitions are
+still compared in full. Don't simply ignore parameter names: proof parsing,
+substitution and diagnostic output must still agree.
+
+- **Foundations.** Continue from the cross-module type bug to proof export
+  and use: which constants and constructors can be renamed, substituted and
+  unfolded while preserving their meaning and respecting privacy?
+- **Tooling.** Establish when a check really observes an upstream definition.
+  Start with independent libraries after a project edit. Keep differential
+  checks against the full environment, including errors and proof-only uses.
+  Do this before trusting a persistent cache.
+- **Applications.** Try switching between several read-only session histories
+  in the browser. Test stale streams, cursors and reconnects against the CLI
+  and database. Keep the existing authority boundary: no real tools or
+  browser-issued commands. No shared UI runtime is needed for replay.
+
 ## Proof automation and standard-library proofs
 
 **The author chooses the property. The hammer should find a readable proof that still checks
@@ -526,20 +622,21 @@ identifying unsupported translations remains separate from library verification.
 ### Array benchmark
 
 Run `.lake/build/bin/xylem_test arrayproofs` after the build above. The
-[61 theorems](std/Std/Array.hol) include 25 proofs by strong integer induction.
+[78 theorems](std/Std/Array.hol) include 30 proofs by strong integer induction.
 The author supplies the statements, including the invariants. The
 [benchmark](Tests/ArrayProofs.lean) removes **all** their proofs before search,
-not just the final tactic in each block. Native Hammer solves **61/61 in file order**.
+not just the final tactic in each block. Native Hammer solves **78/78 in file order**.
 Unlike the independent integer and ADT benchmarks, a later goal can use the replayed
 solutions of earlier goals. No stored solution, induction choice or external solver
 is supplied. The rebuilt file passes all 129 strict checks with the whole module,
-including its self-test, in scope. A second run rediscovers all 61 with the real CLI
+including its self-test, in scope. A second run rediscovers all 78 with the real CLI
 and `--solvers none` in a temporary strict project, with safety facts also in scope.
 
 | Operation | What the public laws establish |
 |---|---|
 | `map` | Same length and the mapped value at every valid index; identity and composition by array extensionality. |
-| `fold` | Empty input, singleton and splitting at an arbitrary concatenation boundary. |
+| `fold` | Empty input, singleton, extension by one push and splitting at an arbitrary concatenation boundary. |
+| `take`, `drop` | Lengths, reads, prefix extension by one push, taking all elements, and recombining a prefix with its suffix. |
 | `mapIndexed` | Same length; the callback receives the original zero-based index and value. |
 | `contains` | False exactly when no in-bounds element equals the needle. |
 | `reverse` | Same length, the reflected index `length - 1 - i`, and reversing twice is the identity. |
@@ -565,7 +662,7 @@ sorted suffix. The heap root then dominates every element: follow the parent at
 `(j - 1) / 2` by strong induction. Each drain step extends the sorted suffix by one.
 This does not prove stability among equivalent elements.
 
-**Regression checks.** All 20 wrong implementations must pass strict checks with
+**Regression checks.** All 22 wrong implementations must pass strict checks with
 only the safety contracts, fail their designated behavioral theorem and give a
 wrong result on a concrete program in the Core interpreter. Replacing a swap with
 an overwrite tests permutation; returning the input unchanged passes permutation

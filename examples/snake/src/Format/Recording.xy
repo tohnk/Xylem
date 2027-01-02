@@ -1,4 +1,4 @@
-format module Format.Recording exposing (save, replay, test_recording)
+format module Format.Recording exposing (save, load, replay, ending, test_recording)
 
 import Std.Array
 import Std.Rand
@@ -6,6 +6,7 @@ import Std.Json exposing (JsonValue(..))
 import Core.Rules exposing (Dir(..), Status(..))
 import Core.Game exposing (Msg(..), SnakeState, Cell)
 import Core.Play
+import Core.History
 
 -- v1: [version, initial seed, inputs, expected final state]. Reconstruct
 -- exclusively from the seed and inputs. The final value is a comparison
@@ -78,8 +79,10 @@ collect acc value =
       msg = try readInput value
   in Just (Array.push xs msg)
 
-replay : &String -> Maybe SnakeState
-replay raw =
+-- Only return an index after validating the *entire* tape, even for
+-- clients that ask to see only the initial state. Never decode snapshots.
+load : &String -> Maybe (History.History, SnakeState)
+load raw =
   case Json.parse raw
     | Err _ -> Nothing
     | Ok (JsonArr doc)
@@ -90,12 +93,18 @@ replay raw =
           | Array.length rows > Play.capacity () -> Nothing
           | otherwise ->
             let inputs = try Array.fold rows (Just []) collect
-                game = Game.replay (Game.newGame seed 0) &inputs
+                h = History.build seed inputs
+                game = try History.atInput &h (History.inputCount &h)
             in case
-              | &(ending &game) == Array.get &doc 3 -> Just game
+              | &(ending &game) == Array.get &doc 3 -> Just (h, game)
               | otherwise -> Nothing
       | otherwise -> Nothing
     | _ -> Nothing
+
+replay : &String -> Maybe SnakeState
+replay raw =
+  let (_, game) = try load raw
+  in Just game
 
 test_recording : Unit -> Bool
 test_recording () =

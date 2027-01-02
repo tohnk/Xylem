@@ -7,6 +7,7 @@ def src := "examples/snake/src/Core/"
 def rules := src ++ "Rules.xy"
 def xy := src ++ "Game.xy"
 def play := src ++ "Play.xy"
+def history := src ++ "History.xy"
 
 -- Leave the top left square for the last apple. Food placement must stop
 -- even though the final board has no empty tile. Also exercise seeded replay
@@ -82,9 +83,12 @@ main =
     && over != split && over == b
 "#
 
+private def withGame (game : Corpus) : Dependencies :=
+  { game.deps with sources := game.deps.sources ++ [(xy, game.source)],
+                   proofs := game.deps.proofs ++ [(xy, game.hol, game.script)] }
+
 private def testPlay (game : Corpus) : IO Unit := do
-  let deps := { game.deps with sources := game.deps.sources ++ [(xy, game.source)],
-                                proofs := game.deps.proofs ++ [(xy, game.hol, game.script)] }
+  let deps := withGame game
   let clock <- loadSourceCorpus "Core.Play" play (src ++ "Play.hol") deps
   for name in ["recording_limit", "send_recorded", "frame_split", "drain_remainder", "frame_remainder"] do
     discard <| clock.requireLaw name
@@ -117,6 +121,70 @@ private def testPlay (game : Corpus) : IO Unit := do
     , ("period_range", "score * 1000000", "score * 999999", timeTest)
     , ("drain_split", "drain (ns - cost)", "drain 0", timeTest) ]
 
+-- A whole block of ticks after a restart, including ticks after a crash.
+-- Compare both directions of travel with the ordinary sequential fold.
+def seeking := r#"core module Main exposing (main)
+import Core.Game exposing (Msg(..))
+import Core.History
+
+main : Bool
+main =
+  let xs = Array.append (Array.replicate 63 Tick) (Array.push [Restart 339] Tick)
+      xs = Array.append xs (Array.replicate 63 Tick)
+      h = History.build 42 (copy &xs)
+      at = \n -> Just (Game.replay (Game.newGame 42 0) &(Array.take (copy &xs) n))
+  in History.test_history () && History.tickCount &h == 127 && History.inputCount &h == 128
+     && History.tickInput &h 64 == Just 65 && History.tickInput &h 127 == Just 128
+     && History.atInput &h 128 == at 128 && History.atInput &h 0 == at 0
+     && History.atInput &h 64 == at 64 && History.atInput &h 127 == at 127
+     && History.atInput &h 65 == at 65 && History.atInput &h 128 == at 128
+"#
+
+private def testHistory (game : Corpus) : IO Unit := do
+  let h <- loadSourceCorpus "Core.History" history (src ++ "History.hol") (withGame game)
+  for name in ["walk_prefix", "blocks_get", "checkpoint", "seek", "outside", "finish", "tick_initial",
+               "tick_outside", "tick_empty", "tick_count_push", "tick_push", "tick_stable"] do
+    discard <| h.requireLaw name
+  rediscover h fun t proof => do
+    if t.name == "seek" then
+      let (vars, .imp (.and lo hi) eq) := peelForalls 8 t.goal | throw <| IO.userError "missing cursor bounds"
+      for keep in [lo, hi] do
+        if (replayHammerProof { t with goal := HolTerm.mkForalls vars (.imp keep eq) } proof).toOption.isSome then
+          throw <| IO.userError s!"{t.name}: accepted a cursor without both bounds"
+    if t.name == "tick_stable" then
+      let (vars, .imp _ eq) := peelForalls 8 t.goal | throw <| IO.userError "missing old tick bound"
+      if (replayHammerProof { t with goal := HolTerm.mkForalls vars eq } proof).toOption.isSome then
+        throw <| IO.userError "accepted tick stability for newly appended ticks"
+  -- A caller can check the full-state contract without inspecting the
+  -- representation, intermediate positions or any of the three loops.
+  testImported h r#"core module Client exposing (sample)
+import Core.Game
+import Core.History
+
+sample : Int -> Array Game.Msg -> Int -> Maybe Game.SnakeState
+sample seed xs i = History.atInput &(History.build seed xs) i
+"# r#"proof Client
+
+theorem sample_ok :
+  forall (seed : Int) (xs : Array Core.Game.Msg) (i : Int).
+    0 <= i /\ i <= Array.length xs ->
+    sample seed xs i = Just (Core.Game.replay (Core.Game.newGame seed 0) (Std.Array.take xs i))
+  by grind [sample, Core.History.seek]
+"# ["sample_ok"] ["Core.History.build", "Core.History.atInput", "Core.History.tickInput"]
+    ["Core.History.walk", "Core.History.blocks", "Core.History.positions", "Core.History.checkpoint", "Core.History.ticks_extend"]
+  let probe := "History.test_history ()"
+  testMutants h
+    [ ("walk_prefix", "Game.restore st (Array.get xs i)", "Game.restore st &Tick", probe)
+    , ("blocks_length", "n <= 0 -> Array.push acc st", "n <= 0 -> acc", probe)
+    , ("blocks_get", "(b * stride ()) (stride ())", "(b * stride ()) 0", probe)
+    , ("seek", "Game.newGame seed 0", "Game.newGame seed 1", probe)
+    , ("seek", "(cursor % stride ())", "0", probe)
+    , ("outside", "&h.states -> Nothing", "&h.states -> Just (Game.newGame 0 0)", probe)
+    , ("positions_last", "Array.push acc (i + 1)", "Array.push acc i", probe)
+    , ("tick_initial", "k == 0 -> Just 0", "k == 0 -> Just 1", probe)
+    , ("tick_outside", "k > tickCount h -> Nothing", "k > tickCount h -> Just 0", probe)
+    , ("tick_push", "Array.get &h.ticks (k - 1)", "Array.get &h.ticks 0", probe) ]
+
 def run : IO Unit := do
   let std <- dependencies ["Array", "Rand", "Int"]
   let hol := src ++ "Rules.hol"
@@ -124,8 +192,8 @@ def run : IO Unit := do
                           proofs := std.proofs ++ [(rules, hol, <- IO.FS.readFile hol)] }
   let corpus <- loadSourceCorpus "Core.Game" xy (src ++ "Game.hol") deps
   for name in ["collision_free", "advance_get", "tick_progress", "paused", "game_over", "replay_append",
-               "replay_empty", "replay_push", "turn", "pause", "resume", "collision", "normal_move", "eat", "head_nonempty", "head_empty",
-               "search_free", "dispatch_tick"] do
+               "replay_empty", "replay_restore", "replay_push", "turn", "pause", "resume", "collision", "normal_move",
+               "eat", "head_nonempty", "head_empty", "search_free", "dispatch_tick"] do
     discard <| corpus.requireLaw name
   rediscover corpus
   -- A witness outside the inspected interval is no proof. With i = 0,
@@ -137,5 +205,6 @@ def run : IO Unit := do
   | .ok _ => throw <| IO.userError "accepted a free witness outside the scan"
   testMutants corpus mutations
   testPlay corpus
+  testHistory corpus
 
 end Xylem.Tests.GameProofs

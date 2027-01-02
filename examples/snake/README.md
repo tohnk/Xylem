@@ -50,6 +50,47 @@ food, score, bestScore, phase, tickCount, rngBits]`. Positions are `[x,y]`.
 Keep integers exact: the generator's 64 bits are stored as a **signed**
 integer. A JSON round trip through binary64 can alter them.
 
+## Inspect a recording
+
+Use the same v1 file. An inspection validates the **whole** recording and
+its ending before returning any sample, even when asking for input zero.
+
+```sh
+out/snake --inspect out/scripted.json
+# {"inputs":13,"ticks":6,"samples":[]}
+out/snake --inspect out/scripted.json --tick 3 --input 0 --tick 1 --input 13
+out/snake --inspect out/scripted.json --tick 3 --bmp out/paused.bmp
+```
+
+- `--input N` asks for the state after exactly N messages. Zero is the
+  initial game; `--input 13` is the end of this example.
+- `--tick N` asks for the state immediately after the Nth recorded `Tick`.
+  Zero also means the initial game. The ordinal counts ticks even during a
+  pause or after a collision and never resets. It excludes turns and restarts.
+  For example, tick 3 is input 5, **paused** with only 2 attempted moves.
+  Tick 6 is input 13, one move into a new game, with the high score still 10.
+- Each sample is `[inputCursor, state]`, with the same state layout as the
+  v1 ending. Use up to 256 selectors in any order, including repeats. Use
+  plain nonnegative decimal integers without leading zeros. No selectors
+  returns counts only. One bad selector rejects the batch.
+- With exactly one selector, append `--bmp NEW_FILE` to save a 640×480
+  still via the ordinary [renderer](src/Format/Render.xy) with a neutral
+  pointer. It uses Metal or the CPU fallback. Without `--bmp`, inspection
+  doesn't render. Neither mode opens a window, plays sounds or dispatches
+  button actions. Use a fresh path in a directory you control: the existing
+  file check and write are separate, not an atomic exclusive create.
+
+Successful inspection prints one JSON document. Bad options or out-of-range
+cursors exit 2; invalid recordings, I/O and rendering failures exit 1.
+
+[`Core.History`](src/Core/History.xy) rebuilds an in-memory index **once per
+invocation**. It stores the inputs, the input cursor of each tick and a
+snapshot at zero and every 64 inputs (at most 1,025 snapshots). Constructing
+and checking the ending together run one simulation step per input; tick
+positions take a separate linear scan. Each additional lookup copies one
+snapshot and applies at most 63 messages, discarding the commands. Batch
+queries to share that initial work. Nothing is added to the recording.
+
 ## One step at a time
 
 - [`Core.Game`](src/Core/Game.xy) consumes an owned state and borrows a
@@ -67,7 +108,7 @@ integer. A JSON round trip through binary64 can alter them.
 - [`Main`](src/Main.xy) samples the clock, handles keyboard events and then
   buttons, and supplies restart seeds. A restart resets the partial tick
   and discards this frame's elapsed time. Otherwise the player advances
-  after handling inputs. Only the live shell draws and plays sounds.
+  after handling inputs. Only live play dispatches commands to the audio device.
 
 The same replay rule appears in the [session engine](../session_engine):
 fold `update` over inputs, retaining the next model and discarding each command.
@@ -108,6 +149,14 @@ tape and queues the actual command. This uses `Game.replay_push`, proved
 from [`Std.Array.fold_push`](../../std/Std/Array.hol). [CLI tests](../../Tests/GameRecording.py)
 check the serialized result, malformed input, size limits and edits to each
 state field. Serialization itself isn't part of the core proof.
+
+[`History.hol`](src/Core/History.hol) proves that **every** valid input
+cursor gives the same complete game as sequential replay of that prefix,
+including the exact end. The tick laws cover the empty tape, appending a
+tick or another message, stability of existing lookups and invalid ordinals.
+The proof doesn't certify JSON, rendering or file operations. For an extended
+comparison of the native CLI against a separate Python simulation, run
+`python3 Tests/GameRecording.py out/snake --extended` from the repo root.
 
 [Regression tests](../../Tests/GameProofs.lean) also exercise a vacating
 tail, moving into a retained segment, a full board and a seeded restart.

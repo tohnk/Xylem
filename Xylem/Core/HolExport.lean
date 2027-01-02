@@ -54,6 +54,9 @@ structure HolModuleExport where
   layer : Layer
   theory : HolTheory
   obligations : List ProofObligation
+  /-- Names whose recursive equations have no termination certificate. Parse the
+      signatures, but never give these equations to a proof or an importer. -/
+  opaqueRecursion : List String := []
   deriving Repr
 
 /-- Exhaustive classification of whether a `BuiltinOp` can trap at runtime. -/
@@ -834,7 +837,7 @@ private def bindIrrefSubPatsHol (fuel : Nat) (tm : TModule) (entries : List (TPa
 
 /-- Recursively bind irrefutable sub-patterns for VC generation, recording nested binders and
     equality/type hypotheses while failing closed on nested refutable ADT/literal patterns. -/
-private def bindIrrefSubPatsVC (fuel : Nat) (tm : TModule) (entries : List (TPat × HolTy))
+private def bindIrrefSubPatsVC (logical : Bool) (fuel : Nat) (tm : TModule) (entries : List (TPat × HolTy))
     (env : List (String × HolTerm)) (used : List String) :
     Except String (List (String × HolTy) × List (String × HolTy) × List HolTerm × List (String × HolTerm) × List String) :=
   match fuel with
@@ -860,18 +863,18 @@ private def bindIrrefSubPatsVC (fuel : Nat) (tm : TModule) (entries : List (TPat
             | _ => extractTupleSubPats tm.subst subPats
           let pn := freshBinder "_t" curUsed
           let (innerPs, innerExtra, innerHyps, nextEnv, nextUsed) <-
-            bindIrrefSubPatsVC fuel' tm subEntries curEnv (pn :: curUsed)
+            bindIrrefSubPatsVC logical fuel' tm subEntries curEnv (pn :: curUsed)
           let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp "_Tuple" "_Tuple" (innerPs.map (fun (n, t) => .var n t)) hty)
           .ok (ps ++ [(pn, hty)], extraAcc ++ innerPs ++ innerExtra,
-            hypsAcc ++ paramTypeHypsFor innerPs ++ [eqHyp] ++ innerHyps, nextEnv, nextUsed)
+            hypsAcc ++ (if logical then [] else paramTypeHypsFor innerPs) ++ [eqHyp] ++ innerHyps, nextEnv, nextUsed)
         | .record tname rargs fieldPats _ _ _ => do
           let (rinfo, subEntries) <- extractRecordSubPats tm tname rargs fieldPats
           let pn := freshBinder "_r" curUsed
           let (innerPs, innerExtra, innerHyps, nextEnv, nextUsed) <-
-            bindIrrefSubPatsVC fuel' tm subEntries curEnv (pn :: curUsed)
+            bindIrrefSubPatsVC logical fuel' tm subEntries curEnv (pn :: curUsed)
           let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp (holQualifiedName rinfo.name) rinfo.displayName (innerPs.map (fun (n, t) => .var n t)) hty)
           .ok (ps ++ [(pn, hty)], extraAcc ++ innerPs ++ innerExtra,
-            hypsAcc ++ paramTypeHypsFor innerPs ++ [eqHyp] ++ innerHyps, nextEnv, nextUsed)
+            hypsAcc ++ (if logical then [] else paramTypeHypsFor innerPs) ++ [eqHyp] ++ innerHyps, nextEnv, nextUsed)
         | _ => .error "HOL export: nested sub-patterns are not supported in verified HOL export")
       ([], [], [], env, used)
 
@@ -1941,6 +1944,9 @@ structure HolExportOpts where
 /-- The recursion graph belongs to the module, not the caller-supplied export options. -/
 structure VCContext extends HolExportOpts where
   entryAdts : List HolAdtDef := []
+  /-- Recursive HOL equations range over mathematical values, not just
+      representable machine inputs (including fields and inner binders). -/
+  logical : Bool := false
   recursive : String -> String -> Except TotalityError Bool
 
 /-- Opposite direction to `translateGuardBlock`: a condition is evaluated
@@ -2041,19 +2047,19 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
             | .var vn _ _ =>
               let hn := freshBinder vn used
               let nextEnv := (vn, .var hn hty) :: dropShadowed [vn] curEnv
-              .ok (nextEnv, curAll ++ [(hn, hty)], curExtra ++ [(hn, hty)], curHyps ++ entryParamTypeHypsFor [(hn, hty)])
+              .ok (nextEnv, curAll ++ [(hn, hty)], curExtra ++ [(hn, hty)], curHyps ++ (if opts.logical then [] else entryParamTypeHypsFor [(hn, hty)]))
             | .wild _ _ | .unitLit _ =>
               .ok (curEnv, curAll, curExtra, curHyps)
             | .tuple subPats _ _ => do
               let entries <- extractTupleSubPats tm.subst subPats
-              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
+              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC opts.logical 32 tm entries curEnv used
               let allNew := hps ++ nestedExtra
-              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ entryParamTypeHypsFor hps ++ nestedHyps)
+              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ (if opts.logical then [] else entryParamTypeHypsFor hps) ++ nestedHyps)
             | .record tname rargs fieldPats _ _ _ => do
               let (_, entries) <- extractRecordSubPats tm tname rargs fieldPats
-              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
+              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC opts.logical 32 tm entries curEnv used
               let allNew := hps ++ nestedExtra
-              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ entryParamTypeHypsFor hps ++ nestedHyps)
+              .ok (nextEnv, curAll ++ allNew, curExtra ++ allNew, curHyps ++ (if opts.logical then [] else entryParamTypeHypsFor hps) ++ nestedHyps)
             | _ => .error "HOL VC generation: unsupported lambda parameter pattern")
           (env, allBinders, extraBinders, pathHyps)
       let vcs ← collectExprVCsAux opts fuel' tm caller callerDecH preconds lEnv lAll lExtra lHyps body
@@ -2297,7 +2303,7 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
             | .tuple subPats _ _ => do
               let entries <- extractTupleSubPats tm.subst subPats
               let used := curAll.map Prod.fst
-              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
+              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC opts.logical 32 tm entries curEnv used
               let pTy <- inferTyToHol 64 tm.subst b.patTy
               let lhs := HolTerm.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) pTy
               -- After tuple injection, rewrite the fresh variables to the
@@ -2307,16 +2313,16 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
                 | _ => HolTerm.eq rH lhs
               let allNew := hps ++ nestedExtra
               .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ allNew, curExtra ++ allNew,
-                curHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps)
+                curHyps ++ (if opts.logical then [] else paramTypeHypsFor hps) ++ [eqHyp] ++ nestedHyps)
             | .record tname rargs fieldPats _ _ _ => do
               let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
               let used := curAll.map Prod.fst
-              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
+              let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC opts.logical 32 tm entries curEnv used
               let pTy <- inferTyToHol 64 tm.subst b.patTy
               let eqHyp := HolTerm.eq rH (.ctorApp (holQualifiedName rinfo.name) rinfo.displayName (hps.map (fun (n, t) => .var n t)) pTy)
               let allNew := hps ++ nestedExtra
               .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ allNew, curExtra ++ allNew,
-                curHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps)
+                curHyps ++ (if opts.logical then [] else paramTypeHypsFor hps) ++ [eqHyp] ++ nestedHyps)
             | _ => .error "HOL VC generation: unsupported destructuring pattern in `let` binding")
           ([], env, allBinders, extraBinders, pathHyps)
       let bodyVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds finalEnv finalAll finalExtra finalHyps body
@@ -2338,19 +2344,19 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
           match singleArm.pat with
           | .tuple subPats _ _ => do
             let entries <- extractTupleSubPats tm.subst subPats
-            let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC 32 tm entries env usedNames
+            let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC opts.logical 32 tm entries env usedNames
             let eqHyp := HolTerm.eq sH (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) hScrutTy)
             let allNew := hps ++ nestedExtra
             let aVCs <- walkArm armEnv (allBinders ++ allNew) (extraBinders ++ allNew)
-              (pathHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps) singleArm
+              (pathHyps ++ (if opts.logical then [] else paramTypeHypsFor hps) ++ [eqHyp] ++ nestedHyps) singleArm
             return scrutVCs ++ aVCs
           | .record tname rargs fieldPats _ _ _ => do
             let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
-            let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC 32 tm entries env usedNames
+            let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC opts.logical 32 tm entries env usedNames
             let eqHyp := HolTerm.eq sH (.ctorApp (holQualifiedName rinfo.name) rinfo.displayName (hps.map (fun (n, t) => .var n t)) hScrutTy)
             let allNew := hps ++ nestedExtra
             let aVCs <- walkArm armEnv (allBinders ++ allNew) (extraBinders ++ allNew)
-              (pathHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps) singleArm
+              (pathHyps ++ (if opts.logical then [] else paramTypeHypsFor hps) ++ [eqHyp] ++ nestedHyps) singleArm
             return scrutVCs ++ aVCs
           | _ => pure ()
         | _ => pure ()
@@ -2404,9 +2410,9 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
                   if subPats.length != instFieldTys.length then
                     .error s!"HOL VC generation: arity mismatch on constructor `{cdef.name}`"
                   else if subPats.all (isIrrefPat 32) then do
-                    let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC 32 tm (subPats.zip instFieldTys) env usedNames
+                    let (hps, nestedExtra, nestedHyps, armEnv, _) <- bindIrrefSubPatsVC opts.logical 32 tm (subPats.zip instFieldTys) env usedNames
                     let ctorTerm := HolTerm.ctorApp adtName cdef.name (hps.map (fun (n, t) => .var n t)) hScrutTy
-                    let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm] ++ nestedHyps
+                    let curHyps := pathHyps ++ (if opts.logical then [] else paramTypeHypsFor hps) ++ [.eq sH ctorTerm] ++ nestedHyps
                     let allNew := hps ++ nestedExtra
                     let vs <- walkArm armEnv (allBinders ++ allNew) (extraBinders ++ allNew) curHyps arm
                     .ok (acc ++ vs)
@@ -2422,7 +2428,7 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
                         | _ => env
                       | none => env
                     let innerEnv := (hps.map fun (n, t) => (n, HolTerm.var n t)) ++ baseEnv
-                    let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm]
+                    let curHyps := pathHyps ++ (if opts.logical then [] else paramTypeHypsFor hps) ++ [.eq sH ctorTerm]
                     let innerCase <- buildNestedSingleColCase cdef.name instFieldTys [(subPats, arm)] catchAll? hps caseResTy (Span.point { offset := 0, line := 1, col := 1 })
                     let vs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds innerEnv (allBinders ++ hps) (extraBinders ++ hps) curHyps innerCase
                     .ok (acc ++ vs)
@@ -2438,7 +2444,7 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
                       | _ => env
                     | none => env
                   let innerEnv := (hps.map fun (n, t) => (n, HolTerm.var n t)) ++ baseEnv
-                  let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm]
+                  let curHyps := pathHyps ++ (if opts.logical then [] else paramTypeHypsFor hps) ++ [.eq sH ctorTerm]
                   let innerCase <- buildNestedSingleColCase cdef.name instFieldTys ctorGroup catchAll? hps caseResTy (Span.point { offset := 0, line := 1, col := 1 })
                   let vs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds innerEnv (allBinders ++ hps) (extraBinders ++ hps) curHyps innerCase
                   .ok (acc ++ vs)
@@ -2454,7 +2460,7 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
                       match defArm.pat with
                       | .var vn _ _ => (vn, ctorTerm) :: dropShadowed [vn] env
                       | _ => env
-                    let curHyps := pathHyps ++ paramTypeHypsFor hps ++ [.eq sH ctorTerm]
+                    let curHyps := pathHyps ++ (if opts.logical then [] else paramTypeHypsFor hps) ++ [.eq sH ctorTerm]
                     let vs <- walkArm defEnv (allBinders ++ hps) (extraBinders ++ hps) curHyps defArm
                     .ok (acc ++ vs)) []
               return scrutVCs ++ armVCs
@@ -2585,31 +2591,90 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
         else .ok none
       .ok { name := f.displayName, params := defParams, retTy := hRet, body := hBody, precond? := guard? }
 
-/-- A trap condition can restrict the sample arithmetic without being needed
-    to justify recursion. For a plain self loop, try the *stronger* check
-    again with no entry premises (not even machine ranges), no contracts,
-    no unfolding and just the branch hypotheses. Do not remove any ordinary
-    VCs. Failure, mutual recursion and `requires` keep the definition guard. -/
+/-- Recompute only the logical descent conditions, without machine ranges,
+    call-site conditions or trap checks. The only possible entry premise is
+    the very guard attached by `Thm.defUnfold` to the equation. -/
+private def logicalDescent (tm : TModule) (ctx : VCContext) (f : TFn) (params : List (String × HolTy))
+    (measure : HolTerm) (domain : List HolTerm) : Except String (List RawVC) := do
+  let logical := { ctx with logical := true, entryAdts := [], emitTrapVcs := false
+                            emitDecreasesVcs := true, upstreamPreconds := [] }
+  let vcs ← collectExprVCsAux logical 512 tm f (some measure) [] [] params [] domain f.body
+  return vcs.filter (·.kind == "decreases")
+
+/-- A sketch need not supply any termination proofs. Permit equations only
+    when the kernel can independently prove the measure decreases. Never
+    accept undischarged assumptions or an answer for another goal. -/
+def certifiedDescent (prove : HolTerm → Except String Thm) (params : List (String × HolTy)) (vc : RawVC) : Bool :=
+  let goal := HolTerm.mkForalls (params ++ vc.extraBinders) (HolTerm.mkImps vc.hyps vc.prop)
+  match freeVarNamesChecked 1024 goal, prove goal with
+  | .ok [], .ok h => h.hyps.isEmpty && alphaEq 1024 h.concl goal
+  | _, _ => false
+
+private def independentDescent (tm : TModule) (ctx : VCContext) (f : TFn) (d : HolFnDef)
+    (prove : HolTerm → Except String Thm := tacticArith []) : Bool :=
+  go.getD false
+where
+  go : Option Bool := do
+    let measure ← f.decreases
+    guard (f.params.all (fun (p, _) => p matches .var .. | .wild .. | .unitLit ..) &&
+      f.params.length == d.params.length)
+    let m ← (texprToHol 128 tm [] (d.params.map Prod.fst) measure).toOption
+    let dec ← (logicalDescent tm ctx f d.params m d.precond?.toList).toOption
+    return !dec.isEmpty && dec.all (certifiedDescent prove d.params)
+
+/-- A plain loop can have an unconditional equation even when avoiding a
+    runtime trap needs a condition. Never remove a `requires` guard. -/
 private def independentCounter? (tm : TModule) (ctx : VCContext) (pcs : List FnPrecond)
     (d : HolFnDef) : Option HolFnDef := do
   guard (d.precond?.isSome && ctx.emitDecreasesVcs && tm.layer == .core &&
     pcs.any (fun p => p.fnName == d.name && p.trapOnly))
   let f <- tm.functions.find? (fun f => f.displayName == d.name)
-  let measure@(.localVar ..) <- f.decreases | none
-  guard (f.params.all (fun (p, _) => p matches .var ..) && f.params.length == d.params.length)
+  let some (.localVar ..) := f.decreases | none
   guard (tm.functions.all fun g => g.name == f.name ||
     (ctx.recursive g.name f.name).toOption == some false || (ctx.recursive f.name g.name).toOption == some false)
-  let .ok m := texprToHol 128 tm [] (d.params.map Prod.fst) measure | none
-  let .ok vcs := collectExprVCsAux {ctx with emitTrapVcs := false, upstreamPreconds := []}
-    512 tm f (some m) [] [] d.params [] [] f.body | none
-  let dec := vcs.filter (·.kind == "decreases")
-  guard (!dec.isEmpty)
-  guard (dec.all fun vc =>
-    let goal := HolTerm.mkForalls (d.params ++ vc.extraBinders) (HolTerm.mkImps vc.hyps vc.prop)
-    match freeVarNamesChecked 1024 goal, tacticArith [] goal with
-    | .ok [], .ok h => h.hyps.isEmpty && alphaEq 1024 h.concl goal
-    | _, _ => false)
-  return {d with precond? := none}
+  let plain := {d with precond? := none}
+  guard (independentDescent tm ctx f plain)
+  return plain
+
+/-- Preserve the order and names of strict obligations. The path traversals
+    must agree on every recursive call. A recursive callee with destructured
+    parameters is already rejected by the call-site checker. -/
+private def logicalObligations (tm : TModule) (ctx : VCContext) (f : TFn)
+    (params : List (String × HolTy)) (m : Option HolTerm) (domain : List HolTerm)
+    (vcs : List RawVC) : Except String (List RawVC) := do
+  if !vcs.any (·.kind == "decreases") then return vcs
+  let some measure := m | throw "HOL export: missing termination measure"
+  let dec ← logicalDescent tm ctx f params measure domain
+  let (out, rest) ← vcs.foldlM (fun (acc, remaining) vc => do
+    if vc.kind != "decreases" then return (vc :: acc, remaining)
+    match remaining with
+    | v :: vs =>
+      if v.span != vc.span then throw "HOL export: mismatched recursive call"
+      return (v :: acc, vs)
+    | [] => throw "HOL export: missing logical descent check") ([], dec)
+  if !rest.isEmpty then throw "HOL export: unmatched logical descent check"
+  return out.reverse
+
+/-- In a sketch a `traps_unless` is not a caller obligation. It can still
+    delimit the domain of a *logical* equation. Retry only opaque definitions,
+    and only release an equation with the exact hypothesis used in the proof. -/
+def HolModuleExport.retryDescent (ex : HolModuleExport) (tm : TModule) (opts : HolExportOpts)
+    (pcs : List FnPrecond) (prove? : Option (HolTerm → Except String Thm)) : HolModuleExport :=
+  if ex.opaqueRecursion.isEmpty || (prove?.isNone && !pcs.any (·.trapOnly)) then ex else
+  let tm := tm.withContainerMakers opts.upstreamMakers
+  let ctx : VCContext := { toHolExportOpts := opts, recursive := recursiveCalls tm }
+  let guarded := ex.opaqueRecursion.filterMap fun name => do
+    let f ← tm.functions.find? (·.displayName == name)
+    let d ← ex.theory.findDef name
+    if prove?.any (independentDescent tm ctx f d ·) then return (name, d)
+    let pc ← pcs.find? fun p => p.trapOnly && p.fnName == name
+    let domain ← (pc.instantiate (d.params.map fun (n, t) => .var n t)).toOption
+    let candidate := { d with precond? := some domain }
+    guard (independentDescent tm ctx f candidate || prove?.any (independentDescent tm ctx f candidate ·))
+    return (name, candidate)
+  let defs := ex.theory.defs.map fun d => (guarded.lookup d.name).getD d
+  { ex with theory := {ex.theory with defs}
+            opaqueRecursion := ex.opaqueRecursion.filter (fun n => (guarded.lookup n).isNone) }
 
 /-- `exportModuleToHolWithOpts` for a module whose `containerMakers` are already filled in. -/
 def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
@@ -2655,7 +2720,7 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
     let holDefs <- tm.functions.mapM (exportFnDef tm preconds)
     let ctx : VCContext := { toHolExportOpts := opts
                              entryAdts := holAdts
-                             recursive := if opts.emitDecreasesVcs then recursiveCalls tm else fun _ _ => .ok true }
+                             recursive := recursiveCalls tm }
     let obligations <-
       if tm.layer != .core then .ok []
       else
@@ -2678,14 +2743,14 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
                 | .tuple subPats _ _ => do
                   let entries <- extractTupleSubPats tm.subst subPats
                   let pn := freshBinder s!"_p{idx}" curUsed
-                  let (hps, nestedExtra, nestedHyps, nextEnv, nextUsed) <- bindIrrefSubPatsVC 32 tm entries curEnv (pn :: curUsed)
+                  let (hps, nestedExtra, nestedHyps, nextEnv, nextUsed) <- bindIrrefSubPatsVC false 32 tm entries curEnv (pn :: curUsed)
                   let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) hty)
                   .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps ++ nestedExtra, nextEnv,
                     hypsAcc ++ entryParamTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp] ++ nestedHyps, nextUsed)
                 | .record tname rargs fieldPats _ _ _ => do
                   let (rinfo, entries) <- extractRecordSubPats tm tname rargs fieldPats
                   let pn := freshBinder s!"_p{idx}" curUsed
-                  let (hps, nestedExtra, nestedHyps, nextEnv, nextUsed) <- bindIrrefSubPatsVC 32 tm entries curEnv (pn :: curUsed)
+                  let (hps, nestedExtra, nestedHyps, nextEnv, nextUsed) <- bindIrrefSubPatsVC false 32 tm entries curEnv (pn :: curUsed)
                   let eqHyp := HolTerm.eq (.var pn hty) (.ctorApp (holQualifiedName rinfo.name) rinfo.displayName (hps.map (fun (n, t) => .var n t)) hty)
                   .ok (paramsAcc ++ [(pn, hty)], extraAcc ++ hps ++ nestedExtra, nextEnv,
                     hypsAcc ++ entryParamTypeHypsFor ((pn, hty) :: hps) ++ [eqHyp] ++ nestedHyps, nextUsed)
@@ -2713,7 +2778,8 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
                 let dVCs <- collectExprVCsAux ctx 512 tm f none preconds initEnv initAll initExtra baseHyps decExpr
                 .ok (some mEntry, dVCs)
             let bodyVCs <- collectExprVCsAux ctx 512 tm f callerDecH preconds initEnv initAll initExtra baseHyps f.body
-            let rawVCs := (decMeasureVCs ++ bodyVCs).map (RawVC.withEntryFields holAdts initAll)
+            let rawVCs ← logicalObligations tm ctx f hParams callerDecH preHyps
+              ((decMeasureVCs ++ bodyVCs).map (RawVC.withEntryFields holAdts initAll))
             let numbered <-
               ((List.range rawVCs.length).zip rawVCs).mapM fun (idx, rvc) => do
                 let vcName := s!"{f.displayName}_{rvc.kind}_{idx + 1}"
@@ -2728,7 +2794,11 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
                       , span := rvc.span, goal := closedGoal : ProofObligation }
             .ok (acc ++ numbered)) []
     let defs := holDefs.map fun d => (independentCounter? tm ctx preconds d).getD d
+    let unchecked := if opts.emitDecreasesVcs && tm.layer == .core then [] else
+      (tm.functions.zip defs).filterMap fun (f, d) =>
+        if f.decreases.isSome && !independentDescent tm ctx f d then some d.name else none
     .ok { moduleName := tm.name
+        , opaqueRecursion := unchecked
         , layer := tm.layer
         , theory := { adts := holAdts ++ vectorAdts, defs := defs ++ numericDefs
                       opaqueTypes := extraOpaqueNames.map holQualifiedName }

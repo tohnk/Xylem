@@ -65,8 +65,7 @@ private def diagnoseCoverage (tm : TModule) (proofs : List (String × String × 
       let some (thy, pcs) := checks.toOption.bind (·.checkedSignatures)
         | throw (coverageError failure)
       let i <- (buildVerifiedInterface tm thy pcs []).mapError coverageError
-      let stubs := i.exposedDefs.map fun d =>
-        { d with body := .const s!"__opaque_{d.name}" d.retTy, precond? := none }
+      let stubs := i.exposedDefs.map HolFnDef.signature
       pure { i with exposedDefs := [], opaqueSigStubs := i.opaqueSigStubs ++ stubs
                     containerMakers := tm.ownContainerMakers (ifaces.flatMap (·.containerMakers)) }
   let bad := trapFailures tm (checks.map (·.unresolved)) (upstreamFailures ifaces (·.proven))

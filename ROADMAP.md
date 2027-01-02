@@ -21,6 +21,14 @@ Proof counts and trap coverage are useful regression indicators, not goals
 in isolation. Keep the policy that every declared proof must check, even in a
 sketch. Don't add surface language or runtime features just to fill a backlog.
 
+### Campaign 76–90
+
+| Rounds | Focus |
+|---|---|
+| 76–80 | Check how verified interfaces preserve names, binder scope and privacy across module boundaries. Prove and test the rules actually used. |
+| 81–85 | Reduce redundant checks after editing public definitions. Require agreement with the full proof environment, including failures. |
+| 86–90 | Navigate multiple explicitly selected, read-only sessions. Test switching, stale streams and reconnection against durable history. |
+
 ### Campaign 61–75 (completed)
 
 | Rounds | Focus |
@@ -218,6 +226,40 @@ in the fallback). No discrepancies.
 Changing a definition, contract or automatic summary can still be expensive.
 See [the follow-up measurement](#review-and-next-choices-at-round-75) for a
 **used** public definition edit.
+
+### What crosses a proof boundary (rounds 76–80)
+
+- **76 · Reproduce a contradiction.** In a sketch, `bad n decreases n = bad 0 + 1`
+  exported an equation even though the measure doesn't fall at zero. A
+  [separate client](Tests/ProofGate.lean) could prove `0 = 1` without executing
+  the function. Missing checks are **not** successful checks. Keep unproved
+  equations opaque without making an unrelated theorem or sketch fail.
+- **77 · Separate mathematical inputs from runtime inputs.** [Logical
+  descent](Xylem/Core/HolExport.lean) retains the equation's guard and path,
+  not implicit machine bounds on inputs, fields or pattern variables. An
+  unreachable branch above `Int.maxValue` can still be reached in HOL.
+  Check even the optional certificates for exact conclusion, no free
+  variables and no hypotheses. Retry unresolved steps with the file's first
+  `discharge_all` or a guarded `traps_unless` domain. This matters for the
+  [tick interval](examples/snake/src/Core/Play.hol) and the positive width
+  needed to advance through [BMP rows](std/Std/Image.hol).
+- **78 · Protect callers.** [Isar](Xylem/Core/Isar.lean) withholds unresolved
+  equations and their local callers, including mutual cycles. Publish
+  signatures separately. Don't silently drop or reveal a private contract
+  on a public value. [Lean](Xylem/Proofs/Core/Isar.lean) checks provenance for
+  transparent bodies, guards, public preconditions and closed theorems.
+- **79 · One signature traversal.** [Qualification and type instantiation](Xylem/Core/HolKernel.lean)
+  must agree about binders, constructors and variables. Reject a collision
+  with an already-qualified target. Keep child modules distinct. Check
+  simultaneous substitution (including swaps) and polymorphic clients.
+- **80 · Transport the statement.** [The Lean result](Xylem/Proofs/Core/HolInterface.lean)
+  relates the actual published, specialized conclusion to its source under
+  any compositional interpretation with the corresponding qualified symbol
+  lookup and type assignment. It covers all term constructors, matches and
+  scopes. `typeInst_transport` includes the ordered hypotheses. The same
+  file proves exclusion of transitive callers of pending definitions and
+  the closed-certificate check. These are not a model of all HOL primitives,
+  a proof of termination-VC generation, or a proof of all of `HolExport`.
 
 ### Engineering decisions and backlog
 

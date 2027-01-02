@@ -346,31 +346,17 @@ theorem stripTaintedTheory_strips_undischarged_decreases (tm : TModule) (thy : H
   rw [hEq, hC] at hNotTaint
   cases hNotTaint
 
-/-- **Transitive Call Closure of `stripTaintedTheory`:**
-    No definition `d` surviving in `(stripTaintedTheory tm thy obligations doneVCs).defs`
-    can EVER call (directly or transitively) ANY definition `d'` from `thy.defs` that was
-    stripped! Equivalently, if `d` survives and `d.body` references `d'.name`, then `d'`
-    MUST also survive. -/
-theorem stripTaintedTheory_closed_under_calls (tm : TModule) (thy : HolTheory)
-    (obligations : List ProofObligation) (doneVCs : List (String × Thm))
-    (d d' : HolFnDef)
-    (hdSurv : d ∈ (stripTaintedTheory tm thy obligations doneVCs).defs)
+theorem stripFromSeeds_closed_under_calls (thy : HolTheory) (initTainted : List String)
+    (d d' : HolFnDef) (hdSurv : d ∈ (stripFromSeeds thy initTainted).defs)
     (hd'In : d' ∈ thy.defs)
     (hCalls : d'.name ∈ termConstRefsChecked (thy.defs.map (·.name)) 1024 d.body) :
-    d' ∈ (stripTaintedTheory tm thy obligations doneVCs).defs := by
-  unfold stripTaintedTheory at hdSurv ⊢
+    d' ∈ (stripFromSeeds thy initTainted).defs := by
   simp only [stripFromSeeds_eq] at hdSurv ⊢
   rcases List.mem_filter.mp hdSurv with ⟨hdIn, hNotTaintD⟩
   apply List.mem_filter.mpr
   refine ⟨hd'In, ?_⟩
   let allDefNames := thy.defs.map (·.name)
   let defRefMap := thy.defs.map fun df => (df.name, termConstRefsChecked allDefNames 1024 df.body)
-  let initTainted :=
-    (tm.functions.filterMap fun f => if f.isPartial then some f.displayName else none) ++
-    (obligations.filterMap fun vc =>
-      if vc.kind == "decreases" && !(doneVCs.any (fun (n, _) => n == vc.name)) then
-        some vc.fnName
-      else none)
   let finalTainted := closeTaintLoop defRefMap (thy.defs.length + 1) initTainted
   change !finalTainted.contains d'.name = true
   cases hC : finalTainted.contains d'.name with
@@ -393,6 +379,20 @@ theorem stripTaintedTheory_closed_under_calls (tm : TModule) (thy : HolTheory)
     change !finalTainted.contains d.name = true at hNotTaintD
     rw [hCD] at hNotTaintD
     cases hNotTaintD
+
+/-- **Transitive Call Closure of `stripTaintedTheory`:**
+    No definition `d` surviving in `(stripTaintedTheory tm thy obligations doneVCs).defs`
+    can EVER call (directly or transitively) ANY definition `d'` from `thy.defs` that was
+    stripped! Equivalently, if `d` survives and `d.body` references `d'.name`, then `d'`
+    MUST also survive. -/
+theorem stripTaintedTheory_closed_under_calls (tm : TModule) (thy : HolTheory)
+    (obligations : List ProofObligation) (doneVCs : List (String × Thm))
+    (d d' : HolFnDef)
+    (hdSurv : d ∈ (stripTaintedTheory tm thy obligations doneVCs).defs)
+    (hd'In : d' ∈ thy.defs)
+    (hCalls : d'.name ∈ termConstRefsChecked (thy.defs.map (·.name)) 1024 d.body) :
+    d' ∈ (stripTaintedTheory tm thy obligations doneVCs).defs := by
+  exact stripFromSeeds_closed_under_calls _ _ d d' hdSurv hd'In hCalls
 
 /-! ### 3. Opaque-Export Non-Leakage (`termLeaksPrivateChecked` & `buildVerifiedInterface`) -/
 
@@ -431,193 +431,112 @@ private theorem foldlM_except_prop_mem {α σ ε : Type}
         (fun s a s' ha => hPres s a s' (List.Mem.tail _ ha))
         hOk
 
-/-- **Opaque-Export Non-Leakage & Closedness of `buildVerifiedInterface`:**
-    Whenever `buildVerifiedInterface tm thy localPreconds userTheorems = .ok iface`:
-    1. Every `d ∈ iface.exposedDefs` comes from an explicitly exported value `f ∈ tm.functions`
-       whose original `d0 ∈ thy.defs` passed `termLeaksPrivateChecked 1024 privateFnNames hiddenCtors d0.body = false`.
-    2. Every `(fnCanon, _) ∈ iface.preconds` belongs to an explicitly exported value `f ∈ tm.functions`.
-    3. Every `(qName, qTh) ∈ iface.theorems` comes from a closed (`th.hyps = []`), non-leaking
-       (`termLeaksPrivateChecked ... th.concl = false`) theorem `(tname, th) ∈ userTheorems`,
-       and `qTh.hyps = []`! -/
+/-- Every exposed body comes from a public definition with a non-leaking
+    body AND unfolding guard. Every exported contract is non-leaking and
+    comes from a public function. Every exported theorem is a closed,
+    qualified version of an actual non-leaking source theorem. -/
 theorem buildVerifiedInterface_respects_opaque_exports
     (tm : TModule) (thy : HolTheory) (localPreconds : List FnPrecond)
     (userTheorems : List (String × Thm)) (iface : VerifiedInterface)
     (hOk : buildVerifiedInterface tm thy localPreconds userTheorems = .ok iface) :
-    let exportedValNames := tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none
-    let openTypeNames := tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none
-    let localDefNames := tm.functions.map (·.displayName)
-    let privateFnNames := localDefNames.filter (fun n => !exportedValNames.contains n)
-    let hiddenCtors :=
-      (tm.adts.flatMap fun a =>
-        if !a.isBuiltin && !a.isOpaqueExternal && !openTypeNames.contains a.displayName then
-          a.ctors.map (·.name)
-        else []) ++
-      (tm.records.filterMap fun r =>
-        if !r.isOpaqueExternal && !openTypeNames.contains r.displayName then
-          some r.displayName
-        else none)
     (∀ d ∈ iface.exposedDefs,
-      ∃ f ∈ tm.functions, f.displayName ∈ exportedValNames ∧
+      ∃ f ∈ tm.functions, f.displayName ∈ tm.holPublicValues ∧
         d.name = s!"{tm.name}.{f.displayName}" ∧
         ∃ d0 ∈ thy.defs, d0.name = f.displayName ∧
-          termLeaksPrivateChecked 1024 privateFnNames hiddenCtors d0.body = false) ∧
+          tm.leaksPrivate d0.body = false ∧ d0.precond?.any tm.leaksPrivate = false ∧
+          renameHolConstsChecked 1024 tm.name (tm.functions.map (·.displayName)) d0.body = .ok d.body) ∧
     (∀ item ∈ iface.preconds,
-      ∃ f ∈ tm.functions, f.name = item.1 ∧ f.displayName ∈ exportedValNames) ∧
+      ∃ f ∈ tm.functions, f.name = item.1 ∧ f.displayName ∈ tm.holPublicValues ∧
+        ∃ pc ∈ localPreconds, tm.leaksPrivate pc.prop = false ∧
+          renameHolConstsChecked 1024 tm.name (tm.functions.map (·.displayName)) pc.prop = .ok item.2.prop) ∧
     (∀ item ∈ iface.theorems,
       item.2.hyps = [] ∧
       ∃ tname th, (tname, th) ∈ userTheorems ∧
-        item.1 = s!"{tm.name}.{tname}" ∧
-        th.hyps = [] ∧
-        termLeaksPrivateChecked 1024 privateFnNames hiddenCtors th.concl = false) := by
-  dsimp only
+        item.1 = s!"{tm.name}.{tname}" ∧ th.hyps = [] ∧ tm.leaksPrivate th.concl = false ∧
+        Thm.qualifyModuleConsts tm.name tm.holPublicValues th = .ok item.2) := by
   unfold buildVerifiedInterface at hOk
   simp only [bind, Except.bind, pure, Except.pure] at hOk
   split at hOk
   · cases hOk
-  · rename_i pairDefs hFoldDefs
+  next pairDefs hFoldDefs =>
     rcases pairDefs with ⟨expDefs, opqStubs⟩
     split at hOk
     · cases hOk
-    · rename_i expPreconds hFoldPre
-      simp only [Except.ok.injEq] at hOk
-      subst hOk
+    next expPreconds hFoldPre =>
+      cases hOk
       refine ⟨?_, ?_, ?_⟩
-      · -- 1. `exposedDefs` invariant via `foldlM_except_prop_mem`
-        refine foldlM_except_prop_mem _
-          (fun (st : List HolFnDef × List HolFnDef) =>
-            ∀ d ∈ st.1,
-              ∃ f ∈ tm.functions,
-                f.displayName ∈ (tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none) ∧
-                d.name = s!"{tm.name}.{f.displayName}" ∧
-                ∃ d0 ∈ thy.defs, d0.name = f.displayName ∧
-                  termLeaksPrivateChecked 1024
-                    ((tm.functions.map (·.displayName)).filter (fun n => !(tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none).contains n))
-                    ((tm.adts.flatMap fun a =>
-                        if !a.isBuiltin && !a.isOpaqueExternal && !(tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none).contains a.displayName then
-                          a.ctors.map (·.name)
-                        else []) ++
-                      (tm.records.filterMap fun r =>
-                        if !r.isOpaqueExternal && !(tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none).contains r.displayName then
-                          some r.displayName
-                        else none))
-                    d0.body = false)
-          tm.functions ([], []) (expDefs, opqStubs) (fun _ h => by cases h) ?_ hFoldDefs
-        intro ⟨eAcc, oAcc⟩ f ⟨eNext, oNext⟩ hfIn hAcc hStep
+      · refine foldlM_except_prop_mem _ (fun st : List HolFnDef × List HolFnDef =>
+          ∀ d ∈ st.1, ∃ f ∈ tm.functions, f.displayName ∈ tm.holPublicValues ∧
+          d.name = s!"{tm.name}.{f.displayName}" ∧
+          ∃ d0 ∈ thy.defs, d0.name = f.displayName ∧
+          tm.leaksPrivate d0.body = false ∧ d0.precond?.any tm.leaksPrivate = false ∧
+          renameHolConstsChecked 1024 tm.name (tm.functions.map (·.displayName)) d0.body = .ok d.body)
+          tm.functions ([], []) (expDefs, opqStubs) (by simp) ?_ hFoldDefs
+        intro ⟨eAcc, oAcc⟩ f nextDefs hfIn hAcc hStep
         dsimp only at hStep
         split at hStep
-        · rename_i hExpC
-          have hfExp : f.displayName ∈ (tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none) :=
-            mem_of_contains_true hExpC
+        · rename_i hExp
           split at hStep
-          · simp only [Except.ok.injEq] at hStep
-            rcases Prod.mk.inj hStep with ⟨hE, _⟩; subst hE; exact hAcc
-          · rename_i d0 hFindD0
-            have hd0In : d0 ∈ thy.defs := List.mem_of_find?_eq_some hFindD0
-            have hd0Name : d0.name = f.displayName := eq_of_beq (by simpa using List.find?_some hFindD0)
+          · cases hStep; exact hAcc
+          next d0 hFind =>
+            have hd := List.mem_of_find?_eq_some hFind
+            have name : d0.name = f.displayName := eq_of_beq (by simpa using List.find?_some hFind)
             split at hStep
-            · rename_i hNotLeak
-              have hLeakF : termLeaksPrivateChecked 1024
-                  ((tm.functions.map (·.displayName)).filter (fun n => !(tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none).contains n))
-                  ((tm.adts.flatMap fun a =>
-                      if !a.isBuiltin && !a.isOpaqueExternal && !(tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none).contains a.displayName then
-                        a.ctors.map (·.name)
-                      else []) ++
-                    (tm.records.filterMap fun r =>
-                      if !r.isOpaqueExternal && !(tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none).contains r.displayName then
-                        some r.displayName
-                      else none))
-                  d0.body = false := by
-                simpa only [Bool.not_eq_true'] using hNotLeak
+            · rename_i safe
+              simp only [Bool.and_eq_true, Bool.not_eq_true'] at safe
               split at hStep
-              · cases hStep
-              · rename_i qBody _
-                split at hStep
-                · simp only [Except.ok.injEq] at hStep
-                  rcases Prod.mk.inj hStep with ⟨hE, _⟩; subst hE
-                  intro d hd
-                  rcases List.mem_append.mp hd with hOld | hNew
-                  · exact hAcc d hOld
-                  · rw [List.mem_singleton.mp hNew]
-                    exact ⟨f, hfIn, hfExp, rfl, d0, hd0In, hd0Name, hLeakF⟩
-                · split at hStep
-                  · cases hStep
-                  · simp only [Except.ok.injEq] at hStep
-                    rcases Prod.mk.inj hStep with ⟨hE, _⟩; subst hE
-                    intro d hd
-                    rcases List.mem_append.mp hd with hOld | hNew
-                    · exact hAcc d hOld
-                    · rw [List.mem_singleton.mp hNew]
-                      exact ⟨f, hfIn, hfExp, rfl, d0, hd0In, hd0Name, hLeakF⟩
-            · simp only [Except.ok.injEq] at hStep
-              rcases Prod.mk.inj hStep with ⟨hE, _⟩; subst hE; exact hAcc
-        · simp only [Except.ok.injEq] at hStep
-          rcases Prod.mk.inj hStep with ⟨hE, _⟩; subst hE; exact hAcc
-      · -- 2. `preconds` invariant via `foldlM_except_prop_mem`
-        refine foldlM_except_prop_mem _
-          (fun (st : List (String × FnPrecond)) =>
-            ∀ item ∈ st,
-              ∃ f ∈ tm.functions, f.name = item.1 ∧
-                f.displayName ∈ (tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none))
-          localPreconds [] expPreconds (fun _ h => by cases h) ?_ hFoldPre
-        intro pAcc pc pNext _ hAcc hStep
+              · contradiction
+              next body rename =>
+                repeat' first | split at hStep | contradiction
+                all_goals
+                  cases hStep
+                  intro d hd'
+                  rcases List.mem_append.mp hd' with old | new
+                  · exact hAcc d old
+                  rw [List.mem_singleton.mp new]
+                  exact ⟨f, hfIn, mem_of_contains_true hExp, rfl, d0, hd, name, safe.1, safe.2, rename⟩
+            · cases hStep; exact hAcc
+        · cases hStep; exact hAcc
+      · refine foldlM_except_prop_mem _ (fun st : List (String × FnPrecond) =>
+          ∀ item ∈ st, ∃ f ∈ tm.functions, f.name = item.1 ∧ f.displayName ∈ tm.holPublicValues ∧
+          ∃ pc ∈ localPreconds, tm.leaksPrivate pc.prop = false ∧
+          renameHolConstsChecked 1024 tm.name (tm.functions.map (·.displayName)) pc.prop = .ok item.2.prop)
+          localPreconds [] expPreconds (by simp) ?_ hFoldPre
+        intro acc pc out hp hAcc hStep
         split at hStep
-        · simp only [Except.ok.injEq] at hStep; subst hStep; exact hAcc
-        · rename_i f hFindF
-          have hfIn : f ∈ tm.functions := List.mem_of_find?_eq_some hFindF
+        · cases hStep; exact hAcc
+        next f hFind =>
           split at hStep
-          · rename_i hExpC
-            have hfExp := mem_of_contains_true hExpC
+          · rename_i hExp
             split at hStep
-            · cases hStep
-            · simp only [Except.ok.injEq] at hStep; subst hStep
-              intro item hMem
-              rcases List.mem_append.mp hMem with hOld | hNew
-              · exact hAcc item hOld
-              · rw [List.mem_singleton.mp hNew]
-                exact ⟨f, hfIn, rfl, hfExp⟩
-          · simp only [Except.ok.injEq] at hStep; subst hStep; exact hAcc
-      · -- 3. `theorems` invariant directly from `List.mem_filterMap`
-        intro ⟨qname, qth⟩ hMem
+            · contradiction
+            next safe =>
+              split at hStep
+              · contradiction
+              next q rename =>
+                cases hStep
+                intro item hi
+                rcases List.mem_append.mp hi with old | new
+                · exact hAcc item old
+                rw [List.mem_singleton.mp new]
+                exact ⟨f, List.mem_of_find?_eq_some hFind, rfl, mem_of_contains_true hExp,
+                  pc, hp, by simpa using safe, rename⟩
+          · cases hStep; exact hAcc
+      · intro item hMem
         rcases List.mem_filterMap.mp hMem with ⟨⟨tname, th⟩, hIn, hSome⟩
         split at hSome
         · rename_i hCond
-          rcases Bool.and_eq_true_iff.mp hCond with ⟨hHypsEmpty, hNotLeak⟩
-          have hThHyps : th.hyps = [] := by
-            cases hh : th.hyps with
-            | nil => rfl
-            | cons _ _ => simp [hh] at hHypsEmpty
-          have hLeakFalse : termLeaksPrivateChecked 1024
-              ((tm.functions.map (·.displayName)).filter (fun n => !(tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none).contains n))
-              ((tm.adts.flatMap fun a =>
-                  if !a.isBuiltin && !a.isOpaqueExternal && !(tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none).contains a.displayName then
-                    a.ctors.map (·.name)
-                  else []) ++
-                (tm.records.filterMap fun r =>
-                  if !r.isOpaqueExternal && !(tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none).contains r.displayName then
-                    some r.displayName
-                  else none))
-              th.concl = false := by
-            simpa only [Bool.not_eq_true'] using hNotLeak
+          simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_iff] at hCond
           split at hSome
-          · rename_i qTh0 hQual
-            injection hSome with hPair
-            have h1 := (Prod.mk.inj hPair).1
-            have h2 := (Prod.mk.inj hPair).2
-            subst h2
-            have hQHyps : qTh0.hyps = [] := by
-              unfold Thm.qualifyModuleConsts at hQual
-              simp only [bind, Except.bind] at hQual
-              split at hQual
-              · cases hQual
-              · split at hQual
-                · cases hQual
-                · split at hQual
-                  · cases hQual
-                  · simp only [Except.ok.injEq] at hQual
-                    subst hQual; rfl
-            exact ⟨hQHyps, tname, th, hIn, h1.symm, hThHyps, hLeakFalse⟩
-          · cases hSome
-        · cases hSome
+          next q hQual =>
+            cases hSome
+            refine ⟨?_, tname, th, hIn, rfl, hCond.1, hCond.2, hQual⟩
+            unfold Thm.qualifyModuleConsts at hQual
+            simp only [bind, Except.bind] at hQual
+            repeat' first | split at hQual | contradiction
+            cases hQual; rfl
+          · contradiction
+        · contradiction
 
 /-- Discriminating regression witness for fail-closed `termLeaksPrivateChecked`:
     a depth-1025 term wrapping a hidden constructor `MkSecret` is treated as leaking (`true`),
@@ -969,6 +888,8 @@ private theorem verifyModuleBody_core_rejects_undischarged_vc
   have hCS : (Layer.core == Layer.shell) = false := rfl
   have hCI : (Layer.core == Layer.ffi) = false := rfl
   have hCC : (Layer.core == Layer.core) = true := rfl
+  have hRetryNil : ∀ exp : HolModuleExport, ∀ t o ds th, exp.forProofs t o [] [] ds th = exp := by
+    intro e t o ds th; simp [HolModuleExport.forProofs, HolModuleExport.retryDescent]
   have hValNil : ∀ f b, validateIsarPreconds tm f b [] = .ok [] := fun _ _ => rfl
   have hRunNil : ∀ f th obs ups, runIsarDecls tm f th obs ups [] = .ok ([], [], []) := fun _ _ _ _ => rfl
   have hAutoF : ∀ th obs init sums, runAutoDischargeVCs tm th obs false init sums = .ok init := by
@@ -978,7 +899,7 @@ private theorem verifyModuleBody_core_rejects_undischarged_vc
   simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw,
     hCF, hCS, hCI, hCC, Option.isSome_none, Option.isNone_none,
     Bool.false_and, Bool.or_false, Bool.false_eq_true, ↓reduceIte,
-    List.filter_nil, exportWithPreconditions, List.isEmpty_nil, hExp, hValNil, Bool.and_false, Bool.not_false, Bool.true_or, withEarlyTermination, hRunNil, hAutoF]
+    List.filter_nil, exportWithPreconditions, List.isEmpty_nil, hExp, hValNil, hRetryNil, Bool.and_false, Bool.not_false, Bool.true_or, withEarlyTermination, hRunNil, hAutoF]
   cases hObs : exp.obligations with
   | nil => exact absurd hObs hNonEmpty
   | cons vc rest =>

@@ -127,6 +127,13 @@ contract also binds callers without proof files. `xylem verify` reports the resu
 generating code. Removing a theorem removes that guarantee; the compiler cannot infer your
 intent or check an unrelated file outside the loaded modules.
 
+You can also sketch a recursive function before proving its `decreases` clause.
+Its **equation** is available to proofs only after the checker establishes descent.
+Until then you can mention it by name and prove unrelated properties, but neither
+you nor an importer can unfold it or its local callers. If a bound comes from an
+imported theorem, a `discharge_all by simp [...]` line can supply it. See the
+[game clock](examples/snake/src/Core/Play.hol) and [termination rules](ROADMAP.md#what-crosses-a-proof-boundary-rounds-7680).
+
 Use `xylem verify --coverage` to preview strict checks. When ready, add to `xylem.toml`:
 
 ```toml

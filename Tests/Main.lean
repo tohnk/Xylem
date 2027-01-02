@@ -10370,7 +10370,7 @@ private def testStage9Batch2HolGapsSuite : IO Unit := do
     "[package]\nname = \"stage9_batch2_hol\"\nentry = \"src/Core/Ledger.xy\"\n\n[verify]\nno_traps_in_core = true\n"
   -- 1. Positive G5 (ediv/emod bounds) + G10 (.hol dot-projection) suite
   IO.FS.writeFile (b2Dir / "src" / "Core" / "Ledger.xy")
-    ("core module Core.Ledger exposing (Hero, World, Account, Tx, defaultWorld, applyFeeOnly, avgPerTx, ringGet, boostHero, divTight, main)\n\n" ++
+    ("core module Core.Ledger exposing (Hero(..), World(..), Account(..), Tx, defaultWorld, applyFeeOnly, avgPerTx, ringGet, boostHero, divTight, main)\n\n" ++
      "record Hero = { hp : Int, shield : Int }\n" ++
      "record World = { hero : Hero, score : Int }\n" ++
      "record Account = { balance : Int, limit : Int, txCount : Int }\n" ++
@@ -10492,6 +10492,13 @@ private def testStage9Batch2HolGapsSuite : IO Unit := do
     "core module Test exposing (Tx, f)\ndata Tx = Deposit Int | Withdraw Int\nf : Tx -> Int\nf tx = case tx\n  | Deposit n -> n\n  | Withdraw n -> n\n"
     "proof Test\nrequires f (tx : Tx) : tx.balance >= 0\ndischarge_all by grind\n"
     "not a record"
+
+  -- G10 neg 3: a valid projection still cannot be required of a client
+  -- whose only view of the record is an opaque type.
+  expectVerifyFail "dot_private_record"
+    "core module Test exposing (Acc, f)\nrecord Acc = { balance : Int }\nf : Acc -> Int\nf a = a.balance\n"
+    "proof Test\nrequires f (a : Acc) : a.balance >= 0\ndischarge_all by grind\n"
+    "public contract for `f`"
 
 private def testStage9Batch3GapsSuite (tc : Toolchain) : IO Unit := do
   let xylemBin : System.FilePath := ".lake/build/bin/xylem"

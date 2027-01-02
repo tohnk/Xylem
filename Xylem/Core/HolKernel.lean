@@ -1175,29 +1175,30 @@ def Thm.refl (t : HolTerm) : Except String Thm := do
   let _ <- holTermWellTyped none t
   .ok (Thm.mk [] (.eq t t))
 
-/-- Bijectively qualify module-local constant names (`c` in `localConsts` -> `modName.c`) inside
-    a `HolTerm`. Preserves types, variables, builtins, and alpha-equivalence. -/
-def renameHolConstsChecked (fuel : Nat) (modName : String) (localConsts : List String)
+/-- The two changes of signature made on a module boundary use the same
+    traversal. Neither operation may rename a *variable*, move a binder or
+    confuse an ADT label with a function. Fail on the first invalid leaf. -/
+def mapSignatureChecked (fuel : Nat) (depthError : String)
+    (goName : String → Except String String) (goTy : HolTy → Except String HolTy)
     (t : HolTerm) : Except String HolTerm :=
   match fuel with
-  | 0 => .error "HOL kernel: constant qualification depth exceeded"
+  | 0 => .error depthError
   | fuel' + 1 =>
-    let go := renameHolConstsChecked fuel' modName localConsts
+    let go := mapSignatureChecked fuel' depthError goName goTy
     match t with
-    | .var _ _ | .intLit _ | .boolLit _ | .charLit _ | .strLit _ | .floatLit _ _ => .ok t
-    | .const n ty =>
-      if localConsts.contains n then .ok (.const s!"{modName}.{n}" ty)
-      else .ok t
+    | .var n ty => do .ok (.var n (<- goTy ty))
+    | .const n ty => do .ok (.const (<- goName n) (<- goTy ty))
+    | .boolLit _ | .charLit _ | .intLit _ | .strLit _ | .floatLit _ _ => .ok t
     | .app f a => do .ok (.app (<- go f) (<- go a))
-    | .lam v vt b => do .ok (.lam v vt (<- go b))
+    | .lam v vt b => do .ok (.lam v (<- goTy vt) (<- go b))
     | .eq l r => do .ok (.eq (<- go l) (<- go r))
     | .not p => do .ok (.not (<- go p))
     | .and l r => do .ok (.and (<- go l) (<- go r))
     | .or l r => do .ok (.or (<- go l) (<- go r))
     | .imp l r => do .ok (.imp (<- go l) (<- go r))
-    | .ite c x y => do .ok (.ite (<- go c) (<- go x) (<- go y))
-    | .forall v vt b => do .ok (.forall v vt (<- go b))
-    | .exists v vt b => do .ok (.exists v vt (<- go b))
+    | .ite c t1 t2 => do .ok (.ite (<- go c) (<- go t1) (<- go t2))
+    | .forall v vt b => do .ok (.forall v (<- goTy vt) (<- go b))
+    | .exists v vt b => do .ok (.exists v (<- goTy vt) (<- go b))
     | .add l r => do .ok (.add (<- go l) (<- go r))
     | .sub l r => do .ok (.sub (<- go l) (<- go r))
     | .mul l r => do .ok (.mul (<- go l) (<- go r))
@@ -1208,12 +1209,26 @@ def renameHolConstsChecked (fuel : Nat) (modName : String) (localConsts : List S
     | .le l r => do .ok (.le (<- go l) (<- go r))
     | .ctorApp adt cn args ty => do
       let args' <- args.mapM go
-      .ok (.ctorApp adt cn args' ty)
+      .ok (.ctorApp adt cn args' (<- goTy ty))
     | .matchCtor s adt arms rty => do
       let s' <- go s
       let arms' <- arms.mapM fun (cn, ps, b) => do
-        .ok (cn, ps, <- go b)
-      .ok (.matchCtor s' adt arms' rty)
+        let ps' <- ps.mapM fun (pn, pt) => do .ok (pn, <- goTy pt)
+        .ok (cn, ps', <- go b)
+      .ok (.matchCtor s' adt arms' (<- goTy rty))
+
+/-- Do not identify a local `f` and a pre-existing `M.f`. A child module
+    `M.Child` is independent, even if it also defines `f`. -/
+def qualifyConst (modName : String) (localConsts : List String) (n : String) : Except String String :=
+  if localConsts.contains n then .ok (modName ++ "." ++ n)
+  else if n.startsWith (modName ++ ".") && localConsts.any (fun c => modName ++ "." ++ c == n) then
+    .error s!"HOL kernel: qualification would capture `{n}`"
+  else .ok n
+
+def renameHolConstsChecked (fuel : Nat) (modName : String) (localConsts : List String)
+    (t : HolTerm) : Except String HolTerm :=
+  mapSignatureChecked fuel "HOL kernel: constant qualification depth exceeded"
+    (qualifyConst modName localConsts) Except.ok t
 
 /-- LCF-sound module-boundary constant qualification for exporting a closed (zero-hypothesis)
     proved theorem across module boundaries (`c` -> `modName.c` for module-local dot-free
@@ -1691,45 +1706,11 @@ def Thm.adtInduction (thy : HolTheory) (adtName : String) (adtArgs : List HolTy)
         let _ <- checkConsistentVarTypes 1024 (concl :: outerHyps)
         .ok (Thm.mk outerHyps concl)
 
-/-- Fail-closed type-variable substitution across a `HolTerm` (`α := T`). -/
+/-- Fail-closed, simultaneous type instantiation on all annotations. -/
 def substTermTyChecked (fuel : Nat) (tyEnv : List (String × HolTy)) (t : HolTerm) :
     Except String HolTerm :=
-  match fuel with
-  | 0 => .error "HOL kernel: type instantiation depth exceeded"
-  | fuel' + 1 =>
-    let go := substTermTyChecked fuel' tyEnv
-    let goTy := substHolTyChecked 64 tyEnv
-    match t with
-    | .var n ty => do .ok (.var n (<- goTy ty))
-    | .const n ty => do .ok (.const n (<- goTy ty))
-    | .boolLit _ | .charLit _ | .intLit _ | .strLit _ | .floatLit _ _ => .ok t
-    | .app f a => do .ok (.app (<- go f) (<- go a))
-    | .lam v vt b => do .ok (.lam v (<- goTy vt) (<- go b))
-    | .eq l r => do .ok (.eq (<- go l) (<- go r))
-    | .not p => do .ok (.not (<- go p))
-    | .and l r => do .ok (.and (<- go l) (<- go r))
-    | .or l r => do .ok (.or (<- go l) (<- go r))
-    | .imp l r => do .ok (.imp (<- go l) (<- go r))
-    | .ite c t1 t2 => do .ok (.ite (<- go c) (<- go t1) (<- go t2))
-    | .forall v vt b => do .ok (.forall v (<- goTy vt) (<- go b))
-    | .exists v vt b => do .ok (.exists v (<- goTy vt) (<- go b))
-    | .add l r => do .ok (.add (<- go l) (<- go r))
-    | .sub l r => do .ok (.sub (<- go l) (<- go r))
-    | .mul l r => do .ok (.mul (<- go l) (<- go r))
-    | .ediv l r => do .ok (.ediv (<- go l) (<- go r))
-    | .emod l r => do .ok (.emod (<- go l) (<- go r))
-    | .neg a => do .ok (.neg (<- go a))
-    | .lt l r => do .ok (.lt (<- go l) (<- go r))
-    | .le l r => do .ok (.le (<- go l) (<- go r))
-    | .ctorApp adt cn args ty => do
-      let args' <- args.mapM go
-      .ok (.ctorApp adt cn args' (<- goTy ty))
-    | .matchCtor s adt arms rty => do
-      let s' <- go s
-      let arms' <- arms.mapM fun (cn, ps, b) => do
-        let ps' <- ps.mapM fun (pn, pt) => do .ok (pn, <- goTy pt)
-        .ok (cn, ps', <- go b)
-      .ok (.matchCtor s' adt arms' (<- goTy rty))
+  mapSignatureChecked fuel "HOL kernel: type instantiation depth exceeded"
+    Except.ok (substHolTyChecked 64 tyEnv) t
 
 /-- Disjunction elimination (`∨E`): given `Γ ⊢ P ∨ Q`, `Δ1, P ⊢ G`, and `Δ2, Q ⊢ G`,
     produce `Γ ∪ (Δ1 \ {P}) ∪ (Δ2 \ {Q}) ⊢ G`. -/

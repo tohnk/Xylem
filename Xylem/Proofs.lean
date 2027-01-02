@@ -40,6 +40,7 @@ import Xylem.Proofs.Core.HolGuards
 import Xylem.Proofs.Core.GuardLower
 import Xylem.Proofs.Core.GuardIncrement
 import Xylem.Proofs.Core.Isar
+import Xylem.Proofs.Core.HolInterface
 import Xylem.Proofs.Core.Compile
 import Xylem.Proofs.Core.Totality
 import Xylem.Proofs.Pure.Diag

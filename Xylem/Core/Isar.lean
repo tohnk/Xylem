@@ -1813,7 +1813,7 @@ def termLeaksPrivateChecked (fuel : Nat) (privateFnNames hiddenCtors : List Stri
   | 0 => true
   | fuel' + 1 =>
     match t with
-    | .const n _ => privateFnNames.contains n
+    | .const n _ => privateFnNames.contains n || hiddenCtors.contains n
     | .app f a =>
       termLeaksPrivateChecked fuel' privateFnNames hiddenCtors f
       || termLeaksPrivateChecked fuel' privateFnNames hiddenCtors a
@@ -1838,34 +1838,37 @@ def termLeaksPrivateChecked (fuel : Nat) (privateFnNames hiddenCtors : List Stri
           || termLeaksPrivateChecked fuel' privateFnNames hiddenCtors b)
     | .var _ _ | .intLit _ | .boolLit _ | .charLit _ | .strLit _ | .floatLit _ _ => false
 
+def TModule.holPublicValues (tm : TModule) : List String :=
+  tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none
+
+/-- Only the defining module can hide a constructor. An open type from
+    another module need not be re-exported by every proof client. -/
+def TModule.holHiddenCtors (tm : TModule) : List String :=
+  let opened := tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none
+  let hidden (name label : String) := name == qualifyName tm.name false label && !opened.contains label
+  let adts := tm.adts.flatMap fun a =>
+    if !a.isBuiltin && !a.isOpaqueExternal && hidden a.name a.displayName then a.ctors.map (·.name)
+    else []
+  let records := tm.records.filterMap fun r =>
+    if !r.isOpaqueExternal && hidden r.name r.displayName then some r.displayName else none
+  adts ++ records
+
+def TModule.leaksPrivate (tm : TModule) : HolTerm → Bool :=
+  let priv := (tm.functions.map (·.displayName)).filter (!tm.holPublicValues.contains ·)
+  termLeaksPrivateChecked 1024 priv tm.holHiddenCtors
+
 /-- Build a `VerifiedInterface` for a verified module `tm`, respecting opaque exports and private
     functions so downstream proofs can unfold transparent exported defs, invoke exported theorems,
     and prove `requires` preconditions without ever inspecting opaque internals. -/
 def buildVerifiedInterface (tm : TModule) (thy : HolTheory)
     (localPreconds : List FnPrecond) (userTheorems : List (String × Thm)) :
     Except VerifyError VerifiedInterface := do
-  let exportedValNames : List String :=
-    tm.exports.filterMap fun ex => if ex.kind == .value then some ex.name else none
-  let openTypeNames : List String :=
-    tm.exports.filterMap fun ex => if ex.kind == .openType then some ex.name else none
-  let localDefNames : List String := tm.functions.map (·.displayName)
-  let privateFnNames : List String :=
-    localDefNames.filter (fun n => !exportedValNames.contains n)
-  let hiddenCtors : List String :=
-    let adtHidden := tm.adts.flatMap fun a =>
-      if !a.isBuiltin && !a.isOpaqueExternal && !openTypeNames.contains a.displayName then
-        a.ctors.map (·.name)
-      else []
-    let recHidden := tm.records.filterMap fun r =>
-      if !r.isOpaqueExternal && !openTypeNames.contains r.displayName then
-        some r.displayName
-      else none
-    adtHidden ++ recHidden
+  let exportedValNames := tm.holPublicValues
+  let localDefNames := tm.functions.map (·.displayName)
   let exportedFns : List String :=
     tm.functions.filterMap fun f =>
       if exportedValNames.contains f.displayName then some f.name else none
-  let leaksPrivate (t : HolTerm) : Bool :=
-    termLeaksPrivateChecked 1024 privateFnNames hiddenCtors t
+  let leaksPrivate := tm.leaksPrivate
   let (exposedDefs, opaqueSigStubs) <-
     tm.functions.foldlM
       (fun (acc : List HolFnDef × List HolFnDef) f =>
@@ -1875,7 +1878,7 @@ def buildVerifiedInterface (tm : TModule) (thy : HolTheory)
           | none => .ok acc
           | some d =>
             let qName := s!"{tm.name}.{f.displayName}"
-            if !leaksPrivate d.body then
+            if !leaksPrivate d.body && !d.precond?.any leaksPrivate then
               match renameHolConstsChecked 1024 tm.name localDefNames d.body with
               | .error msg => .error { file := tm.file, line := 1, message := msg }
               | .ok qBody =>
@@ -1902,7 +1905,10 @@ def buildVerifiedInterface (tm : TModule) (thy : HolTheory)
         | none => .ok acc
         | some f =>
           if exportedValNames.contains f.displayName then
-            match renameHolConstsChecked 1024 tm.name localDefNames pc.prop with
+            if leaksPrivate pc.prop then
+              .error { file := tm.file, line := f.span.startPos.line
+                     , message := s!"public contract for `{f.displayName}` mentions a private helper or hidden constructor; use a public predicate" }
+            else match renameHolConstsChecked 1024 tm.name localDefNames pc.prop with
             | .error msg => .error { file := tm.file, line := 1, message := msg }
             | .ok qProp =>
               .ok (acc ++ [(f.name, { pc with fnName := s!"{tm.name}.{f.displayName}", prop := qProp })])
@@ -1949,6 +1955,41 @@ def stripFromSeeds (thy : HolTheory) (seeds : List String) : HolTheory :=
     thy.defs.map fun d => (d.name, termConstRefsChecked allDefNames 1024 d.body)
   let tainted := closeTaintLoop defRefMap (thy.defs.length + 1) seeds
   { thy with defs := thy.defs.filter (fun d => !tainted.contains d.name) }
+
+/-- When termination is optional, absence of a VC is **not** evidence.
+    Locally and in discovery, remove the unresolved equations and their callers
+    after parsing. With mandatory VCs, `stripTaintedTheory` additionally hides
+    pending equations at each proof step. -/
+def HolModuleExport.proofTheory (ex : HolModuleExport) : HolTheory :=
+  stripFromSeeds ex.theory ex.opaqueRecursion
+
+/-- A relaxed `discharge_all` can certify a nontrivial descent, for example
+    using a proved bound on the tick interval. No recursive equation still
+    in question or theorem subsequently proved in this file is available.
+    Failure merely leaves the corresponding equation opaque. -/
+def HolModuleExport.forProofs (ex : HolModuleExport) (tm : TModule) (opts : HolExportOpts)
+    (pcs : List FnPrecond) (decls : List IsarDecl) (defs : List HolFnDef) (facts : List (String × Thm)) : HolModuleExport :=
+  if ex.opaqueRecursion.isEmpty then ex else
+  let prove? := decls.findSome? fun d => match d with
+    | .dischargeAllDecl tac ln =>
+      let thy := {ex.theory with defs := ex.proofTheory.defs ++ defs}
+      some fun goal => (runTactic tm.file ln thy [] facts tac goal).mapError (·.message)
+    | _ => none
+  ex.retryDescent tm opts pcs prove?
+
+def HolFnDef.signature (d : HolFnDef) : HolFnDef :=
+  { d with body := .const s!"__opaque_{d.name}" d.retTy, precond? := none }
+
+/-- Export at most the equations available locally. Keep their signatures
+    for parsing, including for legitimate proofs that do not unfold them. -/
+def VerifiedInterface.restrictEquations (i : VerifiedInterface) (thy : HolTheory) : VerifiedInterface :=
+  let allowed := thy.defs.map fun d => s!"{i.moduleName}.{d.name}"
+  let keep (d : HolFnDef) := allowed.contains d.name
+  { i with exposedDefs := i.exposedDefs.filter keep
+           opaqueSigStubs := i.opaqueSigStubs ++ (i.exposedDefs.filter fun d => !keep d).map HolFnDef.signature }
+
+def HolModuleExport.publish (ex : HolModuleExport) (i : VerifiedInterface) : VerifiedInterface :=
+  if ex.opaqueRecursion.isEmpty then i else i.restrictEquations ex.proofTheory
 
 /-- Strip all `partial` functions, recursive functions with undischarged `decreases` VCs, and
     every transitive caller of them from `thy.defs` before checking an obligation or theorem. -/
@@ -2258,10 +2299,10 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
   -- Reuse the first pass when there are no active local preconditions.
   let fullExport <-
     match exportWithPreconditions tm optsBase baseExport preconds with
-    | .ok exp => .ok exp
+    | .ok exp => .ok (exp.forProofs tm optsBase allPreconds isar.decls upstreamDefs upstreamThms)
     | .error msg => .error { file := tm.file, line := 1, message := msg }
   let thy : HolTheory :=
-    { fullExport.theory with defs := fullExport.theory.defs ++ upstreamDefs }
+    { fullExport.theory with defs := fullExport.proofTheory.defs ++ upstreamDefs }
 
   -- Execute all explicit `obligation`, `discharge_all`, and `theorem` proofs through the LCF kernel!
   let decls := withEarlyTermination (noTrapsInCore && autoDischarge) fullExport.obligations isar.decls
@@ -2282,7 +2323,8 @@ def verifyModuleBody (tm : TModule) (proofFile? : Option String) (proofSrc? : Op
     | none => pure ()
 
   let iface0 <- buildVerifiedInterface tm fullExport.theory allPreconds userTheorems
-  let iface := { iface0 with containerMakers := ownMakers }
+  let limited := fullExport.publish iface0
+  let iface := { limited with containerMakers := ownMakers }
   let rep : VerifiedModuleReport :=
     { moduleName := tm.name
     , layer := tm.layer
@@ -2328,7 +2370,7 @@ def collectTrapChecks (tm : TModule) (proofFile : String) (proofSrc? : Option St
       pure parsed.decls
   let preconds <- (validateIsarPreconds tm proofFile base.theory decls).mapError (·.message)
   let full <- exportWithPreconditions tm opts base preconds
-  let thy : HolTheory := { full.theory with defs := full.theory.defs ++ upstreamDefs }
+  let thy : HolTheory := { full.theory with defs := full.proofTheory.defs ++ upstreamDefs }
   let decls := withEarlyTermination true full.obligations decls
   -- Proofs written for the ordinary checks need not fit the `unknownCallbacks` ones.
   let (start, signatures, summaries) :=
@@ -2669,9 +2711,9 @@ def collectHammerTargets (tm : TModule) (proofFile? : Option String) (proofSrc? 
   let preconds := allPreconds.filter (fun pc => noTrapsInCore || !pc.trapOnly)
   let fullExport <-
     match exportWithPreconditions tm optsBase baseExport preconds with
-    | .ok exp => .ok exp
+    | .ok exp => .ok (exp.forProofs tm optsBase allPreconds isar.decls upstreamDefs upstreamThms)
     | .error msg => .error { file := tm.file, line := 1, message := msg }
-  let fullThy : HolTheory := { fullExport.theory with defs := fullExport.theory.defs ++ upstreamDefs }
+  let fullThy : HolTheory := { fullExport.theory with defs := fullExport.proofTheory.defs ++ upstreamDefs }
   let obligations := fullExport.obligations.filter (·.kind == "decreases") ++ fullExport.obligations.filter (·.kind != "decreases")
   -- Distinguish a VC covered by an explicit proof from one already certified.
   -- A later directive may depend on a still-open placeholder. Never append a

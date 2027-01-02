@@ -40,6 +40,7 @@ Std.Array.zip	unconditional
 Std.Array.zipRef	unconditional
 Std.Audio.decodeWav	unconditional
 Std.Audio.encodeWav	unconditional
+Std.Audio.mixInto	traps_unless (forall (k : Int). (((0 <= k) /\ ((k < (Array.length voice)) /\ ((0 <= (offset + k)) /\ ((offset + k) < (Array.length dst))))) -> ((Float32.isFinite (Float32.mul (Array.get voice k) gain)) /\ (Float32.isFinite (Float32.add (Array.get dst (offset + k)) (Float32.mul (Array.get voice k) gain))))))
 Std.BTreeMap.contains	unconditional
 Std.BTreeMap.containsBy	unconditional
 Std.BTreeMap.entries	unconditional
@@ -217,6 +218,8 @@ Std.Math.colorPackRgba8	unconditional
 Std.Math.colorRgba	unconditional
 Std.Math.colorToVec4	unconditional
 Std.Math.degToRad	unconditional
+Std.Math.lerpF32	traps_unless (((Float32.lt (Float32.abs (Float32.sub (Float32.mul b (Float32.lit 0.250000)) (Float32.mul a (Float32.lit 0.250000)))) (Float32.lit 85070591730234615865843651857942052864.000000)) -> ((Float32.isFinite (Float32.sub b a)) /\ ((Float32.isFinite (Float32.mul (Float32.sub b a) t)) /\ (Float32.isFinite (Float32.add a (Float32.mul (Float32.sub b a) t)))))) /\ ((~ (Float32.lt (Float32.abs (Float32.sub (Float32.mul b (Float32.lit 0.250000)) (Float32.mul a (Float32.lit 0.250000)))) (Float32.lit 85070591730234615865843651857942052864.000000))) -> ((Float32.isFinite (Float32.sub (Float32.lit 1.000000) t)) /\ ((Float32.isFinite (Float32.mul a (Float32.sub (Float32.lit 1.000000) t))) /\ ((Float32.isFinite (Float32.mul b t)) /\ (Float32.isFinite (Float32.add (Float32.mul a (Float32.sub (Float32.lit 1.000000) t)) (Float32.mul b t))))))))
+Std.Math.lerpF64	traps_unless (((Float.lt (Float.abs (Float.sub (Float.mul b 0.25) (Float.mul a 0.25))) 4.49423283715579e307) -> ((Float.isFinite (Float.sub b a)) /\ ((Float.isFinite (Float.mul (Float.sub b a) t)) /\ (Float.isFinite (Float.add a (Float.mul (Float.sub b a) t)))))) /\ ((~ (Float.lt (Float.abs (Float.sub (Float.mul b 0.25) (Float.mul a 0.25))) 4.49423283715579e307)) -> ((Float.isFinite (Float.sub 1.0 t)) /\ ((Float.isFinite (Float.mul a (Float.sub 1.0 t))) /\ ((Float.isFinite (Float.mul b t)) /\ (Float.isFinite (Float.add (Float.mul a (Float.sub 1.0 t)) (Float.mul b t))))))))
 Std.Math.mat4Identity	unconditional
 Std.Math.mat4RotateX	unconditional
 Std.Math.mat4RotateY	unconditional
@@ -228,8 +231,16 @@ Std.Math.maxF64	unconditional
 Std.Math.minF32	unconditional
 Std.Math.minF64	unconditional
 Std.Math.pi	unconditional
+Std.Math.quatFromAxisAngle	unconditional
 Std.Math.quatIdentity	unconditional
+Std.Math.quatNormalize	unconditional
+Std.Math.radToDeg	traps_unless (Float32.isFinite (Float32.mul rad (Float32.lit 57.295780)))
+Std.Math.rectContains	traps_unless ((Float32.le r.x px) -> ((Float32.isFinite (Float32.add r.x r.w)) /\ (((Float32.lt px (Float32.add r.x r.w)) /\ (Float32.le r.y py)) -> (Float32.isFinite (Float32.add r.y r.h)))))
+Std.Math.rectInset	traps_unless ((Float32.isFinite (Float32.mul pad (Float32.lit 2.000000))) /\ ((Float32.isFinite (Float32.add r.x pad)) /\ ((Float32.isFinite (Float32.add r.y pad)) /\ ((Float32.isFinite (Float32.sub r.w (Float32.mul pad (Float32.lit 2.000000)))) /\ (Float32.isFinite (Float32.sub r.h (Float32.mul pad (Float32.lit 2.000000))))))))
+Std.Math.rectIntersects	traps_unless ((Float32.isFinite (Float32.add b.x b.w)) /\ ((Float32.lt a.x (Float32.add b.x b.w)) -> ((Float32.isFinite (Float32.add a.x a.w)) /\ ((Float32.lt b.x (Float32.add a.x a.w)) -> ((Float32.isFinite (Float32.add b.y b.h)) /\ ((Float32.lt a.y (Float32.add b.y b.h)) -> (Float32.isFinite (Float32.add a.y a.h))))))))
 Std.Math.tau	unconditional
+Std.Math.vec2Normalize	unconditional
+Std.Math.vec3Normalize	unconditional
 Std.Maybe.andThen	unconditional
 Std.Maybe.filter	unconditional
 Std.Maybe.isJust	unconditional

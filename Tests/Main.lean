@@ -11506,6 +11506,20 @@ def testStrictLibrarySuite (_ : Toolchain) : IO Unit := do
     | .error e =>
       if needle.isEmpty then throw <| IO.userError s!"FAIL [strict: {what}]: {e}"
       else expect s!"strict: {what}, got: {e}" (containsSubstr e needle)
+  -- A soft condition for counter arithmetic need not restrict a logical
+  -- equation if recursion independently terminates. A loop using == instead
+  -- of <= would continue forever on negative *mathematical* integers.
+  let counter (stop kind result suffix : String) :=
+    let code := "core module Counter exposing (count)\n\ncount : Int -> Int\n" ++
+      "count n decreases n = case | n " ++ stop ++ " 0 -> n | otherwise -> count (n - 1)\n" ++ suffix
+    let script := "proof Counter\n\n" ++ kind ++ " count (n : Int) : 0 <= n\n\n" ++
+      "theorem stepOutside :\n  count (-1) = " ++ result ++ "\n  by grind [count]\n"
+    verifyProjectModules [("Counter.xy", code)] [("Counter.xy", "Counter.hol", script)] true ["Counter.xy"]
+  check "independent decrease" (counter "<=" "traps_unless" "(-1)" "") ""
+  check "conditional decrease" (counter "==" "traps_unless" "count (-2)" "") "theorem `stepOutside`"
+  check "requires still guards a recursive equation" (counter "<=" "requires" "(-1)" "") "theorem `stepOutside`"
+  check "caller still has to satisfy the soft condition"
+    (counter "<=" "traps_unless" "(-1)" "\nbad : Int\nbad = count (-1)\n") "bad_precondition_count"
   let library := ("Std/Demo.xy", Xylem.Tests.strictLibrary)
   let libraryProof := ("Std/Demo.xy", "Std/Demo.hol", Xylem.Tests.strictLibraryProof)
   for (what, proved, body, needle) in Xylem.Tests.strictCalls do

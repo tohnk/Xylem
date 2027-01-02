@@ -13,8 +13,22 @@ traps_unless scanWavChunks (bs : Array Byte) (pos : Int) (rem : Int) (gotFmt : B
   0 <= pos /\ 0 <= dataSize /\ dataOff + dataSize <= Array.length bs
 traps_unless encodePcm16Loop (samples : Array Float32) (i : Int) (rem : Int) (out : Array Byte) : 0 <= i /\ i + rem <= Array.length samples
 traps_unless wavHeader (sr : Int) (ch : Int) (nSamples : Int) : 1 <= sr /\ sr <= 384000 /\ (ch = 1 \/ ch = 2) /\ 0 <= nSamples /\ nSamples <= 1073741800
+traps_unless synthSineLoop (sr : Int) (freq : Float32) (gain : Float32) (i : Int) (rem : Int) (acc : Array Float32) :
+  0 <= i /\ i + rem <= 4410000
+traps_unless synthSquareLoop (sr : Int) (freq : Float32) (gain : Float32) (i : Int) (rem : Int) (acc : Array Float32) :
+  0 <= i /\ i + rem <= 4410000
+traps_unless synthBeepLoop (sr : Int) (freq : Float32) (gain : Float32) (total : Int) (i : Int) (rem : Int) (acc : Array Float32) :
+  0 <= i /\ i + rem <= 4410000
 traps_unless mixLoop (dst : Array Float32) (voice : Array Float32) (gain : Float32) (i : Int) (j : Int) (rem : Int) :
-  0 <= i /\ 0 <= j /\ i + rem <= Array.length voice
+  0 <= i /\ 0 <= j /\ i + rem <= Array.length voice /\
+  (forall (k : Int). i <= k /\ k < i + rem /\ j + (k - i) < Array.length dst ->
+    isFinite (Array.get voice k * gain) /\ isFinite (Array.get dst (j + (k - i)) + Array.get voice k * gain))
+
+-- Logical indices are mathematical integers. Only the overlapping interval
+-- needs finite products and sums, not the unused parts of either buffer.
+traps_unless mixInto (dst : Array Float32) (voice : Array Float32) (offset : Int) (gain : Float32) :
+  forall (k : Int). 0 <= k /\ k < Array.length voice /\ 0 <= offset + k /\ offset + k < Array.length dst ->
+    isFinite (Array.get voice k * gain) /\ isFinite (Array.get dst (offset + k) + Array.get voice k * gain)
 
 theorem byteAt_range :
   forall (xs : Array Byte) (i : Int). 0 <= i /\ i < Array.length xs -> 0 <= byteAt xs i /\ byteAt xs i <= 255
@@ -354,3 +368,81 @@ theorem mixInto_get :
       (case | k < p \/ p + Array.length xs <= k -> Array.get dst k
             | otherwise -> Std.Math.clampF32 (Array.get dst k + Array.get xs (k - p) * g) (-1.0f32) 1.0f32)
   by grind [mixInto, mixLoop_get]
+
+-- Returning synthesis calls; phase and duration can still overflow.
+
+theorem synthSineLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (sr : Int) (freq : Float32) (g : Float32) (i : Int) (acc : Array Float32).
+    Array.length (synthSineLoop sr freq g i n acc) = Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [synthSineLoop]
+qed
+
+theorem synthSine_invalid :
+  forall (sr : Int) (freq : Float32) (duration : Float32) (g : Float32).
+    sr <= 0 \/ duration <= 0.0f32 ->
+    synthSine sr freq duration g = Wave 44100 1 ([] : Array Float32)
+  by grind [synthSine]
+
+theorem synthSquareLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (sr : Int) (freq : Float32) (g : Float32) (i : Int) (acc : Array Float32).
+    Array.length (synthSquareLoop sr freq g i n acc) = Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [synthSquareLoop]
+qed
+
+theorem synthSquare_invalid :
+  forall (sr : Int) (freq : Float32) (duration : Float32) (g : Float32).
+    sr <= 0 \/ duration <= 0.0f32 ->
+    synthSquare sr freq duration g = Wave 44100 1 ([] : Array Float32)
+  by grind [synthSquare]
+
+theorem synthBeepLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (sr : Int) (freq : Float32) (g : Float32) (total : Int) (i : Int) (acc : Array Float32).
+    Array.length (synthBeepLoop sr freq g total i n acc) = Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [synthBeepLoop]
+qed
+
+theorem synthBeepEnvelope_invalid :
+  forall (sr : Int) (freq : Float32) (duration : Float32) (g : Float32).
+    sr <= 0 \/ duration <= 0.0f32 ->
+    synthBeepEnvelope sr freq duration g = Wave 44100 1 ([] : Array Float32)
+  by grind [synthBeepEnvelope]
+
+theorem sampleCount_range :
+  forall (sr : Int) (d : Float32).
+    0 <= sampleCount sr d /\ sampleCount sr d <= 4410000
+  by grind [sampleCount]
+
+theorem sampleCount_converted :
+  forall (sr : Int) (d : Float32) (n : Int).
+    Float32.toInt (Float32.round (Float32.fromInt sr * d)) = Just n ->
+    sampleCount sr d = (case | n <= 0 -> 0 | n > 4410000 -> 4410000 | otherwise -> n)
+  by grind [sampleCount]
+
+theorem sampleCount_missing :
+  forall (sr : Int) (d : Float32).
+    Float32.toInt (Float32.round (Float32.fromInt sr * d)) = (Nothing : Maybe Int) -> sampleCount sr d = 0
+  by grind [sampleCount]
+
+theorem synthSine_size :
+  forall (sr : Int) (f : Float32) (d : Float32) (g : Float32).
+    0 <= Array.length (synthSine sr f d g).samples /\ Array.length (synthSine sr f d g).samples <= 4410000
+  by grind [synthSine, sampleCount_range, synthSineLoop_length]
+
+theorem synthSquare_size :
+  forall (sr : Int) (f : Float32) (d : Float32) (g : Float32).
+    0 <= Array.length (synthSquare sr f d g).samples /\ Array.length (synthSquare sr f d g).samples <= 4410000
+  by grind [synthSquare, sampleCount_range, synthSquareLoop_length]
+
+theorem synthBeepEnvelope_size :
+  forall (sr : Int) (f : Float32) (d : Float32) (g : Float32).
+    0 <= Array.length (synthBeepEnvelope sr f d g).samples /\ Array.length (synthBeepEnvelope sr f d g).samples <= 4410000
+  by grind [synthBeepEnvelope, sampleCount_range, synthBeepLoop_length]

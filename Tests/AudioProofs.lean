@@ -45,6 +45,38 @@ def overflows : List (String × String) :=
     ("mixInto_gain", source "Array.length &(Audio.mixInto [0.0f32] &[2.0f32] 0 3.0e38f32)"),
     ("mixInto_sum", source "Array.length &(Audio.mixInto [3.0e38f32] &[3.0e38f32] 0 1.0f32)")]
 
+private def mixer := r#"core module Client exposing (single, overlap, clipped, disjoint, repeat)
+import Std.Audio
+
+single : Array Float32
+single = Audio.mixInto [0.5f32] &[0.25f32] 0 2.0f32
+
+overlap : Array Float32
+overlap = Audio.mixInto [0.25f32, 0.5f32] &[0.25f32, -0.5f32] 0 2.0f32
+
+clipped : Array Float32
+clipped = Audio.mixInto [0.5f32] &[2.0f32, 0.01f32] (-1) 3.0e38f32
+
+disjoint : Array Float32 -> &Array Float32 -> Float32 -> Array Float32
+disjoint dst src gain = let n = Array.length &dst in Audio.mixInto dst src n gain
+
+repeat : Int -> Int -> Array Float32
+repeat n p = case | n < 0 -> [] | otherwise -> Audio.mixInto (Array.replicate n 0.5f32) &(Array.replicate n 0.25f32) p 2.0f32
+"#
+
+private def badMixes := [
+  -- Move the huge product from the unused prefix into the overlap.
+  mixer.replace "(-1) 3.0e38f32" "0 3.0e38f32",
+  -- The first pair is fine; the second overflows. Never sample just k=0.
+  mixer.replace "-0.5f32] 0 2.0f32" "3.0e38f32] 0 2.0f32",
+  mixer.replace "[0.5f32] &[0.25f32] 0 2.0f32" "[3.0e38f32] &[3.0e38f32] 0 1.0f32",
+  mixer.replace "replicate n 0.25f32" "replicate n 3.0e38f32"]
+
+private def sampleCounts := ["synthSine", "synthSquare", "synthBeepEnvelope"].flatMap fun name =>
+  let count := fun args => "Array.length &(Audio." ++ name ++ " " ++ args ++ " 0.5f32).samples == "
+  [count "0 1.0f32 3.0e38f32" ++ "0", count "4 1.0f32 (-1.0f32)" ++ "0",
+   count "4 1.0f32 1.1f32" ++ "4", count "1 1.0f32 3.0e38f32" ++ "0"]
+
 private def placements := [
   "Audio.mixInto [0.5f32] &[0.5f32,0.25f32] Int.maxValue 1.0f32 == [0.5f32]",
   "Audio.mixInto [0.5f32] &[0.5f32,0.25f32] Int.minValue 1.0f32 == [0.5f32]",
@@ -56,7 +88,7 @@ private def placements := [
   "Audio.mixInto [0.5f32,0.25f32,0.5f32] &[1.0f32,0.5f32,-4.0f32] 1 1.0f32 == [0.5f32,1.0f32,1.0f32]"]
 
 def boundaries : String :=
-  let checks := placements ++ [encoded, partialStereo, rejected "1" "0" "", rejected "1" "384001" "", rejected "0" "1" "",
+  let checks := placements ++ sampleCounts ++ [encoded, partialStereo, rejected "1" "0" "", rejected "1" "384001" "", rejected "0" "1" "",
     rejected "3" "1" "", encode "1" "1" "" ++ "Ok " ++ bytes (wav (fmt 1 1 ++ dataChunk [])),
     encode "2" "384000" "3.4028235e38f32,-3.4028235e38f32" ++ "Ok " ++ bytes (wav (stereo ++ dataChunk [255,127,1,128])),
     valid, halfFrame, pastEnd, smallFmt, invalid, exact (pcm ++ junk ++ stereo),
@@ -69,7 +101,7 @@ def boundaries : String :=
   "core module Main exposing (main)\nimport Std.Audio\n\nmain : Bool\nmain =\n  " ++
     String.intercalate "\n    && " checks ++ "\n"
 
-private def client := r#"core module Client exposing (decode, encode)
+private def client := r#"core module Client exposing (decode, encode, mix)
 import Std.Audio
 
 decode : &Array Byte -> Result Audio.AudioErr Audio.Wave
@@ -77,6 +109,9 @@ decode bs = Audio.decodeWav bs
 
 encode : &Audio.Wave -> Result Audio.AudioErr (Array Byte)
 encode w = Audio.encodeWav w
+
+mix : Array Float32
+mix = Audio.mixInto [0.5f32] &[0.5f32] 0 1.0f32
 "#
 
 -- Only the public success theorem can justify these multiplications. The
@@ -102,7 +137,9 @@ header w =
 "#
 
 private def mutations : List (String × String × String × String) :=
-  [("readLe32U_exact", "byteAt bs (off + 3) * 16777216", "byteAt bs (off + 3) * 0", truncated (stereo ++ [100,97,116,97,0,0,0,1])),
+  [("mixLoop_get", "(cur + add) (-1.0f32) 1.0f32", "(cur + add) (-1.0f32) 0.5f32",
+    "Audio.mixInto [0.5f32] &[0.5f32] 0 1.0f32 == [1.0f32]"),
+   ("readLe32U_exact", "byteAt bs (off + 3) * 16777216", "byteAt bs (off + 3) * 0", truncated (stereo ++ [100,97,116,97,0,0,0,1])),
    ("readLe16U_exact", "byteAt bs off + byteAt bs (off + 1) * 256", "byteAt bs (off + 1) + byteAt bs off * 256", valid),
    ("readLe16S_exact", "u - 65536", "u - 65535", valid),
    ("nextChunk_padding", "endPos + size % 2", "endPos", exact (junk ++ stereo ++ pcm)),
@@ -126,14 +163,25 @@ private def mutations : List (String × String × String × String) :=
 
 def run : IO Unit := do
   let c <- loadCorpus "Audio" (<- dependencies ["Math"]) (some client)
-  -- Unlike encode/decode, only partial safety is possible for the mixer.
-  -- Keep the index and integer checks closed even in this partial module.
+  -- The mixer is conditional, not unproven. Test the overlap domain at
+  -- callers and ensure a bad condition doesn't disappear in the library.
   let [row] <- IO.ofExcept (verificationCoverage (c.deps.sources ++ [(c.xy, c.source)])
       (c.deps.proofs ++ [(c.xy, c.hol, c.script)]) false [c.xy])
     | throw <| IO.userError "missing Audio coverage"
   let failed := row.unresolved.filter fun (n, _) => n.startsWith "mixLoop_" || n.startsWith "mixInto_"
-  unless failed.length == 2 && failed.all (fun (_, b) => b matches .check _ _ _ "float_finite") do
+  unless failed.isEmpty do
     throw <| IO.userError s!"unexpected mixer obligations: {repr failed}"
+  for (name, b) in row.unresolved do
+    if (name.startsWith "synth" || name.startsWith "sampleCount_") && !(b matches .check _ _ _ "float_finite") then
+      throw <| IO.userError s!"unproved sample count or index: {name}"
+  discard <| strict c.xy c.hol c.source c.script c.deps (some mixer)
+  for bad in badMixes do
+    let sources := c.deps.sources ++ [(c.xy, c.source), ("Client.xy", bad)]
+    let proofs := c.deps.proofs ++ [(c.xy, c.hol, c.script)]
+    discard <| IO.ofExcept (verifyProjectModules sources proofs false ["Client.xy"])
+    match verifyProjectModules sources proofs true ["Client.xy"] with
+    | .error e => unless e.contains "precondition_Std.Audio.mixInto" do throw <| IO.userError e
+    | .ok _ => throw <| IO.userError "unsafe mixer call verified"
   for (good, bad, law, failure) in [
       (rates, rates.replace "w.channels * 2" "Int.maxValue", "decodeWav_format", "byteRate_int_overflow"),
       (header, header.replace "bs 43" "bs 44", "encodeWav_length", "header_index_bounds")] do

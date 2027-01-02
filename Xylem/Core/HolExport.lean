@@ -2521,6 +2521,32 @@ def exportFnDef (tm : TModule) (preconds : List FnPrecond := []) (f : TFn) : Exc
         else .ok none
       .ok { name := f.displayName, params := defParams, retTy := hRet, body := hBody, precond? := guard? }
 
+/-- A trap condition can restrict the sample arithmetic without being needed
+    to justify recursion. For a plain self loop, try the *stronger* check
+    again with no entry premises (not even machine ranges), no contracts,
+    no unfolding and just the branch hypotheses. Do not remove any ordinary
+    VCs. Failure, mutual recursion and `requires` keep the definition guard. -/
+private def independentCounter? (tm : TModule) (ctx : VCContext) (pcs : List FnPrecond)
+    (d : HolFnDef) : Option HolFnDef := do
+  guard (d.precond?.isSome && ctx.emitDecreasesVcs && tm.layer == .core &&
+    pcs.any (fun p => p.fnName == d.name && p.trapOnly))
+  let f <- tm.functions.find? (fun f => f.displayName == d.name)
+  let measure@(.localVar ..) <- f.decreases | none
+  guard (f.params.all (fun (p, _) => p matches .var ..) && f.params.length == d.params.length)
+  guard (tm.functions.all fun g => g.name == f.name ||
+    (ctx.recursive g.name f.name).toOption == some false || (ctx.recursive f.name g.name).toOption == some false)
+  let .ok m := texprToHol 128 tm [] (d.params.map Prod.fst) measure | none
+  let .ok vcs := collectExprVCsAux {ctx with emitTrapVcs := false, upstreamPreconds := []}
+    512 tm f (some m) [] [] d.params [] [] f.body | none
+  let dec := vcs.filter (·.kind == "decreases")
+  guard (!dec.isEmpty)
+  guard (dec.all fun vc =>
+    let goal := HolTerm.mkForalls (d.params ++ vc.extraBinders) (HolTerm.mkImps vc.hyps vc.prop)
+    match freeVarNamesChecked 1024 goal, tacticArith [] goal with
+    | .ok [], .ok h => h.hyps.isEmpty && alphaEq 1024 h.concl goal
+    | _, _ => false)
+  return {d with precond? := none}
+
 /-- `exportModuleToHolWithOpts` for a module whose `containerMakers` are already filled in. -/
 def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
     (opts : HolExportOpts := {}) : Except String HolModuleExport := do
@@ -2636,9 +2662,10 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
                   .ok { name := vcName, fnName := f.displayName, kind := rvc.kind
                       , span := rvc.span, goal := closedGoal : ProofObligation }
             .ok (acc ++ numbered)) []
+    let defs := holDefs.map fun d => (independentCounter? tm ctx preconds d).getD d
     .ok { moduleName := tm.name
         , layer := tm.layer
-        , theory := { adts := holAdts ++ vectorAdts, defs := holDefs ++ numericDefs }
+        , theory := { adts := holAdts ++ vectorAdts, defs := defs ++ numericDefs }
         , obligations := obligations }
 
 /-- Export a typechecked `TModule` to `HolModuleExport` under `HolExportOpts` (Stage 8 modular

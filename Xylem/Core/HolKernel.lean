@@ -2798,6 +2798,7 @@ def ieeeUnits? (bits fractionBits exponentBits : Nat) : Option Int :=
     `FloatOrder`: arithmetic below bounds magnitudes, not representations
     of expressions in the linear solver. -/
 structure FloatBounds extends FloatOrder where
+  zero : HolTerm
   one : Nat
   largest : Nat
   literal : HolTerm → Option Int
@@ -2809,6 +2810,7 @@ structure FloatBounds extends FloatOrder where
 
 def bounds64 : FloatBounds :=
   { order64 with
+    zero := .floatLit "0.0" 0.0
     one := 2^1074, largest := (2^53 - 1) * 2^2045
     literal := fun t => match t with
       | .floatLit _ x => ieeeUnits? x.toBits.toNat 52 11
@@ -2818,6 +2820,7 @@ def bounds64 : FloatBounds :=
 
 def bounds32 : FloatBounds :=
   { order32 with
+    zero := .float32Lit "0.0" 0.0
     one := 2^149, largest := (2^24 - 1) * 2^253
     literal := fun t => match t with
       | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ x) =>
@@ -2867,13 +2870,45 @@ def limit (f : FloatBounds) (pos neg : List HolTerm) (x : HolTerm) : Nat :=
 def rounded (f : FloatBounds) (num den : Nat) : Option Nat :=
   if 0 < den ∧ num ≤ f.largest * den then some (min f.largest (2 * num / den)) else none
 
-def binary (f : FloatBounds) (t a b : HolTerm) (u v : Nat) : Option Nat :=
+/-- A *positive* literal floor on a divisor. A negated comparison is
+    usable only after the divisor itself has been proved finite. -/
+def floorAt (f : FloatBounds) (x : HolTerm) (affirm : Bool) (p : HolTerm) : Nat :=
+  match p with
+  | .app (.app _ a) b =>
+    let c := if affirm then a else b
+    let l := if affirm then c else x
+    let r := if affirm then x else c
+    if alphaEq 1024 p (f.le l r) || alphaEq 1024 p (f.lt l r) then
+      ((f.constant c).getD 0).toNat
+    else 0
+  | _ => 0
+
+def divisor (f : FloatBounds) (pos neg : List HolTerm) (x : HolTerm) : Nat :=
+  match f.constant x with
+  | some i => i.natAbs
+  | none =>
+    let best := fun affirm b p => max b (f.floorAt x affirm p)
+    neg.foldl (best false) (pos.foldl (best true) 0)
+
+/-- Bound the actual rounded tree of squares and sums, not the exact
+    dot product. The input callback must establish finite leaf bounds. -/
+def squares (f : FloatBounds) (leaf : HolTerm → Option Nat) : Nat → HolTerm → Option Nat
+  | n+1, t@(.app (.app _ a) b) =>
+    if alphaEq 1024 t (f.mul a a) then do
+      let u ← leaf a
+      f.rounded (u * u) f.one
+    else if alphaEq 1024 t (f.add a b) then do
+      let u ← f.squares leaf n a
+      let v ← f.squares leaf n b
+      f.rounded (u + v) 1
+    else none
+  | _, _ => none
+
+def binary (f : FloatBounds) (pos neg : List HolTerm) (t a b : HolTerm) (u v : Nat) : Option Nat :=
   if alphaEq 1024 t (f.mul a b) then f.rounded (u * v) f.one
   else if alphaEq 1024 t (f.add a b) || alphaEq 1024 t (f.sub a b) then f.rounded (u + v) 1
   else if alphaEq 1024 t (f.div a b) then
-    match f.constant b with
-    | some d => f.rounded (u * f.one) d.natAbs
-    | none => none
+    f.rounded (u * f.one) (f.divisor pos neg b)
   else none
 
 def un (f : FloatBounds) (t a : HolTerm) (u : Nat) : Option Nat :=
@@ -2896,10 +2931,13 @@ def bound (f : FloatBounds) (les : List HolLin) (pos neg : List HolTerm) : Nat �
         | .app (.app _ a) b => do
           let u ← f.bound les pos neg n a
           let v ← f.bound les pos neg n b
-          f.binary t a b u v
-        | .app _ a => do
-          let u ← f.bound les pos neg n a
-          f.un t a u
+          f.binary pos neg t a b u v
+        | .app _ a =>
+          if alphaEq 1024 t (f.unary "sqrt" a) && f.constant f.zero == some 0 then
+            (f.squares (f.bound les pos neg n) n a).map fun _ => f.largest
+          else do
+            let u ← f.bound les pos neg n a
+            f.un t a u
         | _ => none
       match derived with
       | some u => some (min u (f.limit pos neg t))
@@ -2914,27 +2952,40 @@ def edge (f : FloatBounds) (les : List HolLin) (pos neg : List HolTerm) (n : Nat
   (f.constant x).orElse fun _ => (f.bound les pos neg n x).map fun (u : Nat) =>
     if lower then -(u : Int) else (u : Int)
 
+/-- To prove a comparison, separate the upper edge of the left from the
+    lower edge of the right. To refute it, check the opposite edges. Both
+    sides must be finite, including for a negated strict comparison. -/
 def compareBound (f : FloatBounds) (les : List HolLin) (pos neg : List HolTerm) (n : Nat)
-    (t : HolTerm) : Bool :=
+    (affirm : Bool) (t : HolTerm) : Bool :=
   match t with
   | .app (.app _ a) b =>
-    match f.edge les pos neg n false a, f.edge les pos neg n true b with
-    | some l, some r => (l ≤ r && alphaEq 1024 t (f.le a b)) || (l < r && alphaEq 1024 t (f.lt a b))
+    match f.edge les pos neg n (!affirm) a, f.edge les pos neg n affirm b with
+    | some l, some r => ((decide (l ≤ r) == affirm) && alphaEq 1024 t (f.le a b)) ||
+                        ((decide (l < r) == affirm) && alphaEq 1024 t (f.lt a b))
     | _, _ => false
   | _ => false
+
+/-- A proven divisor floor can also discharge the separate nonzero VC. -/
+def separated (f : FloatBounds) (les : List HolLin) (pos neg : List HolTerm) (n : Nat)
+    (x y : HolTerm) : Bool :=
+  match f.constant y with
+  | some i => i.natAbs < f.divisor pos neg x && (f.bound les pos neg n x).isSome
+  | none => false
 
 end FloatBounds
 
 def distinctFloatLits (a b : HolTerm) : Bool := bounds64.distinct a b || bounds32.distinct a b
 
-/-- Decide a positive atom, never infer an operand's finiteness from the
+/-- Decide an atom at the given polarity; never infer an operand's finiteness from the
     very operation being checked. -/
-def knownFloat (fuel : Nat) (les : List HolLin) (pos neg : List HolTerm) (t : HolTerm) : Bool :=
+def knownFloat (affirm : Bool) (fuel : Nat) (les : List HolLin) (pos neg : List HolTerm) (t : HolTerm) : Bool :=
   match t with
-  | .app (.const "Float.isFinite" (.arrow .float .bool)) x => (bounds64.bound les pos neg fuel x).isSome
-  | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) x => (bounds32.bound les pos neg fuel x).isSome
-  | .app (.app (.const "Float.le" _) _) _ | .app (.app (.const "Float.lt" _) _) _ => bounds64.compareBound les pos neg fuel t
-  | .app (.app (.const "Float32.le" _) _) _ | .app (.app (.const "Float32.lt" _) _) _ => bounds32.compareBound les pos neg fuel t
+  | .eq a b => !affirm && (bounds32.separated les pos neg fuel a b || bounds64.separated les pos neg fuel a b
+    || bounds32.separated les pos neg fuel b a || bounds64.separated les pos neg fuel b a)
+  | .app (.const "Float.isFinite" (.arrow .float .bool)) x => affirm && (bounds64.bound les pos neg fuel x).isSome
+  | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) x => affirm && (bounds32.bound les pos neg fuel x).isSome
+  | .app (.app (.const "Float.le" _) _) _ | .app (.app (.const "Float.lt" _) _) _ => bounds64.compareBound les pos neg fuel affirm t
+  | .app (.app (.const "Float32.le" _) _) _ | .app (.app (.const "Float32.lt" _) _) _ => bounds32.compareBound les pos neg fuel affirm t
   | _ => false
 
 /-- Canonical term order lets `tightenHolLin` see `a ≠ b` in either direction. -/
@@ -2948,7 +2999,7 @@ def rankDiff (ka kb : String) : HolLin :=
     including when negating a comparison. -/
 def FloatOrder.cuts (o : FloatOrder) (les : List HolLin) (pos : List HolTerm)
     (affirm : Bool) (t : HolTerm) : List (Bool × HolLin) :=
-  let finite (x : HolTerm) := pos.any (alphaEq 1024 (o.finite x)) || knownFloat 16 les pos [] (o.finite x)
+  let finite (x : HolTerm) := pos.any (alphaEq 1024 (o.finite x)) || knownFloat true 16 les pos [] (o.finite x)
   let args? := match t with
     | .app (.app _ a) b | .eq a b => some (a,b)
     | _ => none
@@ -2997,7 +3048,8 @@ def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFac
         if hasConstClash les1 then true
         else
           if facts.eqPairs.any (fun (a, b) => distinctFloatLits a b) ||
-             facts.negAtoms.any (knownFloat 16 les1 facts.posAtoms facts.negAtoms) ||
+             facts.negAtoms.any (knownFloat true 16 les1 facts.posAtoms facts.negAtoms) ||
+             facts.posAtoms.any (knownFloat false 16 les1 facts.posAtoms facts.negAtoms) ||
              order64.clash les1 facts.posAtoms facts.negAtoms ||
              order32.clash les1 facts.posAtoms facts.negAtoms then true
           else

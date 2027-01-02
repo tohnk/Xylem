@@ -68,6 +68,17 @@ fourccEq bs off c0 c1 c2 c3 =
 
 -- === Procedural Synthesizers ===
 
+-- A conversion failure (including a finite value out of Int range)
+-- produces no frames. Cap only after successful conversion, as before.
+sampleCount : Int -> Float32 -> Int
+sampleCount sampleRate durationSec =
+  case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec))
+    | Just n
+      | n <= 0 -> 0
+      | n > 4410000 -> 4410000
+      | otherwise -> n
+    | Nothing -> 0
+
 synthSineLoop : Int -> Float32 -> Float32 -> Int -> Int -> Array Float32 -> Array Float32
 synthSineLoop sr freq gain i rem acc decreases rem =
   case
@@ -83,14 +94,7 @@ synthSine sampleRate freqHz durationSec gain =
   case
     | sampleRate <= 0 || durationSec <= 0.0f32 -> Wave { sampleRate = 44100, channels = 1, samples = [] }
     | otherwise ->
-      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec))
-            | Just n
-              | n < 0 -> 0
-              | otherwise ->
-                case
-                  | n > 4410000 -> 4410000
-                  | otherwise -> n
-            | Nothing -> 0
+      let count = sampleCount sampleRate durationSec
           g = Math.clampF32 gain 0.0f32 1.0f32
       in Wave { sampleRate = sampleRate, channels = 1, samples = synthSineLoop sampleRate freqHz g 0 count [] }
 
@@ -111,14 +115,7 @@ synthSquare sampleRate freqHz durationSec gain =
   case
     | sampleRate <= 0 || durationSec <= 0.0f32 -> Wave { sampleRate = 44100, channels = 1, samples = [] }
     | otherwise ->
-      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec))
-            | Just n
-              | n < 0 -> 0
-              | otherwise ->
-                case
-                  | n > 4410000 -> 4410000
-                  | otherwise -> n
-            | Nothing -> 0
+      let count = sampleCount sampleRate durationSec
           g = Math.clampF32 gain 0.0f32 1.0f32
       in Wave { sampleRate = sampleRate, channels = 1, samples = synthSquareLoop sampleRate freqHz g 0 count [] }
 
@@ -142,14 +139,7 @@ synthBeepEnvelope sampleRate freqHz durationSec gain =
   case
     | sampleRate <= 0 || durationSec <= 0.0f32 -> Wave { sampleRate = 44100, channels = 1, samples = [] }
     | otherwise ->
-      let count = case Float32.toInt (Float32.round (Float32.fromInt sampleRate * durationSec))
-            | Just n
-              | n < 1 -> 0
-              | otherwise ->
-                case
-                  | n > 4410000 -> 4410000
-                  | otherwise -> n
-            | Nothing -> 0
+      let count = sampleCount sampleRate durationSec
           g = Math.clampF32 gain 0.0f32 1.0f32
       in case
         | count == 0 -> Wave { sampleRate = sampleRate, channels = 1, samples = [] }

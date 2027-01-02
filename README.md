@@ -563,13 +563,14 @@ on quantization error. A bound on the absolute value works too:
 degrees : Float32 -> Float32
 degrees x =
   case
-    | Float32.abs x <= 1000.0f32 -> x * 57.29578f32
+    | Float32.abs x <= 1000.0f32 -> Math.radToDeg x
     | otherwise -> 0.0f32
 ```
 
 Replacing `Float32.abs x` with `x` loses the lower bound: a large negative
-input can still overflow. This example checks the multiplication directly;
-`Math.radToDeg` does not yet publish a strict caller contract.
+input can still overflow. The strict caller proves `isFinite (x * 57.29578f32)`
+from the guard. The library has to prove this condition really suffices;
+there is no runtime evaluation of the proof formula.
 [Numerical rules](ROADMAP.md#bounded-floating-point-arithmetic-round-12),
 [contract comparison](ROADMAP.md#numerical-contracts-and-mixer-boundaries-round-15).
 
@@ -601,11 +602,23 @@ xylem verify --coverage
 - **Blockers** include source locations and check kinds. Each unproven public function is
   attributed to its first blocker, so one check can account for several functions.
 
-At the [round 15 checkpoint](ROADMAP.md#numerical-contracts-and-mixer-boundaries-round-15),
-333 of 360 public `core` functions (92.5%) are strict-compatible: 331
-unconditional and two conditional. Strict clients can use `Audio.decodeWav`
-and `Audio.encodeWav` even though `Audio.mixInto` can overflow. The 27
-remaining functions each have a concrete input that traps today.
+At the [round 20 checkpoint](ROADMAP.md#mixer-overlap-and-synthesis-bounds-round-20),
+344 of 360 public `core` functions (95.6%) are strict-compatible: 335
+unconditional and nine conditional. For example, `Audio.mixInto` checks
+multiplication and addition **only in the overlap**. The first product
+below would overflow, but its destination would be at index `-1`, so
+it is never evaluated. The strict importer needs no handwritten proof:
+
+```elm
+core module Client exposing (clipped)
+import Std.Audio
+
+clipped : Array Float32
+clipped = Audio.mixInto [0.5f32] &[2.0f32, 0.01f32] (-1) 3.0e38f32
+```
+
+Change `(-1)` to `0` and the first sample overlaps: strict verification
+rejects the call. [Positive and negative examples](Tests/AudioProofs.lean).
 
 With `[verify] no_traps_in_core = false` (the default), missing **strict-only** proofs are
 informational. Ordinary verification errors still fail. With `true`, a blocked project

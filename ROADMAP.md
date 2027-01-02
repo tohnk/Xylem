@@ -4,7 +4,56 @@
 tracks implementation milestones. This document sets priorities for upcoming work, not new
 language rules or a list of features available today.
 
-## Next: proof automation and standard-library proofs
+## Elm-inspired application architecture
+
+**One way to organize state and effects, not one way to draw a screen.** Make the
+Elm Architecture an idiomatic option in Xylem through ordinary libraries and examples.
+Start with two applications: an offline model of an agent session, as a step toward a
+server-first Freehand port, and [Snake](examples/snake). Keep the language small. Don't
+add keywords, a fifth layer, an effect system or a compulsory application runtime.
+
+| Layer | Responsibility | Session example | Game example |
+|---|---|---|---|
+| `core` | Own the model; turn typed messages into a new model and descriptions of work. | Submission, streaming, cancellation, request IDs | Seed, input, simulation ticks, collision rules |
+| `format` | Decode boundary events and build a view from a borrow of the model. | Wire records, escaped HTML | Input mapping, geometry, immediate-mode widgets |
+| `shell` | Own linear resources, order events, manage subscriptions and run commands. | Persistence, workers, eventual HTTP service | Clock, window, GPU submission, audio |
+| `ffi` | Keep OS and device bindings small and reusable. | Transport and database bindings | Graphics and audio bindings |
+
+A useful starting shape is `update : Msg -> Model -> (Model, Array Command)` and
+`view : &Model -> View`. Commands are data, not closures over handles. A transition
+with at most one command can use `Maybe` or a small sum type. A simulation can batch
+inputs and reuse owned buffers. Neither a command array per entity nor a virtual DOM
+per frame is required. Keep simulation time distinct from presentation time.
+
+Record **inputs**, including external results, seeds and ticks, in order. Replay must
+reconstruct the model without running an old tool, starting a second request or playing
+sound. Exercise cancellation, stale messages and duplicate delivery. Write the useful
+`.hol` laws beside the pure code and test the real shell separately. Extract a shared
+library only where both applications demonstrate the need for it.
+
+For Freehand, the server should own durable session state; browser-only details such as
+scroll position and focus can stay local. Aim for Xylem application code over reusable
+platform adapters. Keep semantic HTML and native game rendering separate. Test against
+synthetic events first. A production HTTP listener, browser transport and compatibility
+with the original WebUI need their own design and tests, starting local-only. Do not
+assume a new compiler backend, a public agent endpoint or a full UI framework.
+
+### Application campaign: rounds 16–30
+
+- **16–20 · Numerical foundations:** check caller contracts and intermediate overflow;
+  investigate interpolation, normalization, quaternions and audio on real inputs. Keep
+  compatibility tests for previously successful results and witnesses for genuine traps.
+- **21–25 · Streaming and sessions:** verify the incremental SSE parser, then drive a
+  small session model with synthetic messages. Exercise cancellation, replay and storage
+  without accounts, provider requests or execution of recorded tools.
+- **26–30 · Games and presentation:** move simulation rules into `core`, reuse the same
+  transitions for headless and interactive play, test deterministic replay and try an
+  escaped, typed HTML view. Evaluate which patterns should become libraries.
+
+At each checkpoint run the full regression suite and record what is checked, what is
+only exercised by examples, and what still requires a design decision.
+
+## Proof automation and standard-library proofs
 
 **The author chooses the property. The hammer should find a readable proof that still checks
 with every external solver removed.** Keep the executable language small. Use real library
@@ -725,9 +774,9 @@ across `std`. No matrix code changed.
 
 A conditional theorem about a function's result is **not** permission to
 call a possibly trapping implementation. The [Math suite](Tests/MathProofs.lean)
-checks two candidate `traps_unless` policies by adding each to an in-memory
-copy of the real `Std.Math` proof and verifying a separate importer. Neither
-policy is in the published interface.
+compared two candidate `traps_unless` policies on the round 15 implementation
+using the real `Std.Math` proof and a separate importer. See rounds 16–17 for
+the published conditions and the new overflow branch.
 
 | Strict call | Fixed input limits | Finiteness of each operation |
 |---|---|---|
@@ -776,13 +825,133 @@ Each of the 27 remaining exports has a concrete trap in its current domain:
   invalid roots and invalid edges returned by the callback. Checking only
   the roots would not suffice.
 
-**Next decision:** for new strict callers, prefer per-operation conditions
+**Recommendation at round 15:** for new strict callers, prefer per-operation conditions
 on `radToDeg` and both `lerp`s over arbitrary input cutoffs. Separately,
 consider more stable algorithms where the mathematical answer fits but an
 intermediate does not (interpolation across opposite extremes, normalization
 of large vectors). Check rounding and compatibility before changing behavior.
 For the mixer, any sample-domain guarantee need only cover the overlap.
 Do not turn trap witnesses into unconditional guarantees by relaxing checks.
+
+### Checked angle and rectangle contracts (round 16)
+
+[`Std.Math`](std/Std/Math.hol) publishes a strict `radToDeg` condition on the
+actual product. `rectContains` (half-open), `rectIntersects` (strict overlap)
+and `rectInset` check the additions, multiplications and subtractions they
+execute. For example `x = w = 3e38` has no representable right edge. A
+point left of `x` still gives a safe miss: the first comparison fails and
+no sum is required. The [kernel](Xylem/Core/HolKernel.lean) can now refute a
+positive comparison as well as prove one via separated finite intervals;
+[Lean proof](Xylem/Proofs/Core/HolKernel.lean). A [strict importer](Tests/MathProofs.lean)
+checks both cases, including an overflowing hit-test path that must fail.
+The symmetry law describes results, not identical evaluation paths or
+identical trap domains when reversing the two rectangles.
+
+### Interpolation across extreme endpoints (round 17)
+
+`lerpF32` and `lerpF64` retain `a + (b - a) * t` when the rounded difference
+fits. To test that **before subtracting** they compute the difference at
+quarter scale and compare its magnitude with 2^126 or 2^1022. Power-of-two
+scaling preserves the significands at the overflow boundary (an operand
+small enough to underflow cannot affect that decision). Only the overflowing
+case uses `a * (1 - t) + b * t`. This fixes the opposite-extremes midpoint
+and leaves extrapolation available. It is not a guarantee of correctly
+rounded real interpolation or a solution to overflow in every later operation.
+
+- The strict contracts follow both branches, including intermediate checks.
+  As before, a sufficient interval proof can be conservative: not every
+  successful call, in particular a cancelling wide sum, is proved automatically.
+- [Four laws](std/Std/Math.hol) check the two formulas against the scaled
+  guard; [interpreter and native tests](Tests/MathProofs.lean) check both
+  sides of the half-ULP tie above maxFinite, endpoint cancellation, the
+  rounded quarter blend, the midpoint and real extrapolation traps. The
+  switch's IEEE threshold is regression-tested, not a formal IEEE proof.
+
+### Vectors and guarded division (round 18)
+
+[`vec2Normalize` and `vec3Normalize`](std/Std/Math.xy) are now safe on all
+finite inputs. Keep the original computation up to `1e18` per lane. For
+larger vectors multiply by `2^-70` **before** squaring. This brings even
+`maxFinite` below `3e17` and leaves at least one component above the existing
+`1e-6` cutoff. Multiply the reciprocal by the scale and apply it to the
+original vector: tiny lanes need not disappear in an intermediate scaled
+buffer. The small-vector result remains zero. Raw `VecN.length` itself
+can still trap; these guarantees belong to the normalization functions.
+
+- [Lean](Xylem/Proofs/Core/HolKernel.lean) derives nonnegativity of each
+  rounded square and partial sum from the existing rounding-error bound
+  before applying the finite square-root rule. A positive literal lower
+  bound on a **finite** divisor justifies both nonzero and magnitude checks,
+  including after short-circuiting past `len <= epsilon`. No new primitive
+  assumptions. A product of distinct values is not a square.
+- [Eight HOL laws](std/Std/Math.hol) cover the cutoff, both formulas and
+  component finiteness. [Tests](Tests/MathProofs.lean) compare ordinary
+  results bit-for-bit, including a very small lane and signed zero, and
+  exercise extreme magnitudes and subnormals. This isn't a formal proof
+  of equality to the old algorithm for every previously successful input,
+  nor of an exactly unit result. On the `3e38` axis the result is one
+  single-precision step below `1.0`, rather than a trap.
+
+### Quaternion and vector proof reuse (round 19)
+
+`quatNormalize` uses the same adjustment for four lanes, returning identity
+for negligible input. `quatFromAxisAngle` now benefits from the checked
+`vec3Normalize_finite` law. Both are safe unconditionally. [Nine new laws](std/Std/Math.hol)
+cover identity, scaling, the component equations, finiteness and the cosine
+bound. These don't imply exact orthogonality or validate a nonzero axis.
+
+[Hammer](Xylem/Pure/HammerPlan.lean) can choose a postcondition by the
+producer of the fields rather than the first projected field. The same
+checked conjunction justifies a strict client reading only `.z`. Constructed
+record arguments are reduced before proving guards. Removing the component
+law or multiplying by an unbounded factor loses the automatic proof.
+
+The old `mat4FromQuat` counterexample now returns a matrix. Its arithmetic
+is still **unproved**: knowing every output component is finite does not
+by itself bound products. The remaining coverage gaps are therefore no
+longer in one-to-one correspondence with confirmed traps. `mat4LookAt`
+still overflows for opposite extreme positions, before normalization;
+`quatMul` and `quatRotateVec3` retain real witnesses on non-unit inputs.
+
+### Mixer overlap and synthesis bounds (round 20)
+
+[`mixInto`](std/Std/Audio.hol) is conditionally available to strict callers.
+For each **source** index `k` with a destination at `offset + k`, prove
+`voice[k] * gain` finite and the sum with that destination finite. No condition
+on samples outside the overlap; no runtime scan. The private invariant is over
+the **unread suffix**: setting the current destination cannot change any later
+one. The indexing in the formula uses mathematical integers, not a potentially
+trapping executable `offset + k`.
+
+- [Strict importer and negative controls](Tests/AudioProofs.lean): repeated
+  samples of arbitrary nonnegative length at any offset, disjoint arbitrary
+  arrays, and small literal buffers. Shifting an unsafe product into the overlap,
+  overflowing only the second product, or overflowing only the sum fails. The
+  corresponding ordinary builds remain legal and retain their runtime checks.
+- [Step proofs](Xylem/Core/HolSteps.lean) specialize quantified conjuncts,
+  check equal indices by arithmetic and congruence, and can split reads of small
+  literal buffers (up to eight elements, subject to the existing case budget).
+- A `traps_unless` for a recursive worker normally restricts unfolding to its
+  proven domain. For a simple self loop [the exporter](Xylem/Core/HolExport.lean)
+  can independently recheck **all** decreases with the kernel using just path
+  hypotheses, no contract or entry bounds. Only then may a behavioral proof
+  unfold the equation outside the trap condition. This preserves the original
+  mixer laws. All ordinary safety, call and termination obligations remain.
+  A loop counting down to `== 0` rather than `<= 0` fails this independent check;
+  `requires` never takes this path. [Regressions](Tests/Main.lean).
+
+The three synthesizers now share one count calculation. Twelve additional
+[HOL laws](std/Std/Audio.hol) check invalid-input behavior, the successful and
+failed count conversions, each worker's exact growth and a maximum of 4,410,000
+samples on return. All count/index checks in the synthesizers close. The cap is
+**after** multiplying rate by duration; the phase can also overflow. Only
+finiteness, not useful numerical bounds, follows for `Float32.fromInt` in the
+current model. No new conversion axiom or unwieldy public condition was added.
+
+**Checkpoint:** 344/360 public standard-library core functions are strict-compatible
+(335 unconditional, nine conditional), up from 333/360. The 37 new Math and Audio
+laws replay offline. Of the 16 remaining functions, 12 are in Math, three in Audio
+and one in GcArena. This is a safety count, not full behavioral coverage.
 
 ### Structural benchmark
 

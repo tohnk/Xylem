@@ -110,6 +110,11 @@ private def specialize (prove : HolTerm -> Except String Thm) (args : List HolTe
     | _ => return th
 
 private def trigger : HolTerm -> HolTerm
+  -- A result record can expose all its numeric fields together. Match
+  -- the producer, not just the first projection: the caller might only
+  -- need (normalize v).z.
+  | .and (.app (.const "Float.isFinite" _) (.matchCtor call@(.app ..) ..)) _
+  | .and (.app (.const "Float32.isFinite" _) (.matchCtor call@(.app ..) ..)) _ => call
   -- On specialization both the endpoint and the bounded term may be
   -- applications. Keep matching the middle of a two-sided float range.
   | .and (.app (.app (.const "Float.le" _) _) r) (.app (.app (.const "Float.le" _) _) _)
@@ -139,7 +144,7 @@ private def atTypes (rule : Thm) (pat t : HolTerm) : Option Thm := do
   if types.isEmpty then return rule
   (Thm.typeInst types rule).toOption
 
-private def instanceAt (ctx : List HolTerm) (facts rules : List Thm) (rule : Thm) (t : HolTerm) : Option Thm := do
+private def instanceAt (thy : HolTheory) (ctx : List HolTerm) (facts rules : List Thm) (rule : Thm) (t : HolTerm) : Option Thm := do
   let (_, body) := conclusion 24 rule.concl
   let pat := trigger body
   guard (canTrigger pat)
@@ -162,6 +167,11 @@ private def instanceAt (ctx : List HolTerm) (facts rules : List Thm) (rule : Thm
         let some args := bs.mapM (fun (v, _) => subst.lookup v) | continue
         if let .ok pr := specialize (proveGuard ctx facts) args 24 h then
           if alphaEq 256 pr.concl p then return pr
+    -- Instantiating a record argument with a constructor can introduce
+    -- fresh matches into the guard, e.g. finite ((Vec3 x y z).x).
+    if (collectSubterms 32 p []).any (· matches .matchCtor (.ctorApp ..) ..) then
+      let (q, step) <- reduceTermWithProof 32 thy p
+      if !alphaEq 256 p q then return <- Thm.eqMp (<- Thm.sym step) (<- proveGuard ctx facts q)
     proveGuard ctx facts p
   let result <- (specialize prove args 24 typed).toOption
   guard (alphaEq 1024 (trigger result.concl) t)
@@ -173,7 +183,7 @@ private def instanceAt (ctx : List HolTerm) (facts rules : List Thm) (rule : Thm
 /-- Inner calls first: for `get (map (map xs f) g) j`, a size theorem on the
     inner map can justify a read of the outer map. Include the lengths needed
     for those reads even if the goal itself mentions only `get`. -/
-private def instances (ctx : List HolTerm) (rules : List Thm) (goal : HolTerm) : List Thm :=
+private def instances (thy : HolTheory) (ctx : List HolTerm) (rules : List Thm) (goal : HolTerm) : List Thm :=
   let terms := collectSubterms 48 goal []
   let lengths := (ctx.foldl (fun ts h => collectSubterms 32 h ts) terms).filterMap fun t => do
     guard (t matches .app ..)
@@ -185,12 +195,21 @@ private def instances (ctx : List HolTerm) (rules : List Thm) (goal : HolTerm) :
     if !canTrigger t then facts else
     rules.foldl (fun acc rule =>
       if acc.length >= 32 then acc else
-      match instanceAt ctx acc rules rule t with
+      match instanceAt thy ctx acc rules rule t with
       | some th => if acc.any (fun h => alphaEq 256 h.concl th.concl) then acc else acc ++ [th]
       | none => acc) facts) []
 
 private def close (ctx : List HolTerm) (g : HolTerm) : Except String Thm := do
   if let .eq l r := g then return <- congr ctx 32 l r
+  -- The same array cell may be written with different cursor arithmetic
+  -- in a guarded invariant, e.g. dst[j + (k - i)] at k = i.
+  if let .app (.const name _) _ := g then
+    if (name == "Float.isFinite" || name == "Float32.isFinite") &&
+        (termConstRefsChecked [] 32 g).contains "Array.get" then
+      for p in ctx do
+        let .app (.const pred _) _ := p | continue
+        if name != pred then continue
+        if let .ok eq := congr ctx 24 p g then return <- Thm.eqMp eq (<- Thm.assume p)
   if let .app (.app (.const "String.isBoundary" _) s) i := g then
     for h in ctx do
       let .app (.app (.const "String.isBoundary" _) r) j := h | continue
@@ -503,15 +522,22 @@ def headName? : HolTerm -> Option String
   | .const n _ => some n
   | _ => none
 
+/-- A conjunction of finite observations of a returned record or vector. -/
+def finiteProducer? (goal : HolTerm) : Option String := do
+  match (conclusion 24 goal).2 with
+  | .and (.app (.const "Float.isFinite" _) (.matchCtor a ..)) _
+  | .and (.app (.const "Float32.isFinite" _) (.matchCtor a ..)) _ => headName? a
+  | _ => none
+
 /-- A result equation in a premise, e.g. `f x = Just y`, is an observation
     of the computation. Specialize the same summaries as for a goal. Split
     a guard in the summary, then recover payload equalities by injectivity. -/
 private def observeResult (thy : HolTheory) (hyps : List HolTerm) (lemmas : List Thm)
     (p q : HolTerm) (next : List HolTerm -> HolTerm -> Except String Thm) : Except String Thm := do
-  let rules := instances hyps lemmas p
+  let rules := instances thy hyps lemmas p
   let (obs, eq) <- rewriteTermWithThms 48 hyps rules false p
   let test := findFirstIteCond 48 obs
-  let guards := test.map (instances hyps lemmas) |>.getD []
+  let guards := test.map (instances thy hyps lemmas) |>.getD []
   let (obs, eq') <- rewriteTermWithThms 48 hyps guards false obs
   let th <- Thm.eqMp (<- Thm.trans eq eq') (<- Thm.assume p)
   let branch (ctx : List HolTerm) : Except String Thm := do
@@ -578,7 +604,7 @@ private def resultBranches (thy : HolTheory) (rules : List Thm) (q : HolTerm)
     -- For a guarded IH, the next state may rely on both a helper's
     -- range and the range of its argument. Instantiate inner calls first.
     let bounds := rules.filter fun h => (conclusion 24 h.concl).2 matches .and (.le ..) _
-    let facts := if bounds.isEmpty then [] else instances ctx bounds lhs
+    let facts := if bounds.isEmpty then [] else instances thy ctx bounds lhs
     for rule in rules do
       let some post := specializeResult (obs.concl :: ctx) facts rule obs.concl | continue
       if alphaEq 256 post.concl q then return <- cutThm obs post
@@ -603,6 +629,37 @@ private def casesOnCall (thy : HolTheory) (hyps : List HolTerm) (goal call : Hol
     return (ctor.name, vars, <- next (.imp (.eq call rhs) goal))
   let all <- Thm.adtInduction thy name args v (.imp (.eq call (.var v ty)) goal) hyps branches
   Thm.mp (<- Thm.forallElim call all) (<- Thm.refl call)
+
+/-- Project several observations of the same computation. Split its
+    branches once, not once per field. Keep the producer equation and
+    the constructor reduction as kernel-checked links for every field. -/
+private def checkedFields (thy : HolTheory) (goal : HolTerm) (ctx : List HolTerm) (eq : Thm) :
+    Except String Thm := do
+  let .eq call value@(.ctorApp ..) := eq.concl | throw "expected a constructed record"
+  let rec go : Nat → HolTerm → Except String Thm
+    | 0, _ => throw "too many fields"
+    | n+1, .and p q => do Thm.conjIntro (<- go n p) (<- go n q)
+    | _+1, g@(.app pred (.matchCtor obj ty arms result)) => do
+      unless alphaEq 256 obj call do throw "unrelated projection"
+      let projection := HolTerm.matchCtor value ty arms result
+      let reduce <- Thm.matchReduce thy projection
+      let .eq _ rhs := reduce.concl | throw "expected projection equation"
+      let h <- Thm.arithDecide ctx (.app pred rhs)
+      let step <- Thm.rewriteTerm reduce (.app pred projection) (.app pred rhs)
+      let first <- Thm.rewriteTerm eq g (.app pred projection)
+      Thm.eqMp (<- Thm.sym (<- Thm.trans first step)) h
+    | _, _ => throw "expected projected field"
+  go 16 goal
+
+private def fieldCases (thy : HolTheory) (goal : HolTerm) : Nat → List HolTerm → Thm → Except String Thm
+  | 0, _, _ => throw "field branch budget exceeded"
+  | n+1, ctx, eq => do
+    let .eq _ value := eq.concl | throw "expected a producer equation"
+    let .ite c _ _ := value | return <- checkedFields thy goal ctx eq
+    let branch (p : HolTerm) := do
+      let (_, step) <- reduceDecidableIteWithProof 1 [p] value
+      fieldCases thy goal n (p :: ctx) (<- Thm.trans eq step)
+    Thm.byCases c (<- branch c) (<- branch c.not)
 
 /-- `budget` bounds branch depth separately from introductions and rewrites.
     An unfolding or rewrite is always transported back to the original goal. -/
@@ -633,13 +690,29 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
           if step then return <- attempt
       if (p matches .eq (.app ..) (.ctorApp ..) | .app ..) && !lemmas.isEmpty then
         return <- Thm.impIntro p (<- observeResult thy hyps lemmas p q (next defs))
+      -- A loop contract may combine cursor bounds with a quantified
+      -- invariant over the unread suffix. Make the latter a local rule.
+      if p matches .and .. then
+        let parts <- conjuncts 16 (<- Thm.assume p)
+        if parts.any (fun h => h.concl matches .forall ..) then
+          let sub <- next defs (parts.map (·.concl) ++ hyps) q
+          return <- Thm.impIntro p (<- cutDerivedThms parts sub)
       -- In particular, the extensionality bound can be the length of
       -- a nested append/push. Normalize it before checking either read.
       let (p', eq) <- reduceArrayWithProof 48 hyps p
       let sub <- next defs (p' :: hyps) q
       if alphaEq 1024 p p' then Thm.impIntro p sub
       else Thm.impIntro p (<- cutThm (<- Thm.eqMp eq (<- Thm.assume p)) sub)
-    | .and p q => Thm.conjIntro (<- next defs hyps p) (<- next defs hyps q)
+    | .and p q =>
+      if lemmas.isEmpty && (finiteProducer? goal).any defs.contains then
+        let quick : Except String Thm := do
+          let call := trigger goal
+          let (u, eq) <- unfoldTermWithProof 48 thy defs call
+          let (v, helpers) <- unfoldTermWithProof 48 thy (defs.filter (some · != headName? call)) u
+          let (_, red) <- reduceTermWithProof 48 thy v
+          fieldCases thy goal 5 hyps (<- Thm.trans (<- Thm.trans eq helpers) red)
+        if let .ok h := quick then return h
+      Thm.conjIntro (<- next defs hyps p) (<- next defs hyps q)
     | _ =>
       let ctx := hyps.filter fun h => !(h matches .forall ..)
       if (findFirstIteCond 48 goal).isNone then
@@ -696,6 +769,24 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
         let (g, eq) <- rewriteTermWithThms 48 ctx observations false goal
         if !alphaEq 1024 goal g then return <- Thm.eqMp (<- Thm.sym eq) (<- next [] hyps g)
       let terms := collectSubterms 48 goal []
+      -- Small fixed buffers in a pointwise contract. Split only at an
+      -- undecided integer boundary; every actual read still needs a
+      -- proved concrete index and the kernel's literal selection rule.
+      for t in terms do
+        let .app f@(.app (.const "Array.get" _) (.ctorApp "_Array" "_Array" xs (.array et))) k := t | continue
+        if (k matches .intLit _) || xs.length > 8 then continue
+        for i in List.range xs.length do
+          let j := HolTerm.intLit i
+          let bound := HolTerm.le k j
+          if (Thm.arithDecide ctx bound.not).toOption.isSome then continue
+          if let .ok idx := antisymm ctx k j then
+            let h <- Thm.trans (<- Thm.rewriteTerm idx t (.app f j)) (<- Thm.arrGetLiteral et xs i)
+            let (g, eq) <- rewriteTermWithThms 48 ctx [h] false goal
+            if !alphaEq 1024 g goal then return <- Thm.eqMp (<- Thm.sym eq) (<- next [] hyps g)
+          if budget > 0 && (Thm.arithDecide ctx bound).toOption.isNone then
+            let branch := solve thy lemmas fuel (budget - 1) []
+            return <- Thm.byCases bound (<- branch (bound :: hyps) goal) (<- branch (bound.not :: hyps) goal)
+          break
       if terms.any HolStrings.relevant || ctx.any (fun h => match h with
           | .eq (.app (.app (.const "String.byteAt" _) _) _) (.app (.const "Byte.lit" _) _) => true
           | .eq (.app ..) (.ctorApp ..) => (collectSubterms 16 h []).any (· matches .strLit _)
@@ -715,7 +806,7 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
       -- to read a slice or applying a further guarded lemma.
       let ranges := (lemmas ++ localRules).filter fun h => (conclusion 24 h.concl).2 matches .and ..
       if !ranges.isEmpty then
-        let more := ((instances hyps ranges goal).flatMap fun h => ((conjuncts 16 h).toOption).getD []).filter
+        let more := ((instances thy hyps ranges goal).flatMap fun h => ((conjuncts 16 h).toOption).getD []).filter
           fun h => !hyps.any (alphaEq 256 h.concl)
         if !more.isEmpty then return <- cutDerivedThms more (<- next [] (more.map (·.concl) ++ hyps) goal)
       if budget > 0 then
@@ -723,7 +814,7 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
           let cond := innerGuard 8 cond
           -- A pointwise predicate equality can identify two branch tests.
           -- Rewrite it before splitting, avoiding inconsistent combinations.
-          let guards := instances hyps (lemmas ++ localRules) cond
+          let guards := instances thy hyps (lemmas ++ localRules) cond
           if !guards.isEmpty then
             let rw := rewriteTermWithThms 48 ctx guards false
             let (g, eq) <- rw goal
@@ -748,7 +839,7 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
           let (g, eq) <- rw goal
           let sub <- transport (size.concl :: hyps) rw g eq (solve thy lemmas fuel (budget - 1) [])
           return <- Thm.existsElim w ty ex (<- cutThm size sub)
-      let facts := instances hyps (lemmas ++ localRules) goal
+      let facts := instances thy hyps (lemmas ++ localRules) goal
       if !facts.isEmpty then
         -- Prefer an exact equation (or a two-link chain) to rewriting
         -- inside its arguments. Otherwise a lower-level summary can erase
@@ -761,7 +852,7 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
             let .ok (mid, first) := rewriteTermWithThms 48 ctx [h] false l | continue
             if alphaEq 256 l mid then continue
             for rule in lemmas do
-              let some k := instanceAt hyps facts lemmas rule mid | continue
+              let some k := instanceAt thy hyps facts lemmas rule mid | continue
               if alphaEq 1024 k.concl (.eq mid r) then return <- Thm.trans first k
         let (g, eq) <- rewriteTermWithThms 48 ctx facts false goal
         if !alphaEq 1024 g goal then
@@ -879,6 +970,8 @@ def proveRange (thy : HolTheory) (proved : List (String × Thm)) (goal : HolTerm
       | .eq len@(.app (.const "Array.length" _) (.app ..)) _ => some len
       | .app (.const "Float.isFinite" _) (.app ..)
       | .app (.const "Float32.isFinite" _) (.app ..)
+      | .and (.app (.const "Float.isFinite" _) (.matchCtor (.app ..) ..)) _
+      | .and (.app (.const "Float32.isFinite" _) (.matchCtor (.app ..) ..)) _
       | .and (.le ..) _
       | .and (.app (.app (.const "Float.le" _) _) _) _
       | .and (.app (.app (.const "Float32.le" _) _) _) _ => some (trigger body)
@@ -886,8 +979,17 @@ def proveRange (thy : HolTheory) (proved : List (String × Thm)) (goal : HolTerm
     let refs := termConstRefsChecked [] 128 pat
     guard (!refs.isEmpty && refs.all names.contains && th.hyps.isEmpty)
     return th
-  if rules.isEmpty && !names.contains "String.isBoundary" then throw "no range summary"
-  grind thy [] rules [] goal
+  -- A projected field in a short-circuit float guard may require reducing
+  -- a record match *before* arithmetic can refute the unreachable branch.
+  -- This should not depend on an unrelated range law being in scope.
+  let guardedFloat := ["Float", "Float32"].any fun ty =>
+    names.contains (ty ++ ".isFinite") && (names.contains (ty ++ ".lt") || names.contains (ty ++ ".le") || names.contains "Array.get")
+  if rules.isEmpty && !names.contains "String.isBoundary" && !guardedFloat then throw "no range summary"
+  -- The guard and reciprocal name the vector primitive. Its checked HOL
+  -- definition exposes the same sum of squares as the length check.
+  let vec := names.filter fun n =>
+    ["Vec2", "Vec3", "Vec4"].any fun v => n == v ++ ".length" || n == v ++ ".scale"
+  grind thy vec rules [] goal
 
 def conclusionRefs (goal : HolTerm) := termConstRefsChecked [] 128 (conclusion 24 goal).2
 
@@ -924,6 +1026,7 @@ def prefersSteps (goal : HolTerm) (hyps : List HolTerm) : Bool :=
    | _ => false) ||
   (body matches .eq _ (.not (.eq _ (.ctorApp ..)))) ||
   (body matches .and (.le ..) (.le ..)) ||
+  (finiteProducer? goal).isSome ||
   (resultRoot? goal).isSome || stringEquation goal || (arrayLhs? goal).isSome ||
     (termConstRefsChecked [] 128 goal).any (fun n => n.startsWith "Array." || n.startsWith "String." || n.startsWith "StrSlice." ||
       n.endsWith ".bitAnd" || n.endsWith ".bitOr" || n.endsWith ".lshr" || n.endsWith ".shl" ||

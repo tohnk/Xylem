@@ -77,8 +77,14 @@ clampF64 x lo hi =
     | x > hi -> hi
     | otherwise -> x
 
+-- Check the exponent before subtracting. The threshold is 2^1022: a
+-- quarter of the first overflowing power of two. Keep the original
+-- rounding path unless the difference overflows, even for extrapolation.
 lerpF64 : Float -> Float -> Float -> Float
-lerpF64 a b t = a + (b - a) * t
+lerpF64 a b t =
+  case
+    | Float.abs (b * 0.25 - a * 0.25) < 4.49423283715579e307 -> a + (b - a) * t
+    | otherwise -> a * (1.0 - t) + b * t
 
 smoothstepF64 : Float -> Float -> Float -> Float
 smoothstepF64 edge0 edge1 x =
@@ -110,8 +116,14 @@ clampF32 x lo hi =
         | x > hi -> hi
         | otherwise -> x
 
+-- Check the exponent before subtracting. The threshold is 2^126: a
+-- quarter of the first overflowing power of two. Keep the original
+-- rounding path unless the difference overflows, even for extrapolation.
 lerpF32 : Float32 -> Float32 -> Float32 -> Float32
-lerpF32 a b t = a + (b - a) * t
+lerpF32 a b t =
+  case
+    | Float32.abs (b * 0.25f32 - a * 0.25f32) < 8.507059173023462e37f32 -> a + (b - a) * t
+    | otherwise -> a * (1.0f32 - t) + b * t
 
 smoothstepF32 : Float32 -> Float32 -> Float32 -> Float32
 smoothstepF32 edge0 edge1 x =
@@ -127,19 +139,39 @@ smoothstepF32 edge0 edge1 x =
           threeMinus2t = 3.0f32 - 2.0f32 * t
       in t2 * threeMinus2t
 
+-- A sum of four squares is safe up to 1e18 per lane. Above it use
+-- 2^-70: even maxFinite fits after scaling, and the largest scaled
+-- lane is still well above the 1e-6 cutoff. Undo the scale on the
+-- reciprocal, not on the input lanes: tiny components are preserved.
 vec2Normalize : Vec2 -> Vec2
 vec2Normalize v =
-  let len = Vec2.length v
-  in case
-    | len <= 0.000001f32 -> Vec2.new 0.0f32 0.0f32
-    | otherwise -> Vec2.scale v (1.0f32 / len)
+  case
+    | Float32.abs v.x <= 1.0e18f32 && Float32.abs v.y <= 1.0e18f32 ->
+      let len = Vec2.length v
+      in case
+        | len <= 0.000001f32 -> Vec2.new 0.0f32 0.0f32
+        | otherwise -> Vec2.scale v (1.0f32 / len)
+    | otherwise ->
+      let scale = 8.470329472543003e-22f32
+          len = Vec2.length (Vec2.scale v scale)
+      in case
+        | len <= 0.000001f32 -> Vec2.new 0.0f32 0.0f32
+        | otherwise -> Vec2.scale v ((1.0f32 / len) * scale)
 
 vec3Normalize : Vec3 -> Vec3
 vec3Normalize v =
-  let len = Vec3.length v
-  in case
-    | len <= 0.000001f32 -> Vec3.new 0.0f32 0.0f32 0.0f32
-    | otherwise -> Vec3.scale v (1.0f32 / len)
+  case
+    | Float32.abs v.x <= 1.0e18f32 && Float32.abs v.y <= 1.0e18f32 && Float32.abs v.z <= 1.0e18f32 ->
+      let len = Vec3.length v
+      in case
+        | len <= 0.000001f32 -> Vec3.new 0.0f32 0.0f32 0.0f32
+        | otherwise -> Vec3.scale v (1.0f32 / len)
+    | otherwise ->
+      let scale = 8.470329472543003e-22f32
+          len = Vec3.length (Vec3.scale v scale)
+      in case
+        | len <= 0.000001f32 -> Vec3.new 0.0f32 0.0f32 0.0f32
+        | otherwise -> Vec3.scale v ((1.0f32 / len) * scale)
 
 -- Normalized RGBA color (`0.0f32 .. 1.0f32`).
 record Color =
@@ -230,14 +262,30 @@ record Quat =
 quatIdentity : Unit -> Quat
 quatIdentity () = Quat { x = 0.0f32, y = 0.0f32, z = 0.0f32, w = 1.0f32 }
 
-quatNormalize : &Quat -> Quat
-quatNormalize q =
-  let len = Vec4.length (Vec4.new q.x q.y q.z q.w)
-  in case
-    | len <= 0.000001f32 -> quatIdentity ()
+-- Match vec{2,3}Normalize's exponent adjustment, retaining the identity
+-- (not the zero quaternion) for negligible rotations.
+unitQuaternion : Vec4 -> Quat
+unitQuaternion v =
+  case
+    | Float32.abs v.x <= 1.0e18f32 && Float32.abs v.y <= 1.0e18f32
+      && Float32.abs v.z <= 1.0e18f32 && Float32.abs v.w <= 1.0e18f32 ->
+      let len = Vec4.length v
+      in case
+        | len <= 0.000001f32 -> quatIdentity ()
+        | otherwise ->
+          let inv = 1.0f32 / len
+          in Quat { x = v.x * inv, y = v.y * inv, z = v.z * inv, w = v.w * inv }
     | otherwise ->
-      let inv = 1.0f32 / len
-      in Quat { x = q.x * inv, y = q.y * inv, z = q.z * inv, w = q.w * inv }
+      let scale = 8.470329472543003e-22f32
+          len = Vec4.length (Vec4.scale v scale)
+      in case
+        | len <= 0.000001f32 -> quatIdentity ()
+        | otherwise ->
+          let inv = (1.0f32 / len) * scale
+          in Quat { x = v.x * inv, y = v.y * inv, z = v.z * inv, w = v.w * inv }
+
+quatNormalize : &Quat -> Quat
+quatNormalize q = unitQuaternion (Vec4.new q.x q.y q.z q.w)
 
 quatFromAxisAngle : Vec3 -> Float32 -> Quat
 quatFromAxisAngle axis angleRad =

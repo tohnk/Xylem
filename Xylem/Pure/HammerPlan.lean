@@ -65,6 +65,30 @@ private def direct (t : HammerTarget) : Option Solved := do
   if t.hyps.any (fun (_, p) => alphaEq 1024 p t.goal) then return <- tactic "assumption"
   if let .eq a b := t.goal then
     if alphaEq 1024 a b then return <- tactic "refl"
+  -- For finite fields of a record, first reuse any corresponding laws
+  -- of its producers. Unfold only direct nonrecursive helpers otherwise.
+  if let some root := HolSteps.finiteProducer? t.goal then
+    if let some d := t.theory.findDef root then
+      let refs := (termConstRefsChecked [] 96 d.body).eraseDups
+      let facts := t.provedThms.filter fun (_, th) => (HolSteps.finiteProducer? th.concl).any refs.contains
+      let defs := refs.filter fun n => (t.theory.findDef n).isSome && !HolSteps.hasRecursiveDef t.theory [n]
+      let use := if facts.isEmpty then defs.take 6 else (facts.take 4).map Prod.fst
+      if let some answer := tactic (formatTacticCall "grind" (root :: use)) then return answer
+  let boundsFor (refs : List String) :=
+    t.provedThms.filter fun (_, th) =>
+      match (HolSteps.conclusion 24 th.concl).2 with
+      | .and (.le _ call) (.le ..)
+      | .eq (.app (.const "Array.length" _) call) _ => (HolSteps.headName? call).any refs.contains
+      | _ => false
+  -- In a record of arrays the size of a field can follow from both a
+  -- helper's range and a loop-length law. Avoid expanding the builder.
+  if let .and (.le _ (.app (.const "Array.length" _) (.matchCtor call ..))) (.le ..) :=
+      (HolSteps.conclusion 24 t.goal).2 then
+    if let some d := (HolSteps.headName? call).bind t.theory.findDef then
+      let ranges := boundsFor (termConstRefsChecked [] 96 d.body)
+      if !ranges.isEmpty then
+        if let some answer := tactic (formatTacticCall "grind" (d.name :: (ranges.take 6).map Prod.fst)) then
+          return answer
   -- For a result invariant, try the producer and postconditions of its
   -- immediate callees. No need to unfold unrelated recursive functions.
   if let some name := HolSteps.resultRoot? t.goal then
@@ -76,11 +100,7 @@ private def direct (t : HammerTarget) : Option Solved := do
       if let some answer := tactic (formatTacticCall "grind" names) then return answer
     if defn.isSome then
       if let some answer := tactic (formatTacticCall "grind" (name :: names)) then return answer
-      let ranges := t.provedThms.filter fun (_, th) =>
-        match (HolSteps.conclusion 24 th.concl).2 with
-        | .and (.le _ call) (.le ..)
-        | .eq (.app (.const "Array.length" _) call) _ => (HolSteps.headName? call).any refs.contains
-        | _ => false
+      let ranges := boundsFor refs
       if !ranges.isEmpty then
         let deps := names ++ (ranges.take 6).map Prod.fst
         if let some answer := tactic (formatTacticCall "grind" (name :: deps)) then return answer

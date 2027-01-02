@@ -1,5 +1,31 @@
 proof Std.Math
 
+-- Strict callers prove the arithmetic; these aren't runtime checks. Rectangle
+-- tests only evaluate edges reached by the left-to-right hit test.
+traps_unless radToDeg (rad : Float32) : isFinite (rad * 57.29578f32)
+traps_unless lerpF32 (a : Float32) (b : Float32) (t : Float32) :
+  (Float32.abs (b * 0.25f32 - a * 0.25f32) < 8.507059173023462e37f32 ->
+    isFinite (b - a) /\ isFinite ((b - a) * t) /\ isFinite (a + (b - a) * t)) /\
+  (~(Float32.abs (b * 0.25f32 - a * 0.25f32) < 8.507059173023462e37f32) ->
+    isFinite (1.0f32 - t) /\ isFinite (a * (1.0f32 - t)) /\ isFinite (b * t) /\
+    isFinite (a * (1.0f32 - t) + b * t))
+traps_unless lerpF64 (a : Float) (b : Float) (t : Float) :
+  (Float.abs (b * 0.25 - a * 0.25) < 4.49423283715579e307 ->
+    isFinite (b - a) /\ isFinite ((b - a) * t) /\ isFinite (a + (b - a) * t)) /\
+  (~(Float.abs (b * 0.25 - a * 0.25) < 4.49423283715579e307) ->
+    isFinite (1.0 - t) /\ isFinite (a * (1.0 - t)) /\ isFinite (b * t) /\
+    isFinite (a * (1.0 - t) + b * t))
+traps_unless rectContains (r : Rect) (px : Float32) (py : Float32) :
+  r.x <= px -> isFinite (r.x + r.w) /\
+  (px < r.x + r.w /\ r.y <= py -> isFinite (r.y + r.h))
+traps_unless rectIntersects (a : Rect) (b : Rect) :
+  isFinite (b.x + b.w) /\ (a.x < b.x + b.w ->
+  isFinite (a.x + a.w) /\ (b.x < a.x + a.w ->
+  isFinite (b.y + b.h) /\ (a.y < b.y + b.h -> isFinite (a.y + a.h))))
+traps_unless rectInset (r : Rect) (pad : Float32) :
+  isFinite (pad * 2.0f32) /\ isFinite (r.x + pad) /\ isFinite (r.y + pad) /\
+  isFinite (r.w - pad * 2.0f32) /\ isFinite (r.h - pad * 2.0f32)
+
 theorem minF64_select :
   forall (a : Float) (b : Float).
     minF64 a b = (case | a <= b -> a | otherwise -> b)
@@ -328,7 +354,7 @@ theorem lerpF32_bounded :
     Float32.abs a <= 1.0e37f32 /\ Float32.abs b <= 1.0e37f32 /\ Float32.abs t <= 1.0f32 ->
     isFinite (b - a) /\ isFinite ((b - a) * t) /\
     lerpF32 a b t = a + (b - a) * t /\ isFinite (lerpF32 a b t)
-  by simp [lerpF32]
+  by grind [lerpF32]
 
 theorem lerpF64_bounded :
   forall (a : Float) (b : Float) (t : Float).
@@ -336,7 +362,7 @@ theorem lerpF64_bounded :
     Float.abs a <= 1.0e307 /\ Float.abs b <= 1.0e307 /\ Float.abs t <= 1.0 ->
     isFinite (b - a) /\ isFinite ((b - a) * t) /\
     lerpF64 a b t = a + (b - a) * t /\ isFinite (lerpF64 a b t)
-  by simp [lerpF64]
+  by grind [lerpF64]
 
 theorem sine_cosine_unit32 :
   forall (a : Float32). isFinite a ->
@@ -347,3 +373,150 @@ theorem sine_cosine_unit64 :
   forall (a : Float). isFinite a ->
     Float.abs (Float.sin a) <= 1.0 /\ Float.abs (Float.cos a) <= 1.0
   by arith
+
+theorem rectContains_half_open :
+  forall (r : Rect) (x : Float32) (y : Float32).
+    rectContains r x y = (r.x <= x /\ x < r.x + r.w /\ r.y <= y /\ y < r.y + r.h)
+  by grind [rectContains]
+
+theorem rectIntersects_strict :
+  forall (a : Rect) (b : Rect).
+    rectIntersects a b = (a.x < b.x + b.w /\ b.x < a.x + a.w /\ a.y < b.y + b.h /\ b.y < a.y + a.h)
+  by grind [rectIntersects]
+
+theorem rectIntersects_symmetric :
+  forall (a : Rect) (b : Rect). rectIntersects a b = rectIntersects b a
+  by grind [rectIntersects_strict]
+
+theorem rectInset_components :
+  forall (r : Rect) (p : Float32).
+    (rectInset r p).x = r.x + p /\ (rectInset r p).y = r.y + p /\
+    (rectInset r p).w = maxF32 0.0f32 (r.w - p * 2.0f32) /\
+    (rectInset r p).h = maxF32 0.0f32 (r.h - p * 2.0f32)
+  by simp [rectInset]
+
+theorem lerpF32_ordinary :
+  forall (a : Float32) (b : Float32) (t : Float32).
+    Float32.abs (b * 0.25f32 - a * 0.25f32) < 8.507059173023462e37f32 ->
+    lerpF32 a b t = a + (b - a) * t
+  by grind [lerpF32]
+
+theorem lerpF32_wide :
+  forall (a : Float32) (b : Float32) (t : Float32).
+    ~(Float32.abs (b * 0.25f32 - a * 0.25f32) < 8.507059173023462e37f32) ->
+    lerpF32 a b t = a * (1.0f32 - t) + b * t
+  by grind [lerpF32]
+
+theorem lerpF64_ordinary :
+  forall (a : Float) (b : Float) (t : Float).
+    Float.abs (b * 0.25 - a * 0.25) < 4.49423283715579e307 ->
+    lerpF64 a b t = a + (b - a) * t
+  by grind [lerpF64]
+
+theorem lerpF64_wide :
+  forall (a : Float) (b : Float) (t : Float).
+    ~(Float.abs (b * 0.25 - a * 0.25) < 4.49423283715579e307) ->
+    lerpF64 a b t = a * (1.0 - t) + b * t
+  by grind [lerpF64]
+
+theorem vec2Normalize_tiny :
+  forall (v : Vec2). Float32.abs v.x <= 1.0e18f32 /\ Float32.abs v.y <= 1.0e18f32 ->
+    Vec2.length v <= 0.000001f32 -> vec2Normalize v = Vec2.new 0.0f32 0.0f32
+  by grind [vec2Normalize]
+
+theorem vec2Normalize_standard :
+  forall (v : Vec2). Float32.abs v.x <= 1.0e18f32 /\ Float32.abs v.y <= 1.0e18f32 ->
+    ~(Vec2.length v <= 0.000001f32) -> vec2Normalize v = Vec2.scale v (1.0f32 / Vec2.length v)
+  by grind [vec2Normalize]
+
+theorem vec2Normalize_scaled :
+  forall (v : Vec2). ~(Float32.abs v.x <= 1.0e18f32 /\ Float32.abs v.y <= 1.0e18f32) ->
+    ~(Vec2.length (Vec2.scale v 8.470329472543003e-22f32) <= 0.000001f32) ->
+    vec2Normalize v = Vec2.scale v ((1.0f32 / Vec2.length (Vec2.scale v 8.470329472543003e-22f32)) * 8.470329472543003e-22f32)
+  by grind [vec2Normalize]
+
+theorem vec2Normalize_finite :
+  forall (v : Vec2). isFinite v.x /\ isFinite v.y ->
+    isFinite (vec2Normalize v).x /\ isFinite (vec2Normalize v).y
+  by grind [vec2Normalize, Vec2.length, Vec2.scale]
+
+theorem vec3Normalize_tiny :
+  forall (v : Vec3). Float32.abs v.x <= 1.0e18f32 /\ Float32.abs v.y <= 1.0e18f32 /\ Float32.abs v.z <= 1.0e18f32 ->
+    Vec3.length v <= 0.000001f32 -> vec3Normalize v = Vec3.new 0.0f32 0.0f32 0.0f32
+  by grind [vec3Normalize]
+
+theorem vec3Normalize_standard :
+  forall (v : Vec3). Float32.abs v.x <= 1.0e18f32 /\ Float32.abs v.y <= 1.0e18f32 /\ Float32.abs v.z <= 1.0e18f32 ->
+    ~(Vec3.length v <= 0.000001f32) -> vec3Normalize v = Vec3.scale v (1.0f32 / Vec3.length v)
+  by grind [vec3Normalize]
+
+theorem vec3Normalize_scaled :
+  forall (v : Vec3). ~(Float32.abs v.x <= 1.0e18f32 /\ Float32.abs v.y <= 1.0e18f32 /\ Float32.abs v.z <= 1.0e18f32) ->
+    ~(Vec3.length (Vec3.scale v 8.470329472543003e-22f32) <= 0.000001f32) ->
+    vec3Normalize v = Vec3.scale v ((1.0f32 / Vec3.length (Vec3.scale v 8.470329472543003e-22f32)) * 8.470329472543003e-22f32)
+  by grind [vec3Normalize]
+
+theorem vec3Normalize_finite :
+  forall (v : Vec3). isFinite v.x /\ isFinite v.y /\ isFinite v.z ->
+    isFinite (vec3Normalize v).x /\ isFinite (vec3Normalize v).y /\ isFinite (vec3Normalize v).z
+  by grind [vec3Normalize, Vec3.length, Vec3.scale]
+
+theorem quatIdentity_components :
+  quatIdentity () = Quat 0.0f32 0.0f32 0.0f32 1.0f32
+  by simp [quatIdentity]
+
+theorem unitQuaternion_tiny :
+  forall (v : Vec4).
+    Float32.abs v.x <= 1.0e18f32 /\ Float32.abs v.y <= 1.0e18f32 /\
+    Float32.abs v.z <= 1.0e18f32 /\ Float32.abs v.w <= 1.0e18f32 ->
+    Vec4.length v <= 0.000001f32 -> unitQuaternion v = quatIdentity ()
+  by grind [unitQuaternion]
+
+theorem unitQuaternion_standard :
+  forall (v : Vec4).
+    Float32.abs v.x <= 1.0e18f32 /\ Float32.abs v.y <= 1.0e18f32 /\
+    Float32.abs v.z <= 1.0e18f32 /\ Float32.abs v.w <= 1.0e18f32 ->
+    ~(Vec4.length v <= 0.000001f32) ->
+    unitQuaternion v = Quat (v.x * (1.0f32 / Vec4.length v)) (v.y * (1.0f32 / Vec4.length v))
+                            (v.z * (1.0f32 / Vec4.length v)) (v.w * (1.0f32 / Vec4.length v))
+  by grind [unitQuaternion]
+
+theorem unitQuaternion_scaled :
+  forall (v : Vec4) (k : Float32).
+    ~(Float32.abs v.x <= 1.0e18f32 /\ Float32.abs v.y <= 1.0e18f32 /\
+      Float32.abs v.z <= 1.0e18f32 /\ Float32.abs v.w <= 1.0e18f32) ->
+    ~(Vec4.length (Vec4.scale v 8.470329472543003e-22f32) <= 0.000001f32) ->
+    k = (1.0f32 / Vec4.length (Vec4.scale v 8.470329472543003e-22f32)) * 8.470329472543003e-22f32 ->
+    unitQuaternion v = Quat (v.x * k) (v.y * k) (v.z * k) (v.w * k)
+  by grind [unitQuaternion]
+
+theorem unitQuaternion_finite :
+  forall (v : Vec4). isFinite v.x /\ isFinite v.y /\ isFinite v.z /\ isFinite v.w ->
+    isFinite (unitQuaternion v).x /\ isFinite (unitQuaternion v).y /\
+    isFinite (unitQuaternion v).z /\ isFinite (unitQuaternion v).w
+  by grind [unitQuaternion, quatIdentity, Vec4.length, Vec4.scale]
+
+theorem quatNormalize_finite :
+  forall (q : Quat). isFinite q.x /\ isFinite q.y /\ isFinite q.z /\ isFinite q.w ->
+    isFinite (quatNormalize q).x /\ isFinite (quatNormalize q).y /\
+    isFinite (quatNormalize q).z /\ isFinite (quatNormalize q).w
+  by grind [quatNormalize, unitQuaternion_finite]
+
+theorem axisAngle_components :
+  forall (a : Vec3) (r : Float32).
+    quatFromAxisAngle a r = Quat ((vec3Normalize a).x * Float32.sin (r * 0.5f32))
+                                 ((vec3Normalize a).y * Float32.sin (r * 0.5f32))
+                                 ((vec3Normalize a).z * Float32.sin (r * 0.5f32))
+                                 (Float32.cos (r * 0.5f32))
+  by simp [quatFromAxisAngle]
+
+theorem axisAngle_finite :
+  forall (a : Vec3) (r : Float32). isFinite a.x /\ isFinite a.y /\ isFinite a.z /\ isFinite r ->
+    isFinite (quatFromAxisAngle a r).x /\ isFinite (quatFromAxisAngle a r).y /\
+    isFinite (quatFromAxisAngle a r).z /\ isFinite (quatFromAxisAngle a r).w
+  by grind [quatFromAxisAngle, vec3Normalize_finite]
+
+theorem axisAngle_cos_bound :
+  forall (a : Vec3) (r : Float32). isFinite r ->
+    Float32.abs (quatFromAxisAngle a r).w <= 1.0f32
+  by simp [axisAngle_components]

@@ -3510,8 +3510,74 @@ private theorem rounded_sound {t num den u v}
   rw [Int.sub_add_cancel, Int.natAbs_mul, Int.natAbs_natCast] at h
   omega
 
-private theorem binary_sound {t a b u v w} (ha : H (f.finite a) ∧ (m.value a).natAbs ≤ u)
-    (hb : H (f.finite b) ∧ (m.value b).natAbs ≤ v) (step : f.binary t a b u v = some w) :
+private theorem rounded_nonneg {t num den u v} (op : f.Rounds H m.value t num den)
+    (nn : 0 ≤ num) (hu : num.natAbs ≤ u) (hv : f.rounded u den = some v) :
+    H (f.finite t) ∧ (m.value t).natAbs ≤ v ∧ 0 ≤ m.value t := by
+  obtain ⟨hf,b⟩ := m.rounded_sound op hu hv
+  refine ⟨hf,b,?_⟩
+  unfold rounded at hv
+  split at hv <;> try contradiction
+  rename_i fit
+  have err := (op fit.1 (Nat.le_trans hu fit.2)).2
+  apply Int.le_of_not_gt
+  intro neg
+  have := Int.mul_neg_of_neg_of_pos neg (show 0 < (den : Int) by omega)
+  omega
+
+private theorem squares_sound {leaf : HolTerm → Option Nat}
+    (ok : ∀ {a u}, leaf a = some u → H (f.finite a) ∧ (m.value a).natAbs ≤ u)
+    (n : Nat) {x v} (hit : f.squares leaf n x = some v) :
+    H (f.finite x) ∧ (m.value x).natAbs ≤ v ∧ 0 ≤ m.value x := by
+  have move {t u w} (e : alphaEq 1024 t u)
+      (h : H (f.finite u) ∧ (m.value u).natAbs ≤ w ∧ 0 ≤ m.value u) :
+      H (f.finite t) ∧ (m.value t).natAbs ≤ w ∧ 0 ≤ m.value t := by
+    obtain ⟨ht,et⟩ := m.alpha e h.1
+    exact ⟨ht, by rw [et]; exact h.2⟩
+  induction n generalizing x v with
+  | zero => contradiction
+  | succ n ih =>
+    rw [squares.eq_def] at hit
+    split at hit <;> try contradiction
+    try simp only [Nat.succ.injEq] at *
+    subst_vars
+    split at hit
+    · rename_i e
+      obtain ⟨_,hu,h⟩ := Option.bind_eq_some_iff.mp hit
+      obtain ⟨fa,ba⟩ := ok hu
+      apply move e
+      have nn (z : Int) : 0 ≤ z * z := by
+        rcases Int.le_total 0 z with h|h
+        · exact Int.mul_nonneg h h
+        · exact Int.mul_nonneg_of_nonpos_of_nonpos h h
+      exact m.rounded_nonneg (m.mul fa fa) (nn _)
+        (by rw [Int.natAbs_mul]; exact Nat.mul_le_mul ba ba) h
+    split at hit <;> try contradiction
+    rename_i e
+    obtain ⟨_,hu,h⟩ := Option.bind_eq_some_iff.mp hit
+    obtain ⟨_,hv,h⟩ := Option.bind_eq_some_iff.mp h
+    obtain ⟨fa,ba,na⟩ := ih hu
+    obtain ⟨fb,bb,nb⟩ := ih hv
+    apply move e
+    exact m.rounded_nonneg (m.add fa fb) (Int.add_nonneg na nb)
+      (Nat.le_trans (Int.natAbs_add_le ..) (Nat.add_le_add ba bb)) h
+
+private theorem rounded_floor {t num den u v d}
+    (op : f.Rounds H m.value t num den) (hu : num.natAbs ≤ u)
+    (hd : d ≤ den) (hv : f.rounded u d = some v) :
+    H (f.finite t) ∧ (m.value t).natAbs ≤ v := by
+  unfold rounded at hv
+  split at hv <;> try contradiction
+  rename_i fit
+  cases hv
+  have good : 0 < den ∧ u ≤ f.largest * den :=
+    ⟨Nat.lt_of_lt_of_le fit.1 hd, Nat.le_trans fit.2 (Nat.mul_le_mul_left _ hd)⟩
+  have h := m.rounded_sound op hu (by unfold rounded; rw [ite_eq_left good])
+  have := Nat.div_le_div_left (a := 2 * u) hd fit.1
+  exact ⟨h.1, by omega⟩
+
+private theorem binary_sound {t a b u v w pos neg} (ha : H (f.finite a) ∧ (m.value a).natAbs ≤ u)
+    (hb : H (f.finite b) ∧ (m.value b).natAbs ≤ v) (hd : f.divisor pos neg b ≤ (m.value b).natAbs)
+    (step : f.binary pos neg t a b u v = some w) :
     H (f.finite t) ∧ (m.value t).natAbs ≤ w := by
   have move {x} (e : alphaEq 1024 t x) (good : H (f.finite x) ∧ (m.value x).natAbs ≤ w) :
       H (f.finite t) ∧ (m.value t).natAbs ≤ w := by
@@ -3530,11 +3596,8 @@ private theorem binary_sound {t a b u v w} (ha : H (f.finite a) ∧ (m.value a).
     · exact move e (m.rounded_sound (m.sub ha.1 hb.1) (Nat.le_trans (Int.natAbs_sub_le ..) h) step)
   split at step <;> try contradiction
   rename_i e
-  split at step <;> try contradiction
-  rename_i d hd
-  rw [← (m.constant_sound hd).2] at step
   apply move e
-  apply m.rounded_sound (m.div ha.1 hb.1) _ step
+  apply m.rounded_floor (m.div ha.1 hb.1) _ hd step
   rw [Int.natAbs_mul, Int.natAbs_natCast]
   split <;> (try rw [Int.natAbs_neg]) <;> exact Nat.mul_le_mul_right _ ha.2
 
@@ -3627,6 +3690,48 @@ private theorem limit_sound {x pos neg} (fx : M.holds (f.finite x))
   unfold limit
   omega
 
+private theorem floorAt_sound {x affirm p} (fx : M.holds (f.finite x))
+    (hp : M.holds p ↔ affirm = true) : f.floorAt x affirm p ≤ (m.value x).natAbs := by
+  unfold floorAt
+  split <;> try exact Nat.zero_le _
+  cases affirm <;> simp only [Bool.false_eq_true, ↓reduceIte] at hp ⊢
+  all_goals
+    split <;> try exact Nat.zero_le _
+    rename_i e
+    generalize h : f.constant _ = y
+    cases y with
+    | none => exact Nat.zero_le _
+    | some i =>
+      obtain ⟨fy,vy⟩ := m.constant_sound h
+      simp only [Option.getD_some]
+      rcases Bool.or_eq_true_iff.mp e with e|e
+      · have rel := hp.symm.trans ((M.alpha_iff e).trans (m.le (by assumption) (by assumption)))
+        simp at rel
+        omega
+      · have rel := hp.symm.trans ((M.alpha_iff e).trans (m.lt (by assumption) (by assumption)))
+        simp at rel
+        omega
+
+private theorem divisor_sound {x pos neg} (fx : M.holds (f.finite x))
+    (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p) :
+    f.divisor pos neg x ≤ (m.value x).natAbs := by
+  unfold divisor
+  split
+  · rename_i h; rw [(m.constant_sound h).2]; exact Nat.le_refl _
+  have fold (affirm : Bool) (ps : List HolTerm) (hp : ∀ p ∈ ps, M.holds p ↔ affirm = true)
+      (b : Nat) (hb : b ≤ (m.value x).natAbs) :
+      ps.foldl (fun u p => max u (f.floorAt x affirm p)) b ≤ (m.value x).natAbs := by
+    induction ps generalizing b with
+    | nil => exact hb
+    | cons p ps ih =>
+      apply ih (fun q hq => hp q (List.mem_cons_of_mem _ hq))
+      exact Nat.max_le.mpr ⟨hb, floorAt_sound M m fx (hp p (by simp))⟩
+  exact fold false neg (by simp; exact hn) _ (fold true pos (by simp; exact hp) _ (Nat.zero_le _))
+
+variable (sqrtSafe : ∀ {x}, M.holds (f.finite x) → M.holds (f.le f.zero x) →
+  M.holds (f.finite (f.unary "sqrt" x)))
+include sqrtSafe
+
 private theorem bound_sound {les pos neg} (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0)
     (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p) (n : Nat) {t b}
     (hit : f.bound les pos neg n t = some b) : M.holds (f.finite t) ∧ (m.value t).natAbs ≤ b := by
@@ -3647,9 +3752,18 @@ private theorem bound_sound {les pos neg} (hl : ∀ e ∈ les, evalHolLin M.valI
         split at derived <;> try contradiction
         · obtain ⟨_,hu,h⟩ := Option.bind_eq_some_iff.mp derived
           obtain ⟨_,hv,h⟩ := Option.bind_eq_some_iff.mp h
-          exact m.binary_sound (ih hu) (ih hv) h
-        · obtain ⟨_,hu,h⟩ := Option.bind_eq_some_iff.mp derived
-          exact m.un_sound (ih hu) h
+          exact m.binary_sound (ih hu) (ih hv) (divisor_sound M m (ih hv).1 hp hn) h
+        · split at derived
+          · rename_i test
+            obtain ⟨e,hz⟩ := Bool.and_eq_true_iff.mp test
+            obtain ⟨fz,vz⟩ := m.constant_sound (beq_iff_eq.mp hz)
+            obtain ⟨_,hv,rfl⟩ := Option.map_eq_some_iff.mp derived
+            obtain ⟨fa,_,nn⟩ := m.squares_sound ih _ hv
+            have root := sqrtSafe fa ((m.le fz fa).mpr (by rw [vz]; exact nn))
+            have ft := (m.alpha e root).1
+            exact ⟨ft, m.bounded ft⟩
+          · obtain ⟨_,hu,h⟩ := Option.bind_eq_some_iff.mp derived
+            exact m.un_sound (ih hu) h
       exact ⟨ht.1, Nat.le_min.mpr ⟨ht.2, limit_sound M m ht.1 hp hn⟩⟩
     split at hit <;> try contradiction
     rename_i h
@@ -3661,9 +3775,24 @@ private theorem bound_sound {les pos neg} (hl : ∀ e ∈ les, evalHolLin M.valI
       · exact basicFinite_sound M hl hp h
     exact ⟨ft, limit_sound M m ft hp hn⟩
 
+private theorem separated_sound {les pos neg} (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0)
+    (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p)
+    {n x y} (hit : f.separated les pos neg n x y = true) : ¬ M.holds (.eq x y) := by
+  intro eq
+  unfold separated at hit
+  split at hit <;> try contradiction
+  rename_i i h
+  obtain ⟨fy,vy⟩ := m.constant_sound h
+  obtain ⟨lt,hit⟩ := Bool.and_eq_true_iff.mp hit
+  obtain ⟨_,hu⟩ := Option.isSome_iff_exists.mp hit
+  have fx := (bound_sound M m sqrtSafe hl hp hn n hu).1
+  have lower := divisor_sound M m fx hp hn
+  rw [m.eq fx fy eq, vy] at lower
+  exact Nat.not_lt_of_le lower (of_decide_eq_true lt)
+
 private theorem compareBound_sound {les pos neg} (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0)
     (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p)
-    {n t} (hit : f.compareBound les pos neg n t = true) : M.holds t := by
+    {n t affirm} (hit : f.compareBound les pos neg n affirm t = true) : M.holds t ↔ affirm = true := by
   have side {lower x i} (e : f.edge les pos neg n lower x = some i) :
       M.holds (f.finite x) ∧ (if lower then i ≤ m.value x else m.value x ≤ i) := by
     unfold edge at e
@@ -3676,7 +3805,7 @@ private theorem compareBound_sound {les pos neg} (hl : ∀ e ∈ les, evalHolLin
     | none =>
       rw [h] at e
       obtain ⟨_,hu,rfl⟩ := Option.map_eq_some_iff.mp e
-      obtain ⟨fx,vx⟩ := bound_sound M m hl hp hn n hu
+      obtain ⟨fx,vx⟩ := bound_sound M m sqrtSafe hl hp hn n hu
       exact ⟨fx, by split <;> omega⟩
   unfold compareBound at hit
   split at hit <;> try contradiction
@@ -3684,10 +3813,12 @@ private theorem compareBound_sound {les pos neg} (hl : ∀ e ∈ les, evalHolLin
   rename_i l r hl hr
   obtain ⟨fa,va⟩ := side hl
   obtain ⟨fb,vb⟩ := side hr
-  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, ↓reduceIte, Bool.false_eq_true] at hit va vb
+  simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hit
   rcases hit with ⟨h,e⟩|⟨h,e⟩
-  · exact (M.alpha_iff e).mpr ((m.le fa fb).mpr (by omega))
-  · exact (M.alpha_iff e).mpr ((m.lt fa fb).mpr (by omega))
+  · rw [M.alpha_iff e, m.le fa fb]
+    cases affirm <;> simp at h va vb ⊢ <;> omega
+  · rw [M.alpha_iff e, m.lt fa fb]
+    cases affirm <;> simp at h va vb ⊢ <;> omega
 
 end FloatBounds
 
@@ -3697,17 +3828,29 @@ private theorem distinctFloatLits_sound (M : HolArithModel) {a b : HolTerm}
   · exact M.binary64.distinct_sound h
   · exact M.binary32.distinct_sound h
 
-private theorem knownFloat_sound (M : HolArithModel) (n : Nat) {les pos neg}
+private theorem knownFloat_sound (M : HolArithModel) (affirm : Bool) (n : Nat) {les pos neg}
     (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0) (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p)
-    (t : HolTerm) (hit : knownFloat n les pos neg t = true) : M.holds t := by
+    (t : HolTerm) (hit : knownFloat affirm n les pos neg t = true) : M.holds t ↔ affirm = true := by
   unfold knownFloat at hit
   split at hit <;> try contradiction
-  · obtain ⟨_,h⟩ := Option.isSome_iff_exists.mp hit
-    exact (FloatBounds.bound_sound M M.binary64 hl hp hn _ h).1
-  · obtain ⟨_,h⟩ := Option.isSome_iff_exists.mp hit
-    exact (FloatBounds.bound_sound M M.binary32 hl hp hn _ h).1
-  all_goals first | exact FloatBounds.compareBound_sound M M.binary64 hl hp hn hit
-                  | exact FloatBounds.compareBound_sound M M.binary32 hl hp hn hit
+  · obtain ⟨no,hit⟩ := Bool.and_eq_true_iff.mp hit
+    simp only [Bool.or_eq_true] at hit
+    refine ⟨fun eq => False.elim ?_, fun yes => by simp [yes] at no⟩
+    rcases hit with ((h|h)|h)|h
+    · exact FloatBounds.separated_sound M M.binary32 (fun ha hb => M.float32Sqrt_finite ha (.inl hb)) hl hp hn h eq
+    · exact FloatBounds.separated_sound M M.binary64 (fun ha hb => M.floatSqrt_finite ha (.inl hb)) hl hp hn h eq
+    · exact FloatBounds.separated_sound M M.binary32 (fun ha hb => M.float32Sqrt_finite ha (.inl hb)) hl hp hn h (M.eq_symm eq)
+    · exact FloatBounds.separated_sound M M.binary64 (fun ha hb => M.floatSqrt_finite ha (.inl hb)) hl hp hn h (M.eq_symm eq)
+  · obtain ⟨rfl,hit⟩ := Bool.and_eq_true_iff.mp hit
+    obtain ⟨_,h⟩ := Option.isSome_iff_exists.mp hit
+    refine ⟨fun _ => rfl, fun _ => ?_⟩
+    exact (FloatBounds.bound_sound M M.binary64 (fun ha hb => M.floatSqrt_finite ha (.inl hb)) hl hp hn _ h).1
+  · obtain ⟨rfl,hit⟩ := Bool.and_eq_true_iff.mp hit
+    obtain ⟨_,h⟩ := Option.isSome_iff_exists.mp hit
+    refine ⟨fun _ => rfl, fun _ => ?_⟩
+    exact (FloatBounds.bound_sound M M.binary32 (fun ha hb => M.float32Sqrt_finite ha (.inl hb)) hl hp hn _ h).1
+  all_goals first | exact FloatBounds.compareBound_sound M M.binary64 (fun ha hb => M.floatSqrt_finite ha (.inl hb)) hl hp hn hit
+                  | exact FloatBounds.compareBound_sound M M.binary32 (fun ha hb => M.float32Sqrt_finite ha (.inl hb)) hl hp hn hit
 
 private def cutSat (rank : String → Int) (c : Bool × HolLin) :=
   if c.1 then evalHolLin rank c.2 ≠ 0 else evalHolLin rank c.2 ≤ 0
@@ -3715,12 +3858,12 @@ private def cutSat (rank : String → Int) (c : Bool × HolLin) :=
 private theorem FloatOrder.cuts_sound (M : HolArithModel) {o : FloatOrder} (m : o.Model M.holds)
     {les pos} (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0) (hp : ∀ p ∈ pos, M.holds p)
     {affirm t} (ht : M.holds t ↔ affirm = true) {c} (hc : c ∈ o.cuts les pos affirm t) : cutSat m.rank c := by
-  have fin (x : HolTerm) (h : (pos.any (alphaEq 1024 (o.finite x)) || knownFloat 16 les pos [] (o.finite x)) = true) :
+  have fin (x : HolTerm) (h : (pos.any (alphaEq 1024 (o.finite x)) || knownFloat true 16 les pos [] (o.finite x)) = true) :
       M.holds (o.finite x) := by
     rcases Bool.or_eq_true_iff.mp h with h|h
     · obtain ⟨q,hq,e⟩ := List.any_eq_true.mp h
       exact (M.alpha_iff e).mpr (hp q hq)
-    exact knownFloat_sound M 16 hl hp (by simp) _ h
+    exact (knownFloat_sound M true 16 hl hp (by simp) _ h).mpr rfl
   unfold FloatOrder.cuts at hc
   dsimp only at hc
   split at hc <;> try contradiction
@@ -3823,18 +3966,24 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
   change (if hasConstClash les1 then true else _) = false
   simp only [hClash1, Bool.false_eq_true, ↓reduceIte]
   have hFloatFalse : (facts.eqPairs.any (fun (a, b) => distinctFloatLits a b) ||
-      facts.negAtoms.any (knownFloat 16 les1 facts.posAtoms facts.negAtoms)) = false := by
+      facts.negAtoms.any (knownFloat true 16 les1 facts.posAtoms facts.negAtoms) ||
+      facts.posAtoms.any (knownFloat false 16 les1 facts.posAtoms facts.negAtoms)) = false := by
     apply Bool.eq_false_iff.mpr
     intro h
-    rcases Bool.or_eq_true_iff.mp h with h|h
+    simp only [Bool.or_eq_true] at h
+    rcases h with (h|h)|h
     · obtain ⟨⟨a,b⟩, hIn, hHit⟩ := List.any_eq_true.mp h
       exact distinctFloatLits_sound M hHit (hFacts.2.2.2.2.2.1 _ hIn)
     · obtain ⟨n, hIn, hHit⟩ := List.any_eq_true.mp h
-      exact hFacts.2.2.2.2.1 _ hIn (knownFloat_sound M _ hLes1 hFacts.2.2.2.1 hFacts.2.2.2.2.1 _ hHit)
+      exact hFacts.2.2.2.2.1 _ hIn ((knownFloat_sound M true _ hLes1 hFacts.2.2.2.1 hFacts.2.2.2.2.1 _ hHit).mpr rfl)
+    · obtain ⟨p, hIn, hHit⟩ := List.any_eq_true.mp h
+      exact Bool.false_ne_true ((knownFloat_sound M false _ hLes1 hFacts.2.2.2.1 hFacts.2.2.2.2.1 _ hHit).mp
+        (hFacts.2.2.2.1 p hIn))
   have h64 := FloatOrder.clash_sound M M.orderF64 hLes1 hFacts.2.2.2.1 hFacts.2.2.2.2.1
   have h32 := FloatOrder.clash_sound M M.orderF32 hLes1 hFacts.2.2.2.1 hFacts.2.2.2.2.1
   change (if facts.eqPairs.any (fun (a,b) => distinctFloatLits a b) ||
-      facts.negAtoms.any (knownFloat 16 les1 facts.posAtoms facts.negAtoms) ||
+      facts.negAtoms.any (knownFloat true 16 les1 facts.posAtoms facts.negAtoms) ||
+      facts.posAtoms.any (knownFloat false 16 les1 facts.posAtoms facts.negAtoms) ||
       order64.clash les1 facts.posAtoms facts.negAtoms || order32.clash les1 facts.posAtoms facts.negAtoms then true else _) = false
   simp only [hFloatFalse, h64, h32, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
   let mulTerms := (facts.posAtoms ++ facts.negAtoms).foldl (fun acc t => acc ++ collectMulTerms 64 t) []

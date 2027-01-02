@@ -1,0 +1,217 @@
+proof Std.Base64
+
+traps_unless encodeLoop (bs : Array Byte) (i : Int) (rem : Int) (urlSafe : Bool) (pad : Bool) (acc : Array Byte) : 0 <= i /\ i + rem <= Array.length bs
+traps_unless decodeLoop (sv : String) (i : Int) (totalLen : Int) (rem : Int) (urlSafe : Bool) (acc : Array Byte) : 0 <= i /\ i + rem = totalLen /\ totalLen <= String.length sv
+traps_unless strBytesLoop (sv : String) (i : Int) (rem : Int) (acc : Array Byte) : 0 <= i /\ i + rem <= String.length sv
+
+theorem decChar_range :
+  forall (b : Int) (u : Bool). -1 <= decChar b u /\ decChar b u <= 63
+  by grind [decChar]
+
+-- The last two digits distinguish the alphabets, not aliases.
+theorem encChar_exact :
+  forall (x : Int) (u : Bool). 0 <= x /\ x < 64 ->
+    encChar x u = (case | x < 26 -> byteOfInt (65 + x)
+                        | x < 52 -> byteOfInt (97 + (x - 26))
+                        | x < 62 -> byteOfInt (48 + (x - 52))
+                        | x = 62 -> (case | u -> 45u8 | otherwise -> 43u8)
+                        | otherwise -> (case | u -> 95u8 | otherwise -> 47u8))
+  by grind [encChar]
+
+theorem decChar_exact :
+  forall (b : Int) (u : Bool).
+    decChar b u = (case | 65 <= b /\ b <= 90 -> b - 65
+                        | 97 <= b /\ b <= 122 -> b - 97 + 26
+                        | 48 <= b /\ b <= 57 -> b - 48 + 52
+                        | ~u /\ b = 43 -> 62
+                        | ~u /\ b = 47 -> 63
+                        | u /\ b = 45 -> 62
+                        | u /\ b = 95 -> 63
+                        | otherwise -> -1)
+  by grind [decChar]
+
+theorem byteOfInt_ok :
+  forall (x : Int) (b : Byte). Byte.fromInt x = Just b -> byteOfInt x = b
+  by grind [byteOfInt]
+
+-- Each step contributes four digits, except for the short final groups.
+
+theorem encodeLoop_done :
+  forall (xs : Array Byte) (i : Int) (u : Bool) (p : Bool) (acc : Array Byte). 0 <= i /\ i <= Array.length xs ->
+    encodeLoop xs i 0 u p acc =
+      acc
+  by grind [encodeLoop]
+
+theorem encodeLoop_one :
+  forall (xs : Array Byte) (i : Int) (u : Bool) (p : Bool) (acc : Array Byte). 0 <= i /\ i + 1 <= Array.length xs ->
+    encodeLoop xs i 1 u p acc =
+      (case | p -> Array.push (Array.push (Array.push (Array.push acc
+        (encChar (Byte.toInt (Array.get xs i) / 4) u))
+        (encChar ((Byte.toInt (Array.get xs i) % 4) * 16) u)) 61u8) 61u8
+            | otherwise -> (Array.push (Array.push acc
+        (encChar (Byte.toInt (Array.get xs i) / 4) u))
+        (encChar ((Byte.toInt (Array.get xs i) % 4) * 16) u)))
+  by grind [encodeLoop]
+
+theorem encodeLoop_two :
+  forall (xs : Array Byte) (i : Int) (u : Bool) (p : Bool) (acc : Array Byte). 0 <= i /\ i + 2 <= Array.length xs ->
+    encodeLoop xs i 2 u p acc =
+      (case | p -> Array.push (Array.push (Array.push (Array.push acc
+        (encChar (Byte.toInt (Array.get xs i) / 4) u))
+        (encChar ((Byte.toInt (Array.get xs i) % 4) * 16 + Byte.toInt (Array.get xs (i + 1)) / 16) u))
+        (encChar ((Byte.toInt (Array.get xs (i + 1)) % 16) * 4) u)) 61u8
+            | otherwise -> (Array.push (Array.push (Array.push acc
+        (encChar (Byte.toInt (Array.get xs i) / 4) u))
+        (encChar ((Byte.toInt (Array.get xs i) % 4) * 16 + Byte.toInt (Array.get xs (i + 1)) / 16) u))
+        (encChar ((Byte.toInt (Array.get xs (i + 1)) % 16) * 4) u)))
+  by grind [encodeLoop]
+
+theorem encodeLoop_step :
+  forall (xs : Array Byte) (i : Int) (n : Int) (u : Bool) (p : Bool) (acc : Array Byte). 3 <= n /\ 0 <= i /\ i + n <= Array.length xs ->
+    encodeLoop xs i n u p acc =
+      encodeLoop xs (i + 3) (n - 3) u p
+      (Array.push (Array.push (Array.push (Array.push acc
+        (encChar (Byte.toInt (Array.get xs i) / 4) u))
+        (encChar ((Byte.toInt (Array.get xs i) % 4) * 16 + Byte.toInt (Array.get xs (i + 1)) / 16) u))
+        (encChar ((Byte.toInt (Array.get xs (i + 1)) % 16) * 4 + Byte.toInt (Array.get xs (i + 2)) / 64) u))
+        (encChar (Byte.toInt (Array.get xs (i + 2)) % 64) u))
+  by grind [encodeLoop]
+
+theorem encode_render :
+  forall (xs : Array Byte) (s : String).
+    String.fromUtf8 (encodeLoop xs 0 (Array.length xs) False True ([] : Array Byte)) = (Ok s : Result Int String) ->
+    encode xs = s
+  by grind [encode]
+
+theorem encodeUrl_render :
+  forall (xs : Array Byte) (s : String).
+    String.fromUtf8 (encodeLoop xs 0 (Array.length xs) True False ([] : Array Byte)) = (Ok s : Result Int String) ->
+    encodeUrl xs = s
+  by grind [encodeUrl]
+
+-- A short unpadded suffix is reachable only through decodeUrl. Both modes
+-- also allow a padded final group. InvalidChar carries a byte offset.
+
+theorem decodeLoop_done :
+  forall (s : String) (i : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i = String.length s ->
+    decodeLoop s i (String.length s) 0 u acc =
+      (Ok acc : Result Base64Err (Array Byte))
+  by grind [decodeLoop]
+
+theorem decodeLoop_short :
+  forall (s : String) (i : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i + 1 = String.length s ->
+    decodeLoop s i (String.length s) 1 u acc =
+      (Err InvalidLength : Result Base64Err (Array Byte))
+  by grind [decodeLoop]
+
+theorem decodeLoop_2chars :
+  forall (s : String) (i : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i + 2 = String.length s ->
+    decodeLoop s i (String.length s) 2 u acc =
+      (case | (decChar (Byte.toInt (String.byteAt s i)) u) < 0 -> (Err (InvalidChar i) : Result Base64Err (Array Byte))
+            | (decChar (Byte.toInt (String.byteAt s (i + 1))) u) < 0 -> (Err (InvalidChar (i + 1)) : Result Base64Err (Array Byte))
+            | ~((decChar (Byte.toInt (String.byteAt s (i + 1))) u) % 16 = 0) -> (Err NonCanonicalBits : Result Base64Err (Array Byte))
+            | otherwise -> (Ok (Array.push acc
+        (byteOfInt ((decChar (Byte.toInt (String.byteAt s i)) u) * 4 + (decChar (Byte.toInt (String.byteAt s (i + 1))) u) / 16))) : Result Base64Err (Array Byte)))
+  by grind [decodeLoop]
+
+theorem decodeLoop_3chars :
+  forall (s : String) (i : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i + 3 = String.length s ->
+    decodeLoop s i (String.length s) 3 u acc =
+      (case | (decChar (Byte.toInt (String.byteAt s i)) u) < 0 -> (Err (InvalidChar i) : Result Base64Err (Array Byte))
+            | (decChar (Byte.toInt (String.byteAt s (i + 1))) u) < 0 -> (Err (InvalidChar (i + 1)) : Result Base64Err (Array Byte))
+            | (decChar (Byte.toInt (String.byteAt s (i + 2))) u) < 0 -> (Err (InvalidChar (i + 2)) : Result Base64Err (Array Byte))
+            | ~((decChar (Byte.toInt (String.byteAt s (i + 2))) u) % 4 = 0) -> (Err NonCanonicalBits : Result Base64Err (Array Byte))
+            | otherwise -> (Ok (Array.push (Array.push acc
+        (byteOfInt ((decChar (Byte.toInt (String.byteAt s i)) u) * 4 + (decChar (Byte.toInt (String.byteAt s (i + 1))) u) / 16)))
+        (byteOfInt (((decChar (Byte.toInt (String.byteAt s (i + 1))) u) % 16) * 16 + (decChar (Byte.toInt (String.byteAt s (i + 2))) u) / 4))) : Result Base64Err (Array Byte)))
+  by grind [decodeLoop]
+
+theorem decodeLoop_first :
+  forall (s : String) (i : Int) (n : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i + n = String.length s /\ 4 <= n /\
+    (decChar (Byte.toInt (String.byteAt s i)) u) < 0 ->
+    decodeLoop s i (String.length s) n u acc =
+      (Err (InvalidChar i) : Result Base64Err (Array Byte))
+  by grind [decodeLoop]
+
+theorem decodeLoop_second :
+  forall (s : String) (i : Int) (n : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i + n = String.length s /\ 4 <= n /\
+    0 <= (decChar (Byte.toInt (String.byteAt s i)) u) /\ (decChar (Byte.toInt (String.byteAt s (i + 1))) u) < 0 ->
+    decodeLoop s i (String.length s) n u acc =
+      (Err (InvalidChar (i + 1)) : Result Base64Err (Array Byte))
+  by grind [decodeLoop]
+
+theorem decodeLoop_padTwo :
+  forall (s : String) (i : Int) (n : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i + n = String.length s /\ 4 <= n /\
+    0 <= (decChar (Byte.toInt (String.byteAt s i)) u) /\ 0 <= (decChar (Byte.toInt (String.byteAt s (i + 1))) u) /\
+    (Byte.toInt (String.byteAt s (i + 2))) = 61 /\ (Byte.toInt (String.byteAt s (i + 3))) = 61 ->
+    decodeLoop s i (String.length s) n u acc =
+      (case | ~(i + 4 = String.length s) -> (Err InvalidPadding : Result Base64Err (Array Byte))
+            | ~((decChar (Byte.toInt (String.byteAt s (i + 1))) u) % 16 = 0) -> (Err NonCanonicalBits : Result Base64Err (Array Byte))
+            | otherwise -> (Ok (Array.push acc
+        (byteOfInt ((decChar (Byte.toInt (String.byteAt s i)) u) * 4 + (decChar (Byte.toInt (String.byteAt s (i + 1))) u) / 16))) : Result Base64Err (Array Byte)))
+  by grind [decodeLoop]
+
+theorem decodeLoop_brokenPad :
+  forall (s : String) (i : Int) (n : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i + n = String.length s /\ 4 <= n /\
+    0 <= (decChar (Byte.toInt (String.byteAt s i)) u) /\ 0 <= (decChar (Byte.toInt (String.byteAt s (i + 1))) u) /\
+    (Byte.toInt (String.byteAt s (i + 2))) = 61 /\ ~((Byte.toInt (String.byteAt s (i + 3))) = 61) ->
+    decodeLoop s i (String.length s) n u acc =
+      (Err InvalidPadding : Result Base64Err (Array Byte))
+  by grind [decodeLoop]
+
+theorem decodeLoop_padOne :
+  forall (s : String) (i : Int) (n : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i + n = String.length s /\ 4 <= n /\
+    0 <= (decChar (Byte.toInt (String.byteAt s i)) u) /\ 0 <= (decChar (Byte.toInt (String.byteAt s (i + 1))) u) /\
+    ~((Byte.toInt (String.byteAt s (i + 2))) = 61) /\ (Byte.toInt (String.byteAt s (i + 3))) = 61 ->
+    decodeLoop s i (String.length s) n u acc =
+      (case | ~(i + 4 = String.length s) -> (Err InvalidPadding : Result Base64Err (Array Byte))
+            | (decChar (Byte.toInt (String.byteAt s (i + 2))) u) < 0 -> (Err (InvalidChar (i + 2)) : Result Base64Err (Array Byte))
+            | ~((decChar (Byte.toInt (String.byteAt s (i + 2))) u) % 4 = 0) -> (Err NonCanonicalBits : Result Base64Err (Array Byte))
+            | otherwise -> (Ok (Array.push (Array.push acc
+        (byteOfInt ((decChar (Byte.toInt (String.byteAt s i)) u) * 4 + (decChar (Byte.toInt (String.byteAt s (i + 1))) u) / 16)))
+        (byteOfInt (((decChar (Byte.toInt (String.byteAt s (i + 1))) u) % 16) * 16 + (decChar (Byte.toInt (String.byteAt s (i + 2))) u) / 4))) : Result Base64Err (Array Byte)))
+  by grind [decodeLoop]
+
+theorem decodeLoop_step :
+  forall (s : String) (i : Int) (n : Int) (u : Bool) (acc : Array Byte).
+    0 <= i /\ i + n = String.length s /\ 4 <= n /\
+    0 <= (decChar (Byte.toInt (String.byteAt s i)) u) /\ 0 <= (decChar (Byte.toInt (String.byteAt s (i + 1))) u) /\
+    ~((Byte.toInt (String.byteAt s (i + 2))) = 61) /\ ~((Byte.toInt (String.byteAt s (i + 3))) = 61) ->
+    decodeLoop s i (String.length s) n u acc =
+      (case | (decChar (Byte.toInt (String.byteAt s (i + 2))) u) < 0 -> (Err (InvalidChar (i + 2)) : Result Base64Err (Array Byte))
+            | (decChar (Byte.toInt (String.byteAt s (i + 3))) u) < 0 -> (Err (InvalidChar (i + 3)) : Result Base64Err (Array Byte))
+            | otherwise -> decodeLoop s (i + 4) (String.length s) (n - 4) u
+      (Array.push (Array.push (Array.push acc
+        (byteOfInt ((decChar (Byte.toInt (String.byteAt s i)) u) * 4 + (decChar (Byte.toInt (String.byteAt s (i + 1))) u) / 16)))
+        (byteOfInt (((decChar (Byte.toInt (String.byteAt s (i + 1))) u) % 16) * 16 + (decChar (Byte.toInt (String.byteAt s (i + 2))) u) / 4)))
+        (byteOfInt (((decChar (Byte.toInt (String.byteAt s (i + 2))) u) % 4) * 64 + (decChar (Byte.toInt (String.byteAt s (i + 3))) u)))))
+  by grind [decodeLoop]
+
+theorem decode_length :
+  forall (s : String). ~(String.length s % 4 = 0) ->
+    decode s = (Err InvalidLength : Result Base64Err (Array Byte))
+  by grind [decode]
+
+theorem decode_start :
+  forall (s : String). String.length s % 4 = 0 ->
+    decode s = decodeLoop s 0 (String.length s) (String.length s) False ([] : Array Byte)
+  by grind [decode]
+
+theorem decodeUrl_length :
+  forall (s : String). String.length s % 4 = 1 ->
+    decodeUrl s = (Err InvalidLength : Result Base64Err (Array Byte))
+  by grind [decodeUrl]
+
+theorem decodeUrl_start :
+  forall (s : String). ~(String.length s % 4 = 1) ->
+    decodeUrl s = decodeLoop s 0 (String.length s) (String.length s) True ([] : Array Byte)
+  by grind [decodeUrl]

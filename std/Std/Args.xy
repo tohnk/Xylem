@@ -20,17 +20,16 @@ record ParsedArgs =
   , positionals : Array String
   }
 
-findEqIdx : StrSlice -> Int -> Int -> Int
-findEqIdx sv i rem decreases rem =
-  case
-    | rem <= 0 -> -1
-    | otherwise ->
-      case
-        | Byte.toInt (StrSlice.byteAt sv i) == 61 -> i
-        | otherwise -> findEqIdx sv (i + 1) (rem - 1)
-
-isValueOptName : &Array String -> &String -> Bool
-isValueOptName names key = Array.contains names key
+-- Only the first '=' separates key and value. An ASCII match gives
+-- UTF-8 boundaries on both sides, even for non-ASCII keys and values.
+splitOption : StrSlice -> Maybe (String, String)
+splitOption sv =
+  case String.indexOfSlice sv (String.asSlice &"=")
+    | Nothing -> Nothing
+    | Just i ->
+      let k = StrSlice.toString (StrSlice.sub sv 0 i)
+          v = StrSlice.toString (StrSlice.sub sv (i + 1) (StrSlice.len sv))
+      in Just (k, v)
 
 parseLoop :
   &Array String -> &Array String -> Int -> Int -> Bool ->
@@ -54,28 +53,19 @@ parseLoop argv valOpts i rem afterDash flags opts pos decreases rem =
                 | not (String.startsWith raw &"-" && StrSlice.len sv > 1) ->
                   parseLoop argv valOpts (i + 1) (rem - 1) False flags opts (Array.push pos (copy raw))
                 | otherwise ->
-                  let eqIdx = findEqIdx sv 0 (StrSlice.len sv)
-                  in case
-                    | eqIdx > 0 ->
-                      let k = case StrSlice.trySub sv 0 eqIdx
-                            | Just sl -> StrSlice.toString sl
-                            | Nothing -> ""
-                          v = case StrSlice.trySub sv (eqIdx + 1) (StrSlice.len sv)
-                            | Just sl -> StrSlice.toString sl
-                            | Nothing -> ""
-                          opts = HashMap.insert opts k v
-                      in parseLoop argv valOpts (i + 1) (rem - 1) False flags opts pos
-                    | otherwise ->
-                      case
-                        | isValueOptName valOpts raw && (i + 1) < Array.length argv ->
-                          let nextVal = copy (Array.get argv (i + 1))
-                              opts = HashMap.insert opts (copy raw) nextVal
-                          in parseLoop argv valOpts (i + 2) (rem - 2) False flags opts pos
-                        | otherwise ->
-                          let flags = case
-                                | Array.contains &flags raw -> flags
-                                | otherwise -> Array.push flags (copy raw)
-                          in parseLoop argv valOpts (i + 1) (rem - 1) False flags opts pos
+                  case splitOption sv
+                    | Just (k, v) ->
+                      parseLoop argv valOpts (i + 1) (rem - 1) False flags (HashMap.insert opts k v) pos
+                    | Nothing
+                      | Array.contains valOpts raw && (i + 1) < Array.length argv ->
+                        let nextVal = copy (Array.get argv (i + 1))
+                            opts = HashMap.insert opts (copy raw) nextVal
+                        in parseLoop argv valOpts (i + 2) (rem - 2) False flags opts pos
+                      | otherwise ->
+                        let flags = case
+                              | Array.contains &flags raw -> flags
+                              | otherwise -> Array.push flags (copy raw)
+                        in parseLoop argv valOpts (i + 1) (rem - 1) False flags opts pos
 
 parseWithValueOptions : &Array String -> &Array String -> ParsedArgs
 parseWithValueOptions argv valueOptNames =

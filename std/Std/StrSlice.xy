@@ -80,7 +80,10 @@ nextChar : StrSlice 'a -> Maybe (Char, StrSlice 'a)
 nextChar sv =
   case StrSlice.charAt sv 0
     | Nothing -> Nothing
-    | Just c -> Just (c, StrSlice.sub sv (Char.utf8Length c) (StrSlice.len sv))
+    | Just c ->
+      case StrSlice.trySub sv (Char.utf8Length c) (StrSlice.len sv)
+        | Just rest -> Just (c, rest)
+        | Nothing -> Nothing
 
 charsLoop : StrSlice -> Int -> Int -> Array Char -> Array Char
 charsLoop sv pos rem acc decreases rem =
@@ -89,7 +92,12 @@ charsLoop sv pos rem acc decreases rem =
     | otherwise ->
       case StrSlice.charAt sv pos
         | Nothing -> acc
-        | Just c -> charsLoop sv (pos + Char.utf8Length c) (rem - 1) (Array.push acc c)
+        | Just c ->
+          let width = Char.utf8Length c
+          in case
+            | width > 0 && width <= StrSlice.len sv - pos ->
+              charsLoop sv (pos + width) (rem - 1) (Array.push acc c)
+            | otherwise -> acc
 
 chars : StrSlice -> Array Char
 chars sv = charsLoop sv 0 (StrSlice.len sv) []

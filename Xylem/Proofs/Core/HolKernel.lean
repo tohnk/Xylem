@@ -1054,6 +1054,25 @@ theorem vc_int_emod_no_trap {a b : Int}
   simp only [hModBounds.1, hModBounds.2]
   rfl
 
+/-- The signed interpretation of a word is always representable, not
+    necessarily nonnegative. `UInt64.value` is a different observation. -/
+theorem uint64WrapToInt_bounds (n : Nat) :
+    holAtomBounds? "UInt64.wrappingToInt" (.arrow (.adt "UInt64" []) .int) = some (i64Min, some i64Max) ∧
+    evalUnary .uint64WrapToInt (.uint64 n) .int = .ok (.int (UInt64.ofNat n).toInt64.toInt) ∧
+    i64Min ≤ (UInt64.ofNat n).toInt64.toInt ∧ (UInt64.ofNat n).toInt64.toInt ≤ i64Max := by
+  refine ⟨rfl, rfl, ?_⟩
+  have h := (UInt64.ofNat n).toInt64.toInt_lt
+  have h' := (UInt64.ofNat n).toInt64.le_toInt
+  unfold i64Min i64Max
+  omega
+
+/-- Typed byte observations, including elements read from arrays or slices. -/
+theorem byteToInt_bounds (b : UInt8) :
+    holAtomBounds? "Byte.toInt" (.arrow .byte .int) = some (0, some 255) ∧
+    evalUnary .byteToInt (.byte b.toNat) .int = .ok (.int b.toNat) ∧
+    0 ≤ (b.toNat : Int) ∧ (b.toNat : Int) ≤ 255 := by
+  exact ⟨rfl, rfl, by have := b.toNat_lt; omega⟩
+
 /-- Discharging `HolExport`'s `byte_overflow` VC guarantees `evalBinary .byteAdd` never traps. -/
 theorem vc_byte_add_no_trap {a b : Nat} (hVc : a + b ≤ 255) :
     evalBinary .byteAdd (.byte a) (.byte b) = .ok (.byte (a + b)) := by
@@ -1378,6 +1397,87 @@ private theorem evalArrayGet_inBounds {es : List Val} {i : Int}
   simp only [evalBinary, hCond, Bool.false_eq_true, ↓reduceIte]
   rw [List.getElem?_eq_getElem hNat]
 
+/-- Array literals denote the evaluated sequence of elements. As for `push`,
+    the HOL length is mathematical; the evaluator checks representability. -/
+theorem arrLiteral_matches_eval (es : List Val) (h : inI64Range es.length = true) :
+    evalUnary .arrayLength (.array es) .int = .ok (.int es.length) ∧
+    ∀ i : Nat, ∀ x, es[i]? = some x →
+      evalBinary .arrayGet (.array es) (.int i) = .ok x := by
+  refine ⟨?_, ?_⟩
+  · change liftIntResult (checkedI64 es.length) = _
+    simp [checkedI64, h, liftIntResult]
+  · intro i x hx
+    have hi := List.getElem?_eq_some_iff.mp hx
+    obtain ⟨hlt, rfl⟩ := hi
+    rw [evalArrayGet_inBounds (by omega) (by omega)]
+    simp
+
+/-- `Thm.arrExt`: agreement of in-range reads suffices only with equal lengths. -/
+theorem arrExt_matches_eval {xs ys : List Val} (size : (xs.length : Int) = ys.length)
+    (reads : ∀ i : Int, 0 ≤ i ∧ i < (ys.length : Int) →
+      evalBinary .arrayGet (.array xs) (.int i) = evalBinary .arrayGet (.array ys) (.int i)) :
+    xs = ys := by
+  apply List.ext_getElem (by omega)
+  intro i hi hj
+  have h := reads i (by omega)
+  rw [evalArrayGet_inBounds (by omega) (by omega), evalArrayGet_inBounds (by omega) (by omega)] at h
+  simpa using h
+
+/-- HOL export of `Array.replace`: return the updated array and the old
+    value, not the result of reading the updated array. -/
+theorem arrReplace_matches_eval (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
+    (elem : Ty) (xs : List Val) (i : Int) (v : Val) (lo : 0 ≤ i) (hi : i < (xs.length : Int)) :
+    ∃ old, evalBinary .arrayGet (.array xs) (.int i) = .ok old ∧
+      evalPrimCall prog step ids .arrayReplace [.array xs, .int i, v] (.tuple [.array elem, elem]) =
+        .ok ids (.tuple [.array (xs.set i.toNat v), old]) := by
+  refine ⟨_, evalArrayGet_inBounds lo hi, ?_⟩
+  have h : i.toNat < xs.length := by omega
+  have bound : ¬i ≥ Int.ofNat xs.length := Int.not_le.mpr hi
+  simp only [evalPrimCall, decide_eq_false (Int.not_lt.mpr lo), decide_eq_false bound,
+    Bool.or_self, Bool.false_eq_true, ↓reduceIte, List.getElem?_eq_getElem h]
+
+/-- `Thm.arrPopNonempty`: the very prefix returned by `evalPrimCall` witnesses
+    the existential, and the removed value is the last in-bounds read. -/
+theorem arrPopNonempty_matches_eval (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
+    (elem : Ty) (maybe : String) {xs : List Val} (h : 0 < (xs.length : Int)) :
+    ∃ rest : List Val, ∃ last : Val, (rest.length : Int) = xs.length - 1 ∧
+      evalBinary .arrayGet (.array xs) (.int (xs.length - 1)) = .ok last ∧
+      evalPrimCall prog step ids .arrayPop [.array xs] (.tuple [.array elem, .adt maybe]) =
+        .ok ids (.tuple [.array rest, .ctor maybe 1 [last]]) := by
+  cases hr : xs.reverse with
+  | nil => simp at hr; subst xs; simp at h
+  | cons x rs =>
+    have hx : xs = rs.reverse ++ [x] := by simpa using congrArg List.reverse hr
+    refine ⟨rs.reverse, x, ?_, ?_, ?_⟩
+    · simp [hx]
+    · rw [evalArrayGet_inBounds (by omega) (by omega)]
+      simp [hx]
+    · simp only [evalPrimCall, hr]
+
+/-- `pop (push xs x)` returns exactly `xs`, not just a prefix of its length. -/
+theorem arrPopPush_matches_eval (prog : CoreProgram) (step : EvalStep) (ids : ContainerIds)
+    (elem : Ty) (maybe : String) (xs : List Val) (x : Val) :
+    evalBinary .arrayPush (.array xs) x = .ok (.array (xs ++ [x])) ∧
+    evalPrimCall prog step ids .arrayPop [.array (xs ++ [x])] (.tuple [.array elem, .adt maybe]) =
+      .ok ids (.tuple [.array xs, .ctor maybe 1 [x]]) := by
+  exact ⟨rfl, by simp [evalPrimCall]⟩
+
+/-- `Thm.arrLenAppend` and `Thm.arrGetAppend` model concatenation in `evalBinary`. -/
+theorem arrAppend_matches_eval (xs ys : List Val) :
+    evalBinary .arrayAppend (.array xs) (.array ys) = .ok (.array (xs ++ ys)) ∧
+    ((xs ++ ys).length : Int) = xs.length + (ys.length : Int) ∧
+    ∀ j : Int, 0 ≤ j → j < xs.length + (ys.length : Int) →
+      evalBinary .arrayGet (.array (xs ++ ys)) (.int j) =
+        if j < (xs.length : Int) then evalBinary .arrayGet (.array xs) (.int j)
+        else evalBinary .arrayGet (.array ys) (.int (j - xs.length)) := by
+  refine ⟨rfl, by simp, ?_⟩
+  intro j lo hi
+  rw [evalArrayGet_inBounds lo (by rw [List.length_append]; omega)]
+  split
+  · rw [evalArrayGet_inBounds lo (by omega), List.getElem_append_left (by omega)]
+  · rw [evalArrayGet_inBounds (by omega) (by omega), List.getElem_append_right (by omega)]
+    simp [show (j - xs.length).toNat = j.toNat - xs.length by omega]
+
 /-- **Array Axiom Fidelity (`Thm.arrLenSet` / `Thm.arrGetSet` ↔ `Xylem.Core.Eval`):**
     Updating a valid index preserves array length and reads back `v` at `j = idx` and the
     original element at `j ≠ idx`. -/
@@ -1474,6 +1574,50 @@ theorem arrSwap_matches_eval {es : List Val} {i j k : Int}
       have hNeJ : jN ≠ k.toNat := by omega
       have hNeI : iN ≠ k.toNat := by omega
       simp only [swapped, List.getElem_set_ne hNeJ, List.getElem_set_ne hNeI]
+
+/-- The public `filter_empty` and `filter_push` equations characterize
+    ordinary list filtering. Induct from the last input element, as in pop. -/
+theorem arrFilter_eq_filter {α : Type} (p : α → Bool) (f : List α → List α)
+    (empty : f [] = [])
+    (push : ∀ xs x, f (xs ++ [x]) = if p x then f xs ++ [x] else f xs) :
+    ∀ xs, f xs = xs.filter p := by
+  intro xs
+  rw [← List.reverse_reverse xs]
+  generalize xs.reverse = ys
+  induction ys with
+  | nil => exact empty
+  | cons y ys ih =>
+    rw [List.reverse_cons, push, List.filter_append, ih]
+    cases h : p y <;> simp [h]
+
+/-- The extensional specification used in Std.Array.sort{By}_perm is exact:
+    two finite sequences agree on every swap-invariant observation iff they
+    are permutations. Even Bool observations suffice. Swaps here use the
+    same two sets as `arrSwap_matches_eval`, including when `i = j`. -/
+theorem arrSwapInvariant_iff_perm {α : Type} (xs ys : List α) :
+    (∀ f : List α → Bool,
+      (∀ (zs : List α) (i j : Nat) (_ : i < zs.length) (_ : j < zs.length),
+        f ((zs.set i zs[j]).set j zs[i]) = f zs) → f xs = f ys) ↔ xs.Perm ys := by
+  constructor
+  · classical
+    intro obs
+    have h := obs (fun zs => decide (zs.Perm ys)) (by
+      intro zs i j hi hj
+      have same := List.set_set_perm hi hj
+      exact decide_eq_decide.mpr ⟨same.symm.trans, same.trans⟩)
+    simpa using h
+  · intro perm
+    induction perm with
+    | nil => intros; rfl
+    | cons x _ ih =>
+      intro f inv
+      apply ih (fun zs => f (x :: zs))
+      intro zs i j hi hj
+      exact inv (x :: zs) (i+1) (j+1) (by simpa) (by simpa)
+    | swap x y zs =>
+      intro f inv
+      exact inv (x :: y :: zs) 0 1 (by simp) (by simp)
+    | trans _ _ ih₁ ih₂ => intro f inv; exact (ih₁ f inv).trans (ih₂ f inv)
 
 /-! ### 7. General Injectivity of `holTyKeyChecked` & `holTermKeyChecked` (Prefix-Free Left-Inverse Parser) -/
 
@@ -2553,6 +2697,54 @@ theorem holTermKeyChecked_injective {f1 f2 : Nat} {t1 t2 : HolTerm} {k : String}
 
 /-! ### 8. End-to-End Semantic Soundness of `refuteFormulaList` & `Thm.arithDecide` -/
 
+/-- A primitive rounding contract, in units of the least subnormal.
+    `num/den` is the exact (unrounded) signed result. Zero is always a
+    candidate for nearest rounding, so its error bounds the actual error.
+    This is an assumption on the target arithmetic, not an implementation
+    of IEEE 754 in the prover. -/
+def FloatBounds.Rounds (f : FloatBounds) (holds : HolTerm → Prop) (value : HolTerm → Int)
+    (t : HolTerm) (num : Int) (den : Nat) : Prop :=
+  0 < den → num.natAbs ≤ f.largest * den →
+    holds (f.finite t) ∧ (value t * den - num).natAbs ≤ num.natAbs
+
+/-- Semantic interface for a single format. `value` is used only on finite
+    terms. In particular we do NOT identify a rounded result with the exact
+    expression. Literal decoding and the primitive operations constitute
+    the target model; all interval propagation is proved below. -/
+structure FloatBounds.Model (f : FloatBounds) (holds : HolTerm → Prop) where
+  value : HolTerm → Int
+  alpha : ∀ {x y}, alphaEq 1024 x y → holds (f.finite y) → holds (f.finite x) ∧ value x = value y
+  bounded : ∀ {x}, holds (f.finite x) → (value x).natAbs ≤ f.largest
+  literal : ∀ {x i}, f.literal x = some i → holds (f.finite x) ∧ value x = i
+  eq : ∀ {x y}, holds (f.finite x) → holds (f.finite y) → holds (.eq x y) → value x = value y
+  lt : ∀ {x y}, holds (f.finite x) → holds (f.finite y) → (holds (f.lt x y) ↔ value x < value y)
+  le : ∀ {x y}, holds (f.finite x) → holds (f.finite y) → (holds (f.le x y) ↔ value x ≤ value y)
+  neg : ∀ {x}, holds (f.finite x) → holds (f.finite (f.unary "neg" x)) ∧ value (f.unary "neg" x) = -value x
+  abs : ∀ {x}, holds (f.finite x) → holds (f.finite (f.unary "abs" x)) ∧ value (f.unary "abs" x) = (value x).natAbs
+  -- Only the library range contracts, not real-valued trig identities or an accuracy claim.
+  sin : ∀ {x}, holds (f.finite x) → holds (f.finite (f.unary "sin" x)) ∧ (value (f.unary "sin" x)).natAbs ≤ f.one
+  cos : ∀ {x}, holds (f.finite x) → holds (f.finite (f.unary "cos" x)) ∧ (value (f.unary "cos" x)).natAbs ≤ f.one
+  round : ∀ {x}, holds (f.finite x) → holds (f.finite (f.unary "round" x)) ∧
+    (value (f.unary "round" x) - value x).natAbs ≤ f.one
+  mul : ∀ {a b}, holds (f.finite a) → holds (f.finite b) →
+    f.Rounds holds value (f.mul a b) (value a * value b) f.one
+  add : ∀ {a b}, holds (f.finite a) → holds (f.finite b) →
+    f.Rounds holds value (f.add a b) (value a + value b) 1
+  sub : ∀ {a b}, holds (f.finite a) → holds (f.finite b) →
+    f.Rounds holds value (f.sub a b) (value a - value b) 1
+  div : ∀ {a b}, holds (f.finite a) → holds (f.finite b) →
+    f.Rounds holds value (f.div a b) ((if value b < 0 then -value a else value a) * f.one) (value b).natAbs
+
+/-- Only the order of finite values is needed; ranks can be the signed
+    exact values in units of the least subnormal. No arithmetic on ranks
+    represents a floating-point operation. -/
+structure FloatOrder.Model (o : FloatOrder) (holds : HolTerm → Prop) where
+  rank : String → Int
+  order : ∀ {a b ka kb}, holds (o.finite a) → holds (o.finite b) →
+    holTermKeyChecked 1024 a = .ok ka → holTermKeyChecked 1024 b = .ok kb →
+    (holds (o.lt a b) ↔ rank ka < rank kb) ∧ (holds (o.le a b) ↔ rank ka ≤ rank kb) ∧
+    (holds (.eq a b) ↔ rank ka = rank kb)
+
 /-- Semantic model for `Thm.arithDecide`'s quantifier-free logic: an integer valuation `valInt`
     (keyed by `holTermKeyChecked`) paired with a truth predicate `holds : HolTerm -> Prop`
     satisfying classical propositional, equality, linear/bilinear integer, non-negative length,
@@ -2611,6 +2803,10 @@ structure HolArithModel where
     holTermKeyChecked 1024 (.emod a b) = .ok k ->
     evalHolLin valInt lb ≠ 0 ->
     valInt k = evalHolLin valInt la % evalHolLin valInt lb
+  orderF64 : order64.Model holds
+  orderF32 : order32.Model holds
+  binary64 : bounds64.Model holds
+  binary32 : bounds32.Model holds
   floatLit_finite : ∀ {raw fv}, !(fv.isNaN || fv.isInf) = true -> holds (.isFinite (.floatLit raw fv))
   floatFromInt_finite : ∀ {iArg la},
     termToHolLinChecked 64 iArg = .ok la ->
@@ -2960,68 +3156,216 @@ private theorem getLinBounds_sound (val : String -> Int) (les : List HolLin) (l 
     (∀ lo, (getLinBounds les l).1 = some lo -> lo ≤ evalHolLin val l) ∧
     (∀ hi, (getLinBounds les l).2 = some hi -> evalHolLin val l ≤ hi) := by
   unfold getLinBounds evalHolLin
-  cases hT : l.terms with
-  | nil =>
-    simp only [evalLinTerms, Int.add_zero]
-    exact ⟨fun lo h => by injection h with h; omega, fun hi h => by injection h with h; omega⟩
-  | cons p rest =>
-    cases rest with
-    | nil =>
-      rcases p with ⟨k, c⟩
-      simp only [evalLinTerms, Int.add_zero]
-      by_cases hC0 : c = 0
-      · subst hC0; simp only [beq_self_eq_true, ↓reduceIte, Int.zero_mul, Int.add_zero]
-        exact ⟨fun lo h => by injection h with h; omega, fun hi h => by injection h with h; omega⟩
-      · have hC0b : (c == 0) = false := by cases h : (c == 0) with | false => rfl | true => exact absurd (eq_of_beq h) hC0
-        simp only [hC0b, Bool.false_eq_true, ↓reduceIte]
-        have ⟨hLoK, hHiK⟩ := getHolLinBounds_sound val les k hLes
-        cases hB : getHolLinBounds les k with
-        | mk lo? hi? =>
-          rw [hB] at hLoK hHiK
-          by_cases hPos : c > 0
-          · simp only [hPos, ↓reduceIte]
-            constructor
-            · intro lo hEq
-              cases lo? with
-              | none => cases hEq
-              | some lo0 =>
-                simp only [Option.map_some, Option.some.injEq] at hEq
-                have hLe := hLoK lo0 rfl
-                have hMul := Int.mul_le_mul_of_nonneg_left hLe (show (0 : Int) ≤ c by omega)
-                omega
-            · intro hi hEq
-              cases hi? with
-              | none => cases hEq
-              | some hi0 =>
-                simp only [Option.map_some, Option.some.injEq] at hEq
-                have hLe := hHiK hi0 rfl
-                have hMul := Int.mul_le_mul_of_nonneg_left hLe (show (0 : Int) ≤ c by omega)
-                omega
-          · simp only [hPos, ↓reduceIte]
-            have hNeg : c < 0 := by omega
-            constructor
-            · intro lo hEq
-              cases hi? with
-              | none => cases hEq
-              | some hi0 =>
-                simp only [Option.map_some, Option.some.injEq] at hEq
-                have hLe := hHiK hi0 rfl
-                have hMul := Int.mul_le_mul_of_nonneg_left hLe (show (0 : Int) ≤ -c by omega)
-                have h1 : (-c) * val k = -(c * val k) := by rw [Int.neg_mul]
-                have h2 : (-c) * hi0 = -(c * hi0) := by rw [Int.neg_mul]
-                omega
-            · intro hi hEq
-              cases lo? with
-              | none => cases hEq
-              | some lo0 =>
-                simp only [Option.map_some, Option.some.injEq] at hEq
-                have hLe := hLoK lo0 rfl
-                have hMul := Int.mul_le_mul_of_nonneg_left hLe (show (0 : Int) ≤ -c by omega)
-                have h1 : (-c) * lo0 = -(c * lo0) := by rw [Int.neg_mul]
-                have h2 : (-c) * val k = -(c * val k) := by rw [Int.neg_mul]
-                omega
-    | cons _ _ =>
-      exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  induction l.terms with
+  | nil => simp [affineBounds, evalLinTerms]
+  | cons pair rest ih =>
+    rcases pair with ⟨k,c⟩
+    rw [affineBounds, evalLinTerms]
+    by_cases hc : c = 0
+    · simpa [hc] using ih
+    have hK := getHolLinBounds_sound val les k hLes
+    simp only [beq_iff_eq, hc, ↓reduceIte, Option.bind_eq_some_iff, Option.map_eq_some_iff]
+    by_cases pos : c > 0 <;> simp only [pos, ↓reduceIte] <;> constructor
+    · rintro _ ⟨a,ha,b,hb,rfl⟩
+      have := ih.1 a ha
+      have := Int.mul_le_mul_of_nonneg_left (hK.1 b hb) (Int.le_of_lt pos)
+      omega
+    · rintro _ ⟨a,ha,b,hb,rfl⟩
+      have := ih.2 a ha
+      have := Int.mul_le_mul_of_nonneg_left (hK.2 b hb) (Int.le_of_lt pos)
+      omega
+    · rintro _ ⟨a,ha,b,hb,rfl⟩
+      have := ih.1 a ha
+      have h := Int.mul_le_mul_of_nonneg_left (hK.2 b hb) (show 0 ≤ -c by omega)
+      simp only [Int.neg_mul] at h
+      omega
+    · rintro _ ⟨a,ha,b,hb,rfl⟩
+      have := ih.2 a ha
+      have h := Int.mul_le_mul_of_nonneg_left (hK.1 b hb) (show 0 ≤ -c by omega)
+      simp only [Int.neg_mul] at h
+      omega
+
+private theorem relationalLower_sound (val : String → Int) (b : HolLin) (les : List HolLin)
+    (sat : ∀ e ∈ les, evalHolLin val e ≤ 0) (lo : Option Int)
+    (bound : ∀ n, lo = some n → n ≤ evalHolLin val b) :
+    ∀ n, relationalLower b les lo = some n → n ≤ evalHolLin val b := by
+  induction les generalizing lo with
+  | nil => exact bound
+  | cons e es ih =>
+    have step := ih (fun x hx => sat x (.tail _ hx))
+    rw [relationalLower]
+    split
+    · exact step lo bound
+    · rename_i c hc
+      have h := evalHolLin_isConst val hc
+      rw [evalHolLin_add] at h
+      have := sat e (.head _)
+      apply step
+      cases lo with
+      | none => simp; omega
+      | some a => have := bound a rfl; simp; omega
+
+private theorem divisorBounds_sound (val : String → Int) (les : List HolLin) (b : HolLin)
+    (sat : ∀ e ∈ les, evalHolLin val e ≤ 0) :
+    (∀ n, (divisorBounds les b).1 = some n → n ≤ evalHolLin val b) ∧
+    (∀ n, (divisorBounds les b).2 = some n → evalHolLin val b ≤ n) := by
+  have h := getLinBounds_sound val les b sat
+  unfold divisorBounds
+  simp only
+  split
+  · exact h
+  · exact ⟨relationalLower_sound val b les sat _ h.1, h.2⟩
+
+-- Dropping a repeat can cost precision but cannot introduce a new fact.
+-- This implication does not even need a law relating BEq to equality.
+private theorem innerFirstUnique_subset {α : Type} (same : α → α → Bool) (xs : List α) :
+    innerFirstUnique same xs ⊆ xs := by
+  intro x hx
+  unfold innerFirstUnique at hx
+  rw [List.mem_reverse] at hx
+  induction xs with
+  | nil => cases hx
+  | cons a xs ih =>
+    rw [List.foldr_cons] at hx
+    split at hx
+    · exact .tail _ (ih hx)
+    · cases hx with
+      | head => exact .head _
+      | tail _ h => exact .tail _ (ih h)
+
+private theorem addGuardedProduct_sound (M : HolArithModel) (x d : HolTerm)
+    (limits : List HolTerm) (les : List HolLin) (sat : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0) :
+    ∀ e ∈ addGuardedProduct x d limits les, evalHolLin M.valInt e ≤ 0 := by
+  unfold addGuardedProduct
+  split
+  · next kx kd k hx hd hk =>
+      split
+      · next lo hlo =>
+          split
+          · exact sat
+          · next pos =>
+              have hkd := (getHolLinBounds_sound M.valInt les kd sat).1 lo hlo
+              have hp : 0 < M.valInt kd := by omega
+              have prod := M.mul_coherent hx rfl hd rfl hk
+              intro e he
+              dsimp only at he
+              suffices hs : e = { const := 0, terms := [(k,-1)] } ∧ 0 ≤ M.valInt kx ∨
+                  (∃ lim ∈ limits, ∃ q ll,
+                    holTermKeyChecked 1024 (.ediv lim d) = .ok q ∧ termToHolLinChecked 64 lim = .ok ll ∧
+                    (∃ l ∈ les, l.const = 0 ∧ l.terms = [(kx,1),(q,-1)]) ∧
+                    e = holLinSub { const := 0, terms := [(k,1)] } ll) ∨ e ∈ les by
+                rcases hs with ⟨rfl, hn⟩ | ⟨lim, _, q, ll, hq, hl, ⟨l, hmem, hc, ht⟩, rfl⟩ | old
+                · have := Int.mul_nonneg hn (Int.le_of_lt hp)
+                  simp only [evalHolLin, evalLinTerms, prod]; omega
+                · have lbound := sat l hmem
+                  simp only [evalHolLin, hc, ht, evalLinTerms] at lbound
+                  have div := M.ediv_coherent hl hd hq (by simpa [evalHolLin, evalLinTerms] using Int.ne_of_gt hp)
+                  have hq' : M.valInt q = evalHolLin M.valInt ll / M.valInt kd := by
+                    simpa [evalHolLin, evalLinTerms] using div
+                  have upper := (Int.le_ediv_iff_mul_le (a := M.valInt kx) (b := evalHolLin M.valInt ll) hp).mp (by omega)
+                  rw [evalHolLin_sub]
+                  simp only [evalHolLin, evalLinTerms, prod] at *; omega
+                · exact sat e old
+              (split at he <;> try split at he)
+              all_goals
+                simp only [List.cons_append, List.mem_cons, List.mem_append] at he
+                try
+                  rename_i n hn nn
+                  rcases he with rfl | he
+                  · have := (getHolLinBounds_sound M.valInt les kx sat).1 n hn
+                    exact .inl ⟨rfl, by omega⟩
+                right
+                apply Or.imp_left _ he
+                simp only [List.mem_filterMap]
+                rintro ⟨lim, hl, h⟩
+                split at h <;> try contradiction
+                split at h <;> try contradiction
+                rename_i q ll hq hll hit
+                obtain ⟨l, hm, ok⟩ := List.any_eq_true.mp hit
+                obtain ⟨hc, ht⟩ := Bool.and_eq_true_iff.mp ok
+                exact ⟨lim, hl, q, ll, hq, hll, ⟨l, hm, eq_of_beq hc, eq_of_beq ht⟩, (Option.some.inj h).symm⟩
+      · exact sat
+  · exact sat
+
+private theorem guardedProducts_sound (M : HolArithModel) (ms ds) {les : List HolLin}
+    (sat : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0) :
+    ∀ e ∈ guardedProducts ms ds les, evalHolLin M.valInt e ≤ 0 := by
+  unfold guardedProducts
+  split
+  · exact sat
+  · generalize innerFirstUnique (fun a b => alphaEq 128 a.1 b.1) ms = xs
+    induction xs generalizing les with
+    | nil => exact sat
+    | cons x rest ih => exact ih (addGuardedProduct_sound M _ _ _ _ sat)
+
+private theorem intervalClash_sound (val : String → Int) (bounds tests : List HolLin)
+    (sat : ∀ e ∈ bounds, evalHolLin val e ≤ 0) (h : ∀ e ∈ tests, evalHolLin val e ≤ 0) :
+    intervalClash bounds tests = false := by
+  apply List.any_eq_false.mpr
+  intro e he
+  cases heq : (getLinBounds bounds e).1 with
+  | none => simp
+  | some lo =>
+    have := (getLinBounds_sound val bounds e sat).1 lo heq
+    have := h e he
+    simp; omega
+
+private theorem addRemainderEq_sound (M : HolArithModel) {a b : HolTerm} {la lb : HolLin}
+    {r : String} {d : Int} {hi : Option Int} {les : List HolLin}
+    (ha : termToHolLinChecked 64 a = .ok la) (hb : termToHolLinChecked 64 b = .ok lb)
+    (nz : evalHolLin M.valInt lb ≠ 0) (lo : d ≤ evalHolLin M.valInt lb)
+    (upper : hi = some d → evalHolLin M.valInt lb ≤ d)
+    (rem : M.valInt r = evalHolLin M.valInt la % evalHolLin M.valInt lb)
+    (sat : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0) :
+    ∀ e ∈ addRemainderEq a b la r d hi les, evalHolLin M.valInt e ≤ 0 := by
+  unfold addRemainderEq
+  split
+  · next h =>
+      have := upper (eq_of_beq h)
+      have hd : d = evalHolLin M.valInt lb := by omega
+      split
+      · next q hq =>
+          have div := M.ediv_coherent ha hb hq nz
+          have eq : evalHolLin M.valInt (holLinSub la { const := 0, terms := [(q,d), (r,1)] }) = 0 := by
+            rw [evalHolLin_sub, hd]
+            simp only [evalHolLin, evalLinTerms, div, rem, Int.one_mul, Int.add_zero, Int.zero_add]
+            have id := ediv_emod_identity (evalHolLin M.valInt la) (evalHolLin M.valInt lb)
+            unfold evalHolLin at id
+            omega
+          intro e he
+          simp only [List.mem_cons] at he
+          rcases he with rfl | rfl | he
+          · exact Int.le_of_eq eq
+          · rw [evalHolLin_neg, eq]; omega
+          · exact sat e he
+      · exact sat
+  · exact sat
+
+private theorem addQuotientBounds_sound (val : String -> Int) (a : HolLin) (q : String)
+    (d b : Int) (hi : Option Int) (les : List HolLin)
+    (pos : 0 < b) (lo : d ≤ b) (upper : hi = some d -> b ≤ d)
+    (div : val q = evalHolLin val a / b) (sat : ∀ e ∈ les, evalHolLin val e ≤ 0) :
+    ∀ e ∈ addQuotientBounds a q d hi les, evalHolLin val e ≤ 0 := by
+  unfold addQuotientBounds
+  split
+  · next h =>
+      have := upper (eq_of_beq h)
+      have heq : d = b := by omega
+      subst d
+      have hid := ediv_emod_identity (evalHolLin val a) b
+      have hmin := Int.emod_nonneg (evalHolLin val a) (by omega : b ≠ 0)
+      have hmax := Int.emod_lt_of_pos (evalHolLin val a) pos
+      intro e he
+      simp only [List.mem_cons] at he
+      rcases he with rfl | rfl | he
+      · rw [evalHolLin_sub]
+        simp only [evalHolLin, evalLinTerms, div, Int.add_zero, Int.zero_add] at *
+        omega
+      · rw [evalHolLin_add]
+        simp only [evalHolLin, evalLinTerms, div, Int.add_zero, Int.neg_mul] at *
+        omega
+      · exact sat e he
+  · exact sat
 
 private theorem ediv_nonneg_of_nonneg_pos {a b : Int} (ha : 0 ≤ a) (hb : 0 < b) :
     0 ≤ a / b := by
@@ -3074,6 +3418,367 @@ private theorem ediv_le_upper_of_pos_bounds {va vb hiA loB : Int}
       omega
     · omega
 
+private theorem basicFinite_sound (M : HolArithModel) {les1 pos na}
+    (hLes1 : ∀ e ∈ les1, evalHolLin M.valInt e ≤ 0) (hPos : ∀ p ∈ pos, M.holds p)
+    (hnaHit : basicFinite les1 pos na = true) : M.holds na := by
+  unfold basicFinite at hnaHit
+  split at hnaHit
+  · rename_i arg
+    split at hnaHit
+    · rename_i raw fv
+      exact (M.floatLit_finite hnaHit)
+    · rename_i iArg
+      obtain ⟨la, hla, hInI64⟩ := argProvablyInI64_sound M les1 iArg hLes1 hnaHit
+      exact (M.floatFromInt_finite hla hInI64)
+    · rename_i inner
+      rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+      have hFin : M.holds (.isFinite inner) := (M.alpha_iff hpEq).mp (hPos p hpIn)
+      exact (M.floatNeg_finite hFin)
+    · rename_i inner
+      rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+      have hFin : M.holds (.isFinite inner) := (M.alpha_iff hpEq).mp (hPos p hpIn)
+      exact (M.floatAbs_finite hFin)
+    · rename_i inner
+      rcases Bool.and_eq_true_iff.mp hnaHit with ⟨hFinAny, hGeAny⟩
+      rcases List.any_eq_true.mp hFinAny with ⟨p1, hp1In, hp1Eq⟩
+      rcases List.any_eq_true.mp hGeAny with ⟨p2, hp2In, hp2Or⟩
+      have hFin : M.holds (.isFinite inner) := (M.alpha_iff hp1Eq).mp (hPos p1 hp1In)
+      have hGe : M.holds (.floatLe (.floatLit "0.0" 0.0) inner) ∨
+                 M.holds (.floatLt (.floatLit "0.0" 0.0) inner) := by
+        rcases Bool.or_eq_true_iff.mp hp2Or with hLe | hLt
+        · exact Or.inl ((M.alpha_iff hLe).mp (hPos p2 hp2In))
+        · exact Or.inr ((M.alpha_iff hLt).mp (hPos p2 hp2In))
+      exact (M.floatSqrt_finite hFin hGe)
+    · rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+      exact (M.float32ToFloat_finite ((M.alpha_iff hpEq).mp (hPos p hpIn)))
+    · cases hnaHit
+  · split at hnaHit
+    · exact (M.float32Lit_finite hnaHit)
+    · obtain ⟨la, hla, hInI64⟩ := argProvablyInI64_sound M les1 _ hLes1 hnaHit
+      exact (M.float32FromInt_finite hla hInI64)
+    · rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+      exact (M.float32Neg_finite ((M.alpha_iff hpEq).mp (hPos p hpIn)))
+    · rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
+      exact (M.float32Abs_finite ((M.alpha_iff hpEq).mp (hPos p hpIn)))
+    · rename_i inner
+      rcases Bool.and_eq_true_iff.mp hnaHit with ⟨hFinAny, hGeAny⟩
+      rcases List.any_eq_true.mp hFinAny with ⟨p1, hp1In, hp1Eq⟩
+      rcases List.any_eq_true.mp hGeAny with ⟨p2, hp2In, hp2Or⟩
+      refine (M.float32Sqrt_finite ((M.alpha_iff hp1Eq).mp (hPos p1 hp1In)) ?_)
+      rcases Bool.or_eq_true_iff.mp hp2Or with hLe | hLt
+      · exact Or.inl ((M.alpha_iff hLe).mp (hPos p2 hp2In))
+      · exact Or.inr ((M.alpha_iff hLt).mp (hPos p2 hp2In))
+    · cases hnaHit
+  · cases hnaHit
+
+namespace FloatBounds.Model
+variable {f : FloatBounds} {H : HolTerm → Prop} (m : f.Model H)
+include m
+
+private theorem constant_sound {x i} (h : f.constant x = some i) : H (f.finite x) ∧ m.value x = i := by
+  unfold constant at h
+  split at h
+  · split at h
+    · rename_i e
+      obtain ⟨n,hn,rfl⟩ := Option.map_eq_some_iff.mp h
+      obtain ⟨hf,hv⟩ := m.literal hn
+      obtain ⟨hf',hv'⟩ := m.neg hf
+      obtain ⟨fx,ex⟩ := m.alpha e hf'
+      exact ⟨fx, by rw [ex, hv', hv]⟩
+    · exact m.literal h
+  · exact m.literal h
+
+private theorem distinct_sound {a b} (diff : f.distinct a b = true) : ¬ H (.eq a b) := by
+  intro h
+  unfold distinct at diff
+  split at diff <;> try contradiction
+  rename_i i j hi hj
+  obtain ⟨fa,va⟩ := m.constant_sound hi
+  obtain ⟨fb,vb⟩ := m.constant_sound hj
+  exact (bne_iff_ne.mp diff) (va.symm.trans ((m.eq fa fb h).trans vb))
+
+private theorem rounded_sound {t num den u v}
+    (op : f.Rounds H m.value t num den) (hu : num.natAbs ≤ u) (hv : f.rounded u den = some v) :
+    H (f.finite t) ∧ (m.value t).natAbs ≤ v := by
+  unfold rounded at hv
+  split at hv <;> try contradiction
+  rename_i fit
+  cases hv
+  obtain ⟨hf,err⟩ := op fit.1 (Nat.le_trans hu fit.2)
+  refine ⟨hf, Nat.le_min.mpr ⟨m.bounded hf, (Nat.le_div_iff_mul_le fit.1).mpr ?_⟩⟩
+  have h := Int.natAbs_add_le (m.value t * den - num) num
+  rw [Int.sub_add_cancel, Int.natAbs_mul, Int.natAbs_natCast] at h
+  omega
+
+private theorem binary_sound {t a b u v w} (ha : H (f.finite a) ∧ (m.value a).natAbs ≤ u)
+    (hb : H (f.finite b) ∧ (m.value b).natAbs ≤ v) (step : f.binary t a b u v = some w) :
+    H (f.finite t) ∧ (m.value t).natAbs ≤ w := by
+  have move {x} (e : alphaEq 1024 t x) (good : H (f.finite x) ∧ (m.value x).natAbs ≤ w) :
+      H (f.finite t) ∧ (m.value t).natAbs ≤ w := by
+    obtain ⟨ht,et⟩ := m.alpha e good.1
+    exact ⟨ht, et.symm ▸ good.2⟩
+  unfold binary at step
+  split at step
+  · rename_i e
+    apply move e
+    exact m.rounded_sound (m.mul ha.1 hb.1) (by rw [Int.natAbs_mul]; exact Nat.mul_le_mul ha.2 hb.2) step
+  split at step
+  · rename_i e
+    have h := Nat.add_le_add ha.2 hb.2
+    rcases Bool.or_eq_true_iff.mp e with e|e
+    · exact move e (m.rounded_sound (m.add ha.1 hb.1) (Nat.le_trans (Int.natAbs_add_le ..) h) step)
+    · exact move e (m.rounded_sound (m.sub ha.1 hb.1) (Nat.le_trans (Int.natAbs_sub_le ..) h) step)
+  split at step <;> try contradiction
+  rename_i e
+  split at step <;> try contradiction
+  rename_i d hd
+  rw [← (m.constant_sound hd).2] at step
+  apply move e
+  apply m.rounded_sound (m.div ha.1 hb.1) _ step
+  rw [Int.natAbs_mul, Int.natAbs_natCast]
+  split <;> (try rw [Int.natAbs_neg]) <;> exact Nat.mul_le_mul_right _ ha.2
+
+private theorem un_sound {t a u v} (ha : H (f.finite a) ∧ (m.value a).natAbs ≤ u)
+    (step : f.un t a u = some v) : H (f.finite t) ∧ (m.value t).natAbs ≤ v := by
+  unfold un at step
+  split at step
+  · rename_i e
+    cases step
+    rcases Bool.or_eq_true_iff.mp e with e|e
+    · obtain ⟨hf,hv⟩ := m.neg ha.1
+      obtain ⟨ht,et⟩ := m.alpha e hf
+      exact ⟨ht, by rw [et, hv, Int.natAbs_neg]; exact ha.2⟩
+    · obtain ⟨hf,hv⟩ := m.abs ha.1
+      obtain ⟨ht,et⟩ := m.alpha e hf
+      exact ⟨ht, by rw [et, hv, Int.natAbs_natCast]; exact ha.2⟩
+  split at step
+  · rename_i e
+    cases step
+    obtain ⟨hf,hv⟩ := m.round ha.1
+    obtain ⟨ht,et⟩ := m.alpha e hf
+    exact ⟨ht, Nat.le_min.mpr ⟨m.bounded ht, by omega⟩⟩
+  split at step <;> try contradiction
+  rename_i e
+  cases step
+  rcases Bool.or_eq_true_iff.mp e with e|e
+  · obtain ⟨hf,hv⟩ := m.sin ha.1
+    obtain ⟨ht,et⟩ := m.alpha e hf
+    exact ⟨ht, et.symm ▸ hv⟩
+  · obtain ⟨hf,hv⟩ := m.cos ha.1
+    obtain ⟨ht,et⟩ := m.alpha e hf
+    exact ⟨ht, et.symm ▸ hv⟩
+
+end FloatBounds.Model
+
+namespace FloatBounds
+variable (M : HolArithModel) {f : FloatBounds} (m : f.Model M.holds)
+include m
+
+private theorem endpoint_sound {x lower affirm p b} (fx : M.holds (f.finite x))
+    (hp : M.holds p ↔ affirm = true) (hit : f.endpoint x lower affirm p = some b) :
+    if lower then -(b : Int) ≤ m.value x else m.value x ≤ b := by
+  unfold endpoint at hit
+  split at hit <;> try contradiction
+  cases lower <;> cases affirm <;> simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_beq, Bool.not_false, Bool.not_true, Bool.true_beq] at hit hp ⊢
+  all_goals
+    split at hit <;> try contradiction
+    rename_i e
+    obtain ⟨y,hy,rfl⟩ := Option.map_eq_some_iff.mp hit
+    obtain ⟨fy,vy⟩ := m.constant_sound hy
+    have h₁ : -(y.natAbs : Int) ≤ y := by omega
+    have h₂ : y ≤ (y.natAbs : Int) := by omega
+    rcases Bool.or_eq_true_iff.mp e with e|e
+    · have rel := hp.symm.trans ((M.alpha_iff e).trans (m.le (by assumption) (by assumption)))
+      simp at rel
+      omega
+    · have rel := hp.symm.trans ((M.alpha_iff e).trans (m.lt (by assumption) (by assumption)))
+      simp at rel
+      omega
+
+private theorem side_sound {x pos neg} (fx : M.holds (f.finite x))
+    (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p) (lower : Bool) :
+    if lower then -(f.side pos neg x lower : Int) ≤ m.value x else m.value x ≤ f.side pos neg x lower := by
+  let ok := fun (b : Nat) => if lower then -(b : Int) ≤ m.value x else m.value x ≤ b
+  have big : ok f.largest := by
+    have := m.bounded fx
+    unfold ok; split <;> omega
+  have fold (affirm : Bool) (ps : List HolTerm) (hp : ∀ p ∈ ps, M.holds p ↔ affirm = true)
+      (b : Nat) (hb : ok b) : ok (ps.foldl (fun u p => min u ((f.endpoint x lower affirm p).getD f.largest)) b) := by
+    induction ps generalizing b with
+    | nil => exact hb
+    | cons p ps ih =>
+      apply ih (fun q hq => hp q (List.mem_cons_of_mem _ hq))
+      have one : ok ((f.endpoint x lower affirm p).getD f.largest) := by
+        cases h : f.endpoint x lower affirm p with
+        | none => exact big
+        | some u => exact endpoint_sound M m fx (hp p (by simp)) h
+      unfold ok at *
+      cases lower <;> simp at hb one ⊢ <;> omega
+  exact fold false neg (by simp; exact hn) _ (fold true pos (by simp; exact hp) _ big)
+
+private theorem limit_sound {x pos neg} (fx : M.holds (f.finite x))
+    (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p) :
+    (m.value x).natAbs ≤ f.limit pos neg x := by
+  have lo := side_sound M m fx hp hn true
+  have hi := side_sound M m fx hp hn false
+  obtain ⟨fa, va⟩ := m.abs fx
+  have mag := side_sound M m fa hp hn false
+  simp only [↓reduceIte, Bool.false_eq_true, va] at lo hi mag
+  unfold limit
+  omega
+
+private theorem bound_sound {les pos neg} (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0)
+    (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p) (n : Nat) {t b}
+    (hit : f.bound les pos neg n t = some b) : M.holds (f.finite t) ∧ (m.value t).natAbs ≤ b := by
+  induction n generalizing t b with
+  | zero => contradiction
+  | succ n ih =>
+    rw [bound.eq_def] at hit
+    dsimp only at hit
+    split at hit
+    · rename_i i h
+      cases hit
+      obtain ⟨ft,et⟩ := m.constant_sound h
+      exact ⟨ft, by rw [et]; exact Nat.le_refl _⟩
+    split at hit
+    · rename_i u derived
+      cases hit
+      have ht : M.holds (f.finite t) ∧ (m.value t).natAbs ≤ u := by
+        split at derived <;> try contradiction
+        · obtain ⟨_,hu,h⟩ := Option.bind_eq_some_iff.mp derived
+          obtain ⟨_,hv,h⟩ := Option.bind_eq_some_iff.mp h
+          exact m.binary_sound (ih hu) (ih hv) h
+        · obtain ⟨_,hu,h⟩ := Option.bind_eq_some_iff.mp derived
+          exact m.un_sound (ih hu) h
+      exact ⟨ht.1, Nat.le_min.mpr ⟨ht.2, limit_sound M m ht.1 hp hn⟩⟩
+    split at hit <;> try contradiction
+    rename_i h
+    cases hit
+    have ft : M.holds (f.finite t) := by
+      rcases Bool.or_eq_true_iff.mp h with h|h
+      · obtain ⟨p,hp',e⟩ := List.any_eq_true.mp h
+        exact (M.alpha_iff e).mpr (hp p hp')
+      · exact basicFinite_sound M hl hp h
+    exact ⟨ft, limit_sound M m ft hp hn⟩
+
+private theorem compareBound_sound {les pos neg} (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0)
+    (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p)
+    {n t} (hit : f.compareBound les pos neg n t = true) : M.holds t := by
+  have side {lower x i} (e : f.edge les pos neg n lower x = some i) :
+      M.holds (f.finite x) ∧ (if lower then i ≤ m.value x else m.value x ≤ i) := by
+    unfold edge at e
+    cases h : f.constant x with
+    | some a =>
+      rw [h] at e
+      cases e
+      obtain ⟨fx, vx⟩ := m.constant_sound h
+      exact ⟨fx, by rw [vx]; split <;> exact Int.le_refl _⟩
+    | none =>
+      rw [h] at e
+      obtain ⟨_,hu,rfl⟩ := Option.map_eq_some_iff.mp e
+      obtain ⟨fx,vx⟩ := bound_sound M m hl hp hn n hu
+      exact ⟨fx, by split <;> omega⟩
+  unfold compareBound at hit
+  split at hit <;> try contradiction
+  split at hit <;> try contradiction
+  rename_i l r hl hr
+  obtain ⟨fa,va⟩ := side hl
+  obtain ⟨fb,vb⟩ := side hr
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, ↓reduceIte, Bool.false_eq_true] at hit va vb
+  rcases hit with ⟨h,e⟩|⟨h,e⟩
+  · exact (M.alpha_iff e).mpr ((m.le fa fb).mpr (by omega))
+  · exact (M.alpha_iff e).mpr ((m.lt fa fb).mpr (by omega))
+
+end FloatBounds
+
+private theorem distinctFloatLits_sound (M : HolArithModel) {a b : HolTerm}
+    (diff : distinctFloatLits a b = true) : ¬ M.holds (.eq a b) := by
+  rcases Bool.or_eq_true_iff.mp diff with h|h
+  · exact M.binary64.distinct_sound h
+  · exact M.binary32.distinct_sound h
+
+private theorem knownFloat_sound (M : HolArithModel) (n : Nat) {les pos neg}
+    (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0) (hp : ∀ p ∈ pos, M.holds p) (hn : ∀ p ∈ neg, ¬ M.holds p)
+    (t : HolTerm) (hit : knownFloat n les pos neg t = true) : M.holds t := by
+  unfold knownFloat at hit
+  split at hit <;> try contradiction
+  · obtain ⟨_,h⟩ := Option.isSome_iff_exists.mp hit
+    exact (FloatBounds.bound_sound M M.binary64 hl hp hn _ h).1
+  · obtain ⟨_,h⟩ := Option.isSome_iff_exists.mp hit
+    exact (FloatBounds.bound_sound M M.binary32 hl hp hn _ h).1
+  all_goals first | exact FloatBounds.compareBound_sound M M.binary64 hl hp hn hit
+                  | exact FloatBounds.compareBound_sound M M.binary32 hl hp hn hit
+
+private def cutSat (rank : String → Int) (c : Bool × HolLin) :=
+  if c.1 then evalHolLin rank c.2 ≠ 0 else evalHolLin rank c.2 ≤ 0
+
+private theorem FloatOrder.cuts_sound (M : HolArithModel) {o : FloatOrder} (m : o.Model M.holds)
+    {les pos} (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0) (hp : ∀ p ∈ pos, M.holds p)
+    {affirm t} (ht : M.holds t ↔ affirm = true) {c} (hc : c ∈ o.cuts les pos affirm t) : cutSat m.rank c := by
+  have fin (x : HolTerm) (h : (pos.any (alphaEq 1024 (o.finite x)) || knownFloat 16 les pos [] (o.finite x)) = true) :
+      M.holds (o.finite x) := by
+    rcases Bool.or_eq_true_iff.mp h with h|h
+    · obtain ⟨q,hq,e⟩ := List.any_eq_true.mp h
+      exact (M.alpha_iff e).mpr (hp q hq)
+    exact knownFloat_sound M 16 hl hp (by simp) _ h
+  unfold FloatOrder.cuts at hc
+  dsimp only at hc
+  split at hc <;> try contradiction
+  rename_i a b _
+  split at hc <;> try contradiction
+  rename_i hfin
+  split at hc <;> try contradiction
+  rename_i ka kb ha hb
+  obtain ⟨fa,fb⟩ := Bool.and_eq_true_iff.mp hfin
+  obtain ⟨lt,le,eq⟩ := m.order (fin a fa) (fin b fb) ha hb
+  have hd : evalHolLin m.rank (rankDiff ka kb) = m.rank ka - m.rank kb := by
+    unfold rankDiff
+    dsimp only
+    split <;> simp only [evalHolLin_sub, evalHolLin_neg] <;> simp [evalHolLin, evalLinTerms] <;> omega
+  have hone : evalHolLin m.rank {const := 1, terms := []} = 1 := by rfl
+  split at hc
+  · rename_i e
+    have h := ht.symm.trans ((M.alpha_iff e).trans lt)
+    cases affirm <;> simp only [List.mem_singleton] at hc <;> subst c <;>
+      simp only [cutSat, Bool.false_eq_true, ↓reduceIte, evalHolLin_neg, evalHolLin_add, hd, hone] <;>
+      simp at h <;> omega
+  split at hc
+  · rename_i e
+    have h := ht.symm.trans ((M.alpha_iff e).trans le)
+    cases affirm <;> simp only [List.mem_singleton] at hc <;> subst c <;>
+      simp only [cutSat, Bool.false_eq_true, ↓reduceIte, evalHolLin_neg, evalHolLin_add, hd, hone] <;>
+      simp at h <;> omega
+  split at hc <;> try contradiction
+  rename_i e
+  have h := ht.symm.trans ((M.alpha_iff e).trans eq)
+  cases affirm <;> simp at hc
+  · subst c; simp only [cutSat, ↓reduceIte, hd]; simp at h; omega
+  · rcases hc with rfl|rfl <;> simp only [cutSat, Bool.false_eq_true, ↓reduceIte, evalHolLin_neg, hd] <;>
+      simp at h <;> omega
+
+private theorem FloatOrder.clash_sound (M : HolArithModel) {o : FloatOrder} (m : o.Model M.holds)
+    {les pos neg} (hl : ∀ e ∈ les, evalHolLin M.valInt e ≤ 0) (hp : ∀ p ∈ pos, M.holds p)
+    (hn : ∀ n ∈ neg, ¬M.holds n) : o.clash les pos neg = false := by
+  have sat : ∀ c ∈ pos.flatMap (o.cuts les pos true) ++ neg.flatMap (o.cuts les pos false), cutSat m.rank c := by
+    intro c hc
+    rcases List.mem_append.mp hc with h|h
+    · obtain ⟨p,hp',h⟩ := List.mem_flatMap.mp h
+      exact FloatOrder.cuts_sound M m hl hp (by simp [hp p hp']) h
+    · obtain ⟨n,hn',h⟩ := List.mem_flatMap.mp h
+      exact FloatOrder.cuts_sound M m hl hp (by simp [hn n hn']) h
+  unfold FloatOrder.clash
+  dsimp only
+  split
+  · rfl
+  apply fmLoop_sound m.rank
+  all_goals
+    intro d hd
+    obtain ⟨c,hc,rfl⟩ := List.mem_map.mp hd
+    obtain ⟨hc,h⟩ := List.mem_filter.mp hc
+    have hs := sat c hc
+    try simp at h
+    simpa [cutSat,h] using hs
+
 private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
     (hFacts : FactsSat M facts) :
     refuteFormulaList 0 [] facts = false := by
@@ -3117,157 +3822,21 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
   have hClash1 : hasConstClash les1 = false := hasConstClash_sound M.valInt les1 hLes1
   change (if hasConstClash les1 then true else _) = false
   simp only [hClash1, Bool.false_eq_true, ↓reduceIte]
-  have hFloatFalse :
-      (facts.negAtoms.any fun na =>
-        match na with
-        | .app (.const "Float.isFinite" (.arrow .float .bool)) arg =>
-          match arg with
-          | .floatLit _ fv => !(fv.isNaN || fv.isInf)
-          | .app (.const "Float.fromInt" (.arrow .int .float)) iArg => argProvablyInI64 les1 iArg
-          | .app (.const "Float.neg" (.arrow .float .float)) inner
-          | .app (.const "Float.abs" (.arrow .float .float)) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner))
-          | .app (.const "Float.sqrt" (.arrow .float .float)) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
-            facts.posAtoms.any (fun p =>
-              alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
-              || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
-          | .app (.const "Float32.toFloat" (.arrow (.adt "Float32" []) .float)) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
-          | _ => false
-        | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) arg =>
-          match arg with
-          | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ fv) =>
-            !(fv.toFloat32.isNaN || fv.toFloat32.isInf)
-          | .app (.const "Float32.fromInt" (.arrow .int (.adt "Float32" []))) iArg => argProvablyInI64 les1 iArg
-          | .app (.const "Float32.neg" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner
-          | .app (.const "Float32.abs" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
-          | .app (.const "Float32.sqrt" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner)) &&
-            facts.posAtoms.any (fun p =>
-              alphaEq 1024 p (.float32Le (.float32Lit "0.0" 0.0) inner)
-              || alphaEq 1024 p (.float32Lt (.float32Lit "0.0" 0.0) inner))
-          | _ => false
-        | _ => false) = false := by
-    cases h : (facts.negAtoms.any fun na =>
-        match na with
-        | .app (.const "Float.isFinite" (.arrow .float .bool)) arg =>
-          match arg with
-          | .floatLit _ fv => !(fv.isNaN || fv.isInf)
-          | .app (.const "Float.fromInt" (.arrow .int .float)) iArg => argProvablyInI64 les1 iArg
-          | .app (.const "Float.neg" (.arrow .float .float)) inner
-          | .app (.const "Float.abs" (.arrow .float .float)) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner))
-          | .app (.const "Float.sqrt" (.arrow .float .float)) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
-            facts.posAtoms.any (fun p =>
-              alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
-              || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
-          | .app (.const "Float32.toFloat" (.arrow (.adt "Float32" []) .float)) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
-          | _ => false
-        | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) arg =>
-          match arg with
-          | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ fv) =>
-            !(fv.toFloat32.isNaN || fv.toFloat32.isInf)
-          | .app (.const "Float32.fromInt" (.arrow .int (.adt "Float32" []))) iArg => argProvablyInI64 les1 iArg
-          | .app (.const "Float32.neg" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner
-          | .app (.const "Float32.abs" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
-          | .app (.const "Float32.sqrt" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner)) &&
-            facts.posAtoms.any (fun p =>
-              alphaEq 1024 p (.float32Le (.float32Lit "0.0" 0.0) inner)
-              || alphaEq 1024 p (.float32Lt (.float32Lit "0.0" 0.0) inner))
-          | _ => false
-        | _ => false) with
-    | false => rfl
-    | true =>
-      exfalso
-      rcases List.any_eq_true.mp h with ⟨na, hnaIn, hnaHit⟩
-      have hNotNa : ¬M.holds na := hFacts.2.2.2.2.1 na hnaIn
-      split at hnaHit
-      · rename_i arg
-        split at hnaHit
-        · rename_i raw fv
-          exact hNotNa (M.floatLit_finite hnaHit)
-        · rename_i iArg
-          obtain ⟨la, hla, hInI64⟩ := argProvablyInI64_sound M les1 iArg hLes1 hnaHit
-          exact hNotNa (M.floatFromInt_finite hla hInI64)
-        · rename_i inner
-          rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
-          have hFin : M.holds (.isFinite inner) := (M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)
-          exact hNotNa (M.floatNeg_finite hFin)
-        · rename_i inner
-          rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
-          have hFin : M.holds (.isFinite inner) := (M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)
-          exact hNotNa (M.floatAbs_finite hFin)
-        · rename_i inner
-          rcases Bool.and_eq_true_iff.mp hnaHit with ⟨hFinAny, hGeAny⟩
-          rcases List.any_eq_true.mp hFinAny with ⟨p1, hp1In, hp1Eq⟩
-          rcases List.any_eq_true.mp hGeAny with ⟨p2, hp2In, hp2Or⟩
-          have hFin : M.holds (.isFinite inner) := (M.alpha_iff hp1Eq).mp (hFacts.2.2.2.1 p1 hp1In)
-          have hGe : M.holds (.floatLe (.floatLit "0.0" 0.0) inner) ∨
-                     M.holds (.floatLt (.floatLit "0.0" 0.0) inner) := by
-            rcases Bool.or_eq_true_iff.mp hp2Or with hLe | hLt
-            · exact Or.inl ((M.alpha_iff hLe).mp (hFacts.2.2.2.1 p2 hp2In))
-            · exact Or.inr ((M.alpha_iff hLt).mp (hFacts.2.2.2.1 p2 hp2In))
-          exact hNotNa (M.floatSqrt_finite hFin hGe)
-        · rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
-          exact hNotNa (M.float32ToFloat_finite ((M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)))
-        · cases hnaHit
-      · split at hnaHit
-        · exact hNotNa (M.float32Lit_finite hnaHit)
-        · obtain ⟨la, hla, hInI64⟩ := argProvablyInI64_sound M les1 _ hLes1 hnaHit
-          exact hNotNa (M.float32FromInt_finite hla hInI64)
-        · rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
-          exact hNotNa (M.float32Neg_finite ((M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)))
-        · rcases List.any_eq_true.mp hnaHit with ⟨p, hpIn, hpEq⟩
-          exact hNotNa (M.float32Abs_finite ((M.alpha_iff hpEq).mp (hFacts.2.2.2.1 p hpIn)))
-        · rename_i inner
-          rcases Bool.and_eq_true_iff.mp hnaHit with ⟨hFinAny, hGeAny⟩
-          rcases List.any_eq_true.mp hFinAny with ⟨p1, hp1In, hp1Eq⟩
-          rcases List.any_eq_true.mp hGeAny with ⟨p2, hp2In, hp2Or⟩
-          refine hNotNa (M.float32Sqrt_finite ((M.alpha_iff hp1Eq).mp (hFacts.2.2.2.1 p1 hp1In)) ?_)
-          rcases Bool.or_eq_true_iff.mp hp2Or with hLe | hLt
-          · exact Or.inl ((M.alpha_iff hLe).mp (hFacts.2.2.2.1 p2 hp2In))
-          · exact Or.inr ((M.alpha_iff hLt).mp (hFacts.2.2.2.1 p2 hp2In))
-        · cases hnaHit
-      · cases hnaHit
-  change (if (facts.negAtoms.any fun na =>
-        match na with
-        | .app (.const "Float.isFinite" (.arrow .float .bool)) arg =>
-          match arg with
-          | .floatLit _ fv => !(fv.isNaN || fv.isInf)
-          | .app (.const "Float.fromInt" (.arrow .int .float)) iArg => argProvablyInI64 les1 iArg
-          | .app (.const "Float.neg" (.arrow .float .float)) inner
-          | .app (.const "Float.abs" (.arrow .float .float)) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner))
-          | .app (.const "Float.sqrt" (.arrow .float .float)) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
-            facts.posAtoms.any (fun p =>
-              alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
-              || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
-          | .app (.const "Float32.toFloat" (.arrow (.adt "Float32" []) .float)) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
-          | _ => false
-        | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) arg =>
-          match arg with
-          | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ fv) =>
-            !(fv.toFloat32.isNaN || fv.toFloat32.isInf)
-          | .app (.const "Float32.fromInt" (.arrow .int (.adt "Float32" []))) iArg => argProvablyInI64 les1 iArg
-          | .app (.const "Float32.neg" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner
-          | .app (.const "Float32.abs" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
-          | .app (.const "Float32.sqrt" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
-            facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner)) &&
-            facts.posAtoms.any (fun p =>
-              alphaEq 1024 p (.float32Le (.float32Lit "0.0" 0.0) inner)
-              || alphaEq 1024 p (.float32Lt (.float32Lit "0.0" 0.0) inner))
-          | _ => false
-        | _ => false) then true else _) = false
-  simp only [hFloatFalse, Bool.false_eq_true, ↓reduceIte]
+  have hFloatFalse : (facts.eqPairs.any (fun (a, b) => distinctFloatLits a b) ||
+      facts.negAtoms.any (knownFloat 16 les1 facts.posAtoms facts.negAtoms)) = false := by
+    apply Bool.eq_false_iff.mpr
+    intro h
+    rcases Bool.or_eq_true_iff.mp h with h|h
+    · obtain ⟨⟨a,b⟩, hIn, hHit⟩ := List.any_eq_true.mp h
+      exact distinctFloatLits_sound M hHit (hFacts.2.2.2.2.2.1 _ hIn)
+    · obtain ⟨n, hIn, hHit⟩ := List.any_eq_true.mp h
+      exact hFacts.2.2.2.2.1 _ hIn (knownFloat_sound M _ hLes1 hFacts.2.2.2.1 hFacts.2.2.2.2.1 _ hHit)
+  have h64 := FloatOrder.clash_sound M M.orderF64 hLes1 hFacts.2.2.2.1 hFacts.2.2.2.2.1
+  have h32 := FloatOrder.clash_sound M M.orderF32 hLes1 hFacts.2.2.2.1 hFacts.2.2.2.2.1
+  change (if facts.eqPairs.any (fun (a,b) => distinctFloatLits a b) ||
+      facts.negAtoms.any (knownFloat 16 les1 facts.posAtoms facts.negAtoms) ||
+      order64.clash les1 facts.posAtoms facts.negAtoms || order32.clash les1 facts.posAtoms facts.negAtoms then true else _) = false
+  simp only [hFloatFalse, h64, h32, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
   let mulTerms := (facts.posAtoms ++ facts.negAtoms).foldl (fun acc t => acc ++ collectMulTerms 64 t) []
   have hMulAll : ∀ item ∈ mulTerms, item.1 = .mul item.2.1 item.2.2 := by
     have hGen : ∀ (ts : List HolTerm) (acc : List (HolTerm × HolTerm × HolTerm)),
@@ -3413,14 +3982,14 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
         match termToHolLinChecked 64 a, termToHolLinChecked 64 b, holTermKeyChecked 1024 dt with
         | .ok la, .ok lb, .ok k =>
           let (loA?, hiA?) := getLinBounds acc la
-          let (loB?, hiB?) := getLinBounds acc lb
+          let (loB?, hiB?) := divisorBounds acc lb
           match loB? with
           | some loB =>
             if loB >= 1 then
               if isMod then
                 let acc1 := { const := 0, terms := [(k, -1)] } ::
                   holLinAdd { const := 1, terms := [(k, 1)] } (holLinNeg lb) :: acc
-                match hiB? with
+                addRemainderEq a b la k loB hiB? <| match hiB? with
                 | some hiB => { const := -(hiB - 1), terms := [(k, 1)] } :: acc1
                 | none => acc1
               else
@@ -3439,6 +4008,7 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
                       { const := Int.ediv loA loB, terms := [(k, -1)] } :: acc1
                     else acc1
                   | _, _ => acc1
+                let acc2 := addQuotientBounds la k loB hiB? acc2
                 match hiA?, hiB? with
                 | some hiA, some hiB =>
                   if loB == hiB then
@@ -3474,10 +4044,10 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
           | ok k =>
             dsimp only
             have ⟨hLoA, hHiA⟩ := getLinBounds_sound M.valInt acc la hAcc
-            have ⟨hLoB, hHiB⟩ := getLinBounds_sound M.valInt acc lb hAcc
+            have ⟨hLoB, hHiB⟩ := divisorBounds_sound M.valInt acc lb hAcc
             cases hBA : getLinBounds acc la with
             | mk loA? hiA? =>
-              cases hBB : getLinBounds acc lb with
+              cases hBB : divisorBounds acc lb with
               | mk loB? hiB? =>
                 rw [hBA] at hLoA hHiA
                 rw [hBB] at hLoB hHiB
@@ -3517,6 +4087,7 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
                               simp only [evalHolLin, evalLinTerms]; omega
                             rw [h1, hCoh]; omega
                           | tail _ he3 => exact hAcc e he3
+                      apply addRemainderEq_sound M hla hlb hVbNz hVbGe (hHiB loB) hCoh
                       cases hiB? with
                       | none => exact hAcc1
                       | some hiB =>
@@ -3656,11 +4227,17 @@ private theorem refuteLeaf_sound (M : HolArithModel) (facts : ArithFacts)
                                 rw [hE, hCoh]; omega
                               | tail _ he2 => exact hBase e he2
                             · simp only [hHiA0, ↓reduceIte]; exact hBase
-                      have hFinal := hStep3 acc2 hAcc2
+                      have hCuts := addQuotientBounds_sound M.valInt la k loB (evalHolLin M.valInt lb)
+                        hiB? acc2 hVbPos hVbGe (hHiB loB) hCoh hAcc2
+                      have hFinal := hStep3 _ hCuts
                       cases hiA? <;> cases hiB? <;> cases loA? <;> exact hFinal
                   · simp only [hLoB1, ↓reduceIte]; exact hAcc
-  have hLesWithDivMod := hDivModStep _ _ hDivModAll hLesWithMul
-  exact fmLoop_sound M.valInt facts.neqZeros _ _ hLesWithDivMod hFacts.2.2.1
+  have hLesWithDivMod := hDivModStep _ _
+    (fun item h => hDivModAll item (innerFirstUnique_subset (fun x y => alphaEq 128 x.1 y.1) _ h))
+      (guardedProducts_sound M mulTerms ((facts.posAtoms ++ facts.negAtoms).foldl
+        (fun acc t => acc ++ collectDivModTerms 64 t) []) hLesWithMul)
+  exact Bool.or_eq_false_iff.mpr ⟨intervalClash_sound M.valInt _ _ hLesWithDivMod hFacts.2.1,
+    fmLoop_sound M.valInt facts.neqZeros _ _ hLesWithDivMod hFacts.2.2.1⟩
 
 private theorem holTy_beq_int {o : Option HolTy} (h : (o == some .int) = true) :
     o = some .int := by

@@ -1,0 +1,189 @@
+proof Std.Sha256
+
+-- Padded positions are local; start + rem bounds *real* reads only.
+traps_unless paddedByteAt (msg : Array Byte) (start : Int) (rem : Int) (bitLen : UInt64) (i : Int) :
+  0 <= start /\ start + rem <= Array.length msg /\ 0 <= i /\ i < 64
+traps_unless loadWordBE (msg : Array Byte) (start : Int) (rem : Int) (bitLen : UInt64) (off : Int) :
+  0 <= start /\ start + rem <= Array.length msg /\ 0 <= off /\ off + 4 <= 64
+traps_unless initWLoop (msg : Array Byte) (start : Int) (rem : Int) (bitLen : UInt64) (i : Int) (n : Int) (ws : Array UInt32) :
+  0 <= start /\ start + rem <= Array.length msg /\ 0 <= i /\ i + n <= 16 /\ Array.length ws = 64
+traps_unless expandWLoop (i : Int) (rem : Int) (ws : Array UInt32) : 16 <= i /\ i + rem <= 64 /\ Array.length ws = 64
+traps_unless compressLoop (ws : Array UInt32) (i : Int) (rem : Int) (st : ShaState) : 0 <= i /\ i + rem <= Array.length ws
+traps_unless blocksLoop (msg : Array Byte) (start : Int) (rem : Int) (lengthOnly : Bool) (bitLen : UInt64) (ws : Array UInt32) (st : ShaState) :
+  0 <= start /\ 0 <= rem /\ start + rem <= Array.length msg /\ Array.length ws = 64
+
+theorem initWLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (msg : Array Byte) (s : Int) (r : Int) (bits : UInt64) (i : Int) (ws : Array UInt32).
+    0 <= s /\ s + r <= Array.length msg /\ 0 <= i /\ i + n <= 16 /\ Array.length ws = 64 ->
+    Array.length (initWLoop msg s r bits i n ws) = 64
+proof
+  induct_int n >= 0 with ih =>
+    by grind [initWLoop]
+qed
+
+theorem expandWLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (i : Int) (ws : Array UInt32). 16 <= i /\ i + n <= 64 /\ Array.length ws = 64 ->
+    Array.length (expandWLoop i n ws) = 64
+proof
+  induct_int n >= 0 with ih =>
+    by grind [expandWLoop]
+qed
+
+-- Marker and 64-bit big-endian bit count are distinct from message bytes.
+theorem paddedByteAt_message :
+  forall (xs : Array Byte) (s : Int) (n : Int) (b : UInt64) (i : Int).
+    0 <= s /\ s + n <= Array.length xs /\ 0 <= i /\ i < 64 /\ i < n ->
+    paddedByteAt xs s n b i = Array.get xs (s + i)
+  by grind [paddedByteAt]
+
+theorem paddedByteAt_marker :
+  forall (xs : Array Byte) (s : Int) (n : Int) (b : UInt64).
+    0 <= s /\ s + n <= Array.length xs /\ 0 <= n /\ n < 64 ->
+    paddedByteAt xs s n b n = 128u8
+  by grind [paddedByteAt]
+
+theorem paddedByteAt_zero :
+  forall (xs : Array Byte) (s : Int) (n : Int) (b : UInt64) (i : Int).
+    0 <= s /\ s + n <= Array.length xs /\ 0 <= i /\ i < 64 /\ n < i ->
+    i < 56 \/ 56 <= n -> paddedByteAt xs s n b i = 0u8
+  by grind [paddedByteAt]
+
+theorem paddedByteAt_length :
+  forall (xs : Array Byte) (s : Int) (n : Int) (b : UInt64) (i : Int).
+    0 <= s /\ s + n <= Array.length xs /\ n < 56 /\ 56 <= i /\ i < 64 ->
+    paddedByteAt xs s n b i = Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr b ((63 - i) * 8)))
+  by grind [paddedByteAt]
+
+theorem loadWordBE_layout :
+  forall (xs : Array Byte) (s : Int) (n : Int) (b : UInt64) (i : Int).
+    0 <= s /\ s + n <= Array.length xs /\ 0 <= i /\ i + 4 <= 64 ->
+    loadWordBE xs s n b i = UInt32.bitOr
+      (UInt32.bitOr (UInt32.shl (UInt32.wrappingFromInt (Byte.toInt (paddedByteAt xs s n b i))) 24)
+                    (UInt32.shl (UInt32.wrappingFromInt (Byte.toInt (paddedByteAt xs s n b (i + 1)))) 16))
+      (UInt32.bitOr (UInt32.shl (UInt32.wrappingFromInt (Byte.toInt (paddedByteAt xs s n b (i + 2)))) 8)
+                    (UInt32.wrappingFromInt (Byte.toInt (paddedByteAt xs s n b (i + 3)))))
+  by grind [loadWordBE]
+
+theorem hashString_utf8 :
+  forall (s : String). hashString s = hashBytes (String.asBytes s)
+  by grind [hashString, hashBytes]
+
+theorem toHex_bytes :
+  forall (xs : Array Byte). toHex xs = Std.Bytes.toHex xs
+  by grind [toHex]
+
+theorem hashBytesHex_render :
+  forall (xs : Array Byte). hashBytesHex xs = toHex (hashBytes xs)
+  by grind [hashBytesHex]
+
+theorem hashStringHex_render :
+  forall (s : String). hashStringHex s = toHex (hashString s)
+  by grind [hashStringHex]
+
+theorem writeDigest_layout :
+  forall (a : UInt32) (b : UInt32) (c : UInt32) (d : UInt32) (e : UInt32) (f : UInt32) (g : UInt32) (h : UInt32).
+    writeDigest (ShaState a b c d e f g h) =
+      Std.Bytes.pushU32BE (Std.Bytes.pushU32BE (Std.Bytes.pushU32BE (Std.Bytes.pushU32BE
+        (Std.Bytes.pushU32BE (Std.Bytes.pushU32BE (Std.Bytes.pushU32BE (Std.Bytes.pushU32BE
+          ([] : Array Byte) a) b) c) d) e) f) g) h
+  by grind [writeDigest]
+
+theorem writeDigest_length :
+  forall (st : ShaState). Array.length (writeDigest st) = 32
+proof
+  induction st
+    case ShaState (a : UInt32) (b : UInt32) (c : UInt32) (d : UInt32) (e : UInt32) (f : UInt32) (g : UInt32) (h : UInt32) =>
+      by grind [writeDigest, Std.Bytes.pushU32BE_layout]
+qed
+
+theorem hashSlice_length :
+  forall (xs : Array Byte). Array.length (hashSlice xs) = 32
+  by grind [hashSlice, writeDigest_length]
+
+theorem hashBytes_length :
+  forall (xs : Array Byte). Array.length (hashBytes xs) = 32
+  by grind [hashBytes, hashSlice_length]
+
+theorem hashString_length :
+  forall (s : String). Array.length (hashString s) = 32
+  by grind [hashString_utf8, hashBytes_length]
+
+-- FIPS 180-4 §6.2.2. Each block overwrites the whole schedule, starting
+-- with the 16 input words. The additive operations below are modulo 2^32.
+theorem initWLoop_done :
+  forall (xs : Array Byte) (s : Int) (r : Int) (b : UInt64) (ws : Array UInt32).
+    0 <= s /\ s + r <= Array.length xs /\ Array.length ws = 64 ->
+    initWLoop xs s r b 16 0 ws = ws
+  by grind [initWLoop]
+
+theorem initWLoop_step :
+  forall (xs : Array Byte) (s : Int) (r : Int) (b : UInt64) (i : Int) (n : Int) (ws : Array UInt32).
+    0 <= s /\ s + r <= Array.length xs /\ 0 <= i /\ i + n = 16 /\ 0 < n /\ Array.length ws = 64 ->
+    initWLoop xs s r b i n ws =
+      initWLoop xs s r b (i + 1) (n - 1) (Array.set ws i (loadWordBE xs s r b (i * 4)))
+  by grind [initWLoop]
+
+theorem expandWLoop_done :
+  forall (ws : Array UInt32). Array.length ws = 64 -> expandWLoop 64 0 ws = ws
+  by grind [expandWLoop]
+
+theorem expandWLoop_step :
+  forall (ws : Array UInt32) (i : Int) (n : Int) (x : UInt32) (y : UInt32) (sigma0 : UInt32) (sigma1 : UInt32).
+    16 <= i /\ 0 < n /\ i + n = 64 /\ Array.length ws = 64 ->
+    Array.get ws (i - 15) = x -> Array.get ws (i - 2) = y ->
+    UInt32.bitXor (UInt32.bitXor (UInt32.rotr x 7) (UInt32.rotr x 18)) (UInt32.lshr x 3) = sigma0 ->
+    UInt32.bitXor (UInt32.bitXor (UInt32.rotr y 17) (UInt32.rotr y 19)) (UInt32.lshr y 10) = sigma1 ->
+    expandWLoop i n ws = expandWLoop (i + 1) (n - 1) (Array.set ws i
+      (UInt32.wrappingAdd (UInt32.wrappingAdd (Array.get ws (i - 16)) sigma0)
+                          (UInt32.wrappingAdd (Array.get ws (i - 7)) sigma1)))
+  by grind [expandWLoop]
+
+theorem compressLoop_done :
+  forall (ws : Array UInt32) (st : ShaState). Array.length ws = 64 -> compressLoop ws 64 0 st = st
+  by grind [compressLoop]
+
+theorem compressLoop_step :
+  forall (ws : Array UInt32) (i : Int) (n : Int)
+         (a : UInt32) (b : UInt32) (c : UInt32) (d : UInt32) (e : UInt32) (f : UInt32) (g : UInt32) (h : UInt32).
+  forall (sum0 : UInt32) (sum1 : UInt32) (ch : UInt32) (maj : UInt32) (t1 : UInt32) (t2 : UInt32).
+    0 <= i /\ 0 < n /\ i + n = 64 /\ Array.length ws = 64 ->
+    UInt32.bitXor (UInt32.bitXor (UInt32.rotr a 2) (UInt32.rotr a 13)) (UInt32.rotr a 22) = sum0 ->
+    UInt32.bitXor (UInt32.bitXor (UInt32.rotr e 6) (UInt32.rotr e 11)) (UInt32.rotr e 25) = sum1 ->
+    UInt32.bitXor (UInt32.bitAnd e f) (UInt32.bitAnd (UInt32.bitNot e) g) = ch ->
+    UInt32.bitXor (UInt32.bitXor (UInt32.bitAnd a b) (UInt32.bitAnd a c)) (UInt32.bitAnd b c) = maj ->
+    UInt32.wrappingAdd (UInt32.wrappingAdd (UInt32.wrappingAdd h sum1) (UInt32.wrappingAdd ch (sha256K i))) (Array.get ws i) = t1 ->
+    UInt32.wrappingAdd sum0 maj = t2 ->
+    compressLoop ws i n (ShaState a b c d e f g h) =
+      compressLoop ws (i + 1) (n - 1) (ShaState (UInt32.wrappingAdd t1 t2) a b c (UInt32.wrappingAdd d t1) e f g)
+  by grind [compressLoop]
+
+theorem feedForward_sum :
+  forall (a : UInt32) (b : UInt32) (c : UInt32) (d : UInt32) (e : UInt32) (f : UInt32) (g : UInt32) (h : UInt32)
+         (u : UInt32) (v : UInt32) (w : UInt32) (x : UInt32) (y : UInt32) (z : UInt32) (j : UInt32) (k : UInt32).
+    feedForward (ShaState a b c d e f g h) (ShaState u v w x y z j k) =
+      ShaState (UInt32.wrappingAdd a u) (UInt32.wrappingAdd b v) (UInt32.wrappingAdd c w) (UInt32.wrappingAdd d x)
+               (UInt32.wrappingAdd e y) (UInt32.wrappingAdd f z) (UInt32.wrappingAdd g j) (UInt32.wrappingAdd h k)
+  by grind [feedForward]
+
+theorem blocksLoop_step :
+  forall (xs : Array Byte) (s : Int) (r : Int) (extra : Bool) (b : UInt64) (ws : Array UInt32) (st : ShaState)
+         (expanded : Array UInt32) (next : ShaState).
+    0 <= s /\ 0 <= r /\ s + r <= Array.length xs /\ Array.length ws = 64 ->
+    expandWLoop 16 48 (initWLoop xs s (case | extra -> -1 | otherwise -> r) b 0 16 ws) = expanded ->
+    feedForward st (compressLoop expanded 0 64 st) = next ->
+    blocksLoop xs s r extra b ws st =
+      (case | 64 <= r -> blocksLoop xs (s + 64) (r - 64) False b expanded next
+            | 56 <= r -> blocksLoop xs s 0 True b expanded next
+            | otherwise -> next)
+  by grind [blocksLoop]
+
+theorem hashSlice_initial :
+  forall (xs : Array Byte).
+    hashSlice xs = writeDigest (blocksLoop xs 0 (Array.length xs) False
+      (UInt64.wrappingMul (UInt64.wrappingFromInt (Array.length xs)) 8u64)
+      (Array.replicate 64 0u32)
+      (ShaState 1779033703u32 3144134277u32 1013904242u32 2773480762u32
+                1359893119u32 2600822924u32 528734635u32 1541459225u32))
+  by grind [hashSlice]

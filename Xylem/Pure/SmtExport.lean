@@ -6,12 +6,12 @@ namespace Xylem.Pure
 open Xylem.Core
 
 /-!
-Pure Layer 2 SMT-LIB2 (`AUFLIA` + `declare-datatypes` + `:named` unsat-core + model) exporter
+Pure Layer 2 SMT-LIB2 (`ALL` + `declare-datatypes` + `:named` unsat-core + model) exporter
 and MePo-style premise selector for Xylem's untrusted external-solver Sledgehammer bridge.
 - Pure, total, zero IO, zero `partial`/`unsafe`/`panic!`.
-- **UNTRUSTED ORACLE LAYER:** Output of `SmtExport` is fed to external SMT solvers (`z3`, `cvc5`)
-  purely to discover minimal premise subsets (`get-unsat-core`) or Nitpick-style counterexamples
-  (`get-model`). Every proof claim MUST be reconstructed inside `Xylem.Core.HolKernel`!
+- **UNTRUSTED ORACLE LAYER:** Output of `SmtExport` is fed to external SMT solvers
+  purely to discover premise subsets (`get-unsat-core`) or Nitpick-style counterexamples
+  (`get-value`). Every proof claim MUST be reconstructed inside `Xylem.Core.HolKernel`!
 -/
 
 inductive PremiseRef where
@@ -104,10 +104,9 @@ def selectPremises (thy : HolTheory) (provedThms : List (String × Thm))
   let scoredDefs : List (Nat × HolFnDef) :=
     thy.defs.filterMap fun d =>
       let dSyms := addUniqueStr (collectHolTermSymbols 256 d.body []) d.name
-      let sc :=
-        if activeSyms.contains d.name then 5000 + mepoScore activeSyms dSyms
-        else mepoScore activeSyms dSyms
-      if sc > 0 then some (sc, d) else none
+      -- Follow calls forward. A function that merely calls a goal symbol (e.g.
+      -- a test driver) can drag its entire unrelated vocabulary into the query.
+      if activeSyms.contains d.name then some (mepoScore activeSyms dSyms, d) else none
   let pickedDefs := ((sortByScoreDesc scoredDefs).take maxDefs).map Prod.snd
   let expandedSyms :=
     pickedDefs.foldl (fun acc d => mergeUniqueStr acc (addUniqueStr (collectHolTermSymbols 256 d.body []) d.name)) activeSyms
@@ -227,6 +226,15 @@ private def smtCtorName (adtName : String) (adtArgs : List HolTy) (cname : Strin
 private def smtProjName (adtName : String) (adtArgs : List HolTy) (cname : String) (idx : Nat) : String :=
   s!"{smtCtorName adtName adtArgs cname}_f{idx}"
 
+-- Separate the instances in e.g. `map (map m f) g`. Use the same type
+-- key at declarations, call sites and defining equations, not a type
+-- variable name chosen by the type checker when the library was compiled.
+private def smtFn (name : String) (ty : HolTy) : String :=
+  let key := (holTyKeyChecked 128 ty).toOption.getD (smtSort ty)
+  smtIdent "fn_" name ++ "__" ++ smtIdent "" key
+
+private def smtApply (ty : HolTy) : String := "xy_apply_" ++ smtSort ty
+
 private def smtTerm (fuel : Nat) (varRenames : List (String × String)) (t : HolTerm) : String :=
   let lookupVar (n : String) : String :=
     match varRenames.find? (fun (k, _) => k == n) with
@@ -252,7 +260,8 @@ private def smtTerm (fuel : Nat) (varRenames : List (String × String)) (t : Hol
     | .app (.const "String.length" _) s =>
       s!"(str.len {smtTerm fuel' varRenames s})"
     | .var n _ => lookupVar n
-    | .const n _ => smtIdent "fn_" n
+    | .const "()" .unit => "xy_unit"
+    | .const n ty => smtFn n ty
     | .intLit n => smtIntLit n
     | .boolLit true => "true"
     | .boolLit false => "false"
@@ -315,20 +324,21 @@ private def smtTerm (fuel : Nat) (varRenames : List (String × String)) (t : Hol
           let isTest := s!"((_ is {smtCtorName adt adtArgs cn}) {sStr})"
           s!"(ite {isTest} {renderArmBody cn ps b} {chainArms rest})"
       chainArms arms
-    | .app _ _ =>
+    | .app f a =>
       let rec collectSpine (cur : HolTerm) (acc : List HolTerm) : HolTerm × List HolTerm :=
         match cur with
         | .app f a => collectSpine f (a :: acc)
         | h => (h, acc)
       let (head, args) := collectSpine t []
       match head with
-      | .const fn _ =>
+      | .const fn ty =>
         let renderedArgs := args.map (smtTerm fuel' varRenames)
-        if renderedArgs.isEmpty then smtIdent "fn_" fn
-        else s!"({smtIdent "fn_" fn} {String.intercalate " " renderedArgs})"
+        s!"({smtFn fn ty} {String.intercalate " " renderedArgs})"
       | _ =>
-        -- Higher-order fallback: explicit `xy_apply` chain
-        args.foldl (fun acc a => s!"(xy_apply {acc} {smtTerm fuel' varRenames a})") (smtTerm fuel' varRenames head)
+        -- A callback is an opaque value with a typed application operator.
+        -- Recur on f for a curried callback, as each step has a different type.
+        let op := smtApply ((holTermTy? 512 f).getD .unit)
+        s!"({op} {smtTerm fuel' varRenames f} {smtTerm fuel' varRenames a})"
     | .lam _ _ _ => "xy_lam_opaque"
 
 /-! ### 4. Complete SMT-LIB2 Query Generator -/
@@ -336,7 +346,7 @@ private def smtTerm (fuel : Nat) (varRenames : List (String × String)) (t : Hol
 private def collectConstApps (fuel : Nat) (t : HolTerm) (acc : List (String × List HolTy × HolTy)) :
     List (String × List HolTy × HolTy) :=
   let addFn (xs : List (String × List HolTy × HolTy)) (entry : String × List HolTy × HolTy) :=
-    if xs.any (fun (n, _, _) => n == entry.1) then xs else xs ++ [entry]
+    if xs.contains entry then xs else xs ++ [entry]
   let rec splitArrow (af : Nat) (ty : HolTy) : List HolTy × HolTy :=
     match af with
     | 0 => ([], ty)
@@ -354,7 +364,7 @@ private def collectConstApps (fuel : Nat) (t : HolTerm) (acc : List (String × L
   | fuel' + 1 =>
     match t with
     | .const n ty =>
-      if isBuiltinArrOrStr n then acc
+      if isBuiltinArrOrStr n || n == "()" then acc
       else
         let (ps, r) := splitArrow 16 ty
         addFn acc (n, ps, r)
@@ -372,15 +382,44 @@ private def collectConstApps (fuel : Nat) (t : HolTerm) (acc : List (String × L
       arms.foldl (fun st (_, _, b) => collectConstApps fuel' b st) (collectConstApps fuel' s acc)
     | _ => acc
 
-/-- Encode a `HammerTarget` (with MePo premise selection and goal skolemization) into an SMT-LIB2
-    query script compatible with both Z3 and cvc5.
-    - When `wantModel = false`, emits `(check-sat)` + `(get-unsat-core)` for minimal premise extraction.
-    - When `wantModel = true`, emits `(check-sat)` + `(get-model)` for Nitpick-style counterexamples. -/
-def encodeGoalToSmtLib2 (thy : HolTheory) (provedThms : List (String × Thm))
-    (hyps : List (String × HolTerm)) (goal : HolTerm)
-    (wantModel : Bool := false) (maxDefs : Nat := 32) (maxThms : Nat := 48) : SmtQuery := Id.run do
-  -- Skolemize outer `forall` / `imp` of `goal` so counterexample models print concrete witness values!
-  let rec skolemizeGoal (fuel : Nat) (g : HolTerm) (varsAcc : List (String × HolTy)) (hypsAcc : List HolTerm) :
+private def defType (d : HolFnDef) : HolTy :=
+  d.params.foldr (fun (_, p) ret => .arrow p ret) d.retTy
+
+private def specializeDef (d : HolFnDef) (ty : HolTy) : Option HolFnDef := do
+  let sig := defType d
+  if sig == ty then return d
+  let env <- matchHolTy 64 [] sig ty
+  let params <- d.params.mapM fun (n, p) => do return (n, <- (substHolTyChecked 64 env p).toOption)
+  let retTy <- (substHolTyChecked 64 env d.retTy).toOption
+  let subst := fun t => (substTermTyChecked 128 env t).toOption
+  let body <- subst d.body
+  let precond? <- d.precond?.mapM subst
+  return { d with params, retTy, body, precond? }
+
+/-- Instantiate only the definitions MePo selected, at their actual call
+    types. Follow the same three hops through bodies *and guards*. Stop at
+    128 instances; further calls remain uninterpreted, never unguarded. -/
+private def smtInstances (defs : List HolFnDef) (roots : List HolTerm) : List HolFnDef := Id.run do
+  let mut todo := roots
+  let mut seen : List (String × HolTy) := []
+  let mut instances := []
+  for _ in [:4] do
+    let calls := todo.foldl (fun acc t => collectConstApps 128 t acc) []
+    todo := []
+    for (name, ps, r) in calls do
+      let ty := ps.foldr HolTy.arrow r
+      if seen.contains (name, ty) then continue
+      let some d := defs.find? (·.name == name) | continue
+      let some inst := specializeDef d ty | continue
+      seen := (name, ty) :: seen
+      instances := instances ++ [inst]
+      if instances.length >= 128 then return instances
+      todo := inst.body :: inst.precond?.toList ++ todo
+    if todo.isEmpty then break
+  return instances
+
+/-- Expose the same outer binders and premises for discovery and witness checking. -/
+private def skolemizeGoal (fuel : Nat) (g : HolTerm) (varsAcc : List (String × HolTy)) (hypsAcc : List HolTerm) :
       List (String × HolTy) × List HolTerm × HolTerm :=
     match fuel with
     | 0 => (varsAcc, hypsAcc, g)
@@ -389,14 +428,32 @@ def encodeGoalToSmtLib2 (thy : HolTheory) (provedThms : List (String × Thm))
       | .forall v vt b => skolemizeGoal fuel' b (varsAcc ++ [(v, vt)]) hypsAcc
       | .imp p q => skolemizeGoal fuel' q varsAcc (hypsAcc ++ [p])
       | _ => (varsAcc, hypsAcc, g)
-  let (skVars, skHyps, innerGoal) := skolemizeGoal 32 goal [] []
-  let allHypTerms := hyps.map Prod.snd ++ skHyps
-  let (selDefs, selThms) := selectPremises thy provedThms allHypTerms innerGoal maxDefs maxThms
+
+/-- Encode a `HammerTarget` (with MePo premise selection and goal skolemization) into an SMT-LIB2
+    query script compatible with Z3 and cvc5.
+    - When `wantModel = false`, emits `(check-sat)` + `(get-unsat-core)` for premise extraction.
+    - When `wantModel = true`, emits `(check-sat)` + `(get-value …)` for just the exposed variables. -/
+def encodeGoalToSmtLib2 (thy : HolTheory) (provedThms : List (String × Thm))
+    (hyps : List (String × HolTerm)) (goal : HolTerm)
+    (wantModel : Bool := false) (maxDefs : Nat := 32) (maxThms : Nat := 48) : SmtQuery := Id.run do
+  let (skVars, skHyps, rawGoal) := skolemizeGoal 32 goal [] []
+  let rawHyps := hyps.map Prod.snd ++ skHyps
+  -- A projected witness need not interpret every quantified definition or lemma
+  -- from the proof search. Inline one layer of unconditional calls after opening
+  -- the binders; validate any resulting values against the *original* HOL goal.
+  let inlineForModel (t : HolTerm) :=
+    if !wantModel then t else
+      match unfoldTermWithProof 32 thy (collectHolTermSymbols 128 t []) t with
+      | .ok (body, eq) => if eq.hyps.isEmpty then body else t
+      | .error _ => t
+  let innerGoal := inlineForModel rawGoal
+  let allHypTerms := rawHyps.map inlineForModel
+  let (templates, selThms) := selectPremises thy (if wantModel then [] else provedThms) allHypTerms innerGoal maxDefs maxThms
 
   -- Collect all types appearing in the query (goal, hyps, selected defs, selected theorems)
-  let baseTerms : List HolTerm :=
-    innerGoal :: allHypTerms ++ selThms.map (fun (_, th) => th.concl)
-      ++ selDefs.map (·.body) ++ selDefs.filterMap (·.precond?)
+  let roots := innerGoal :: allHypTerms ++ selThms.map (fun (_, th) => th.concl)
+  let selDefs := smtInstances templates roots
+  let baseTerms := roots ++ selDefs.map (·.body) ++ selDefs.filterMap (·.precond?)
   let defParamTys : List HolTy :=
     selDefs.flatMap (fun d => d.retTy :: d.params.map Prod.snd)
   let skVarTys : List HolTy := skVars.map Prod.snd
@@ -512,15 +569,21 @@ def encodeGoalToSmtLib2 (thy : HolTheory) (provedThms : List (String × Thm))
 
   -- 3. Declare all user/uninterpreted function symbols referenced in the query
   let mut declaredFns : List String := []
+  for ty in allTys do
+    if let .arrow a b := ty then
+      let op := smtApply ty
+      if !declaredFns.contains op then
+        lines := lines ++ [s!"(declare-fun {op} ({smtSort ty} {smtSort a}) {smtSort b})"]
+        declaredFns := op :: declaredFns
   for d in selDefs do
-    let fnSym := smtIdent "fn_" d.name
+    let fnSym := smtFn d.name (defType d)
     if !declaredFns.contains fnSym then
       let pSorts := String.intercalate " " (d.params.map (fun (_, pt) => smtSort pt))
       lines := lines ++ [s!"(declare-fun {fnSym} ({pSorts}) {smtSort d.retTy})"]
       declaredFns := fnSym :: declaredFns
   let extraConsts := baseTerms.foldl (fun acc t => collectConstApps 128 t acc) []
   for (cname, ps, rty) in extraConsts do
-    let fnSym := smtIdent "fn_" cname
+    let fnSym := smtFn cname (ps.foldr HolTy.arrow rty)
     if !declaredFns.contains fnSym then
       let pSorts := String.intercalate " " (ps.map smtSort)
       lines := lines ++ [s!"(declare-fun {fnSym} ({pSorts}) {smtSort rty})"]
@@ -528,7 +591,7 @@ def encodeGoalToSmtLib2 (thy : HolTheory) (provedThms : List (String × Thm))
 
   -- 4. Declare free variables (including skolemized goal quantifiers!)
   let freeVarPairs : List (String × HolTy) :=
-    let fromGoalHyps := (innerGoal :: allHypTerms).foldl (fun acc t =>
+    let fromGoalHyps := (rawGoal :: rawHyps).foldl (fun acc t =>
       match freeVarTypesChecked 512 t with
       | .ok vs => vs.foldl (fun a (vn, vt) => if a.any (·.1 == vn) then a else a ++ [(vn, vt)]) acc
       | .error _ => acc) []
@@ -545,7 +608,7 @@ def encodeGoalToSmtLib2 (thy : HolTheory) (provedThms : List (String × Thm))
     let tag := s!"def_{defIdx}"
     defIdx := defIdx + 1
     premMap := premMap ++ [(tag, .defPrem d.name)]
-    let fnSym := smtIdent "fn_" d.name
+    let fnSym := smtFn d.name (defType d)
     let ren := d.params.map (fun (pn, _) => (pn, smtIdent "p_" pn))
     let lhs :=
       if d.params.isEmpty then fnSym
@@ -582,13 +645,14 @@ def encodeGoalToSmtLib2 (thy : HolTheory) (provedThms : List (String × Thm))
   lines := lines ++ [s!"(assert (! (not {smtTerm 128 [] innerGoal}) :named __goal_neg))"]
   lines := lines ++ ["(check-sat)"]
   if wantModel then
-    lines := lines ++ ["(get-model)"]
+    if !skolemMap.isEmpty then
+      lines := lines ++ [s!"(get-value ({String.intercalate " " (skolemMap.map Prod.fst)}))"]
   else
     lines := lines ++ ["(get-unsat-core)"]
   return { script := String.intercalate "\n" lines ++ "\n"
          , premiseMap := premMap
          , skolemVars := skolemMap
-         , selectedDefs := selDefs.map (·.name)
+         , selectedDefs := (selDefs.map (·.name)).eraseDups
          , selectedThms := selThms.map Prod.fst }
 
 /-! ### 5. SMT-LIB2 Output & Counterexample Model Parsers -/
@@ -630,31 +694,59 @@ def parseSmtOutput (premiseMap : List (String × PremiseRef)) (stdout : String) 
     else
       .unknown first
 
-/-- Extract readable `(origVarName, valueStr)` counterexample bindings from SMT-LIB2 `(get-model)` output. -/
+/-- Parse only complete, scalar `get-value` replies. A second `sat` is essential:
+    `unknown` can come with plausible-looking assignments and a timeout is not a value. -/
+private def projectedValues (stdout : String) (expected : Nat) : Option (List (String × String)) := do
+  let toks := (((stdout.replace "(" " ( ").replace ")" " ) ").replace "\n" " ").replace "\t" " "
+  let toks := ((toks.replace "\r" " ").splitOn " ").filter (!·.isEmpty)
+  let rec pairs : Nat -> List String -> Option (List (String × String))
+    | 0, [")"] => some []
+    | count+1, "(" :: name :: "(" :: "-" :: n :: ")" :: ")" :: rest => do
+      guard (n.length <= 512 && n.toNat?.isSome)
+      return (name, "-" ++ n) :: (<- pairs count rest)
+    | count+1, "(" :: name :: v :: ")" :: rest => do
+      guard (v.length <= 512 && (v == "true" || v == "false" || v.toInt?.isSome))
+      return (name, v) :: (<- pairs count rest)
+    | _, _ => none
+  let "sat" :: "(" :: rest := toks | none
+  pairs expected rest
+
+/-- Only names registered by the exporter can reach the user. -/
 def parseSmtModelBindings (skolemVars : List (String × String)) (modelStdout : String) :
     List (String × String) :=
-  -- Simple balanced-paren extractor for `(define-fun <name> () <sort> <expr>)`
-  let norm := String.intercalate " " ((modelStdout.splitOn "\n").map (fun l => l.trimAscii.toString))
-  let parts := norm.splitOn "(define-fun "
-  parts.drop 1 |>.filterMap fun chunk =>
-    let ws := (chunk.splitOn " ").filter (fun s => !s.isEmpty)
-    match ws with
-    | smtName :: "()" :: _ :: restToks =>
-      match skolemVars.find? (fun (sn, _) => sn == smtName) with
-      | none => none
-      | some (_, origName) =>
-        -- Extract balanced value expression up to matching `)` of `define-fun`
-        let restStr := String.intercalate " " restToks
-        let rec takeVal (depth : Nat) (cs : List Char) (acc : List Char) : String :=
-          match cs with
-          | [] => String.ofList acc.reverse
-          | '(' :: r => takeVal (depth + 1) r ('(' :: acc)
-          | ')' :: r =>
-            if depth == 0 then String.ofList acc.reverse
-            else takeVal (depth - 1) r (')' :: acc)
-          | c :: r => takeVal depth r (c :: acc)
-        let valStr := (takeVal 0 restStr.toList []).trimAscii.toString
-        if valStr.isEmpty then none else some (origName, valStr)
-    | _ => none
+  ((projectedValues modelStdout skolemVars.length).getD []).filterMap fun (name, value) =>
+    match skolemVars.find? (fun (sn, _) => sn == name) with
+    | some (_, original) => if value.isEmpty then none else some (original, value)
+    | none => none
+
+/-- Accept a witness only if the kernel proves *all* local hypotheses, all exposed
+    antecedents, and the negated conclusion at those values, from no assumptions.
+    In particular, do not supply the hypotheses to the tactic as unverified facts. -/
+def validateHammerWitness (target : HammerTarget) (bindings : List (String × String)) :
+    Except String Unit := do
+  let (vars, premises, conclusion) := skolemizeGoal 32 target.goal [] []
+  let facts := target.hyps.map Prod.snd ++ premises
+  let claim := facts.foldr HolTerm.and (.not conclusion)
+  let free <- freeVarTypesChecked 512 claim
+  let outer <- freeVarNamesChecked 512 (target.hyps.foldr (fun h t => HolTerm.and h.2 t) target.goal)
+  let names := vars.map Prod.fst ++ outer
+  if names.eraseDups.length != names.length then throw "shadowed variable in model"
+  if bindings.length != names.length || (bindings.map Prod.fst).eraseDups.length != bindings.length then
+    throw "missing or duplicate model values"
+  let values <- names.mapM fun name => do
+    let some (_, value) := bindings.find? (·.1 == name) | throw "missing model value"
+    let some (_, ty) := (vars ++ free).find? (·.1 == name) | throw "unknown model variable"
+    match ty, value with
+    | .bool, "true" => pure (name, HolTerm.boolLit true)
+    | .bool, "false" => pure (name, HolTerm.boolLit false)
+    | .int, v =>
+      let some i := v.toInt? | throw "invalid integer witness"
+      pure (name, HolTerm.intLit i)
+    | _, _ => throw "unsupported model type"
+  let ground <- substManyChecked 1024 values claim
+  if !(<- freeVarNamesChecked 1024 ground).isEmpty then throw "open witness"
+  let (defs, _) := selectPremises target.theory [] [] ground
+  let th <- tacticSimp target.theory (defs.map (·.name)) [] ground
+  if !th.hyps.isEmpty || !alphaEq 1024 th.concl ground then throw "witness did not close"
 
 end Xylem.Pure

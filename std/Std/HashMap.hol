@@ -13,3 +13,160 @@ traps_unless keysLoop (slots : Array (Slot k v)) (i : Int) (rem : Int) (acc : Ar
 traps_unless foldLoop (slots : Array (Slot k v)) (acc : b) (f : b -> k -> v -> b) (i : Int) (rem : Int) : 0 <= i /\ i + rem <= Array.length slots
 traps_unless valuesLoop (slots : Array (Slot k v)) (i : Int) (rem : Int) (acc : Array v) : 0 <= i /\ i + rem <= Array.length slots
 traps_unless entriesLoop (slots : Array (Slot k v)) (i : Int) (rem : Int) (acc : Array (k, v)) : 0 <= i /\ i + rem <= Array.length slots
+
+-- The two probes start and advance together. Neither a deleted slot nor
+-- an occupied slot with a different key can end a lookup.
+theorem nextSlot_wrap :
+  forall (i : Int) (n : Int). 0 <= i /\ i < n ->
+    nextSlot i n = (case | i + 1 = n -> 0 | otherwise -> i + 1)
+  by grind [nextSlot]
+
+theorem probes_done :
+  forall (xs : Array (Slot k v)) (q : k) (eq : k -> k -> Bool) (i : Int) (n : Int).
+    n <= 0 \/ i < 0 \/ Array.length xs <= i ->
+    probeGet xs q eq i n = (Nothing : Maybe v) /\ probeFindIdx xs q eq i n = -1
+  by grind [probeGet, probeFindIdx]
+
+theorem probes_empty :
+  forall (xs : Array (Slot k v)) (q : k) (eq : k -> k -> Bool) (i : Int) (n : Int).
+    0 < n /\ 0 <= i /\ i < Array.length xs -> Array.get xs i = (Empty : Slot k v) ->
+    probeGet xs q eq i n = (Nothing : Maybe v) /\ probeFindIdx xs q eq i n = -1
+  by grind [probeGet, probeFindIdx]
+
+theorem probes_deleted :
+  forall (xs : Array (Slot k v)) (q : k) (eq : k -> k -> Bool) (i : Int) (n : Int).
+    0 < n /\ 0 <= i /\ i < Array.length xs -> Array.get xs i = (Tombstone : Slot k v) ->
+    probeGet xs q eq i n = probeGet xs q eq (nextSlot i (Array.length xs)) (n - 1) /\
+    probeFindIdx xs q eq i n = probeFindIdx xs q eq (nextSlot i (Array.length xs)) (n - 1)
+  by grind [probeGet, probeFindIdx]
+
+theorem probes_filled :
+  forall (xs : Array (Slot k v)) (q : k) (eq : k -> k -> Bool) (i : Int) (n : Int) (a : k) (b : v).
+    0 < n /\ 0 <= i /\ i < Array.length xs -> Array.get xs i = Filled a b ->
+    probeGet xs q eq i n = (case | eq a q -> Just b
+                                  | otherwise -> probeGet xs q eq (nextSlot i (Array.length xs)) (n - 1)) /\
+    probeFindIdx xs q eq i n = (case | eq a q -> i
+                                      | otherwise -> probeFindIdx xs q eq (nextSlot i (Array.length xs)) (n - 1))
+  by grind [probeGet, probeFindIdx]
+
+theorem getBy_start :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (h : k -> UInt64) (eq : k -> k -> Bool).
+    getBy (HashMap xs c u) q h eq = probeGet xs q eq (slotIndex (h q) (Array.length xs)) (Array.length xs)
+  by grind [getBy]
+
+theorem removeBy_hit :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (h : k -> UInt64) (eq : k -> k -> Bool)
+         (i : Int) (a : k) (b : v).
+    probeFindIdx xs q eq (slotIndex (h q) (Array.length xs)) (Array.length xs) = i ->
+    0 <= i /\ i < Array.length xs -> Array.get xs i = Filled a b ->
+    removeBy (HashMap xs c u) q h eq =
+      (HashMap (Array.set xs i (Tombstone : Slot k v)) (Std.Int.saturatingSub c 1) u, Just b)
+  by grind [removeBy]
+
+theorem removeBy_miss :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (h : k -> UInt64) (eq : k -> k -> Bool).
+    probeFindIdx xs q eq (slotIndex (h q) (Array.length xs)) (Array.length xs) = -1 ->
+    removeBy (HashMap xs c u) q h eq = (HashMap xs c u, (Nothing : Maybe v))
+  by grind [removeBy]
+
+theorem overwrite_twice :
+  forall (xs : Array a) (i : Int) (x : a) (y : a).
+    0 <= i /\ i < Array.length xs ->
+    Array.set (Array.set xs i x) i y = Array.set xs i y
+  by grind
+
+-- Update preserves the representative key, which can differ from q.
+theorem updateBy_change :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (f : Maybe v -> Maybe v)
+         (h : k -> UInt64) (eq : k -> k -> Bool) (i : Int) (a : k) (b : v) (x : v).
+    probeFindIdx xs q eq (slotIndex (h q) (Array.length xs)) (Array.length xs) = i ->
+    0 <= i /\ i < Array.length xs -> Array.get xs i = Filled a b -> f (Just b) = Just x ->
+    updateBy (HashMap xs c u) q f h eq = HashMap (Array.set xs i (Filled a x)) c u
+  by grind [updateBy, overwrite_twice]
+
+theorem updateBy_delete :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (f : Maybe v -> Maybe v)
+         (h : k -> UInt64) (eq : k -> k -> Bool) (i : Int) (a : k) (b : v).
+    probeFindIdx xs q eq (slotIndex (h q) (Array.length xs)) (Array.length xs) = i ->
+    0 <= i /\ i < Array.length xs -> Array.get xs i = Filled a b -> f (Just b) = (Nothing : Maybe v) ->
+    updateBy (HashMap xs c u) q f h eq =
+      HashMap (Array.set xs i (Tombstone : Slot k v)) (Std.Int.saturatingSub c 1) u
+  by grind [updateBy]
+
+theorem updateBy_skip :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (f : Maybe v -> Maybe v)
+         (h : k -> UInt64) (eq : k -> k -> Bool).
+    probeFindIdx xs q eq (slotIndex (h q) (Array.length xs)) (Array.length xs) = -1 ->
+    f (Nothing : Maybe v) = (Nothing : Maybe v) ->
+    updateBy (HashMap xs c u) q f h eq = HashMap xs c u
+  by grind [updateBy]
+
+theorem updateBy_insert :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (f : Maybe v -> Maybe v)
+         (h : k -> UInt64) (eq : k -> k -> Bool) (x : v).
+    probeFindIdx xs q eq (slotIndex (h q) (Array.length xs)) (Array.length xs) = -1 ->
+    f (Nothing : Maybe v) = Just x ->
+    updateBy (HashMap xs c u) q f h eq = insertBy (HashMap xs c u) q x h eq
+  by grind [updateBy, insertBy]
+
+theorem lookup_hit :
+  forall (m : HashMap k v) (q : k) (d : v) (h : k -> UInt64) (eq : k -> k -> Bool) (x : v).
+    getBy m q h eq = Just x -> containsBy m q h eq /\ getOrBy m q d h eq = x
+  by grind [containsBy, getOrBy]
+
+theorem lookup_miss :
+  forall (m : HashMap k v) (q : k) (d : v) (h : k -> UInt64) (eq : k -> k -> Bool).
+    getBy m q h eq = (Nothing : Maybe v) -> ~ containsBy m q h eq /\ getOrBy m q d h eq = d
+  by grind [containsBy, getOrBy]
+
+theorem new_empty :
+  len (new ()) = 0 /\ isEmpty (new ())
+  by grind [len, isEmpty, new, newWithCap]
+
+-- The first tombstone is a candidate, not permission to stop searching.
+theorem probeInsert_deleted :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (x : v) (eq : k -> k -> Bool)
+         (i : Int) (t : Int) (n : Int).
+    0 <= i /\ i < Array.length xs /\ t < Array.length xs /\ 0 < n ->
+    Array.get xs i = (Tombstone : Slot k v) ->
+    probeInsert xs c u q x eq i t n = probeInsert xs c u q x eq
+      (nextSlot i (Array.length xs)) (case | 0 <= t -> t | otherwise -> i) (n - 1)
+  by grind [probeInsert]
+
+theorem probeInsert_filled :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (x : v) (eq : k -> k -> Bool)
+         (i : Int) (t : Int) (n : Int) (a : k) (b : v).
+    0 <= i /\ i < Array.length xs /\ t < Array.length xs /\ 0 < n ->
+    Array.get xs i = Filled a b ->
+    probeInsert xs c u q x eq i t n =
+      (case | eq a q -> HashMap (Array.set xs i (Filled q x)) c u
+            | otherwise -> probeInsert xs c u q x eq (nextSlot i (Array.length xs)) t (n - 1))
+  by grind [probeInsert]
+
+theorem probeInsert_empty :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (x : v) (eq : k -> k -> Bool)
+         (i : Int) (t : Int) (n : Int).
+    0 <= i /\ i < Array.length xs /\ t < Array.length xs /\ 0 < n ->
+    Array.get xs i = (Empty : Slot k v) ->
+    probeInsert xs c u q x eq i t n =
+      HashMap (Array.set xs (case | 0 <= t -> t | otherwise -> i) (Filled q x))
+        (Std.Int.saturatingAdd c 1) (case | 0 <= t -> u | otherwise -> Std.Int.saturatingAdd u 1)
+  by grind [probeInsert]
+
+theorem probeInsert_done :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (x : v) (eq : k -> k -> Bool)
+         (i : Int) (t : Int) (n : Int).
+    t < Array.length xs -> n <= 0 \/ i < 0 \/ Array.length xs <= i ->
+    probeInsert xs c u q x eq i t n = HashMap xs c u
+  by grind [probeInsert]
+
+theorem insertNoGrow_start :
+  forall (xs : Array (Slot k v)) (c : Int) (u : Int) (q : k) (x : v) (h : k -> UInt64) (eq : k -> k -> Bool).
+    insertNoGrow (HashMap xs c u) q x h eq =
+      probeInsert xs c u q x eq (slotIndex (h q) (Array.length xs)) (-1) (Array.length xs)
+  by grind [insertNoGrow]
+
+theorem insertBy_start :
+  forall (m : HashMap k v) (q : k) (x : v) (h : k -> UInt64) (eq : k -> k -> Bool).
+    insertBy m q x h eq = insertNoGrow (maybeGrow m h eq) q x h eq
+  by grind [insertBy]

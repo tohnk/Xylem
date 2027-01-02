@@ -1,0 +1,306 @@
+proof Std.Path
+
+traps_unless stripTrailingSlashesLoop (sv : String) (n : Int) : n <= String.length sv
+traps_unless joinAllLoop (parts : Array String) (i : Int) (rem : Int) (acc : String) : 0 <= i /\ i + rem <= Array.length parts
+traps_unless normLoop (segs : Array String) (i : Int) (rem : Int) (abs : Bool) (stack : Array String) : 0 <= i /\ i + rem <= Array.length segs
+
+-- The cursor stays on a character boundary. Merely staying in bounds
+-- would not be enough to justify taking the corresponding prefix.
+theorem stripTrailingSlashesLoop_range :
+  forall (n : Int). 0 <= n ->
+  forall (s : String). n <= String.length s /\ String.isBoundary s n ->
+    0 <= stripTrailingSlashesLoop s n /\ stripTrailingSlashesLoop s n <= n /\
+    String.isBoundary s (stripTrailingSlashesLoop s n)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [stripTrailingSlashesLoop]
+qed
+
+theorem trimmedEnd_bound :
+  forall (p : String). 0 <= String.length (trimmedEnd p) /\ String.length (trimmedEnd p) <= String.length p
+  by grind [trimmedEnd, stripTrailingSlashesLoop_range]
+
+theorem extensionStart_range :
+  forall (name : String).
+    0 <= extensionStart name /\ extensionStart name <= String.length name /\
+    String.isBoundary name (extensionStart name)
+  by grind [extensionStart, Std.String.lastIndexOfSlice_last]
+
+-- The endpoint is maximal: keep the first byte of any nonempty path,
+-- drop only slashes, and stop at a non-slash or at the root.
+theorem stripTrailingSlashesLoop_positive :
+  forall (n : Int). 0 <= n ->
+  forall (s : String). 0 < n /\ n <= String.length s ->
+    0 < stripTrailingSlashesLoop s n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [stripTrailingSlashesLoop]
+qed
+
+theorem stripTrailingSlashesLoop_removed :
+  forall (n : Int). 0 <= n ->
+  forall (s : String) (i : Int). n <= String.length s ->
+    0 <= i /\ i < n /\ ~(String.byteAt s i = 47u8) -> ~(stripTrailingSlashesLoop s n <= i)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [stripTrailingSlashesLoop]
+qed
+
+theorem stripTrailingSlashesLoop_stop :
+  forall (n : Int). 0 <= n ->
+  forall (s : String). n <= String.length s ->
+    ~(1 < stripTrailingSlashesLoop s n /\
+      String.byteAt s (stripTrailingSlashesLoop s n - 1) = 47u8)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [stripTrailingSlashesLoop]
+qed
+
+theorem trimmedEnd_prefix :
+  forall (p : String).
+    trimmedEnd p = String.slice p 0 (stripTrailingSlashesLoop p (String.length p))
+  by grind [trimmedEnd]
+
+theorem trimmedEnd_clean :
+  forall (p : String).
+    ~(1 < String.length (trimmedEnd p) /\
+      String.byteAt (trimmedEnd p) (String.length (trimmedEnd p) - 1) = 47u8)
+  by grind [trimmedEnd, stripTrailingSlashesLoop_range, stripTrailingSlashesLoop_stop]
+
+theorem stripTrailingSlashesLoop_fixed :
+  forall (s : String) (n : Int). 0 <= n /\ n <= String.length s ->
+    ~(1 < n /\ String.byteAt s (n - 1) = 47u8) -> stripTrailingSlashesLoop s n = n
+  by grind [stripTrailingSlashesLoop]
+
+theorem trimmedEnd_fixed :
+  forall (p : String).
+    ~(1 < String.length p /\ String.byteAt p (String.length p - 1) = 47u8) -> trimmedEnd p = p
+  by grind [trimmedEnd, stripTrailingSlashesLoop_fixed]
+
+theorem trimmedEnd_idempotent :
+  forall (p : String). trimmedEnd (trimmedEnd p) = trimmedEnd p
+  by grind [trimmedEnd_fixed, trimmedEnd_clean]
+
+-- Last separator after trimming. This includes "" (no slash) and "/"
+-- (the last slash is byte zero and the resulting name is empty).
+theorem parent_plain :
+  forall (p : String).
+    Std.String.lastIndexOfSlice (trimmedEnd p) "/" = (Nothing : Maybe Int) -> parent p = ""
+  by grind [parent]
+
+theorem fileName_plain :
+  forall (p : String).
+    Std.String.lastIndexOfSlice (trimmedEnd p) "/" = (Nothing : Maybe Int) -> fileName p = trimmedEnd p
+  by grind [fileName]
+
+theorem parent_last :
+  forall (p : String) (i : Int).
+    Std.String.lastIndexOfSlice (trimmedEnd p) "/" = Just i ->
+    parent p = (case | i = 0 -> "/" | otherwise -> trimmedEnd (String.slice (trimmedEnd p) 0 i))
+  by grind [parent]
+
+theorem fileName_last :
+  forall (p : String) (i : Int).
+    Std.String.lastIndexOfSlice (trimmedEnd p) "/" = Just i ->
+    fileName p = String.slice (trimmedEnd p) (i + 1) (String.length (trimmedEnd p))
+  by grind [fileName]
+
+-- Keep the separator in the prefix: parent deliberately trims repeated
+-- separators, so joining it back would not preserve every input byte.
+theorem fileName_rebuild :
+  forall (p : String) (i : Int).
+    Std.String.lastIndexOfSlice (trimmedEnd p) "/" = Just i ->
+    String.append (String.slice (trimmedEnd p) 0 (i + 1)) (fileName p) = trimmedEnd p
+  by grind [fileName, Std.String.lastIndexOfSlice_last]
+
+-- With no slash anywhere the input is already a single component.
+theorem no_slash_clean :
+  forall (p : String). Std.String.lastIndexOfSlice p "/" = (Nothing : Maybe Int) ->
+    ~(1 < String.length p /\ String.byteAt p (String.length p - 1) = 47u8)
+  by grind [Std.String.lastIndexOfSlice_none]
+
+theorem fileName_no_slash :
+  forall (p : String). Std.String.lastIndexOfSlice p "/" = (Nothing : Maybe Int) -> fileName p = p
+  by grind [fileName, trimmedEnd_fixed, no_slash_clean]
+
+theorem parent_no_slash :
+  forall (p : String). Std.String.lastIndexOfSlice p "/" = (Nothing : Maybe Int) -> parent p = ""
+  by grind [parent, trimmedEnd_fixed, no_slash_clean]
+
+theorem dirname_parent :
+  forall (p : String). dirname p = parent p
+  by grind [dirname]
+
+theorem basename_fileName :
+  forall (p : String). basename p = fileName p
+  by grind [basename]
+
+-- Empty children leave even trailing slashes untouched. Absolute children
+-- replace the base; otherwise only the seam is canonicalized.
+theorem isAbsolute_prefix :
+  forall (p : String). isAbsolute p = Std.String.startsWith p "/"
+  by grind [isAbsolute]
+
+theorem isAbsolute_exact :
+  forall (p : String). isAbsolute p =
+    (1 <= String.length p /\
+      (forall (i : Int). 0 <= i /\ i < 1 -> String.byteAt p i = String.byteAt "/" i))
+  by grind [isAbsolute, Std.String.startsWith_exact]
+
+theorem isAbsolute_byte :
+  forall (p : String). isAbsolute p = (0 < String.length p /\ String.byteAt p 0 = 47u8)
+  by grind [isAbsolute_exact]
+
+theorem join_exact :
+  forall (b : String) (c : String).
+    join b c =
+      (case | String.length c = 0 -> b
+            | isAbsolute c \/ String.length b = 0 -> c
+            | trimmedEnd b = "/" -> String.append "/" c
+            | otherwise -> String.append (String.append (trimmedEnd b) "/") c)
+  by grind [join]
+
+theorem join_empty :
+  forall (b : String). join b "" = b
+  by grind [join_exact]
+
+theorem join_absolute :
+  forall (b : String) (c : String). isAbsolute c -> join b c = c
+  by grind [join_exact, isAbsolute_exact]
+
+theorem joinAllLoop_done :
+  forall (xs : Array String) (i : Int) (n : Int) (acc : String).
+    0 <= i /\ i + n <= Array.length xs /\ n = 0 -> joinAllLoop xs i n acc = acc
+  by grind [joinAllLoop]
+
+theorem joinAllLoop_push :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array String) (x : String) (i : Int) (acc : String).
+    0 <= i /\ 0 < n /\ i + n = Array.length xs + 1 ->
+    joinAllLoop (Array.push xs x) i n acc =
+      (case | Array.length xs = 0 -> x
+            | otherwise -> join (joinAllLoop xs i (n - 1) acc) x)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [joinAllLoop, joinAllLoop_done]
+qed
+
+theorem joinAll_empty :
+  forall (xs : Array String). Array.length xs = 0 -> joinAll xs = ""
+  by grind [joinAll, joinAllLoop_done]
+
+theorem joinAll_push :
+  forall (xs : Array String) (x : String).
+    joinAll (Array.push xs x) =
+      (case | Array.length xs = 0 -> x | otherwise -> join (joinAll xs) x)
+  by grind [joinAll, joinAllLoop_push]
+
+theorem joinAll_absolute :
+  forall (xs : Array String) (x : String). isAbsolute x -> joinAll (Array.push xs x) = x
+  by grind [joinAll_push, join_absolute]
+
+-- No dot, a leading dot alone and a terminal dot all leave the name intact.
+theorem extensionStart_none :
+  forall (s : String). Std.String.lastIndexOfSlice s "." = (Nothing : Maybe Int) ->
+    extensionStart s = String.length s
+  by grind [extensionStart]
+
+theorem extensionStart_last :
+  forall (s : String) (i : Int). Std.String.lastIndexOfSlice s "." = Just i ->
+    extensionStart s = (case | i <= 0 \/ i = String.length s - 1 -> String.length s
+                             | otherwise -> i)
+  by grind [extensionStart]
+
+theorem extension_exact :
+  forall (p : String). extension p =
+    String.slice (fileName p) (extensionStart (fileName p)) (String.length (fileName p))
+  by grind [extension]
+
+theorem stem_exact :
+  forall (p : String). stem p = String.slice (fileName p) 0 (extensionStart (fileName p))
+  by grind [stem, stemOf]
+
+theorem stem_extension :
+  forall (p : String). String.append (stem p) (extension p) = fileName p
+  by grind [stem_exact, extension_exact, extensionStart_range]
+
+theorem withExtension_empty_name :
+  forall (p : String) (e : String). String.length (fileName p) = 0 -> withExtension p e = p
+  by grind [withExtension]
+
+theorem withExtension_exact :
+  forall (p : String) (e : String). 0 < String.length (fileName p) ->
+    withExtension p e =
+      (case | String.length (parent p) = 0 ->
+              String.append (stem p) (case | String.length e = 0 -> ""
+                                           | Std.String.startsWith e "." -> e
+                                           | otherwise -> String.append "." e)
+            | otherwise -> join (parent p)
+              (String.append (stem p) (case | String.length e = 0 -> ""
+                                            | Std.String.startsWith e "." -> e
+                                            | otherwise -> String.append "." e)))
+  by grind [withExtension, stem]
+
+-- A lexical stack machine, not filesystem or symlink resolution. These
+-- cases partition all inputs and all stacks, including an unmatched '..'.
+theorem normLoop_done :
+  forall (xs : Array String) (i : Int) (abs : Bool) (st : Array String).
+    0 <= i /\ i <= Array.length xs -> normLoop xs i 0 abs st = st
+  by grind [normLoop]
+
+theorem normLoop_skip :
+  forall (xs : Array String) (i : Int) (n : Int) (abs : Bool) (st : Array String).
+    0 <= i /\ 0 < n /\ i + n <= Array.length xs ->
+    Array.get xs i = "" \/ Array.get xs i = "." ->
+    normLoop xs i n abs st = normLoop xs (i + 1) (n - 1) abs st
+  by grind [normLoop]
+
+theorem normLoop_name :
+  forall (xs : Array String) (i : Int) (n : Int) (abs : Bool) (st : Array String).
+    0 <= i /\ 0 < n /\ i + n <= Array.length xs ->
+    ~(Array.get xs i = "") /\ ~(Array.get xs i = ".") /\ ~(Array.get xs i = "..") ->
+    normLoop xs i n abs st = normLoop xs (i + 1) (n - 1) abs (Array.push st (Array.get xs i))
+  by grind [normLoop]
+
+theorem normLoop_empty_up :
+  forall (xs : Array String) (i : Int) (n : Int) (abs : Bool) (st : Array String).
+    0 <= i /\ 0 < n /\ i + n <= Array.length xs ->
+    Array.get xs i = ".." /\ Array.length st = 0 ->
+    normLoop xs i n abs st = normLoop xs (i + 1) (n - 1) abs
+      (case | abs -> st | otherwise -> Array.push st "..")
+  by grind [normLoop]
+
+theorem normLoop_more_up :
+  forall (xs : Array String) (i : Int) (n : Int) (abs : Bool) (st : Array String).
+    0 <= i /\ 0 < n /\ i + n <= Array.length xs -> Array.get xs i = ".." ->
+    normLoop xs i n abs (Array.push st "..") =
+      normLoop xs (i + 1) (n - 1) abs (Array.push (Array.push st "..") "..")
+  by grind [normLoop]
+
+theorem normLoop_pop :
+  forall (xs : Array String) (i : Int) (n : Int) (abs : Bool) (st : Array String) (x : String).
+    0 <= i /\ 0 < n /\ i + n <= Array.length xs -> Array.get xs i = ".." /\ ~(x = "..") ->
+    normLoop xs i n abs (Array.push st x) = normLoop xs (i + 1) (n - 1) abs st
+  by grind [normLoop]
+
+-- Read the complete split, starting from an empty stack. The empty stack
+-- is specified extensionally, not by reference to a particular allocation.
+theorem normalizedParts_init :
+  forall (p : String) (abs : Bool) (empty : Array String). Array.length empty = 0 ->
+    normalizedParts p abs =
+      normLoop (Std.StrSlice.split p '/') 0 (Array.length (Std.StrSlice.split p '/')) abs empty
+  by grind [normalizedParts]
+
+theorem normalize_absolute :
+  forall (p : String). isAbsolute p ->
+    normalize p =
+      (case | String.length (Std.String.join (normalizedParts p (isAbsolute p)) "/") = 0 -> "/"
+            | otherwise -> String.append "/" (Std.String.join (normalizedParts p (isAbsolute p)) "/"))
+  by grind [normalize]
+
+theorem normalize_relative :
+  forall (p : String). ~(isAbsolute p) ->
+    normalize p =
+      (case | String.length (Std.String.join (normalizedParts p (isAbsolute p)) "/") = 0 -> "."
+            | otherwise -> Std.String.join (normalizedParts p (isAbsolute p)) "/")
+  by grind [normalize]

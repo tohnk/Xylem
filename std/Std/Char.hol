@@ -1,0 +1,9 @@
+proof Std.Char
+
+theorem utf8Length_exact :
+  forall (c : Char). utf8Length c = String.length (String.pushChar "" c)
+  by grind [utf8Length]
+
+theorem utf8Length_bounds :
+  forall (c : Char). 0 < utf8Length c /\ utf8Length c <= 4
+  by grind [utf8Length]

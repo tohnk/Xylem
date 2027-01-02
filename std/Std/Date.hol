@@ -1,0 +1,111 @@
+proof Std.Date
+
+traps_unless civilFromDays (z0 : Int) : -106751991168 <= z0 /\ z0 <= 106751991167
+
+-- Within the ordinary field ranges, require exactly that the mathematical
+-- millisecond count fits in an Int, including both partial endpoint years.
+traps_unless toUnixMs (dt : UtcDateTime) :
+  -292275055 <= dt.year /\ dt.year <= 292278994 /\
+  1 <= dt.month /\ dt.month <= 12 /\ 1 <= dt.day /\ dt.day <= 31 /\
+  0 <= dt.hour /\ dt.hour < 24 /\ 0 <= dt.minute /\ dt.minute < 60 /\
+  0 <= dt.second /\ dt.second < 60 /\ 0 <= dt.millis /\ dt.millis < 1000 /\
+  inI64 ((((case | dt.month <= 2 -> dt.year - 1 | otherwise -> dt.year) * 365
+           + (case | dt.month <= 2 -> dt.year - 1 | otherwise -> dt.year) / 4
+           - (case | dt.month <= 2 -> dt.year - 1 | otherwise -> dt.year) / 100
+           + (case | dt.month <= 2 -> dt.year - 1 | otherwise -> dt.year) / 400
+           + (153 * (case | 2 < dt.month -> dt.month - 3 | otherwise -> dt.month + 9) + 2) / 5
+           + dt.day - 719469) * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second) * 1000 + dt.millis)
+
+-- A March-based year starts after 365 days per prior year, plus multiples
+-- of 4, discounting centuries except those divisible by 400. Arithmetic
+-- in these equations is mathematical; the precondition guards execution.
+theorem toUnixMs_afterFebruary :
+  forall (dt : UtcDateTime). 2 < dt.month ->
+    toUnixMs dt = (dt.year * 365 + dt.year / 4 - dt.year / 100 + dt.year / 400
+      + (153 * (dt.month - 3) + 2) / 5 + dt.day - 719469) * 86400000
+      + dt.hour * 3600000 + dt.minute * 60000 + dt.second * 1000 + dt.millis
+  by grind [toUnixMs]
+
+theorem toUnixMs_beforeMarch :
+  forall (dt : UtcDateTime). dt.month <= 2 ->
+    toUnixMs dt = ((dt.year - 1) * 365 + (dt.year - 1) / 4 - (dt.year - 1) / 100 + (dt.year - 1) / 400
+      + (153 * (dt.month + 9) + 2) / 5 + dt.day - 719469) * 86400000
+      + dt.hour * 3600000 + dt.minute * 60000 + dt.second * 1000 + dt.millis
+  by grind [toUnixMs]
+
+theorem fromUnixMs_fields :
+  forall (ms : Int) (y : Int) (m : Int) (d : Int).
+    civilFromDays (ms / 1000 / 86400) = (y, m, d) ->
+    fromUnixMs ms = UtcDateTime y m d (ms / 1000 % 86400 / 60 / 60)
+      (ms / 1000 % 86400 / 60 % 60) (ms / 1000 % 86400 % 60) (ms % 1000)
+  by grind [fromUnixMs]
+
+-- Split a day number into a 400-year era, its March-based year, day
+-- and month indices. The final era day still belongs to year 399.
+theorem civilFromDays_exact :
+  forall (days : Int) (n : Int) (y : Int) (d : Int) (p : Int).
+    n = (days + 719468) % 146097 ->
+    y = (n - n / 1460 + n / 36524 - n / 146096) / 365 ->
+    d = n - (365 * y + y / 4 - y / 100) -> p = (5 * d + 2) / 153 ->
+    civilFromDays days =
+      (case | (case | p < 10 -> p + 3 | otherwise -> p - 9) <= 2 -> y + (days + 719468) / 146097 * 400 + 1
+            | otherwise -> y + (days + 719468) / 146097 * 400,
+       case | p < 10 -> p + 3 | otherwise -> p - 9, d - (153 * p + 2) / 5 + 1)
+  by grind [civilFromDays]
+
+-- Even at negative times, the sub-day part is nonnegative and exact.
+theorem subday_bounds :
+  forall (ms : Int).
+    0 <= ms / 1000 % 86400 / 60 / 60 /\ ms / 1000 % 86400 / 60 / 60 < 24 /\
+    0 <= ms / 1000 % 86400 / 60 % 60 /\ ms / 1000 % 86400 / 60 % 60 < 60 /\
+    0 <= ms / 1000 % 86400 % 60 /\ ms / 1000 % 86400 % 60 < 60 /\
+    0 <= ms % 1000 /\ ms % 1000 < 1000
+  by arith
+
+theorem subday_recompose :
+  forall (ms : Int).
+    ms / 1000 / 86400 * 86400000 + ms / 1000 % 86400 / 60 / 60 * 3600000
+    + ms / 1000 % 86400 / 60 % 60 * 60000 + ms / 1000 % 86400 % 60 * 1000 + ms % 1000 = ms
+  by grind
+
+theorem pad2_exact :
+  forall (n : Int). 0 <= n -> pad2 n =
+    (case | n < 10 -> String.append "0" (String.fromInt n) | otherwise -> String.fromInt n)
+  by grind [pad2]
+
+theorem pad3_exact :
+  forall (n : Int). 0 <= n -> pad3 n =
+    (case | n < 10 -> String.append "00" (String.fromInt n)
+          | n < 100 -> String.append "0" (String.fromInt n) | otherwise -> String.fromInt n)
+  by grind [pad3]
+
+theorem pad4Year_exact :
+  forall (y : Int). pad4Year y =
+    (case | y <= -1000 -> String.fromInt y | y < 0 -> String.append "-0" (pad3 (-y))
+          | y < 1000 -> String.append "0" (pad3 y) | otherwise -> String.fromInt y)
+  by grind [pad4Year]
+
+theorem datePart_exact :
+  forall (t : UtcDateTime). datePart t =
+    String.append (String.append (String.append (String.append
+      (pad4Year t.year) "-") (pad2 t.month)) "-") (pad2 t.day)
+  by grind [datePart]
+
+theorem dateTimePart_exact :
+  forall (t : UtcDateTime). dateTimePart t =
+    String.append (String.append (String.append (String.append (String.append
+      (String.append (datePart t) "T") (pad2 t.hour)) ":") (pad2 t.minute)) ":") (pad2 t.second)
+  by grind [dateTimePart]
+
+theorem formatDate_exact :
+  forall (ms : Int). formatDate ms = datePart (fromUnixMs ms)
+  by grind [formatDate]
+
+theorem formatIso8601_exact :
+  forall (ms : Int). formatIso8601 ms = String.append (dateTimePart (fromUnixMs ms)) "Z"
+  by grind [formatIso8601]
+
+theorem formatIso8601Ms_exact :
+  forall (ms : Int). formatIso8601Ms ms = String.append (String.append (String.append
+    (dateTimePart (fromUnixMs ms)) ".") (pad3 (fromUnixMs ms).millis)) "Z"
+  by grind [formatIso8601Ms]

@@ -1,0 +1,136 @@
+proof Std.Args
+
+traps_unless parseLoop (argv : Array String) (valOpts : Array String) (i : Int) (rem : Int) (afterDash : Bool) (flags : Array String) (opts : HashMap String String) (pos : Array String) : 0 <= i /\ i + rem = Array.length argv
+
+theorem splitOption_some :
+  forall (s : String) (i : Int). Std.String.indexOfSlice s "=" = Just i ->
+    splitOption s = Just (String.slice s 0 i, String.slice s (i + 1) (String.length s))
+  by grind [splitOption]
+
+theorem splitOption_none :
+  forall (s : String). Std.String.indexOfSlice s "=" = (Nothing : Maybe Int) ->
+    splitOption s = (Nothing : Maybe (String, String))
+  by grind [splitOption]
+
+theorem firstEquals_rejoin :
+  forall (s : String) (i : Int). Std.String.indexOfSlice s "=" = Just i ->
+    String.append (String.append (String.slice s 0 i) "=") (String.slice s (i + 1) (String.length s)) = s
+  by grind [Std.String.indexOfSlice_first]
+
+-- After a standalone delimiter even a second delimiter is literal.
+theorem parseLoop_done :
+  forall (a : Array String) (vs : Array String) (i : Int) (b : Bool)
+         (fs : Array String) (m : HashMap String String) (ps : Array String).
+    0 <= i /\ i = Array.length a -> parseLoop a vs i 0 b fs m ps = (fs, m, ps)
+  by grind [parseLoop]
+
+theorem parseLoop_literal :
+  forall (a : Array String) (vs : Array String) (i : Int) (n : Int)
+         (fs : Array String) (m : HashMap String String) (ps : Array String).
+    0 <= i /\ i + n = Array.length a /\ 0 < n -> parseLoop a vs i n True fs m ps =
+      parseLoop a vs (i + 1) (n - 1) True fs m (Array.push ps (Array.get a i))
+  by grind [parseLoop]
+
+theorem parseLoop_delimiter :
+  forall (a : Array String) (vs : Array String) (i : Int) (n : Int)
+         (fs : Array String) (m : HashMap String String) (ps : Array String).
+    0 <= i /\ i + n = Array.length a /\ 0 < n -> Array.get a i = "--" ->
+    parseLoop a vs i n False fs m ps = parseLoop a vs (i + 1) (n - 1) True fs m ps
+  by grind [parseLoop]
+
+theorem parseLoop_positional :
+  forall (a : Array String) (vs : Array String) (i : Int) (n : Int)
+         (fs : Array String) (m : HashMap String String) (ps : Array String).
+    0 <= i /\ i + n = Array.length a /\ 0 < n ->
+    ~(Array.get a i = "--") -> ~(Std.String.startsWith (Array.get a i) "-" /\ 1 < String.length (Array.get a i)) ->
+    parseLoop a vs i n False fs m ps = parseLoop a vs (i + 1) (n - 1) False fs m (Array.push ps (Array.get a i))
+  by grind [parseLoop]
+
+theorem parseLoop_inline :
+  forall (a : Array String) (vs : Array String) (i : Int) (n : Int) (k : String) (v : String)
+         (fs : Array String) (m : HashMap String String) (ps : Array String).
+    0 <= i /\ i + n = Array.length a /\ 0 < n ->
+    ~(Array.get a i = "--") -> Std.String.startsWith (Array.get a i) "-" /\ 1 < String.length (Array.get a i) ->
+    splitOption (Array.get a i) = Just (k, v) ->
+    parseLoop a vs i n False fs m ps = parseLoop a vs (i + 1) (n - 1) False fs (Std.HashMap.insert m k v) ps
+  by grind [parseLoop]
+
+-- A following value is consumed verbatim, including "--" and "-x=y".
+theorem parseLoop_pair :
+  forall (a : Array String) (vs : Array String) (i : Int) (n : Int)
+         (fs : Array String) (m : HashMap String String) (ps : Array String).
+    0 <= i /\ i + n = Array.length a /\ 0 < n ->
+    ~(Array.get a i = "--") -> Std.String.startsWith (Array.get a i) "-" /\ 1 < String.length (Array.get a i) ->
+    splitOption (Array.get a i) = (Nothing : Maybe (String, String)) -> Std.Array.contains vs (Array.get a i) /\ i + 1 < Array.length a ->
+    parseLoop a vs i n False fs m ps =
+      parseLoop a vs (i + 2) (n - 2) False fs (Std.HashMap.insert m (Array.get a i) (Array.get a (i + 1))) ps
+  by grind [parseLoop]
+
+-- A value option with no remaining argument falls back to a flag.
+theorem parseLoop_flag :
+  forall (a : Array String) (vs : Array String) (i : Int) (n : Int)
+         (fs : Array String) (m : HashMap String String) (ps : Array String).
+    0 <= i /\ i + n = Array.length a /\ 0 < n ->
+    ~(Array.get a i = "--") -> Std.String.startsWith (Array.get a i) "-" /\ 1 < String.length (Array.get a i) ->
+    splitOption (Array.get a i) = (Nothing : Maybe (String, String)) -> ~(Std.Array.contains vs (Array.get a i) /\ i + 1 < Array.length a) ->
+    parseLoop a vs i n False fs m ps = parseLoop a vs (i + 1) (n - 1) False
+      (case | Std.Array.contains fs (Array.get a i) -> fs | otherwise -> Array.push fs (Array.get a i)) m ps
+  by grind [parseLoop]
+
+-- Entry points never treat argv[0] as an option.
+theorem parseWithValueOptions_empty :
+  forall (a : Array String) (vs : Array String). Array.length a = 0 ->
+    parseWithValueOptions a vs = ParsedArgs "" ([] : Array String) (Std.HashMap.new ()) ([] : Array String)
+  by grind [parseWithValueOptions]
+
+theorem parseWithValueOptions_start :
+  forall (a : Array String) (vs : Array String) (fs : Array String) (m : HashMap String String) (ps : Array String).
+    0 < Array.length a ->
+    parseLoop a vs 1 (Array.length a - 1) False ([] : Array String) (Std.HashMap.new ()) ([] : Array String) = (fs, m, ps) ->
+    parseWithValueOptions a vs = ParsedArgs (Array.get a 0) fs m ps
+  by grind [parseWithValueOptions]
+
+theorem parse_default :
+  forall (a : Array String). parse a = parseWithValueOptions a ([] : Array String)
+  by grind [parse]
+
+theorem hasFlag_exact :
+  forall (p : String) (fs : Array String) (m : HashMap String String) (ps : Array String) (k : String).
+    hasFlag (ParsedArgs p fs m ps) k = Std.Array.contains fs k
+  by grind [hasFlag]
+
+theorem getOption_exact :
+  forall (p : String) (fs : Array String) (m : HashMap String String) (ps : Array String) (k : String).
+    getOption (ParsedArgs p fs m ps) k = Std.HashMap.get m k
+  by grind [getOption]
+
+theorem getOptionOr_hit :
+  forall (a : ParsedArgs) (k : String) (v : String) (d : String).
+    getOption a k = Just v -> getOptionOr a k d = v
+  by grind [getOptionOr, getOption]
+
+theorem getOptionOr_miss :
+  forall (a : ParsedArgs) (k : String) (d : String).
+    getOption a k = (Nothing : Maybe String) -> getOptionOr a k d = d
+  by grind [getOptionOr, getOption]
+
+theorem positionalCount_exact :
+  forall (p : String) (fs : Array String) (m : HashMap String String) (ps : Array String).
+    positionalCount (ParsedArgs p fs m ps) = Array.length ps
+  by grind [positionalCount]
+
+theorem positionalAt_get :
+  forall (p : String) (fs : Array String) (m : HashMap String String) (ps : Array String) (i : Int).
+    0 <= i /\ i < Array.length ps -> positionalAt (ParsedArgs p fs m ps) i = Just (Array.get ps i)
+  by grind [positionalAt]
+
+theorem positionalAt_bounds :
+  forall (a : ParsedArgs) (i : Int).
+    (positionalAt a i = (Nothing : Maybe String)) = (i < 0 \/ positionalCount a <= i)
+  by grind [positionalAt, positionalCount]
+
+theorem hasFlag_none :
+  forall (p : String) (fs : Array String) (m : HashMap String String) (ps : Array String) (k : String).
+    (~hasFlag (ParsedArgs p fs m ps) k) =
+      (forall (j : Int). 0 <= j /\ j < Array.length fs -> ~(Array.get fs j = k))
+  by grind [hasFlag, Std.Array.contains_none]

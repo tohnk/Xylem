@@ -389,9 +389,13 @@ test_array_ops () =
       okFind = find &xs (\v -> copy v > 25) == Just &30
         && findIndex &xs (\v -> copy v == 30) == Just 2
         && indexOf &xs &20 == Just 1 && indexOf &xs &99 == Nothing
-      okIdx = mapIndexed &xs (\i v -> i * 100 + copy v) == [10, 120, 230, 340]
-        && foldIndexed &xs 0 (\i acc v -> acc + i * copy v) == (0 + 20 + 60 + 120)
-        && flatMap &[1, 2, 3] (\v -> [copy v, copy v * 10]) == [1, 10, 2, 20, 3, 30]
+      -- Check every index, value and accumulator step directly. These
+      -- callbacks are total, not just overflow-free on this test input.
+      okIdx = mapIndexed &xs (\i v -> (i, copy v)) == [(0, 10), (1, 20), (2, 30), (3, 40)]
+        && foldIndexed &xs [] (\i acc v -> Array.push acc (copy v, i)) == [(10, 0), (20, 1), (30, 2), (40, 3)]
+        && flatMap &[1, 2, 3] (\v -> case
+          | copy v == 2 -> []
+          | otherwise -> [copy v, 0]) == [1, 0, 3, 0]
       okZip = zip (copy &xs) (copy &ys) == [(10, "a"), (20, "b"), (30, "c")]
         && Array.length &(zipRef &xs &ys) == 3
         && enumerate &ys == [(0, &"a"), (1, &"b"), (2, &"c")]

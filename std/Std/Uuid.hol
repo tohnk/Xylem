@@ -1,0 +1,113 @@
+proof Std.Uuid
+
+traps_unless hexNib (n : Int) : 0 <= n /\ n < 16
+traps_unless formatLoop (bs : Array Byte) (i : Int) (rem : Int) (acc : Array Byte) : 0 <= i /\ i + rem <= Array.length bs
+traps_unless parseLoop (sv : String) (pos : Int) (rem : Int) (acc : Array Byte) : 0 <= pos /\ pos + rem <= String.length sv
+
+theorem parseHexNib_exact :
+  forall (c : Int).
+    parseHexNib c = (case | 48 <= c /\ c <= 57 -> c - 48
+                          | 65 <= c /\ c <= 70 -> c - 55
+                          | 97 <= c /\ c <= 102 -> c - 87
+                          | otherwise -> -1)
+  by grind [parseHexNib]
+
+theorem parseHexNib_range :
+  forall (c : Int). -1 <= parseHexNib c /\ parseHexNib c <= 15
+  by grind [parseHexNib]
+
+theorem byteOfInt_ok :
+  forall (x : Int) (b : Byte). Byte.fromInt x = Just b -> byteOfInt x = b
+  by grind [byteOfInt]
+
+theorem hexNib_exact :
+  forall (x : Int). 0 <= x /\ x < 16 ->
+    hexNib x = (case | x < 10 -> byteOfInt (48 + x)
+                     | otherwise -> byteOfInt (87 + x))
+  by grind [hexNib]
+
+theorem formatLoop_done :
+  forall (xs : Array Byte) (i : Int) (acc : Array Byte).
+    0 <= i /\ i <= Array.length xs -> formatLoop xs i 0 acc = acc
+  by grind [formatLoop]
+
+theorem formatLoop_step :
+  forall (xs : Array Byte) (i : Int) (n : Int) (acc : Array Byte).
+    0 <= i /\ 0 < n /\ i + n <= Array.length xs ->
+    formatLoop xs i n acc = formatLoop xs (i + 1) (n - 1)
+      (Array.push (Array.push (case | i = 4 \/ i = 6 \/ i = 8 \/ i = 10 -> Array.push acc 45u8
+                                   | otherwise -> acc)
+        (hexNib (Byte.toInt (Array.get xs i) / 16)))
+        (hexNib (Byte.toInt (Array.get xs i) % 16)))
+  by grind [formatLoop]
+
+theorem formatBytes_length :
+  forall (xs : Array Byte). ~(Array.length xs = 16) ->
+    formatBytes xs = (Err (InvalidByteLength (Array.length xs)) : Result UuidErr String)
+  by grind [formatBytes]
+
+theorem formatBytes_render :
+  forall (xs : Array Byte) (s : String). Array.length xs = 16 /\
+    String.fromUtf8 (formatLoop xs 0 16 ([] : Array Byte)) = (Ok s : Result Int String) ->
+    formatBytes xs = (Ok s : Result UuidErr String)
+  by grind [formatBytes]
+
+theorem fromRandomBytes_length :
+  forall (xs : Array Byte). ~(Array.length xs = 16) ->
+    fromRandomBytes xs = (Err (InvalidByteLength (Array.length xs)) : Result UuidErr String)
+  by grind [fromRandomBytes]
+
+-- Only the version nibble and the two variant bits change.
+theorem fromRandomBytes_v4 :
+  forall (xs : Array Byte). Array.length xs = 16 ->
+    fromRandomBytes xs = formatBytes
+      (Array.set (Array.set xs 6 (Byte.bitOr (Byte.bitAnd (Array.get xs 6) 15u8) 64u8))
+        8 (Byte.bitOr (Byte.bitAnd (Array.get xs 8) 63u8) 128u8))
+  by grind [fromRandomBytes]
+
+-- Parsing is structural, not a version or variant filter.
+theorem parseLoop_done :
+  forall (s : String) (i : Int) (acc : Array Byte).
+    0 <= i /\ i <= String.length s -> parseLoop s i 0 acc = (Ok acc : Result UuidErr (Array Byte))
+  by grind [parseLoop]
+
+theorem parseLoop_separator :
+  forall (s : String) (i : Int) (n : Int) (acc : Array Byte).
+    (i = 8 \/ i = 13 \/ i = 18 \/ i = 23) /\ 0 < n /\ i + n <= String.length s ->
+    parseLoop s i n acc = (case | String.byteAt s i = 45u8 -> parseLoop s (i + 1) (n - 1) acc
+                                | otherwise -> (Err InvalidUuidFormat : Result UuidErr (Array Byte)))
+  by grind [parseLoop]
+
+theorem parseLoop_short :
+  forall (s : String) (i : Int) (acc : Array Byte).
+    ~(i = 8 \/ i = 13 \/ i = 18 \/ i = 23) /\ 0 <= i /\ i < String.length s ->
+    parseLoop s i 1 acc = (Err InvalidUuidFormat : Result UuidErr (Array Byte))
+  by grind [parseLoop]
+
+theorem parseLoop_pair :
+  forall (s : String) (i : Int) (n : Int) (acc : Array Byte).
+    ~(i = 8 \/ i = 13 \/ i = 18 \/ i = 23) /\ 0 <= i /\ 2 <= n /\ i + n <= String.length s ->
+    parseLoop s i n acc =
+      (case | parseHexNib (Byte.toInt (String.byteAt s i)) < 0 \/
+              parseHexNib (Byte.toInt (String.byteAt s (i + 1))) < 0 -> (Err InvalidUuidFormat : Result UuidErr (Array Byte))
+            | otherwise -> parseLoop s (i + 2) (n - 2) (Array.push acc
+                (byteOfInt (parseHexNib (Byte.toInt (String.byteAt s i)) * 16 +
+                  parseHexNib (Byte.toInt (String.byteAt s (i + 1)))))))
+  by grind [parseLoop]
+
+theorem toBytes_length :
+  forall (s : String). ~(String.length s = 36) ->
+    toBytes s = (Err InvalidUuidFormat : Result UuidErr (Array Byte))
+  by grind [toBytes]
+
+theorem toBytes_parse :
+  forall (s : String). String.length s = 36 -> toBytes s = parseLoop s 0 36 ([] : Array Byte)
+  by grind [toBytes]
+
+theorem isValid_accept :
+  forall (s : String) (xs : Array Byte). toBytes s = (Ok xs : Result UuidErr (Array Byte)) -> isValid s
+  by grind [isValid]
+
+theorem isValid_reject :
+  forall (s : String) (e : UuidErr). toBytes s = (Err e : Result UuidErr (Array Byte)) -> ~isValid s
+  by grind [isValid]

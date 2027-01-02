@@ -1,223 +1,178 @@
-import Xylem.Core.HolKernel
-import Xylem.Core.Isar
-import Xylem.Pure.SmtExport
-import Xylem.Pure.TptpExport
+import Xylem.Pure.HammerPlan
+import Xylem.Shell.HammerSolvers
 
 namespace Xylem.Shell
 
-open Xylem.Core
-open Xylem.Pure
+open Xylem.Core Xylem.Pure
 
-/-!
-Layer 3 Thin IO Multi-Solver Sledgehammer Bridge (`Xylem/Shell/Hammer.lean`).
-- Auto-discovers installed external solvers from `[z3, cvc5, vampire, eprover, zipperposition, spass]`.
-- Runs discovered solvers in parallel with short timeouts (`IO.asTask`).
-- **ZERO EXTERNAL SOLVERS IN THE TCB:** Every `unsat`/refutation premise set returned by any
-  external solver MUST pass through `reconstructFromPremiseNames` → `HolKernel.reconstructWithPremises`,
-  which builds a genuine opaque `HolKernel.Thm` via `Thm.*` rules and minimizes the offline tactic
-  (`Try this: by arith | simp [...] | grind [...] | blast [...]`).
-- When an SMT solver returns `sat`, runs a quick `(get-model)` query and surfaces Nitpick-style
-  concrete counterexample variable assignments!
--/
-
-inductive ExternalSolverKind where
-  | smt
-  | tptp
-  deriving Repr, BEq
-
-structure ExternalSolver where
-  name : String
-  path : String
-  kind : ExternalSolverKind
-  deriving Repr, BEq
+/-! Proof discovery only. A winner is a replayable proof, never a solver status. -/
 
 inductive HammerResult where
-  | proved (solver : String) (tactic : String) (thm : Thm)
-  | counterexample (solver : String) (bindings : List (String × String)) (rawModel : String)
+  | proved (solver : String) (proof : HammerProof) (thm : Thm)
+  | counterexample (solver : String) (bindings : List (String × String))
+  | candidate (solver : String) (bindings : List (String × String))
   | unreconstructed (solver : String) (usedDefs : List String) (usedThms : List String) (reason : String)
+  | timedOut (reason : String)
+  | nativeTimeout
   | failed (reason : String)
   deriving Repr
 
-/-- **Trusted LCF Reconstruction Seam (pure, testable without external processes!).**
-    Takes untrusted premise names `(candDefs, candThms)` proposed by an external solver and
-    reconstructs a genuine `HolKernel.Thm` + minimized offline tactic call.
-    If the goal is false or the premises are insufficient, `HolKernel` ALWAYS rejects! -/
-def reconstructFromPremiseNames (target : HammerTarget)
-    (candDefs : List String) (candThms : List String) : Except String (String × Thm) := do
-  let hyps := target.hyps.map Prod.snd
-  let validDefs := candDefs.filter (fun dn => (target.theory.findDef dn).isSome)
-  let validThms : List (String × Thm) :=
-    candThms.filterMap fun tn =>
-      match target.provedThms.find? (fun (k, _) => k == tn) with
-      | some item => some item
-      | none => none
-  let (initTac, initThm) <- reconstructWithPremises target.theory validDefs validThms hyps target.goal
-  -- Greedy premise minimization: drop unnecessary defs/theorems while still LCF-reconstructible!
-  let (minDefs, curTac1, curThm1) :=
-    validDefs.foldl (fun (st : List String × String × Thm) dn =>
-      let (ds, _, _) := st
-      let trial := ds.filter (· != dn)
-      match reconstructWithPremises target.theory trial validThms hyps target.goal with
-      | .ok (newTac, newTh) => (trial, newTac, newTh)
-      | .error _ => st) (validDefs, initTac, initThm)
-  let (_, finalTac, finalThm) :=
-    validThms.foldl (fun (st : List (String × Thm) × String × Thm) item =>
-      let (ts, _, _) := st
-      let trial := ts.filter (fun (k, _) => k != item.1)
-      match reconstructWithPremises target.theory minDefs trial hyps target.goal with
-      | .ok (newTac, newTh) => (trial, newTac, newTh)
-      | .error _ => st) (validThms, curTac1, curThm1)
-  return (finalTac, finalThm)
+/-- Pure kernel calls do not poll IO cancellation. Keep the clock and child cleanup
+    on the caller; do not start another search after an over-budget native call. -/
+private def hammerUntil {α : Type} (deadline : Nat) (work : Unit -> α) : IO (Option α) := do
+  if (<- IO.monoMsNow) >= deadline then return none
+  let task <- BaseIO.asTask (prio := .dedicated) do
+    let start <- IO.monoMsNow
+    return if start < deadline then some (work ()) else none
+  while !(<- IO.hasFinished task) do
+    if (<- IO.monoMsNow) >= deadline then
+      IO.cancel task
+      return none
+    IO.sleep 1
+  return if (<- IO.monoMsNow) <= deadline then task.get else none
 
-private def isExecutableFile (p : System.FilePath) : IO Bool := do
-  if !(<- p.pathExists) then return false
-  if (<- p.isDir) then return false
-  return true
+private structure Job where
+  solver : ExternalSolver
+  model : Bool := false
+  deriving BEq
 
-private def findBinaryOnPath (name : String) : IO (Option String) := do
-  let extraDirs := ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-  let pathDirs :=
-    match <- IO.getEnv "PATH" with
-    | some p => p.splitOn ":"
-    | none => []
-  for dir in pathDirs ++ extraDirs do
-    if !dir.isEmpty then
-      let cand : System.FilePath := System.FilePath.mk dir / name
-      if <- isExecutableFile cand then
-        return some cand.toString
-  return none
+private def Job.label (j : Job) : String :=
+  j.solver.name ++ (if j.model then " model query" else "")
 
-/-- Auto-discover installed external SMT & first-order ATP solvers on the host machine. -/
-def discoverHammerSolvers : IO (List ExternalSolver) := do
-  let candidates : List (String × ExternalSolverKind) :=
-    [ ("z3", .smt)
-    , ("cvc5", .smt)
-    , ("vampire", .tptp)
-    , ("eprover", .tptp)
-    , ("zipperposition", .tptp)
-    , ("spass", .tptp) ]
-  let mut found : List ExternalSolver := []
-  for (name, kind) in candidates do
-    if let some path <- findBinaryOnPath name then
-      found := found ++ [{ name := name, path := path, kind := kind }]
-  return found
+private structure ActiveJob extends Job where
+  proc : SolverProcess
+  deadline : Nat
 
-private def runSingleSolver (solver : ExternalSolver) (timeoutSec : Nat)
-    (smtFile tptpFile : System.FilePath)
-    (smtPremMap tptpPremMap : List (String × PremiseRef)) : IO (String × SolverOutcome) := do
-  let timeoutMs := timeoutSec * 1000
-  let (args, isSmt) : Array String × Bool :=
-    match solver.name with
-    | "z3" => (#[s!"-T:{timeoutSec}", smtFile.toString], true)
-    | "cvc5" => (#[s!"--tlimit={timeoutMs}", smtFile.toString], true)
-    | "vampire" => (#["--time_limit", s!"{timeoutSec}", "--mode", "casc", "--proof", "tptp", tptpFile.toString], false)
-    | "eprover" => (#[s!"--cpu-limit={timeoutSec}", "--auto-schedule", "--tstp-format", tptpFile.toString], false)
-    | "zipperposition" => (#["--timeout", s!"{timeoutSec}", "--output", "tptp", tptpFile.toString], false)
-    | "spass" => (#[s!"-TimeLimit={timeoutSec}", "-TPTP", tptpFile.toString], false)
-    | _ => (#[smtFile.toString], solver.kind == .smt)
+/-- Poll all workers without blocking on the first one. The exit timestamp also
+    orders replies that accumulated during a reconstruction attempt. -/
+private def nextResult (jobs : List ActiveJob) (now : Nat) : IO (Option (ActiveJob × Bool)) := do
+  let mut first : Option (ActiveJob × Bool) := none
+  let mut earliest := now + 1
+  for job in jobs do
+    let exit? <- job.proc.completedAt?
+    if exit?.isNone && now < job.deadline then continue
+    let finish := exit?.getD now
+    if first.isNone || finish < earliest then
+      first := some (job, exit?.isNone || finish > job.deadline)
+      earliest := finish
+  return first
+
+private structure SearchLog where
+  unproved : Option HammerResult := none
+  candidate : Option HammerResult := none
+  timeouts : List String := []
+  issues : List String := []
+
+private def SearchLog.finish (log : SearchLog) : HammerResult := Id.run do
+  if let some r := log.unproved then return r
+  if let some r := log.candidate then return r
+  if !log.timeouts.isEmpty then return .timedOut (String.intercalate ", " log.timeouts.reverse)
+  return .failed ("inconclusive (" ++ String.intercalate "; " log.issues.reverse ++ ")")
+
+private def tryRefutation (target : HammerTarget) (q : SmtQuery) (solver : String)
+    (defs thms : List String) (retryWider : Bool) : HammerResult := Id.run do
+  match reconstructFromPremiseNames target defs thms with
+  | .ok (tac, th) => return .proved solver (.tactic tac) th
+  | .error reason =>
+    if let some (proof, th) := HammerPlan.reconstructByConstructors target defs thms then
+      return .proved solver proof th
+    if retryWider && (defs != q.selectedDefs || thms != q.selectedThms) then
+      if let .ok (tac, th) := reconstructFromPremiseNames target q.selectedDefs q.selectedThms then
+        return .proved solver (.tactic tac) th
+    return .unreconstructed solver defs thms reason
+
+/-- Race a bounded number of external solvers. Job slices, model lookups, and all
+    retries come from the same monotonic deadline. No worker outlives this scope. -/
+private def race (target : HammerTarget) (solvers : List ExternalSolver) (q : SolverQueries)
+    (deadline maxJobs : Nat) : IO HammerResult := do
+  let active <- IO.mkRef ([] : List ActiveJob)
+  let mut pending := solvers.map fun solver => { solver : Job }
+  let mut log : SearchLog := {}
+  let mut modelReady := false
   try
-    let res <- IO.Process.output { cmd := solver.path, args := args }
-    let combined := res.stdout ++ (if res.stderr.isEmpty then "" else "\n" ++ res.stderr)
-    let outcome :=
-      if isSmt then parseSmtOutput smtPremMap res.stdout
-      else parseTptpOutput tptpPremMap combined
-    return (solver.name, outcome)
-  catch e =>
-    return (solver.name, .unknown s!"process error: {e}")
+    repeat
+      let now <- IO.monoMsNow
+      let running <- active.get
+      if running.isEmpty && pending.isEmpty then break
+      if now >= deadline then
+        log := { log with timeouts := running.map (·.label) ++ pending.map (·.label) ++ log.timeouts }
+        break
+      let some (job, expired) <- nextResult running now | do
+        if running.length >= maxJobs || pending.isEmpty then
+          IO.sleep 2
+        else if let j :: rest := pending then
+          pending := rest
+          -- Share the remaining window among waves so a slow first wave cannot
+          -- consume every queued solver's opportunity to run.
+          let waves := (running.length + rest.length + maxJobs) / maxJobs
+          let ms := max 1 ((deadline - now) / waves)
+          try
+            let proc <- spawnSolverProcess j.solver (solverArgs j.solver q j.model ms)
+            active.set ({ toJob := j, proc, deadline := now + ms } :: running)
+          catch e => log := { log with issues := s!"{j.label}: {e}" :: log.issues }
+        continue
+      active.set (running.filter (·.toJob != job.toJob))
+      if expired then
+        job.proc.stop
+        log := { log with timeouts := job.label :: log.timeouts }
+        continue
+      let output <- try job.proc.output catch e =>
+        log := { log with issues := s!"{job.label}: {e}" :: log.issues }
+        continue
+      let solver := job.solver.name
+      if job.model then
+        let binds := parseSmtModelBindings q.smt.skolemVars output.stdout
+        if solverTimedOut output then
+          log := { log with timeouts := job.label :: log.timeouts }
+        else if output.exitCode != 0 || binds.length != q.smt.skolemVars.length ||
+            !q.smt.skolemVars.all (fun (_, orig) => binds.any (·.1 == orig)) then
+          log := { log with issues := s!"{job.label}: no complete scalar assignment" :: log.issues }
+        else
+          let some check <- hammerUntil deadline (fun _ => validateHammerWitness target binds) | return .nativeTimeout
+          if let .ok () := check then return .counterexample solver binds
+          if log.candidate.isNone then log := { log with candidate := some (.candidate solver binds) }
+        continue
+      let some reply <- hammerUntil deadline (fun _ => parseSolverReply job.solver q output) | return .nativeTimeout
+      match reply with
+      | .unsat defs thms =>
+        let some result <- hammerUntil deadline (fun _ => tryRefutation target q.smt solver defs thms log.unproved.isNone)
+          | return .nativeTimeout
+        if let .proved .. := result then return result
+        if log.unproved.isNone then log := { log with unproved := some result }
+      | .sat _ =>
+        if q.smt.skolemVars.isEmpty then
+          let some check <- hammerUntil deadline (fun _ => validateHammerWitness target []) | return .nativeTimeout
+          if let .ok () := check then return .counterexample solver []
+        else if job.solver.kind == .smt && !["alt-ergo", "veriT"].contains solver then
+          if !modelReady then
+            let some model <- hammerUntil deadline (fun _ =>
+              encodeGoalToSmtLib2 target.theory target.provedThms target.hyps target.goal true) | return .nativeTimeout
+            IO.FS.writeFile (q.dir / "values.smt2") model.script
+            modelReady := true
+          pending := { job.toJob with model := true } :: pending
+          continue
+        log := { log with issues := s!"{solver}: sat without a checked witness" :: log.issues }
+      | .unknown "timed out" => log := { log with timeouts := job.label :: log.timeouts }
+      | .unknown reason => log := { log with issues := s!"{solver}: {reason}" :: log.issues }
+    return log.finish
+  finally
+    for job in <- active.get do job.proc.stop
 
-private def querySmtCounterexampleModel (solver : ExternalSolver) (timeoutSec : Nat)
-    (target : HammerTarget) (tmpDir : System.FilePath) : IO (List (String × String) × String) := do
-  let q := encodeGoalToSmtLib2 target.theory target.provedThms target.hyps target.goal true
-  let modelFile := tmpDir / s!"model_{solver.name}.smt2"
-  IO.FS.writeFile modelFile q.script
-  let args : Array String :=
-    match solver.name with
-    | "z3" => #[s!"-T:{timeoutSec}", modelFile.toString]
-    | "cvc5" => #[s!"--tlimit={timeoutSec * 1000}", modelFile.toString]
-    | _ => #[modelFile.toString]
-  try
-    let res <- IO.Process.output { cmd := solver.path, args := args }
-    let binds := parseSmtModelBindings q.skolemVars res.stdout
-    return (binds, res.stdout)
-  catch _ =>
-    return ([], "")
+/-- The external leg is also usable in isolation to test adapters and reconstruction
+    on goals that would normally be closed before starting a single solver. -/
+def hammerExternal (target : HammerTarget) (solvers : List ExternalSolver)
+    (deadline : Nat) (jobs : Nat := 3) : IO HammerResult := do
+  if solvers.isEmpty then return .failed "inconclusive (native search failed; no external solvers selected or available)"
+  IO.FS.withTempDir fun dir => do
+    let some (q, files) <- hammerUntil deadline (fun _ => encodeSolverQueries dir target solvers) | return .nativeTimeout
+    for (name, text) in files do IO.FS.writeFile (dir / name) text
+    race target solvers q deadline (min 8 (max 1 jobs))
 
-/-- Run the multi-solver Sledgehammer pipeline on a single `HammerTarget`:
-    1. Fast offline LCF check first (`arith` / `grind []`) — instant if no external solver is even needed!
-    2. Otherwise race all installed external solvers in parallel (`IO.asTask`).
-    3. Replay any solver's minimal unsat-core / refutation premises strictly through `HolKernel.reconstructWithPremises`!
-    4. If an SMT solver reports `sat`, fetch a Nitpick-style concrete counterexample model! -/
 def hammerTarget (target : HammerTarget) (solvers : List ExternalSolver)
-    (timeoutSec : Nat := 3) (tmpDir : System.FilePath := "out/hammer") : IO HammerResult := do
-  -- 0. Fast zero-premise LCF check (e.g., pure `arith` or pure `Array` `grind`!)
-  match reconstructFromPremiseNames target [] [] with
-  | .ok (tac, th) => return .proved "kernel" tac th
-  | .error _ => pure ()
-
-  if solvers.isEmpty then
-    -- Fallback: try MePo premises directly inside the LCF kernel even with no external solver!
-    let (selDefs, selThms) :=
-      selectPremises target.theory target.provedThms (target.hyps.map Prod.snd) target.goal 8 8
-    match reconstructFromPremiseNames target (selDefs.map (·.name)) (selThms.map Prod.fst) with
-    | .ok (tac, th) => return .proved "kernel" tac th
-    | .error _ =>
-      return .failed "no external solvers found on PATH (`z3`, `cvc5`, `vampire`, `eprover`, `zipperposition`, `spass`) and offline kernel heuristics could not close goal"
-
-  IO.FS.createDirAll tmpDir
-  let smtQuery := encodeGoalToSmtLib2 target.theory target.provedThms target.hyps target.goal false
-  let tptpQuery := encodeGoalToTptp target.theory target.provedThms target.hyps target.goal
-  let safeTag := String.join (target.name.toList.map fun c =>
-    if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') then String.singleton c else "_")
-  let smtFile := tmpDir / s!"{safeTag}.smt2"
-  let tptpFile := tmpDir / s!"{safeTag}.p"
-  IO.FS.writeFile smtFile smtQuery.script
-  IO.FS.writeFile tptpFile tptpQuery.script
-
-  -- Spawn all discovered solvers in parallel!
-  let tasks <- solvers.mapM fun solver =>
-    IO.asTask (runSingleSolver solver timeoutSec smtFile tptpFile smtQuery.premiseMap tptpQuery.premiseMap)
-
-  let mut solverResults : List (ExternalSolver × SolverOutcome) := []
-  for (solver, task) in solvers.zip tasks do
-    match <- IO.wait task with
-    | .ok (_, outcome) => solverResults := solverResults ++ [(solver, outcome)]
-    | .error e => solverResults := solverResults ++ [(solver, .unknown s!"task error: {e}")]
-
-  -- 1. Try LCF kernel reconstruction on every `unsat` / refutation result!
-  let mut firstUnreconstructed? : Option HammerResult := none
-  for (solver, outcome) in solverResults do
-    match outcome with
-    | .unsat usedDefs usedThms =>
-      match reconstructFromPremiseNames target usedDefs usedThms with
-      | .ok (tac, th) => return .proved solver.name tac th
-      | .error err1 =>
-        -- Also retry with full MePo selection in case solver's unsat-core omitted a helper definition
-        match reconstructFromPremiseNames target smtQuery.selectedDefs smtQuery.selectedThms with
-        | .ok (tac2, th2) => return .proved solver.name tac2 th2
-        | .error _ =>
-          if firstUnreconstructed?.isNone then
-            firstUnreconstructed? := some (.unreconstructed solver.name usedDefs usedThms err1)
-    | _ => pure ()
-
-  -- 2. Check for Nitpick-style `sat` counterexamples!
-  for (solver, outcome) in solverResults do
-    match outcome with
-    | .sat rawOut =>
-      if solver.kind == .smt then
-        let (binds, fullModel) <- querySmtCounterexampleModel solver timeoutSec target tmpDir
-        return .counterexample solver.name binds fullModel
-      else
-        return .counterexample solver.name [] rawOut
-    | _ => pure ()
-
-  -- 3. Report unreconstructed `unsat` honestly (NEVER pretend a solver claim is a proof!)
-  match firstUnreconstructed? with
-  | some res => return res
-  | none =>
-    let summary := String.intercalate "; " (solverResults.map fun (s, o) =>
-      match o with
-      | .unknown r => s!"{s.name}: {r}"
-      | _ => s!"{s.name}: inconclusive")
-    return .failed s!"all solvers inconclusive ({summary})"
+    (timeoutSec : Nat := 3) (jobs : Nat := 3) : IO HammerResult := do
+  let deadline := (<- IO.monoMsNow) + timeoutSec * 1000
+  let some proof? <- hammerUntil deadline (fun _ => planHammerProof target) | return .nativeTimeout
+  if let some (proof, th) := proof? then return .proved "kernel" proof th
+  hammerExternal target solvers deadline jobs
 
 end Xylem.Shell

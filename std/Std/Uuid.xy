@@ -82,6 +82,7 @@ parseLoop sv pos rem acc decreases rem =
           case
             | not (StrSlice.byteAt sv pos == 45u8) -> Err InvalidUuidFormat
             | otherwise -> parseLoop sv (pos + 1) (rem - 1) acc
+        | rem == 1 -> Err InvalidUuidFormat
         | otherwise ->
           let hi = parseHexNib (Byte.toInt (StrSlice.byteAt sv pos))
               lo = parseHexNib (Byte.toInt (StrSlice.byteAt sv (pos + 1)))

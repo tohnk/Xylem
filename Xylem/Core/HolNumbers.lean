@@ -9,8 +9,8 @@ about it.
 
 - **`Int32`, `UInt32`, `UInt64`:** `a + b` is `ofInt (toInt a + toInt b)`, comparisons compare the
   values, and the trap condition is that the exact result fits (`HolFixedInt`).
-- **`Float32`:** like `Float`, the operations are IEEE functions that nothing is assumed about, and the
-  trap condition is that the result is finite.
+- **`Float32`:** like `Float`, operations are rounded, not real arithmetic. The trap condition is
+  that the result is finite. Selectors can be unfolded without reasoning about rounding.
 - **`Vec2`, `Vec3`, `Vec4`:** records of `Float32` components. `Vec3.add` and the others are ordinary
   definitions, which `simp [Vec3.add]` unfolds.
 -/
@@ -111,6 +111,21 @@ def vectorDefs : List HolFnDef :=
   let v3 := holVec 3
   perDim ++ [{ name := "Vec3.cross", params := [("a", v3), ("b", v3)], retTy := v3
              , body := .vecNew 3 (vec3CrossOf ((HolTerm.var "a" v3).vecComps 3) ((HolTerm.var "b" v3).vecComps 3)) }]
+
+/-- These four primitives are comparisons followed by selection (first on a tie),
+    not arithmetic. Keep the ordinary constant heads, including in higher-order
+    uses. Proofs can unfold them just like `Vec2.add`. -/
+def floatSelectDef (isF32 isMax : Bool) : HolFnDef :=
+  let ty := if isF32 then holFloat32 else HolTy.float
+  let a := HolTerm.var "a" ty
+  let b := HolTerm.var "b" ty
+  let le := if isF32 then HolTerm.float32Le else HolTerm.floatLe
+  { name := (if isF32 then "Float32." else "Float.") ++ (if isMax then "max" else "min")
+  , params := [("a", ty), ("b", ty)], retTy := ty
+  , body := .ite (if isMax then le b a else le a b) a b }
+
+def numericDefs : List HolFnDef :=
+  vectorDefs ++ [false, true].flatMap fun f32 => [floatSelectDef f32 false, floatSelectDef f32 true]
 
 /-! ### Operators -/
 

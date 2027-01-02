@@ -328,6 +328,8 @@ private structure ParsedArgs where
   proofPath? : Option String := none
   filter? : Option String := none
   timeoutSec? : Option Nat := none
+  jobs? : Option Nat := none
+  solvers? : Option String := none
   coverage : Bool := false
   json : Bool := false
 
@@ -348,6 +350,15 @@ private def parseCliFlags (rest : List String) : Except String ParsedArgs :=
     | "--coverage" :: tail =>
       if args.coverage then .error "duplicate flag `--coverage`"
       else goAll { args with coverage := true } tail
+    | "--solvers" :: names :: tail =>
+      if args.solvers?.isSome then .error "duplicate flag `--solvers`"
+      else goAll { args with solvers? := some names } tail
+    | "--solvers" :: [] => .error "missing argument after `--solvers`"
+    | "--jobs" :: nStr :: tail =>
+      match nStr.toNat? with
+      | some n => if n > 0 && n <= 8 then goAll { args with jobs? := some n } tail else .error "`--jobs` must be between 1 and 8"
+      | none => .error s!"invalid `--jobs` value `{nStr}`"
+    | "--jobs" :: [] => .error "missing argument after `--jobs`"
     | "--timeout" :: nStr :: tail =>
       match nStr.toNat? with
       | some n => if n > 0 then goAll { args with timeoutSec? := some n } tail else .error "`--timeout` must be a positive integer"
@@ -374,6 +385,8 @@ private def validateFlags (cmd : String) (allowOut allowCShim allowProof allowFi
     throw s!"flag `--proof` is not supported by `{cmd}`"
   if !allowFilter && p.filter?.isSome then
     throw s!"flag `--filter` is not supported by `{cmd}`"
+  if cmd != "hammer" && (p.jobs?.isSome || p.solvers?.isSome) then
+    throw "`--jobs` and `--solvers` are only supported by `hammer`"
   if !allowTimeout && p.timeoutSec?.isSome then
     throw s!"flag `--timeout` is not supported by `{cmd}`"
   .ok p
@@ -424,56 +437,113 @@ private def runVerify (parsed : ParsedArgs) : IO UInt32 := do
           IO.println s!"verified: {rep.moduleName} ({rep.layer.name}, {rep.obligationsProved}/{rep.obligationsTotal} obligations, {rep.theoremsProved.length} theorem(s))"
         return 0
 
+private def runHammerGoal (target : HammerTarget) (solvers : List ExternalSolver)
+    (timeoutSec jobs : Nat) : IO (Option HammerSuggestion) := do
+  let loc := s!"{target.file}:{target.line} ({target.name})"
+  let values := fun (bs : List (String × String)) =>
+    if bs.isEmpty then "closed goal" else String.intercalate ", " (bs.map fun (k, v) => s!"{k} = {v}")
+  match <- hammerTarget target solvers timeoutSec jobs with
+  | .proved solver proof _ => return some { target, solver, proof }
+  | .counterexample solver binds =>
+    IO.eprintln s!"[{solver}] {loc}: validated counterexample to HOL goal: {values binds}"
+  | .candidate solver binds =>
+    IO.eprintln s!"[{solver}] {loc}: candidate counterexample (not validated): {values binds}"
+  | .unreconstructed solver defs thms reason =>
+    IO.eprintln s!"[{solver}] {loc}: solver reported unsat (premises: {defs ++ thms}), NOT certified by HolKernel: {reason}"
+  | .timedOut reason => IO.eprintln s!"[hammer] {loc}: timed out ({reason})"
+  | .nativeTimeout =>
+    IO.eprintln s!"[hammer] {loc}: timed out during native checking; stopping search"
+    -- The search scope has reaped its children and removed temporary files. The
+    -- Lean runtime would otherwise join a non-interruptible pure tactic at exit.
+    IO.Process.exit 1
+  | .failed reason => IO.eprintln s!"[hammer] {loc}: {reason}"
+  return none
+
 private def runHammer (parsed : ParsedArgs) : IO UInt32 := do
-  match <- loadSourceFiles parsed.xyFiles with
-  | .error msg =>
-    IO.eprintln msg
-    return 1
-  | .ok (sources, projCfg) =>
-    let noTrapsInCore := projCfg.noTrapsInCore
-    let timeoutSec := parsed.timeoutSec?.getD 3
-    let proofs <-
-      match parsed.proofPath? with
-      | some proofPath =>
-        if !(<- System.FilePath.pathExists proofPath) then
-          IO.eprintln s!"error: proof file not found: {proofPath}"
-          return 1
-        let proofSrc <- IO.FS.readFile proofPath
-        let firstXy := (sources.head?.map Prod.fst).getD ""
-        pure [(firstXy, proofPath, proofSrc)]
-      | none => discoverSiblingProofs sources
-    match collectProjectHammerTargets sources proofs noTrapsInCore parsed.xyFiles with
-    | .error msg =>
-      IO.eprintln msg
+  let solvers <- match <- selectHammerSolvers parsed.solvers? with
+    | .ok ss => pure ss
+    | .error msg => IO.eprintln msg; return 1
+  let (sources, cfg) <- match <- loadSourceFiles parsed.xyFiles with
+    | .ok loaded => pure loaded
+    | .error msg => IO.eprintln msg; return 1
+  let modules <- match typeCheckModules sources with
+    | .ok ms => pure ms
+    | .error e =>
+      IO.eprintln s!"{e.file}:{e.span.startPos.line}:{e.span.startPos.col}: error: {e.message}"
       return 1
-    | .ok targets =>
-      if targets.isEmpty then
-        IO.println "hammer: no `by hammer` goals or undischarged obligations found"
-        return 0
-      let solvers <- discoverHammerSolvers
-      let solverNames :=
-        if solvers.isEmpty then "none (offline kernel only)"
-        else String.intercalate ", " (solvers.map (·.name))
-      IO.println s!"hammer: {targets.length} target(s), solvers: [{solverNames}], timeout: {timeoutSec}s"
-      let mut allProved := true
-      for target in targets do
-        match <- hammerTarget target solvers timeoutSec with
-        | .proved solver tac _ =>
-          IO.println s!"[{solver}] {target.file}:{target.line} ({target.name}): Try this: by {tac}"
-        | .counterexample solver binds rawModel =>
-          allProved := false
-          let bindStr :=
-            if binds.isEmpty then rawModel
-            else String.intercalate ", " (binds.map fun (k, v) => s!"{k} = {v}")
-          IO.eprintln s!"[{solver}] {target.file}:{target.line} ({target.name}): Counterexample found (goal is FALSE): {bindStr}"
-        | .unreconstructed solver usedDefs usedThms reason =>
-          allProved := false
-          let prems := usedDefs ++ usedThms
-          IO.eprintln s!"[{solver}] {target.file}:{target.line} ({target.name}): solver reported unsat (premises: {prems}), NOT certified by HolKernel: {reason}"
-        | .failed reason =>
-          allProved := false
-          IO.eprintln s!"[hammer] {target.file}:{target.line} ({target.name}): {reason}"
-      return if allProved then 0 else 1
+  let strict := cfg.noTrapsInCore
+  let single := parsed.proofPath?.isSome
+  let proofs <- match parsed.proofPath? with
+    | none => discoverSiblingProofs sources
+    | some path => do
+      if !(<- System.FilePath.pathExists path) then
+        IO.eprintln s!"error: proof file not found: {path}"
+        return 1
+      let src <- IO.FS.readFile path
+      let some tm := modules.find? (fun tm => extractProofHeaderName src == some tm.name) |
+        IO.eprintln s!"{path}:1:1: error: proof module header does not match an input module"
+        return 1
+      pure [(tm.file, path, src)]
+  let judged := if strict && !single then libraryModulesToJudge parsed.xyFiles modules else []
+  let timeoutSec := parsed.timeoutSec?.getD 3
+  let jobs := parsed.jobs?.getD 3
+  let mut ifaces := []
+  let mut total := 0
+  for tm in modules do
+    let (pf?, src?) := proofFor? proofs tm
+    if single && pf?.isNone then continue
+    let mustProve := strict && (single || !isLibraryModule parsed.xyFiles tm)
+    let targets <- if pf?.isNone && !mustProve then pure [] else
+      match collectHammerTargets tm pf? src? mustProve ifaces (single || mustProve) (!single) with
+      | .ok ts => pure ts
+      | .error e =>
+        IO.eprintln s!"{e.file}:{e.line}:1: error: {e.message}"
+        return 1
+    let mut found := []
+    if !targets.isEmpty && total == 0 then
+      let names := String.intercalate ", " (solvers.map (·.name))
+      let portfolio := if solvers.isEmpty then "native only" else s!"native + [{names}], up to {jobs} solver job(s)"
+      IO.println s!"hammer: {portfolio}, {timeoutSec}s per goal"
+      (<- IO.getStdout).flush
+    let mut earlier := []
+    let mut autoSolved := 0
+    for target in targets do
+      let goal := { target with provedThms := target.provedThms ++ earlier }
+      -- Implicit VCs were collected before the preceding `by hammer` proofs
+      -- existed. Retry the verifier's range pass with the new closed lemmas.
+      -- Don't emit a redundant declaration; final file replay still checks it.
+      if !single && target.kind == "obligation" && target.edit?.isNone && !earlier.isEmpty then
+        if let .ok th := HolSteps.proveRange goal.theory goal.provedThms goal.goal then
+          if th.hyps.isEmpty && alphaEq 1024 th.concl goal.goal then
+            autoSolved := autoSolved + 1
+            continue
+      if let some suggestion <- runHammerGoal goal solvers timeoutSec jobs then
+        if let some fact := suggestion.checkedLemma? then earlier := earlier ++ [fact]
+        found := suggestion :: found
+    if found.length + autoSolved != targets.length then
+      if !found.isEmpty then IO.eprintln s!"hammer: {tm.name}: withholding {found.length} suggestion(s) until the whole file can replay"
+      return 1
+    -- Keep all replacements in memory. Verify the complete edited module through
+    -- the same entry point as `verify` before printing any of its suggestions.
+    let (text, messages) <- match renderHammerProof (src?.getD s!"proof {tm.name}\n") found.reverse with
+      | .ok result => pure result
+      | .error msg => IO.eprintln s!"hammer: {msg}"; return 1
+    let path := pf?.getD (((tm.file.dropEnd 3).toString) ++ ".hol")
+    let updated := if found.isEmpty then proofs else
+      (tm.file, path, text) :: proofs.filter (fun (xy, _, _) => xy != tm.file)
+    let checked := if single then verifyModuleWithInterface tm (some path) (some text) strict [] true false
+                   else verifyProjectModule updated strict parsed.xyFiles judged ifaces tm
+    match checked with
+    | .error e =>
+      IO.eprintln s!"hammer: offline replay failed: {e.file}:{e.line}:1: error: {e.message}"
+      return 1
+    | .ok (_, iface) =>
+      ifaces := ifaces ++ [iface]
+      total := total + found.length
+      for msg in messages do IO.println msg
+  if total == 0 then IO.println "hammer: no `by hammer` goals or undischarged obligations found"
+  else IO.println s!"hammer: {total} goal(s) replayed offline; no files changed"
+  return 0
 
 private def runCheck (filePaths : List String) : IO UInt32 := do
   match <- loadAndCompileFiles filePaths with
@@ -928,6 +998,7 @@ def main (args : List String) : IO UInt32 := do
     match parseCliFlags rest >>= validateFlags "verify" false false true false with
     | .error err => IO.eprintln s!"error: {err}"; return 1
     | .ok p => if p.coverage then runCoverage p.xyFiles p.json else runVerify p
+  | ["hammer", "--list-solvers"] => listHammerSolvers
   | "hammer" :: rest =>
     match parseCliFlags rest >>= fun p => validateFlags "hammer" false false true false p true with
     | .error err => IO.eprintln s!"error: {err}"; return 1

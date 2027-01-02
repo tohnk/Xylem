@@ -606,23 +606,37 @@ private def checkDecreasesCall (file : String) (layer : Layer) (caller : TFn) (c
             , message := s!"`decreases` expression in `{caller.displayName}` must be a linear integer measure {hint}" }
     else return ()
 
+/-- Include references from measures as well as bodies. HOL termination VCs
+    and the syntactic totality check must agree on which calls are recursive. -/
+private def moduleCalls (tm : TModule) : Except TotalityError (List (TFn × List CallSite × List CallSite)) := do
+  let localNames := tm.functions.map TFn.name
+  tm.functions.mapM fun f => do
+    let collect := collectCallSites 2048 tm.file localNames (initSubterms f.params) [] [] []
+    let bodyCalls <- collect f.body
+    let decCalls <- match f.decreases with
+      | none => .ok []
+      | some decExpr => collect decExpr
+    .ok (f, bodyCalls, decCalls)
+
+private def callEdges (fnCallData : List (TFn × List CallSite × List CallSite)) : List (String × List String) :=
+  fnCallData.map fun (f, calls, decCalls) =>
+    let allCs := calls ++ decCalls
+    let targets := allCs.foldl (fun acc c => if acc.contains c.callee then acc else c.callee :: acc) []
+    (f.name, targets)
+
+/-- Build the graph once per HOL export. Given an actual local edge
+    `caller → callee`, only a path back makes this a recursive step. -/
+def recursiveCalls (tm : TModule) : String -> String -> Except TotalityError Bool :=
+  let graph := (moduleCalls tm).map callEdges
+  fun caller callee =>
+    if caller == callee then .ok true
+    else graph.map fun edges => (reachableFrom edges callee).contains caller
+
 /-- Verify totality for every non-`partial` function in a `TModule`. -/
 def checkModuleTotality (tm : TModule) : Except TotalityError Unit := do
   let localNames := tm.functions.map TFn.name
-  let fnCallData : List (TFn × List CallSite × List CallSite) <-
-    tm.functions.mapM fun f => do
-      let bodyCalls <- collectCallSites 2048 tm.file localNames (initSubterms f.params) [] [] [] f.body
-      let decCalls <-
-        match f.decreases with
-        | none => .ok []
-        | some decExpr =>
-          collectCallSites 2048 tm.file localNames (initSubterms f.params) [] [] [] decExpr
-      .ok (f, bodyCalls, decCalls)
-  let edges : List (String × List String) :=
-    fnCallData.map fun (f, calls, decCalls) =>
-      let allCs := calls ++ decCalls
-      let targets := allCs.foldl (fun acc c => if acc.contains c.callee then acc else c.callee :: acc) []
-      (f.name, targets)
+  let fnCallData <- moduleCalls tm
+  let edges := callEdges fnCallData
   let findFn (name : String) : Option TFn :=
     tm.functions.find? (fun f => f.name == name)
 

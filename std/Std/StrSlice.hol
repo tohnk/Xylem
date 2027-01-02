@@ -3,3 +3,81 @@ proof Std.StrSlice
 -- StrSlice is a String in HOL; the cursors count bytes, not characters.
 traps_unless trimStartLoop (sv : String) (idx : Int) (rem : Int) : 0 <= idx /\ idx + rem <= String.length sv
 traps_unless trimEndLoop (sv : String) (endIdx : Int) : endIdx <= String.length sv
+traps_unless charsLoop (sv : String) (pos : Int) (rem : Int) (acc : Array Char) : 0 <= pos
+
+theorem pushSegment_exact :
+  forall (s : String) (i : Int) (j : Int) (xs : Array String).
+    0 <= i /\ i <= j /\ j <= String.length s /\ String.isBoundary s i /\ String.isBoundary s j ->
+    pushSegment s i j xs = Array.push xs (String.slice s i j)
+  by grind [pushSegment]
+
+theorem splitLoop_hit :
+  forall (s : String) (c : Char) (i : Int) (pos : Int) (n : Int) (xs : Array String).
+    0 <= i /\ i <= pos /\ pos < String.length s /\ String.isBoundary s i /\ String.length s <= pos + n ->
+    StrSlice.charAt s pos = Just c ->
+    splitLoop s c i pos n xs = splitLoop s c (pos + String.length (String.pushChar "" c)) (pos + String.length (String.pushChar "" c)) (n - 1)
+      (Array.push xs (String.slice s i pos))
+  by grind [splitLoop, pushSegment_exact, Std.Char.utf8Length_exact]
+
+theorem splitLoop_skip :
+  forall (s : String) (c : Char) (i : Int) (pos : Int) (n : Int) (xs : Array String).
+    0 <= i /\ i <= pos /\ pos < String.length s /\ String.isBoundary s i /\ String.length s <= pos + n ->
+    ~(StrSlice.charAt s pos = Just c) ->
+    splitLoop s c i pos n xs = splitLoop s c i (pos + 1) (n - 1) xs
+  by grind [splitLoop]
+
+theorem splitLoop_done :
+  forall (s : String) (c : Char) (i : Int) (n : Int) (xs : Array String).
+    0 <= i /\ i <= String.length s /\ String.isBoundary s i /\ 0 <= n ->
+    splitLoop s c i (String.length s) n xs = Array.push xs (String.slice s i (String.length s))
+  by grind [splitLoop, pushSegment_exact]
+
+-- Round-trip alone cannot detect a splitter which returns [s]. Pin down
+-- the initial cursor, empty accumulator and full scanning budget as well.
+theorem split_init :
+  forall (s : String) (c : Char) (xs : Array String).
+    Array.length xs = 0 -> split s c = splitLoop s c 0 0 (String.length s) xs
+  by grind [split]
+
+-- No dependency on Std.String: quantify over any operation satisfying
+-- the join push law. Empty segments still count when placing separators.
+theorem splitLoop_join :
+  forall (n : Int). 0 <= n ->
+  forall (s : String) (c : Char) (i : Int) (pos : Int) (xs : Array String) (f : (Array String) -> String -> String).
+    (forall (ys : Array String) (sep : String) (x : String).
+      f (Array.push ys x) sep =
+        (case | Array.length ys = 0 -> x
+              | otherwise -> String.append (String.append (f ys sep) sep) x)) ->
+    0 <= i /\ i <= pos /\ pos <= String.length s /\ String.isBoundary s i /\ String.length s <= pos + n ->
+    f (splitLoop s c i pos n xs) (String.pushChar "" c) =
+      (case | Array.length xs = 0 -> String.slice s i (String.length s)
+            | otherwise -> String.append (String.append (f xs (String.pushChar "" c)) (String.pushChar "" c))
+                (String.slice s i (String.length s)))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [splitLoop, pushSegment_exact, Std.Char.utf8Length_exact]
+qed
+
+theorem split_join :
+  forall (s : String) (c : Char) (f : (Array String) -> String -> String).
+    (forall (ys : Array String) (sep : String) (x : String).
+      f (Array.push ys x) sep =
+        (case | Array.length ys = 0 -> x
+              | otherwise -> String.append (String.append (f ys sep) sep) x)) ->
+    f (split s c) (String.pushChar "" c) = s
+  by grind [split, splitLoop_join]
+
+-- Even splitting the empty input emits one (empty) segment.
+theorem splitLoop_nonempty :
+  forall (n : Int). 0 <= n ->
+  forall (s : String) (c : Char) (i : Int) (pos : Int) (xs : Array String).
+    0 <= i /\ i <= pos /\ pos <= String.length s /\ String.isBoundary s i /\ String.length s <= pos + n ->
+    0 < Array.length (splitLoop s c i pos n xs)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [splitLoop, pushSegment_exact, Std.Char.utf8Length_exact]
+qed
+
+theorem split_nonempty :
+  forall (s : String) (c : Char). 0 < Array.length (split s c)
+  by grind [split, splitLoop_nonempty]

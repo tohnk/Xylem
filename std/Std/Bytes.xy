@@ -36,11 +36,11 @@ core module Std.Bytes exposing
 
 byteAtU32 : UInt32 -> Int -> Byte
 byteAtU32 v shift =
-  Byte.wrappingFromInt (UInt32.toInt (UInt32.bitAnd (UInt32.lshr v shift) 255u32))
+  Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v shift))
 
 byteAtU64 : UInt64 -> Int -> Byte
 byteAtU64 v shift =
-  Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.bitAnd (UInt64.lshr v shift) 255u64))
+  Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v shift))
 
 pushU16LE : Array Byte -> Int -> Array Byte
 pushU16LE buf v =
@@ -240,23 +240,24 @@ readF64BE sl off =
     | Just u -> Float.fromBits u
     | Nothing -> Nothing
 
-hexDigitByte : Int -> Byte
-hexDigitByte n =
-  case
+hexDigitByte : Byte -> Byte
+hexDigitByte digit =
+  let n = Byte.toInt digit
+  in case
     | n < 10 -> Byte.wrappingFromInt (48 + n)
     | otherwise -> Byte.wrappingFromInt (87 + n)
 
 toHexLoop : Slice 'a Byte -> Int -> Int -> Array Byte -> Array Byte
-toHexLoop sl i n acc decreases n - i =
+toHexLoop sl i rem acc decreases rem =
   case
-    | i >= n -> acc
+    | rem <= 0 -> acc
     | otherwise ->
-      let b = Byte.toInt (copy (Slice.get sl i))
-          hi = hexDigitByte (Int.lshr b 4)
-          lo = hexDigitByte (Int.bitAnd b 15)
+      let b = copy (Slice.get sl i)
+          hi = hexDigitByte (Byte.lshr b 4)
+          lo = hexDigitByte (Byte.bitAnd b 15u8)
           acc = Array.push acc hi
           acc = Array.push acc lo
-      in toHexLoop sl (i + 1) n acc
+      in toHexLoop sl (i + 1) (rem - 1) acc
 
 toHex : Slice 'a Byte -> String
 toHex sl =
@@ -274,9 +275,10 @@ parseHexNibble c =
     | otherwise -> -1
 
 fromHexLoop : StrSlice 'a -> Int -> Int -> Array Byte -> Maybe (Array Byte)
-fromHexLoop s i n acc decreases n - i =
+fromHexLoop s i rem acc decreases rem =
   case
-    | i >= n -> Just acc
+    | rem <= 0 -> Just acc
+    | rem == 1 -> Nothing
     | otherwise ->
       let hi = parseHexNibble (Byte.toInt (StrSlice.byteAt s i))
           lo = parseHexNibble (Byte.toInt (StrSlice.byteAt s (i + 1)))
@@ -284,7 +286,7 @@ fromHexLoop s i n acc decreases n - i =
         | hi < 0 || lo < 0 -> Nothing
         | otherwise ->
           let b = Byte.wrappingFromInt (Int.bitOr (Int.shl hi 4) lo)
-          in fromHexLoop s (i + 2) n (Array.push acc b)
+          in fromHexLoop s (i + 2) (rem - 2) (Array.push acc b)
 
 fromHex : StrSlice 'a -> Maybe (Array Byte)
 fromHex s =
@@ -293,47 +295,37 @@ fromHex s =
     | n % 2 != 0 -> Nothing
     | otherwise -> fromHexLoop s 0 n []
 
-sliceEqLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Bool
-sliceEqLoop a b i n decreases n - i =
+matchesAtLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Int -> Bool
+matchesAtLoop hay needle pos j rem decreases rem =
   case
-    | i >= n -> True
+    | rem <= 0 -> True
     | otherwise ->
       case
-        | copy (Slice.get a i) == copy (Slice.get b i) -> sliceEqLoop a b (i + 1) n
+        | copy (Slice.get hay (pos + j)) == copy (Slice.get needle j) -> matchesAtLoop hay needle pos (j + 1) (rem - 1)
         | otherwise -> False
 
 sliceEq : Slice 'a Byte -> Slice 'b Byte -> Bool
 sliceEq a b =
-  let na = Slice.len a
-      nb = Slice.len b
+  let nb = Slice.len b
   in case
-    | not (na == nb) -> False
-    | otherwise -> sliceEqLoop a b 0 na
+    | Slice.len a == nb -> matchesAtLoop a b 0 0 nb
+    | otherwise -> False
 
 startsWith : Slice 'a Byte -> Slice 'b Byte -> Bool
 startsWith hay prefix =
   let np = Slice.len prefix
   in case
-    | not (Slice.len hay >= np) -> False
-    | otherwise -> sliceEqLoop hay prefix 0 np
-
-matchesAtLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Int -> Bool
-matchesAtLoop hay needle pos j n decreases n - j =
-  case
-    | j >= n -> True
-    | otherwise ->
-      case
-        | copy (Slice.get hay (pos + j)) == copy (Slice.get needle j) -> matchesAtLoop hay needle pos (j + 1) n
-        | otherwise -> False
+    | np > Slice.len hay -> False
+    | otherwise -> matchesAtLoop hay prefix 0 0 np
 
 indexOfLoop : Slice 'a Byte -> Slice 'b Byte -> Int -> Int -> Int -> Maybe Int
-indexOfLoop hay needle pos limit nLen decreases limit - pos + 1 =
+indexOfLoop hay needle pos rem nLen decreases rem =
   case
-    | pos > limit -> Nothing
+    | rem <= 0 -> Nothing
     | otherwise ->
       case
         | matchesAtLoop hay needle pos 0 nLen -> Just pos
-        | otherwise -> indexOfLoop hay needle (pos + 1) limit nLen
+        | otherwise -> indexOfLoop hay needle (pos + 1) (rem - 1) nLen
 
 indexOf : Slice 'a Byte -> Slice 'b Byte -> Maybe Int
 indexOf hay needle =
@@ -342,4 +334,4 @@ indexOf hay needle =
   in case
     | nLen == 0 -> Just 0
     | nLen > hLen -> Nothing
-    | otherwise -> indexOfLoop hay needle 0 (hLen - nLen) nLen
+    | otherwise -> indexOfLoop hay needle 0 (hLen - nLen + 1) nLen

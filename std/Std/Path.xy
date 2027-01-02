@@ -18,23 +18,17 @@ core module Std.Path exposing
 isAbsolute : &String -> Bool
 isAbsolute p = String.startsWith p &"/"
 
-stripTrailingSlashesLoop : StrSlice 'a -> Int -> Int -> Int
-stripTrailingSlashesLoop sv endIdx rem decreases rem =
+-- The byte just removed is ASCII, so the next end is still a UTF-8
+-- boundary. Always leave the first byte (in particular the root slash).
+stripTrailingSlashesLoop : StrSlice -> Int -> Int
+stripTrailingSlashesLoop sv n decreases n =
   case
-    | rem <= 0 || endIdx <= 1 -> endIdx
-    | otherwise ->
-      case -- '/'
-        | StrSlice.byteAt sv (endIdx - 1) == 47u8 -> stripTrailingSlashesLoop sv (endIdx - 1) (rem - 1)
-        | otherwise -> endIdx
+    | n <= 1 -> n
+    | StrSlice.byteAt sv (n - 1) == 47u8 -> stripTrailingSlashesLoop sv (n - 1)
+    | otherwise -> n
 
 trimmedEnd : StrSlice 'a -> StrSlice 'a
-trimmedEnd sv =
-  let n = StrSlice.len sv
-  in case
-    | n <= 1 -> sv
-    | otherwise ->
-      let e = stripTrailingSlashesLoop sv n n
-      in StrSlice.sub sv 0 e
+trimmedEnd sv = StrSlice.sub sv 0 (stripTrailingSlashesLoop sv (StrSlice.len sv))
 
 join : &String -> &String -> String
 join base child =
@@ -67,19 +61,10 @@ joinAll parts = joinAllLoop parts 0 (Array.length parts) ""
 parent : &String -> String
 parent p =
   let sv = trimmedEnd (String.asSlice p)
-      n = StrSlice.len sv
-  in case
-    | n == 0 -> ""
-    | otherwise ->
-      case
-        | n == 1 && StrSlice.byteAt sv 0 == 47u8 -> "/"
-        | otherwise ->
-          case String.lastIndexOfSlice sv (String.asSlice &"/")
-            | Nothing -> ""
-            | Just 0 -> "/"
-            | Just slashIdx ->
-              let prefix = trimmedEnd (StrSlice.sub sv 0 slashIdx)
-              in StrSlice.toString prefix
+  in case String.lastIndexOfSlice sv (String.asSlice &"/")
+    | Nothing -> ""
+    | Just 0 -> "/"
+    | Just i -> StrSlice.toString (trimmedEnd (StrSlice.sub sv 0 i))
 
 dirname : &String -> String
 dirname p = parent p
@@ -87,39 +72,39 @@ dirname p = parent p
 fileName : &String -> String
 fileName p =
   let sv = trimmedEnd (String.asSlice p)
-      n = StrSlice.len sv
-  in case
-    | n == 0 || (n == 1 && StrSlice.byteAt sv 0 == 47u8) -> ""
-    | otherwise ->
-      case String.lastIndexOfSlice sv (String.asSlice &"/")
-        | Nothing -> StrSlice.toString sv
-        | Just slashIdx -> StrSlice.toString (StrSlice.sub sv (slashIdx + 1) n)
+  in case String.lastIndexOfSlice sv (String.asSlice &"/")
+    | Nothing -> StrSlice.toString sv
+    | Just i -> StrSlice.toString (StrSlice.sub sv (i + 1) (StrSlice.len sv))
 
 basename : &String -> String
 basename p = fileName p
 
--- Returns trailing extension including leading `.` (e.g. `".csv"`), or `""` if none
--- or if the only dot is the leading dot of a hidden file like `".bashrc"`.
+-- The last dot belongs to the extension unless it is the first or
+-- last byte of the name. With no extension, cut at the end instead.
+extensionStart : StrSlice -> Int
+extensionStart name =
+  let n = StrSlice.len name
+  in case String.lastIndexOfSlice name (String.asSlice &".")
+    | Nothing -> n
+    | Just i
+      | i <= 0 || i == n - 1 -> n
+      | otherwise -> i
+
 extension : &String -> String
 extension p =
-  let fname = fileName p
-      fsv = String.asSlice &fname
-      n = StrSlice.len fsv
-  in case String.lastIndexOfSlice fsv (String.asSlice &".")
-    | Nothing -> ""
-    | Just dotIdx
-      | dotIdx <= 0 || dotIdx == n - 1 -> ""
-      | otherwise -> StrSlice.toString (StrSlice.sub fsv dotIdx n)
+  let name = fileName p
+      sv = String.asSlice &name
+  in StrSlice.toString (StrSlice.sub sv (extensionStart sv) (StrSlice.len sv))
+
+stemOf : &String -> String
+stemOf name =
+  let sv = String.asSlice name
+  in StrSlice.toString (StrSlice.sub sv 0 (extensionStart sv))
 
 stem : &String -> String
 stem p =
-  let fname = fileName p
-      ext = extension p
-      fnLen = String.length &fname
-      extLen = String.length &ext
-  in case
-    | extLen == 0 -> fname
-    | otherwise -> StrSlice.toString (StrSlice.sub (String.asSlice &fname) 0 (fnLen - extLen))
+  let name = fileName p
+  in stemOf &name
 
 withExtension : &String -> &String -> String
 withExtension p newExt =
@@ -128,7 +113,7 @@ withExtension p newExt =
     | String.length &fname == 0 -> copy p
     | otherwise ->
       let par = parent p
-          st = stem p
+          st = stemOf &fname
           extNorm = case
             | String.length newExt == 0 -> ""
             | otherwise ->
@@ -167,12 +152,15 @@ normLoop segs i rem abs stack decreases rem =
         | otherwise ->
           normLoop segs (i + 1) (rem - 1) abs (Array.push stack segStr)
 
+normalizedParts : &String -> Bool -> Array String
+normalizedParts p abs =
+  let segs = StrSlice.split (String.asSlice p) '/'
+  in normLoop &segs 0 (Array.length &segs) abs []
+
 normalize : &String -> String
 normalize p =
   let abs = isAbsolute p
-      sv = String.asSlice p
-      segs = StrSlice.split sv '/'
-      stack = normLoop &segs 0 (Array.length &segs) abs []
+      stack = normalizedParts p abs
       joined = String.join &stack &"/"
   in case
     | abs ->

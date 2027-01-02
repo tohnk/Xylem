@@ -25,3 +25,500 @@ traps_unless foldIndexedLoop (src : Array a) (acc : b) (f : Int -> b -> a -> b) 
 traps_unless flatMapLoop (src : Array a) (f : a -> Array b) (i : Int) (rem : Int) (acc : Array b) : 0 <= i /\ i + rem <= Array.length src
 traps_unless zipRefLoop (xs : Array a) (ys : Array b) (i : Int) (rem : Int) (acc : Array (a, b)) : 0 <= i /\ i + rem <= Array.length xs /\ i + rem <= Array.length ys
 traps_unless enumerateLoop (xs : Array a) (i : Int) (rem : Int) (acc : Array (Int, a)) : 0 <= i /\ i + rem <= Array.length xs
+
+-- Check the loop domains before using them, including in explicit --proof mode.
+discharge_all by simp
+
+-- State the loop laws with the counter first: induction then generalizes over
+-- every argument that changes on the way to the recursive call.
+theorem mapLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (f : a -> b) (i : Int) (acc : Array b).
+    0 <= i /\ i + n <= Array.length xs ->
+    Array.length (mapLoop xs f i n acc) = Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [mapLoop]
+qed
+
+theorem map_length :
+  forall (xs : Array a) (f : a -> b).
+    Array.length (map xs f) = Array.length xs
+  by grind [map, mapLoop_length]
+
+-- The accumulator holds the prefix. Do not assume it already contains
+-- the right elements: the loop must leave that prefix alone.
+theorem mapLoop_get :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (f : a -> b) (i : Int) (acc : Array b) (j : Int).
+    0 <= i /\ i + n <= Array.length xs /\ Array.length acc = i /\ 0 <= j /\ j < i + n ->
+    Array.get (mapLoop xs f i n acc) j =
+      (case | j < i -> Array.get acc j | otherwise -> f (Array.get xs j))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [mapLoop]
+qed
+
+theorem map_get :
+  forall (xs : Array a) (f : a -> b) (j : Int).
+    0 <= j /\ j < Array.length xs -> Array.get (map xs f) j = f (Array.get xs j)
+  by grind [map, mapLoop_get]
+
+theorem map_id :
+  forall (xs : Array a) (f : a -> a).
+    (forall (x : a). f x = x) -> map xs f = xs
+  by grind [map_length, map_get]
+
+theorem map_compose :
+  forall (xs : Array a) (f : a -> b) (g : b -> c) (h : a -> c).
+    (forall (x : a). g (f x) = h x) -> map (map xs f) g = map xs h
+  by grind [map_length, map_get]
+
+-- The indexed callback gets the original zero-based position.
+theorem mapIndexedLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (f : Int -> a -> b) (i : Int) (acc : Array b).
+    0 <= i /\ i + n <= Array.length xs ->
+    Array.length (mapIndexedLoop xs f i n acc) = Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [mapIndexedLoop]
+qed
+
+theorem mapIndexed_length :
+  forall (xs : Array a) (f : Int -> a -> b).
+    Array.length (mapIndexed xs f) = Array.length xs
+  by grind [mapIndexed, mapIndexedLoop_length]
+
+theorem mapIndexedLoop_get :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (f : Int -> a -> b) (i : Int) (acc : Array b) (j : Int).
+    0 <= i /\ i + n <= Array.length xs /\ Array.length acc = i /\ 0 <= j /\ j < i + n ->
+    Array.get (mapIndexedLoop xs f i n acc) j =
+      (case | j < i -> Array.get acc j | otherwise -> f j (Array.get xs j))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [mapIndexedLoop]
+qed
+
+theorem mapIndexed_get :
+  forall (xs : Array a) (f : Int -> a -> b) (j : Int).
+    0 <= j /\ j < Array.length xs -> Array.get (mapIndexed xs f) j = f j (Array.get xs j)
+  by grind [mapIndexed, mapIndexedLoop_get]
+
+-- In the shrinking middle, positions are reflected around lo + hi.
+-- Outside that interval the loop must leave an element unchanged.
+theorem reverseLoop_length :
+  forall (hi : Int). 0 <= hi ->
+  forall (xs : Array a) (lo : Int).
+    0 <= lo /\ lo <= hi + 1 /\ hi < Array.length xs ->
+    Array.length (reverseLoop xs lo hi) = Array.length xs
+proof
+  induct_int hi >= 0 with ih =>
+    by grind [reverseLoop]
+qed
+
+theorem reverse_length :
+  forall (xs : Array a). Array.length (reverse xs) = Array.length xs
+  by grind [reverse, reverseLoop_length]
+
+theorem reverseLoop_get :
+  forall (hi : Int). 0 <= hi ->
+  forall (xs : Array a) (lo : Int) (j : Int).
+    0 <= lo /\ lo <= hi + 1 /\ hi < Array.length xs /\ 0 <= j /\ j < Array.length xs ->
+    Array.get (reverseLoop xs lo hi) j =
+      (case | lo <= j /\ j <= hi -> Array.get xs (lo + hi - j) | otherwise -> Array.get xs j)
+proof
+  induct_int hi >= 0 with ih =>
+    by grind [reverseLoop]
+qed
+
+theorem reverse_get :
+  forall (xs : Array a) (j : Int).
+    0 <= j /\ j < Array.length xs ->
+    Array.get (reverse xs) j = Array.get xs (Array.length xs - 1 - j)
+  by grind [reverse, reverseLoop_get]
+
+theorem reverse_involution :
+  forall (xs : Array a). reverse (reverse xs) = xs
+  by grind [reverse_length, reverse_get]
+
+-- At most one push per step. Every pop is of a nonempty array because
+-- the number of steps is bounded by the source size.
+theorem filterLoop_bound :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (p : a -> Bool) (acc : Array a).
+    n <= Array.length xs ->
+    Array.length (filterLoop xs p n acc) <= Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [filterLoop, reverse_length]
+qed
+
+theorem filter_bound :
+  forall (xs : Array a) (p : a -> Bool).
+    Array.length (filter xs p) <= Array.length xs
+  by grind [filter, filterLoop_bound]
+
+-- Only the old accumulator can contribute an unchecked element, in the
+-- reversed suffix. With the empty initial accumulator that suffix is empty.
+theorem filterLoop_satisfies :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (p : a -> Bool) (acc : Array a) (j : Int).
+    n <= Array.length xs /\ 0 <= j /\ j < Array.length (filterLoop xs p n acc) ->
+    p (Array.get (filterLoop xs p n acc) j) =
+      (case | j < Array.length (filterLoop xs p n acc) - Array.length acc -> True
+            | otherwise -> p (Array.get acc (Array.length (filterLoop xs p n acc) - 1 - j)))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [filterLoop, reverse_length, reverse_get]
+qed
+
+theorem filter_satisfies :
+  forall (xs : Array a) (p : a -> Bool) (j : Int).
+    0 <= j /\ j < Array.length (filter xs p) -> p (Array.get (filter xs p) j) = True
+  by grind [filter, filterLoop_satisfies]
+
+-- Complementary filters partition the input by count. This also rules out
+-- the degenerate implementation that always returns an empty array.
+theorem filterLoop_partition :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (p : a -> Bool) (q : a -> Bool) (left : Array a) (right : Array a).
+    (forall (x : a). p x = (~ (q x))) -> n <= Array.length xs ->
+    Array.length (filterLoop xs p n left) + Array.length (filterLoop xs q n right) =
+      Array.length left + Array.length right + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [filterLoop, reverse_length]
+qed
+
+theorem filter_partition :
+  forall (xs : Array a) (p : a -> Bool) (q : a -> Bool).
+    (forall (x : a). p x = (~ (q x))) ->
+    Array.length (filter xs p) + Array.length (filter xs q) = Array.length xs
+  by grind [filter, filterLoop_partition]
+
+-- Heap sort never changes the number of entries, even if the comparison
+-- function does not define a total order.
+theorem siftDownLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (root : Int) (size : Int).
+    0 <= root /\ 0 <= size /\ size <= Array.length xs ->
+    Array.length (siftDownLoop xs cmp root size n) = Array.length xs
+proof
+  induct_int n >= 0 with ih =>
+    by grind [siftDownLoop]
+qed
+
+theorem siftDown_length :
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (root : Int) (size : Int).
+    0 <= root /\ 0 <= size /\ size <= Array.length xs ->
+    Array.length (siftDown xs cmp root size) = Array.length xs
+  by grind [siftDown, siftDownLoop_length]
+
+theorem heapifyLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering).
+    Array.length (heapifyLoop xs cmp n) = Array.length xs
+proof
+  induct_int n >= 0 with ih =>
+    by grind [heapifyLoop, siftDown_length]
+qed
+
+theorem sortDrainLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering).
+    Array.length (sortDrainLoop xs cmp n) = Array.length xs
+proof
+  induct_int n >= 0 with ih =>
+    by grind [sortDrainLoop, siftDown_length]
+qed
+
+theorem sortBy_length :
+  forall (xs : Array a) (cmp : a -> a -> Ordering).
+    Array.length (sortBy xs cmp) = Array.length xs
+  by grind [sortBy, sortDrainLoop_length, heapifyLoop_length]
+
+theorem sort_length :
+  forall (xs : Array a). Array.length (sort xs) = Array.length xs
+  by grind [sort, sortBy_length]
+
+-- Encode permutation by elimination: *every* observation unchanged by a
+-- valid swap has the same value before and after sorting. In particular we
+-- can observe the multiplicity of any element. No comparator laws needed.
+theorem siftDownLoop_perm :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (root : Int) (size : Int) (f : (Array a) -> b).
+    (forall (ys : Array a) (i : Int) (j : Int).
+      0 <= i /\ i < Array.length ys /\ 0 <= j /\ j < Array.length ys ->
+      f (Array.swap ys i j) = f ys) ->
+    0 <= root /\ 0 <= size /\ size <= Array.length xs ->
+    f (siftDownLoop xs cmp root size n) = f xs
+proof
+  induct_int n >= 0 with ih =>
+    by grind [siftDownLoop]
+qed
+
+theorem siftDown_perm :
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (root : Int) (size : Int) (f : (Array a) -> b).
+    (forall (ys : Array a) (i : Int) (j : Int).
+      0 <= i /\ i < Array.length ys /\ 0 <= j /\ j < Array.length ys ->
+      f (Array.swap ys i j) = f ys) ->
+    0 <= root /\ 0 <= size /\ size <= Array.length xs ->
+    f (siftDown xs cmp root size) = f xs
+  by grind [siftDown, siftDownLoop_perm]
+
+theorem heapifyLoop_perm :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (f : (Array a) -> b).
+    (forall (ys : Array a) (i : Int) (j : Int).
+      0 <= i /\ i < Array.length ys /\ 0 <= j /\ j < Array.length ys ->
+      f (Array.swap ys i j) = f ys) ->
+    f (heapifyLoop xs cmp n) = f xs
+proof
+  induct_int n >= 0 with ih =>
+    by grind [heapifyLoop, siftDown_perm]
+qed
+
+theorem sortDrainLoop_perm :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (f : (Array a) -> b).
+    (forall (ys : Array a) (i : Int) (j : Int).
+      0 <= i /\ i < Array.length ys /\ 0 <= j /\ j < Array.length ys ->
+      f (Array.swap ys i j) = f ys) ->
+    f (sortDrainLoop xs cmp n) = f xs
+proof
+  induct_int n >= 0 with ih =>
+    by grind [sortDrainLoop, siftDown_perm]
+qed
+
+theorem sortBy_perm :
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (f : (Array a) -> b).
+    (forall (ys : Array a) (i : Int) (j : Int).
+      0 <= i /\ i < Array.length ys /\ 0 <= j /\ j < Array.length ys ->
+      f (Array.swap ys i j) = f ys) ->
+    f (sortBy xs cmp) = f xs
+  by grind [sortBy, sortDrainLoop_perm, heapifyLoop_perm]
+
+theorem sort_perm :
+  forall (xs : Array a) (f : (Array a) -> b).
+    (forall (ys : Array a) (i : Int) (j : Int).
+      0 <= i /\ i < Array.length ys /\ 0 <= j /\ j < Array.length ys ->
+      f (Array.swap ys i j) = f ys) ->
+    f (sort xs) = f xs
+  by grind [sort, sortBy_perm]
+
+-- Concatenation and push are the same operation on the last element.
+theorem push_append :
+  forall (xs : Array a) (ys : Array a) (x : a).
+    Array.push (Array.append xs ys) x = Array.append xs (Array.push ys x)
+  by grind
+
+theorem singleton_append_empty :
+  forall (xs : Array a) (x : a). Array.length xs = 0 ->
+    Array.append (Array.replicate 1 x) xs = Array.push xs x
+  by grind
+
+-- Popping from the back builds the accumulator in reverse. An extra
+-- element at its front must end up at the very end of the output.
+theorem filterLoop_prepend :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (p : a -> Bool) (acc : Array a) (x : a).
+    n <= Array.length xs ->
+    Array.push (filterLoop xs p n acc) x =
+      filterLoop xs p n (Array.append (Array.replicate 1 x) acc)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [filterLoop, push_append, reverse_length, reverse_get]
+qed
+
+theorem filterLoop_step :
+  forall (xs : Array a) (p : a -> Bool) (x : a) (acc : Array a).
+    filterLoop (Array.push xs x) p (Array.length xs + 1) acc =
+      filterLoop xs p (Array.length xs) (case | p x -> Array.push acc x | otherwise -> acc)
+  by grind [filterLoop]
+
+-- Base and step uniquely determine the entire sequence, including the
+-- order and multiplicity of every retained element.
+theorem filter_empty :
+  forall (xs : Array a) (p : a -> Bool). Array.length xs = 0 -> filter xs p = xs
+  by grind [filter_bound]
+
+theorem filter_push :
+  forall (xs : Array a) (p : a -> Bool) (x : a).
+    filter (Array.push xs x) p =
+      (case | p x -> Array.push (filter xs p) x | otherwise -> filter xs p)
+  by grind [filter, filterLoop_step, filterLoop_prepend, singleton_append_empty]
+
+-- A sift touches only positions from the root through the end of the heap.
+theorem siftDownLoop_frame :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (root : Int) (size : Int) (i : Int).
+    0 <= root /\ 0 <= size /\ size <= Array.length xs /\
+    0 <= i /\ i < Array.length xs /\ (i < root \/ size <= i) ->
+    Array.get (siftDownLoop xs cmp root size n) i = Array.get xs i
+proof
+  induct_int n >= 0 with ih =>
+    by grind [siftDownLoop]
+qed
+
+theorem siftDown_frame :
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (root : Int) (size : Int) (i : Int).
+    0 <= root /\ 0 <= size /\ size <= Array.length xs /\
+    0 <= i /\ i < Array.length xs /\ (i < root \/ size <= i) ->
+    Array.get (siftDown xs cmp root size) i = Array.get xs i
+  by grind [siftDown, siftDownLoop_frame]
+
+-- A sift cannot introduce an element above an existing upper bound.
+theorem siftDownLoop_upper :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (root : Int) (size : Int) (v : a) (i : Int).
+    0 <= root /\ 0 <= size /\ size <= Array.length xs ->
+    (forall (j : Int). 0 <= j /\ j < size -> ~(cmp (Array.get xs j) v = GT)) ->
+    0 <= i /\ i < size -> ~(cmp (Array.get (siftDownLoop xs cmp root size n) i) v = GT)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [siftDownLoop]
+qed
+
+theorem siftDown_upper :
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (root : Int) (size : Int) (v : a) (i : Int).
+    0 <= root /\ 0 <= size /\ size <= Array.length xs ->
+    (forall (j : Int). 0 <= j /\ j < size -> ~(cmp (Array.get xs j) v = GT)) ->
+    0 <= i /\ i < size -> ~(cmp (Array.get (siftDown xs cmp root size) i) v = GT)
+  by grind [siftDown, siftDownLoop_upper]
+
+-- The only order laws needed are totality and transitivity of "not GT".
+-- A parent i has children 2*i+1 and 2*i+2. The first edge premise leaves
+-- one possible bad parent, root. The next says that skipping over that
+-- node preserves order. After a swap the hole moves to a child, and the
+-- old good edges at that child justify the new skip condition.
+theorem siftDownLoop_heap :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (lo : Int) (root : Int) (size : Int) (i : Int) (j : Int).
+    (forall (x : a) (y : a). cmp x y = GT -> ~(cmp y x = GT)) ->
+    (forall (x : a) (y : a) (z : a). ~(cmp x y = GT) -> ~(cmp y z = GT) -> ~(cmp x z = GT)) ->
+    0 <= lo /\ lo <= root /\ 0 <= size /\ size <= Array.length xs /\ size <= root + n ->
+    (forall (u : Int) (v : Int). lo <= u /\ ~(u = root) /\ u * 2 < v /\ v <= u * 2 + 2 /\ v < size ->
+      ~(cmp (Array.get xs v) (Array.get xs u) = GT)) ->
+    (forall (u : Int) (v : Int). lo <= u /\ u * 2 < root /\ root <= u * 2 + 2 /\
+      root * 2 < v /\ v <= root * 2 + 2 /\ v < size ->
+      ~(cmp (Array.get xs v) (Array.get xs u) = GT)) ->
+    lo <= i /\ i * 2 < j /\ j <= i * 2 + 2 /\ j < size ->
+    ~(cmp (Array.get (siftDownLoop xs cmp root size n) j) (Array.get (siftDownLoop xs cmp root size n) i) = GT)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [siftDownLoop]
+qed
+
+theorem siftDown_heap :
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (lo : Int) (size : Int) (i : Int) (j : Int).
+    (forall (x : a) (y : a). cmp x y = GT -> ~(cmp y x = GT)) ->
+    (forall (x : a) (y : a) (z : a). ~(cmp x y = GT) -> ~(cmp y z = GT) -> ~(cmp x z = GT)) ->
+    0 <= lo /\ 0 <= size /\ size <= Array.length xs ->
+    (forall (u : Int) (v : Int). lo < u /\ u * 2 < v /\ v <= u * 2 + 2 /\ v < size ->
+      ~(cmp (Array.get xs v) (Array.get xs u) = GT)) ->
+    lo <= i /\ i * 2 < j /\ j <= i * 2 + 2 /\ j < size ->
+    ~(cmp (Array.get (siftDown xs cmp lo size) j) (Array.get (siftDown xs cmp lo size) i) = GT)
+  by grind [siftDown, siftDownLoop_heap]
+
+-- All parents from n onwards are already in order. Each sift adds one.
+theorem heapifyLoop_heap :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (i : Int) (j : Int).
+    (forall (x : a) (y : a). cmp x y = GT -> ~(cmp y x = GT)) ->
+    (forall (x : a) (y : a) (z : a). ~(cmp x y = GT) -> ~(cmp y z = GT) -> ~(cmp x z = GT)) ->
+    (forall (u : Int) (v : Int). n <= u /\ u * 2 < v /\ v <= u * 2 + 2 /\ v < Array.length xs ->
+      ~(cmp (Array.get xs v) (Array.get xs u) = GT)) ->
+    0 <= i /\ i * 2 < j /\ j <= i * 2 + 2 /\ j < Array.length xs ->
+    ~(cmp (Array.get (heapifyLoop xs cmp n) j) (Array.get (heapifyLoop xs cmp n) i) = GT)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [heapifyLoop, siftDown_heap, siftDown_length]
+qed
+
+-- In a heap, upper bounds propagate from a parent to its children.
+theorem heap_parent :
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (n : Int) (j : Int) (b : a).
+    (forall (x : a) (y : a) (z : a). ~(cmp x y = GT) -> ~(cmp y z = GT) -> ~(cmp x z = GT)) ->
+    (forall (u : Int) (v : Int). 0 <= u /\ u * 2 < v /\ v <= u * 2 + 2 /\ v <= n ->
+      ~(cmp (Array.get xs v) (Array.get xs u) = GT)) ->
+    0 < j /\ j <= n /\ n < Array.length xs ->
+    ~(cmp (Array.get xs ((j - 1) / 2)) b = GT) -> ~(cmp (Array.get xs j) b = GT)
+  by grind
+
+theorem heap_upper :
+  forall (j : Int). 0 <= j ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (n : Int) (b : a).
+    (forall (x : a) (y : a) (z : a). ~(cmp x y = GT) -> ~(cmp y z = GT) -> ~(cmp x z = GT)) ->
+    (forall (u : Int) (v : Int). 0 <= u /\ u * 2 < v /\ v <= u * 2 + 2 /\ v <= n ->
+      ~(cmp (Array.get xs v) (Array.get xs u) = GT)) ->
+    j <= n /\ n < Array.length xs -> ~(cmp (Array.get xs 0) b = GT) ->
+    ~(cmp (Array.get xs j) b = GT)
+proof
+  induct_int j >= 0 with ih =>
+    by grind [heap_parent]
+qed
+
+theorem heap_max :
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (n : Int) (j : Int).
+    (forall (x : a) (y : a). cmp x y = GT -> ~(cmp y x = GT)) ->
+    (forall (x : a) (y : a) (z : a). ~(cmp x y = GT) -> ~(cmp y z = GT) -> ~(cmp x z = GT)) ->
+    (forall (u : Int) (v : Int). 0 <= u /\ u * 2 < v /\ v <= u * 2 + 2 /\ v <= n ->
+      ~(cmp (Array.get xs v) (Array.get xs u) = GT)) ->
+    0 <= j /\ j <= n /\ n < Array.length xs ->
+    ~(cmp (Array.get xs j) (Array.get xs 0) = GT)
+  by grind [heap_upper]
+
+-- Drain a heap through index n. Positions beyond it are already in order,
+-- and dominate every preceding element, including those still in the heap.
+theorem sortDrainLoop_sorted :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (i : Int) (j : Int).
+    (forall (x : a) (y : a). cmp x y = GT -> ~(cmp y x = GT)) ->
+    (forall (x : a) (y : a) (z : a). ~(cmp x y = GT) -> ~(cmp y z = GT) -> ~(cmp x z = GT)) ->
+    n < Array.length xs ->
+    (forall (u : Int) (v : Int). 0 <= u /\ u * 2 < v /\ v <= u * 2 + 2 /\ v <= n ->
+      ~(cmp (Array.get xs v) (Array.get xs u) = GT)) ->
+    (forall (u : Int) (v : Int). 0 <= u /\ u < v /\ n < v /\ v < Array.length xs ->
+      ~(cmp (Array.get xs u) (Array.get xs v) = GT)) ->
+    0 <= i /\ i < j /\ j < Array.length xs ->
+    ~(cmp (Array.get (sortDrainLoop xs cmp n) i) (Array.get (sortDrainLoop xs cmp n) j) = GT)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [sortDrainLoop, siftDown_length, siftDown_heap, siftDown_frame, siftDown_upper, heap_max]
+qed
+
+theorem sortBy_sorted :
+  forall (xs : Array a) (cmp : a -> a -> Ordering) (i : Int) (j : Int).
+    (forall (x : a) (y : a). cmp x y = GT -> ~(cmp y x = GT)) ->
+    (forall (x : a) (y : a) (z : a). ~(cmp x y = GT) -> ~(cmp y z = GT) -> ~(cmp x z = GT)) ->
+    0 <= i /\ i < j /\ j < Array.length xs ->
+    ~(cmp (Array.get (sortBy xs cmp) i) (Array.get (sortBy xs cmp) j) = GT)
+  by grind [sortBy, heapifyLoop_heap, heapifyLoop_length, sortDrainLoop_sorted]
+
+-- Ord supplies the comparison, not a proof of its laws.
+theorem sort_sorted :
+  forall (xs : Array a) (i : Int) (j : Int).
+    (forall (x : a) (y : a). Ord.compare x y = GT -> ~(Ord.compare y x = GT)) ->
+    (forall (x : a) (y : a) (z : a).
+      ~(Ord.compare x y = GT) -> ~(Ord.compare y z = GT) -> ~(Ord.compare x z = GT)) ->
+    0 <= i /\ i < j /\ j < Array.length xs ->
+    ~(Ord.compare (Array.get (sort xs) i) (Array.get (sort xs) j) = GT)
+  by grind [sort, sortBy_sorted]
+
+-- A failed membership query rules out every matching index, not just
+-- the first or last slot. This also specifies the empty case.
+theorem containsLoop_none :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array a) (x : a) (i : Int). 0 <= i /\ i + n <= Array.length xs ->
+    (~containsLoop xs x i n) = (forall (j : Int). i <= j /\ j < i + n -> ~(Array.get xs j = x))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [containsLoop]
+qed
+
+theorem contains_none :
+  forall (xs : Array a) (x : a).
+    (~contains xs x) = (forall (j : Int). 0 <= j /\ j < Array.length xs -> ~(Array.get xs j = x))
+  by grind [contains, containsLoop_none]

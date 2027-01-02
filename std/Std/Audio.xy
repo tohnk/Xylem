@@ -26,23 +26,17 @@ data AudioErr
   | InvalidWaveParams
   deriving (Eq, Debug)
 
-byteOf : Int -> Byte
-byteOf n =
-  case Byte.fromInt (n % 256)
-    | Just b -> b
-    | Nothing -> 0u8
-
 pushLe32 : Array Byte -> Int -> Array Byte
 pushLe32 buf v =
-  let buf = Array.push buf (byteOf (v % 256))
-      buf = Array.push buf (byteOf ((v / 256) % 256))
-      buf = Array.push buf (byteOf ((v / 65536) % 256))
-  in Array.push buf (byteOf ((v / 16777216) % 256))
+  let buf = Array.push buf (Byte.wrappingFromInt (v % 256))
+      buf = Array.push buf (Byte.wrappingFromInt ((v / 256) % 256))
+      buf = Array.push buf (Byte.wrappingFromInt ((v / 65536) % 256))
+  in Array.push buf (Byte.wrappingFromInt ((v / 16777216) % 256))
 
 pushLe16 : Array Byte -> Int -> Array Byte
 pushLe16 buf v =
-  let buf = Array.push buf (byteOf (v % 256))
-  in Array.push buf (byteOf ((v / 256) % 256))
+  let buf = Array.push buf (Byte.wrappingFromInt (v % 256))
+  in Array.push buf (Byte.wrappingFromInt ((v / 256) % 256))
 
 byteAt : &Array Byte -> Int -> Int
 byteAt bs i = Byte.toInt (copy (Array.get bs i))
@@ -163,42 +157,73 @@ synthBeepEnvelope sampleRate freqHz durationSec gain =
 
 -- === Multi-Voice Software Mixer ===
 
-mixLoop : Array Float32 -> &Array Float32 -> Int -> Float32 -> Int -> Int -> Array Float32
-mixLoop dst voice offset gain i rem decreases rem =
+-- Walk only the overlapping samples. Increment the two valid indices
+-- together instead of forming offset + i before checking its range.
+mixLoop : Array Float32 -> &Array Float32 -> Float32 -> Int -> Int -> Int -> Array Float32
+mixLoop dst voice gain i j rem decreases rem =
   case
-    | rem <= 0 -> dst
+    | rem <= 0 || j >= Array.length &dst -> dst
     | otherwise ->
-      let dstIdx = offset + i
-      in case
-        | dstIdx < 0 || dstIdx >= Array.length &dst -> mixLoop dst voice offset gain (i + 1) (rem - 1)
-        | otherwise ->
-          let cur = copy (Array.get &dst dstIdx)
-              add = copy (Array.get voice i) * gain
-              sum = Math.clampF32 (cur + add) (-1.0f32) 1.0f32
-              dst = Array.set dst dstIdx sum
-          in mixLoop dst voice offset gain (i + 1) (rem - 1)
+      let cur = copy (Array.get &dst j)
+          add = copy (Array.get voice i) * gain
+          sum = Math.clampF32 (cur + add) (-1.0f32) 1.0f32
+          dst = Array.set dst j sum
+      in mixLoop dst voice gain (i + 1) (j + 1) (rem - 1)
 
 mixInto : Array Float32 -> &Array Float32 -> Int -> Float32 -> Array Float32
 mixInto dst voice offset gain =
-  mixLoop dst voice offset gain 0 (Array.length voice)
+  let n = Array.length voice
+  in case
+    | offset >= Array.length &dst || offset <= -n -> dst
+    | offset < 0 -> mixLoop dst voice gain (-offset) 0 (n + offset)
+    | otherwise -> mixLoop dst voice gain 0 offset n
 
 -- === 16-Bit PCM WAV Codec ===
+
+pcm16 : Float32 -> Int
+pcm16 x =
+  let s = Math.clampF32 x (-1.0f32) 1.0f32
+  in case Float32.toInt (Float32.round (s * 32767.0f32))
+    | Just n
+      | n < -32768 -> -32768
+      | n > 32767 -> 32767
+      | otherwise -> n
+    | Nothing -> 0
 
 encodePcm16Loop : &Array Float32 -> Int -> Int -> Array Byte -> Array Byte
 encodePcm16Loop samples i rem out decreases rem =
   case
     | rem <= 0 -> out
     | otherwise ->
-      let s = Math.clampF32 (copy (Array.get samples i)) (-1.0f32) 1.0f32
-          scaled = Float32.round (s * 32767.0f32)
-          pcm = case Float32.toInt scaled
-            | Just n
-              | n < -32768 -> -32768
-              | n > 32767 -> 32767
-              | otherwise -> n
-            | Nothing -> 0
-          out = pushLe16 out pcm
-      in encodePcm16Loop samples (i + 1) (rem - 1) out
+      let pcm = pcm16 (copy (Array.get samples i))
+      in encodePcm16Loop samples (i + 1) (rem - 1) (pushLe16 out pcm)
+
+pushFourCC : Array Byte -> Byte -> Byte -> Byte -> Byte -> Array Byte
+pushFourCC out a b c d =
+  Array.push (Array.push (Array.push (Array.push out a) b) c) d
+
+wavHeader : Int -> Int -> Int -> Array Byte
+wavHeader sr ch nSamples =
+  let dataSize = nSamples * 2
+      byteRate = sr * ch * 2
+      blockAlign = ch * 2
+      riffSize = 36 + dataSize
+      -- "RIFF"
+      out = pushFourCC [] 82u8 73u8 70u8 70u8
+      out = pushLe32 out riffSize
+      -- "WAVEfmt "
+      out = pushFourCC out 87u8 65u8 86u8 69u8
+      out = pushFourCC out 102u8 109u8 116u8 32u8
+      out = pushLe32 out 16 -- PCM fmt chunk size
+      out = pushLe16 out 1 -- AudioFormat = PCM
+      out = pushLe16 out ch
+      out = pushLe32 out sr
+      out = pushLe32 out byteRate
+      out = pushLe16 out blockAlign
+      out = pushLe16 out 16 -- BitsPerSample
+      -- "data"
+      out = pushFourCC out 100u8 97u8 116u8 97u8
+  in pushLe32 out dataSize
 
 encodeWav : &Wave -> Result AudioErr (Array Byte)
 encodeWav w =
@@ -206,26 +231,7 @@ encodeWav w =
   in case
     | w.sampleRate <= 0 || w.sampleRate > 384000 || (w.channels != 1 && w.channels != 2) || nSamples % w.channels != 0 || nSamples > 1073741800 -> Err InvalidWaveParams
     | otherwise ->
-      let dataSize = nSamples * 2
-          byteRate = w.sampleRate * w.channels * 2
-          blockAlign = w.channels * 2
-          riffSize = 36 + dataSize
-          -- "RIFF"
-          out = [82u8, 73u8, 70u8, 70u8]
-          out = pushLe32 out riffSize
-          -- "WAVEfmt "
-          out = Array.push (Array.push (Array.push (Array.push out 87u8) 65u8) 86u8) 69u8
-          out = Array.push (Array.push (Array.push (Array.push out 102u8) 109u8) 116u8) 32u8
-          out = pushLe32 out 16 -- PCM fmt chunk size
-          out = pushLe16 out 1 -- AudioFormat = PCM
-          out = pushLe16 out w.channels
-          out = pushLe32 out w.sampleRate
-          out = pushLe32 out byteRate
-          out = pushLe16 out blockAlign
-          out = pushLe16 out 16 -- BitsPerSample
-          -- "data"
-          out = Array.push (Array.push (Array.push (Array.push out 100u8) 97u8) 116u8) 97u8
-          out = pushLe32 out dataSize
+      let out = wavHeader w.sampleRate w.channels nSamples
       in Ok (encodePcm16Loop &w.samples 0 nSamples out)
 
 decodePcm16Loop : &Array Byte -> Int -> Int -> Array Float32 -> Array Float32
@@ -237,28 +243,43 @@ decodePcm16Loop bs off rem acc decreases rem =
           f = Math.clampF32 (Float32.fromInt pcm / 32767.0f32) (-1.0f32) 1.0f32
       in decodePcm16Loop bs (off + 2) (rem - 1) (Array.push acc f)
 
+-- The scan remembers the last fmt and data chunks in either order. Validate
+-- frame alignment before converting the byte span into a sample count.
+finishWav : &Array Byte -> Bool -> Int -> Int -> Int -> Int -> Int -> Int -> Result AudioErr Wave
+finishWav bs gotFmt audioFmt ch sr bits dataOff dataSize =
+  case
+    | not gotFmt || dataOff < 0 -> Err TruncatedWav
+    | audioFmt != 1 || bits != 16 || (ch != 1 && ch != 2) || sr <= 0 || sr > 384000 -> Err UnsupportedWavFormat
+    | dataSize % (ch * 2) != 0 -> Err TruncatedWav
+    | otherwise ->
+      let samples = decodePcm16Loop bs dataOff (dataSize / 2) []
+      in Ok (Wave { sampleRate = sr, channels = ch, samples = samples })
+
+-- Skip the alignment byte on odd-sized chunks if present. As before, an
+-- odd final chunk without a pad doesn't by itself invalidate the stream.
+nextChunk : Int -> Int -> Int -> Int
+nextChunk payloadOff size n =
+  let endPos = payloadOff + size
+  in case
+    | endPos < n -> endPos + size % 2
+    | otherwise -> endPos
+
 scanWavChunks :
   &Array Byte -> Int -> Int ->
   Bool -> Int -> Int -> Int -> Int ->
   Int -> Int ->
-  Result AudioErr (Int, Int, Int, Int)
+  Result AudioErr Wave
 scanWavChunks bs pos rem gotFmt audioFmt ch sr bits dataOff dataSize decreases rem =
   case
-    | rem <= 0 || pos + 8 > Array.length bs ->
-      case
-        | gotFmt && dataOff >= 0 ->
-          case
-            | audioFmt == 1 && bits == 16 && (ch == 1 || ch == 2) && sr > 0 && sr <= 384000 -> Ok (sr, ch, dataOff, dataSize)
-            | otherwise -> Err UnsupportedWavFormat
-        | otherwise -> Err TruncatedWav
+    | rem <= 0 || pos > Array.length bs - 8 ->
+      finishWav bs gotFmt audioFmt ch sr bits dataOff dataSize
     | otherwise ->
       let cSize = readLe32U bs (pos + 4)
           payloadOff = pos + 8
       in case
-        | payloadOff + cSize > Array.length bs -> Err TruncatedWav
+        | cSize > Array.length bs - payloadOff -> Err TruncatedWav
         | otherwise ->
-          let pad = cSize % 2
-              nextPos = payloadOff + cSize + pad
+          let nextPos = nextChunk payloadOff cSize (Array.length bs)
           in case
             | fourccEq bs pos 102 109 116 32 -> -- "fmt "
               case
@@ -283,12 +304,7 @@ decodeWav bs =
       case
         | not (fourccEq bs 0 82 73 70 70 && fourccEq bs 8 87 65 86 69) -> Err InvalidWavHeader
         | otherwise ->
-          let (sr, ch, dataOff, dataSize) = try scanWavChunks bs 12 64 False 0 0 0 0 (-1) 0
-          in case
-            | dataSize % (ch * 2) != 0 -> Err TruncatedWav
-            | otherwise ->
-              let samples = decodePcm16Loop bs dataOff (dataSize / 2) []
-              in Ok (Wave { sampleRate = sr, channels = ch, samples = samples })
+          scanWavChunks bs 12 64 False 0 0 0 0 (-1) 0
 
 test_audio_wav_and_mixer : Unit -> Bool
 test_audio_wav_and_mixer () =

@@ -321,13 +321,13 @@ test_hashmap_ops () =
   let m = new ()
       m = update m "a" (\cur -> case cur
         | Nothing -> Just 1
-        | Just n -> Just (n + 1))
+        | Just n -> Just (Int.saturatingAdd n 1))
       m = update m "a" (\cur -> case cur
         | Nothing -> Just 1
-        | Just n -> Just (n + 1))
+        | Just n -> Just (Int.saturatingAdd n 1))
       m = update m "b" (\cur -> case cur
         | Nothing -> Just 10
-        | Just n -> Just (n + 1))
+        | Just n -> Just (Int.saturatingAdd n 1))
       m = update m "c" (\_ -> Nothing)
       okUpd = len &m == 2 && getOr &m &"a" &0 == &2 && getOr &m &"b" &0 == &10 && getOr &m &"z" &99 == &99
       vs = values &m

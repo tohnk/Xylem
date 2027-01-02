@@ -37,6 +37,10 @@ private def testCounts : IO Unit := do
   let [guarded] <- measure guards [("V.xy", "V.hol", strictConditionKindsProof)] | throw <| IO.userError "missing guards"
   let report := Coverage.render [guarded] false false
   check "both kinds of condition are visible" (report.contains "V.soft: traps_unless" && report.contains "V.hard: requires")
+  let records <- measure [("Pair.xy", "core module Pair exposing (P(..), flip)\nrecord P = { x : Int, y : Int }\nflip : P -> Int\nflip p = -p.y\n")]
+    [("Pair.xy", "Pair.hol", "proof Pair\ntraps_unless flip (p : P) : i64Min < p.y /\\ p.y <= i64Max\n")]
+  for text in [Coverage.render records false false, Coverage.renderJson records false false] do
+    check "public contracts retain actual projection names" (text.contains "p.y" && !text.contains "_rf")
   let [steady] <- measure [("V.xy", steadyModule)] [] | throw <| IO.userError "missing steady"
   check "higher-order proof is conditional" (steady.api matches [("V.steady", .conditional none true)])
   let some (_, caller, _) := steadyCallers.head? | throw <| IO.userError "missing clock"

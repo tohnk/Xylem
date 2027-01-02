@@ -25,9 +25,24 @@ Zero `sorry`, zero `admit`, zero custom axioms.
 /-- `runTactic` ALWAYS rejects unreplaced `by hammer` placeholders (proof synthesis is strictly
     offline; the LCF verifier never invokes external solvers or trusts `by hammer`). -/
 theorem runTactic_rejects_hammer (file : String) (line : Nat) (thy : HolTheory)
-    (namedHyps : List (String × HolTerm)) (provedThms : List (String × Thm)) (goal : HolTerm) :
-    ∃ err, runTactic file line thy namedHyps provedThms .hammer goal = .error err :=
+    (namedHyps : List (String × HolTerm)) (provedThms : List (String × Thm)) (goal : HolTerm) (start stop : Nat) :
+    ∃ err, runTactic file line thy namedHyps provedThms (.hammer start stop) goal = .error err :=
   ⟨_, rfl⟩
+
+/-- Replay of a tactic or a structured plan never changes the target conclusion
+    or depends on a premise outside the captured context. -/
+theorem replayHammerProof_exact (target : HammerTarget) (text : String) (th : Thm)
+    (h : replayHammerProof target text = .ok th) :
+    alphaEq 1024 th.concl target.goal = true ∧
+    ∀ p ∈ th.hyps, ∃ q ∈ target.hyps, alphaEq 1024 p q.2 = true := by
+  unfold replayHammerProof at h
+  split at h
+  · contradiction
+  · split at h
+    · cases h
+      rename_i ok
+      simpa only [Bool.and_eq_true, List.all_eq_true, List.any_eq_true] using ok
+    · contradiction
 
 private theorem verifyModuleBody_enforces_requires_boundary
     (tm : TModule) (proofFile? proofSrc? : Option String) (noTrapsInCore : Bool)
@@ -661,6 +676,8 @@ theorem runIsarDecls_theorems_closed (tm : TModule) (proofFile : String) (thy : 
             · rw [List.mem_singleton.mp hNew]; exact hHypsNil
   | dischargeAllDecl tac ln =>
     dsimp only at hStep
+    split at hStep
+    · cases hStep
     refine foldlM_except_prop_mem _
       (fun (st : List (String × Thm) × List (String × Thm) × List (String × Thm)) =>
         ∀ item ∈ st.2.1, item.2.hyps = [])
@@ -713,9 +730,9 @@ theorem runIsarDecls_theorems_closed (tm : TModule) (proofFile : String) (thy : 
 
 theorem runAutoDischargeVCs_preserves_closed (tm : TModule) (thy : HolTheory)
     (obligations : List ProofObligation) (autoDischarge : Bool)
-    (dVCs0 thms0 dVCsFin thmsFin : List (String × Thm))
+    (dVCs0 thms0 dVCsFin thmsFin : List (String × Thm)) {summaries : List (String × Thm)}
     (hInit : ∀ item ∈ thms0, item.2.hyps = [])
-    (hOk : runAutoDischargeVCs tm thy obligations autoDischarge (dVCs0, thms0) = .ok (dVCsFin, thmsFin)) :
+    (hOk : runAutoDischargeVCs tm thy obligations autoDischarge (dVCs0, thms0) summaries = .ok (dVCsFin, thmsFin)) :
     ∀ item ∈ thmsFin, item.2.hyps = [] := by
   unfold runAutoDischargeVCs at hOk
   split at hOk
@@ -940,14 +957,14 @@ private theorem verifyModuleBody_core_rejects_undischarged_vc
   have hCC : (Layer.core == Layer.core) = true := rfl
   have hValNil : ∀ f b, validateIsarPreconds tm f b [] = .ok [] := fun _ _ => rfl
   have hRunNil : ∀ f th obs ups, runIsarDecls tm f th obs ups [] = .ok ([], [], []) := fun _ _ _ _ => rfl
-  have hAutoF : ∀ th obs init, runAutoDischargeVCs tm th obs false init = .ok init := by
-    intro th obs init; unfold runAutoDischargeVCs; simp
+  have hAutoF : ∀ th obs init sums, runAutoDischargeVCs tm th obs false init sums = .ok init := by
+    intro th obs init sums; unfold runAutoDischargeVCs; simp
   unfold verifyModuleBody
   rw [hCore]
   simp only [bind, Except.bind, pure, Except.pure, throw, throwThe, MonadExceptOf.throw,
     hCF, hCS, hCI, hCC, Option.isSome_none, Option.isNone_none,
     Bool.false_and, Bool.or_false, Bool.false_eq_true, ↓reduceIte,
-    List.filter_nil, exportWithPreconditions, List.isEmpty_nil, hExp, hValNil, hRunNil, hAutoF]
+    List.filter_nil, exportWithPreconditions, List.isEmpty_nil, hExp, hValNil, Bool.and_false, Bool.not_false, Bool.true_or, withEarlyTermination, hRunNil, hAutoF]
   cases hObs : exp.obligations with
   | nil => exact absurd hObs hNonEmpty
   | cons vc rest =>

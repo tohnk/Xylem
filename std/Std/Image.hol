@@ -1,0 +1,505 @@
+proof Std.Image
+
+traps_unless fillRectRow (img : Image) (y : Int) (x : Int) (rem : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte) : x + rem <= i64Max
+traps_unless fillRectLoop (img : Image) (x0 : Int) (w : Int) (y : Int) (remY : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte) : x0 + w <= i64Max /\ y + remY <= i64Max
+traps_unless byteAt (bs : Array Byte) (i : Int) : 0 <= i /\ i < Array.length bs
+traps_unless toRgbaU32Loop (px : Array Byte) (i : Int) (rem : Int) (acc : Array UInt32) : 0 <= i /\ (i + rem) * 4 <= Array.length px
+traps_unless readBe32 (bs : Array Byte) (off : Int) : 0 <= off /\ off + 4 <= Array.length bs
+traps_unless readLe32U (bs : Array Byte) (off : Int) : 0 <= off /\ off + 4 <= Array.length bs
+traps_unless readLe32S (bs : Array Byte) (off : Int) : 0 <= off /\ off + 4 <= Array.length bs
+traps_unless readLe16U (bs : Array Byte) (off : Int) : 0 <= off /\ off + 2 <= Array.length bs
+traps_unless qoiEncodeLoop (px : Array Byte) (i : Int) (rem : Int) (pr : Byte) (pg : Byte) (pb : Byte) (pa : Byte) (run : Int) (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte) :
+  0 <= i /\ (i + rem) * 4 <= Array.length px /\ 0 <= run /\ run < 62 /\ Array.length tbl = 64
+traps_unless qoiDecodeLoop (bs : Array Byte) (pos : Int) (dataEnd : Int) (remPixels : Int) (pr : Byte) (pg : Byte) (pb : Byte) (pa : Byte) (run : Int) (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte) :
+  0 <= pos /\ dataEnd + 8 <= Array.length bs /\ Array.length tbl = 64
+traps_unless bmpEncodeRow (px : Array Byte) (off : Int) (rem : Int) (out : Array Byte) : 0 <= off /\ off + 4 * rem <= Array.length px
+traps_unless bmpEncodeRows (px : Array Byte) (w : Int) (remaining : Int) (out : Array Byte) : 0 < w /\ w <= 8192 /\ remaining <= Array.length px
+traps_unless bmpStride (w : Int) (bpp : Int) : 0 < w /\ w <= 8192
+traps_unless bmpDecodeRow (bs : Array Byte) (off : Int) (bpp : Int) (rem : Int) (out : Array Byte) :
+  0 <= off /\ (case | bpp = 32 -> off + rem * 4 <= Array.length bs | otherwise -> off + rem * 3 <= Array.length bs)
+traps_unless bmpDecodeRowsExact (bs : Array Byte) (dataOff : Int) (stride : Int) (w : Int) (bpp : Int) (topDown : Bool) (remaining : Int) (out : Array Byte) :
+  0 <= dataOff /\ dataOff + remaining <= Array.length bs /\ 0 < stride /\
+  (case | bpp = 32 -> w * 4 <= stride | otherwise -> w * 3 <= stride)
+traps_unless bmpHeight (raw : Int) : i64Min < raw
+
+theorem pixelOffset_range :
+  forall (w : Int) (h : Int) (x : Int) (y : Int).
+    -1 <= pixelOffset w h x y /\ pixelOffset w h x y <= i64Max - 3
+  by grind [pixelOffset]
+
+theorem clipEnd_range :
+  forall (x : Int) (s : Int) (n : Int) (c : Int). inI64 x -> inI64 s ->
+    0 <= clipEnd x s n c /\ clipEnd x s n c <= i64Max
+  by grind [clipEnd]
+
+theorem fillInitLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (r : Byte) (g : Byte) (b : Byte) (a : Byte) (px : Array Byte).
+    Array.length (fillInitLoop n r g b a px) = Array.length px + n * 4
+proof
+  induct_int n >= 0 with ih =>
+    by grind [fillInitLoop]
+qed
+
+theorem fillInitLoop_step :
+  forall (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte) (px : Array Byte).
+    0 < n -> fillInitLoop n r g b a px = fillInitLoop (n - 1) r g b a
+      (Array.push (Array.push (Array.push (Array.push px r) g) b) a)
+  by grind [fillInitLoop]
+
+theorem fillInitLoop_done :
+  forall (r : Byte) (g : Byte) (b : Byte) (a : Byte) (px : Array Byte).
+    fillInitLoop 0 r g b a px = px
+  by grind [fillInitLoop]
+
+theorem new_empty :
+  forall (w : Int) (h : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    w <= 0 \/ h <= 0 \/ 8192 < w \/ 8192 < h -> new w h r g b a = Image 0 0 ([] : Array Byte)
+  by grind [new]
+
+theorem new_exact :
+  forall (w : Int) (h : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    0 < w /\ w <= 8192 /\ 0 < h /\ h <= 8192 ->
+    new w h r g b a = Image w h (fillInitLoop (w * h) r g b a ([] : Array Byte))
+  by grind [new]
+
+theorem new_length :
+  forall (w : Int) (h : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    0 < w /\ w <= 8192 /\ 0 < h /\ h <= 8192 ->
+    Array.length (new w h r g b a).pixels = w * h * 4
+  by grind [new, fillInitLoop_length]
+
+theorem pixelOffset_exact :
+  forall (w : Int) (h : Int) (x : Int) (y : Int).
+    pixelOffset w h x y =
+      (case | 0 <= x /\ x < w /\ 0 <= y /\ y < h /\ ((w <= 8192 /\ y < 8192) \/ (x < i64Max / 4 /\ y <= (i64Max / 4 - 1 - x) / w)) -> (y * w + x) * 4
+            | otherwise -> -1)
+  by grind [pixelOffset]
+
+theorem getPixel_missing :
+  forall (w : Int) (h : Int) (xs : Array Byte) (x : Int) (y : Int).
+    pixelOffset w h x y < 0 \/ Array.length xs <= pixelOffset w h x y + 3 ->
+    getPixel (Image w h xs) x y = (0u8, 0u8, 0u8, 0u8)
+  by grind [getPixel]
+
+theorem setPixel_missing :
+  forall (w : Int) (h : Int) (xs : Array Byte) (x : Int) (y : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    pixelOffset w h x y < 0 \/ Array.length xs <= pixelOffset w h x y + 3 ->
+    setPixel (Image w h xs) x y r g b a = Image w h xs
+  by grind [setPixel]
+
+theorem getPixel_rgba :
+  forall (w : Int) (h : Int) (xs : Array Byte) (x : Int) (y : Int) (i : Int).
+    pixelOffset w h x y = i -> 0 <= i /\ i + 3 < Array.length xs ->
+    getPixel (Image w h xs) x y = (Array.get xs i, Array.get xs (i + 1), Array.get xs (i + 2), Array.get xs (i + 3))
+  by grind [getPixel]
+
+theorem setPixel_rgba :
+  forall (w : Int) (h : Int) (xs : Array Byte) (x : Int) (y : Int) (i : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    pixelOffset w h x y = i -> 0 <= i /\ i + 3 < Array.length xs ->
+    setPixel (Image w h xs) x y r g b a =
+      Image w h (Array.set (Array.set (Array.set (Array.set xs i r) (i + 1) g) (i + 2) b) (i + 3) a)
+  by grind [setPixel]
+
+theorem getPixel_setPixel :
+  forall (w : Int) (h : Int) (xs : Array Byte) (x : Int) (y : Int) (i : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    pixelOffset w h x y = i -> 0 <= i /\ i + 3 < Array.length xs ->
+    getPixel (setPixel (Image w h xs) x y r g b a) x y = (r, g, b, a)
+  by grind [getPixel, setPixel]
+
+theorem setPixel_other :
+  forall (w : Int) (h : Int) (xs : Array Byte) (x : Int) (y : Int) (i : Int) (j : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    pixelOffset w h x y = i -> 0 <= j /\ j < Array.length xs -> j < i \/ i + 3 < j ->
+    Array.get (setPixel (Image w h xs) x y r g b a).pixels j = Array.get xs j
+  by grind [setPixel]
+
+theorem clipEnd_exact :
+  forall (x : Int) (s : Int) (n : Int) (c : Int) (hi : Int) (stop : Int).
+    (case | n < c -> n | otherwise -> c) = hi ->
+    (case | 0 <= x /\ i64Max - x < s -> i64Max | otherwise -> x + s) = stop ->
+    clipEnd x s n c =
+      (case | s <= 0 \/ n <= 0 \/ c <= 0 -> 0
+            | hi <= stop -> hi | stop <= 0 -> 0 | otherwise -> stop)
+  by grind [clipEnd]
+
+theorem fillRectRow_step :
+  forall (img : Image) (y : Int) (x : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    x + n <= i64Max -> fillRectRow img y x n r g b a =
+      (case | n <= 0 -> img
+            | otherwise -> fillRectRow (setPixel img x y r g b a) y (x + 1) (n - 1) r g b a)
+  by grind [fillRectRow]
+
+theorem fillRectLoop_step :
+  forall (img : Image) (x : Int) (w : Int) (y : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    x + w <= i64Max /\ y + n <= i64Max -> fillRectLoop img x w y n r g b a =
+      (case | n <= 0 -> img
+            | otherwise -> fillRectLoop (fillRectRow img y x w r g b a) x w (y + 1) (n - 1) r g b a)
+  by grind [fillRectLoop]
+
+theorem rowCapacity_exact :
+  forall (c : Int) (w : Int). rowCapacity c w = (case | w <= 0 \/ c <= 0 -> 0 | otherwise -> (c - 1) / w + 1)
+  by grind [rowCapacity]
+
+theorem fillRect_start :
+  forall (img : Image) (x : Int) (y : Int) (w : Int) (h : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (x0 : Int) (y0 : Int) (x1 : Int) (y1 : Int).
+    (case | x < 0 -> 0 | otherwise -> x) = x0 -> (case | y < 0 -> 0 | otherwise -> y) = y0 ->
+    clipEnd x w img.width (Array.length img.pixels / 4) = x1 ->
+    clipEnd y h img.height (rowCapacity (Array.length img.pixels / 4) img.width) = y1 ->
+    fillRect img x y w h r g b a =
+      (case | x1 <= x0 \/ y1 <= y0 -> img
+            | otherwise -> fillRectLoop img x0 (x1 - x0) y0 (y1 - y0) r g b a)
+  by grind [fillRect]
+
+theorem byteAt_range :
+  forall (xs : Array Byte) (i : Int). 0 <= i /\ i < Array.length xs -> 0 <= byteAt xs i /\ byteAt xs i <= 255
+  by grind [byteAt]
+
+theorem byteAt_exact :
+  forall (xs : Array Byte) (i : Int). 0 <= i /\ i < Array.length xs ->
+    byteAt xs i = Byte.toInt (Array.get xs i)
+  by grind [byteAt]
+
+theorem toRgbaU32Loop_length :
+  forall (n : Int). 0 <= n ->
+  forall (px : Array Byte) (i : Int) (acc : Array UInt32).
+    0 <= i /\ (i + n) * 4 <= Array.length px ->
+    Array.length (toRgbaU32Loop px i n acc) = Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [toRgbaU32Loop]
+qed
+
+theorem toRgbaU32Loop_get :
+  forall (n : Int). 0 <= n ->
+  forall (px : Array Byte) (i : Int) (acc : Array UInt32) (j : Int).
+    0 <= i /\ (i + n) * 4 <= Array.length px /\ Array.length acc = i /\ 0 <= j /\ j < i + n ->
+    Array.get (toRgbaU32Loop px i n acc) j =
+      (case | j < i -> Array.get acc j
+            | otherwise -> UInt32.bitOr
+                (UInt32.bitOr (UInt32.wrappingFromInt (byteAt px (j * 4))) (UInt32.shl (UInt32.wrappingFromInt (byteAt px (j * 4 + 1))) 8))
+                (UInt32.bitOr (UInt32.shl (UInt32.wrappingFromInt (byteAt px (j * 4 + 2))) 16) (UInt32.shl (UInt32.wrappingFromInt (byteAt px (j * 4 + 3))) 24)))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [toRgbaU32Loop]
+qed
+
+theorem packPixels_exact :
+  forall (px : Array Byte) (w : Int) (h : Int).
+    packPixels px w h = (case | w <= 0 \/ h <= 0 \/ Array.length px / 4 / w < h -> ([] : Array UInt32)
+                             | otherwise -> toRgbaU32Loop px 0 (h * w) ([] : Array UInt32))
+  by grind [packPixels]
+
+theorem toRgbaU32_exact :
+  forall (px : Array Byte) (w : Int) (h : Int).
+    toRgbaU32 (Image w h px) =
+      (case | w < 0 /\ h < 0 /\ i64Min < w /\ i64Min < h -> packPixels px (-w) (-h)
+            | otherwise -> packPixels px w h)
+  by grind [toRgbaU32]
+
+-- A public law for images in the constructor's domain. It also applies
+-- to a partial record when the specified four bytes are present.
+theorem read_written :
+  forall (w : Int) (h : Int) (xs : Array Byte) (x : Int) (y : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    0 < w /\ w <= 8192 /\ 0 <= x /\ x < w /\ 0 <= y /\ y < h /\ y < 8192 ->
+    (y * w + x) * 4 + 3 < Array.length xs ->
+    getPixel (setPixel (Image w h xs) x y r g b a) x y = (r, g, b, a)
+  by grind [getPixel, setPixel, pixelOffset]
+
+theorem untouched_byte :
+  forall (w : Int) (h : Int) (xs : Array Byte) (x : Int) (y : Int) (j : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    0 < w /\ w <= 8192 /\ 0 <= x /\ x < w /\ 0 <= y /\ y < h /\ y < 8192 ->
+    0 <= j /\ j < Array.length xs -> j < (y * w + x) * 4 \/ (y * w + x) * 4 + 3 < j ->
+    Array.get (setPixel (Image w h xs) x y r g b a).pixels j = Array.get xs j
+  by grind [setPixel, pixelOffset]
+
+-- Header reads operate in mathematical integers, including the full
+-- range of 32-bit offsets and both signs of BMP heights.
+theorem readLe32U_range :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 4 <= Array.length bs ->
+    0 <= readLe32U bs i /\ readLe32U bs i <= 4294967295
+  by grind [readLe32U, byteAt_range]
+
+theorem readLe32S_range :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 4 <= Array.length bs ->
+    -2147483648 <= readLe32S bs i /\ readLe32S bs i <= 2147483647
+  by grind [readLe32S, readLe32U_range]
+
+theorem qoiHash_range :
+  forall (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    0 <= qoiHash r g b a /\ qoiHash r g b a < 64
+  by grind [qoiHash]
+
+theorem signedDiff8_range :
+  forall (n : Int). -128 <= signedDiff8 n /\ signedDiff8 n < 128
+  by grind [signedDiff8]
+
+theorem bmpStride_range :
+  forall (w : Int) (bpp : Int). 0 < w /\ w <= 8192 ->
+    1 <= bmpStride w bpp /\ bmpStride w bpp <= 32768 /\
+    (case | bpp = 32 -> w * 4 <= bmpStride w bpp | otherwise -> w * 3 <= bmpStride w bpp)
+  by grind [bmpStride]
+
+theorem readBe32_exact :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 4 <= Array.length bs ->
+    readBe32 bs i = byteAt bs i * 16777216 + byteAt bs (i+1) * 65536 + byteAt bs (i+2) * 256 + byteAt bs (i+3)
+  by grind [readBe32]
+
+theorem readLe32U_exact :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 4 <= Array.length bs ->
+    readLe32U bs i = byteAt bs i + byteAt bs (i+1) * 256 + byteAt bs (i+2) * 65536 + byteAt bs (i+3) * 16777216
+  by grind [readLe32U]
+
+theorem readLe32S_exact :
+  forall (bs : Array Byte) (i : Int) (u : Int). 0 <= i /\ i + 4 <= Array.length bs -> readLe32U bs i = u ->
+    readLe32S bs i = (case | 2147483648 <= u -> u - 4294967296 | otherwise -> u)
+  by grind [readLe32S]
+
+theorem readLe16U_exact :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 2 <= Array.length bs ->
+    readLe16U bs i = byteAt bs i + byteAt bs (i+1) * 256
+  by grind [readLe16U]
+
+theorem pushLe16_exact :
+  forall (bs : Array Byte) (x : Int).
+    pushLe16 bs x = Array.push (Array.push bs (Byte.wrappingFromInt (x % 256))) (Byte.wrappingFromInt (x / 256 % 256))
+  by grind [pushLe16]
+
+theorem pushLe32_exact :
+  forall (bs : Array Byte) (x : Int).
+    pushLe32 bs x = Array.push (Array.push (Array.push (Array.push bs (Byte.wrappingFromInt (x % 256)))
+      (Byte.wrappingFromInt (x / 256 % 256))) (Byte.wrappingFromInt (x / 65536 % 256))) (Byte.wrappingFromInt (x / 16777216 % 256))
+  by grind [pushLe32]
+
+theorem pushBe32_exact :
+  forall (bs : Array Byte) (x : Int).
+    pushBe32 bs x = Array.push (Array.push (Array.push (Array.push bs (Byte.wrappingFromInt (x / 16777216 % 256)))
+      (Byte.wrappingFromInt (x / 65536 % 256))) (Byte.wrappingFromInt (x / 256 % 256))) (Byte.wrappingFromInt (x % 256))
+  by grind [pushBe32]
+
+theorem bmpHeight_exact :
+  forall (raw : Int). i64Min < raw -> bmpHeight raw = (case | raw < 0 -> -raw | otherwise -> raw)
+  by grind [bmpHeight]
+
+theorem bmpStride_exact :
+  forall (w : Int) (bpp : Int). 0 < w /\ w <= 8192 ->
+    bmpStride w bpp = (case | bpp = 32 -> w * 4 | otherwise -> (w * 3 + 3) / 4 * 4)
+  by grind [bmpStride]
+
+theorem bmpEncodeRow_step :
+  forall (px : Array Byte) (i : Int) (n : Int) (out : Array Byte).
+    0 <= i /\ i + 4 * n <= Array.length px ->
+    bmpEncodeRow px i n out = (case | n <= 0 -> out
+      | otherwise -> bmpEncodeRow px (i + 4) (n - 1)
+        (Array.push (Array.push (Array.push (Array.push out (Array.get px (i + 2))) (Array.get px (i + 1)))
+          (Array.get px i)) (Array.get px (i + 3))))
+  by grind [bmpEncodeRow]
+
+theorem bmpEncodeRows_step :
+  forall (px : Array Byte) (w : Int) (k : Int) (out : Array Byte).
+    0 < w /\ w <= 8192 /\ k <= Array.length px ->
+    bmpEncodeRows px w k out = (case | k < w * 4 -> out
+      | otherwise -> bmpEncodeRows px w (k - w * 4) (bmpEncodeRow px (k - w * 4) w out))
+  by grind [bmpEncodeRows]
+
+theorem bmpDecodeRow_bgra :
+  forall (bs : Array Byte) (i : Int) (n : Int) (out : Array Byte).
+    0 <= i /\ i + n * 4 <= Array.length bs ->
+    bmpDecodeRow bs i 32 n out = (case | n <= 0 -> out
+      | otherwise -> bmpDecodeRow bs (i + 4) 32 (n - 1)
+        (Array.push (Array.push (Array.push (Array.push out (Array.get bs (i + 2))) (Array.get bs (i + 1)))
+          (Array.get bs i)) (Array.get bs (i + 3))))
+  by grind [bmpDecodeRow]
+
+theorem bmpDecodeRow_bgr :
+  forall (bs : Array Byte) (i : Int) (n : Int) (out : Array Byte).
+    0 <= i /\ i + n * 3 <= Array.length bs ->
+    bmpDecodeRow bs i 24 n out = (case | n <= 0 -> out
+      | otherwise -> bmpDecodeRow bs (i + 3) 24 (n - 1)
+        (Array.push (Array.push (Array.push (Array.push out (Array.get bs (i + 2))) (Array.get bs (i + 1)))
+          (Array.get bs i)) 255u8))
+  by grind [bmpDecodeRow]
+
+theorem bmpDecodeRows_step :
+  forall (bs : Array Byte) (i : Int) (s : Int) (w : Int) (bpp : Int) (top : Bool) (k : Int) (out : Array Byte).
+    0 <= i /\ i + k <= Array.length bs /\ 0 < s /\ (case | bpp = 32 -> w * 4 <= s | otherwise -> w * 3 <= s) ->
+    bmpDecodeRowsExact bs i s w bpp top k out = (case | k < s -> out
+      | otherwise -> bmpDecodeRowsExact bs (case | top -> i + s | otherwise -> i) s w bpp top (k - s)
+        (bmpDecodeRow bs (case | top -> i | otherwise -> i + (k - s)) bpp w out))
+  by grind [bmpDecodeRowsExact]
+
+theorem qoiHash_exact :
+  forall (r : Byte) (g : Byte) (b : Byte) (a : Byte).
+    qoiHash r g b a = (Byte.toInt r * 3 + Byte.toInt g * 5 + Byte.toInt b * 7 + Byte.toInt a * 11) % 64
+  by grind [qoiHash]
+
+theorem signedDiff8_exact :
+  forall (k : Int). signedDiff8 k = (case | k % 256 < 128 -> k % 256 | otherwise -> k % 256 - 256)
+  by grind [signedDiff8]
+
+theorem decodeQoi_short :
+  forall (bs : Array Byte). Array.length bs < 22 -> decodeQoi bs = (Err TruncatedData : Result ImageErr Image)
+  by grind [decodeQoi]
+
+theorem decodeBmp_short :
+  forall (bs : Array Byte). Array.length bs < 54 -> decodeBmp bs = (Err TruncatedData : Result ImageErr Image)
+  by grind [decodeBmp]
+
+-- RUN is a write to the index, even for the initial opaque black.
+theorem qoiDecode_run :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte).
+    0 <= p /\ p < end /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    192 <= byteAt bs p /\ byteAt bs p <= 253 ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out =
+      qoiDecodeLoop bs (p+1) end (n-1) r g b a (byteAt bs p % 64)
+        (Array.set tbl (qoiHash r g b a) (r, g, b, a)) (Array.push (Array.push (Array.push (Array.push out r) g) b) a)
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_repeat :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (run : Int) (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte).
+    0 <= p /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 -> 0 < run ->
+    qoiDecodeLoop bs p end n r g b a run tbl out =
+      qoiDecodeLoop bs p end (n-1) r g b a (run-1) tbl (Array.push (Array.push (Array.push (Array.push out r) g) b) a)
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_eof :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte).
+    0 <= p /\ end <= p /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out = (Err TruncatedData : Result ImageErr (Array Byte, Int))
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_index :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte)
+         (u : Byte) (v : Byte) (w : Byte) (x : Byte).
+    0 <= p /\ p < end /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    0 <= byteAt bs p /\ byteAt bs p < 64 -> Array.get tbl (byteAt bs p) = (u, v, w, x) ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out =
+      qoiDecodeLoop bs (p+1) end (n-1) u v w x 0 tbl (Array.push (Array.push (Array.push (Array.push out u) v) w) x)
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_done :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte).
+    0 <= p /\ end + 8 <= Array.length bs /\ Array.length tbl = 64 ->
+    qoiDecodeLoop bs p end 0 r g b a n tbl out = (Ok (out, p) : Result ImageErr (Array Byte, Int))
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_rgb_short :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte).
+    0 <= p /\ p < end /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    byteAt bs p = 254 -> end <= p + 3 ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out = (Err TruncatedData : Result ImageErr (Array Byte, Int))
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_rgb :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte)
+         (u : Byte) (v : Byte) (w : Byte).
+    0 <= p /\ p < end /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    byteAt bs p = 254 -> p + 4 <= end ->
+    Array.get bs (p+1) = u ->
+    Array.get bs (p+2) = v ->
+    Array.get bs (p+3) = w ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out =
+      qoiDecodeLoop bs (p+4) end (n-1) u v w a 0
+        (Array.set tbl (qoiHash u v w a) (u, v, w, a)) (Array.push (Array.push (Array.push (Array.push out u) v) w) a)
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_rgba_short :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte).
+    0 <= p /\ p < end /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    byteAt bs p = 255 -> end <= p + 4 ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out = (Err TruncatedData : Result ImageErr (Array Byte, Int))
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_rgba :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte)
+         (u : Byte) (v : Byte) (w : Byte) (x : Byte).
+    0 <= p /\ p < end /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    byteAt bs p = 255 -> p + 5 <= end ->
+    Array.get bs (p+1) = u ->
+    Array.get bs (p+2) = v ->
+    Array.get bs (p+3) = w ->
+    Array.get bs (p+4) = x ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out =
+      qoiDecodeLoop bs (p+5) end (n-1) u v w x 0
+        (Array.set tbl (qoiHash u v w x) (u, v, w, x)) (Array.push (Array.push (Array.push (Array.push out u) v) w) x)
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_diff :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte)
+         (u : Byte) (v : Byte) (w : Byte).
+    0 <= p /\ p < end /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    64 <= byteAt bs p /\ byteAt bs p < 128 -> p + 1 <= end ->
+    Byte.wrappingFromInt (Byte.toInt r + (byteAt bs p / 16 % 4 - 2)) = u ->
+    Byte.wrappingFromInt (Byte.toInt g + (byteAt bs p / 4 % 4 - 2)) = v ->
+    Byte.wrappingFromInt (Byte.toInt b + (byteAt bs p % 4 - 2)) = w ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out =
+      qoiDecodeLoop bs (p+1) end (n-1) u v w a 0
+        (Array.set tbl (qoiHash u v w a) (u, v, w, a)) (Array.push (Array.push (Array.push (Array.push out u) v) w) a)
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_luma_short :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte).
+    0 <= p /\ p < end /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    128 <= byteAt bs p /\ byteAt bs p < 192 -> end <= p + 1 ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out = (Err TruncatedData : Result ImageErr (Array Byte, Int))
+  by grind [qoiDecodeLoop]
+
+theorem qoiDecode_luma :
+  forall (bs : Array Byte) (p : Int) (end : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte)
+         (u : Byte) (v : Byte) (w : Byte).
+    0 <= p /\ p < end /\ end + 8 <= Array.length bs /\ 0 < n /\ Array.length tbl = 64 ->
+    128 <= byteAt bs p /\ byteAt bs p < 192 -> p + 2 <= end ->
+    Byte.wrappingFromInt (Byte.toInt r + (byteAt bs p % 64 - 32) + (byteAt bs (p+1) / 16 - 8)) = u ->
+    Byte.wrappingFromInt (Byte.toInt g + (byteAt bs p % 64 - 32)) = v ->
+    Byte.wrappingFromInt (Byte.toInt b + (byteAt bs p % 64 - 32) + (byteAt bs (p+1) % 16 - 8)) = w ->
+    qoiDecodeLoop bs p end n r g b a 0 tbl out =
+      qoiDecodeLoop bs (p+2) end (n-1) u v w a 0
+        (Array.set tbl (qoiHash u v w a) (u, v, w, a)) (Array.push (Array.push (Array.push (Array.push out u) v) w) a)
+  by grind [qoiDecodeLoop]
+
+theorem qoiRgb_exact :
+  forall (out : Array Byte) (pr : Byte) (pg : Byte) (pb : Byte) (r : Byte) (g : Byte) (b : Byte)
+         (dr : Int) (dg : Int) (db : Int) (rg : Int) (bg : Int).
+    signedDiff8 (Byte.toInt r - Byte.toInt pr) = dr ->
+    signedDiff8 (Byte.toInt g - Byte.toInt pg) = dg ->
+    signedDiff8 (Byte.toInt b - Byte.toInt pb) = db ->
+    signedDiff8 (dr - dg) = rg -> signedDiff8 (db - dg) = bg ->
+    qoiRgb out pr pg pb r g b =
+      (case | -2 <= dr /\ dr <= 1 /\ -2 <= dg /\ dg <= 1 /\ -2 <= db /\ db <= 1 ->
+              Array.push out (Byte.wrappingFromInt (64 + (dr+2)*16 + (dg+2)*4 + (db+2)))
+            | -32 <= dg /\ dg <= 31 /\ -8 <= rg /\ rg <= 7 /\ -8 <= bg /\ bg <= 7 ->
+              Array.push (Array.push out (Byte.wrappingFromInt (128 + (dg+32)))) (Byte.wrappingFromInt ((rg+8)*16 + (bg+8)))
+            | otherwise -> Array.push (Array.push (Array.push (Array.push out 254u8) r) g) b)
+  by grind [qoiRgb]
+
+theorem qoiEncode_done :
+  forall (px : Array Byte) (i : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (run : Int) (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte).
+    0 <= i /\ i * 4 <= Array.length px /\ 0 <= run /\ run < 62 /\ Array.length tbl = 64 ->
+    qoiEncodeLoop px i 0 r g b a run tbl out =
+      Array.push (Array.push (Array.push (Array.push (Array.push (Array.push (Array.push (Array.push
+        (case | 0 < run -> Array.push out (Byte.wrappingFromInt (192+(run-1))) | otherwise -> out)
+        0u8) 0u8) 0u8) 0u8) 0u8) 0u8) 0u8) 1u8
+  by grind [qoiEncodeLoop]
+
+theorem qoiEncode_run :
+  forall (px : Array Byte) (i : Int) (n : Int) (r : Byte) (g : Byte) (b : Byte) (a : Byte)
+         (run : Int) (tbl : Array (Byte, Byte, Byte, Byte)) (out : Array Byte).
+    0 <= i /\ 0 < n /\ (i+n) * 4 <= Array.length px /\ 0 <= run /\ run < 62 /\ Array.length tbl = 64 ->
+    Array.get px (i*4) = r -> Array.get px (i*4+1) = g -> Array.get px (i*4+2) = b -> Array.get px (i*4+3) = a ->
+    qoiEncodeLoop px i n r g b a run tbl out =
+      (case | run = 61 -> qoiEncodeLoop px (i+1) (n-1) r g b a 0 tbl (Array.push out (Byte.wrappingFromInt 253))
+            | otherwise -> qoiEncodeLoop px (i+1) (n-1) r g b a (run+1) tbl out)
+  by grind [qoiEncodeLoop]

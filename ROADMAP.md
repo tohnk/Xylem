@@ -1,0 +1,854 @@
+# Xylem roadmap
+
+[THESIS.md](THESIS.md) explains the design. [SPEC.md §8](SPEC.md#8-staged-lean-4-compiler-milestones)
+tracks implementation milestones. This document sets priorities for upcoming work, not new
+language rules or a list of features available today.
+
+## Next: proof automation and standard-library proofs
+
+**The author chooses the property. The hammer should find a readable proof that still checks
+with every external solver removed.** Keep the executable language small. Use real library
+properties to decide which automation to build, rather than waiting for a complete prover suite.
+
+Borrow premise selection, parallel search and proof minimization from
+[Isabelle/Sledgehammer](https://isabelle.in.tum.de/website-Isabelle2026/dist/Isabelle2026/doc/sledgehammer.pdf)
+and combine them with the mix of native tactics and external provers in
+[LeanHammer](https://github.com/JOSHCLUNE/LeanHammer#components). Generate ordinary Xylem
+`.hol` proofs, not Lean or Isabelle proofs. Solvers help discover proofs; only Xylem's HOL
+kernel can certify them.
+
+### Development sequence
+
+1. **Reliable interactive search — implemented.** [`xylem hammer`](README.md#finding-a-proof-with-xylem-hammer)
+   tries native tactics and selected facts before starting optional solvers. Inspect local
+   adapters with `--list-solvers`. The driver bounds concurrent jobs and elapsed search time
+   per goal, handles replies as they arrive and cancels unnecessary workers. It distinguishes
+   checked witnesses from candidate values, timeouts, inconclusive searches and solver proofs
+   it cannot reconstruct. Suggestions replay offline in the complete proof file. The
+   [regression suite](Tests/Hammer.lean) includes simulated slow and dishonest workers as
+   well as an equational smoke test for each installed adapter.
+2. **Behavioral benchmark — implemented.** [Std.Int](std/Std/Int.hol) has checked laws
+   for all six functions. The [benchmark](#behavioral-benchmark) tests discovery, replay,
+   rejection of incorrect implementations and reuse by an importing module.
+3. **Native proof planning — implemented.** [Bounded search](Xylem/Pure/HammerPlan.lean)
+   builds ordinary Isar proofs from introductions, assumptions, conjunctions, Boolean and
+   disjunction splits, lemma application, unfolding, structural induction and strong integer
+   induction. The existing tactics solve the leaves. Both [structural benchmarks](#structural-benchmark) now pass
+   natively from the statements alone, without additional trusted rules.
+4. **Broader library proofs — in progress.** [Maybe and Result](#maybe-and-result-benchmark)
+   have behavioral laws for all 20 functions. [Array](#array-benchmark) now covers six
+   transformations, including exact filtering and heapsort correctness. [String](#string-benchmark)
+   covers exact byte search, containment, signed decimal parsing, UTF-8 ranges,
+   stripping, replacement and splitting/rejoining. [Path](#path-benchmark) reuses
+   these laws for lexical decomposition, joining, extensions and normalization.
+   [Bytes](#bytes-benchmark) covers raw byte search, hex and fixed-width binary fields.
+   [Base64](#base64-benchmark) and [UUID](#uuid-benchmark) cover canonical text
+   encodings. [HashMap](#hashmap-benchmark) checks probing and updates, followed
+   by [Args](#args-benchmark) for tokenization and queries. [Date](#date-benchmark)
+   checks signed Unix timestamps and proleptic Gregorian conversion.
+   [Image](#image-benchmark-pixels-and-clipping-round-6) covers clipped updates
+   and [BMP/QOI](#image-benchmark-codecs-round-7). [Rand](#rand-benchmark-round-8)
+   checks seeded draws and ranges. [SHA-256](#sha-256-benchmark-round-9)
+   checks implementation equations and byte layout. [Math](#math-benchmark-finite-order-round-10)
+   starts with finite scaling and order. [Audio](#audio-benchmark-wav-decoding-round-11)
+   covers WAV decoding, encoding and mixer placement. [Bounded arithmetic](#bounded-floating-point-arithmetic-round-12)
+   supports PCM, RGBA and [rotations](#rotations-and-numerical-counterexamples-round-14).
+   See the [latest checkpoint](#numerical-contracts-and-mixer-boundaries-round-15)
+   for the remaining trap examples and candidate contracts.
+5. **Revisit learned premise selection later.** First show that finding the right facts, rather
+   than applying them, is a bottleneck on a larger theorem library. Keep a local, deterministic
+   fallback and require no network service.
+
+### Behavioral benchmark
+
+Run the same [integer suite](Tests/IntProofs.lean) as CI from the repository root:
+
+```sh
+lake build xylem xylem_test
+.lake/build/bin/xylem_test intproofs
+
+# Optional: repeat with each selected solver individually, bypassing native discovery.
+XYLEM_BENCH_SOLVERS=z3,cvc5,alt-ergo .lake/build/bin/xylem_test intproofs
+XYLEM_BENCH_SOLVERS=all .lake/build/bin/xylem_test intproofs
+```
+
+The integer baseline is **14/14 automatic**. The suite parses the checked-in `.hol` file,
+replaces all 14 proof tactics in memory, and checks that each goal has the same conclusion
+and no previous answers in scope. Each theorem currently has one separate `by` line and
+gets no structural hints. Missing a native proof fails CI. External scores and elapsed
+times are observations, not pass thresholds.
+
+| Laws | What they specify |
+|---|---|
+| `min`, `max` | Bounds and selection of an actual input, together determining the answer. |
+| `abs` | Nonnegativity and magnitude, excluding the minimum machine integer. |
+| `clamp` | Bounds, in-range identity, idempotence and the exact result for ordered endpoints. |
+| `saturatingAdd`, `saturatingSub` | Exact when representable; otherwise the appropriate endpoint of the signed 64-bit range. |
+
+The suite also checks **17 wrong implementations**. Each must pass strict verification
+with just the safety contract, then fail an ordinary check on its designated behavioral
+law in isolation. The kernel must also check a concrete counterexample; failure to find a
+proof is not enough. For example, clamping a low value to the *upper* endpoint still
+satisfies bounds, in-range identity and idempotence. `clamp_spec` rejects it: `clamp 0 1 2`
+would return `2` rather than `1`.
+
+Search time includes discovery and reconstruction, with a three-second limit per goal.
+Replay time measures one extra kernel check of each suggested tactic, not a full build.
+The suite separately verifies the whole file in strict mode. On partial external runs,
+unsolved goals retain the original proofs for that final check only; they earn no credit.
+This benchmark favors arithmetic and doesn't measure general prover quality. Record
+assisted proofs separately when adding goals with induction or other supplied structure.
+
+### Maybe and Result benchmark
+
+Run `.lake/build/bin/xylem_test adtproofs`. Like `intproofs`, it accepts the optional
+`XYLEM_BENCH_SOLVERS` environment variable. The [shared harness](Tests/ProofBenchmark.lean)
+removes whole proofs, including induction choices and all branch tactics. It checks the
+original statements and empty proof contexts, replays each suggestion, then checks the
+rebuilt file under strict verification. Neither suite needs a solver for native discovery.
+
+| Module | Native baseline | Properties |
+|---|---:|---|
+| [`Std.Maybe`](std/Std/Maybe.hol) | 24/24 | Constructor tests, map identity/composition, chaining identities/associativity, extraction and recovery, conversion to `Result`, filter behavior and idempotence. |
+| [`Std.Result`](std/Std/Result.hol) | 27/27 | Constructor tests, `map` and `mapErr` identity/composition and commutation, chaining identities/associativity, extraction and recovery, both `Maybe` projections. |
+
+The [regression suite](Tests/AdtProofs.lean) also checks that all statements survive
+printing and reparsing, that a [client](README.md#combining-maybe-and-result-laws) can
+use both interfaces at concrete types, and that one wrong implementation per operation
+fails the designated proof. A generic `map` returning its input would already violate its
+type. To isolate the behavioral check, the suite specializes the real bodies and laws to
+`Int` payloads. All 20 mutants must pass strict safety checks alone, fail their law and
+have a closed kernel-checked counterexample, including concrete callbacks. Seven edits
+are also tested at their original generic signatures. The generic library is unchanged.
+
+In a local three-second-per-goal comparison, native discovery and the Z3, cvc5 and
+Alt-Ergo paths each produced 51/51 replayable proofs. Of the 51 native proofs, 32 were
+single tactics and 19 used induction. External runs bypass native *discovery*, but still
+need kernel reconstruction. Multiple specializations of `map` now coexist in a single
+SMT query; after a refutation, constructor splitting can recover a structured proof using
+only the solver's selected facts. E and SPASS each produced 9/51 certified results;
+Vampire, Zipperposition and veriT produced none. These are results for the current
+**adapters**, not solver rankings. In particular, veriT rejected the datatype queries,
+and the TPTP paths did not report theorem status for many goals. Improving or explicitly
+identifying unsupported translations remains separate from library verification.
+
+### Array benchmark
+
+Run `.lake/build/bin/xylem_test arrayproofs` after the build above. The
+[54 theorems](std/Std/Array.hol) include 23 proofs by strong integer induction.
+The author supplies the statements, including the invariants. The
+[benchmark](Tests/ArrayProofs.lean) removes **all** their proofs before search,
+not just the final tactic in each block. Native Hammer solves **54/54 in file order**.
+Unlike the independent integer and ADT benchmarks, a later goal can use the replayed
+solutions of earlier goals. No stored solution, induction choice or external solver
+is supplied. The rebuilt file passes all 129 strict checks with the whole module,
+including its self-test, in scope. A second run rediscovers all 54 with the real CLI
+and `--solvers none` in a temporary strict project, with safety facts also in scope.
+
+| Operation | What the public laws establish |
+|---|---|
+| `map` | Same length and the mapped value at every valid index; identity and composition by array extensionality. |
+| `mapIndexed` | Same length; the callback receives the original zero-based index and value. |
+| `contains` | False exactly when no in-bounds element equals the needle. |
+| `reverse` | Same length, the reflected index `length - 1 - i`, and reversing twice is the identity. |
+| `filter` | Exactly the matching subsequence, with order and duplicate counts intact. Also a length bound, predicate satisfaction and complementary counts. |
+| `sortBy`, `sort` | Same length and a permutation for any comparator. Every earlier position is at most every later one under the two order laws below. |
+
+**Exact filtering.** `filter_empty` and `filter_push` determine the result by
+induction on the last input. Popping a pushed element restores the original array;
+the accumulator lemma accounts for the reversal at the end. In particular, swapping
+the first and last inputs still passes all three older laws, but fails `filter_push`.
+
+**Sorting.** `sortBy_perm` and `sort_perm` say that every observation unchanged
+by in-bounds swaps is preserved. One such observation counts the occurrences of a
+given value. [Lean](Xylem/Proofs/Core/HolKernel.lean) proves this specification
+equivalent to `List.Perm` (`arrSwapInvariant_iff_perm`) and proves that the two
+filter equations characterize `List.filter` (`arrFilter_eq_filter`). The Xylem
+kernel separately checks the equations and permutation laws on the library code.
+
+For `sortBy_sorted` and `sort_sorted`, define `x ≤ y` to mean `cmp x y` is not
+`GT`. Require **totality** and **transitivity** of this relation, including for
+`Ord.compare`. Sifting restores the parent/child ordering without touching the
+sorted suffix. The heap root then dominates every element: follow the parent at
+`(j - 1) / 2` by strong induction. Each drain step extends the sorted suffix by one.
+This does not prove stability among equivalent elements.
+
+**Regression checks.** All 19 wrong implementations must pass strict checks with
+only the safety contracts, fail their designated behavioral theorem and give a
+wrong result on a concrete program in the Core interpreter. Replacing a swap with
+an overwrite tests permutation; returning the input unchanged passes permutation
+but fails sortedness. The suite also removes each comparator law in turn from
+both sortedness statements and checks that replay fails. A separate
+[client](README.md#using-array-laws-without-unfolding-a-loop) specializes public
+laws to `Int` without seeing private loops.
+
+### String benchmark
+
+Run `.lake/build/bin/xylem_test stringproofs` after the build above. The
+[suite](Tests/StringProofs.lean) erases all proofs in each module before
+rediscovering them in order. Native Hammer can use verified imports and earlier
+replayed results, not stored local answers. It repeats discovery with strict
+checks enabled and tests client proofs without access to the private loops.
+No external solver is needed.
+
+| Module | Native rediscovery (both modes) | Strong inductions | Strict checks | Safe mutations rejected |
+|---|---:|---:|---:|---:|
+| [Std.Char](std/Std/Char.hol) | 2/2 | 0 | 6/6 | 1/1 |
+| [Std.StrSlice](std/Std/StrSlice.hol) | 9/9 | 2 | 30/30 | 5/5 |
+| [Std.String](std/Std/String.hol) | 58/58 | 10 | 93/93 | 31/31 |
+
+| Operation | What the equations establish |
+|---|---|
+| `bytesMatchAt` | Equality of the two byte ranges at **every** position, in both directions, for in-bounds windows. |
+| `startsWith`, `endsWith` | The needle fits and all its bytes agree at the corresponding end. |
+| `indexOf`, `find`, `lastIndexOf` | `Just k` iff `k` is the first (respectively last) fitting match. `Nothing` iff no offset matches. Overlapping hits count. |
+| `contains` | Exactly the same decision as asking whether `indexOf` returned a value, despite using a separate loop. |
+| `parseInt` | One optional ASCII sign, at least one ASCII digit, and a value in the signed 64-bit range. Otherwise `Nothing`. |
+| `stripPrefix`, `stripSuffix` | `Nothing` on mismatch, otherwise exactly the remaining slice. Appending the two pieces in order recovers the input. Also proved for the slice API. |
+| `replace` | Replace every leftmost non-overlapping occurrence. An empty or absent needle leaves the input alone. |
+| `split`, `splitOwned` | Split on every occurrence of a character, always producing at least one segment. Converting to owned strings preserves every segment. |
+| `join`, `joinSlices` | One separator between each pair of elements, including empty ones. Rejoining a split with the same delimiter returns the input. |
+
+**Offsets and slices.** The search and parsing results cover the borrowed versions
+as well. The public search laws use bounded quantifiers over byte indices, not
+private predicates. `grind` can use an observed mismatch to rule out a universal
+match and a known hit to exclude a range of earlier or later offsets. It derives
+these steps with kernel rules, including congruence and constructor injectivity.
+[Lean](Xylem/Proofs/Core/StringSearch.lean) shows that the match condition is
+exactly equality of byte extracts with a fit check. It also shows that the Core
+interpreter's `StrSlice.trySub` returns the needle at such a match if the needle
+is nonempty or the match is first or last. The qualification matters: a zero-byte
+comparison can succeed inside a multibyte character.
+
+**UTF-8 range rules.** The [HOL kernel](Xylem/Core/HolKernel.lean) checks the
+premises for adjacent range concatenation, whole-string matches, successful
+character reads, character width and checked slicing. The [conversions](Xylem/Core/HolStrings.lean)
+used by `grind` derive boundary witnesses before rewriting a slice. Numeric bounds
+alone are insufficient, even when the two offsets coincide. [Lean fidelity
+lemmas](Xylem/Proofs/Core/StringRanges.lean) relate these rules to the Core
+interpreter, including its actual endpoint checks and UTF-8 suffix decoder.
+
+**Replacement.** The loop equations distinguish a short tail, an unsuccessful
+search and a first hit. On a hit at `k` the loop appends the unmatched gap and
+replacement, then resumes at `k + String.length needle` in the *original* input.
+The progress theorem keeps that cursor in bounds and on a UTF-8 boundary.
+[Lean](Xylem/Proofs/Core/StringReplace.lean) proves that these equations and the
+search laws determine exactly the output of a separate byte scan. It copies
+one byte on a miss and consumes the entire needle on a hit; it never calls
+`indexOf`. The public `replace_absent` and `replace_empty` laws do not mention
+any private helper.
+
+**Splitting.** `Std.StrSlice` cannot import `Std.String` without a cycle. Its
+`split_join` theorem instead quantifies over any function that obeys the join
+law for `Array.push`. `Std.String` supplies `join_push` and proves that the
+borrowed and owned [round trips](README.md#splitting-and-putting-a-string-back-together)
+agree. This alone would permit a useless splitter returning `[input]`. Separate
+entry, hit, skip and final-segment equations pin down the result.
+[Lean](Xylem/Proofs/Core/StringSplit.lean) proves that they yield exactly
+`(s.toList.splitOn delim).map String.ofList`. The byte loop skips continuation
+bytes one by one, but none can be a delimiter. The converse round trip for
+arbitrary input arrays is **not** claimed.
+
+**Decimal parsing.** Four HOL equations describe sign handling, the digit step,
+the terminal result and the owned wrapper. The step uses `10 * magnitude + digit`
+in mathematical integers, not the implementation's negative accumulator and
+quotient/remainder guards. [Lean](Xylem/Proofs/Core/StringDecimal.lean) proves
+that any parser satisfying these equations agrees with unbounded decimal
+evaluation followed by **one** signed range check. It proves this by induction on
+the remaining bytes: no suffix can bring an oversized magnitude back into range.
+
+**Scope and regression tests.** The HOL kernel checks the actual library
+implementations. The Lean proofs independently interpret the primitive rules
+and characterize the equations; the two checks are not an end-to-end proof of
+LLVM or the native runtime. All 59 public functions across these three modules
+are unconditionally strict-compatible. This does not specify every function's
+behavior. In particular, the `Char.toInt` bounds also discharge the safety checks
+for ASCII case conversion, without proving the conversion's result.
+
+Each of the 37 mutated implementations must pass safety alone, fail its named
+behavioral theorem and give a wrong answer in the interpreter. Cases include
+returning the wrong overlapping search hit, rejecting `Int.minValue`, dropping
+a replacement's unmatched gap, losing the last empty field and starting the
+splitter with no scanning budget. The suite also rejects missing range guards
+and ill-typed primitive rules. Previous safety findings include the padding
+overflow at `Int.minValue` and the need to compare termination counters only
+within recursion cycles, without skipping argument checks or preconditions.
+
+### Path benchmark
+
+Run `.lake/build/bin/xylem_test pathproofs`. The [suite](Tests/PathProofs.lean)
+erases all 48 [proofs](std/Std/Path.hol) and rediscovers them in order, both
+normally and in strict mode, with external solvers disabled. It checks five
+[client proofs](README.md#reconstructing-a-file-name) with private helpers
+hidden. All 11 public operations are unconditionally strict-compatible (47
+local safety obligations). The only explicit contracts are on private loops.
+
+| Operation | Checked behavior |
+|---|---|
+| Trailing slash scan | Returns a UTF-8 boundary, never erases a nonempty input, removes only `/`, and leaves no trailing slash except the root. Repeating the trim is a no-op. |
+| `parent`, `fileName`, `dirname`, `basename` | Split at the last slash after trimming. A single component is its own name with empty parent. The root is its own parent with empty name. The name plus the **original** prefix reconstructs the trimmed string. |
+| `isAbsolute`, `join`, `joinAll` | A leading slash means absolute. An empty child leaves the base untouched; an absolute child replaces it. The empty and push equations specify the entire left-to-right fold. |
+| `stem`, `extension`, `withExtension` | Use the last dot only if it is neither first nor last. Stem plus extension equals the file name. Changing the extension handles a missing leading dot, removal and an empty file name. |
+| `normalize` | Split at `/`, start with an empty stack, skip empty and `.` segments, push ordinary names, cancel `..` against a name, retain unmatched `..` only on relative paths, and render an empty stack as `/` or `.`. |
+
+**Reuse and safety.** The verifier uses `Std.String.lastIndexOfSlice_last` and
+three checked local range lemmas to justify slices. [Lean](Xylem/Proofs/Core/StringRanges.lean)
+checks the UTF-8 facts behind ASCII boundaries and slice lengths and reads.
+For a one-byte needle the pointwise match test reduces to a single comparison
+only after proving the quantified interval contains exactly that index.
+
+**Normalization.** HOL checks the initial state, each stack transition and the
+rendering equations against [the source](std/Std/Path.xy). Separately, the
+[Lean characterization](Xylem/Proofs/Core/Path.lean) interprets arrays as lists
+using the exact split result and the two join laws. It proves that any operations
+satisfying the equations agree with a reference fold whose stack is reversed.
+Surviving names are nonempty, slash-free and survive a second scan. Consequently
+normalization is idempotent and preserves absolute versus relative status. These
+are Lean consequences of the equations, not additional exported HOL theorems or
+an end-to-end backend proof. No symlink or filesystem semantics are assumed.
+
+All 27 mutation tests reprove the range lemmas on each changed implementation,
+require strict safety to pass, then require a designated theorem to fail and an
+interpreter counterexample. Even an identity normalizer is idempotent and
+preserves absoluteness; the transition and rendering laws specify more.
+
+### Bytes benchmark
+
+Run `.lake/build/bin/xylem_test bytesproofs`. The [suite](Tests/BytesProofs.lean)
+erases all 71 [proofs](std/Std/Bytes.hol) before native discovery. Hammer
+reconstructs them in order, including four strong inductions, in both ordinary
+and strict mode without external solvers. Six [client proofs](README.md#reading-back-an-appended-word)
+exercise the published interface. All 33 public functions are unconditionally
+strict-compatible (145 safety obligations); only private helpers need contracts.
+
+- **Search.** A slice denotes the visible bytes, including NUL and invalid UTF-8.
+  `sliceEq` requires equal lengths and agreement at every offset. `startsWith`
+  requires sufficient length and agreement on the prefix. `indexOf` returns the
+  first fitting match (zero for the empty needle), or `Nothing` exactly when no
+  position matches. All three use one comparison loop.
+- **Binary fields.** Layout equations specify little- and big-endian writes
+  independently of reads. Read-after-write works after any prefix. U16 keeps the
+  low 16 bits; U32/U64 and signed I32/I64 preserve the entire word. The bounds
+  laws reject negative offsets and short buffers. F32/F64 go through the exact
+  `fromBits (toBits v)` operation, not an axiom that every bit pattern denotes a
+  valid float. Writing canonicalizes negative zero; reading raw NaN or infinity
+  returns `Nothing`.
+- **Hex.** HOL checks the digit functions, both loop transitions, termination
+  cases, encoder length, UTF-8 rendering on success and odd/even input dispatch.
+  [Lean](Xylem/Proofs/Core/BytesHex.lean) shows these equations imply successful
+  UTF-8 conversion through the interpreter, two lowercase ASCII digits per
+  byte and `fromHex (toHex xs) = Just xs`. Acceptance is exactly even byte
+  length and only `0–9`, `a–f`, `A–F`. Re-encoding accepted text changes only
+  `A–F` to lowercase. These are consequences of the equations under the list
+  interpretation of arrays, not additional imported HOL theorems.
+
+**Automation.** [Bit comparison](Xylem/Core/BitWires.lean) traces each output
+bit through logical shifts, truncation, zero extension, reinterpretation and
+AND/OR. [Lean proofs](Xylem/Proofs/Core/BitWires.lean) establish soundness of
+successful comparisons for arbitrary input assignments and check the primitive
+operations against the interpreter. The typed HOL translation is part of the
+kernel; this is not an end-to-end proof of the compiler. `grind` reduces nested
+push lengths inside array bounds checks. Hammer tries a composition law for two
+wrapped calls before expanding either underlying implementation.
+
+**Negative checks.** All 35 changed implementations must pass safety, fail the
+specified theorem and give an incorrect result in the interpreter. One reverses
+both the writer and reader: it still proves the *same* U16 round trip, but fails
+the byte layout. Four weaker shift and index contracts must fail safety itself.
+The interpreter and optimized and sanitized native builds exercise all 256 byte
+values, nonzero slice offsets, high bits, signed extrema and special float patterns.
+
+### Base64 benchmark
+
+Run `.lake/build/bin/xylem_test base64proofs`. [24 HOL laws](std/Std/Base64.hol)
+check the alphabets, byte groups, exact tail decisions, error priority and byte
+offsets, and entry points. In particular `Zh==` is not another spelling of
+`Zg==`. A private one-byte remainder check protects the second read even on
+inputs already excluded by the public length filter. All four exports pass
+strict mode without conditions (293/360 library functions after this round).
+
+[Lean](Xylem/Proofs/Core/Base64.lean) interprets the scan equations over byte
+lists with all failures projected to `none`. The consequences include both
+round trips, lengths `4 * ceil(n/3)` and `ceil(4*n/3)`, and exact acceptance:
+standard input must equal the padded encoding, URL input may equal either
+the padded or unpadded URL encoding. URL output is unpadded. These are Lean
+consequences of the laws, not additional imported HOL theorems. ASCII output
+uses the [same UTF-8 proof as hex](Xylem/Proofs/Core/Ascii.lean).
+
+The arithmetic checker now uses the typed range of `Byte.toInt`, including
+results of reads. The [suite](Tests/Base64Proofs.lean) checks offline Hammer
+replay, 15 strict-safe mutants and both backends on all byte values and an
+independent alphabet vector.
+
+### UUID benchmark
+
+Run `.lake/build/bin/xylem_test uuidproofs`. [18 HOL laws](std/Std/Uuid.hol)
+check exact lengths and errors, digit and separator handling, version and
+variant masks and the correspondence of validation with parsing. The parser
+checks spelling, **not** version or variant. A private short-pair check keeps
+even malformed scan states safe. All four exports are unconditional (297/360).
+
+[Lean](Xylem/Proofs/Core/Uuid.lean) relates the two indexing schedules and
+proves that 16 bytes round trip through 36 bytes of ASCII. Parsing succeeds
+with a given byte sequence iff it has 16 bytes and formatting it gives the
+input with just `A`–`F` folded to lowercase. Generation instead round trips to
+the v4-masked input: six fixed bits and 122 payload bits. As for Base64, these
+are consequences of the interpreted scan laws, not imported HOL facts.
+
+The [suite](Tests/UuidProofs.lean) checks both backends, 12 strict-safe
+mutants and offline replay. Hammer tries the head definition of a guarded
+computation law before expanding helpers and instantiating safety lemmas.
+
+### HashMap benchmark
+
+Run `.lake/build/bin/xylem_test hashmapproofs`. The [22 laws](std/Std/HashMap.hol)
+check both probe paths, first-tombstone reuse, the old value on removal,
+counts, fallback lookup and all four update cases. A modification preserves
+the stored representative key even if custom equality accepts a different
+query key. The [tests](Tests/HashMapProofs.lean) include 15 strict-safe
+mutants, a native/interpreter collision chain with owned values, and two
+offline discovery runs. All 20 exports are unconditional (299/360).
+
+A replacement now exports as a pair of `set` and `get` on the same input,
+with a [Lean check against the interpreter](Xylem/Proofs/Core/HolKernel.lean).
+The last-write-wins lemma follows by array extensionality. Hammer looks for
+such laws inside returned records and tries both named entry points in a
+wrapper equality without expanding recursive searches in its premises.
+
+[Lean](Xylem/Proofs/Core/HashMap.lean) interprets the probe equations over
+indexed reads. A full walk from a valid start visits every index once.
+Read-after-insert assumes a spare empty slot and reflexive matching of the
+inserted key. Deleting the unique match removes it, without hiding other
+keys in its collision chain. These results do not establish that resizing
+maintains those invariants, or that arbitrary custom hashes respect equality.
+
+### Args benchmark
+
+Run `.lake/build/bin/xylem_test argsproofs`. The [21 laws](std/Std/Args.hol)
+cover argv[0], every transition, the public queries and splitting at the first
+`=`. Both slices are on UTF-8 boundaries and rejoining loses no bytes. A value
+option takes its next token literally, even `--`. A missing value becomes a
+flag. An unconsumed `--` switches to literal mode for the entire suffix.
+All seven exports are unconditional (301/360); the [suite](Tests/ArgsProofs.lean)
+checks both backends, 19 strict-safe mutants, a nonadjacent slice rejection
+and two offline replay modes, including three [client proofs](README.md#checking-a-command-line-default).
+
+[Lean](Xylem/Proofs/Core/Args.lean) relates the cursor equations to a token trace
+and proves no duplicate flags, positional order and last assignment wins under
+ordinary lookup/insert semantics. This does not prove the map representation
+invariant. `grind` now matches a negated observation at its underlying call
+(also used in the two new `Std.Array.contains` laws) and joins neighboring
+slices using proved offset equalities. The HOL reader infers result-only type
+parameters of calls like `Std.HashMap.new ()` from concrete fields and parameters.
+
+### Date benchmark
+
+Run `.lake/build/bin/xylem_test dateproofs`. [14 HOL laws](std/Std/Date.hol)
+check both calendar equations, exact sub-day decomposition and recomposition,
+zero padding and format assembly. Strict verification discharges 75 checks.
+`fromUnixMs` and all three formatters accept every `Int`. Only `toUnixMs` has
+an exported condition: ordinary field bounds and a representable mathematical
+millisecond count. This is **not** a calendar validator: April 31 passes the
+field bounds. The [suite](Tests/DateProofs.lean) checks the two extreme instants
+in a strict client and rejects both one-millisecond excursions, a weakened
+contract, a mathematically equivalent overflowing product and 16 strict-safe
+behavioral mutants. Both backends exercise negative years and century boundaries.
+
+The [Lean model](Xylem/Proofs/Core/Date.lean) checks the equations against
+independent January–December month lengths and the Gregorian leap rule. It
+proves monotonicity of the year index inside a 400-year era, checks the first
+and last ordinal of each year and extends by periodicity. Every signed millisecond
+yields a valid UTC value meeting the contract and converts back exactly. Every
+valid UTC value with a representable timestamp survives the other direction.
+These are consequences of a Lean transcription, not automatically exported
+round-trip lemmas for `.hol` callers. In particular, a strict project cannot yet
+infer the precondition of `Date.toUnixMs &(Date.fromUnixMs ms)` for arbitrary `ms`.
+
+Two fixes matter here. `/` already rounds down for positive divisors, so an
+extra correction for truncation merged February 28 and 29 of year zero. Also,
+the start of the earliest representable second is 192 ms below `Int.minValue`.
+Rebasing the product by one second avoids intermediate overflow. The general
+arithmetic checker propagates affine bounds and relates a remainder to its
+quotient when the divisor is proved to be a fixed positive integer.
+
+**Five-round checkpoint:** 289 → 306 of 360 strict-compatible exports (85%):
+304 unconditional, `Int.abs` and `Date.toUnixMs` conditional. This counts trap
+safety, not full functional correctness. At this checkpoint 36 first blockers
+concerned finite floats, 14 integer overflow and four bounds.
+
+### Image benchmark: pixels and clipping (round 6)
+
+`Std.Image` is an open record. `getPixel` and `setPixel` must work even
+when `height` and `width` are huge and just the first few pixels exist.
+Check addressability before multiplication, keeping a fast path for normal
+sizes. Clip rectangles to dimensions and the buffer's complete pixels
+(including a partial final row) **before** iteration; a rectangle reaching
+past `Int.maxValue` no longer overflows or walks the invisible part.
+`toRgbaU32` checks the product against capacity without forming it first.
+
+- 28 offline-rediscovered laws in `std/Std/Image.hol`: construction and
+  length, exact channels and missing pixels, read-after-write, noninterference
+  at every other byte, clipped loop equations and per-index packing.
+  `Xylem/Proofs/Core/Image.lean` shows why disjoint coordinates cannot
+  alias and lifts the single-point update law to the exact mathematical
+  rectangle at an arbitrary readable pixel.
+- General automation: `x ≤ limit / d`, `d > 0` bounds `x*d` (soundness in
+  `Xylem/Proofs/Core/HolKernel.lean`); reduce length through chains of
+  updates. Reduce array observations exposed only in an instantiated
+  lemma's guard, too. The [client regression](Tests/ImageProofs.lean)
+  reuses `Std.Image.read_written` through opaque imports on a four-byte
+  literal and rejects the same proof on three bytes. Recognize record-valued
+  recursive steps. For a bounded counter and a read from a recursive
+  array builder, try induction on the counter with just that builder
+  before unfolding helpers at each index. For a read after an update,
+  try both calls with their shared nonrecursive helper unless the goal
+  already names it. All plans still replay in the kernel.
+- Five of nine `Image` exports now unconditional, up from one (310/360).
+  The next round checks the whole file, including the codecs.
+
+### Image benchmark: codecs (round 7)
+
+Run `.lake/build/bin/xylem_test imageproofs`. With the 38 additional
+[codec laws](std/Std/Image.hol), all nine exports are unconditional
+(314/360). Native Hammer can replay all 66 statements offline. There are
+341 strict obligations for the whole file. A shrinking, prevalidated BMP
+byte window avoids repeated coordinate products; the 24-bit row path
+skips padding and supplies opaque alpha. The 32-bit path preserves alpha.
+The [Lean consequences](Xylem/Proofs/Core/Image.lean) cover signed and
+unsigned header arithmetic, padding, bounds on both row orders, inversion
+of bottom-up BGRA groups and QOI delta/field round trips, including wrap.
+
+QOI regression: opaque black has hash 53. A first RUN (`0xc0`) followed by
+INDEX 53 used to decode to one black pixel and one **transparent** pixel.
+The decoder now updates the initially transparent table on RUN too. Checked
+step laws cover all six opcode families, shortened payloads, the pending
+run and its 62-pixel limit, the encoder's delta choice and end marker.
+`grind` can use named intermediate results at multiple sites in a recursive
+continuation. Hammer tries the head equation of a guarded array constructor
+before comparing all elements extensionally.
+
+These are not whole-file codec inverse or canonical-acceptance theorems.
+The decoder still reserves eight bytes without validating the marker, and
+stops at the declared pixel count. The [tests](Tests/ImageProofs.lean)
+include hand-built streams independent of the corresponding encoder,
+malformed and extreme records, 21 strict-safe behavioral mutations and
+negative tests of the product rule.
+
+### Rand benchmark (round 8)
+
+`.lake/build/bin/xylem_test randproofs` exercises 12 [laws](std/Std/Rand.hol)
+and 22 strict obligations. [Tests](Tests/RandProofs.lean) reject 12
+strict-safe mutations. All eight public operations are unconditional.
+`nextIntRange` preserves the seed and returns `lo` if `hi ≤ lo`; otherwise
+it advances once and stays in the inclusive interval, even across the entire
+signed range. **Not uniform in general**: reducing modulo a non-divisor
+biases the result; very wide intervals can map several words to the sum of
+the floor halves. Only the comment changed, not seeded output. The
+[Lean consequences](Xylem/Proofs/Core/Rand.lean) characterize the logical
+shifts as exact unsigned buckets before signed conversion: the 24/53-bit
+numerators fit in the significands and give dyadics in `[0,1)`. These are
+not statistical tests of independence or a verification of hardware rounding.
+
+- Recover a relational lower bound on a divisor by cancellation with an
+  existing inequality. Recognize signed `UInt64.wrappingToInt` bounds.
+  Hammer follows a tuple-result bound to its nonrecursive producer.
+- Finite scaling: multiplication by a finite literal of magnitude ≤ 1
+  or division by one of magnitude ≥ 1 cannot overflow. Test at **target**
+  precision; signed zeros compare equal. The [arithmetic soundness proof](Xylem/Proofs/Core/HolKernel.lean)
+  models magnitudes in least-subnormal units. As with sqrt and integer
+  conversion, it assumes primitive IEEE semantics, here comparison with
+  one, literal equality and finite rounding within the representable range.
+  No assumptions about the RNG, real-arithmetic rewriting or unchecked
+  solver results. This also verifies `Math.degToRad` (318/360 overall).
+
+### SHA-256 benchmark (round 9)
+
+`.lake/build/bin/xylem_test sha256proofs` checks [25 laws](std/Std/Sha256.hol)
+(offline replay, including two integer inductions), 65 safety obligations
+and all five public operations unconditionally (323/360). Instead of adding
+padding to a potentially maximal signed length, use offsets within the current
+64-byte block. Only real reads need a global index. Exactly 56–63 bytes in
+the final fragment require a separate length-only block. A full block is
+followed by a fresh marker block. The string path borrows the UTF-8 view;
+`Std.Bytes` writes the digest and renders lowercase hexadecimal.
+
+- Checked length equations now help automatic safety verification. In
+  particular the two schedule loops keep the workspace at 64 words. Both
+  public digest functions always return 32 bytes. The implementation laws
+  specify marker/zero/count placement, big-endian loading and writing,
+  schedule, round, feed-forward, traversal and initialization separately.
+- [Lean](Xylem/Proofs/Core/Sha256.lean) proves that the padding equations
+  give the minimal multiple of 64 and the right byte at every position,
+  including the big-endian bit count for the standard byte-aligned domain
+  (`n < 2^61`). Trap safety does not extend the standard's message domain.
+- [Tests](Tests/Sha256Proofs.lean) check all 64 round constants, the RFC
+  known answers, independent reference digests at 55/56, 63/64/65,
+  119/120 and 127/128/129 bytes, raw binary data, UTF-8 and five strict-safe
+  serialization errors. This checks implementation conformance, not a
+  machine-checked end-to-end digest equivalence theorem.
+
+### Math benchmark: finite order (round 10)
+
+Run `.lake/build/bin/xylem_test mathproofs`. [29 HOL laws](std/Std/Math.hol)
+cover both precisions: selection, bounds, commutativity and associativity of
+`min` and `max`; clamp selection, bounds, in-range identity, idempotence,
+monotonicity and equivalence to nested selectors; the rounded scale in
+`degToRad`. For clamp's interval laws the endpoints must be ordered. With
+reversed endpoints the first matching guard still wins.
+
+- `Float.min` and `Float.max` (also `Float32`) unfold to comparison and
+  selection, using the first input on ties. Both evaluated arguments must
+  be finite. [Lean](Xylem/Proofs/Core/Math.lean) checks the HOL bodies and
+  interpreter equations. For comparisons the [arithmetic checker](Xylem/Core/HolKernel.lean)
+  orders finite values using integer ranks, separately for each precision,
+  with a single rank for both zeros. [Soundness](Xylem/Proofs/Core/HolKernel.lean)
+  assumes the primitive finite order. Rank differences are **not** floating
+  differences; there is no assumption of exact real arithmetic.
+- All 29 proofs replay offline. `Math` has 17 of 43 public functions
+  available unconditionally, not a whole-module strict pass. The [suite](Tests/MathProofs.lean)
+  checks every theorem and requires a strict importing client using the
+  seven covered functions. It rejects seven strict-safe mistakes, missing
+  finiteness evidence and invalid interval laws. In both backends,
+  `Math.radToDeg 1.0e38f32` traps even though the input is finite.
+
+**Rounds 6–10 checkpoint:** 306 → 327 of 360 strict-compatible exports
+(90.8%): 325 unconditional, `Int.abs` and `Date.toUnixMs` conditional.
+24 of 27 `core` modules have no remaining public gaps (`Std.File` is
+`shell`, outside coverage). These rounds add 132 offline-rediscovered laws
+and 45 rejected behavioral mutations. All three newly complete modules
+pass whole-file strict checks: Image 341, Rand 22, Sha256 65.
+
+### Audio benchmark: WAV decoding (round 11)
+
+Run `.lake/build/bin/xylem_test audioproofs`. `decodeWav` accepts arbitrary
+byte arrays under strict checking (328/360). The scanner carries a bounded
+payload span and finishes decoding inside the validated branch. It preserves
+the existing 64-chunk limit, last `fmt ` and `data` wins in either order,
+word padding, and tolerance of a missing final pad. This isn't canonical
+RIFF validation: the declared container length, byte rate and block align
+are not authoritative, and trailing bytes may be ignored.
+
+- [29 HOL laws](std/Std/Audio.hol) cover both little-endian readers, signed
+  conversion, the scan transitions, frame alignment, decoded sample count
+  and order (divide by 32767, then saturate), and a public success invariant.
+  [Lean](Xylem/Proofs/Core/Audio.lean) relates the signed bytes and checks
+  alignment and unique sample offsets. No exact analog round-trip claim.
+- `grind` can now step a producer in an **antecedent** `f xs = Ok w` and
+  specialize a checked postcondition or a strong induction hypothesis at
+  the observed constructor. This includes proving the domain for the new
+  state. [Hammer](Xylem/Pure/HammerPlan.lean) looks for postconditions of
+  immediate callees and relevant helper bounds. No new kernel inference.
+- All 29 laws were rediscovered offline. [Tests](Tests/AudioProofs.lean)
+  include 12 strict-safe mutations, malformed and independently constructed
+  PCM16 inputs, and a [strict byte-rate client](README.md#using-a-decoded-wav-header-safely)
+  that fails without `decodeWav_format` or with an overflowing multiplier.
+
+### Bounded floating-point arithmetic (round 12)
+
+The [kernel](Xylem/Core/HolKernel.lean) decodes rounded finite literals as
+signed integers in units of the target's least subnormal. A finite term
+with a lower and an upper endpoint has magnitude at most the larger of
+their absolute values. A missing side defaults to the largest finite
+magnitude. Negated comparisons need both operands finite. These bounds
+are separate from the order solver and from arithmetic on program `Int`s.
+
+- On `+`, `-`, `*` and division by nonzero literals the exact bound is
+  checked **before** rounding. Since zero is representable, rounding to
+  nearest errs by at most the magnitude of the exact result. The bound
+  propagated to the next operation can therefore be loose (up to twice
+  the exact bound, capped at the largest finite magnitude). This can miss
+  safe computations; it never assumes exact floating-point algebra.
+- [Lean proof](Xylem/Proofs/Core/HolKernel.lean): `FloatBounds.bound_sound`
+  and `knownFloat_sound` feed `Thm.arithDecide_sound`. The model specifies
+  primitive literal interpretation, rounding and order, not a verified FPU.
+  Unknown computations, non-finite literals and exhausted fuel fail closed.
+- [Four new Math laws](std/Std/Math.hol) include safe multiplication by
+  *any* finite gain after unit clamping. [Tests](Tests/MathProofs.lean)
+  check both precisions, malformed heads, subnormals, signed zero,
+  overflow, missing side conditions, [strict clients](README.md#scaling-a-clamped-value)
+  and rejection when both applicable library summaries are removed.
+  `colorPackRgba8` now passes the strict check without implementation changes.
+
+### PCM and RGBA encoding (round 13)
+
+Both WAV operations pass strict verification (330/360). The open `Wave`
+record need not have been decoded. Encoding rejects invalid rates, channel
+counts other than 1 or 2, incomplete frames and more than 1,073,741,800
+samples. A zero-length buffer is valid. The encoder still scales by 32767,
+so -1 encodes as -32767; decoding also accepts -32768 and clamps it to -1.
+
+- [15 encoder laws](std/Std/Audio.hol): saturating conversion relative to
+  `round`/`toInt`, little-endian writes, the RIFF layout, header preservation,
+  both bytes of **every** sample by induction, rejection and successful
+  output length. The [integer interpretation](Xylem/Proofs/Core/Audio.lean)
+  checks signed word round trips, frame alignment, offsets and sizes. The
+  [strict importer](Tests/AudioProofs.lean) needs no local proof to read byte
+  43. Reading byte 44 or omitting the public length theorem fails.
+- [Six color laws](std/Std/Math.hol): channel conversion, range and packing.
+  [Lean](Xylem/Proofs/Core/Math.lean) checks that extracting each byte of
+  `0xAABBGGRR` recovers the bounded channel. [Tests](Tests/MathProofs.lean)
+  include four distinct channels, halfway cases and out-of-range inputs.
+- `grind` carries equal arguments through `/` and `%` by congruence and
+  specializes checked `Ok` payload lengths. Hammer tries a helper's push
+  equation during induction before expanding the sample computation. The
+  proofs do not depend on replaying the test vectors. Conversely the
+  vectors exercise the actual primitives; no real-valued quantization
+  error bound or whole-file decoder/encoder inverse is claimed.
+
+### Rotations and numerical counterexamples (round 14)
+
+`mat4RotateX`, `mat4RotateY` and `mat4RotateZ` now pass strict verification
+for every finite angle. This makes 21/43 public Math functions and 333/360
+across `std`. No matrix code changed.
+
+- For each precision the [primitive model](Xylem/Proofs/Core/HolKernel.lean)
+  assumes that `sin` and `cos` take a finite input to a finite value in
+  `[-1,1]`. This is a contract on the interpreter and target math library,
+  not an accuracy proof or a rule for `tan`. The interval proof then covers
+  multiplying either result by **any** finite gain.
+- [14 HOL laws](std/Std/Math.hol) check the gain rule, all four columns,
+  the fixed axis and homogeneous coordinate, and corresponding coefficients
+  across axes. They do **not** assume exact orthogonality. Theorem matching
+  now follows the subject of a projection while checking the selected field
+  modulo binder renaming. For example a strict client can multiply
+  `(Math.mat4RotateZ a).c0.y` by an arbitrary finite `g` via `rotateZ_gain`.
+  [Tests](Tests/MathProofs.lean) remove that theorem and separately double
+  the product. Both variants must fail.
+- Run `.lake/build/bin/xylem_test numericaltraps` for concrete finite-input
+  counterexamples, one per remaining Math export. Each must report the
+  non-finite trap in Core Eval and both optimized and sanitized native builds.
+  For example `Math.lerpF32 (-3.0e38f32) 3.0e38f32 0.5f32` overflows in the
+  subtraction **before** taking the midpoint. A constraint on `t` alone
+  cannot make that implementation safe.
+
+### Numerical contracts and mixer boundaries (round 15)
+
+A conditional theorem about a function's result is **not** permission to
+call a possibly trapping implementation. The [Math suite](Tests/MathProofs.lean)
+checks two candidate `traps_unless` policies by adding each to an in-memory
+copy of the real `Std.Math` proof and verifying a separate importer. Neither
+policy is in the published interface.
+
+| Strict call | Fixed input limits | Finiteness of each operation |
+|---|---|---|
+| `radToDeg x` with `Float32.abs x <= 1000.0f32` | Pass | Pass |
+| `lerpF64` on unit-clamped inputs | Pass | Pass |
+| `lerpF32 1.0f32 2.0f32 2.0f32` (returns 3) | Reject | Pass |
+| `lerpF32 (-3.0e38f32) 3.0e38f32 0.5f32` | Reject | Reject |
+
+The first policy uses deliberately sufficient, not maximal, input limits:
+`abs rad <= 1e36`, `abs t <= 1`, and endpoints of magnitude at most `1e37`
+(single) or `1e307` (double). The second requires `isFinite (rad * 57.29578f32)`
+or, for `lerp`, all three facts `isFinite (b - a)`, `isFinite ((b - a) * t)`
+and `isFinite (a + (b - a) * t)`. These are proof obligations, not expressions
+executed to check for overflow. A provider with just the final-result condition
+fails even for a safe client. Ordinary mode still needs no trap-only proof.
+
+- `arith` now combines available magnitude bounds, including `abs x <= c`,
+  and can discharge a wider bound from a narrower one. Finiteness is still
+  required. [Five new laws](std/Std/Math.hol) check sufficient domains for the
+  three functions and unit bounds for sine and cosine in both precisions.
+- [Mixer fix](std/Std/Audio.xy): previously `offset + i` could overflow with
+  a two-sample voice at `Int.maxValue`, even though neither sample belongs
+  in the output. Start both indices inside the overlap instead. The [Lean
+  placement proof](Xylem/Proofs/Core/Audio.lean) checks the correspondence
+  with mathematical indices. The only remaining mixer obligations are
+  floating-point multiplication and addition, both **before** clamping.
+- [Five mixer laws](std/Std/Audio.hol) cover disjoint placement, length and
+  every output sample on return. To discover the wrapper's proof, Hammer
+  tries a proved `Array.get` or `Array.length` observation of the recursive
+  helper before expanding the index arithmetic. [Tests](Tests/AudioProofs.lean)
+  check extreme offsets, partial overlap, empty buffers and skipped gains.
+- The same search works for nested, nonrecursive array builders. Three
+  helper length laws let Hammer count a WAV header without expanding all
+  44 bytes. `wavHeader_length` went from a multi-step proof near the
+  three-second deadline to one `grind` with the three checked lengths.
+
+**Rounds 11–15 checkpoint:** 327 → 333 of 360 strict-compatible exports
+(92.5%): 331 unconditional, `Int.abs` and `Date.toUnixMs` conditional. All
+81 new laws replay offline (52 Audio, 29 Math); 32 new mutations are rejected.
+Each of the 27 remaining exports has a concrete trap in its current domain:
+
+- **22 Math, 4 Audio:** `xylem_test numericaltraps` runs 30 finite-input
+  examples in the interpreter and both native builds. Duration can overflow
+  before a sample-count cap, and phase before a waveform is evaluated.
+- **1 GcArena:** the existing [traversal tests](Tests/Arena.lean) cover both
+  invalid roots and invalid edges returned by the callback. Checking only
+  the roots would not suffice.
+
+**Next decision:** for new strict callers, prefer per-operation conditions
+on `radToDeg` and both `lerp`s over arbitrary input cutoffs. Separately,
+consider more stable algorithms where the mathematical answer fits but an
+intermediate does not (interpolation across opposite extremes, normalization
+of large vectors). Check rounding and compatibility before changing behavior.
+For the mixer, any sample-domain guarantee need only cover the overlap.
+Do not turn trap witnesses into unconditional guarantees by relaxing checks.
+
+### Structural benchmark
+
+Run `.lake/build/bin/xylem_test hammerplan` after the build above. The
+[suite](Tests/HammerPlan.lean) removes one whole hand-written proof at a time in a temporary
+strict project. It runs the real CLI with `--solvers none`, pastes the printed answer back
+and calls `verify`. No branches or induction choices are supplied to search.
+
+| Theorem | Native plan | Negative check |
+|---|---|---|
+| [`priorityBonus_bounds`](examples/job_broker/src/Core/Protocol.hol) | Split `Priority` into all three constructors. | Change the high bonus from 4 to 5. |
+| [`flipSign_inv`](examples/expr_vm/src/Core/Ast.hol) | Induct on `Expr`, including both subtrees of `Add` and `Mul`. | Construct `Add` in the `Mul` branch. |
+
+Both must pass. For each mutation the generated proof must fail on that theorem, and a new
+search must not suggest a partial answer. The suite also exercises polymorphic trees, nested
+splits, name collisions, strict obligations, proof budgets and an imported conditional theorem
+about an opaque implementation. This measures discovery, not general behavioral correctness.
+
+### Which proof should win?
+
+Isabelle2026 schedules a selection of provers in parallel, tries to replay suggestions and
+minimizes the facts used (§§5.5 and 7 of the Sledgehammer manual). It can show several proofs;
+it does not guarantee the shortest script. LeanHammer normally stops at the first proof and
+can return multiple suggestions. For Xylem:
+
+- **Interactive search (implemented):** return the first successfully replayed proof. A solver reporting
+  `unsat` is not a reason to stop other searches.
+- **Optional deeper search (planned):** use the remaining budget to compare distinct proofs. Remove
+  unused facts and redundant steps, then prefer reliable, inexpensive replay, fewer dependencies
+  and simpler scripts. Use text length only as a tie-breaker. Show alternatives on request.
+- **For both:** reparse and recheck the generated proof in its original context without external
+  tools. For a batch of replacements, replay the whole file before reporting success. Never
+  silently change a theorem, add a precondition or weaken the verification policy.
+
+Minimizing the *facts a proof needs* is different from minimizing the *characters it takes to
+write*. A short `by grind` that is slow to replay on every build can be worse than a slightly
+longer proof that names the one lemma it needs.
+
+### External solvers
+
+Separate the tools Xylem **supports** from the tools it **runs by default**. More solvers
+compete for CPU and memory, and each adapter needs tests for its input format and results.
+Keep discovery local. Do not require a solver suite for ordinary builds or send proof goals
+to remote services.
+
+| Tools | Current status | Next decision |
+|---|---|---|
+| Z3, cvc5 | Default when available; SMT-LIB cores and scalar witnesses. CI installs Z3. | Keep as the reference pair alongside native-only search. |
+| Zipperposition, Vampire | Opt-in typed TPTP adapters | Benchmark quantified and equational goals. |
+| E, SPASS | Opt-in untyped FOF adapters with uninterpreted arithmetic | Measure equality reasoning separately from arithmetic. |
+| [Alt-Ergo](https://github.com/OCamlPro/alt-ergo) | Opt-in SMT-LIB adapter; [2.7](https://github.com/OCamlPro/alt-ergo/releases/tag/v2.7.0) supports `get-unsat-core`. | Test quantified contracts, array bounds and loop invariants. |
+| veriT | Opt-in SMT-LIB adapter for its supported logic fragment | Measure complementary SMT results before considering proof-trace reconstruction. |
+| [CVC4](https://github.com/CVC4/CVC4-archived) | Archived upstream | Target its maintained successor cvc5; do not assume identical search behavior. |
+| Other specialist provers | Deferred | Add only for demonstrated gaps, not to match another project's solver list. |
+
+All eight have passed a live premise-extraction and offline replay smoke test. This is not
+evidence that every tool handles every goal or belongs in the default portfolio.
+
+**Measure the benefit.** Compare native-only, individual solvers and combinations under the
+same time and CPU limits. Count new goals with independently replayed proofs, time to first
+proof, replay cost, and failures to reconstruct. Record fully automatic, assisted and unsolved
+goals separately. A new default solver should add useful proofs or materially reduce latency.
+These are automation benchmarks, not a percentage of intended behavior proved correct.
+
+## Parallel work
+
+Continue the [compiler proof work](SPEC.md#8-staged-lean-4-compiler-milestones), particularly
+soundness of HOL export and verified interfaces, ownership, type inference and lowering.
+Editor diagnostics, hover and navigation between code and proofs remain tooling priorities.

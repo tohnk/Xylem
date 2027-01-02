@@ -113,25 +113,33 @@ indexOf hay needle =
 find : &String -> &String -> Maybe Int
 find hay needle = indexOf hay needle
 
+-- Append a whole UTF-8 range without making the caller depend on an
+-- unchecked slice. Search hits on a nonempty needle delimit whole characters.
+appendRange : String -> StrSlice -> Int -> Int -> String
+appendRange acc hay start stop =
+  case StrSlice.trySub hay start stop
+    | Just part -> String.appendSlice acc part
+    | Nothing -> acc
+
 replaceLoop : StrSlice -> StrSlice -> &String -> Int -> Int -> Int -> String -> String
 replaceLoop hay needle repl pos hlen rem acc decreases rem =
   let nlen = StrSlice.len needle
   in case
     | rem <= 0 || pos >= hlen -> acc
-    | pos + nlen > hlen ->
-      String.appendSlice acc (StrSlice.sub hay pos hlen)
+    | pos > hlen - nlen -> appendRange acc hay pos hlen
     | otherwise ->
       let searchRem = hlen - nlen - pos + 1
       in case indexOfSliceFrom hay needle pos searchRem nlen
-        | Nothing ->
-          String.appendSlice acc (StrSlice.sub hay pos hlen)
-        | Just idx ->
-          let acc =
-                case
-                  | idx > pos -> String.appendSlice acc (StrSlice.sub hay pos idx)
-                  | otherwise -> acc
-              acc = String.appendSlice acc (String.asSlice repl)
-          in replaceLoop hay needle repl (idx + nlen) hlen (rem - 1) acc
+        | Nothing -> appendRange acc hay pos hlen
+        | Just idx
+          | pos <= idx && idx <= hlen - nlen ->
+            let acc =
+                  case
+                    | idx > pos -> appendRange acc hay pos idx
+                    | otherwise -> acc
+                acc = String.appendSlice acc (String.asSlice repl)
+            in replaceLoop hay needle repl (idx + nlen) hlen (rem - 1) acc
+          | otherwise -> appendRange acc hay pos hlen
 
 replace : &String -> &String -> &String -> String
 replace hay needle repl =
@@ -141,7 +149,8 @@ replace hay needle repl =
       nlen = StrSlice.len n
   in case
     | nlen == 0 || nlen > hlen -> copy hay
-    | otherwise -> replaceLoop h n repl 0 hlen (hlen + 1) ""
+    -- Each replacement consumes at least one byte. No need to add one to hlen.
+    | otherwise -> replaceLoop h n repl 0 hlen hlen ""
 
 asciiCaseLoop : StrSlice -> Int -> Int -> Bool -> Array Byte -> Array Byte
 asciiCaseLoop sv i rem toUp acc decreases rem =
@@ -400,20 +409,22 @@ trimEnd s = StrSlice.toString (trimEndSlice (String.asSlice s))
 
 padLeft : &String -> Int -> Char -> String
 padLeft s width ch =
-  let need = width - String.length s
+  let len = String.length s
   in case
-    | need <= 0 -> copy s
+    | width <= len -> copy s
     | otherwise ->
-      let p = fromChar ch
+      let need = width - len
+          p = fromChar ch
       in String.appendSlice (repeat &p need) (String.asSlice s)
 
 padRight : &String -> Int -> Char -> String
 padRight s width ch =
-  let need = width - String.length s
+  let len = String.length s
   in case
-    | need <= 0 -> copy s
+    | width <= len -> copy s
     | otherwise ->
-      let p = fromChar ch
+      let need = width - len
+          p = fromChar ch
       in String.append (copy s) (repeat &p need)
 
 test_string_helpers : Unit -> Bool

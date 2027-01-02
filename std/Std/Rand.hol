@@ -1,0 +1,67 @@
+proof Std.Rand
+
+theorem seed_state :
+  forall (s : UInt64). seed s = Rng s
+  by grind [seed]
+
+theorem seedInt_state :
+  forall (n : Int). seedInt n = seed (UInt64.wrappingFromInt n)
+  by grind [seedInt, seed]
+
+theorem nextUInt64_step :
+  forall (s : UInt64) (t : UInt64) (a : UInt64) (b : UInt64).
+    UInt64.wrappingAdd s 11400714819323198485u64 = t ->
+    UInt64.wrappingMul (UInt64.bitXor t (UInt64.lshr t 30)) 13787848793156543929u64 = a ->
+    UInt64.wrappingMul (UInt64.bitXor a (UInt64.lshr a 27)) 10723151780598845931u64 = b ->
+    nextUInt64 (Rng s) = (Rng t, UInt64.bitXor b (UInt64.lshr b 31))
+  by grind [nextUInt64]
+
+theorem nextUInt32_upper :
+  forall (r : Rng) (s : Rng) (v : UInt64) (u : UInt32).
+    nextUInt64 r = (s, v) -> UInt32.fromInt (UInt64.wrappingToInt (UInt64.lshr v 32)) = Just u ->
+    nextUInt32 r = (s, u)
+  by grind [nextUInt32]
+
+theorem nextBool_msb :
+  forall (r : Rng) (s : Rng) (v : UInt64). nextUInt64 r = (s, v) ->
+    nextBool r = (s, ~ (UInt64.value (UInt64.lshr v 63) = 0))
+  by grind [nextBool]
+
+theorem nextFloat32_grid :
+  forall (r : Rng) (s : Rng) (v : UInt64). nextUInt64 r = (s, v) ->
+    nextFloat32 r = (s, Float32.fromInt (UInt64.wrappingToInt (UInt64.lshr v 40)) / 16777216.0f32)
+  by grind [nextFloat32]
+
+theorem nextFloat_grid :
+  forall (r : Rng) (s : Rng) (v : UInt64). nextUInt64 r = (s, v) ->
+    nextFloat r = (s, Float.fromInt (UInt64.wrappingToInt (UInt64.lshr v 11)) / 9007199254740992.0)
+  by grind [nextFloat]
+
+theorem nextIntRange_idle :
+  forall (r : Rng) (lo : Int) (hi : Int). hi <= lo -> nextIntRange r lo hi = (r, lo)
+  by grind [nextIntRange]
+
+theorem nextIntRange_modulo :
+  forall (r : Rng) (s : Rng) (v : UInt64) (lo : Int) (hi : Int).
+    nextUInt64 r = (s, v) -> lo < hi -> hi / 2 - lo / 2 < 4611686018427387900 ->
+    nextIntRange r lo hi = (s, lo + UInt64.wrappingToInt (UInt64.lshr v 1) % (hi - lo + 1))
+  by grind [nextIntRange]
+
+theorem nextIntRange_wide :
+  forall (r : Rng) (s : Rng) (v : UInt64) (lo : Int) (hi : Int).
+    nextUInt64 r = (s, v) -> lo < hi -> 4611686018427387900 <= hi / 2 - lo / 2 ->
+    lo <= UInt64.wrappingToInt v /\ UInt64.wrappingToInt v <= hi ->
+    nextIntRange r lo hi = (s, UInt64.wrappingToInt v)
+  by grind [nextIntRange]
+
+theorem nextIntRange_fallback :
+  forall (r : Rng) (s : Rng) (v : UInt64) (lo : Int) (hi : Int).
+    nextUInt64 r = (s, v) -> lo < hi -> 4611686018427387900 <= hi / 2 - lo / 2 ->
+    UInt64.wrappingToInt v < lo \/ hi < UInt64.wrappingToInt v ->
+    nextIntRange r lo hi = (s, lo / 2 + hi / 2)
+  by grind [nextIntRange]
+
+theorem nextIntRange_inclusive :
+  forall (k : UInt64) (s : Rng) (lo : Int) (hi : Int) (n : Int).
+    lo <= hi -> nextIntRange (Rng k) lo hi = (s, n) -> lo <= n /\ n <= hi
+  by grind [nextIntRange, nextUInt64]

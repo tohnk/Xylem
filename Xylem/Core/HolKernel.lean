@@ -1,4 +1,5 @@
 import Xylem.Core.Int64
+import Xylem.Core.BitWires
 
 namespace Xylem.Core
 
@@ -214,6 +215,9 @@ def holAtomBounds? (fn : String) (headTy : HolTy) : Option (Int × Option Int) :
   | "Array.length", .arrow (.array _) .int => some (0, none)
   | "Arena.len", .arrow (.arena _) .int => some (0, none)
   | "String.length", .arrow .string .int => some (0, none)
+  | "Byte.toInt", .arrow .byte .int => some (0, some 255)
+  | "Char.toInt", .arrow .char .int => some (0, some 0x10FFFF)
+  | "UInt64.wrappingToInt", .arrow (.adt "UInt64" []) .int => some (i64Min, some i64Max)
   | _, .arrow ty .int => (holFixedInt? ty).bind fun f => if fn == f.toInt then some (f.lo, some f.hi) else none
   | _, _ => none
 
@@ -235,7 +239,9 @@ def HolTerm.mkForalls (vars : List (String × HolTy)) (body : HolTerm) : HolTerm
 def HolTerm.mkImps (hyps : List HolTerm) (concl : HolTerm) : HolTerm :=
   hyps.foldr (fun h acc => .imp h acc) concl
 
-def HolTerm.render : HolTerm -> String :=
+/-- With the defining module's record metadata we can print a field projection
+    rather than its single-arm match. Without that information keep the full term. -/
+def HolTerm.renderWithFields (fields : List (String × List String)) : HolTerm -> String :=
   let rec go (fuel : Nat) (t : HolTerm) : String :=
     match fuel with
     | 0 => "..."
@@ -249,10 +255,18 @@ def HolTerm.render : HolTerm -> String :=
       | .intLit n => toString n
       | .strLit s => s!"\"{s}\""
       | .floatLit raw _ => raw
-      | .app f a => s!"({go fuel' f} {go fuel' a})"
+      | .app (.const "Byte.lit" (.arrow .int .byte)) (.intLit n) => s!"{n}u8"
+      | .app f a =>
+        -- Isar infers a generic head's types from all arguments together.
+        -- Printing `((map m) f)` instead of `(map m f)` can lose the result type.
+        let rec spine (n : Nat) (head : HolTerm) (args : List HolTerm) :=
+          match n, head with
+          | k + 1, .app g x => spine k g (x :: args)
+          | _, _ => head :: args
+        "(" ++ String.intercalate " " ((spine fuel' f [a]).map (go fuel')) ++ ")"
       | .lam v vt b => s!"(\\{v} : {vt.render}. {go fuel' b})"
       | .eq l r => s!"({go fuel' l} = {go fuel' r})"
-      | .not p => s!"~({go fuel' p})"
+      | .not p => s!"(~ {go fuel' p})"
       | .and l r => s!"({go fuel' l} /\\ {go fuel' r})"
       | .or l r => s!"({go fuel' l} \\/ {go fuel' r})"
       | .imp l r => s!"({go fuel' l} -> {go fuel' r})"
@@ -267,14 +281,30 @@ def HolTerm.render : HolTerm -> String :=
       | .neg a => s!"(-{go fuel' a})"
       | .lt l r => s!"({go fuel' l} < {go fuel' r})"
       | .le l r => s!"({go fuel' l} <= {go fuel' r})"
+      -- Keep even phantom type arguments when a generated `show`/`have` is reparsed.
+      | .ctorApp _ cname args ty@(.adt _ (_ :: _)) =>
+        let body := String.intercalate " " (cname :: args.map (go fuel'))
+        s!"({body} : {ty.render})"
+      | .ctorApp "_Tuple" "_Tuple" args (.tuple _) => s!"({String.intercalate ", " (args.map (go fuel'))})"
+      | .ctorApp "_Array" "_Array" [] ty@(.array _) => s!"([] : {ty.render})"
       | .ctorApp _ cname [] _ => cname
       | .ctorApp _ cname args _ => s!"({cname} {String.intercalate " " (args.map (go fuel'))})"
-      | .matchCtor s _ arms _ =>
+      | .matchCtor s name arms _ =>
+        let projection : Option String := do
+          let [(ctor, ps, .var v _)] := arms | none
+          let [(_, names)] := fields.filter (fun (n, _) => n == name) | none
+          guard (ctor == name && names.length == ps.length)
+          let i <- ps.findIdx? (fun (n, _) => n == v)
+          names[i]?
         let armStrs := arms.map fun (cn, ps, b) =>
           let pStr := if ps.isEmpty then "" else " " ++ String.intercalate " " (ps.map Prod.fst)
           s!"{cn}{pStr} => {go fuel' b}"
-        s!"(match {go fuel' s} with {String.intercalate " | " armStrs})"
+        match projection with
+        | some field => s!"{go fuel' s}.{field}"
+        | none => s!"(match {go fuel' s} with {String.intercalate " | " armStrs})"
   go 128
+
+def HolTerm.render : HolTerm -> String := HolTerm.renderWithFields []
 
 /-! ### Injective Length-Prefixed Canonical Keys (`holTyKeyChecked`, `holTermKeyChecked`) -/
 
@@ -1891,6 +1921,134 @@ def Thm.ctorInjective (thy : HolTheory) (thEq : Thm) (fieldIdx : Nat) : Except S
       | _, _ => .error s!"Thm.ctorInjective: field index {fieldIdx} out of range"
   | _ => .error "Thm.ctorInjective: expected constructor equality theorem"
 
+/-! UTF-8 sequence rules. `String.slice` denotes a half-open byte interval.
+    No rule specifies a value at a bad offset (not even for an empty slice).
+    See the corresponding interpreter lemmas in Proofs/Core/StringRanges. -/
+
+def HolTerm.strAppend (a b : HolTerm) : HolTerm :=
+  .app (.app (.const "String.append" (.arrow .string (.arrow .string .string))) a) b
+
+def HolTerm.strBoundary (s i : HolTerm) : HolTerm :=
+  .app (.app (.const "String.isBoundary" (.arrow .string (.arrow .int .bool))) s) i
+
+def HolTerm.strPart (s i j : HolTerm) : HolTerm :=
+  .app (.app (.app (.const "String.slice" (.arrow .string (.arrow .int (.arrow .int .string)))) s) i) j
+
+def HolTerm.strTrySub (s i j : HolTerm) : HolTerm :=
+  let ty := HolTy.adt "Maybe" [.string]
+  .app (.app (.app (.const "StrSlice.trySub" (.arrow .string (.arrow .int (.arrow .int ty)))) s) i) j
+
+def HolTerm.strChar (c : HolTerm) : HolTerm :=
+  .app (.app (.const "String.pushChar" (.arrow .string (.arrow .char .string))) (.strLit "")) c
+
+def HolTerm.strCharAt (s i : HolTerm) : HolTerm :=
+  .app (.app (.const "StrSlice.charAt" (.arrow .string (.arrow .int (.adt "Maybe" [.char])))) s) i
+
+private def rangeHyps (s i j : HolTerm) : List HolTerm :=
+  [.le (.intLit 0) i, .le i j, .le j (.strLen s), .strBoundary s i, .strBoundary s j]
+
+def Thm.strEmpty (s : HolTerm) (left : Bool) : Except String Thm := do
+  let lhs := if left then HolTerm.strAppend (.strLit "") s else HolTerm.strAppend s (.strLit "")
+  let _ <- holTermWellTyped none (.eq lhs s)
+  return Thm.mk [] (.eq lhs s)
+
+def Thm.strAssoc (a b c : HolTerm) : Except String Thm := do
+  let eq := HolTerm.eq (.strAppend a (.strAppend b c)) (.strAppend (.strAppend a b) c)
+  let _ <- holTermWellTyped none eq
+  return Thm.mk [] eq
+
+/-- An in-bounds byte read of a UTF-8 string literal. -/
+def HolTerm.strByte (s i : HolTerm) : HolTerm :=
+  .app (.app (.const "String.byteAt" (.arrow .string (.arrow .int .byte))) s) i
+
+def HolTerm.byteLit (n : Nat) : HolTerm :=
+  .app (.const "Byte.lit" (.arrow .int .byte)) (.intLit n)
+
+def Thm.strLitLen (s : String) : Thm :=
+  Thm.mk [] (.eq (.strLen (.strLit s)) (.intLit s.toByteArray.size))
+
+def Thm.strLitByte (s : String) (i : Int) : Except String Thm := do
+  if i < 0 then throw "negative byte index"
+  let some b := s.toByteArray[i.toNat]? | throw "byte index out of bounds"
+  return Thm.mk [] (.eq (.strByte (.strLit s) (.intLit i)) (.byteLit b.toNat))
+
+/-- An ASCII byte cannot be part of a longer UTF-8 encoding. Do not use
+    this rule for non-ASCII bytes or for unguarded byte reads. -/
+def Thm.strAscii (s i : HolTerm) (n : Int) : Except String Thm := do
+  unless 0 <= n && n < 128 do throw "not an ASCII byte"
+  let hs := [HolTerm.le (.intLit 0) i, .lt i (.strLen s), .eq (.strByte s i) (.byteLit n.toNat)]
+  let p := HolTerm.and (.strBoundary s i) (.strBoundary s (.add i (.intLit 1)))
+  let _ <- holTermWellTyped none (hs.foldr HolTerm.imp p)
+  return Thm.mk hs p
+
+def Thm.strPartLen (s i j : HolTerm) : Except String Thm := do
+  let eq := HolTerm.eq (.strLen (.strPart s i j)) (.sub j i)
+  let _ <- holTermWellTyped none eq
+  return Thm.mk (rangeHyps s i j) eq
+
+def Thm.strPartByte (s i j k : HolTerm) : Except String Thm := do
+  let eq := HolTerm.eq (.strByte (.strPart s i j) k) (.strByte s (.add i k))
+  let _ <- holTermWellTyped none eq
+  return Thm.mk (rangeHyps s i j ++ [.le (.intLit 0) k, .lt k (.sub j i)]) eq
+
+def Thm.strEndpoint (s : HolTerm) (last : Bool) : Except String Thm := do
+  let p := HolTerm.strBoundary s (if last then .strLen s else .intLit 0)
+  let _ <- holTermWellTyped none p
+  return Thm.mk [] p
+
+def Thm.strFull (s : HolTerm) : Except String Thm := do
+  let eq := HolTerm.eq (.strPart s (.intLit 0) (.strLen s)) s
+  let _ <- holTermWellTyped none eq
+  return Thm.mk [] eq
+
+def Thm.strPoint (s i : HolTerm) : Except String Thm := do
+  let eq := HolTerm.eq (.strPart s i i) (.strLit "")
+  let _ <- holTermWellTyped none eq
+  return Thm.mk (rangeHyps s i i) eq
+
+def Thm.strAdjacent (s i j k : HolTerm) : Except String Thm := do
+  let eq := HolTerm.eq (.strAppend (.strPart s i j) (.strPart s j k)) (.strPart s i k)
+  let _ <- holTermWellTyped none eq
+  return Thm.mk (rangeHyps s i j ++ rangeHyps s j k) eq
+
+def Thm.strTrySub (thy : HolTheory) (s i j : HolTerm) : Except String Thm := do
+  let ty := HolTy.adt "Maybe" [.string]
+  let eq := HolTerm.eq (.strTrySub s i j) (.ctorApp "Maybe" "Just" [.strPart s i j] ty)
+  let _ <- holTermWellTyped (some thy) eq
+  return Thm.mk (rangeHyps s i j) eq
+
+/-- A whole UTF-8 needle, *not* an arbitrary sequence of bytes. An empty
+    match alone says nothing about whether its position is a boundary. -/
+def Thm.strMatch (h s i k : HolTerm) : Except String Thm := do
+  let vs <- checkConsistentVarTypes 1024 [h, s, i, k]
+  let v := freshAvoid "j" (vs.map Prod.fst)
+  let j := HolTerm.var v .int
+  let agree := HolTerm.forall v .int (.imp (.and (.le (.intLit 0) j) (.lt j (.strLen s)))
+    (.eq (.strByte h (.add i j)) (.strByte s j)))
+  let cond := HolTerm.or (.lt (.intLit 0) (.strLen s)) (.or (.eq i (.intLit 0)) (.eq k (.strLen h)))
+  let hit := HolTerm.and (.strBoundary h i) (.and (.strBoundary h k) (.eq (.strPart h i k) s))
+  let hs := [HolTerm.le (.intLit 0) i, .eq k (.add i (.strLen s)), .le k (.strLen h), cond, agree]
+  let _ <- holTermWellTyped none (hs.foldr HolTerm.imp hit)
+  return Thm.mk hs hit
+
+/-- Width of a Unicode scalar, in bytes. `Char.toInt` is its code point. -/
+def Thm.strCharWidth (c : HolTerm) : Except String Thm := do
+  let cp := HolTerm.app (.const "Char.toInt" (.arrow .char .int)) c
+  let width := HolTerm.ite (.le cp (.intLit 127)) (.intLit 1)
+    (.ite (.le cp (.intLit 2047)) (.intLit 2) (.ite (.le cp (.intLit 65535)) (.intLit 3) (.intLit 4)))
+  let eq := HolTerm.eq width (.strLen (.strChar c))
+  let _ <- holTermWellTyped none eq
+  return Thm.mk [] eq
+
+/-- A successful read of a character identifies its entire byte interval. -/
+def Thm.strCharHit (thy : HolTheory) (s i c : HolTerm) : Except String Thm := do
+  let test := HolTerm.eq (.strCharAt s i) (.ctorApp "Maybe" "Just" [c] (.adt "Maybe" [.char]))
+  let k := HolTerm.add i (.strLen (.strChar c))
+  let hit := HolTerm.and (.le (.intLit 0) i) (.and (.le k (.strLen s))
+    (.and (.strBoundary s i) (.and (.strBoundary s k) (.eq (.strPart s i k) (.strChar c)))))
+  let _ <- holTermWellTyped (some thy) (.imp test hit)
+  return Thm.mk [test] hit
+
 /-! ### Core `Array` Axioms (Exact Semantics Matching `Xylem/Core/Eval.lean`) -/
 
 def HolTerm.arrGet (elemTy : HolTy) (arr idx : HolTerm) : HolTerm :=
@@ -1902,11 +2060,89 @@ def HolTerm.arrSet (elemTy : HolTy) (arr idx val : HolTerm) : HolTerm :=
 def HolTerm.arrPush (elemTy : HolTy) (arr val : HolTerm) : HolTerm :=
   .app (.app (.const "Array.push" (.arrow (.array elemTy) (.arrow elemTy (.array elemTy)))) arr) val
 
+def HolTerm.arrAppend (elemTy : HolTy) (xs ys : HolTerm) : HolTerm :=
+  let aty := HolTy.array elemTy
+  .app (.app (.const "Array.append" (.arrow aty (.arrow aty aty))) xs) ys
+
 def HolTerm.arrReplicate (elemTy : HolTy) (n val : HolTerm) : HolTerm :=
   .app (.app (.const "Array.replicate" (.arrow .int (.arrow elemTy (.array elemTy)))) n) val
 
 def HolTerm.arrSwap (elemTy : HolTy) (arr i j : HolTerm) : HolTerm :=
   .app (.app (.app (.const "Array.swap" (.arrow (.array elemTy) (.arrow .int (.arrow .int (.array elemTy))))) arr) i) j
+
+/-- Length of a structural literal, including the polymorphic empty array. -/
+def Thm.arrLenLiteral (elemTy : HolTy) (xs : List HolTerm) : Except String Thm := do
+  let arr := HolTerm.ctorApp "_Array" "_Array" xs (.array elemTy)
+  let concl := HolTerm.eq (.arrLen elemTy arr) (.intLit xs.length)
+  let _ <- holTermWellTyped none concl
+  return Thm.mk [] concl
+
+/-- A concrete literal can only be read at a checked, in-range position. -/
+def Thm.arrGetLiteral (elemTy : HolTy) (xs : List HolTerm) (i : Nat) : Except String Thm := do
+  let some x := xs[i]? | throw "Thm.arrGetLiteral: index out of bounds"
+  let arr := HolTerm.ctorApp "_Array" "_Array" xs (.array elemTy)
+  let concl := HolTerm.eq (.arrGet elemTy arr (.intLit i)) x
+  let _ <- holTermWellTyped none concl
+  return Thm.mk [] concl
+
+/-- Finite sequence extensionality. Demand BOTH equal lengths and pointwise
+    agreement over the full common domain. Never reason about out-of-range reads. -/
+def Thm.arrExt (elemTy : HolTy) (xs ys : HolTerm) : Except String Thm := do
+  let vs <- checkConsistentVarTypes 1024 [xs, ys]
+  let name := freshAvoid "j" (vs.map Prod.fst)
+  let j := HolTerm.var name .int
+  let len := HolTerm.arrLen elemTy ys
+  let sameSize := HolTerm.eq (.arrLen elemTy xs) len
+  let agree := HolTerm.forall name .int (.imp (.and (.le (.intLit 0) j) (.lt j len))
+    (.eq (.arrGet elemTy xs j) (.arrGet elemTy ys j)))
+  let _ <- holTermWellTyped none (.and sameSize agree)
+  return Thm.mk [sameSize, agree] (.eq xs ys)
+
+/-- On a nonempty array `pop` returns a shorter array and the last element.
+    Introduce the prefix existentially; no new constant or arbitrary witness.
+    Deliberately makes no claim about the remaining elements. -/
+def Thm.arrPopNonempty (thy : HolTheory) (elemTy : HolTy) (xs : HolTerm) : Except String Thm := do
+  let aty := HolTy.array elemTy
+  let opt := HolTy.adt "Maybe" [elemTy]
+  let pair := HolTy.tuple [aty, opt]
+  let popped := HolTerm.app (.const "Array.pop" (.arrow aty pair)) xs
+  let len := HolTerm.arrLen elemTy xs
+  let idx := HolTerm.sub len (.intLit 1)
+  let name := freshAvoid "rest" (<- freeVarNamesChecked 1024 xs)
+  let rest := HolTerm.var name aty
+  let last := HolTerm.ctorApp "Maybe" "Just" [.arrGet elemTy xs idx] opt
+  let result := HolTerm.ctorApp "_Tuple" "_Tuple" [rest, last] pair
+  let concl := HolTerm.exists name aty (.and (.eq (.arrLen elemTy rest) idx) (.eq popped result))
+  let _ <- holTermWellTyped (some thy) concl
+  return Thm.mk [.lt (.intLit 0) len] concl
+
+/-- A push supplies the *specific* prefix and value returned by pop. Unlike
+    a pop on an arbitrary array, this needs neither a premise nor a witness. -/
+def Thm.arrPopPush (thy : HolTheory) (elemTy : HolTy) (xs x : HolTerm) : Except String Thm := do
+  let aty := HolTy.array elemTy
+  let opt := HolTy.adt "Maybe" [elemTy]
+  let pair := HolTy.tuple [aty, opt]
+  let popped := HolTerm.app (.const "Array.pop" (.arrow aty pair)) (.arrPush elemTy xs x)
+  let result := HolTerm.ctorApp "_Tuple" "_Tuple" [xs, .ctorApp "Maybe" "Just" [x] opt] pair
+  let concl := HolTerm.eq popped result
+  let _ <- holTermWellTyped (some thy) concl
+  return Thm.mk [] concl
+
+/-- Length is additive under concatenation. -/
+def Thm.arrLenAppend (elemTy : HolTy) (xs ys : HolTerm) : Except String Thm := do
+  let concl := HolTerm.eq (.arrLen elemTy (.arrAppend elemTy xs ys))
+    (.add (.arrLen elemTy xs) (.arrLen elemTy ys))
+  let _ <- holTermWellTyped none concl
+  return Thm.mk [] concl
+
+/-- At the join the first element of the right array is at offset zero.
+    Do not reduce past-end reads, even when one side is empty. -/
+def Thm.arrGetAppend (elemTy : HolTy) (xs ys j : HolTerm) : Except String Thm := do
+  let n := HolTerm.arrLen elemTy xs
+  let concl := HolTerm.eq (.arrGet elemTy (.arrAppend elemTy xs ys) j)
+    (.ite (.lt j n) (.arrGet elemTy xs j) (.arrGet elemTy ys (.sub j n)))
+  let _ <- holTermWellTyped none concl
+  return Thm.mk [.le (.intLit 0) j, .lt j (.add n (.arrLen elemTy ys))] concl
 
 /-- `⊢ 0 ≤ Array.length arr`. -/
 def Thm.arrLenNonneg (elemTy : HolTy) (arr : HolTerm) : Except String Thm := do
@@ -2058,6 +2294,83 @@ def Thm.fixedOfIntToInt (ty : HolTy) (x : HolTerm) : Except String Thm := do
       let concl := HolTerm.eq (.fixedOfInt f ty (.fixedToInt f ty x)) x
       let _ <- checkConsistentVarTypes 1024 [concl]
       .ok (Thm.mk [] concl)
+
+/-! ### Fixed-width bit equalities
+
+    This adapter, like the array rules, connects *typed* HOL builtins to
+    their model. Keep it independent of any library function. Unknown
+    words are independent inputs, identified by the checked structural
+    key, never the display name. In particular, not every logical Int is
+    an i64: require a proof of that at every opaque Int leaf. -/
+private def wordType? : HolTy -> Option (String × Nat)
+  | .byte => some ("Byte", 8)
+  | .int => some ("Int", 64)
+  | .adt "UInt32" [] => some ("UInt32", 32)
+  | .adt "Int32" [] => some ("Int32", 32)
+  | .adt "UInt64" [] => some ("UInt64", 64)
+  | _ => none
+
+private def wordCast? (name : String) (src dst : HolTy) : Bool :=
+  match name, src, dst with
+  | "Byte.toInt", .byte, .int
+  | "UInt32.toInt", .adt "UInt32" [], .int
+  | "UInt64.wrappingToInt", .adt "UInt64" [], .int
+  | "Byte.wrappingFromInt", .int, .byte
+  | "Int32.wrappingFromInt", .int, .adt "Int32" []
+  | "UInt32.wrappingFromInt", .int, .adt "UInt32" []
+  | "UInt64.wrappingFromInt", .int, .adt "UInt64" []
+  | "Int32.fromUInt32", .adt "UInt32" [], .adt "Int32" []
+  | "UInt32.fromInt32", .adt "Int32" [], .adt "UInt32" [] => true
+  -- Not e.g. Int32.toInt: widening a signed value needs sign extension.
+  | _, _, _ => false
+
+private def wordExpr : Nat -> HolTy -> HolTerm -> Except String (BitWires.Expr × List HolTerm)
+  | 0, _, _ => .error "bit equality: depth exceeded"
+  | fuel+1, ty, t => do
+    let some (family, width) := wordType? ty | throw "bit equality: not an integer"
+    let atom : Except String (BitWires.Expr × List HolTerm) := do
+      let key <- holTermKeyChecked 1024 t
+      return (.low width (.input key), if ty == .int then [.inI64 t] else [])
+    match t with
+    | .intLit n =>
+      unless i64Min <= n && n <= i64Max do throw "bit equality: Int literal out of range"
+      return (.lit (Int64.ofInt n).toUInt64.toNat, [])
+    | .app (.const op (.arrow src dst)) x =>
+      if let .intLit n := x then
+        let literal := match holFixedInt? ty with
+          | some f => op == f.ofInt && f.lo <= n && n <= f.hi
+          | none => ty == .byte && op == "Byte.lit" && 0 <= n && n <= 255
+        if literal && src == .int then return (.lit (n % (2 ^ width : Int)).toNat, [])
+      unless wordCast? op src dst do return <- atom
+      let (arg, hs) <- wordExpr fuel src x
+      return (.low width arg, hs)
+    | .app (.app (.const op (.arrow a (.arrow b _))) x) y =>
+      if a == ty && b == .int && (op == family ++ ".shl" || op == family ++ ".lshr") then
+        let .intLit k := y | throw "bit equality: nonliteral shift"
+        unless 0 <= k && k.toNat < width do throw "bit equality: shift out of range"
+        let (arg, hs) <- wordExpr fuel ty x
+        if op == family ++ ".shl" then return (.low width (.shl k.toNat arg), hs)
+        return (.shr k.toNat arg, hs)
+      if a == ty && b == ty && (op == family ++ ".bitAnd" || op == family ++ ".bitOr") then
+        let (l, hs) <- wordExpr fuel ty x
+        let (r, ks) <- wordExpr fuel ty y
+        return (if op == family ++ ".bitAnd" then .band l r else .bor l r, hs ++ ks)
+      atom
+    | _ => atom
+
+/-- Compare *all* bits, not just those selected by either mask. Only the
+    fixed-width types have an injective encoding without range hypotheses. -/
+def Thm.bitEq (x y : HolTerm) : Except String Thm := do
+  let ty <- holTermWellTyped none x
+  let some (_, width) := wordType? ty | throw "bit equality: not a word"
+  unless (<- holTermWellTyped none y) == ty do throw "bit equality: type mismatch"
+  let (a, hs) <- wordExpr 128 ty x
+  let (b, ks) <- wordExpr 128 ty y
+  unless BitWires.agree width a b do throw "bit equality: bits differ"
+  let eq := HolTerm.eq x y
+  let conds := (hs ++ ks).eraseDupsBy (alphaEq 1024)
+  let _ <- checkConsistentVarTypes 1024 (eq :: conds)
+  return Thm.mk conds eq
 
 /-!
 ### Sound Linear-Integer, Interval, Disequality, Equality, & Finite-Float Decision Rule (`Thm.arithDecide`)
@@ -2283,20 +2596,47 @@ def getHolLinBounds (les : List HolLin) (key : String) : Option Int × Option In
       else (lo?, hi?)
     | _ => (lo?, hi?)) (none, none)
 
-/-- Derive constant lower/upper bounds on a constant or single-variable linear expression `l`
-    from the accumulated linear inequality system `les`. -/
+/-- Propagate known intervals through an affine dividend. A missing lower
+    bound need not prevent finding an upper bound (or conversely). -/
+def affineBounds (les : List HolLin) (offset : Int) : List (String × Int) → Option Int × Option Int
+  | [] => (some offset, some offset)
+  | (k,c) :: rest =>
+    let (lo, hi) := affineBounds les offset rest
+    if c == 0 then (lo, hi) else
+      let (a, b) := getHolLinBounds les k
+      let (x, y) := if c > 0 then (a, b) else (b, a)
+      (lo.bind fun l => x.map (fun v => c * v + l),
+       hi.bind fun h => y.map (fun v => c * v + h))
+
 def getLinBounds (les : List HolLin) (l : HolLin) : Option Int × Option Int :=
-  match l.terms with
-  | [] => (some l.const, some l.const)
-  | [(k, c)] =>
-    if c == 0 then (some l.const, some l.const)
-    else
-      let (lo?, hi?) := getHolLinBounds les k
-      if c > 0 then
-        (lo?.map (fun lo => c * lo + l.const), hi?.map (fun hi => c * hi + l.const))
-      else
-        (hi?.map (fun hi => c * hi + l.const), lo?.map (fun lo => c * lo + l.const))
-  | _ => (none, none)
+  affineBounds les l.const l.terms
+
+/-- Intervals alone can lose the ordering of two inputs. An inequality
+    `e ≤ 0` with `b + e = c` also gives the lower bound `c ≤ b`; e.g.
+    `lo < hi` proves positivity of a range size `hi - lo + 1`. -/
+def relationalLower (b : HolLin) : List HolLin → Option Int → Option Int
+  | [], lo => lo
+  | e :: es, lo =>
+    match holLinIsConst (holLinAdd b e) with
+    | none => relationalLower b es lo
+    | some c => relationalLower b es (some (max c (lo.getD c)))
+
+def divisorBounds (les : List HolLin) (b : HolLin) : Option Int × Option Int :=
+  let (lo, hi) := getLinBounds les b
+  if b.terms.length < 2 then (lo, hi) else (relationalLower b les lo, hi)
+
+/-- `collectDivModTerms` visits parents first. Process children first and
+    only once, so shared subexpressions don't exhaust the elimination cap. -/
+def innerFirstUnique {α : Type} (same : α → α → Bool) (xs : List α) : List α :=
+  (xs.foldr (fun x seen => if seen.any (same x) then seen else x :: seen) []).reverse
+
+/-- An input inequality may already be impossible over the inferred box.
+    Check it before bounded Fourier–Motzkin starts dropping combinations. -/
+def intervalClash (bounds tests : List HolLin) : Bool :=
+  tests.any fun e =>
+    match (getLinBounds bounds e).1 with
+    | some lo => lo > 0
+    | none => false
 
 /-- One step of sound Fourier–Motzkin elimination on variable `v` over `les` (bounded output cap). -/
 def fmElimVar (v : String) (les : List HolLin) : List HolLin :=
@@ -2345,6 +2685,298 @@ def argProvablyInI64 (les : List HolLin) (arg : HolTerm) : Bool :=
         else false
       | _ => false
 
+/-- For a known positive divisor d and q = a / d, retain the relationship
+    between q and a even when the dividend has no fixed upper bound:
+    d*q ≤ a ≤ d*q + d - 1. This is Euclidean, not truncating division. -/
+def addQuotientBounds (a : HolLin) (q : String) (d : Int) (hi : Option Int)
+    (les : List HolLin) : List HolLin :=
+  if hi == some d then
+    holLinSub { const := 0, terms := [(q, d)] } a ::
+    holLinAdd { const := 1 - d, terms := [(q, -d)] } a :: les
+  else les
+
+/-- A fixed positive divisor also relates the *remainder* to the quotient.
+    Retain both directions of `a = q*d + r` as linear inequalities. -/
+def addRemainderEq (a b : HolTerm) (la : HolLin) (r : String) (d : Int)
+    (hi : Option Int) (les : List HolLin) : List HolLin :=
+  if hi == some d then
+    match holTermKeyChecked 1024 (.ediv a b) with
+    | .ok q =>
+      let diff := holLinSub la { const := 0, terms := [(q, d), (r, 1)] }
+      diff :: holLinNeg diff :: les
+    | .error _ => les
+  else les
+
+/-- The overflow guard `x <= limit / d` implies `x*d <= limit` when
+    `d > 0`. Rebuild the exact quotient key, including its divisor. The
+    list of possible dividends is only a search hint, not an assumption. -/
+def addGuardedProduct (x d : HolTerm) (limits : List HolTerm) (les : List HolLin) : List HolLin :=
+  match termToHolLinChecked 64 x, termToHolLinChecked 64 d, holTermKeyChecked 1024 (.mul x d) with
+  | .ok ⟨0, [(kx, 1)]⟩, .ok ⟨0, [(kd, 1)]⟩, .ok k =>
+    match (getHolLinBounds les kd).1 with
+    | some lo =>
+      if lo < 1 then les else
+      let upper := limits.filterMap fun lim =>
+        match holTermKeyChecked 1024 (.ediv lim d), termToHolLinChecked 64 lim with
+        | .ok q, .ok ll =>
+          if les.any (fun e => e.const == 0 && e.terms == [(kx,1),(q,-1)]) then
+            some (holLinSub { const := 0, terms := [(k,1)] } ll)
+          else none
+        | _, _ => none
+      match (getHolLinBounds les kx).1 with
+      | some n => if n ≥ 0 then { const := 0, terms := [(k,-1)] } :: upper ++ les else upper ++ les
+      | none => upper ++ les
+    | none => les
+  | _, _, _ => les
+
+def guardedProducts (ms : List (HolTerm × HolTerm × HolTerm))
+    (ds : List (HolTerm × Bool × HolTerm × HolTerm)) (les : List HolLin) : List HolLin :=
+  if ds.isEmpty then les else
+    let limits := innerFirstUnique (alphaEq 128) (ds.map (·.2.2.1))
+    (innerFirstUnique (fun a b => alphaEq 128 a.1 b.1) ms).foldl
+      (fun acc (_, x, d) => addGuardedProduct x d limits acc) les
+
+/-- Base cases for finite arithmetic. An arbitrary HOL Int need not fit in an i64. -/
+def basicFinite (les : List HolLin) (pos : List HolTerm) (t : HolTerm) : Bool :=
+  match t with
+  | .app (.const "Float.isFinite" (.arrow .float .bool)) arg =>
+    match arg with
+    | .floatLit _ fv => !(fv.isNaN || fv.isInf)
+    | .app (.const "Float.fromInt" (.arrow .int .float)) iArg => argProvablyInI64 les iArg
+    | .app (.const "Float.neg" (.arrow .float .float)) inner
+    | .app (.const "Float.abs" (.arrow .float .float)) inner =>
+      pos.any (fun p => alphaEq 1024 p (.isFinite inner))
+    | .app (.const "Float.sqrt" (.arrow .float .float)) inner =>
+      pos.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
+      pos.any (fun p =>
+        alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
+        || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
+    | .app (.const "Float32.toFloat" (.arrow (.adt "Float32" []) .float)) inner =>
+      pos.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+    | _ => false
+  | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) arg =>
+    match arg with
+    | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ fv) =>
+      !(fv.toFloat32.isNaN || fv.toFloat32.isInf)
+    | .app (.const "Float32.fromInt" (.arrow .int (.adt "Float32" []))) iArg => argProvablyInI64 les iArg
+    | .app (.const "Float32.neg" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner
+    | .app (.const "Float32.abs" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+      pos.any (fun p => alphaEq 1024 p (.isFinite32 inner))
+    | .app (.const "Float32.sqrt" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
+      pos.any (fun p => alphaEq 1024 p (.isFinite32 inner)) &&
+      pos.any (fun p =>
+        alphaEq 1024 p (.float32Le (.float32Lit "0.0" 0.0) inner)
+        || alphaEq 1024 p (.float32Lt (.float32Lit "0.0" 0.0) inner))
+    | _ => false
+  | _ => false
+
+/-- Order *only*, separately at each precision. Finite IEEE numbers have
+    integer ranks (equal zeros have the same rank). These variables never
+    enter integer arithmetic on program values, nor is `rank (a+b)` taken
+    to mean `rank a + rank b`. -/
+structure FloatOrder where
+  finite : HolTerm → HolTerm
+  lt : HolTerm → HolTerm → HolTerm
+  le : HolTerm → HolTerm → HolTerm
+
+def order64 : FloatOrder := ⟨.isFinite, .floatLt, .floatLe⟩
+def order32 : FloatOrder := ⟨.isFinite32, .float32Lt, .float32Le⟩
+
+/-- The signed value of an IEEE literal in units of its least subnormal.
+    Decode only *after* rounding to the format used by the operation. A
+    non-finite encoding has no bound. Both zeros denote the integer 0. -/
+def ieeeUnits? (bits fractionBits exponentBits : Nat) : Option Int :=
+  let hidden := 2 ^ fractionBits
+  let sign := 2 ^ exponentBits
+  let e := bits / hidden % sign
+  let mantissa := bits % hidden
+  if e + 1 == sign then none else
+    let n := if e == 0 then mantissa else (hidden + mantissa) * 2 ^ (e - 1)
+    some (if bits / hidden ≥ sign then -(Int.ofNat n) else Int.ofNat n)
+
+/-- Format-specific syntax and bounds. The units are *not* the ranks of
+    `FloatOrder`: arithmetic below bounds magnitudes, not representations
+    of expressions in the linear solver. -/
+structure FloatBounds extends FloatOrder where
+  one : Nat
+  largest : Nat
+  literal : HolTerm → Option Int
+  add : HolTerm → HolTerm → HolTerm
+  sub : HolTerm → HolTerm → HolTerm
+  mul : HolTerm → HolTerm → HolTerm
+  div : HolTerm → HolTerm → HolTerm
+  unary : String → HolTerm → HolTerm
+
+def bounds64 : FloatBounds :=
+  { order64 with
+    one := 2^1074, largest := (2^53 - 1) * 2^2045
+    literal := fun t => match t with
+      | .floatLit _ x => ieeeUnits? x.toBits.toNat 52 11
+      | _ => none
+    add := .floatAdd, sub := .floatSub, mul := .floatMul, div := .floatDiv
+    unary := fun op x => .app (.const ("Float." ++ op) (.arrow .float .float)) x }
+
+def bounds32 : FloatBounds :=
+  { order32 with
+    one := 2^149, largest := (2^24 - 1) * 2^253
+    literal := fun t => match t with
+      | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ x) =>
+        ieeeUnits? x.toFloat32.toBits.toNat 23 8
+      | _ => none
+    add := .float32Bin "add", sub := .float32Bin "sub", mul := .float32Bin "mul", div := .float32Bin "div"
+    unary := .float32Un }
+
+namespace FloatBounds
+
+/-- A negative literal in a program may still have an explicit negation. -/
+def constant (f : FloatBounds) (x : HolTerm) : Option Int :=
+  match x with
+  | .app _ arg =>
+    if alphaEq 1024 x (f.unary "neg" arg) then (f.literal arg).map Neg.neg else f.literal x
+  | _ => f.literal x
+
+def distinct (f : FloatBounds) (a b : HolTerm) : Bool :=
+  match f.constant a, f.constant b with
+  | some x, some y => x != y
+  | _, _ => false
+
+/-- Find a literal on one side of a comparison with a finite `x`. Negated
+    comparisons are usable only because BOTH sides are known finite. -/
+def endpoint (f : FloatBounds) (x : HolTerm) (lower affirm : Bool) (p : HolTerm) : Option Nat :=
+  match p with
+  | .app (.app _ a) b =>
+    let left := lower == affirm
+    let y := if left then a else b
+    let l := if left then y else x
+    let r := if left then x else y
+    if alphaEq 1024 p (f.le l r) || alphaEq 1024 p (f.lt l r) then (f.constant y).map Int.natAbs else none
+  | _ => none
+
+/-- Use the tightest available bound on each side, independent of premise
+    order. An upper bound on `abs x` supplies both sides at once. -/
+def side (f : FloatBounds) (pos neg : List HolTerm) (x : HolTerm) (lower : Bool) : Nat :=
+  let take := fun affirm best p => min best ((f.endpoint x lower affirm p).getD f.largest)
+  neg.foldl (take false) (pos.foldl (take true) f.largest)
+
+def limit (f : FloatBounds) (pos neg : List HolTerm) (x : HolTerm) : Nat :=
+  min (max (f.side pos neg x true) (f.side pos neg x false)) (f.side pos neg (f.unary "abs" x) false)
+
+/-- Check the *exact* magnitude bound before rounding. If it fits, rounding
+    to nearest errs by at most that magnitude (zero is representable).
+    The next operation thus gets a conservative bound even on subnormals. -/
+def rounded (f : FloatBounds) (num den : Nat) : Option Nat :=
+  if 0 < den ∧ num ≤ f.largest * den then some (min f.largest (2 * num / den)) else none
+
+def binary (f : FloatBounds) (t a b : HolTerm) (u v : Nat) : Option Nat :=
+  if alphaEq 1024 t (f.mul a b) then f.rounded (u * v) f.one
+  else if alphaEq 1024 t (f.add a b) || alphaEq 1024 t (f.sub a b) then f.rounded (u + v) 1
+  else if alphaEq 1024 t (f.div a b) then
+    match f.constant b with
+    | some d => f.rounded (u * f.one) d.natAbs
+    | none => none
+  else none
+
+def un (f : FloatBounds) (t a : HolTerm) (u : Nat) : Option Nat :=
+  if alphaEq 1024 t (f.unary "neg" a) || alphaEq 1024 t (f.unary "abs" a) then some u
+  else if alphaEq 1024 t (f.unary "round" a) then some (min f.largest (u + f.one))
+  else if alphaEq 1024 t (f.unary "sin" a) || alphaEq 1024 t (f.unary "cos" a) then some f.one
+  else none
+
+/-- No implicit finiteness of logical variables, function results or array
+    elements. Premises come from the current path or a checked theorem. -/
+def bound (f : FloatBounds) (les : List HolLin) (pos neg : List HolTerm) : Nat → HolTerm → Option Nat
+  | 0, _ => none
+  | n+1, t =>
+    match f.constant t with
+    | some i => some i.natAbs
+    | none =>
+      -- A separately proved `isFinite` for an intermediate value must
+      -- not hide a tighter bound obtained by following its operands.
+      let derived := match t with
+        | .app (.app _ a) b => do
+          let u ← f.bound les pos neg n a
+          let v ← f.bound les pos neg n b
+          f.binary t a b u v
+        | .app _ a => do
+          let u ← f.bound les pos neg n a
+          f.un t a u
+        | _ => none
+      match derived with
+      | some u => some (min u (f.limit pos neg t))
+      | none =>
+        if pos.any (alphaEq 1024 (f.finite t)) || basicFinite les pos (f.finite t) then some (f.limit pos neg t)
+        else none
+
+/-- A literal has a signed value. For other finite terms, use the upper
+    endpoint on the left of a comparison and the lower one on the right. -/
+def edge (f : FloatBounds) (les : List HolLin) (pos neg : List HolTerm) (n : Nat)
+    (lower : Bool) (x : HolTerm) : Option Int :=
+  (f.constant x).orElse fun _ => (f.bound les pos neg n x).map fun (u : Nat) =>
+    if lower then -(u : Int) else (u : Int)
+
+def compareBound (f : FloatBounds) (les : List HolLin) (pos neg : List HolTerm) (n : Nat)
+    (t : HolTerm) : Bool :=
+  match t with
+  | .app (.app _ a) b =>
+    match f.edge les pos neg n false a, f.edge les pos neg n true b with
+    | some l, some r => (l ≤ r && alphaEq 1024 t (f.le a b)) || (l < r && alphaEq 1024 t (f.lt a b))
+    | _, _ => false
+  | _ => false
+
+end FloatBounds
+
+def distinctFloatLits (a b : HolTerm) : Bool := bounds64.distinct a b || bounds32.distinct a b
+
+/-- Decide a positive atom, never infer an operand's finiteness from the
+    very operation being checked. -/
+def knownFloat (fuel : Nat) (les : List HolLin) (pos neg : List HolTerm) (t : HolTerm) : Bool :=
+  match t with
+  | .app (.const "Float.isFinite" (.arrow .float .bool)) x => (bounds64.bound les pos neg fuel x).isSome
+  | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) x => (bounds32.bound les pos neg fuel x).isSome
+  | .app (.app (.const "Float.le" _) _) _ | .app (.app (.const "Float.lt" _) _) _ => bounds64.compareBound les pos neg fuel t
+  | .app (.app (.const "Float32.le" _) _) _ | .app (.app (.const "Float32.lt" _) _) _ => bounds32.compareBound les pos neg fuel t
+  | _ => false
+
+/-- Canonical term order lets `tightenHolLin` see `a ≠ b` in either direction. -/
+def rankDiff (ka kb : String) : HolLin :=
+  let a := { const := 0, terms := [(ka, 1)] : HolLin }
+  let b := { const := 0, terms := [(kb, 1)] : HolLin }
+  if ka < kb then holLinSub a b else holLinNeg (holLinSub b a)
+
+/-- Each cut is either a disequality (`true`) or a weak upper bound by zero.
+    Check both the typed comparison and finiteness before using total order,
+    including when negating a comparison. -/
+def FloatOrder.cuts (o : FloatOrder) (les : List HolLin) (pos : List HolTerm)
+    (affirm : Bool) (t : HolTerm) : List (Bool × HolLin) :=
+  let finite (x : HolTerm) := pos.any (alphaEq 1024 (o.finite x)) || knownFloat 16 les pos [] (o.finite x)
+  let args? := match t with
+    | .app (.app _ a) b | .eq a b => some (a,b)
+    | _ => none
+  match args? with
+  | none => []
+  | some (a,b) =>
+    if finite a && finite b then
+      match holTermKeyChecked 1024 a, holTermKeyChecked 1024 b with
+      | .ok ka, .ok kb =>
+        let d := rankDiff ka kb
+        let strict := fun x => holLinAdd x { const := 1, terms := [] }
+        if alphaEq 1024 t (o.lt a b) then [(false, if affirm then strict d else holLinNeg d)]
+        else if alphaEq 1024 t (o.le a b) then [(false, if affirm then d else strict (holLinNeg d))]
+        else if alphaEq 1024 t (.eq a b) then
+          if affirm then [(false, d), (false, holLinNeg d)] else [(true, d)]
+        else []
+      | _, _ => []
+    else []
+
+def FloatOrder.clash (o : FloatOrder) (les : List HolLin) (pos neg : List HolTerm) : Bool :=
+  let cmp := fun t => match t with
+    | .app (.app (.const n _) _) _ => ["Float.lt", "Float.le", "Float32.lt", "Float32.le"].contains n
+    | _ => false
+  if !(pos.any cmp || neg.any cmp) then false else
+    let cs := pos.flatMap (o.cuts les pos true) ++ neg.flatMap (o.cuts les pos false)
+    let vs := (cs.flatMap fun c => c.2.terms.map Prod.fst).eraseDups
+    fmLoop ((cs.filter Prod.fst).map Prod.snd) vs ((cs.filter (fun c => !c.1)).map Prod.snd)
+
 /-- Extract conjunctive literals from a list of assumed formulas into `ArithFacts`,
     splitting disjunctions via a bounded branch search (`branchFuel`).
     Strictly fail-closed: any key/term/fuel error returns `false` (cannot refute). -/
@@ -2364,40 +2996,10 @@ def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFac
         let les1 := tightenHolLin (tightenHolLin facts.leZeros facts.neqZeros) facts.neqZeros
         if hasConstClash les1 then true
         else
-          -- Check `Float.isFinite` rules (`Float.fromInt` requires provable `inI64`!)
-          let floatContradicted := facts.negAtoms.any fun na =>
-            match na with
-            | .app (.const "Float.isFinite" (.arrow .float .bool)) arg =>
-              match arg with
-              | .floatLit _ fv => !(fv.isNaN || fv.isInf)
-              | .app (.const "Float.fromInt" (.arrow .int .float)) iArg => argProvablyInI64 les1 iArg
-              | .app (.const "Float.neg" (.arrow .float .float)) inner
-              | .app (.const "Float.abs" (.arrow .float .float)) inner =>
-                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner))
-              | .app (.const "Float.sqrt" (.arrow .float .float)) inner =>
-                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite inner)) &&
-                facts.posAtoms.any (fun p =>
-                  alphaEq 1024 p (.floatLe (.floatLit "0.0" 0.0) inner)
-                  || alphaEq 1024 p (.floatLt (.floatLit "0.0" 0.0) inner))
-              | .app (.const "Float32.toFloat" (.arrow (.adt "Float32" []) .float)) inner =>
-                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
-              | _ => false
-            | .app (.const "Float32.isFinite" (.arrow (.adt "Float32" []) .bool)) arg =>
-              match arg with
-              | .app (.const "Float32.lit" (.arrow .float (.adt "Float32" []))) (.floatLit _ fv) =>
-                !(fv.toFloat32.isNaN || fv.toFloat32.isInf)
-              | .app (.const "Float32.fromInt" (.arrow .int (.adt "Float32" []))) iArg => argProvablyInI64 les1 iArg
-              | .app (.const "Float32.neg" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner
-              | .app (.const "Float32.abs" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
-                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner))
-              | .app (.const "Float32.sqrt" (.arrow (.adt "Float32" []) (.adt "Float32" []))) inner =>
-                facts.posAtoms.any (fun p => alphaEq 1024 p (.isFinite32 inner)) &&
-                facts.posAtoms.any (fun p =>
-                  alphaEq 1024 p (.float32Le (.float32Lit "0.0" 0.0) inner)
-                  || alphaEq 1024 p (.float32Lt (.float32Lit "0.0" 0.0) inner))
-              | _ => false
-            | _ => false
-          if floatContradicted then true
+          if facts.eqPairs.any (fun (a, b) => distinctFloatLits a b) ||
+             facts.negAtoms.any (knownFloat 16 les1 facts.posAtoms facts.negAtoms) ||
+             order64.clash les1 facts.posAtoms facts.negAtoms ||
+             order32.clash les1 facts.posAtoms facts.negAtoms then true
           else
             let mulTerms := (facts.posAtoms ++ facts.negAtoms).foldl (fun acc t => acc ++ collectMulTerms 64 t) []
             let lesWithMul := mulTerms.foldl (fun acc (mt, a, b) =>
@@ -2422,18 +3024,18 @@ def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFac
                 | _, _ => acc
               | _, _, _ => acc) les1
             let divModTerms := (facts.posAtoms ++ facts.negAtoms).foldl (fun acc t => acc ++ collectDivModTerms 64 t) []
-            let lesWithDivMod := divModTerms.foldl (fun acc (dt, isMod, a, b) =>
+            let lesWithDivMod := (innerFirstUnique (fun x y => alphaEq 128 x.1 y.1) divModTerms).foldl (fun acc (dt, isMod, a, b) =>
               match termToHolLinChecked 64 a, termToHolLinChecked 64 b, holTermKeyChecked 1024 dt with
               | .ok la, .ok lb, .ok k =>
                 let (loA?, hiA?) := getLinBounds acc la
-                let (loB?, hiB?) := getLinBounds acc lb
+                let (loB?, hiB?) := divisorBounds acc lb
                 match loB? with
                 | some loB =>
                   if loB >= 1 then
                     if isMod then
                       let acc1 := { const := 0, terms := [(k, -1)] } ::
                         holLinAdd { const := 1, terms := [(k, 1)] } (holLinNeg lb) :: acc
-                      match hiB? with
+                      addRemainderEq a b la k loB hiB? <| match hiB? with
                       | some hiB => { const := -(hiB - 1), terms := [(k, 1)] } :: acc1
                       | none => acc1
                     else
@@ -2452,6 +3054,7 @@ def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFac
                             { const := Int.ediv loA loB, terms := [(k, -1)] } :: acc1
                           else acc1
                         | _, _ => acc1
+                      let acc2 := addQuotientBounds la k loB hiB? acc2
                       match hiA?, hiB? with
                       | some hiA, some hiB =>
                         if loB == hiB then
@@ -2466,10 +3069,10 @@ def refuteFormulaList (branchFuel : Nat) (todo : List HolTerm) (facts : ArithFac
                       | none, _ => acc2
                   else acc
                 | none => acc
-              | _, _, _ => acc) lesWithMul
+              | _, _, _ => acc) (guardedProducts mulTerms divModTerms lesWithMul)
             let allVars := lesWithDivMod.foldl (fun acc e =>
               e.terms.foldl (fun a (k, _) => if a.contains k then a else k :: a) acc) []
-            fmLoop facts.neqZeros allVars lesWithDivMod
+            intervalClash lesWithDivMod facts.leZeros || fmLoop facts.neqZeros allVars lesWithDivMod
     | cur :: rest =>
       match branchFuel with
       | 0 => false
@@ -3150,6 +3753,16 @@ def matchHolTerm (fuel : Nat) (pvars : List (String × HolTy)) (pat target : Hol
         let eB <- matchHolTerm fuel' pvars t1 t2 eA
         matchHolTerm fuel' pvars e1 e2 eB
       | _ => none
+    | .matchCtor src adt arms ty =>
+      -- Record projections are single-branch matches. Instantiate the
+      -- scrutinee (e.g. `f x` in `(f x).col.y`), never a bound field.
+      -- Compare the complete arms, including which field was selected.
+      match target with
+      | .matchCtor dst _ _ _ =>
+        if alphaEq 256 (.matchCtor dst adt arms ty) target then
+          matchHolTerm fuel' pvars src dst env
+        else none
+      | _ => none
     | .ctorApp adt1 cn1 as1 ty1 =>
       match target with
       | .ctorApp adt2 cn2 as2 ty2 =>
@@ -3167,9 +3780,180 @@ def instForallThm (th : Thm) (binders : List (String × HolTy)) (env : List (Str
     | some (_, arg) => Thm.forallElim arg cur
     | none => .error s!"instForallThm: unbound quantifier variable `{v}`") th
 
+/-- Automatically reduce `Array.length` / `Array.get` redexes over `Array.set`, `Array.push`,
+    `Array.replicate`, `Array.append`, and `Array.swap` using our primitive LCF `Thm.arr*` axioms, and conversions of
+    fixed-width integers to `Int` and back using `Thm.fixed*`, discharging
+    bounds preconditions against `curHyps` (including nested `Array.length` reductions!). -/
+def reduceArrayWithProof (fuel : Nat) (curHyps : List HolTerm) (t : HolTerm) :
+    Except String (HolTerm × Thm) :=
+  match fuel with
+  | 0 => do let th <- Thm.refl t; return (t, th)
+  | fuel' + 1 => do
+    let dischargeArrHyp (thAx : Thm) : Except String Thm :=
+      thAx.hyps.foldlM (fun curTh h =>
+        if curHyps.any (fun ch => alphaEq 1024 ch h) then .ok curTh
+        else
+          match Thm.arithDecide curHyps h with
+          | .ok thH =>
+            do
+              let thImp <- Thm.impIntro h curTh
+              Thm.mp thImp thH
+          | .error _ => do
+            -- Nested `Array.length (Array.set/swap/push/replicate ...)` inside a bound hypothesis!
+            let (hRed, thHEq) <- reduceArrayWithProof fuel' curHyps h
+            let thHRed <- Thm.arithDecide curHyps hRed
+            let thHSym <- Thm.sym thHEq
+            let thH <- Thm.eqMp thHSym thHRed
+            let thImp <- Thm.impIntro h curTh
+            Thm.mp thImp thH) thAx
+    let tryArrRedex (cur : HolTerm) : Option (HolTerm × Thm) :=
+      let mkRed (r : Except String Thm) : Option (HolTerm × Thm) :=
+        match r >>= dischargeArrHyp with
+        | .ok th =>
+          match th.concl with
+          | .eq lhs rhs => if alphaEq 1024 lhs cur then some (rhs, th) else none
+          | _ => none
+        | .error _ => none
+      match cur with
+      | .app (.const "Array.length" _) (.ctorApp "_Array" "_Array" xs (.array ety)) =>
+        mkRed (Thm.arrLenLiteral ety xs)
+      | .app (.app (.const "Array.get" _) (.ctorApp "_Array" "_Array" xs (.array ety))) (.intLit i) =>
+        if i < 0 then none else mkRed (Thm.arrGetLiteral ety xs i.toNat)
+      -- `Array.length (Array.set a i v)`
+      | .app (.const "Array.length" (.arrow (.array ety) .int))
+             (.app (.app (.app (.const "Array.set" _) a) i) v) =>
+        mkRed (Thm.arrLenSet ety a i v)
+      -- `Array.length (Array.push a v)`
+      | .app (.const "Array.length" (.arrow (.array ety) .int))
+             (.app (.app (.const "Array.push" _) a) v) =>
+        mkRed (Thm.arrLenPush ety a v)
+      | .app (.const "Array.length" (.arrow (.array ety) .int))
+             (.app (.app (.const "Array.append" _) xs) ys) =>
+        mkRed (Thm.arrLenAppend ety xs ys)
+      -- `Array.length (Array.replicate n v)`
+      | .app (.const "Array.length" (.arrow (.array ety) .int))
+             (.app (.app (.const "Array.replicate" _) n) v) =>
+        mkRed (Thm.arrLenReplicate ety n v)
+      -- `Array.length (Array.swap a i j)`
+      | .app (.const "Array.length" (.arrow (.array ety) .int))
+             (.app (.app (.app (.const "Array.swap" _) a) i) j) =>
+        mkRed (Thm.arrLenSwap ety a i j)
+      -- `Array.get (Array.set a i v) j`
+      | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
+                   (.app (.app (.app (.const "Array.set" _) a) i) v)) j =>
+        mkRed (Thm.arrGetSet ety a i v j)
+      -- `Array.get (Array.push a v) j`
+      | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
+                   (.app (.app (.const "Array.push" _) a) v)) j =>
+        mkRed (Thm.arrGetPush ety a v j)
+      | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
+                   (.app (.app (.const "Array.append" _) xs) ys)) j =>
+        mkRed (Thm.arrGetAppend ety xs ys j)
+      -- `Array.get (Array.replicate n v) j`
+      | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
+                   (.app (.app (.const "Array.replicate" _) n) v)) j =>
+        mkRed (Thm.arrGetReplicate ety n v j)
+      -- `Array.get (Array.swap a i j) k`
+      | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
+                   (.app (.app (.app (.const "Array.swap" _) a) i) j)) k =>
+        mkRed (Thm.arrGetSwap ety a i j k)
+      -- `Int32.toInt (Int32.ofInt n)` and `Int32.ofInt (Int32.toInt x)`
+      | .app (.const outer (.arrow outerTy _)) (.app (.const inner (.arrow innerTy _)) x) =>
+        match holFixedInt? outerTy, holFixedInt? innerTy with
+        | some f, _ => if outer == f.toInt && inner == f.ofInt then mkRed (Thm.fixedToIntOfInt outerTy x) else none
+        | _, some f => if outer == f.ofInt && inner == f.toInt then mkRed (Thm.fixedOfIntToInt innerTy x) else none
+        | _, _ => none
+      | _ => none
+    let redBin (l r : HolTerm) (mk : HolTerm -> HolTerm -> HolTerm) : Except String (HolTerm × Thm) := do
+      let (l', thL) <- reduceArrayWithProof fuel' curHyps l
+      let t1 := mk l' r
+      let th1 <- Thm.rewriteTerm thL t t1
+      let (r', thR) <- reduceArrayWithProof fuel' curHyps r
+      let t2 := mk l' r'
+      let th2 <- Thm.rewriteTerm thR t1 t2
+      let thAll <- Thm.trans th1 th2
+      return (t2, thAll)
+    let redUn (a : HolTerm) (mk : HolTerm -> HolTerm) : Except String (HolTerm × Thm) := do
+      let (a', thA) <- reduceArrayWithProof fuel' curHyps a
+      let t1 := mk a'
+      let th1 <- Thm.rewriteTerm thA t t1
+      return (t1, th1)
+    let (tSub, thSub) <-
+      match t with
+      | .app f a => redBin f a HolTerm.app
+      | .eq l r => redBin l r HolTerm.eq
+      | .and l r => redBin l r HolTerm.and
+      | .or l r => redBin l r HolTerm.or
+      | .imp l r => redBin l r HolTerm.imp
+      | .add l r => redBin l r HolTerm.add
+      | .sub l r => redBin l r HolTerm.sub
+      | .mul l r => redBin l r HolTerm.mul
+      | .ediv l r => redBin l r HolTerm.ediv
+      | .emod l r => redBin l r HolTerm.emod
+      | .lt l r => redBin l r HolTerm.lt
+      | .le l r => redBin l r HolTerm.le
+      | .not a => redUn a HolTerm.not
+      | .neg a => redUn a HolTerm.neg
+      | .ite c a b => do
+        let (c', thC) <- reduceArrayWithProof fuel' curHyps c
+        let t1 := HolTerm.ite c' a b
+        let th1 <- Thm.rewriteTerm thC t t1
+        let (a', thA) <- reduceArrayWithProof fuel' curHyps a
+        let t2 := HolTerm.ite c' a' b
+        let th2 <- Thm.rewriteTerm thA t1 t2
+        let (b', thB) <- reduceArrayWithProof fuel' curHyps b
+        let t3 := HolTerm.ite c' a' b'
+        let th3 <- Thm.rewriteTerm thB t2 t3
+        let th12 <- Thm.trans th1 th2
+        let thAll <- Thm.trans th12 th3
+        pure (t3, thAll)
+      | .matchCtor s adt arms ty => do
+        let (s', thS) <- reduceArrayWithProof fuel' curHyps s
+        let t1 := HolTerm.matchCtor s' adt arms ty
+        let th1 <- Thm.rewriteTerm thS t t1
+        pure (t1, th1)
+      | .ctorApp adt cn cargs ty => do
+        let th0 <- Thm.refl t
+        let (finT, finTh, _) <-
+          (List.range cargs.length).foldlM
+            (fun (acc : HolTerm × Thm × List HolTerm) idx =>
+              let (curT, curTh, curArgs) := acc
+              match curArgs[idx]? with
+              | none => pure acc
+              | some a => do
+                let (a', thA) <- reduceArrayWithProof fuel' curHyps a
+                let nextArgs := curArgs.set idx a'
+                let nextT := HolTerm.ctorApp adt cn nextArgs ty
+                let thStep <- Thm.rewriteTerm thA curT nextT
+                let thComb <- Thm.trans curTh thStep
+                pure (nextT, thComb, nextArgs))
+            (t, th0, cargs)
+        pure (finT, finTh)
+      | _ => do let th <- Thm.refl t; pure (t, th)
+    match tryArrRedex tSub with
+    | some (tNext, thHere) =>
+      let thAll <- Thm.trans thSub thHere
+      -- A single guarded get may need the size of a whole chain of
+      -- pushes or updates. Finish the length calculation inside the guard, before
+      -- asking arithmetic. The newly exposed length is on a smaller array.
+      if tNext matches .add (.app (.const "Array.length" _) (.app ..)) (.intLit 1)
+          | .app (.const "Array.length" _) (.app ..) then
+        let (u, eq) <- reduceArrayWithProof fuel' curHyps tNext
+        return (u, <- Thm.trans thAll eq)
+      return (tNext, thAll)
+    | none => return (tSub, thSub)
+
 /-- Discharge leading implication antecedents `P1 -> ... -> C` of `th` from `curHyps` via
-    `Thm.assume` / `Thm.refl` / `Thm.arithDecide` + `Thm.mp`. -/
+    `Thm.assume` / `Thm.refl` / `Thm.arithDecide` + `Thm.mp`. Instantiation can
+    expose a reducible array observation only in a premise, not in the goal. -/
 def dischargeImpGuards (fuel : Nat) (curHyps : List HolTerm) (th : Thm) : Except String Thm :=
+  let proveGuard (p : HolTerm) : Except String Thm :=
+    match Thm.arithDecide curHyps p with
+    | .ok h => .ok h
+    | .error err => do
+      let (q, eq) <- reduceArrayWithProof 32 curHyps p
+      if alphaEq 1024 p q then throw err
+      Thm.eqMp (<- Thm.sym eq) (<- Thm.arithDecide curHyps q)
   match fuel with
   | 0 => .ok th
   | fuel' + 1 =>
@@ -3180,14 +3964,14 @@ def dischargeImpGuards (fuel : Nat) (curHyps : List HolTerm) (th : Thm) : Except
         | some h => Thm.assume h
         | none =>
           match p with
-          | .eq l r => if alphaEq 1024 l r then Thm.refl l else Thm.arithDecide curHyps p
-          | _ => Thm.arithDecide curHyps p
+          | .eq l r => if alphaEq 1024 l r then Thm.refl l else proveGuard p
+          | _ => proveGuard p
       let thNext <- Thm.mp th thP
       dischargeImpGuards fuel' curHyps thNext
     | _ => .ok th
 
 /-- Collect all subterms of `t` (bounded, deduplicated by `alphaEq`). -/
-private def collectSubterms (fuel : Nat) (t : HolTerm) (acc : List HolTerm) : List HolTerm :=
+def collectSubterms (fuel : Nat) (t : HolTerm) (acc : List HolTerm) : List HolTerm :=
   match fuel with
   | 0 => acc
   | fuel' + 1 =>
@@ -3243,6 +4027,18 @@ def matchTermTypes (fuel : Nat) (env : List (String × HolTy)) (pat t : HolTerm)
     | .app f a =>
       match t with
       | .app g b => (matchTermTypes fuel' env f g).bind (fun e => matchTermTypes fuel' e a b)
+      | _ => none
+    | .not p => match t with
+      | .not q => matchTermTypes fuel' env p q
+      | _ => none
+    | .eq x y => match t with
+      | .eq a b => (matchTermTypes fuel' env x a).bind (fun e => matchTermTypes fuel' e y b)
+      | _ => none
+    | .add x y => match t with
+      | .add a b => (matchTermTypes fuel' env x a).bind (fun e => matchTermTypes fuel' e y b)
+      | _ => none
+    | .sub x y => match t with
+      | .sub a b => (matchTermTypes fuel' env x a).bind (fun e => matchTermTypes fuel' e y b)
       | _ => none
     | _ =>
       match holTermTy? 256 pat, holTermTy? 256 t with
@@ -3403,152 +4199,6 @@ def rewriteTermWithThms (fuel : Nat) (curHyps : List HolTerm) (rwThms : List Thm
       return (tNext, thAll)
     | none => return (tSub, thSub)
 
-/-- Automatically reduce `Array.length` / `Array.get` redexes over `Array.set`, `Array.push`,
-    `Array.replicate`, and `Array.swap` using our primitive LCF `Thm.arr*` axioms, and conversions of
-    fixed-width integers to `Int` and back using `Thm.fixed*`, discharging
-    bounds preconditions against `curHyps` (including nested `Array.length` reductions!). -/
-def reduceArrayWithProof (fuel : Nat) (curHyps : List HolTerm) (t : HolTerm) :
-    Except String (HolTerm × Thm) :=
-  match fuel with
-  | 0 => do let th <- Thm.refl t; return (t, th)
-  | fuel' + 1 => do
-    let dischargeArrHyp (thAx : Thm) : Except String Thm :=
-      thAx.hyps.foldlM (fun curTh h =>
-        if curHyps.any (fun ch => alphaEq 1024 ch h) then .ok curTh
-        else
-          match Thm.arithDecide curHyps h with
-          | .ok thH =>
-            do
-              let thImp <- Thm.impIntro h curTh
-              Thm.mp thImp thH
-          | .error _ => do
-            -- Nested `Array.length (Array.set/swap/push/replicate ...)` inside a bound hypothesis!
-            let (hRed, thHEq) <- reduceArrayWithProof fuel' curHyps h
-            let thHRed <- Thm.arithDecide curHyps hRed
-            let thHSym <- Thm.sym thHEq
-            let thH <- Thm.eqMp thHSym thHRed
-            let thImp <- Thm.impIntro h curTh
-            Thm.mp thImp thH) thAx
-    let tryArrRedex (cur : HolTerm) : Option (HolTerm × Thm) :=
-      let mkRed (r : Except String Thm) : Option (HolTerm × Thm) :=
-        match r >>= dischargeArrHyp with
-        | .ok th =>
-          match th.concl with
-          | .eq lhs rhs => if alphaEq 1024 lhs cur then some (rhs, th) else none
-          | _ => none
-        | .error _ => none
-      match cur with
-      -- `Array.length (Array.set a i v)`
-      | .app (.const "Array.length" (.arrow (.array ety) .int))
-             (.app (.app (.app (.const "Array.set" _) a) i) v) =>
-        mkRed (Thm.arrLenSet ety a i v)
-      -- `Array.length (Array.push a v)`
-      | .app (.const "Array.length" (.arrow (.array ety) .int))
-             (.app (.app (.const "Array.push" _) a) v) =>
-        mkRed (Thm.arrLenPush ety a v)
-      -- `Array.length (Array.replicate n v)`
-      | .app (.const "Array.length" (.arrow (.array ety) .int))
-             (.app (.app (.const "Array.replicate" _) n) v) =>
-        mkRed (Thm.arrLenReplicate ety n v)
-      -- `Array.length (Array.swap a i j)`
-      | .app (.const "Array.length" (.arrow (.array ety) .int))
-             (.app (.app (.app (.const "Array.swap" _) a) i) j) =>
-        mkRed (Thm.arrLenSwap ety a i j)
-      -- `Array.get (Array.set a i v) j`
-      | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
-                   (.app (.app (.app (.const "Array.set" _) a) i) v)) j =>
-        mkRed (Thm.arrGetSet ety a i v j)
-      -- `Array.get (Array.push a v) j`
-      | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
-                   (.app (.app (.const "Array.push" _) a) v)) j =>
-        mkRed (Thm.arrGetPush ety a v j)
-      -- `Array.get (Array.replicate n v) j`
-      | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
-                   (.app (.app (.const "Array.replicate" _) n) v)) j =>
-        mkRed (Thm.arrGetReplicate ety n v j)
-      -- `Array.get (Array.swap a i j) k`
-      | .app (.app (.const "Array.get" (.arrow (.array ety) (.arrow .int _)))
-                   (.app (.app (.app (.const "Array.swap" _) a) i) j)) k =>
-        mkRed (Thm.arrGetSwap ety a i j k)
-      -- `Int32.toInt (Int32.ofInt n)` and `Int32.ofInt (Int32.toInt x)`
-      | .app (.const outer (.arrow outerTy _)) (.app (.const inner (.arrow innerTy _)) x) =>
-        match holFixedInt? outerTy, holFixedInt? innerTy with
-        | some f, _ => if outer == f.toInt && inner == f.ofInt then mkRed (Thm.fixedToIntOfInt outerTy x) else none
-        | _, some f => if outer == f.ofInt && inner == f.toInt then mkRed (Thm.fixedOfIntToInt innerTy x) else none
-        | _, _ => none
-      | _ => none
-    let redBin (l r : HolTerm) (mk : HolTerm -> HolTerm -> HolTerm) : Except String (HolTerm × Thm) := do
-      let (l', thL) <- reduceArrayWithProof fuel' curHyps l
-      let t1 := mk l' r
-      let th1 <- Thm.rewriteTerm thL t t1
-      let (r', thR) <- reduceArrayWithProof fuel' curHyps r
-      let t2 := mk l' r'
-      let th2 <- Thm.rewriteTerm thR t1 t2
-      let thAll <- Thm.trans th1 th2
-      return (t2, thAll)
-    let redUn (a : HolTerm) (mk : HolTerm -> HolTerm) : Except String (HolTerm × Thm) := do
-      let (a', thA) <- reduceArrayWithProof fuel' curHyps a
-      let t1 := mk a'
-      let th1 <- Thm.rewriteTerm thA t t1
-      return (t1, th1)
-    let (tSub, thSub) <-
-      match t with
-      | .app f a => redBin f a HolTerm.app
-      | .eq l r => redBin l r HolTerm.eq
-      | .and l r => redBin l r HolTerm.and
-      | .or l r => redBin l r HolTerm.or
-      | .imp l r => redBin l r HolTerm.imp
-      | .add l r => redBin l r HolTerm.add
-      | .sub l r => redBin l r HolTerm.sub
-      | .mul l r => redBin l r HolTerm.mul
-      | .ediv l r => redBin l r HolTerm.ediv
-      | .emod l r => redBin l r HolTerm.emod
-      | .lt l r => redBin l r HolTerm.lt
-      | .le l r => redBin l r HolTerm.le
-      | .not a => redUn a HolTerm.not
-      | .neg a => redUn a HolTerm.neg
-      | .ite c a b => do
-        let (c', thC) <- reduceArrayWithProof fuel' curHyps c
-        let t1 := HolTerm.ite c' a b
-        let th1 <- Thm.rewriteTerm thC t t1
-        let (a', thA) <- reduceArrayWithProof fuel' curHyps a
-        let t2 := HolTerm.ite c' a' b
-        let th2 <- Thm.rewriteTerm thA t1 t2
-        let (b', thB) <- reduceArrayWithProof fuel' curHyps b
-        let t3 := HolTerm.ite c' a' b'
-        let th3 <- Thm.rewriteTerm thB t2 t3
-        let th12 <- Thm.trans th1 th2
-        let thAll <- Thm.trans th12 th3
-        pure (t3, thAll)
-      | .matchCtor s adt arms ty => do
-        let (s', thS) <- reduceArrayWithProof fuel' curHyps s
-        let t1 := HolTerm.matchCtor s' adt arms ty
-        let th1 <- Thm.rewriteTerm thS t t1
-        pure (t1, th1)
-      | .ctorApp adt cn cargs ty => do
-        let th0 <- Thm.refl t
-        let (finT, finTh, _) <-
-          (List.range cargs.length).foldlM
-            (fun (acc : HolTerm × Thm × List HolTerm) idx =>
-              let (curT, curTh, curArgs) := acc
-              match curArgs[idx]? with
-              | none => pure acc
-              | some a => do
-                let (a', thA) <- reduceArrayWithProof fuel' curHyps a
-                let nextArgs := curArgs.set idx a'
-                let nextT := HolTerm.ctorApp adt cn nextArgs ty
-                let thStep <- Thm.rewriteTerm thA curT nextT
-                let thComb <- Thm.trans curTh thStep
-                pure (nextT, thComb, nextArgs))
-            (t, th0, cargs)
-        pure (finT, finTh)
-      | _ => do let th <- Thm.refl t; pure (t, th)
-    match tryArrRedex tSub with
-    | some (tNext, thHere) =>
-      let thAll <- Thm.trans thSub thHere
-      return (tNext, thAll)
-    | none => return (tSub, thSub)
-
 /-- Collapse any `ite c a b` whose condition `c` or `~c` is directly provable from `curHyps`
     via `Thm.arithDecide` + `Thm.propExt` + `Thm.iteTrue`/`Thm.iteFalse`. -/
 def reduceDecidableIteWithProof (fuel : Nat) (curHyps : List HolTerm) (t : HolTerm) :
@@ -3684,7 +4334,7 @@ private def fixedValueFact (th : Thm) : Except String Thm := do
     Thm.mp (<- Thm.impIntro th.concl (<- Thm.mp th1 thImp)) th
 
 /-- Find the first `ite` condition occurring inside `t` (for automatic `Thm.byCases` splitting). -/
-private def findFirstIteCond (fuel : Nat) (t : HolTerm) : Option HolTerm :=
+def findFirstIteCond (fuel : Nat) (t : HolTerm) : Option HolTerm :=
   match fuel with
   | 0 => none
   | fuel' + 1 =>
@@ -3698,6 +4348,12 @@ private def findFirstIteCond (fuel : Nat) (t : HolTerm) : Option HolTerm :=
     | .ctorApp _ _ args _ => args.findSome? (findFirstIteCond fuel')
     | .matchCtor s _ _ _ => findFirstIteCond fuel' s
     | _ => none
+
+/-- A conditional tested against a known constructor is a useful case split:
+    each branch immediately yields field equalities or a contradiction. -/
+private def ctorGuard? : HolTerm -> Option HolTerm
+  | .eq (.ite c _ _) (.ctorApp ..) | .eq (.ctorApp ..) (.ite c _ _) => some c
+  | _ => none
 
 /-- Unpack conjunctions, `Array.length >= 0`, constructor injectivity, constructor distinctness,
     and bounded quantifier/implication instantiations from `curHyps` and `extraThms`.
@@ -3775,6 +4431,13 @@ private def deriveContextThms (thy : HolTheory) (curHyps : List HolTerm) (extraT
     curHyps.filterMap (fun h => (Thm.assume h).toOption) ++ f2
   let f3 :=
     allHypThms.foldl (fun acc th =>
+      -- After splitting a constructor guard, reduce the *hypothesis*, not
+      -- just the goal. Keep a derivation from the original branch assumptions.
+      let (acc, th) := if (ctorGuard? th.concl).isSome then
+          match reduceDecidableIteWithProof 32 curHyps th.concl >>= fun (_, eq) => Thm.eqMp eq th with
+          | .ok reduced => (addFact acc reduced, reduced)
+          | .error _ => (acc, th)
+        else (acc, th)
       match th.concl with
       | .eq t1@(.ctorApp adt1 c1 args1 _) t2@(.ctorApp adt2 c2 args2 _) =>
         if adt1 == adt2 && c1 == c2 && args1.length == args2.length then
@@ -4005,6 +4668,21 @@ def tacticAuto (thy : HolTheory) (fnNames : List String) (hyps : List HolTerm) (
     Except String Thm :=
   tacticAutoWithThms thy fnNames [] hyps goal
 
+/-- Reduction can expose an instance of a local equation that was not a
+    subterm before unfolding. Try both orientations once, e.g. `h x` back
+    to the composed callback it names. No new assumptions or recursive grind. -/
+private def closeByLocalEq (thy : HolTheory) (fnNames : List String)
+    (hyps : List HolTerm) (goal : HolTerm) : Except String Thm := do
+  let eqs := hyps.filterMap fun h =>
+    match (peelForalls 8 h).2 with
+    | .eq .. => (Thm.assume h).toOption
+    | _ => none
+  if eqs.isEmpty then throw "no local equations"
+  let (g, eq) <- rewriteTermWithThms 32 hyps eqs true goal
+  if alphaEq 1024 goal g then throw "no local rewrite"
+  let th <- (Thm.arithDecide hyps g).orElseLazy fun _ => tacticSimpWithThms thy fnNames [] hyps g
+  Thm.eqMp (<- Thm.sym eq) th
+
 /-- Derived LCF `grind` tactic: peels quantifiers/implications, splits conjunctions, unpacks
     hypotheses + `Array.length >= 0` + `ctorInjective` + `ctorDistinct`, performs bounded
     E-matching instantiation of `∀` hypotheses/lemmas (including strong `Int` IH), simplifies
@@ -4102,6 +4780,8 @@ def tacticGrind (thy : HolTheory) (fnNames : List String) (extraThms : List Thm)
           match directClose with
           | .ok thG => finishFromSimp thG
           | .error errClose =>
+            if let .ok thG := closeByLocalEq thy fnNames extHyps2 gSimp then
+              return <- finishFromSimp thG
             -- If simplification exposed a `forall`/`imp`/`and`, recurse!
             let madeProgress := !alphaEq 1024 gSimp curGoal
             if madeProgress &&
@@ -4110,7 +4790,12 @@ def tacticGrind (thy : HolTheory) (fnNames : List String) (extraThms : List Thm)
               finishFromSimp thG
             else
               -- Try automatic `byCases` split on an undecided `ite` condition!
-              match if splitBudget > 0 then findFirstIteCond 32 gSimp else none with
+              let split? := if splitBudget == 0 then none else
+                (findFirstIteCond 32 gSimp).orElse fun _ => extHyps2.findSome? fun h => do
+                  let c <- ctorGuard? h
+                  guard (!extHyps2.any (fun p => alphaEq 256 p c || alphaEq 256 p (.not c)))
+                  return c
+              match split? with
               | some cond => do
                 let thT <- solve fuel' (splitBudget - 1) (extHyps2 ++ [cond]) gSimp
                 let thF <- solve fuel' (splitBudget - 1) (extHyps2 ++ [.not cond]) gSimp

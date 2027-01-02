@@ -39,8 +39,9 @@ nextUInt32 rng =
         | Nothing -> 0u32
   in (rng, u32)
 
--- Uniform inclusive integer in `[lo, hi]`. Returns `lo` if `hi <= lo`.
--- Uses positive 63-bit magnitude so arithmetic never overflows even for wide spans.
+-- Inclusive integer in `[lo, hi]`. If `hi <= lo`, return `lo` without advancing.
+-- Not necessarily uniform: modulo can bias non-power-of-two spans and the
+-- very wide fallback maps out-of-range values to a single value in the range.
 nextIntRange : Rng -> Int -> Int -> (Rng, Int)
 nextIntRange rng lo hi =
   case
@@ -52,7 +53,7 @@ nextIntRange rng lo hi =
           halfHi = hi / 2
       in case
         | halfHi - halfLo >= 4611686018427387900 ->
-          -- Full-width fallback: use signed 64-bit value directly if within `[lo, hi]`, else clamp to midpoint.
+          -- Full-width fallback: use signed 64-bit value directly if within `[lo, hi]`, else use the sum of the floor halves.
           let raw = UInt64.wrappingToInt v64
           in case
             | raw >= lo && raw <= hi -> (rng, raw)

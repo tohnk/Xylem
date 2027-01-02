@@ -342,7 +342,7 @@ def collectProjectHammerTargets (sources : List (String × String))
         let (pf?, psrc?) := proofFor? proofs tm
         let mustProve := noTrapsInCore && !isLibraryModule explicitFiles tm
         let modTargets <-
-          match collectHammerTargets tm pf? psrc? mustProve ifaces with
+          match collectHammerTargets tm pf? psrc? mustProve ifaces mustProve with
           | .ok ts => .ok ts
           | .error e => .error s!"{e.file}:{e.line}:1: error: {e.message}"
         let nextIfaces :=

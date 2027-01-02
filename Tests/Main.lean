@@ -22,6 +22,24 @@ import Tests.Strict
 import Tests.Formatting
 import Tests.Coverage
 import Tests.ProofGate
+import Tests.Hammer
+import Tests.HammerPlan
+import Tests.IntProofs
+import Tests.AdtProofs
+import Tests.ArrayProofs
+import Tests.StringProofs
+import Tests.PathProofs
+import Tests.BytesProofs
+import Tests.AudioProofs
+import Tests.MathProofs
+import Tests.Sha256Proofs
+import Tests.RandProofs
+import Tests.ImageProofs
+import Tests.DateProofs
+import Tests.ArgsProofs
+import Tests.HashMapProofs
+import Tests.UuidProofs
+import Tests.Base64Proofs
 
 open Xylem.Core
 open Xylem.Pure
@@ -5004,6 +5022,81 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
 
   -- === CLI Std.String + Float.parse + String.fromFloat differential suite ===
   let stdStringSrc <- IO.FS.readFile "std/Std/String.xy"
+  runDifferentialModules tc "string_search_boundaries"
+    [("std/Std/String.xy", stdStringSrc), ("Main.xy", r#"core module Main exposing (main)
+import Std.String
+
+sliceAt : &String -> &String -> Maybe Int -> Bool
+sliceAt h s atPos =
+  case atPos
+    | Nothing -> False
+    | Just k ->
+      case StrSlice.trySub (String.asSlice h) k (k + String.length s)
+        | Nothing -> False
+        | Just part -> StrSlice.toString part == copy s
+
+main : Bool
+main =
+  let h = "é🙂🙂🙂é"
+      s = "🙂🙂"
+      first = String.indexOf &h &s
+      last = String.lastIndexOf &h &s
+  in first == Just 2 && last == Just 6
+     && sliceAt &h &s first && sliceAt &h &s last
+     && String.indexOf &h &"" == Just 0 && String.lastIndexOf &h &"" == Just 16
+     && String.contains &"" &"" && String.indexOf &"" &"" == Just 0 && String.lastIndexOf &"" &"" == Just 0
+     && String.startsWith &h &"é🙂" && String.endsWith &h &"🙂é"
+     && not (String.contains &s &h) && String.lastIndexOf &s &h == Nothing
+     && String.replace &h &s &"x" == "éx🙂é" && String.replace &"aaa" &"a" &"!" == "!!!"
+     && String.chars &h == ['é', '🙂', '🙂', '🙂', 'é']
+     && String.padLeft &h Int.minValue '0' == h && String.padRight &h Int.minValue '0' == h
+"#)] (.ok (.bool true))
+  runDifferentialModules tc "string_ranges"
+    [("std/Std/String.xy", stdStringSrc), ("Main.xy", r#"core module Main exposing (main)
+import Std.String
+
+main : Bool
+main =
+  let h = "🙂é🙂🙂a🙂"
+      views = String.split &h '🙂'
+      parts = String.splitOwned &h '🙂'
+      empty = String.splitOwned &"" ','
+      sep = String.fromChar '🙂'
+      sv = String.asSlice &h
+  in parts == ["", "é", "", "a", ""] && empty == [""]
+     && Array.length &views == 5 && String.joinSlices &views &sep == h && String.join &parts &sep == h
+     && String.join &[] &sep == "" && String.join &["", "", ""] &"é" == "éé"
+     && String.splitOwned &"é☃☃🙂☃" '☃' == ["é", "", "🙂", ""]
+     && StrSlice.trySub sv 1 1 == Nothing && StrSlice.charAt sv 2 == Nothing
+     && String.stripPrefix &h &"🙂é" == Just "🙂🙂a🙂" && String.stripSuffix &h &"a🙂" == Just "🙂é🙂🙂"
+     && String.stripPrefix &h &h == Just "" && String.stripSuffix &h &"" == Just (copy h)
+     && String.stripPrefix &h &"é" == Nothing && String.stripSuffix &"" &h == Nothing
+     && String.replace &"aaaaa" &"aa" &"x" == "xxa" && String.replace &"aba" &"a" &"aa" == "aabaa"
+     && String.replace &h &"" &"x" == h && String.replace &h &"🙂" &"" == "éa"
+     && String.replace &h &"🙂🙂" &"X" == "🙂éXa🙂" && String.replace &h &"z" &"x" == h
+"#)] (.ok (.bool true))
+  let pathSrc <- IO.FS.readFile "std/Std/Path.xy"
+  runDifferentialModules tc "path_lexical"
+    [("std/Std/String.xy", stdStringSrc), ("std/Std/Path.xy", pathSrc), ("Main.xy", r#"core module Main exposing (main)
+import Std.Path
+
+main : Bool
+main =
+  let p = "/🙂//é.文.tar.雪///"
+      q = Path.normalize &"../../x/./y//../..//é"
+      r = Path.normalize &"/../../🙂/x//.././/é///"
+  in Path.parent &p == "/🙂" && Path.fileName &p == "é.文.tar.雪"
+     && Path.extension &p == ".雪" && Path.stem &p == "é.文.tar"
+     && Path.withExtension &p &"zip" == "/🙂/é.文.tar.zip"
+     && Path.withExtension &".bashrc" &".bak" == ".bashrc.bak"
+     && Path.withExtension &"///" &"txt" == "///" && Path.extension &"file." == ""
+     && Path.stem &"file." == "file." && Path.extension &".a.b" == ".b"
+     && Path.parent &"" == "" && Path.parent &"////" == "/" && Path.fileName &"////" == ""
+     && Path.join &"abc//" &"" == "abc//" && Path.join &"///" &"🙂" == "/🙂"
+     && Path.joinAll &[] == "" && Path.joinAll &["a", "", "/é//", "文"] == "/é/文"
+     && Path.normalize &"a/.." == "." && Path.normalize &"/a/.." == "/"
+     && q == "../../é" && Path.normalize &q == q && r == "/🙂/é" && Path.normalize &r == r
+"#)] (.ok (.bool true))
   let stdStringMain :=
     "core module CliStrTest exposing (main)\n" ++
     "import Std.String\n\n" ++
@@ -5139,6 +5232,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     (.ok (.int 1010))
 
   -- === Stage 9 Block 3 pure Xylem stdlib helpers (String find/replace/case, Sha256, Base64, Uuid, Date) ===
+  let stdBytesSrc <- IO.FS.readFile "std/Std/Bytes.xy"
   let stdSha256Src <- IO.FS.readFile "std/Std/Sha256.xy"
   let stdBase64Src <- IO.FS.readFile "std/Std/Base64.xy"
   let stdUuidSrc   <- IO.FS.readFile "std/Std/Uuid.xy"
@@ -5170,6 +5264,7 @@ private def testDifferentialSuite (tc : Toolchain) : IO Unit := do
     "    | False -> -1\n"
   runDifferentialModules tc "stage9_block3_pure_stdlib_helpers"
     [ ("std/Std/String.xy", stdStringSrc)
+    , ("std/Std/Bytes.xy", stdBytesSrc)
     , ("std/Std/Sha256.xy", stdSha256Src)
     , ("std/Std/Base64.xy", stdBase64Src)
     , ("std/Std/Uuid.xy", stdUuidSrc)
@@ -7692,6 +7787,29 @@ private def testMilestone4VerificationSuite : IO Unit := do
     "discharge_all by arith\n"
   assertVerifyOk "m4_verify_decreases_and_mutual" decXy decHol 10 10
 
+  -- Independent recursive loops have independent measures. Starting an
+  -- inner loop with a larger counter must still check its precondition.
+  let nested := r#"core module Nested exposing (outer)
+
+inner : Int -> Int
+inner n decreases n =
+  case
+    | n <= 0 -> 0
+    | otherwise -> inner (n - 1)
+
+outer : Int -> Int
+outer n decreases n =
+  case
+    | n <= 0 -> inner 100
+    | otherwise -> outer (n - 1)
+"#
+  let nestedProof := "proof Nested\nrequires inner (n : Int) : 0 <= n\ndischarge_all by arith\n"
+  assertVerifyOk "independent_measures" nested nestedProof 6 6
+  assertVerifyReject "independent_precondition" (nested.replace "inner 100" "inner (-1)") nestedProof
+    "outer_precondition_inner"
+  assertVerifyReject "independent_argument" (nested.replace "inner 100" "inner (n - 1)") nestedProof
+    "outer_int_overflow"
+
   -- 5. Structured Isar `cases`, `have`, `exact`, and `unfold` over `absVal`
   let absXy :=
     "core module AbsMod exposing (absVal)\n\n" ++
@@ -9101,9 +9219,9 @@ private def testProofKernelAndHammerSuite : IO Unit := do
   -- 5. LIVE MULTI-SOLVER SLEDGEHAMMER TEST (uses installed `z3` / `cvc5` on host!)
   let solvers <- discoverHammerSolvers
   expect "hammer_discovers_local_solvers" (!solvers.isEmpty)
-  let quadRes <- hammerTarget quadTarget solvers 5 "out/test_hammer"
+  let quadRes <- hammerTarget quadTarget solvers 5
   match quadRes with
-  | .proved solverName tacStr th =>
+  | .proved solverName (.tactic tacStr) th =>
     expect "live_hammer_quad_certified_thm"
       (th.hyps.isEmpty && alphaEq 1024 th.concl quadTarget.goal && !solverName.isEmpty)
     -- Re-verify the synthesized offline tactic string through `verifyModulesWithProof`!
@@ -9119,9 +9237,9 @@ private def testProofKernelAndHammerSuite : IO Unit := do
   | other =>
     throw <| IO.userError s!"FAIL live_hammer_quad expected .proved, got {repr other}"
 
-  let falseRes <- hammerTarget falseTarget solvers 5 "out/test_hammer"
+  let falseRes <- hammerTarget falseTarget solvers 5
   match falseRes with
-  | .counterexample _ binds _ =>
+  | .counterexample _ binds =>
     expect "live_hammer_counterexample_has_x_binding" (binds.any (fun (k, _) => k == "x"))
   | other =>
     throw <| IO.userError s!"FAIL live_hammer_false expected .counterexample, got {repr other}"
@@ -9996,7 +10114,7 @@ private def testStage9ProbeFixesSuite (tc : Toolchain) : IO Unit := do
   match (holExp.stdout.splitOn "obligation applyTx_int_overflow_3").drop 1 with
   | blk :: _ =>
     let vcLine := (blk.splitOn "obligation ").headD blk
-    if (vcLine.splitOn "~(((match a with Account _rf0 _rf1 _rf2 => _rf1) <").length > 2 then
+    if (vcLine.splitOn "(~ ((match a with Account _rf0 _rf1 _rf2 => _rf1) <").length > 2 then
       throw <| IO.userError s!"FAIL [stage9_hol_ite_reg_dedup]: duplicate Bool-case guard in applyTx_int_overflow_3:\n{vcLine}"
   | [] => throw <| IO.userError "FAIL [stage9_hol_ite_reg_export]: missing applyTx_int_overflow_3"
   -- Verify end-to-end with strict latency assertion (< 5s; pre-fix took > 30m)
@@ -11375,7 +11493,7 @@ def testGenericProofSuite (_ : Toolchain) : IO Unit := do
     (match Thm.defUnfold thy "one" [.const "()" .unit] with | .error e => containsSubstr e "does not determine" | .ok _ => false)
   expect "kernel unfolds a definition whose types are all in its signature"
     (match unfoldDefAt thy "same" (.arrow .int (.arrow .int .bool)) [.intLit 1, .intLit 2] with
-     | .ok th => th.hyps.isEmpty && th.concl.render == "(((same 1) 2) = (1 = 2))"
+     | .ok th => th.hyps.isEmpty && th.concl.render == "((same 1 2) = (1 = 2))"
      | .error _ => false)
   expect "a definition cannot be used at a type that does not fit"
     (match unfoldDefAt thy "same" (.arrow .int (.arrow .bool .bool)) [.intLit 1, .boolLit true] with | .error _ => true | .ok _ => false)
@@ -11484,6 +11602,51 @@ def suites : List (String × (Toolchain -> IO Unit)) :=
   , ("rejections", fun _ => testRejections)
   , ("verification", fun _ => testMilestone4VerificationSuite)
   , ("kernel", fun _ => testProofKernelAndHammerSuite)
+  , ("hammer", fun _ => Xylem.Tests.testHammer)
+  , ("hammerplan", fun _ => Xylem.Tests.HammerPlan.run)
+  , ("intproofs", fun _ => Xylem.Tests.IntProofs.run)
+  , ("adtproofs", fun _ => Xylem.Tests.AdtProofs.run)
+  , ("arrayproofs", fun _ => Xylem.Tests.ArrayProofs.run)
+  , ("stringproofs", fun _ => Xylem.Tests.StringProofs.run)
+  , ("pathproofs", fun _ => Xylem.Tests.PathProofs.run)
+  , ("bytesproofs", fun tc => do
+      runDifferentialCase tc "bytes_boundaries" Xylem.Tests.BytesProofs.boundaries (.ok (.bool true))
+      Xylem.Tests.BytesProofs.run)
+  , ("base64proofs", fun tc => do
+      runDifferentialCase tc "base64_boundaries" Xylem.Tests.Base64Proofs.boundaries (.ok (.bool true))
+      Xylem.Tests.Base64Proofs.run)
+  , ("uuidproofs", fun tc => do
+      runDifferentialCase tc "uuid_boundaries" Xylem.Tests.UuidProofs.boundaries (.ok (.bool true))
+      Xylem.Tests.UuidProofs.run)
+  , ("hashmapproofs", fun tc => do
+      runDifferentialCase tc "hashmap_boundaries" Xylem.Tests.HashMapProofs.boundaries (.ok (.bool true))
+      Xylem.Tests.HashMapProofs.run)
+  , ("argsproofs", fun tc => do
+      runDifferentialCase tc "args_boundaries" Xylem.Tests.ArgsProofs.boundaries (.ok (.bool true))
+      Xylem.Tests.ArgsProofs.run)
+  , ("dateproofs", fun tc => do
+      runDifferentialCase tc "date_boundaries" Xylem.Tests.DateProofs.boundaries (.ok (.bool true))
+      Xylem.Tests.DateProofs.run)
+  , ("imageproofs", fun tc => do
+      runDifferentialCase tc "image_boundaries" Xylem.Tests.ImageProofs.boundaries (.ok (.bool true))
+      Xylem.Tests.ImageProofs.run)
+  , ("randproofs", fun tc => do
+      runDifferentialCase tc "rand_boundaries" Xylem.Tests.RandProofs.boundaries (.ok (.bool true))
+      Xylem.Tests.RandProofs.run)
+  , ("sha256proofs", fun tc => do
+      runDifferentialCase tc "sha256_boundaries" Xylem.Tests.Sha256Proofs.boundaries (.ok (.bool true))
+      Xylem.Tests.Sha256Proofs.run)
+  , ("mathproofs", fun tc => do
+      runDifferentialCase tc "math_boundaries" Xylem.Tests.MathProofs.boundaries (.ok (.bool true))
+      Xylem.Tests.MathProofs.run)
+  , ("numericaltraps", fun tc => do
+      for (fn, src) in Xylem.Tests.MathProofs.overflows do
+        runDifferentialCase tc s!"math_overflow_{fn}" src (.trap .nonFiniteFloat)
+      for (fn, src) in Xylem.Tests.AudioProofs.overflows do
+        runDifferentialCase tc s!"audio_overflow_{fn}" src (.trap .nonFiniteFloat))
+  , ("audioproofs", fun tc => do
+      runDifferentialCase tc "audio_boundaries" Xylem.Tests.AudioProofs.boundaries (.ok (.bool true))
+      Xylem.Tests.AudioProofs.run)
   , ("differential", testDifferentialSuite)
   , ("native", testNativeShellAndFfiSuite)
   , ("sqlite", fun _ => testStage9SqliteSuite)

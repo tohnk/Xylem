@@ -28,9 +28,9 @@ private def obligationRatio (rows : List ModuleCoverage) : String :=
     let missing := (core.map (·.unresolved.length)).sum
     ratio (total - missing) total
 
-private def condition (pc : Option FnPrecond) (steady : Bool) : String :=
+private def condition (m : ModuleCoverage) (pc : Option FnPrecond) (steady : Bool) : String :=
   let parts := match pc with
-    | some c => [(if c.trapOnly then "traps_unless " else "requires ") ++ c.prop.render]
+    | some c => [(if c.trapOnly then "traps_unless " else "requires ") ++ c.prop.renderWithFields m.recordFields]
     | none => []
   let parts := if steady then parts ++ ["requires steady callbacks"] else parts
   String.intercalate "; " parts
@@ -63,10 +63,10 @@ private def blockerJson : TrapBlocker -> String
       ("column", toString pos.col), ("function", quoteJson fn), ("kind", quoteJson k)]
   | .other msg => obj [("kind", quoteJson "analysis"), ("message", quoteJson msg)]
 
-private def apiJson (entry : String × ApiCoverage) : String :=
+private def apiJson (m : ModuleCoverage) (entry : String × ApiCoverage) : String :=
   let fields := match entry.2 with
     | .unconditional => [("status", quoteJson "unconditional")]
-    | .conditional pc steady => [("status", quoteJson "conditional"), ("condition", quoteJson (condition pc steady))]
+    | .conditional pc steady => [("status", quoteJson "conditional"), ("condition", quoteJson (condition m pc steady))]
     | .unproven reason => [("status", quoteJson "unproven"), ("blocker", blockerJson reason)]
   obj (("name", quoteJson entry.1) :: fields)
 
@@ -76,7 +76,7 @@ private def moduleJson (m : ModuleCoverage) : String :=
     | some e => obj [("file", quoteJson e.file), ("line", toString e.line), ("message", quoteJson e.message)]
   let openChecks := m.unresolved.map fun (name, reason) =>
     obj [("name", quoteJson name), ("blocker", blockerJson reason)]
-  obj [("name", quoteJson m.name), ("layer", quoteJson m.layer.name), ("api", arr (m.api.map apiJson)),
+  obj [("name", quoteJson m.name), ("layer", quoteJson m.layer.name), ("api", arr (m.api.map (apiJson m))),
     ("obligations", m.obligations.elim "null" toString), ("unresolved", arr openChecks), ("failure", failure)]
 
 /-- Machine-readable counterpart of the text report. Never infer success from a VC count. -/
@@ -116,8 +116,8 @@ def render (rows : List ModuleCoverage) (stdlib strict : Bool) : String :=
     else label ++ (if stdlib then "" else pad 20 (obligationRatio [r])) ++ apiColumns r.api
   let api := rows.flatMap (·.api)
   let total := pad nameWidth "Total" ++ (if stdlib then "" else pad 9 "" ++ pad 20 (obligationRatio rows)) ++ apiColumns api
-  let conditional := api.filterMap fun (fn, a) => match a with
-    | .conditional pc steady => some ("  " ++ fn ++ ": " ++ condition pc steady)
+  let conditional := rows.flatMap fun m => m.api.filterMap fun (fn, a) => match a with
+    | .conditional pc steady => some ("  " ++ fn ++ ": " ++ condition m pc steady)
     | _ => none
   let unproven := api.filterMap fun (fn, a) => match a with
     | .unproven reason => some (fn, reason)

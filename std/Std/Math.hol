@@ -1,0 +1,349 @@
+proof Std.Math
+
+theorem minF64_select :
+  forall (a : Float) (b : Float).
+    minF64 a b = (case | a <= b -> a | otherwise -> b)
+  by grind [minF64, Float.min]
+
+theorem minF64_bounds :
+  forall (a : Float) (b : Float).
+    isFinite a /\ isFinite b ->
+    minF64 a b <= a /\ minF64 a b <= b
+  by grind [minF64, Float.min]
+
+theorem minF64_commutes :
+  forall (a : Float) (b : Float).
+    isFinite a /\ isFinite b ->
+    minF64 a b = minF64 b a
+  by grind [minF64, Float.min]
+
+theorem minF64_associative :
+  forall (a : Float) (b : Float) (c : Float).
+    isFinite a /\ isFinite b /\ isFinite c ->
+    minF64 (minF64 a b) c = minF64 a (minF64 b c)
+  by grind [minF64, Float.min]
+
+theorem maxF64_select :
+  forall (a : Float) (b : Float).
+    maxF64 a b = (case | b <= a -> a | otherwise -> b)
+  by grind [maxF64, Float.max]
+
+theorem maxF64_bounds :
+  forall (a : Float) (b : Float).
+    isFinite a /\ isFinite b ->
+    a <= maxF64 a b /\ b <= maxF64 a b
+  by grind [maxF64, Float.max]
+
+theorem maxF64_commutes :
+  forall (a : Float) (b : Float).
+    isFinite a /\ isFinite b ->
+    maxF64 a b = maxF64 b a
+  by grind [maxF64, Float.max]
+
+theorem maxF64_associative :
+  forall (a : Float) (b : Float) (c : Float).
+    isFinite a /\ isFinite b /\ isFinite c ->
+    maxF64 (maxF64 a b) c = maxF64 a (maxF64 b c)
+  by grind [maxF64, Float.max]
+
+theorem clampF64_select :
+  forall (x : Float) (lo : Float) (hi : Float).
+    clampF64 x lo hi = (case | x < lo -> lo | hi < x -> hi | otherwise -> x)
+  by grind [clampF64]
+
+theorem clampF64_finite :
+  forall (x : Float) (lo : Float) (hi : Float).
+    isFinite x /\ isFinite lo /\ isFinite hi -> isFinite (clampF64 x lo hi)
+  by grind [clampF64]
+
+theorem clampF64_bounds :
+  forall (x : Float) (lo : Float) (hi : Float).
+    isFinite x /\ isFinite lo /\ isFinite hi ->
+    lo <= hi -> lo <= clampF64 x lo hi /\ clampF64 x lo hi <= hi
+  by grind [clampF64]
+
+theorem clampF64_inside :
+  forall (x : Float) (lo : Float) (hi : Float).
+    isFinite x /\ isFinite lo /\ isFinite hi ->
+    lo <= x /\ x <= hi -> clampF64 x lo hi = x
+  by grind [clampF64]
+
+theorem clampF64_idempotent :
+  forall (x : Float) (lo : Float) (hi : Float).
+    isFinite x /\ isFinite lo /\ isFinite hi ->
+    lo <= hi -> clampF64 (clampF64 x lo hi) lo hi = clampF64 x lo hi
+  by grind [clampF64]
+
+theorem clampF64_monotone :
+  forall (x : Float) (y : Float) (lo : Float) (hi : Float).
+    isFinite x /\ isFinite y /\ isFinite lo /\ isFinite hi ->
+    lo <= hi -> x <= y -> clampF64 x lo hi <= clampF64 y lo hi
+  by grind [clampF64]
+
+theorem clampF64_min_max :
+  forall (x : Float) (lo : Float) (hi : Float).
+    isFinite x /\ isFinite lo /\ isFinite hi ->
+    lo <= hi -> clampF64 x lo hi = minF64 hi (maxF64 lo x)
+  by grind [clampF64, minF64, maxF64, Float.min, Float.max]
+
+theorem minF32_select :
+  forall (a : Float32) (b : Float32).
+    minF32 a b = (case | a <= b -> a | otherwise -> b)
+  by grind [minF32, Float32.min]
+
+theorem minF32_bounds :
+  forall (a : Float32) (b : Float32).
+    isFinite a /\ isFinite b ->
+    minF32 a b <= a /\ minF32 a b <= b
+  by grind [minF32, Float32.min]
+
+theorem minF32_commutes :
+  forall (a : Float32) (b : Float32).
+    isFinite a /\ isFinite b ->
+    minF32 a b = minF32 b a
+  by grind [minF32, Float32.min]
+
+theorem minF32_associative :
+  forall (a : Float32) (b : Float32) (c : Float32).
+    isFinite a /\ isFinite b /\ isFinite c ->
+    minF32 (minF32 a b) c = minF32 a (minF32 b c)
+  by grind [minF32, Float32.min]
+
+theorem maxF32_select :
+  forall (a : Float32) (b : Float32).
+    maxF32 a b = (case | b <= a -> a | otherwise -> b)
+  by grind [maxF32, Float32.max]
+
+theorem maxF32_bounds :
+  forall (a : Float32) (b : Float32).
+    isFinite a /\ isFinite b ->
+    a <= maxF32 a b /\ b <= maxF32 a b
+  by grind [maxF32, Float32.max]
+
+theorem maxF32_commutes :
+  forall (a : Float32) (b : Float32).
+    isFinite a /\ isFinite b ->
+    maxF32 a b = maxF32 b a
+  by grind [maxF32, Float32.max]
+
+theorem maxF32_associative :
+  forall (a : Float32) (b : Float32) (c : Float32).
+    isFinite a /\ isFinite b /\ isFinite c ->
+    maxF32 (maxF32 a b) c = maxF32 a (maxF32 b c)
+  by grind [maxF32, Float32.max]
+
+theorem clampF32_select :
+  forall (x : Float32) (lo : Float32) (hi : Float32).
+    clampF32 x lo hi = (case | x < lo -> lo | hi < x -> hi | otherwise -> x)
+  by grind [clampF32]
+
+theorem clampF32_finite :
+  forall (x : Float32) (lo : Float32) (hi : Float32).
+    isFinite x /\ isFinite lo /\ isFinite hi -> isFinite (clampF32 x lo hi)
+  by grind [clampF32]
+
+theorem clampF32_bounds :
+  forall (x : Float32) (lo : Float32) (hi : Float32).
+    isFinite x /\ isFinite lo /\ isFinite hi ->
+    lo <= hi -> lo <= clampF32 x lo hi /\ clampF32 x lo hi <= hi
+  by grind [clampF32]
+
+theorem clampF32_inside :
+  forall (x : Float32) (lo : Float32) (hi : Float32).
+    isFinite x /\ isFinite lo /\ isFinite hi ->
+    lo <= x /\ x <= hi -> clampF32 x lo hi = x
+  by grind [clampF32]
+
+theorem clampF32_idempotent :
+  forall (x : Float32) (lo : Float32) (hi : Float32).
+    isFinite x /\ isFinite lo /\ isFinite hi ->
+    lo <= hi -> clampF32 (clampF32 x lo hi) lo hi = clampF32 x lo hi
+  by grind [clampF32]
+
+theorem clampF32_monotone :
+  forall (x : Float32) (y : Float32) (lo : Float32) (hi : Float32).
+    isFinite x /\ isFinite y /\ isFinite lo /\ isFinite hi ->
+    lo <= hi -> x <= y -> clampF32 x lo hi <= clampF32 y lo hi
+  by grind [clampF32]
+
+theorem clampF32_min_max :
+  forall (x : Float32) (lo : Float32) (hi : Float32).
+    isFinite x /\ isFinite lo /\ isFinite hi ->
+    lo <= hi -> clampF32 x lo hi = minF32 hi (maxF32 lo x)
+  by grind [clampF32, minF32, maxF32, Float32.min, Float32.max]
+
+theorem degToRad_scale :
+  forall (x : Float32). degToRad x = x * 0.017453292f32
+  by grind [degToRad]
+
+-- Even at the largest finite gain, a unit-limited input cannot overflow.
+theorem clampF32_unit_product :
+  forall (x : Float32) (gain : Float32).
+    isFinite x /\ isFinite gain -> isFinite (clampF32 x (-1.0f32) 1.0f32 * gain)
+  by simp [clampF32_select]
+
+theorem clampF64_unit_product :
+  forall (x : Float) (gain : Float).
+    isFinite x /\ isFinite gain -> isFinite (clampF64 x (-1.0) 1.0 * gain)
+  by simp [clampF64_select]
+
+theorem colorRgba_components :
+  forall (r : Float32) (g : Float32) (b : Float32) (a : Float32).
+    colorRgba r g b a = Color r g b a
+  by grind [colorRgba]
+
+theorem channel_exact :
+  forall (x : Float32) (n : Int).
+    Float32.toInt (Float32.round (clampF32 x 0.0f32 1.0f32 * 255.0f32)) = Just n ->
+    0 <= n /\ n <= 255 -> UInt32.toInt (f32ChannelToU32 x) = n
+  by grind [f32ChannelToU32]
+
+theorem channel_fallback :
+  forall (x : Float32).
+    Float32.toInt (Float32.round (clampF32 x 0.0f32 1.0f32 * 255.0f32)) = (Nothing : Maybe Int) -> f32ChannelToU32 x = 0u32
+  by grind [f32ChannelToU32]
+
+theorem colorPackRgba8_order :
+  forall (c : Color).
+    colorPackRgba8 c = UInt32.bitOr
+      (UInt32.bitOr (f32ChannelToU32 c.r) (UInt32.shl (f32ChannelToU32 c.g) 8))
+      (UInt32.bitOr (UInt32.shl (f32ChannelToU32 c.b) 16) (UInt32.shl (f32ChannelToU32 c.a) 24))
+  by grind [colorPackRgba8]
+
+theorem channel_range :
+  forall (x : Float32). 0 <= UInt32.toInt (f32ChannelToU32 x) /\ UInt32.toInt (f32ChannelToU32 x) <= 255
+  by grind [f32ChannelToU32]
+
+theorem channel_saturates :
+  forall (x : Float32) (n : Int).
+    Float32.toInt (Float32.round (clampF32 x 0.0f32 1.0f32 * 255.0f32)) = Just n ->
+    UInt32.toInt (f32ChannelToU32 x) = (case | n < 0 -> 0 | 255 < n -> 255 | otherwise -> n)
+  by grind [f32ChannelToU32]
+
+-- The machine sine and cosine are bounded, not exact real rotations.
+theorem sine_gain32 :
+  forall (x : Float32) (g : Float32).
+    isFinite x /\ isFinite g -> isFinite (Float32.sin x * g)
+  by arith
+
+theorem cosine_gain32 :
+  forall (x : Float32) (g : Float32).
+    isFinite x /\ isFinite g -> isFinite (Float32.cos x * g)
+  by arith
+
+theorem sine_gain64 :
+  forall (x : Float) (g : Float).
+    isFinite x /\ isFinite g -> isFinite (Float.sin x * g)
+  by arith
+
+theorem cosine_gain64 :
+  forall (x : Float) (g : Float).
+    isFinite x /\ isFinite g -> isFinite (Float.cos x * g)
+  by arith
+
+-- Right-handed rotation in the ordered coordinate plane (Y,Z), (Z,X)
+-- or (X,Y). The fixed axis and homogeneous column agree with identity.
+theorem rotateX_columns :
+  forall (x : Float32).
+    mat4RotateX x = Mat4
+      (Vec4.new 1.0f32 0.0f32 0.0f32 0.0f32)
+      (Vec4.new 0.0f32 (Float32.cos x) (Float32.sin x) 0.0f32)
+      (Vec4.new 0.0f32 (-(Float32.sin x)) (Float32.cos x) 0.0f32)
+      (Vec4.new 0.0f32 0.0f32 0.0f32 1.0f32)
+  by grind [mat4RotateX]
+
+theorem rotateY_columns :
+  forall (x : Float32).
+    mat4RotateY x = Mat4
+      (Vec4.new (Float32.cos x) 0.0f32 (-(Float32.sin x)) 0.0f32)
+      (Vec4.new 0.0f32 1.0f32 0.0f32 0.0f32)
+      (Vec4.new (Float32.sin x) 0.0f32 (Float32.cos x) 0.0f32)
+      (Vec4.new 0.0f32 0.0f32 0.0f32 1.0f32)
+  by grind [mat4RotateY]
+
+theorem rotateZ_columns :
+  forall (x : Float32).
+    mat4RotateZ x = Mat4
+      (Vec4.new (Float32.cos x) (Float32.sin x) 0.0f32 0.0f32)
+      (Vec4.new (-(Float32.sin x)) (Float32.cos x) 0.0f32 0.0f32)
+      (Vec4.new 0.0f32 0.0f32 1.0f32 0.0f32)
+      (Vec4.new 0.0f32 0.0f32 0.0f32 1.0f32)
+  by grind [mat4RotateZ]
+
+theorem fixed_axes :
+  forall (x : Float32).
+    (mat4RotateX x).c0 = (mat4Identity ()).c0 /\
+    (mat4RotateY x).c1 = (mat4Identity ()).c1 /\
+    (mat4RotateZ x).c2 = (mat4Identity ()).c2
+  by simp [mat4Identity, rotateX_columns, rotateY_columns, rotateZ_columns]
+
+theorem rotate_homogeneous :
+  forall (x : Float32).
+    (mat4RotateX x).c3 = (mat4Identity ()).c3 /\
+    (mat4RotateY x).c3 = (mat4Identity ()).c3 /\
+    (mat4RotateZ x).c3 = (mat4Identity ()).c3
+  by simp [mat4Identity, rotateX_columns, rotateY_columns, rotateZ_columns]
+
+theorem rotation_sine :
+  forall (x : Float32).
+    (mat4RotateX x).c1.z = (mat4RotateY x).c2.x /\
+    (mat4RotateY x).c2.x = (mat4RotateZ x).c0.y /\
+    (mat4RotateZ x).c0.y = Float32.sin x
+  by simp [rotateX_columns, rotateY_columns, rotateZ_columns]
+
+theorem rotation_cosine :
+  forall (x : Float32).
+    (mat4RotateX x).c1.y = (mat4RotateY x).c2.z /\
+    (mat4RotateY x).c2.z = (mat4RotateZ x).c0.x /\
+    (mat4RotateZ x).c0.x = Float32.cos x
+  by simp [rotateX_columns, rotateY_columns, rotateZ_columns]
+
+-- The sine component of a rotated basis vector can scale any finite
+-- input. Clients can use these without unfolding the Mat4 constructor.
+theorem rotateX_gain :
+  forall (x : Float32) (g : Float32).
+    isFinite x /\ isFinite g -> isFinite ((mat4RotateX x).c1.z * g)
+  by simp [rotateX_columns]
+
+theorem rotateY_gain :
+  forall (x : Float32) (g : Float32).
+    isFinite x /\ isFinite g -> isFinite ((mat4RotateY x).c2.x * g)
+  by simp [rotateY_columns]
+
+theorem rotateZ_gain :
+  forall (x : Float32) (g : Float32).
+    isFinite x /\ isFinite g -> isFinite ((mat4RotateZ x).c0.y * g)
+  by simp [rotateZ_columns]
+
+-- Sufficient domains, not new public preconditions. Check each operation
+-- in evaluation order, not just the expression's final result.
+theorem radToDeg_bounded :
+  forall (x : Float32). isFinite x /\ Float32.abs x <= 1.0e36f32 ->
+    isFinite (x * 57.29578f32) /\ radToDeg x = x * 57.29578f32 /\ isFinite (radToDeg x)
+  by simp [radToDeg]
+
+theorem lerpF32_bounded :
+  forall (a : Float32) (b : Float32) (t : Float32).
+    isFinite a /\ isFinite b /\ isFinite t ->
+    Float32.abs a <= 1.0e37f32 /\ Float32.abs b <= 1.0e37f32 /\ Float32.abs t <= 1.0f32 ->
+    isFinite (b - a) /\ isFinite ((b - a) * t) /\
+    lerpF32 a b t = a + (b - a) * t /\ isFinite (lerpF32 a b t)
+  by simp [lerpF32]
+
+theorem lerpF64_bounded :
+  forall (a : Float) (b : Float) (t : Float).
+    isFinite a /\ isFinite b /\ isFinite t ->
+    Float.abs a <= 1.0e307 /\ Float.abs b <= 1.0e307 /\ Float.abs t <= 1.0 ->
+    isFinite (b - a) /\ isFinite ((b - a) * t) /\
+    lerpF64 a b t = a + (b - a) * t /\ isFinite (lerpF64 a b t)
+  by simp [lerpF64]
+
+theorem sine_cosine_unit32 :
+  forall (a : Float32). isFinite a ->
+    Float32.abs (Float32.sin a) <= 1.0f32 /\ Float32.abs (Float32.cos a) <= 1.0f32
+  by arith
+
+theorem sine_cosine_unit64 :
+  forall (a : Float). isFinite a ->
+    Float.abs (Float.sin a) <= 1.0 /\ Float.abs (Float.cos a) <= 1.0
+  by arith

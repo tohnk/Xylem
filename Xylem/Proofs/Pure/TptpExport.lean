@@ -202,12 +202,13 @@ theorem parseTptpOutput_unsat_sound (premiseMap : List (String × PremiseRef)) (
   · split at h <;> cases h
 
 /-- If an ATP stdout contains neither `Theorem`/`Unsatisfiable` nor `CounterSatisfiable`/`Satisfiable`
-    SZS status lines, `parseTptpOutput` deterministically returns `.unknown`. -/
+    SZS status lines nor a SPASS proof, `parseTptpOutput` deterministically returns `.unknown`. -/
 theorem parseTptpOutput_unknown_of_no_szs (premiseMap : List (String × PremiseRef)) (stdout : String)
     (h1 : (stdout.splitOn "SZS status Theorem").length ≤ 1)
     (h2 : (stdout.splitOn "SZS status Unsatisfiable").length ≤ 1)
     (h3 : (stdout.splitOn "SZS status CounterSatisfiable").length ≤ 1)
-    (h4 : (stdout.splitOn "SZS status Satisfiable").length ≤ 1) :
+    (h4 : (stdout.splitOn "SZS status Satisfiable").length ≤ 1)
+    (h5 : (stdout.splitOn "SPASS beiseite: Proof found.").length ≤ 1) :
     ∃ msg, parseTptpOutput premiseMap stdout = .unknown msg := by
   unfold parseTptpOutput
   dsimp only
@@ -215,7 +216,8 @@ theorem parseTptpOutput_unknown_of_no_szs (premiseMap : List (String × PremiseR
   have hb2 : decide ((stdout.splitOn "SZS status Unsatisfiable").length > 1) = false := decide_eq_false (by omega)
   have hb3 : decide ((stdout.splitOn "SZS status CounterSatisfiable").length > 1) = false := decide_eq_false (by omega)
   have hb4 : decide ((stdout.splitOn "SZS status Satisfiable").length > 1) = false := decide_eq_false (by omega)
-  simp only [hb1, hb2, hb3, hb4, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+  have hb5 : decide ((stdout.splitOn "SPASS beiseite: Proof found.").length > 1) = false := decide_eq_false (by omega)
+  simp only [hb1, hb2, hb3, hb4, hb5, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
   exact ⟨_, rfl⟩
 
 end Xylem.Pure

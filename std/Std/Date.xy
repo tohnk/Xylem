@@ -21,30 +21,14 @@ record UtcDateTime =
   , millis : Int
   } deriving (Eq, Debug)
 
--- Euclidean floor division & modulo for positive divisor `d > 0`.
-floorDiv : Int -> Int -> Int
-floorDiv a d =
-  let q = a / d
-      r = a % d
-  in case
-    | r < 0 -> q - 1
-    | otherwise -> q
-
-floorMod : Int -> Int -> Int
-floorMod a d =
-  let r = a % d
-  in case
-    | r < 0 -> r + d
-    | otherwise -> r
-
+-- Xylem's / and % are Euclidean. Hinnant's correction before dividing
+-- negative values is only for languages that truncate toward zero.
 -- Howard Hinnant `civil_from_days`: converts days since 1970-01-01 to `(year, month, day)`.
 civilFromDays : Int -> (Int, Int, Int)
 civilFromDays z0 =
   let z = z0 + 719468
-      era = case
-        | z >= 0 -> z / 146097
-        | otherwise -> (z - 146096) / 146097
-      doe = z - era * 146097
+      era = z / 146097
+      doe = z % 146097
       yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
       y = yoe + era * 400
       doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
@@ -58,31 +42,15 @@ civilFromDays z0 =
         | otherwise -> y
   in (yFinal, m, d)
 
--- Howard Hinnant `days_from_civil`: converts `(year, month, day)` to days since 1970-01-01.
-daysFromCivil : Int -> Int -> Int -> Int
-daysFromCivil y0 m d =
-  let y = case
-        | m <= 2 -> y0 - 1
-        | otherwise -> y0
-      era = case
-        | y >= 0 -> y / 400
-        | otherwise -> (y - 399) / 400
-      yoe = y - era * 400
-      mp = case
-        | m > 2 -> m - 3
-        | otherwise -> m + 9
-      doy = (153 * mp + 2) / 5 + d - 1
-      doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-  in era * 146097 + doe - 719468
-
 fromUnixMs : Int -> UtcDateTime
 fromUnixMs unixMs =
-  let totalSecs = floorDiv unixMs 1000
-      millis = floorMod unixMs 1000
-      days = floorDiv totalSecs 86400
-      secOfDay = floorMod totalSecs 86400
-      hour = secOfDay / 3600
-      minute = (secOfDay % 3600) / 60
+  let totalSecs = unixMs / 1000
+      millis = unixMs % 1000
+      days = totalSecs / 86400
+      secOfDay = totalSecs % 86400
+      minOfDay = secOfDay / 60
+      hour = minOfDay / 60
+      minute = minOfDay % 60
       second = secOfDay % 60
       (year, month, day) = civilFromDays days
   in UtcDateTime
@@ -97,9 +65,20 @@ fromUnixMs unixMs =
 
 toUnixMs : &UtcDateTime -> Int
 toUnixMs dt =
-  let days = daysFromCivil dt.year dt.month dt.day
+  -- March-based years: count whole years including Gregorian leap days.
+  let y = case
+        | dt.month <= 2 -> dt.year - 1
+        | otherwise -> dt.year
+      mp = case
+        | dt.month > 2 -> dt.month - 3
+        | otherwise -> dt.month + 9
+      days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * mp + 2) / 5 + dt.day - 1 - 719468
       totalSecs = days * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second
-  in totalSecs * 1000 + dt.millis
+  -- The first representable second starts 192 ms below Int.minValue.
+  -- Move a second out of the product before converting to milliseconds.
+  in case
+    | totalSecs < 0 && dt.millis >= 0 -> (totalSecs + 1) * 1000 + (dt.millis - 1000)
+    | otherwise -> totalSecs * 1000 + dt.millis
 
 pad2 : Int -> String
 pad2 n =
@@ -118,72 +97,50 @@ pad3 n =
 
 pad4Year : Int -> String
 pad4Year y =
-  let neg = y < 0
-      ay = case
-        | neg -> -y
-        | otherwise -> y
-      s = String.fromInt ay
-      padded = case
-        | ay < 10 -> String.append "000" s
-        | ay < 100 -> String.append "00" s
-        | ay < 1000 -> String.append "0" s
-        | otherwise -> s
-  in case
-    | neg -> String.append "-" padded
-    | otherwise -> padded
+  case
+    | y <= -1000 -> String.fromInt y
+    | y < 0 -> String.append "-0" (pad3 (-y))
+    | y < 1000 -> String.append "0" (pad3 y)
+    | otherwise -> String.fromInt y
 
-formatDate : Int -> String
-formatDate unixMs =
-  let dt = fromUnixMs unixMs
-      s = pad4Year dt.year
-      s = String.append s "-"
+datePart : &UtcDateTime -> String
+datePart dt =
+  let s = String.append (pad4Year dt.year) "-"
       s = String.append s (pad2 dt.month)
       s = String.append s "-"
   in String.append s (pad2 dt.day)
 
-formatIso8601 : Int -> String
-formatIso8601 unixMs =
-  let dt = fromUnixMs unixMs
-      s = pad4Year dt.year
-      s = String.append s "-"
-      s = String.append s (pad2 dt.month)
-      s = String.append s "-"
-      s = String.append s (pad2 dt.day)
-      s = String.append s "T"
+dateTimePart : &UtcDateTime -> String
+dateTimePart dt =
+  let s = String.append (datePart dt) "T"
       s = String.append s (pad2 dt.hour)
       s = String.append s ":"
       s = String.append s (pad2 dt.minute)
       s = String.append s ":"
-      s = String.append s (pad2 dt.second)
-  in String.append s "Z"
+  in String.append s (pad2 dt.second)
+
+formatDate : Int -> String
+formatDate unixMs = datePart &(fromUnixMs unixMs)
+
+formatIso8601 : Int -> String
+formatIso8601 unixMs = String.append (dateTimePart &(fromUnixMs unixMs)) "Z"
 
 formatIso8601Ms : Int -> String
 formatIso8601Ms unixMs =
   let dt = fromUnixMs unixMs
-      s = pad4Year dt.year
-      s = String.append s "-"
-      s = String.append s (pad2 dt.month)
-      s = String.append s "-"
-      s = String.append s (pad2 dt.day)
-      s = String.append s "T"
-      s = String.append s (pad2 dt.hour)
-      s = String.append s ":"
-      s = String.append s (pad2 dt.minute)
-      s = String.append s ":"
-      s = String.append s (pad2 dt.second)
-      s = String.append s "."
+      s = String.append (dateTimePart &dt) "."
       s = String.append s (pad3 dt.millis)
   in String.append s "Z"
 
 test_date_iso8601 : Unit -> Bool
 test_date_iso8601 () =
-  let dtEpoch = fromUnixMs 0
-      dtNeg1 = fromUnixMs (-1)
-      dt2000 = fromUnixMs 951782400000
-      dt2024 = fromUnixMs 1709164800000
-      dt1900a = fromUnixMs (-2203891200000)
-      dt1900b = fromUnixMs (-2203977600000)
-      dtEnd24 = fromUnixMs 1735689599999
+  let dtEpoch = UtcDateTime { year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, millis = 0 }
+      dtNeg1 = UtcDateTime { year = 1969, month = 12, day = 31, hour = 23, minute = 59, second = 59, millis = 999 }
+      dt2000 = UtcDateTime { year = 2000, month = 2, day = 29, hour = 0, minute = 0, second = 0, millis = 0 }
+      dt2024 = UtcDateTime { year = 2024, month = 2, day = 29, hour = 0, minute = 0, second = 0, millis = 0 }
+      dt1900a = UtcDateTime { year = 1900, month = 3, day = 1, hour = 0, minute = 0, second = 0, millis = 0 }
+      dt1900b = UtcDateTime { year = 1900, month = 2, day = 28, hour = 0, minute = 0, second = 0, millis = 0 }
+      dtEnd24 = UtcDateTime { year = 2024, month = 12, day = 31, hour = 23, minute = 59, second = 59, millis = 999 }
   in (formatIso8601Ms 0 == "1970-01-01T00:00:00.000Z")
   && (formatIso8601Ms (-1) == "1969-12-31T23:59:59.999Z")
   && (formatIso8601 951782400000 == "2000-02-29T00:00:00Z")
@@ -191,6 +148,13 @@ test_date_iso8601 () =
   && (formatDate (-2203891200000) == "1900-03-01")
   && (formatDate (-2203977600000) == "1900-02-28")
   && (formatIso8601Ms 1735689599999 == "2024-12-31T23:59:59.999Z")
+  && (fromUnixMs 0 == dtEpoch)
+  && (fromUnixMs (-1) == dtNeg1)
+  && (fromUnixMs 951782400000 == dt2000)
+  && (fromUnixMs 1709164800000 == dt2024)
+  && (fromUnixMs (-2203891200000) == dt1900a)
+  && (fromUnixMs (-2203977600000) == dt1900b)
+  && (fromUnixMs 1735689599999 == dtEnd24)
   && (toUnixMs &dtEpoch == 0)
   && (toUnixMs &dtNeg1 == -1)
   && (toUnixMs &dt2000 == 951782400000)

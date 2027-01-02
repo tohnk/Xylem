@@ -2,3 +2,74 @@ proof Std.Int
 
 -- `Int.minValue` has no positive counterpart that fits in `Int`.
 traps_unless abs (x : Int) : i64Min < x
+
+-- Bounds alone would allow a result strictly below (or above) both inputs.
+theorem min_bounds :
+  forall (a : Int) (b : Int). min a b <= a /\ min a b <= b
+  by simp [min]
+
+theorem min_is_input :
+  forall (a : Int) (b : Int). min a b = a \/ min a b = b
+  by simp [min]
+
+theorem max_bounds :
+  forall (a : Int) (b : Int). a <= max a b /\ b <= max a b
+  by simp [max]
+
+theorem max_is_input :
+  forall (a : Int) (b : Int). max a b = a \/ max a b = b
+  by simp [max]
+
+-- State the domain explicitly: behavioral proofs also run outside strict mode.
+theorem abs_nonnegative :
+  forall (x : Int). i64Min < x -> 0 <= abs x
+  by simp [abs]
+
+theorem abs_magnitude :
+  forall (x : Int). i64Min < x -> abs x = max x (-x)
+  by simp [abs, max]
+
+-- `clamp` is specified for ordered endpoints, including a one-point interval.
+theorem clamp_bounds :
+  forall (x : Int) (lo : Int) (hi : Int).
+    lo <= hi -> (lo <= clamp x lo hi /\ clamp x lo hi <= hi)
+  by simp [clamp]
+
+theorem clamp_in_range :
+  forall (x : Int) (lo : Int) (hi : Int).
+    (lo <= x /\ x <= hi) -> clamp x lo hi = x
+  by simp [clamp]
+
+theorem clamp_idempotent :
+  forall (x : Int) (lo : Int) (hi : Int).
+    lo <= hi -> clamp (clamp x lo hi) lo hi = clamp x lo hi
+  by simp [clamp]
+
+theorem clamp_spec :
+  forall (x : Int) (lo : Int) (hi : Int).
+    lo <= hi -> clamp x lo hi = min (max x lo) hi
+  by simp [clamp, max, min]
+
+-- Sums and differences here are mathematical integers. Only the executable
+-- implementation must avoid overflowing intermediate machine operations.
+theorem saturatingAdd_exact :
+  forall (a : Int) (b : Int).
+    (i64Min <= a + b /\ a + b <= i64Max) -> saturatingAdd a b = a + b
+  by simp [saturatingAdd]
+
+theorem saturatingAdd_spec :
+  forall (a : Int) (b : Int).
+    (i64Min <= a /\ a <= i64Max /\ i64Min <= b /\ b <= i64Max) ->
+      saturatingAdd a b = clamp (a + b) i64Min i64Max
+  by simp [saturatingAdd, clamp]
+
+theorem saturatingSub_exact :
+  forall (a : Int) (b : Int).
+    (i64Min <= a - b /\ a - b <= i64Max) -> saturatingSub a b = a - b
+  by simp [saturatingSub]
+
+theorem saturatingSub_spec :
+  forall (a : Int) (b : Int).
+    (i64Min <= a /\ a <= i64Max /\ i64Min <= b /\ b <= i64Max) ->
+      saturatingSub a b = clamp (a - b) i64Min i64Max
+  by simp [saturatingSub, clamp]

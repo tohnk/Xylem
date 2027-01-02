@@ -1,14 +1,44 @@
 # Xylem — Thesis
 
-What Xylem is meant to be: its high-level design philosophy and defining architectural pillars.
-When a pillar changes, its line here is replaced rather than annotated. Concrete syntax, typing
-rules, Core IR, and implementation milestones live in [SPEC.md](SPEC.md).
+Xylem is a strict, pure functional systems language with predictable ownership and cost.
+**The path from a quick sketch to a verified program should not require a rewrite.** The
+same four layers organize the first draft and the finished system. As the design settles,
+authors can state the properties they rely on and have the compiler check them on every build.
 
-Xylem is a fresh, lean rewrite succeeding Ruskell (archived separately). It keeps Ruskell's core
-ambition—a strict, pure functional systems language with predictable memory and cost—while cutting
-Haskell complexity, dropping Perceus reference counting and algebraic effects, and aligning the
-language from day one around **agent-first formal verification** and a strict **no-silent-failures**
-safety hierarchy.
+Xylem succeeds Ruskell. It keeps the executable language small, drops Perceus reference
+counting and algebraic effects, and puts formal verification within reach of both people and
+coding agents. Its safety policy is **no silent failures**.
+
+---
+
+## Progressive Verification
+
+**Proofs are optional to write, but mandatory to check.** Xylem separates three questions:
+
+1. **What must every program satisfy?** From the first build, the compiler checks types,
+   ownership, lifetimes, linear resource use, exhaustiveness, layer boundaries and termination
+   in the pure layers. A sketch needs no proof files and gets no exemption from these rules.
+2. **Which behaviors do we want to preserve?** Add a theorem beside the module as soon as a
+   rule matters. Compilation checks the declared proofs of every module it loads, including
+   imports. If a proof stops checking, the build fails. A declared `requires` contract also
+   binds callers that have no proof file of their own.
+3. **Must the entire domain layer be trap-free?** Strict mode is a separate, opt-in project
+   policy. Every modeled trap check in project `core` code must pass, including checks in
+   private helpers and at library calls. The compiler proves routine obligations automatically.
+   Authors can preview outstanding checks before making them a build requirement. Runtime
+   checks remain in place in either mode.
+
+**Strict mode does not require a theorem per function, and a theorem does not require strict
+mode.** Consider the [job broker](examples/job_broker/src/Core/Protocol.xy). Changing the
+high-priority bonus from four to three preserves the proved bounds of one to four. But the
+[theorem `priorityBonus_high`](examples/job_broker/src/Core/Protocol.hol) requires exactly
+four, so even a default build rejects the change. Removing the theorem removes that guarantee.
+Changes to specifications deserve the same review as changes to code.
+
+A verification report must distinguish **unconditional**, **conditional** and **unproved**
+claims. `Int.max` is trap-free for every pair of integers. A strict `core` caller of `Int.abs`
+must first rule out `Int.minValue`. An unproved check is an open question, not evidence of a
+bug. Complete trap coverage alone cannot tell us whether the broker awards the right bonus.
 
 ---
 
@@ -16,10 +46,9 @@ safety hierarchy.
 
 Every failure mode belongs to the highest tier it can statically inhabit:
 
-1. **Guaranteed at compile time (default goal):** type safety, memory safety, use-after-free
-   freedom, linear resource discharge, pattern and guard exhaustiveness, 4-layer purity/FFI
-   boundaries, totality in pure layers, and—in Layer 1 (`core`)—modular behavioral proofs plus
-   opt-in project-wide formal trap-freedom proofs for high-assurance codebases.
+1. **Prevent errors at compile time wherever possible.** Use types, ownership and lifetimes
+   to prevent use-after-free and other resource errors. Use proofs for properties the type
+   system cannot express, without putting proof machinery into executable code.
 2. **Explicit structured values for expected external failures:** operations that can fail due to
    external data or the environment (malformed UTF-8 from C, missing files, EOF, user-input
    parsing, untrusted lookups) return explicit sum types rather than sentinel values, magic error
@@ -118,7 +147,7 @@ Every failure mode belongs to the highest tier it can statically inhabit:
 - **Compiler-enforced 4-layer audit architecture & totality.** Every module declares its layer, and
   the compiler enforces both allowed constructs and a strict import DAG. Layers 1 and 2 share the
   exact same pure, total executable language; their separation reflects the audit surface:
-  1. **`core` (Layer 1 — Verified Domain Logic):** Pure, total, zero IO/FFI. Imports only `core`.
+  1. **`core` (Layer 1 — Domain Logic):** Pure, total, zero IO/FFI. Imports only `core`.
      Holds domain logic where non-tautological behavioral theorems are valuable (parsers, roundtrips,
      state machines, game rules, compiler passes).
   2. **`format` (Layer 2 — Pure Presentation & Boundary Logic):** Pure, total, zero IO/FFI. Imports
@@ -132,15 +161,13 @@ Every failure mode belongs to the highest tier it can statically inhabit:
      by `shell`). Only layer allowed foreign declarations and tiny C/OS shims; passes buffers via
      decoupled zero-copy views without exposing runtime internals and validates external data at
      the boundary.
-- **Modular verification as you go.** Start with ordinary `.xy` code. Add **separate Isar-style
-  HOL files** beside `core` (or optionally `format`) modules for the properties that matter.
-  Declared proofs are checked during compilation by Xylem's LCF-style HOL kernel. Modules compose
-  bottom-up via **verified interfaces** exporting proved theorems, preconditions and definitions.
-  A broken proof is a compilation error, even before opting into comprehensive trap-freedom checks
-  for project `core` code. No behavioral theorem is required just to sketch a program.
-- **Verified compiler core & backend.** Implemented and **formally verified in Lean 4**, targeting
-  CompCert-style extrinsic soundness and semantic-preservation theorems across the full compiler
-  core once the language surface stabilizes:
+- **Separate proof files, one build.** Isar-style HOL proofs live in `.hol` files beside
+  `core` or `format` modules. Xylem's LCF-style HOL kernel checks them. Verified interfaces
+  carry proved theorems, preconditions and exposed definitions across module boundaries.
+  Adding a proof does not change the executable language, data layout or runtime behavior.
+- **Compiler verification in Lean 4.** Proving a property of a Xylem program and proving that
+  the compiler preserves it are distinct tasks. Individual compiler passes have Lean proofs;
+  end-to-end soundness and semantic preservation remain goals.
   - **Extrinsic proofs by default:** executable ASTs, IRs, and passes remain plain, non-indexed
     data structures to avoid dependent-type transport complexity, using intrinsic invariants only
     situationally where they cleanly eliminate invalid states (such as LCF-style opaque theorem
@@ -157,6 +184,6 @@ Every failure mode belongs to the highest tier it can statically inhabit:
 
 ## Status
 
-All high-level architectural pillars are locked. Concrete grammar, typing/lifetime/layout rules,
-Core IR, and staged compiler milestones (implemented vs. locked upcoming stages) live in
-[SPEC.md](SPEC.md).
+The architectural pillars are settled. This document states the current design rather than
+tracking its history. See [Verification as you go](README.md#verification-as-you-go) for a
+worked example and [SPEC.md](SPEC.md) for language rules, Core IR and compiler milestones.

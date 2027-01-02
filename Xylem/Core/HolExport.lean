@@ -1,4 +1,4 @@
-import Xylem.Core.TypeCheck
+import Xylem.Core.Totality
 import Xylem.Core.HolNumbers
 import Xylem.Core.HolKernel
 
@@ -1645,7 +1645,9 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
           | .intRem, [a, b] => .ok (.app (.app (.const "Int.rem" (.arrow .int (.arrow .int .int))) a) b)
           | .byteToInt, [a] => .ok (.byteToInt a)
           | .stringLength, [a] | .strSliceLen, [a] => .ok (.strLen a)
-          | .stringByteAt, [a, b] | .strSliceByteAt, [a, b] => .ok (.app (.app (.const "String.byteAt" (.arrow .string (.arrow .int .byte))) a) b)
+          | .stringByteAt, [a, b] | .strSliceByteAt, [a, b] => .ok (.strByte a b)
+          | .stringAppend, [a, b] | .stringAppendSlice, [a, b] => .ok (.strAppend a b)
+          | .stringSlice, [s, i, j] | .strSliceSub, [s, i, j] => .ok (.strPart s i j)
           | .stringAsSlice, [x] | .strSliceToString, [x]
           | .arrayAsSlice, [x] | .sliceToArray, [x] => .ok x
           | .arrayLength, [a] | .sliceLen, [a] =>
@@ -1656,6 +1658,13 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
             match holTermTy? 1024 a with
             | some (.array e) => .ok (.app (.app (.const "Array.get" (.arrow (.array e) (.arrow .int e))) a) i)
             | _ => .error "HOL export: `Array.get`/`Slice.get` argument must have Array/Slice type"
+          | .arrayReplace, [a, i, x] =>
+            -- One destructive operation at runtime; two observations of the
+            -- same pre-state in HOL. The index VC is still required below.
+            match holTermTy? 1024 a with
+            | some (.array e) =>
+              .ok (.ctorApp "_Tuple" "_Tuple" [.arrSet e a i x, .arrGet e a i] hCallTy)
+            | _ => .error "HOL export: `Array.replace` expects an Array"
           | .boxNew, [x] | .boxUnbox, [x] | .boxGet, [x] => .ok x
           | .arenaLen, [a] =>
             match holTermTy? 1024 a with
@@ -1873,11 +1882,15 @@ structure HolExportOpts where
   unknownCallbacks : Bool := false                   -- see `TModule.unknownCallbacks`
   deriving Repr
 
+/-- The recursion graph belongs to the module, not the caller-supplied export options. -/
+structure VCContext extends HolExportOpts where
+  recursive : String -> String -> Except TotalityError Bool
+
 /-- Collect VCs across a `TExpr` under `HolExportOpts`:
     - When `opts.emitTrapVcs = true`: emits all trap-freedom, `decreases`, and local/upstream `requires` VCs.
     - When `opts.emitTrapVcs = false`: skips automatic trap VCs (default `no_traps_in_core = false`) while
       still enforcing local & upstream `requires` call-site preconditions! -/
-def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller : TFn)
+def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : TFn)
     (callerDecH : Option HolTerm) (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders : List (String × HolTy)) (extraBinders : List (String × HolTy))
     (pathHyps : List HolTerm) (e : TExpr) : Except String (List RawVC) :=
@@ -2065,6 +2078,11 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
             | .floatMathUn false mop, [a] =>
               .ok [mk "float_finite" sp (.isFinite (.app (.const s!"Float.{floatMathUnName mop}" (.arrow .float .float)) a))]
             | .floatMathUn true mop, [a] => .ok [mk "float_finite" sp (.isFinite32 (.float32Un (floatMathUnName mop) a))]
+            | .floatMathBin f32 .min, [a, b] | .floatMathBin f32 .max, [a, b] =>
+              -- Both operands are evaluated. Either can be selected; don't
+              -- drop the obligations for expressions producing them.
+              let finite := if f32 then HolTerm.isFinite32 else HolTerm.isFinite
+              .ok [mk "float_finite" sp (.and (finite a) (finite b))]
             | .floatMathBin false mop, [a, b] =>
               .ok [mk "float_finite" sp (.isFinite (.app (.app (.const s!"Float.{floatMathBinName mop}" (.arrow .float (.arrow .float .float))) a) b))]
             | .floatMathBin true mop, [a, b] => .ok [mk "float_finite" sp (.isFinite32 (.float32Bin (floatMathBinName mop) a b))]
@@ -2178,17 +2196,23 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
                 else
                   match callerDecH, calleeFn.decreases with
                   | some mCurr, some calleeDec => do
-                    let calleeParamNames <-
-                      ((List.range calleeFn.params.length).zip calleeFn.params).mapM fun (i, (p, _)) =>
-                        match p with
-                        | .var vn _ _ => .ok vn
-                        | .wild _ _ | .unitLit _ => .ok s!"_p{i}"
-                        | _ => .error s!"HOL VC generation: destructured parameter in `decreases` callee `{disp}` is not supported"
-                    let calleeEnv := calleeParamNames.zip argHs
-                    let mCall <- texprToHol 128 tm calleeEnv (calleeParamNames ++ usedNames) calleeDec
-                    .ok [mk "decreases" sp
-                      (.and (.le (.intLit 0) mCurr)
-                        (.and (.le (.intLit 0) mCall) (.lt mCall mCurr)))]
+                    -- An independent helper may start with a larger counter.
+                    -- Its own calls still need decreases; its preconditions
+                    -- are checked above even when this edge is not recursive.
+                    let recursive <- (opts.recursive caller.name fnName).mapError (·.message)
+                    if !recursive then .ok []
+                    else do
+                      let calleeParamNames <-
+                        ((List.range calleeFn.params.length).zip calleeFn.params).mapM fun (i, (p, _)) =>
+                          match p with
+                          | .var vn _ _ => .ok vn
+                          | .wild _ _ | .unitLit _ => .ok s!"_p{i}"
+                          | _ => .error s!"HOL VC generation: destructured parameter in `decreases` callee `{disp}` is not supported"
+                      let calleeEnv := calleeParamNames.zip argHs
+                      let mCall <- texprToHol 128 tm calleeEnv (calleeParamNames ++ usedNames) calleeDec
+                      .ok [mk "decreases" sp
+                        (.and (.le (.intLit 0) mCurr)
+                          (.and (.le (.intLit 0) mCall) (.lt mCall mCurr)))]
                   | _, _ => .ok []
               .ok (preVCs ++ decVCs)
         | other =>
@@ -2211,7 +2235,12 @@ def collectExprVCsAux (opts : HolExportOpts) (fuel : Nat) (tm : TModule) (caller
               let used := curAll.map Prod.fst
               let (hps, nestedExtra, nestedHyps, nextEnv, _) <- bindIrrefSubPatsVC 32 tm entries curEnv used
               let pTy <- inferTyToHol 64 tm.subst b.patTy
-              let eqHyp := HolTerm.eq rH (.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) pTy)
+              let lhs := HolTerm.ctorApp "_Tuple" "_Tuple" (hps.map (fun (n, t) => .var n t)) pTy
+              -- After tuple injection, rewrite the fresh variables to the
+              -- known components, not the other way around.
+              let eqHyp := match rH with
+                | .ctorApp "_Tuple" .. => HolTerm.eq lhs rH
+                | _ => HolTerm.eq rH lhs
               let allNew := hps ++ nestedExtra
               .ok (vcsAcc ++ rVCs, nextEnv, curAll ++ allNew, curExtra ++ allNew,
                 curHyps ++ paramTypeHypsFor hps ++ [eqHyp] ++ nestedHyps)
@@ -2415,7 +2444,8 @@ def collectExprVCs (fuel : Nat) (tm : TModule) (caller : TFn) (callerDecH : Opti
     (preconds : List FnPrecond) (env : List (String × HolTerm))
     (allBinders : List (String × HolTy)) (extraBinders : List (String × HolTy))
     (pathHyps : List HolTerm) (e : TExpr) : Except String (List RawVC) :=
-  collectExprVCsAux {} fuel tm caller callerDecH preconds env allBinders extraBinders pathHyps e
+  collectExprVCsAux { recursive := recursiveCalls tm } fuel tm caller callerDecH preconds env
+    allBinders extraBinders pathHyps e
 
 /-- A container maker takes the hidden identity as its first parameter. -/
 def addIdentityParam (tm : TModule) (f : TFn) (params : List (String × HolTy)) : List (String × HolTy) :=
@@ -2533,6 +2563,8 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
       let r <- visibleRecs.mapM recordInfoToHol
       .ok (a ++ r)
     let holDefs <- tm.functions.mapM (exportFnDef tm preconds)
+    let ctx : VCContext := { toHolExportOpts := opts
+                             recursive := if opts.emitDecreasesVcs then recursiveCalls tm else fun _ _ => .ok true }
     let obligations <-
       if tm.layer != .core then .ok []
       else
@@ -2587,9 +2619,9 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
               | none => .ok (none, [])
               | some decExpr => do
                 let mEntry <- texprToHol 128 tm initEnv (initAll.map Prod.fst) decExpr
-                let dVCs <- collectExprVCsAux opts 512 tm f none preconds initEnv initAll initExtra baseHyps decExpr
+                let dVCs <- collectExprVCsAux ctx 512 tm f none preconds initEnv initAll initExtra baseHyps decExpr
                 .ok (some mEntry, dVCs)
-            let bodyVCs <- collectExprVCsAux opts 512 tm f callerDecH preconds initEnv initAll initExtra baseHyps f.body
+            let bodyVCs <- collectExprVCsAux ctx 512 tm f callerDecH preconds initEnv initAll initExtra baseHyps f.body
             let rawVCs := decMeasureVCs ++ bodyVCs
             let numbered <-
               ((List.range rawVCs.length).zip rawVCs).mapM fun (idx, rvc) => do
@@ -2606,7 +2638,7 @@ def exportMarkedModule (tm : TModule) (preconds : List FnPrecond := [])
             .ok (acc ++ numbered)) []
     .ok { moduleName := tm.name
         , layer := tm.layer
-        , theory := { adts := holAdts ++ vectorAdts, defs := holDefs ++ vectorDefs }
+        , theory := { adts := holAdts ++ vectorAdts, defs := holDefs ++ numericDefs }
         , obligations := obligations }
 
 /-- Export a typechecked `TModule` to `HolModuleExport` under `HolExportOpts` (Stage 8 modular
@@ -2672,7 +2704,7 @@ def findRequiresBoundaryViolation (tm : TModule) (upstreamPreconds : List (Strin
 /-- Pretty-print a `HolModuleExport` for inspection (`xylem export-hol`). -/
 def HolModuleExport.render (exp : HolModuleExport) : String :=
   let header := s!"-- Exported HOL theory for `{exp.moduleName}` (layer: {exp.layer.name})"
-  let ownDefs := exp.theory.defs.filter fun d => !vectorDefs.any (·.name == d.name)
+  let ownDefs := exp.theory.defs.filter fun d => !numericDefs.any (·.name == d.name)
   let defLines := ownDefs.map fun d =>
     let ps := d.params.map (fun (n, t) => s!"({n} : {t.render})")
     s!"def {d.name} {String.intercalate " " ps} : {d.retTy.render} =\n  {d.body.render}"

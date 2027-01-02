@@ -1,0 +1,164 @@
+proof Std.Result
+
+-- The order of type arguments is error, then success.
+theorem predicates_ok :
+  forall (x : a). isOk (Ok x : Result e a) = True /\ isErr (Ok x : Result e a) = False
+  by simp [isErr, isOk]
+
+theorem predicates_err :
+  forall (err : e). isOk (Err err : Result e a) = False /\ isErr (Err err : Result e a) = True
+  by simp [isErr, isOk]
+
+theorem complement :
+  forall (r : Result e a). isOk r = (~ isErr r)
+proof
+  induction r
+    case Err (value : e) => by grind [isErr, isOk]
+    case Ok (value : a) => by grind [isErr, isOk]
+qed
+
+-- Mapping one side preserves the other side's payload, not just its tag.
+theorem map_ok :
+  forall (x : a) (f : a -> b). map (Ok x : Result e a) f = (Ok (f x) : Result e b)
+  by simp [map]
+
+theorem map_err :
+  forall (err : e) (f : a -> b). map (Err err : Result e a) f = (Err err : Result e b)
+  by simp [map]
+
+theorem map_preserves_tag :
+  forall (r : Result e a) (f : a -> b). isErr (map r f) = isErr r
+proof
+  induction r
+    case Err (value : e) => by simp [map, isErr]
+    case Ok (value : a) => by simp [map, isErr]
+qed
+
+theorem map_id :
+  forall (r : Result e a) (f : a -> a).
+    (forall (x : a). f x = x) -> map r f = r
+proof
+  induction r
+    case Err (value : e) => by simp [map]
+    case Ok (value : a) => by grind [map]
+qed
+
+theorem map_compose :
+  forall (r : Result e a) (f : a -> b) (g : b -> c) (h : a -> c).
+    (forall (x : a). g (f x) = h x) -> map (map r f) g = map r h
+proof
+  induction r
+    case Err (value : e) => by simp [map]
+    case Ok (value : a) => by grind [map]
+qed
+
+theorem mapErr_ok :
+  forall (x : a) (f : e -> d). mapErr (Ok x : Result e a) f = (Ok x : Result d a)
+  by simp [mapErr]
+
+theorem mapErr_err :
+  forall (err : e) (f : e -> d).
+    mapErr (Err err : Result e a) f = (Err (f err) : Result d a)
+  by simp [mapErr]
+
+theorem mapErr_id :
+  forall (r : Result e a) (f : e -> e).
+    (forall (err : e). f err = err) -> mapErr r f = r
+proof
+  induction r
+    case Err (value : e) => by grind [mapErr]
+    case Ok (value : a) => by simp [mapErr]
+qed
+
+theorem mapErr_compose :
+  forall (r : Result e a) (f : e -> d) (g : d -> c) (h : e -> c).
+    (forall (err : e). g (f err) = h err) -> mapErr (mapErr r f) g = mapErr r h
+proof
+  induction r
+    case Err (value : e) => by grind [mapErr]
+    case Ok (value : a) => by simp [mapErr]
+qed
+
+theorem map_mapErr_commute :
+  forall (r : Result e a) (f : a -> b) (g : e -> d).
+    mapErr (map r f) g = map (mapErr r g) f
+proof
+  induction r
+    case Err (value : e) => by simp [mapErr, map]
+    case Ok (value : a) => by simp [mapErr, map]
+qed
+
+-- Chaining stops on the first error, including errors produced by a callback.
+theorem andThen_ok :
+  forall (x : a) (f : a -> Result e b). andThen (Ok x : Result e a) f = f x
+  by simp [andThen]
+
+theorem andThen_err :
+  forall (err : e) (f : a -> Result e b).
+    andThen (Err err : Result e a) f = (Err err : Result e b)
+  by simp [andThen]
+
+theorem andThen_right_id :
+  forall (r : Result e a) (f : a -> Result e a).
+    (forall (x : a). f x = (Ok x : Result e a)) -> andThen r f = r
+proof
+  induction r
+    case Err (value : e) => by simp [andThen]
+    case Ok (value : a) => by grind [andThen]
+qed
+
+theorem andThen_assoc :
+  forall (r : Result e a) (f : a -> Result e b) (g : b -> Result e c) (h : a -> Result e c).
+    (forall (x : a). andThen (f x) g = h x) ->
+      andThen (andThen r f) g = andThen r h
+proof
+  induction r
+    case Err (value : e) => by simp [andThen]
+    case Ok (value : a) => by grind [andThen]
+qed
+
+-- Recovery and extraction.
+theorem orElse_ok :
+  forall (x : a) (f : e -> Result d a). orElse (Ok x : Result e a) f = (Ok x : Result d a)
+  by simp [orElse]
+
+theorem orElse_err :
+  forall (err : e) (f : e -> Result d a). orElse (Err err : Result e a) f = f err
+  by simp [orElse]
+
+theorem unwrapOr_ok :
+  forall (x : a) (d : a). unwrapOr (Ok x : Result e a) d = x
+  by simp [unwrapOr]
+
+theorem unwrapOr_fallback :
+  forall (r : Result e a) (d : a). isErr r -> unwrapOr r d = d
+proof
+  induction r
+    case Err (value : e) => by simp [unwrapOr]
+    case Ok (value : a) => by simp [isErr]
+qed
+
+theorem unwrapOrElse_ok :
+  forall (x : a) (f : e -> a). unwrapOrElse (Ok x : Result e a) f = x
+  by simp [unwrapOrElse]
+
+theorem unwrapOrElse_err :
+  forall (err : e) (f : e -> a). unwrapOrElse (Err err : Result e a) f = f err
+  by simp [unwrapOrElse]
+
+-- The projections retain exactly the corresponding payload.
+theorem toMaybe_ok :
+  forall (x : a). toMaybe (Ok x : Result e a) = Just x
+  by simp [toMaybe]
+
+theorem toMaybe_err :
+  forall (err : e). toMaybe (Err err : Result e a) = (Nothing : Maybe a)
+  by simp [toMaybe]
+
+theorem errToMaybe_ok :
+  forall (x : a). errToMaybe (Ok x : Result e a) = (Nothing : Maybe e)
+  by simp [errToMaybe]
+
+theorem errToMaybe_err :
+  forall (err : e). errToMaybe (Err err : Result e a) = Just err
+  by simp [errToMaybe]

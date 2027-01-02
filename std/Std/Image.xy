@@ -28,18 +28,6 @@ data ImageErr
   | InvalidPixels
   deriving (Eq, Debug)
 
-byteOf : Int -> Byte
-byteOf n =
-  case Byte.fromInt (n % 256)
-    | Just b -> b
-    | Nothing -> 0u8
-
-u32Of : Int -> UInt32
-u32Of n =
-  case UInt32.fromInt n
-    | Just u -> u
-    | Nothing -> 0u32
-
 fillInitLoop : Int -> Byte -> Byte -> Byte -> Byte -> Array Byte -> Array Byte
 fillInitLoop rem r g b a acc decreases rem =
   case
@@ -57,35 +45,40 @@ new w h r g b a =
     | w <= 0 || h <= 0 || w > 8192 || h > 8192 -> Image { width = 0, height = 0, pixels = [] }
     | otherwise -> Image { width = w, height = h, pixels = fillInitLoop (w * h) r g b a [] }
 
+-- Image is an open record. Reject coordinates that cannot address four
+-- bytes even in the largest possible array before computing the product.
+pixelOffset : Int -> Int -> Int -> Int -> Int
+pixelOffset w h x y =
+  case
+    | w <= 0 || x < 0 || y < 0 || x >= w || y >= h -> -1
+    -- No division on the common path for images built by new.
+    | w <= 8192 && y < 8192 -> (y * w + x) * 4
+    | x >= Int.maxValue / 4 || y > (Int.maxValue / 4 - 1 - x) / w -> -1
+    | otherwise -> (y * w + x) * 4
+
 getPixel : &Image -> Int -> Int -> (Byte, Byte, Byte, Byte)
 getPixel img x y =
-  case
-    | x < 0 || y < 0 || x >= img.width || y >= img.height -> (0u8, 0u8, 0u8, 0u8)
+  let off = pixelOffset img.width img.height x y
+  in case
+    | off < 0 || off + 3 >= Array.length &img.pixels -> (0u8, 0u8, 0u8, 0u8)
     | otherwise ->
-      let off = (y * img.width + x) * 4
-      in case
-        | off + 3 >= Array.length &img.pixels -> (0u8, 0u8, 0u8, 0u8)
-        | otherwise ->
-          ( copy (Array.get &img.pixels off)
-          , copy (Array.get &img.pixels (off + 1))
-          , copy (Array.get &img.pixels (off + 2))
-          , copy (Array.get &img.pixels (off + 3))
-          )
+      ( copy (Array.get &img.pixels off)
+      , copy (Array.get &img.pixels (off + 1))
+      , copy (Array.get &img.pixels (off + 2))
+      , copy (Array.get &img.pixels (off + 3))
+      )
 
 setPixel : Image -> Int -> Int -> Byte -> Byte -> Byte -> Byte -> Image
 setPixel (Image { width, height, pixels }) x y r g b a =
-  case
-    | x < 0 || y < 0 || x >= width || y >= height -> Image { width = width, height = height, pixels = pixels }
+  let off = pixelOffset width height x y
+  in case
+    | off < 0 || off + 3 >= Array.length &pixels -> Image { width = width, height = height, pixels = pixels }
     | otherwise ->
-      let off = (y * width + x) * 4
-      in case
-        | off + 3 >= Array.length &pixels -> Image { width = width, height = height, pixels = pixels }
-        | otherwise ->
-          let pixels = Array.set pixels off r
-              pixels = Array.set pixels (off + 1) g
-              pixels = Array.set pixels (off + 2) b
-              pixels = Array.set pixels (off + 3) a
-          in Image { width = width, height = height, pixels = pixels }
+      let pixels = Array.set pixels off r
+          pixels = Array.set pixels (off + 1) g
+          pixels = Array.set pixels (off + 2) b
+          pixels = Array.set pixels (off + 3) a
+      in Image { width = width, height = height, pixels = pixels }
 
 fillRectRow : Image -> Int -> Int -> Int -> Byte -> Byte -> Byte -> Byte -> Image
 fillRectRow img y x rem r g b a decreases rem =
@@ -103,11 +96,42 @@ fillRectLoop img x0 w y remY r g b a decreases remY =
       let img = fillRectRow img y x0 w r g b a
       in fillRectLoop img x0 w (y + 1) (remY - 1) r g b a
 
+-- Exclusive end of a clipped interval. A partial record cannot contain
+-- more than `capacity` columns or rows, even if its dimensions say so.
+clipEnd : Int -> Int -> Int -> Int -> Int
+clipEnd start size limit capacity =
+  case
+    | size <= 0 || limit <= 0 || capacity <= 0 -> 0
+    | otherwise ->
+      let upper = case
+            | limit < capacity -> limit
+            | otherwise -> capacity
+          stop = case
+            | start >= 0 && size > Int.maxValue - start -> Int.maxValue
+            | otherwise -> start + size
+      in case
+        | stop >= upper -> upper
+        | stop <= 0 -> 0
+        | otherwise -> stop
+
+-- Include a partial last row, but never scan a square of capacity by
+-- capacity when a hand-built image contains only a single row.
+rowCapacity : Int -> Int -> Int
+rowCapacity capacity w =
+  case
+    | w <= 0 || capacity <= 0 -> 0
+    | otherwise -> (capacity - 1) / w + 1
+
 fillRect : Image -> Int -> Int -> Int -> Int -> Byte -> Byte -> Byte -> Byte -> Image
 fillRect img x y w h r g b a =
-  case
-    | w <= 0 || h <= 0 -> img
-    | otherwise -> fillRectLoop img x w y h r g b a
+  let capacity = Array.length &img.pixels / 4
+      x0 = case | x < 0 -> 0 | otherwise -> x
+      y0 = case | y < 0 -> 0 | otherwise -> y
+      endX = clipEnd x w img.width capacity
+      endY = clipEnd y h img.height (rowCapacity capacity img.width)
+  in case
+    | endX <= x0 || endY <= y0 -> img
+    | otherwise -> fillRectLoop img x0 (endX - x0) y0 (endY - y0) r g b a
 
 byteAt : &Array Byte -> Int -> Int
 byteAt bs i = Byte.toInt (copy (Array.get bs i))
@@ -118,27 +142,36 @@ toRgbaU32Loop px i rem acc decreases rem =
     | rem <= 0 -> acc
     | otherwise ->
       let off = i * 4
-          r = u32Of (byteAt px off)
-          g = UInt32.shl (u32Of (byteAt px (off + 1))) 8
-          b = UInt32.shl (u32Of (byteAt px (off + 2))) 16
-          a = UInt32.shl (u32Of (byteAt px (off + 3))) 24
+          r = UInt32.wrappingFromInt (byteAt px off)
+          g = UInt32.shl (UInt32.wrappingFromInt (byteAt px (off + 1))) 8
+          b = UInt32.shl (UInt32.wrappingFromInt (byteAt px (off + 2))) 16
+          a = UInt32.shl (UInt32.wrappingFromInt (byteAt px (off + 3))) 24
           packed = UInt32.bitOr (UInt32.bitOr r g) (UInt32.bitOr b a)
       in toRgbaU32Loop px (i + 1) (rem - 1) (Array.push acc packed)
 
+packPixels : &Array Byte -> Int -> Int -> Array UInt32
+packPixels px w h =
+  case
+    | w <= 0 || h <= 0 || h > (Array.length px / 4) / w -> []
+    | otherwise -> toRgbaU32Loop px 0 (h * w) []
+
 toRgbaU32 : &Image -> Array UInt32
 toRgbaU32 img =
-  let count = img.width * img.height
+  -- Preserve the original positive-product behavior even on hand-built
+  -- records with two negative dimensions. Int.minValue never fits.
+  let w = img.width
+      h = img.height
   in case
-    | count <= 0 || count * 4 > Array.length &img.pixels -> []
-    | otherwise -> toRgbaU32Loop &img.pixels 0 count []
+    | w < 0 && h < 0 && w > Int.minValue && h > Int.minValue -> packPixels &img.pixels (-w) (-h)
+    | otherwise -> packPixels &img.pixels w h
 
 -- Big-endian and little-endian 32-bit helpers.
 pushBe32 : Array Byte -> Int -> Array Byte
 pushBe32 buf v =
-  let buf = Array.push buf (byteOf ((v / 16777216) % 256))
-      buf = Array.push buf (byteOf ((v / 65536) % 256))
-      buf = Array.push buf (byteOf ((v / 256) % 256))
-  in Array.push buf (byteOf (v % 256))
+  let buf = Array.push buf (Byte.wrappingFromInt ((v / 16777216) % 256))
+      buf = Array.push buf (Byte.wrappingFromInt ((v / 65536) % 256))
+      buf = Array.push buf (Byte.wrappingFromInt ((v / 256) % 256))
+  in Array.push buf (Byte.wrappingFromInt (v % 256))
 
 readBe32 : &Array Byte -> Int -> Int
 readBe32 bs off =
@@ -150,15 +183,15 @@ readBe32 bs off =
 
 pushLe32 : Array Byte -> Int -> Array Byte
 pushLe32 buf v =
-  let buf = Array.push buf (byteOf (v % 256))
-      buf = Array.push buf (byteOf ((v / 256) % 256))
-      buf = Array.push buf (byteOf ((v / 65536) % 256))
-  in Array.push buf (byteOf ((v / 16777216) % 256))
+  let buf = Array.push buf (Byte.wrappingFromInt (v % 256))
+      buf = Array.push buf (Byte.wrappingFromInt ((v / 256) % 256))
+      buf = Array.push buf (Byte.wrappingFromInt ((v / 65536) % 256))
+  in Array.push buf (Byte.wrappingFromInt ((v / 16777216) % 256))
 
 pushLe16 : Array Byte -> Int -> Array Byte
 pushLe16 buf v =
-  let buf = Array.push buf (byteOf (v % 256))
-  in Array.push buf (byteOf ((v / 256) % 256))
+  let buf = Array.push buf (Byte.wrappingFromInt (v % 256))
+  in Array.push buf (Byte.wrappingFromInt ((v / 256) % 256))
 
 readLe32U : &Array Byte -> Int -> Int
 readLe32U bs off =
@@ -192,6 +225,26 @@ signedDiff8 raw =
     | m >= 128 -> m - 256
     | otherwise -> m
 
+-- Select the shortest applicable RGB opcode for unchanged alpha.
+qoiRgb : Array Byte -> Byte -> Byte -> Byte -> Byte -> Byte -> Byte -> Array Byte
+qoiRgb out pr pg pb r g b =
+  let dr = signedDiff8 (Byte.toInt r - Byte.toInt pr)
+      dg = signedDiff8 (Byte.toInt g - Byte.toInt pg)
+      db = signedDiff8 (Byte.toInt b - Byte.toInt pb)
+      drDg = signedDiff8 (dr - dg)
+      dbDg = signedDiff8 (db - dg)
+  in case
+    | dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1 ->
+      Array.push out (Byte.wrappingFromInt (0x40 + (dr + 2) * 16 + (dg + 2) * 4 + (db + 2)))
+    | dg >= -32 && dg <= 31 && drDg >= -8 && drDg <= 7 && dbDg >= -8 && dbDg <= 7 ->
+      let out = Array.push out (Byte.wrappingFromInt (0x80 + (dg + 32)))
+      in Array.push out (Byte.wrappingFromInt ((drDg + 8) * 16 + (dbDg + 8)))
+    | otherwise ->
+      let out = Array.push out 254u8
+          out = Array.push out r
+          out = Array.push out g
+      in Array.push out b
+
 qoiEncodeLoop :
   &Array Byte -> Int -> Int ->
   Byte -> Byte -> Byte -> Byte -> Int ->
@@ -201,7 +254,7 @@ qoiEncodeLoop px i rem pr pg pb pa run tbl out decreases rem =
   case
     | rem <= 0 ->
       let out = case
-            | run > 0 -> Array.push out (byteOf (0xC0 + (run - 1)))
+            | run > 0 -> Array.push out (Byte.wrappingFromInt (0xC0 + (run - 1)))
             | otherwise -> out
           -- 8-byte QOI end marker: 7x 0x00, 1x 0x01
           out = Array.push out 0u8
@@ -223,19 +276,19 @@ qoiEncodeLoop px i rem pr pg pb pa run tbl out decreases rem =
           let run = run + 1
           in case
             | run == 62 ->
-              let out = Array.push out (byteOf (0xC0 + 61))
+              let out = Array.push out (Byte.wrappingFromInt (0xC0 + 61))
               in qoiEncodeLoop px (i + 1) (rem - 1) r g b a 0 tbl out
             | otherwise ->
               qoiEncodeLoop px (i + 1) (rem - 1) r g b a run tbl out
         | otherwise ->
           let out = case
-                | run > 0 -> Array.push out (byteOf (0xC0 + (run - 1)))
+                | run > 0 -> Array.push out (Byte.wrappingFromInt (0xC0 + (run - 1)))
                 | otherwise -> out
               idx = qoiHash r g b a
               (tr, tg, tb, ta) = copy (Array.get &tbl idx)
           in case
             | tr == r && tg == g && tb == b && ta == a ->
-              let out = Array.push out (byteOf idx)
+              let out = Array.push out (Byte.wrappingFromInt idx)
               in qoiEncodeLoop px (i + 1) (rem - 1) r g b a 0 tbl out
             | otherwise ->
               let tbl = Array.set tbl idx (r, g, b, a)
@@ -248,22 +301,7 @@ qoiEncodeLoop px i rem pr pg pb pa run tbl out decreases rem =
                       out = Array.push out a
                   in qoiEncodeLoop px (i + 1) (rem - 1) r g b a 0 tbl out
                 | otherwise ->
-                  let dr = signedDiff8 (Byte.toInt r - Byte.toInt pr)
-                      dg = signedDiff8 (Byte.toInt g - Byte.toInt pg)
-                      db = signedDiff8 (Byte.toInt b - Byte.toInt pb)
-                      drDg = signedDiff8 (dr - dg)
-                      dbDg = signedDiff8 (db - dg)
-                      out = case
-                        | dr >= -2 && dr <= 1 && dg >= -2 && dg <= 1 && db >= -2 && db <= 1 ->
-                          Array.push out (byteOf (0x40 + (dr + 2) * 16 + (dg + 2) * 4 + (db + 2)))
-                        | dg >= -32 && dg <= 31 && drDg >= -8 && drDg <= 7 && dbDg >= -8 && dbDg <= 7 ->
-                          let out = Array.push out (byteOf (0x80 + (dg + 32)))
-                          in Array.push out (byteOf ((drDg + 8) * 16 + (dbDg + 8)))
-                        | otherwise ->
-                          let out = Array.push out 254u8
-                              out = Array.push out r
-                              out = Array.push out g
-                          in Array.push out b
+                  let out = qoiRgb out pr pg pb r g b
                   in qoiEncodeLoop px (i + 1) (rem - 1) r g b a 0 tbl out
 
 encodeQoi : &Image -> Result ImageErr (Array Byte)
@@ -336,9 +374,9 @@ qoiDecodeLoop bs pos dataEnd remPixels pr pg pb pa run tbl out decreases remPixe
                   let dr = ((b1 / 16) % 4) - 2
                       dg = ((b1 / 4) % 4) - 2
                       db = (b1 % 4) - 2
-                      r = byteOf (Byte.toInt pr + dr)
-                      g = byteOf (Byte.toInt pg + dg)
-                      b = byteOf (Byte.toInt pb + db)
+                      r = Byte.wrappingFromInt (Byte.toInt pr + dr)
+                      g = Byte.wrappingFromInt (Byte.toInt pg + dg)
+                      b = Byte.wrappingFromInt (Byte.toInt pb + db)
                       tbl = Array.set tbl (qoiHash r g b pa) (r, g, b, pa)
                       out = Array.push (Array.push (Array.push (Array.push out r) g) b) pa
                   in qoiDecodeLoop bs (pos + 1) dataEnd (remPixels - 1) r g b pa 0 tbl out
@@ -350,14 +388,17 @@ qoiDecodeLoop bs pos dataEnd remPixels pr pg pb pa run tbl out decreases remPixe
                           dg = (b1 % 64) - 32
                           drDg = (b2 / 16) - 8
                           dbDg = (b2 % 16) - 8
-                          r = byteOf (Byte.toInt pr + dg + drDg)
-                          g = byteOf (Byte.toInt pg + dg)
-                          b = byteOf (Byte.toInt pb + dg + dbDg)
+                          r = Byte.wrappingFromInt (Byte.toInt pr + dg + drDg)
+                          g = Byte.wrappingFromInt (Byte.toInt pg + dg)
+                          b = Byte.wrappingFromInt (Byte.toInt pb + dg + dbDg)
                           tbl = Array.set tbl (qoiHash r g b pa) (r, g, b, pa)
                           out = Array.push (Array.push (Array.push (Array.push out r) g) b) pa
                       in qoiDecodeLoop bs (pos + 2) dataEnd (remPixels - 1) r g b pa 0 tbl out
                 | otherwise ->
                   let runLen = (b1 % 64) + 1
+                      -- The first pixel can be a run of the initial opaque
+                      -- black, not yet in the all-transparent index.
+                      tbl = Array.set tbl (qoiHash pr pg pb pa) (pr, pg, pb, pa)
                       out = Array.push (Array.push (Array.push (Array.push out pr) pg) pb) pa
                   in qoiDecodeLoop bs (pos + 1) dataEnd (remPixels - 1) pr pg pb pa (runLen - 1) tbl out
 
@@ -390,27 +431,28 @@ decodeQoi bs =
 
 -- === BMP (Uncompressed 24/32-bit Windows DIB) Codec ===
 
-bmpEncodeRow : &Array Byte -> Int -> Int -> Int -> Int -> Array Byte -> Array Byte
-bmpEncodeRow px w y x rem out decreases rem =
+-- Move a byte cursor, not a separately multiplied (x,y) at each pixel.
+bmpEncodeRow : &Array Byte -> Int -> Int -> Array Byte -> Array Byte
+bmpEncodeRow px off rem out decreases rem =
   case
     | rem <= 0 -> out
     | otherwise ->
-      let off = (y * w + x) * 4
-          r = copy (Array.get px off)
+      let r = copy (Array.get px off)
           g = copy (Array.get px (off + 1))
           b = copy (Array.get px (off + 2))
           a = copy (Array.get px (off + 3))
           -- 32-bit BMP stores BGRA
           out = Array.push (Array.push (Array.push (Array.push out b) g) r) a
-      in bmpEncodeRow px w y (x + 1) (rem - 1) out
+      in bmpEncodeRow px (off + 4) (rem - 1) out
 
-bmpEncodeRows : &Array Byte -> Int -> Int -> Int -> Array Byte -> Array Byte
-bmpEncodeRows px w y rem out decreases rem =
+bmpEncodeRows : &Array Byte -> Int -> Int -> Array Byte -> Array Byte
+bmpEncodeRows px w remaining out decreases remaining =
   case
-    | rem <= 0 -> out
+    | remaining < w * 4 -> out
     | otherwise ->
-      let out = bmpEncodeRow px w y 0 w out
-      in bmpEncodeRows px w (y - 1) (rem - 1) out
+      let start = remaining - w * 4
+          out = bmpEncodeRow px start w out
+      in bmpEncodeRows px w start out
 
 encodeBmp : &Image -> Result ImageErr (Array Byte)
 encodeBmp img =
@@ -439,34 +481,53 @@ encodeBmp img =
               out = pushLe32 out 2835 -- y ppm
               out = pushLe32 out 0 -- colors used
               out = pushLe32 out 0 -- important colors
-          in Ok (bmpEncodeRows &img.pixels w (h - 1) h out)
+          in Ok (bmpEncodeRows &img.pixels w imgBytes out)
 
-bmpDecodeRow : &Array Byte -> Int -> Int -> Int -> Int -> Array Byte -> Array Byte
-bmpDecodeRow bs rowOff bpp x rem out decreases rem =
+bmpStride : Int -> Int -> Int
+bmpStride w bpp =
+  case
+    | bpp == 32 -> w * 4
+    | otherwise -> ((w * 3 + 3) / 4) * 4
+
+bmpDecodeRow : &Array Byte -> Int -> Int -> Int -> Array Byte -> Array Byte
+bmpDecodeRow bs off bpp rem out decreases rem =
   case
     | rem <= 0 -> out
     | otherwise ->
-      let off = rowOff + x * (bpp / 8)
-          b = copy (Array.get bs off)
+      let b = copy (Array.get bs off)
           g = copy (Array.get bs (off + 1))
           r = copy (Array.get bs (off + 2))
           a = case
             | bpp == 32 -> copy (Array.get bs (off + 3))
             | otherwise -> 255u8
+          next = case
+            | bpp == 32 -> off + 4
+            | otherwise -> off + 3
           out = Array.push (Array.push (Array.push (Array.push out r) g) b) a
-      in bmpDecodeRow bs rowOff bpp (x + 1) (rem - 1) out
+      in bmpDecodeRow bs next bpp (rem - 1) out
 
-bmpDecodeRowsExact : &Array Byte -> Int -> Int -> Int -> Int -> Int -> Bool -> Int -> Int -> Array Byte -> Array Byte
-bmpDecodeRowsExact bs dataOff rowStride w h bpp topDown y rem out decreases rem =
+-- The unconsumed byte window shrinks by exactly one padded row. Take
+-- from the front for a negative DIB height and from the back otherwise.
+bmpDecodeRowsExact : &Array Byte -> Int -> Int -> Int -> Int -> Bool -> Int -> Array Byte -> Array Byte
+bmpDecodeRowsExact bs dataOff stride w bpp topDown remaining out decreases remaining =
   case
-    | rem <= 0 -> out
+    | remaining < stride -> out
     | otherwise ->
-      let srcRow = case
-            | topDown -> y
-            | otherwise -> (h - 1) - y
-          rowOff = dataOff + srcRow * rowStride
-          out = bmpDecodeRow bs rowOff bpp 0 w out
-      in bmpDecodeRowsExact bs dataOff rowStride w h bpp topDown (y + 1) (rem - 1) out
+      let rest = remaining - stride
+          rowOff = case
+            | topDown -> dataOff
+            | otherwise -> dataOff + rest
+          next = case
+            | topDown -> dataOff + stride
+            | otherwise -> dataOff
+          out = bmpDecodeRow bs rowOff bpp w out
+      in bmpDecodeRowsExact bs next stride w bpp topDown rest out
+
+bmpHeight : Int -> Int
+bmpHeight raw =
+  case
+    | raw < 0 -> -raw
+    | otherwise -> raw
 
 decodeBmp : &Array Byte -> Result ImageErr Image
 decodeBmp bs =
@@ -484,9 +545,7 @@ decodeBmp bs =
               w = readLe32S bs 18
               rawH = readLe32S bs 22
               topDown = rawH < 0
-              h = case
-                | topDown -> -rawH
-                | otherwise -> rawH
+              h = bmpHeight rawH
               planes = readLe16U bs 26
               bpp = readLe16U bs 28
               comp = readLe32U bs 30
@@ -496,13 +555,12 @@ decodeBmp bs =
               case
                 | w <= 0 || h <= 0 || w > 8192 || h > 8192 -> Err InvalidDimensions
                 | otherwise ->
-                  let bytesPerPx = bpp / 8
-                      rawRow = w * bytesPerPx
-                      rowStride = ((rawRow + 3) / 4) * 4
+                  let rowStride = bmpStride w bpp
+                      remaining = rowStride * h
                   in case
-                    | dataOff < 54 || dataOff + rowStride * h > n -> Err TruncatedData
+                    | dataOff < 54 || dataOff + remaining > n -> Err TruncatedData
                     | otherwise ->
-                      let pixels = bmpDecodeRowsExact bs dataOff rowStride w h bpp topDown 0 h []
+                      let pixels = bmpDecodeRowsExact bs dataOff rowStride w bpp topDown remaining []
                       in Ok (Image { width = w, height = h, pixels = pixels })
 
 test_image_qoi_and_bmp_roundtrip : Unit -> Bool

@@ -1,0 +1,146 @@
+proof Std.Maybe
+
+-- Complementarity alone would also hold if the two tests were swapped.
+theorem predicates_just :
+  forall (x : a). isJust (Just x) = True /\ isNothing (Just x) = False
+  by simp [isNothing, isJust]
+
+theorem predicates_nothing :
+  isJust (Nothing : Maybe a) = False /\ isNothing (Nothing : Maybe a) = True
+  by simp [isNothing, isJust]
+
+theorem complement :
+  forall (m : Maybe a). isJust m = (~ isNothing m)
+proof
+  induction m
+    case Nothing => by grind [isNothing, isJust]
+    case Just (value : a) => by grind [isNothing, isJust]
+qed
+
+-- Mapping preserves absence, and transforms exactly the stored value.
+theorem map_just :
+  forall (x : a) (f : a -> b). map (Just x) f = Just (f x)
+  by simp [map]
+
+theorem map_nothing :
+  forall (f : a -> b). map (Nothing : Maybe a) f = (Nothing : Maybe b)
+  by simp [map]
+
+theorem map_preserves_tag :
+  forall (m : Maybe a) (f : a -> b). isNothing (map m f) = isNothing m
+proof
+  induction m
+    case Nothing => by simp [map, isNothing]
+    case Just (value : a) => by simp [map, isNothing]
+qed
+
+theorem map_id :
+  forall (m : Maybe a) (f : a -> a).
+    (forall (x : a). f x = x) -> map m f = m
+proof
+  induction m
+    case Nothing => by simp [map]
+    case Just (value : a) => by grind [map]
+qed
+
+theorem map_compose :
+  forall (m : Maybe a) (f : a -> b) (g : b -> c) (h : a -> c).
+    (forall (x : a). g (f x) = h x) -> map (map m f) g = map m h
+proof
+  induction m
+    case Nothing => by simp [map]
+    case Just (value : a) => by grind [map]
+qed
+
+-- `Just` is the left and right identity for chaining. The premise of
+-- associativity names the composed callback without assuming it succeeds.
+theorem andThen_just :
+  forall (x : a) (f : a -> Maybe b). andThen (Just x) f = f x
+  by simp [andThen]
+
+theorem andThen_nothing :
+  forall (f : a -> Maybe b). andThen (Nothing : Maybe a) f = (Nothing : Maybe b)
+  by simp [andThen]
+
+theorem andThen_right_id :
+  forall (m : Maybe a) (f : a -> Maybe a).
+    (forall (x : a). f x = Just x) -> andThen m f = m
+proof
+  induction m
+    case Nothing => by simp [andThen]
+    case Just (value : a) => by grind [andThen]
+qed
+
+theorem andThen_assoc :
+  forall (m : Maybe a) (f : a -> Maybe b) (g : b -> Maybe c) (h : a -> Maybe c).
+    (forall (x : a). andThen (f x) g = h x) ->
+      andThen (andThen m f) g = andThen m h
+proof
+  induction m
+    case Nothing => by simp [andThen]
+    case Just (value : a) => by grind [andThen]
+qed
+
+-- These are equalities of return values, not claims about callback costs.
+theorem unwrapOr_just :
+  forall (x : a) (d : a). unwrapOr (Just x) d = x
+  by simp [unwrapOr]
+
+theorem unwrapOr_fallback :
+  forall (m : Maybe a) (d : a). isNothing m -> unwrapOr m d = d
+proof
+  induction m
+    case Nothing => by simp [unwrapOr]
+    case Just (value : a) => by simp [isNothing]
+qed
+
+theorem unwrapOrElse_spec :
+  forall (m : Maybe a) (f : Unit -> a). unwrapOrElse m f = unwrapOr m (f ())
+  by simp [unwrapOrElse, unwrapOr]
+
+theorem orElse_just :
+  forall (x : a) (f : Unit -> Maybe a). orElse (Just x) f = Just x
+  by simp [orElse]
+
+theorem orElse_nothing :
+  forall (f : Unit -> Maybe a). orElse (Nothing : Maybe a) f = f ()
+  by simp [orElse]
+
+theorem okOr_just :
+  forall (x : a) (err : e). okOr (Just x) err = (Ok x : Result e a)
+  by simp [okOr]
+
+theorem okOr_nothing :
+  forall (err : e). okOr (Nothing : Maybe a) err = (Err err : Result e a)
+  by simp [okOr]
+
+theorem okOrElse_spec :
+  forall (m : Maybe a) (f : Unit -> e). okOrElse m f = okOr m (f ())
+  by simp [okOrElse, okOr]
+
+-- Filtering can only remove the original value, never replace it.
+theorem filter_just :
+  forall (x : a) (p : a -> Bool).
+    filter (Just x) p = (case | p x -> Just x | otherwise -> (Nothing : Maybe a))
+  by simp [filter]
+
+theorem filter_nothing :
+  forall (p : a -> Bool). filter (Nothing : Maybe a) p = (Nothing : Maybe a)
+  by simp [filter]
+
+theorem filter_satisfies :
+  forall (m : Maybe a) (p : a -> Bool) (x : a).
+    filter m p = Just x -> (m = Just x /\ p x)
+proof
+  induction m
+    case Nothing => by simp [filter]
+    case Just (value : a) => by grind [filter]
+qed
+
+theorem filter_idempotent :
+  forall (m : Maybe a) (p : a -> Bool). filter (filter m p) p = filter m p
+proof
+  induction m
+    case Nothing => by simp [filter]
+    case Just (value : a) => by grind [filter]
+qed

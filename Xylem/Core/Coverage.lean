@@ -16,6 +16,8 @@ structure ModuleCoverage where
   name : String
   layer : Layer
   api : List (String × ApiCoverage) := []
+  /-- Display only: optional names for projections in public preconditions. -/
+  recordFields : List (String × List String) := []
   /-- Only project core modules have a strict obligation denominator. -/
   obligations : Option Nat := none
   unresolved : List (String × TrapBlocker) := []
@@ -103,7 +105,8 @@ def verificationCoverage (sources : List (String × String))
         let total := if !library && tm.layer == .core then some rep.obligationsTotal else none
         pure ({ name := tm.name, layer := tm.layer, api := api, obligations := total : ModuleCoverage }, iface)
     let showRow := if stdlib then library && tm.layer == .core else !library
-    pure (if showRow then row :: rows else rows, ifaces ++ [iface])) ([], [])
+    let fields := tm.records.map fun r => (r.displayName, r.fields.map Prod.fst)
+    pure (if showRow then {row with recordFields := fields} :: rows else rows, ifaces ++ [iface])) ([], [])
   if stdlib && rows.isEmpty then throw "no core Std.* modules found in the standard library"
   return if stdlib then rows.mergeSort (fun a b => a.name <= b.name) else rows.reverse
 

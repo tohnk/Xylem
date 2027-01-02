@@ -433,24 +433,18 @@ theorem parseSmtModelBindings_sound (skolemVars : List (String × String)) (mode
       (∃ smtName, (smtName, p.1) ∈ skolemVars) ∧ p.2.isEmpty = false := by
   intro p hp
   unfold parseSmtModelBindings at hp
-  rcases List.mem_filterMap.mp hp with ⟨chunk, _, hChunk⟩
-  dsimp only at hChunk
-  split at hChunk
-  · rename_i smtName _ restToks _
-    cases hFind : skolemVars.find? (fun (sn, _) => sn == smtName) with
-    | none => simp [hFind] at hChunk
-    | some entry =>
-      rcases entry with ⟨sn, origName⟩
-      have hMem := List.mem_of_find?_eq_some hFind
-      simp only [hFind] at hChunk
-      split at hChunk
-      · cases hChunk
-      · rename_i hNotEmpty
-        injection hChunk with hEq; subst hEq
-        refine ⟨⟨sn, hMem⟩, ?_⟩
-        cases he : (parseSmtModelBindings.takeVal 0 (String.intercalate " " restToks).toList []).trimAscii.toString.isEmpty with
-        | false => rfl
-        | true => exact absurd he hNotEmpty
-  · cases hChunk
+  rcases List.mem_filterMap.mp hp with ⟨⟨name, value⟩, _, h⟩
+  dsimp only at h
+  cases hFind : skolemVars.find? (fun (sn, _) => sn == name) with
+  | none => simp [hFind] at h
+  | some entry =>
+    rcases entry with ⟨sn, origName⟩
+    have hMem := List.mem_of_find?_eq_some hFind
+    cases he : value.isEmpty with
+    | true => simp [hFind, he] at h
+    | false =>
+      simp [hFind, he] at h
+      subst p
+      exact ⟨⟨sn, hMem⟩, he⟩
 
 end Xylem.Pure

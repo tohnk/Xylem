@@ -106,6 +106,8 @@ decodeLoop : StrSlice -> Int -> Int -> Int -> Bool -> Array Byte -> Result Base6
 decodeLoop sv i totalLen rem urlSafe acc decreases rem =
   case
     | rem <= 0 -> Ok acc
+    -- Keep this helper total even on an incomplete final pair.
+    | rem == 1 -> Err InvalidLength
     | otherwise ->
       let v0 = decChar (Byte.toInt (StrSlice.byteAt sv i)) urlSafe
           v1 = decChar (Byte.toInt (StrSlice.byteAt sv (i + 1))) urlSafe

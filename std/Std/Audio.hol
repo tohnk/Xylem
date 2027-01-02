@@ -1,0 +1,356 @@
+proof Std.Audio
+
+traps_unless byteAt (bs : Array Byte) (i : Int) : 0 <= i /\ i < Array.length bs
+traps_unless readLe32U (bs : Array Byte) (off : Int) : 0 <= off /\ off + 4 <= Array.length bs
+traps_unless readLe16U (bs : Array Byte) (off : Int) : 0 <= off /\ off + 2 <= Array.length bs
+traps_unless readLe16S (bs : Array Byte) (off : Int) : 0 <= off /\ off + 2 <= Array.length bs
+traps_unless fourccEq (bs : Array Byte) (off : Int) (c0 : Int) (c1 : Int) (c2 : Int) (c3 : Int) : 0 <= off /\ off + 4 <= Array.length bs
+traps_unless decodePcm16Loop (bs : Array Byte) (off : Int) (rem : Int) (acc : Array Float32) : 0 <= off /\ off + rem * 2 <= Array.length bs
+traps_unless finishWav (bs : Array Byte) (gotFmt : Bool) (audioFmt : Int) (ch : Int) (sr : Int) (bits : Int) (dataOff : Int) (dataSize : Int) :
+  0 <= dataSize /\ dataOff + dataSize <= Array.length bs
+traps_unless nextChunk (payloadOff : Int) (size : Int) (n : Int) : 0 <= payloadOff /\ 0 <= size /\ payloadOff + size <= n
+traps_unless scanWavChunks (bs : Array Byte) (pos : Int) (rem : Int) (gotFmt : Bool) (audioFmt : Int) (ch : Int) (sr : Int) (bits : Int) (dataOff : Int) (dataSize : Int) :
+  0 <= pos /\ 0 <= dataSize /\ dataOff + dataSize <= Array.length bs
+traps_unless encodePcm16Loop (samples : Array Float32) (i : Int) (rem : Int) (out : Array Byte) : 0 <= i /\ i + rem <= Array.length samples
+traps_unless wavHeader (sr : Int) (ch : Int) (nSamples : Int) : 1 <= sr /\ sr <= 384000 /\ (ch = 1 \/ ch = 2) /\ 0 <= nSamples /\ nSamples <= 1073741800
+traps_unless mixLoop (dst : Array Float32) (voice : Array Float32) (gain : Float32) (i : Int) (j : Int) (rem : Int) :
+  0 <= i /\ 0 <= j /\ i + rem <= Array.length voice
+
+theorem byteAt_range :
+  forall (xs : Array Byte) (i : Int). 0 <= i /\ i < Array.length xs -> 0 <= byteAt xs i /\ byteAt xs i <= 255
+  by grind [byteAt]
+
+theorem byteAt_exact :
+  forall (xs : Array Byte) (i : Int). 0 <= i /\ i < Array.length xs ->
+    byteAt xs i = Byte.toInt (Array.get xs i)
+  by grind [byteAt]
+
+theorem readLe32U_range :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 4 <= Array.length bs ->
+    0 <= readLe32U bs i /\ readLe32U bs i <= 4294967295
+  by grind [readLe32U, byteAt_range]
+
+theorem readLe32U_exact :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 4 <= Array.length bs ->
+    readLe32U bs i = byteAt bs i + byteAt bs (i+1) * 256 + byteAt bs (i+2) * 65536 + byteAt bs (i+3) * 16777216
+  by grind [readLe32U]
+
+theorem readLe16U_exact :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 2 <= Array.length bs ->
+    readLe16U bs i = byteAt bs i + byteAt bs (i+1) * 256
+  by grind [readLe16U]
+
+theorem readLe16U_range :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 2 <= Array.length bs ->
+    0 <= readLe16U bs i /\ readLe16U bs i <= 65535
+  by grind [readLe16U, byteAt_range]
+
+theorem readLe16S_range :
+  forall (bs : Array Byte) (i : Int). 0 <= i /\ i + 2 <= Array.length bs ->
+    -32768 <= readLe16S bs i /\ readLe16S bs i <= 32767
+  by grind [readLe16S, readLe16U_range]
+
+theorem readLe16S_exact :
+  forall (bs : Array Byte) (i : Int) (u : Int). 0 <= i /\ i + 2 <= Array.length bs -> readLe16U bs i = u ->
+    readLe16S bs i = (case | 32768 <= u -> u - 65536 | otherwise -> u)
+  by grind [readLe16S]
+
+theorem nextChunk_range :
+  forall (p : Int) (s : Int) (n : Int). 0 <= p /\ 0 <= s /\ p + s <= n ->
+    0 <= nextChunk p s n /\ nextChunk p s n <= n
+  by grind [nextChunk]
+
+theorem fourccEq_exact :
+  forall (bs : Array Byte) (i : Int) (a : Int) (b : Int) (c : Int) (d : Int).
+    0 <= i /\ i + 4 <= Array.length bs ->
+    fourccEq bs i a b c d = (byteAt bs i = a /\ byteAt bs (i+1) = b /\ byteAt bs (i+2) = c /\ byteAt bs (i+3) = d)
+  by grind [fourccEq]
+
+theorem nextChunk_padding :
+  forall (p : Int) (s : Int) (n : Int). 0 <= s /\ p + s <= n ->
+    nextChunk p s n = (case | p + s = n -> n | otherwise -> p + s + s % 2)
+  by grind [nextChunk]
+
+theorem decodePcm16Loop_length :
+  forall (n : Int). 0 <= n ->
+  forall (bs : Array Byte) (p : Int) (acc : Array Float32). 0 <= p /\ p + n * 2 <= Array.length bs ->
+    Array.length (decodePcm16Loop bs p n acc) = Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [decodePcm16Loop]
+qed
+
+theorem decodePcm16Loop_get :
+  forall (n : Int). 0 <= n ->
+  forall (bs : Array Byte) (p : Int) (acc : Array Float32) (j : Int).
+    0 <= p /\ p + n * 2 <= Array.length bs /\ 0 <= j /\ j < Array.length acc + n ->
+    Array.get (decodePcm16Loop bs p n acc) j =
+      (case | j < Array.length acc -> Array.get acc j
+            | otherwise -> Std.Math.clampF32 (Float32.fromInt (readLe16S bs (p + 2 * (j - Array.length acc))) / 32767.0f32) (-1.0f32) 1.0f32)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [decodePcm16Loop]
+qed
+
+theorem finishWav_missing :
+  forall (bs : Array Byte) (fmt : Bool) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int).
+    ~ fmt \/ p < 0 -> finishWav bs fmt f c r b p s = (Err TruncatedWav : Result AudioErr Wave)
+  by grind [finishWav]
+
+theorem finishWav_unsupported :
+  forall (bs : Array Byte) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int).
+    0 <= p -> ~ (f = 1 /\ (c = 1 \/ c = 2) /\ 1 <= r /\ r <= 384000 /\ b = 16) ->
+    finishWav bs True f c r b p s = (Err UnsupportedWavFormat : Result AudioErr Wave)
+  by grind [finishWav]
+
+theorem finishWav_partial_frame :
+  forall (bs : Array Byte) (c : Int) (r : Int) (p : Int) (s : Int).
+    0 <= p /\ (c = 1 \/ c = 2) /\ 1 <= r /\ r <= 384000 -> ~ (s % (c * 2) = 0) ->
+    finishWav bs True 1 c r 16 p s = (Err TruncatedWav : Result AudioErr Wave)
+  by grind [finishWav]
+
+theorem finishWav_pcm :
+  forall (bs : Array Byte) (c : Int) (r : Int) (p : Int) (s : Int).
+    0 <= p /\ 0 <= s /\ p + s <= Array.length bs /\ (c = 1 \/ c = 2) /\ 1 <= r /\ r <= 384000 -> s % (c * 2) = 0 ->
+    finishWav bs True 1 c r 16 p s = (Ok (Wave r c (decodePcm16Loop bs p (s / 2) ([] : Array Float32))) : Result AudioErr Wave)
+  by grind [finishWav]
+
+theorem scanWav_stop :
+  forall (bs : Array Byte) (i : Int) (n : Int) (fmt : Bool) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int).
+    0 <= i /\ 0 <= s /\ p + s <= Array.length bs -> n <= 0 \/ Array.length bs < i + 8 ->
+    scanWavChunks bs i n fmt f c r b p s = finishWav bs fmt f c r b p s
+  by grind [scanWavChunks]
+
+theorem scanWav_past_end :
+  forall (bs : Array Byte) (i : Int) (n : Int) (fmt : Bool) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int).
+    0 <= i /\ 0 <= s /\ p + s <= Array.length bs /\ 0 < n /\ i + 8 <= Array.length bs -> Array.length bs < i + 8 + readLe32U bs (i+4) ->
+    scanWavChunks bs i n fmt f c r b p s = (Err TruncatedWav : Result AudioErr Wave)
+  by grind [scanWavChunks]
+
+theorem scanWav_short_fmt :
+  forall (bs : Array Byte) (i : Int) (n : Int) (fmt : Bool) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int) (k : Int).
+    0 <= i /\ 0 <= s /\ p + s <= Array.length bs /\ 0 < n /\ i + 8 <= Array.length bs -> readLe32U bs (i+4) = k -> i + 8 + k <= Array.length bs /\ k < 16 ->
+    fourccEq bs i 102 109 116 32 ->
+    scanWavChunks bs i n fmt f c r b p s = (Err InvalidWavHeader : Result AudioErr Wave)
+  by grind [scanWavChunks]
+
+theorem scanWav_fmt :
+  forall (bs : Array Byte) (i : Int) (n : Int) (fmt : Bool) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int) (k : Int).
+    0 <= i /\ 0 <= s /\ p + s <= Array.length bs /\ 0 < n /\ i + 8 <= Array.length bs -> readLe32U bs (i+4) = k -> i + 8 + k <= Array.length bs /\ 16 <= k ->
+    fourccEq bs i 102 109 116 32 ->
+    scanWavChunks bs i n fmt f c r b p s = scanWavChunks bs (nextChunk (i+8) k (Array.length bs)) (n-1)
+      True (readLe16U bs (i+8)) (readLe16U bs (i+10)) (readLe32U bs (i+12)) (readLe16U bs (i+22)) p s
+  by grind [scanWavChunks]
+
+theorem scanWav_data :
+  forall (bs : Array Byte) (i : Int) (n : Int) (fmt : Bool) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int) (k : Int).
+    0 <= i /\ 0 <= s /\ p + s <= Array.length bs /\ 0 < n /\ i + 8 <= Array.length bs -> readLe32U bs (i+4) = k -> i + 8 + k <= Array.length bs ->
+    ~ fourccEq bs i 102 109 116 32 /\ fourccEq bs i 100 97 116 97 ->
+    scanWavChunks bs i n fmt f c r b p s = scanWavChunks bs (nextChunk (i+8) k (Array.length bs)) (n-1) fmt f c r b (i+8) k
+  by grind [scanWavChunks]
+
+theorem scanWav_skip :
+  forall (bs : Array Byte) (i : Int) (n : Int) (fmt : Bool) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int) (k : Int).
+    0 <= i /\ 0 <= s /\ p + s <= Array.length bs /\ 0 < n /\ i + 8 <= Array.length bs -> readLe32U bs (i+4) = k -> i + 8 + k <= Array.length bs ->
+    ~ fourccEq bs i 102 109 116 32 /\ ~ fourccEq bs i 100 97 116 97 ->
+    scanWavChunks bs i n fmt f c r b p s = scanWavChunks bs (nextChunk (i+8) k (Array.length bs)) (n-1) fmt f c r b p s
+  by grind [scanWavChunks]
+
+theorem decodeWav_short :
+  forall (bs : Array Byte). Array.length bs < 44 -> decodeWav bs = (Err TruncatedWav : Result AudioErr Wave)
+  by grind [decodeWav]
+
+theorem decodeWav_bad_header :
+  forall (bs : Array Byte). 44 <= Array.length bs -> ~ (fourccEq bs 0 82 73 70 70 /\ fourccEq bs 8 87 65 86 69) ->
+    decodeWav bs = (Err InvalidWavHeader : Result AudioErr Wave)
+  by grind [decodeWav]
+
+theorem decodeWav_riff :
+  forall (bs : Array Byte). 44 <= Array.length bs -> fourccEq bs 0 82 73 70 70 /\ fourccEq bs 8 87 65 86 69 ->
+    decodeWav bs = scanWavChunks bs 12 64 False 0 0 0 0 (-1) 0
+  by grind [decodeWav]
+
+theorem finishWav_format :
+  forall (bs : Array Byte) (fmt : Bool) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int) (w : Wave).
+    finishWav bs fmt f c r b p s = (Ok w : Result AudioErr Wave) ->
+    1 <= w.sampleRate /\ w.sampleRate <= 384000 /\ (w.channels = 1 \/ w.channels = 2)
+  by grind [finishWav]
+
+theorem scanWav_format :
+  forall (n : Int). 0 <= n ->
+  forall (bs : Array Byte) (i : Int) (fmt : Bool) (f : Int) (c : Int) (r : Int) (b : Int) (p : Int) (s : Int) (w : Wave).
+    0 <= i /\ 0 <= s /\ p + s <= Array.length bs ->
+    scanWavChunks bs i n fmt f c r b p s = (Ok w : Result AudioErr Wave) ->
+    1 <= w.sampleRate /\ w.sampleRate <= 384000 /\ (w.channels = 1 \/ w.channels = 2)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [scanWavChunks, finishWav_format, readLe32U_range, nextChunk_range]
+qed
+
+theorem decodeWav_format :
+  forall (bs : Array Byte) (w : Wave). decodeWav bs = (Ok w : Result AudioErr Wave) ->
+    1 <= w.sampleRate /\ w.sampleRate <= 384000 /\ (w.channels = 1 \/ w.channels = 2)
+  by grind [decodeWav, scanWav_format]
+
+theorem pushLe16_exact :
+  forall (bs : Array Byte) (x : Int).
+    pushLe16 bs x = Array.push (Array.push bs (Byte.wrappingFromInt (x % 256))) (Byte.wrappingFromInt (x / 256 % 256))
+  by grind [pushLe16]
+
+theorem pushLe32_exact :
+  forall (bs : Array Byte) (x : Int).
+    pushLe32 bs x = Array.push (Array.push (Array.push (Array.push bs (Byte.wrappingFromInt (x % 256)))
+      (Byte.wrappingFromInt (x / 256 % 256))) (Byte.wrappingFromInt (x / 65536 % 256))) (Byte.wrappingFromInt (x / 16777216 % 256))
+  by grind [pushLe32]
+
+theorem pcm16_range :
+  forall (x : Float32). -32768 <= pcm16 x /\ pcm16 x <= 32767
+  by grind [pcm16]
+
+theorem pcm16_exact :
+  forall (x : Float32) (n : Int).
+    Float32.toInt (Float32.round (Std.Math.clampF32 x (-1.0f32) 1.0f32 * 32767.0f32)) = Just n ->
+    pcm16 x = (case | n < -32768 -> -32768 | 32767 < n -> 32767 | otherwise -> n)
+  by grind [pcm16]
+
+theorem pcm16_fallback :
+  forall (x : Float32).
+    Float32.toInt (Float32.round (Std.Math.clampF32 x (-1.0f32) 1.0f32 * 32767.0f32)) = (Nothing : Maybe Int) ->
+    pcm16 x = 0
+  by grind [pcm16]
+
+theorem encodePcm16Loop_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Float32) (i : Int) (out : Array Byte). 0 <= i /\ i + n <= Array.length xs ->
+    Array.length (encodePcm16Loop xs i n out) = Array.length out + n * 2
+proof
+  induct_int n >= 0 with ih =>
+    by grind [encodePcm16Loop, pushLe16_exact]
+qed
+
+theorem encodePcm16Loop_low :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Float32) (i : Int) (out : Array Byte) (j : Int).
+    0 <= i /\ i + n <= Array.length xs /\ Array.length out = 44 + i * 2 /\ 0 <= j /\ j < i + n ->
+    Array.get (encodePcm16Loop xs i n out) (44 + j * 2) =
+      (case | j < i -> Array.get out (44 + j * 2)
+            | otherwise -> Byte.wrappingFromInt (pcm16 (Array.get xs j) % 256))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [encodePcm16Loop, pushLe16_exact]
+qed
+
+theorem encodePcm16Loop_high :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Float32) (i : Int) (out : Array Byte) (j : Int).
+    0 <= i /\ i + n <= Array.length xs /\ Array.length out = 44 + i * 2 /\ 0 <= j /\ j < i + n ->
+    Array.get (encodePcm16Loop xs i n out) (45 + j * 2) =
+      (case | j < i -> Array.get out (45 + j * 2)
+            | otherwise -> Byte.wrappingFromInt (pcm16 (Array.get xs j) / 256 % 256))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [encodePcm16Loop, pushLe16_exact]
+qed
+
+theorem encodePcm16Loop_prefix :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Float32) (i : Int) (out : Array Byte) (j : Int).
+    0 <= i /\ i + n <= Array.length xs /\ 0 <= j /\ j < Array.length out ->
+    Array.get (encodePcm16Loop xs i n out) j = Array.get out j
+proof
+  induct_int n >= 0 with ih =>
+    by grind [encodePcm16Loop, pushLe16_exact]
+qed
+
+theorem pushLe16_length :
+  forall (bs : Array Byte) (v : Int). Array.length (pushLe16 bs v) = Array.length bs + 2
+  by grind [pushLe16]
+
+theorem pushLe32_length :
+  forall (bs : Array Byte) (v : Int). Array.length (pushLe32 bs v) = Array.length bs + 4
+  by grind [pushLe32]
+
+theorem pushFourCC_length :
+  forall (bs : Array Byte) (a : Byte) (b : Byte) (c : Byte) (d : Byte).
+    Array.length (pushFourCC bs a b c d) = Array.length bs + 4
+  by grind [pushFourCC]
+
+theorem wavHeader_length :
+  forall (sr : Int) (ch : Int) (n : Int).
+    1 <= sr /\ sr <= 384000 /\ (ch = 1 \/ ch = 2) /\ 0 <= n /\ n <= 1073741800 ->
+    Array.length (wavHeader sr ch n) = 44
+  by grind [wavHeader, pushLe16_length, pushLe32_length, pushFourCC_length]
+
+theorem encodeWav_reject :
+  forall (w : Wave).
+    ~ (1 <= w.sampleRate /\ w.sampleRate <= 384000 /\ (w.channels = 1 \/ w.channels = 2) /\ Array.length w.samples % w.channels = 0 /\ Array.length w.samples <= 1073741800) ->
+    encodeWav w = (Err InvalidWaveParams : Result AudioErr (Array Byte))
+  by grind [encodeWav]
+
+theorem encodeWav_pcm :
+  forall (w : Wave).
+    1 <= w.sampleRate /\ w.sampleRate <= 384000 /\ (w.channels = 1 \/ w.channels = 2) /\ Array.length w.samples % w.channels = 0 /\ Array.length w.samples <= 1073741800 ->
+    encodeWav w = (Ok (encodePcm16Loop w.samples 0 (Array.length w.samples) (wavHeader w.sampleRate w.channels (Array.length w.samples))) : Result AudioErr (Array Byte))
+  by grind [encodeWav]
+
+theorem encodeWav_length :
+  forall (w : Wave) (bs : Array Byte). encodeWav w = (Ok bs : Result AudioErr (Array Byte)) ->
+    Array.length bs = 44 + Array.length w.samples * 2
+  by grind [encodeWav, wavHeader_length, encodePcm16Loop_length]
+
+theorem pushFourCC_order :
+  forall (xs : Array Byte) (a : Byte) (b : Byte) (c : Byte) (d : Byte).
+    pushFourCC xs a b c d = Array.push (Array.push (Array.push (Array.push xs a) b) c) d
+  by grind [pushFourCC]
+
+theorem wavHeader_layout :
+  forall (sr : Int) (ch : Int) (n : Int).
+    1 <= sr /\ sr <= 384000 /\ (ch = 1 \/ ch = 2) /\ 0 <= n /\ n <= 1073741800 ->
+    wavHeader sr ch n =
+      pushLe32 (pushFourCC (pushLe16 (pushLe16 (pushLe32 (pushLe32 (pushLe16 (pushLe16 (pushLe32
+        (pushFourCC (pushFourCC (pushLe32 (pushFourCC ([] : Array Byte) 82u8 73u8 70u8 70u8)
+          (36 + n * 2)) 87u8 65u8 86u8 69u8) 102u8 109u8 116u8 32u8)
+        16) 1) ch) sr) (sr * ch * 2)) (ch * 2)) 16) 100u8 97u8 116u8 97u8) (n * 2)
+  by grind [wavHeader]
+
+-- Equations for returning calls. The arithmetic on overlapping samples can
+-- still trap; these are NOT unconditional safety contracts.
+theorem mixInto_disjoint :
+  forall (dst : Array Float32) (xs : Array Float32) (p : Int) (g : Float32).
+    Array.length dst <= p \/ p + Array.length xs <= 0 -> mixInto dst xs p g = dst
+  by grind [mixInto]
+
+theorem mixLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (dst : Array Float32) (xs : Array Float32) (g : Float32) (i : Int) (j : Int).
+    0 <= i /\ i + n <= Array.length xs /\ 0 <= j ->
+    Array.length (mixLoop dst xs g i j n) = Array.length dst
+proof
+  induct_int n >= 0 with ih =>
+    by grind [mixLoop]
+qed
+
+theorem mixInto_length :
+  forall (dst : Array Float32) (xs : Array Float32) (p : Int) (g : Float32).
+    Array.length (mixInto dst xs p g) = Array.length dst
+  by grind [mixInto, mixLoop_length]
+
+theorem mixLoop_get :
+  forall (n : Int). 0 <= n ->
+  forall (dst : Array Float32) (xs : Array Float32) (g : Float32) (i : Int) (j : Int) (k : Int).
+    0 <= i /\ i + n <= Array.length xs /\ 0 <= j /\ 0 <= k /\ k < Array.length dst ->
+    Array.get (mixLoop dst xs g i j n) k =
+      (case | k < j \/ j + n <= k -> Array.get dst k
+            | otherwise -> Std.Math.clampF32 (Array.get dst k + Array.get xs (i + k - j) * g) (-1.0f32) 1.0f32)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [mixLoop]
+qed
+
+theorem mixInto_get :
+  forall (dst : Array Float32) (xs : Array Float32) (p : Int) (g : Float32) (k : Int).
+    0 <= k /\ k < Array.length dst ->
+    Array.get (mixInto dst xs p g) k =
+      (case | k < p \/ p + Array.length xs <= k -> Array.get dst k
+            | otherwise -> Std.Math.clampF32 (Array.get dst k + Array.get xs (k - p) * g) (-1.0f32) 1.0f32)
+  by grind [mixInto, mixLoop_get]

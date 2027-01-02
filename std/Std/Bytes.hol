@@ -1,0 +1,459 @@
+proof Std.Bytes
+
+-- All callers supply constant shifts. No preconditions on the public writers.
+traps_unless byteAtU32 (v : UInt32) (shift : Int) : 0 <= shift /\ shift < 32
+traps_unless byteAtU64 (v : UInt64) (shift : Int) : 0 <= shift /\ shift < 64
+
+traps_unless toHexLoop (sl : Array Byte) (i : Int) (rem : Int) (acc : Array Byte) : 0 <= i /\ i + rem <= Array.length sl
+traps_unless fromHexLoop (s : String) (i : Int) (rem : Int) (acc : Array Byte) : 0 <= i /\ i + rem <= String.length s
+
+-- Slices denote just the visible sequence. No encoding or alignment assumptions.
+traps_unless matchesAtLoop (hay : Array Byte) (needle : Array Byte) (pos : Int) (j : Int) (rem : Int) : 0 <= pos /\ 0 <= j /\ j + rem <= Array.length needle /\ pos + j + rem <= Array.length hay
+traps_unless indexOfLoop (hay : Array Byte) (needle : Array Byte) (pos : Int) (rem : Int) (nLen : Int) : 0 <= pos /\ 0 < nLen /\ nLen = Array.length needle /\ pos + rem + nLen <= Array.length hay + 1
+
+theorem matchesAtLoop_exact :
+  forall (n : Int). 0 <= n ->
+  forall (h : Array Byte) (s : Array Byte) (off : Int) (i : Int).
+    0 <= off /\ 0 <= i /\ i + n <= Array.length s /\ off + i + n <= Array.length h ->
+    matchesAtLoop h s off i n =
+      (forall (j : Int). i <= j /\ j < i + n -> Array.get h (off + j) = Array.get s j)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [matchesAtLoop]
+qed
+
+-- Specialize to the whole needle. Offsets and lengths count bytes, not characters.
+theorem matchAt :
+  forall (h : Array Byte) (s : Array Byte) (off : Int).
+    0 <= off /\ off + Array.length s <= Array.length h ->
+    matchesAtLoop h s off 0 (Array.length s) =
+      (forall (j : Int). 0 <= j /\ j < Array.length s -> Array.get h (off + j) = Array.get s j)
+  by grind [matchesAtLoop_exact]
+
+theorem sliceEq_exact :
+  forall (h : Array Byte) (s : Array Byte).
+    sliceEq h s =
+      (Array.length h = Array.length s /\
+        (forall (j : Int). 0 <= j /\ j < Array.length s -> Array.get h j = Array.get s j))
+  by grind [sliceEq, matchAt]
+
+theorem startsWith_exact :
+  forall (h : Array Byte) (s : Array Byte).
+    startsWith h s =
+      (Array.length s <= Array.length h /\
+        (forall (j : Int). 0 <= j /\ j < Array.length s -> Array.get h j = Array.get s j))
+  by grind [startsWith, matchAt]
+
+-- Nothing excludes every possible match in the remaining window.
+theorem indexOfLoop_none :
+  forall (n : Int). 0 <= n ->
+  forall (h : Array Byte) (s : Array Byte) (pos : Int).
+    0 <= pos /\ 0 < Array.length s /\ pos + n + Array.length s <= Array.length h + 1 ->
+    (indexOfLoop h s pos n (Array.length s) = (Nothing : Maybe Int)) =
+      (forall (k : Int). pos <= k /\ k < pos + n ->
+        ~(forall (j : Int). 0 <= j /\ j < Array.length s -> Array.get h (k + j) = Array.get s j))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [indexOfLoop, matchAt]
+qed
+
+-- Just k means a genuine match with no match at any earlier candidate.
+theorem indexOfLoop_first :
+  forall (n : Int). 0 <= n ->
+  forall (h : Array Byte) (s : Array Byte) (pos : Int) (k : Int).
+    0 <= pos /\ 0 < Array.length s /\ pos + n + Array.length s <= Array.length h + 1 ->
+    (indexOfLoop h s pos n (Array.length s) = Just k) =
+      (pos <= k /\ k < pos + n /\
+       (forall (j : Int). 0 <= j /\ j < Array.length s -> Array.get h (k + j) = Array.get s j) /\
+       (forall (i : Int). pos <= i /\ i < k ->
+         ~(forall (j : Int). 0 <= j /\ j < Array.length s -> Array.get h (i + j) = Array.get s j)))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [indexOfLoop, matchAt]
+qed
+
+-- Public statements quantify over all fitting byte offsets. This includes the
+-- endpoint for an empty needle, and excludes all offsets for an oversized one.
+theorem indexOf_none :
+  forall (h : Array Byte) (s : Array Byte).
+    (indexOf h s = (Nothing : Maybe Int)) =
+      (forall (k : Int). 0 <= k /\ k + Array.length s <= Array.length h ->
+        ~(forall (j : Int). 0 <= j /\ j < Array.length s -> Array.get h (k + j) = Array.get s j))
+  by grind [indexOf, indexOfLoop_none]
+
+theorem indexOf_first :
+  forall (h : Array Byte) (s : Array Byte) (k : Int).
+    (indexOf h s = Just k) =
+      (0 <= k /\ k + Array.length s <= Array.length h /\
+       (forall (j : Int). 0 <= j /\ j < Array.length s -> Array.get h (k + j) = Array.get s j) /\
+       (forall (i : Int). 0 <= i /\ i < k ->
+         ~(forall (j : Int). 0 <= j /\ j < Array.length s -> Array.get h (i + j) = Array.get s j)))
+  by grind [indexOf, indexOfLoop_first]
+
+-- Raw representation, independent of the reader. Widening the selected
+-- byte before comparison is unnecessary: the wrapping cast keeps eight bits.
+theorem byteAtU32_exact :
+  forall (v : UInt32) (n : Int). 0 <= n /\ n < 32 ->
+    byteAtU32 v n = Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v n))
+  by grind [byteAtU32]
+
+theorem byteAtU64_exact :
+  forall (v : UInt64) (n : Int). 0 <= n /\ n < 64 ->
+    byteAtU64 v n = Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v n))
+  by grind [byteAtU64]
+
+theorem pushU16LE_layout :
+  forall (xs : Array Byte) (v : Int).
+    pushU16LE xs v =
+      Array.push (Array.push xs (Byte.wrappingFromInt v))
+        (Byte.wrappingFromInt (Int.lshr v 8))
+  by grind [pushU16LE]
+
+theorem readU16LE_push :
+  forall (xs : Array Byte) (v : Int). inI64 v ->
+    readU16LE (pushU16LE xs v) (Array.length xs) = Just (Int.bitAnd v 65535)
+  by grind [readU16LE, pushU16LE_layout]
+
+theorem readU16LE_bounds :
+  forall (xs : Array Byte) (i : Int).
+    (readU16LE xs i = (Nothing : Maybe Int)) = (i < 0 \/ Array.length xs < i + 2)
+  by grind [readU16LE]
+
+theorem pushU16BE_layout :
+  forall (xs : Array Byte) (v : Int).
+    pushU16BE xs v =
+      Array.push (Array.push xs (Byte.wrappingFromInt (Int.lshr v 8)))
+        (Byte.wrappingFromInt v)
+  by grind [pushU16BE]
+
+theorem readU16BE_push :
+  forall (xs : Array Byte) (v : Int). inI64 v ->
+    readU16BE (pushU16BE xs v) (Array.length xs) = Just (Int.bitAnd v 65535)
+  by grind [readU16BE, pushU16BE_layout]
+
+theorem readU16BE_bounds :
+  forall (xs : Array Byte) (i : Int).
+    (readU16BE xs i = (Nothing : Maybe Int)) = (i < 0 \/ Array.length xs < i + 2)
+  by grind [readU16BE]
+
+theorem pushU32LE_layout :
+  forall (xs : Array Byte) (v : UInt32).
+    pushU32LE xs v =
+      Array.push (Array.push (Array.push (Array.push xs (Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v 0))))
+        (Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v 8))))
+        (Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v 16))))
+        (Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v 24)))
+  by grind [pushU32LE, byteAtU32_exact]
+
+theorem readU32LE_push :
+  forall (xs : Array Byte) (v : UInt32).
+    readU32LE (pushU32LE xs v) (Array.length xs) = Just v
+  by grind [readU32LE, pushU32LE_layout]
+
+theorem readU32LE_bounds :
+  forall (xs : Array Byte) (i : Int).
+    (readU32LE xs i = (Nothing : Maybe UInt32)) = (i < 0 \/ Array.length xs < i + 4)
+  by grind [readU32LE]
+
+theorem pushU32BE_layout :
+  forall (xs : Array Byte) (v : UInt32).
+    pushU32BE xs v =
+      Array.push (Array.push (Array.push (Array.push xs (Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v 24))))
+        (Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v 16))))
+        (Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v 8))))
+        (Byte.wrappingFromInt (UInt32.toInt (UInt32.lshr v 0)))
+  by grind [pushU32BE, byteAtU32_exact]
+
+theorem readU32BE_push :
+  forall (xs : Array Byte) (v : UInt32).
+    readU32BE (pushU32BE xs v) (Array.length xs) = Just v
+  by grind [readU32BE, pushU32BE_layout]
+
+theorem readU32BE_bounds :
+  forall (xs : Array Byte) (i : Int).
+    (readU32BE xs i = (Nothing : Maybe UInt32)) = (i < 0 \/ Array.length xs < i + 4)
+  by grind [readU32BE]
+
+theorem pushU64LE_layout :
+  forall (xs : Array Byte) (v : UInt64).
+    pushU64LE xs v =
+      Array.push (Array.push (Array.push (Array.push (Array.push (Array.push (Array.push (Array.push xs (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 0))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 8))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 16))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 24))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 32))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 40))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 48))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 56)))
+  by grind [pushU64LE, byteAtU64_exact]
+
+theorem readU64LE_push :
+  forall (xs : Array Byte) (v : UInt64).
+    readU64LE (pushU64LE xs v) (Array.length xs) = Just v
+  by grind [readU64LE, pushU64LE_layout]
+
+theorem readU64LE_bounds :
+  forall (xs : Array Byte) (i : Int).
+    (readU64LE xs i = (Nothing : Maybe UInt64)) = (i < 0 \/ Array.length xs < i + 8)
+  by grind [readU64LE]
+
+theorem pushU64BE_layout :
+  forall (xs : Array Byte) (v : UInt64).
+    pushU64BE xs v =
+      Array.push (Array.push (Array.push (Array.push (Array.push (Array.push (Array.push (Array.push xs (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 56))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 48))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 40))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 32))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 24))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 16))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 8))))
+        (Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr v 0)))
+  by grind [pushU64BE, byteAtU64_exact]
+
+theorem readU64BE_push :
+  forall (xs : Array Byte) (v : UInt64).
+    readU64BE (pushU64BE xs v) (Array.length xs) = Just v
+  by grind [readU64BE, pushU64BE_layout]
+
+theorem readU64BE_bounds :
+  forall (xs : Array Byte) (i : Int).
+    (readU64BE xs i = (Nothing : Maybe UInt64)) = (i < 0 \/ Array.length xs < i + 8)
+  by grind [readU64BE]
+
+-- Signed integers reinterpret the complete stored word. Floating-point
+-- readers run the finite-only decoder on precisely the original toBits.
+theorem pushI32LE_layout :
+  forall (xs : Array Byte) (v : Int32).
+    pushI32LE xs v = pushU32LE xs (UInt32.fromInt32 v)
+  by grind [pushI32LE]
+
+theorem readI32LE_word :
+  forall (xs : Array Byte) (i : Int) (word : UInt32).
+    readU32LE xs i = Just word -> readI32LE xs i = Just (Int32.fromUInt32 word)
+  by grind [readI32LE]
+
+theorem readI32LE_short :
+  forall (xs : Array Byte) (i : Int). i < 0 \/ Array.length xs < i + 4 ->
+    readI32LE xs i = (Nothing : Maybe Int32)
+  by grind [readI32LE, readU32LE]
+
+theorem readI32LE_push :
+  forall (xs : Array Byte) (v : Int32).
+    readI32LE (pushI32LE xs v) (Array.length xs) = Just v
+  by grind [readI32LE, pushI32LE, readU32LE_push]
+
+theorem pushI32BE_layout :
+  forall (xs : Array Byte) (v : Int32).
+    pushI32BE xs v = pushU32BE xs (UInt32.fromInt32 v)
+  by grind [pushI32BE]
+
+theorem readI32BE_word :
+  forall (xs : Array Byte) (i : Int) (word : UInt32).
+    readU32BE xs i = Just word -> readI32BE xs i = Just (Int32.fromUInt32 word)
+  by grind [readI32BE]
+
+theorem readI32BE_short :
+  forall (xs : Array Byte) (i : Int). i < 0 \/ Array.length xs < i + 4 ->
+    readI32BE xs i = (Nothing : Maybe Int32)
+  by grind [readI32BE, readU32BE]
+
+theorem readI32BE_push :
+  forall (xs : Array Byte) (v : Int32).
+    readI32BE (pushI32BE xs v) (Array.length xs) = Just v
+  by grind [readI32BE, pushI32BE, readU32BE_push]
+
+theorem pushI64LE_layout :
+  forall (xs : Array Byte) (v : Int).
+    pushI64LE xs v = pushU64LE xs (UInt64.wrappingFromInt v)
+  by grind [pushI64LE]
+
+theorem readI64LE_word :
+  forall (xs : Array Byte) (i : Int) (word : UInt64).
+    readU64LE xs i = Just word -> readI64LE xs i = Just (UInt64.wrappingToInt word)
+  by grind [readI64LE]
+
+theorem readI64LE_short :
+  forall (xs : Array Byte) (i : Int). i < 0 \/ Array.length xs < i + 8 ->
+    readI64LE xs i = (Nothing : Maybe Int)
+  by grind [readI64LE, readU64LE]
+
+theorem readI64LE_push :
+  forall (xs : Array Byte) (v : Int). inI64 v ->
+    readI64LE (pushI64LE xs v) (Array.length xs) = Just v
+  by grind [readI64LE, pushI64LE, readU64LE_push]
+
+theorem pushI64BE_layout :
+  forall (xs : Array Byte) (v : Int).
+    pushI64BE xs v = pushU64BE xs (UInt64.wrappingFromInt v)
+  by grind [pushI64BE]
+
+theorem readI64BE_word :
+  forall (xs : Array Byte) (i : Int) (word : UInt64).
+    readU64BE xs i = Just word -> readI64BE xs i = Just (UInt64.wrappingToInt word)
+  by grind [readI64BE]
+
+theorem readI64BE_short :
+  forall (xs : Array Byte) (i : Int). i < 0 \/ Array.length xs < i + 8 ->
+    readI64BE xs i = (Nothing : Maybe Int)
+  by grind [readI64BE, readU64BE]
+
+theorem readI64BE_push :
+  forall (xs : Array Byte) (v : Int). inI64 v ->
+    readI64BE (pushI64BE xs v) (Array.length xs) = Just v
+  by grind [readI64BE, pushI64BE, readU64BE_push]
+
+theorem pushF32LE_layout :
+  forall (xs : Array Byte) (v : Float32).
+    pushF32LE xs v = pushU32LE xs (Float32.toBits v)
+  by grind [pushF32LE]
+
+theorem readF32LE_word :
+  forall (xs : Array Byte) (i : Int) (word : UInt32).
+    readU32LE xs i = Just word -> readF32LE xs i = Float32.fromBits word
+  by grind [readF32LE]
+
+theorem readF32LE_short :
+  forall (xs : Array Byte) (i : Int). i < 0 \/ Array.length xs < i + 4 ->
+    readF32LE xs i = (Nothing : Maybe Float32)
+  by grind [readF32LE, readU32LE]
+
+theorem readF32LE_push :
+  forall (xs : Array Byte) (v : Float32).
+    readF32LE (pushF32LE xs v) (Array.length xs) = Float32.fromBits (Float32.toBits v)
+  by grind [readF32LE, pushF32LE, readU32LE_push]
+
+theorem pushF32BE_layout :
+  forall (xs : Array Byte) (v : Float32).
+    pushF32BE xs v = pushU32BE xs (Float32.toBits v)
+  by grind [pushF32BE]
+
+theorem readF32BE_word :
+  forall (xs : Array Byte) (i : Int) (word : UInt32).
+    readU32BE xs i = Just word -> readF32BE xs i = Float32.fromBits word
+  by grind [readF32BE]
+
+theorem readF32BE_short :
+  forall (xs : Array Byte) (i : Int). i < 0 \/ Array.length xs < i + 4 ->
+    readF32BE xs i = (Nothing : Maybe Float32)
+  by grind [readF32BE, readU32BE]
+
+theorem readF32BE_push :
+  forall (xs : Array Byte) (v : Float32).
+    readF32BE (pushF32BE xs v) (Array.length xs) = Float32.fromBits (Float32.toBits v)
+  by grind [readF32BE, pushF32BE, readU32BE_push]
+
+theorem pushF64LE_layout :
+  forall (xs : Array Byte) (v : Float).
+    pushF64LE xs v = pushU64LE xs (Float.toBits v)
+  by grind [pushF64LE]
+
+theorem readF64LE_word :
+  forall (xs : Array Byte) (i : Int) (word : UInt64).
+    readU64LE xs i = Just word -> readF64LE xs i = Float.fromBits word
+  by grind [readF64LE]
+
+theorem readF64LE_short :
+  forall (xs : Array Byte) (i : Int). i < 0 \/ Array.length xs < i + 8 ->
+    readF64LE xs i = (Nothing : Maybe Float)
+  by grind [readF64LE, readU64LE]
+
+theorem readF64LE_push :
+  forall (xs : Array Byte) (v : Float).
+    readF64LE (pushF64LE xs v) (Array.length xs) = Float.fromBits (Float.toBits v)
+  by grind [readF64LE, pushF64LE, readU64LE_push]
+
+theorem pushF64BE_layout :
+  forall (xs : Array Byte) (v : Float).
+    pushF64BE xs v = pushU64BE xs (Float.toBits v)
+  by grind [pushF64BE]
+
+theorem readF64BE_word :
+  forall (xs : Array Byte) (i : Int) (word : UInt64).
+    readU64BE xs i = Just word -> readF64BE xs i = Float.fromBits word
+  by grind [readF64BE]
+
+theorem readF64BE_short :
+  forall (xs : Array Byte) (i : Int). i < 0 \/ Array.length xs < i + 8 ->
+    readF64BE xs i = (Nothing : Maybe Float)
+  by grind [readF64BE, readU64BE]
+
+theorem readF64BE_push :
+  forall (xs : Array Byte) (v : Float).
+    readF64BE (pushF64BE xs v) (Array.length xs) = Float.fromBits (Float.toBits v)
+  by grind [readF64BE, pushF64BE, readU64BE_push]
+
+-- Hexadecimal encoding works on every byte, not Unicode scalar values.
+theorem hexDigitByte_exact :
+  forall (b : Byte).
+    hexDigitByte b = (case | Byte.toInt b < 10 -> Byte.wrappingFromInt (48 + Byte.toInt b)
+                            | otherwise -> Byte.wrappingFromInt (87 + Byte.toInt b))
+  by grind [hexDigitByte]
+
+theorem toHexLoop_done :
+  forall (xs : Array Byte) (i : Int) (acc : Array Byte).
+    0 <= i /\ i <= Array.length xs -> toHexLoop xs i 0 acc = acc
+  by grind [toHexLoop]
+
+theorem toHexLoop_step :
+  forall (xs : Array Byte) (i : Int) (n : Int) (acc : Array Byte).
+    0 <= i /\ 0 < n /\ i + n <= Array.length xs ->
+    toHexLoop xs i n acc = toHexLoop xs (i + 1) (n - 1)
+      (Array.push (Array.push acc (hexDigitByte (Byte.lshr (Array.get xs i) 4)))
+        (hexDigitByte (Byte.bitAnd (Array.get xs i) 15u8)))
+  by grind [toHexLoop]
+
+theorem toHexLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array Byte) (i : Int) (acc : Array Byte).
+    0 <= i /\ i + n <= Array.length xs ->
+    Array.length (toHexLoop xs i n acc) = Array.length acc + 2 * n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [toHexLoop]
+qed
+
+theorem toHex_render :
+  forall (xs : Array Byte) (s : String).
+    String.fromUtf8 (toHexLoop xs 0 (Array.length xs) ([] : Array Byte)) = (Ok s : Result Int String) ->
+    toHex xs = s
+  by grind [toHex]
+
+-- The accepted ASCII ranges are deliberately explicit. No whitespace,
+-- signs or 0x prefixes are allowed.
+theorem parseHexNibble_exact :
+  forall (c : Int).
+    parseHexNibble c = (case | 48 <= c /\ c <= 57 -> c - 48
+                            | 65 <= c /\ c <= 70 -> c - 55
+                            | 97 <= c /\ c <= 102 -> c - 87
+                            | otherwise -> -1)
+  by grind [parseHexNibble]
+
+theorem fromHexLoop_done :
+  forall (s : String) (i : Int) (acc : Array Byte).
+    0 <= i /\ i <= String.length s -> fromHexLoop s i 0 acc = Just acc
+  by grind [fromHexLoop]
+
+theorem fromHexLoop_short :
+  forall (s : String) (i : Int) (acc : Array Byte).
+    0 <= i /\ i < String.length s -> fromHexLoop s i 1 acc = (Nothing : Maybe (Array Byte))
+  by grind [fromHexLoop]
+
+theorem fromHexLoop_step :
+  forall (s : String) (i : Int) (n : Int) (acc : Array Byte).
+    0 <= i /\ 2 <= n /\ i + n <= String.length s ->
+    fromHexLoop s i n acc =
+      (case | parseHexNibble (Byte.toInt (String.byteAt s i)) < 0 \/
+              parseHexNibble (Byte.toInt (String.byteAt s (i + 1))) < 0 -> (Nothing : Maybe (Array Byte))
+            | otherwise -> fromHexLoop s (i + 2) (n - 2) (Array.push acc
+                (Byte.wrappingFromInt (Int.bitOr (Int.shl (parseHexNibble (Byte.toInt (String.byteAt s i))) 4)
+                  (parseHexNibble (Byte.toInt (String.byteAt s (i + 1))))))))
+  by grind [fromHexLoop]
+
+theorem fromHex_odd :
+  forall (s : String). ~(String.length s % 2 = 0) -> fromHex s = (Nothing : Maybe (Array Byte))
+  by grind [fromHex]
+
+theorem fromHex_even :
+  forall (s : String). String.length s % 2 = 0 ->
+    fromHex s = fromHexLoop s 0 (String.length s) ([] : Array Byte)
+  by grind [fromHex]

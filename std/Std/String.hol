@@ -4,3 +4,480 @@ traps_unless joinLoop (xs : Array String) (sep : String) (i : Int) (rem : Int) (
 
 -- Accumulating negatively lets the parser accept Int.minValue without negating it.
 traps_unless parseNegDigits (sv : String) (i : Int) (rem : Int) (acc : Int) (isNeg : Bool) : 0 <= i /\ i + rem <= String.length sv /\ acc <= 0
+
+-- Byte comparisons read [i, i+rem) from the needle at offset off in the haystack.
+traps_unless bytesMatchAt (hay : String) (needle : String) (off : Int) (i : Int) (rem : Int) : 0 <= off /\ 0 <= i /\ i + rem <= String.length needle /\ off + i + rem <= String.length hay
+
+-- For nonempty needles, every remaining candidate is a safe starting offset.
+traps_unless indexOfSliceFrom (hay : String) (needle : String) (pos : Int) (rem : Int) (nlen : Int) : 0 <= pos /\ 0 < nlen /\ nlen = String.length needle /\ pos + rem + nlen <= String.length hay + 1
+traps_unless containsSliceLoop (hay : String) (needle : String) (pos : Int) (rem : Int) (nlen : Int) : 0 <= pos /\ 0 < nlen /\ nlen = String.length needle /\ pos + rem + nlen <= String.length hay + 1
+traps_unless lastIndexOfSliceLoop (hay : String) (needle : String) (pos : Int) (rem : Int) (nlen : Int) : 0 < nlen /\ nlen = String.length needle /\ pos + nlen <= String.length hay
+
+-- The replacement cursor advances by at least one byte, since replace skips empty needles.
+traps_unless replaceLoop (hay : String) (needle : String) (repl : String) (pos : Int) (hlen : Int) (rem : Int) (acc : String) : 0 <= pos /\ hlen = String.length hay /\ 0 < String.length needle
+traps_unless asciiCaseLoop (sv : String) (i : Int) (rem : Int) (toUp : Bool) (acc : Array Byte) : 0 <= i /\ i + rem <= String.length sv
+traps_unless joinSlicesLoop (xs : Array String) (sep : String) (i : Int) (rem : Int) (acc : String) : 0 <= i /\ i + rem <= Array.length xs
+traps_unless slicesToOwnedLoop (xs : Array String) (i : Int) (rem : Int) (acc : Array String) : 0 <= i /\ i + rem <= Array.length xs
+
+theorem bytesMatchAt_exact :
+  forall (n : Int). 0 <= n ->
+  forall (h : String) (s : String) (off : Int) (i : Int).
+    0 <= off /\ 0 <= i /\ i + n <= String.length s /\ off + i + n <= String.length h ->
+    bytesMatchAt h s off i n =
+      (forall (j : Int). i <= j /\ j < i + n -> String.byteAt h (off + j) = String.byteAt s j)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [bytesMatchAt]
+qed
+
+-- Specialize to the whole needle. Offsets and lengths count bytes, not characters.
+theorem matchAt :
+  forall (h : String) (s : String) (off : Int).
+    0 <= off /\ off + String.length s <= String.length h ->
+    bytesMatchAt h s off 0 (String.length s) =
+      (forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (off + j) = String.byteAt s j)
+  by grind [bytesMatchAt_exact]
+
+theorem startsWithSlice_exact :
+  forall (h : String) (s : String).
+    startsWithSlice h s =
+      (String.length s <= String.length h /\
+        (forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h j = String.byteAt s j))
+  by grind [startsWithSlice, matchAt]
+
+theorem endsWithSlice_exact :
+  forall (h : String) (s : String).
+    endsWithSlice h s =
+      (String.length s <= String.length h /\
+        (forall (j : Int). 0 <= j /\ j < String.length s ->
+          String.byteAt h (String.length h - String.length s + j) = String.byteAt s j))
+  by grind [endsWithSlice, matchAt]
+
+theorem startsWith_exact :
+  forall (h : String) (s : String).
+    startsWith h s =
+      (String.length s <= String.length h /\
+        (forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h j = String.byteAt s j))
+  by grind [startsWith, startsWithSlice_exact]
+
+theorem endsWith_exact :
+  forall (h : String) (s : String).
+    endsWith h s =
+      (String.length s <= String.length h /\
+        (forall (j : Int). 0 <= j /\ j < String.length s ->
+          String.byteAt h (String.length h - String.length s + j) = String.byteAt s j))
+  by grind [endsWith, endsWithSlice_exact]
+
+-- Nothing excludes every possible match in the remaining window.
+theorem indexOfSliceFrom_none :
+  forall (n : Int). 0 <= n ->
+  forall (h : String) (s : String) (pos : Int).
+    0 <= pos /\ 0 < String.length s /\ pos + n + String.length s <= String.length h + 1 ->
+    (indexOfSliceFrom h s pos n (String.length s) = (Nothing : Maybe Int)) =
+      (forall (k : Int). pos <= k /\ k < pos + n ->
+        ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [indexOfSliceFrom, matchAt]
+qed
+
+-- Just k means a genuine match with no match at any earlier candidate.
+theorem indexOfSliceFrom_first :
+  forall (n : Int). 0 <= n ->
+  forall (h : String) (s : String) (pos : Int) (k : Int).
+    0 <= pos /\ 0 < String.length s /\ pos + n + String.length s <= String.length h + 1 ->
+    (indexOfSliceFrom h s pos n (String.length s) = Just k) =
+      (pos <= k /\ k < pos + n /\
+       (forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j) /\
+       (forall (i : Int). pos <= i /\ i < k ->
+         ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (i + j) = String.byteAt s j)))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [indexOfSliceFrom, matchAt]
+qed
+
+-- Public statements quantify over all fitting byte offsets. This includes the
+-- endpoint for an empty needle, and excludes all offsets for an oversized one.
+theorem indexOfSlice_none :
+  forall (h : String) (s : String).
+    (indexOfSlice h s = (Nothing : Maybe Int)) =
+      (forall (k : Int). 0 <= k /\ k + String.length s <= String.length h ->
+        ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j))
+  by grind [indexOfSlice, indexOfSliceFrom_none]
+
+theorem indexOfSlice_first :
+  forall (h : String) (s : String) (k : Int).
+    (indexOfSlice h s = Just k) =
+      (0 <= k /\ k + String.length s <= String.length h /\
+       (forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j) /\
+       (forall (i : Int). 0 <= i /\ i < k ->
+         ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (i + j) = String.byteAt s j)))
+  by grind [indexOfSlice, indexOfSliceFrom_first]
+
+theorem indexOf_none :
+  forall (h : String) (s : String).
+    (indexOf h s = (Nothing : Maybe Int)) =
+      (forall (k : Int). 0 <= k /\ k + String.length s <= String.length h ->
+        ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j))
+  by grind [indexOf, indexOfSlice_none]
+
+theorem indexOf_first :
+  forall (h : String) (s : String) (k : Int).
+    (indexOf h s = Just k) =
+      (0 <= k /\ k + String.length s <= String.length h /\
+       (forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j) /\
+       (forall (i : Int). 0 <= i /\ i < k ->
+         ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (i + j) = String.byteAt s j)))
+  by grind [indexOf, indexOfSlice_first]
+
+theorem find_indexOf :
+  forall (h : String) (s : String). find h s = indexOf h s
+  by grind [find]
+
+-- The Boolean implementation does not allocate a Maybe. Compare the two
+-- loops directly, including the case where neither finds a match.
+theorem containsSliceLoop_indexOf :
+  forall (n : Int). 0 <= n ->
+  forall (h : String) (s : String) (pos : Int).
+    0 <= pos /\ 0 < String.length s /\ pos + n + String.length s <= String.length h + 1 ->
+    containsSliceLoop h s pos n (String.length s) =
+      (~(indexOfSliceFrom h s pos n (String.length s) = (Nothing : Maybe Int)))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [containsSliceLoop, indexOfSliceFrom]
+qed
+
+theorem containsSlice_indexOf :
+  forall (h : String) (s : String).
+    containsSlice h s = (~(indexOfSlice h s = (Nothing : Maybe Int)))
+  by grind [containsSlice, indexOfSlice, containsSliceLoop_indexOf]
+
+theorem contains_indexOf :
+  forall (h : String) (s : String).
+    contains h s = (~(indexOf h s = (Nothing : Maybe Int)))
+  by grind [contains, indexOf, containsSlice_indexOf]
+
+-- Backward search scans the same candidates in reverse order.
+-- Nothing excludes every possible match in the remaining window.
+theorem lastIndexOfSliceLoop_none :
+  forall (n : Int). 0 <= n ->
+  forall (h : String) (s : String) (pos : Int).
+    n = pos + 1 /\ 0 < String.length s /\ pos + String.length s <= String.length h ->
+    (lastIndexOfSliceLoop h s pos n (String.length s) = (Nothing : Maybe Int)) =
+      (forall (k : Int). 0 <= k /\ k <= pos ->
+        ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [lastIndexOfSliceLoop, matchAt]
+qed
+
+-- Just k means a genuine match with no match at any later candidate.
+theorem lastIndexOfSliceLoop_last :
+  forall (n : Int). 0 <= n ->
+  forall (h : String) (s : String) (pos : Int) (k : Int).
+    n = pos + 1 /\ 0 < String.length s /\ pos + String.length s <= String.length h ->
+    (lastIndexOfSliceLoop h s pos n (String.length s) = Just k) =
+      (0 <= k /\ k <= pos /\
+       (forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j) /\
+       (forall (i : Int). k < i /\ i <= pos ->
+         ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (i + j) = String.byteAt s j)))
+proof
+  induct_int n >= 0 with ih =>
+    by grind [lastIndexOfSliceLoop, matchAt]
+qed
+
+-- The greatest fitting offset for an empty needle is the end of the haystack.
+theorem lastIndexOfSlice_none :
+  forall (h : String) (s : String).
+    (lastIndexOfSlice h s = (Nothing : Maybe Int)) =
+      (forall (k : Int). 0 <= k /\ k + String.length s <= String.length h ->
+        ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j))
+  by grind [lastIndexOfSlice, lastIndexOfSliceLoop_none]
+
+theorem lastIndexOfSlice_last :
+  forall (h : String) (s : String) (k : Int).
+    (lastIndexOfSlice h s = Just k) =
+      (0 <= k /\ k + String.length s <= String.length h /\
+       (forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j) /\
+       (forall (i : Int). k < i /\ i + String.length s <= String.length h ->
+         ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (i + j) = String.byteAt s j)))
+  by grind [lastIndexOfSlice, lastIndexOfSliceLoop_last]
+
+theorem lastIndexOf_none :
+  forall (h : String) (s : String).
+    (lastIndexOf h s = (Nothing : Maybe Int)) =
+      (forall (k : Int). 0 <= k /\ k + String.length s <= String.length h ->
+        ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j))
+  by grind [lastIndexOf, lastIndexOfSlice_none]
+
+theorem lastIndexOf_last :
+  forall (h : String) (s : String) (k : Int).
+    (lastIndexOf h s = Just k) =
+      (0 <= k /\ k + String.length s <= String.length h /\
+       (forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (k + j) = String.byteAt s j) /\
+       (forall (i : Int). k < i /\ i + String.length s <= String.length h ->
+         ~(forall (j : Int). 0 <= j /\ j < String.length s -> String.byteAt h (i + j) = String.byteAt s j)))
+  by grind [lastIndexOf, lastIndexOfSlice_last]
+
+-- The executable parser accumulates the *negative* magnitude. Specify its
+-- result using ordinary mathematical integers, including the extra negative
+-- endpoint. Only the sign determines whether that endpoint can be returned.
+theorem parseNegDigits_done :
+  forall (s : String) (i : Int) (m : Int) (neg : Bool).
+    0 <= i /\ i <= String.length s /\ 0 <= m /\ m <= i64Max + 1 ->
+      parseNegDigits s i 0 (-m) neg =
+        (case | neg -> Just (-m)
+              | m <= i64Max -> Just m
+              | otherwise -> (Nothing : Maybe Int))
+  by grind [parseNegDigits]
+
+-- A single bound on the mathematical result, not the implementation's
+-- quotient/remainder test. Reject an invalid byte even after leading zeros.
+theorem parseNegDigits_step :
+  forall (s : String) (i : Int) (n : Int) (m : Int) (neg : Bool).
+    0 <= i /\ 0 < n /\ i + n <= String.length s /\ 0 <= m /\ m <= i64Max + 1 ->
+      parseNegDigits s i n (-m) neg =
+        (case | 48 <= Byte.toInt (String.byteAt s i) /\ Byte.toInt (String.byteAt s i) <= 57 /\
+                10 * m + (Byte.toInt (String.byteAt s i) - 48) <= i64Max + 1 ->
+                  parseNegDigits s (i + 1) (n - 1) (-(10 * m + (Byte.toInt (String.byteAt s i) - 48))) neg
+              | otherwise -> (Nothing : Maybe Int))
+  by grind [parseNegDigits]
+
+theorem parseIntSlice_decimal :
+  forall (s : String).
+    parseIntSlice s =
+      (case | String.length s = 0 -> (Nothing : Maybe Int)
+            | Byte.toInt (String.byteAt s 0) = 45 \/ Byte.toInt (String.byteAt s 0) = 43 ->
+              (case | 1 < String.length s ->
+                       parseNegDigits s 1 (String.length s - 1) 0 (Byte.toInt (String.byteAt s 0) = 45)
+                    | otherwise -> (Nothing : Maybe Int))
+            | otherwise -> parseNegDigits s 0 (String.length s) 0 False)
+  by grind [parseIntSlice]
+
+theorem parseInt_slice :
+  forall (s : String). parseInt s = parseIntSlice s
+  by grind [parseInt]
+
+-- A whole matched UTF-8 string can be removed without losing a byte of
+-- the remainder. Even the empty match is anchored at a valid endpoint.
+theorem stripPrefixSlice_exact :
+  forall (h : String) (s : String).
+    stripPrefixSlice h s =
+      (case | startsWithSlice h s -> Just (String.slice h (String.length s) (String.length h))
+            | otherwise -> (Nothing : Maybe String))
+  by grind [stripPrefixSlice, startsWithSlice_exact]
+
+theorem stripSuffixSlice_exact :
+  forall (h : String) (s : String).
+    stripSuffixSlice h s =
+      (case | endsWithSlice h s -> Just (String.slice h 0 (String.length h - String.length s))
+            | otherwise -> (Nothing : Maybe String))
+  by grind [stripSuffixSlice, endsWithSlice_exact]
+
+theorem stripPrefix_exact :
+  forall (h : String) (s : String).
+    stripPrefix h s =
+      (case | startsWith h s -> Just (String.slice h (String.length s) (String.length h))
+            | otherwise -> (Nothing : Maybe String))
+  by grind [stripPrefix, startsWith, stripPrefixSlice_exact]
+
+theorem stripSuffix_exact :
+  forall (h : String) (s : String).
+    stripSuffix h s =
+      (case | endsWith h s -> Just (String.slice h 0 (String.length h - String.length s))
+            | otherwise -> (Nothing : Maybe String))
+  by grind [stripSuffix, endsWith, stripSuffixSlice_exact]
+
+theorem stripPrefixSlice_rebuild :
+  forall (h : String) (s : String) (rest : String).
+    stripPrefixSlice h s = Just rest -> String.append s rest = h
+  by grind [stripPrefixSlice_exact, startsWithSlice_exact]
+
+theorem stripSuffixSlice_rebuild :
+  forall (h : String) (s : String) (rest : String).
+    stripSuffixSlice h s = Just rest -> String.append rest s = h
+  by grind [stripSuffixSlice_exact, endsWithSlice_exact]
+
+theorem stripPrefix_rebuild :
+  forall (h : String) (s : String) (rest : String).
+    stripPrefix h s = Just rest -> String.append s rest = h
+  by grind [stripPrefix_exact, startsWith_exact]
+
+theorem stripSuffix_rebuild :
+  forall (h : String) (s : String) (rest : String).
+    stripSuffix h s = Just rest -> String.append rest s = h
+  by grind [stripSuffix_exact, endsWith_exact]
+
+theorem appendRange_exact :
+  forall (acc : String) (h : String) (i : Int) (j : Int).
+    0 <= i /\ i <= j /\ j <= String.length h /\ String.isBoundary h i /\ String.isBoundary h j ->
+    appendRange acc h i j = String.append acc (String.slice h i j)
+  by grind [appendRange]
+
+-- The cursor denotes the first unconsumed byte. A failed search copies the
+-- remainder once. A hit copies the gap and replacement, skipping the WHOLE
+-- needle: neither overlapping hits nor bytes of the replacement are scanned.
+theorem replaceLoop_short :
+  forall (h : String) (s : String) (r : String) (pos : Int) (n : Int) (acc : String).
+    0 <= pos /\ pos <= String.length h /\ String.isBoundary h pos /\
+    String.length h <= pos + n /\ String.length h < pos + String.length s ->
+    replaceLoop h s r pos (String.length h) n acc =
+      String.append acc (String.slice h pos (String.length h))
+  by grind [replaceLoop, appendRange_exact]
+
+theorem replaceLoop_miss :
+  forall (h : String) (s : String) (r : String) (pos : Int) (n : Int) (acc : String).
+    0 <= pos /\ String.isBoundary h pos /\ String.length h <= pos + n /\
+    0 < String.length s /\ pos + String.length s <= String.length h ->
+    indexOfSliceFrom h s pos (String.length h - String.length s - pos + 1) (String.length s) = (Nothing : Maybe Int) ->
+    replaceLoop h s r pos (String.length h) n acc =
+      String.append acc (String.slice h pos (String.length h))
+  by grind [replaceLoop, appendRange_exact]
+
+theorem replaceLoop_hit :
+  forall (h : String) (s : String) (r : String) (pos : Int) (n : Int) (acc : String) (k : Int).
+    0 <= pos /\ String.isBoundary h pos /\ String.length h <= pos + n /\
+    0 < String.length s /\ pos + String.length s <= String.length h ->
+    indexOfSliceFrom h s pos (String.length h - String.length s - pos + 1) (String.length s) = Just k ->
+    replaceLoop h s r pos (String.length h) n acc =
+      replaceLoop h s r (k + String.length s) (String.length h) (n - 1)
+        (String.append (String.append acc (String.slice h pos k)) r)
+  by grind [replaceLoop, indexOfSliceFrom_first, appendRange_exact]
+
+theorem replace_exact :
+  forall (h : String) (s : String) (r : String).
+    replace h s r =
+      (case | String.length s = 0 -> h
+            | otherwise -> replaceLoop h s r 0 (String.length h) (String.length h) "")
+  by grind [replace, replaceLoop_short]
+
+-- Empty needles and searches with no match both leave the input untouched.
+theorem replace_start :
+  forall (h : String) (s : String) (r : String).
+    replace h s r =
+      (case | String.length s = 0 -> h
+            | indexOf h s = (Nothing : Maybe Int) -> h
+            | otherwise -> replaceLoop h s r 0 (String.length h) (String.length h) "")
+proof
+  fix h : String
+  fix s : String
+  fix r : String
+  unfold indexOf
+  by grind [replace, indexOfSlice, replaceLoop_miss]
+qed
+
+theorem replace_empty :
+  forall (h : String) (s : String) (r : String).
+    String.length s = 0 -> replace h s r = h
+  by grind [replace_exact]
+
+theorem replace_absent :
+  forall (h : String) (s : String) (r : String).
+    indexOf h s = (Nothing : Maybe Int) -> replace h s r = h
+  by grind [replace_start]
+
+-- Every first search hit leaves another valid cursor, even for an
+-- overlapping or multi-byte needle. One unit of fuel suffices per hit.
+theorem indexOfSliceFrom_progress :
+  forall (h : String) (s : String) (pos : Int) (n : Int) (k : Int).
+    0 <= pos /\ 0 < String.length s /\ pos + String.length s <= String.length h /\ String.length h <= pos + n ->
+    indexOfSliceFrom h s pos (String.length h - String.length s - pos + 1) (String.length s) = Just k ->
+    pos < k + String.length s /\ k + String.length s <= String.length h /\
+    String.length h <= k + String.length s + (n - 1) /\
+    String.isBoundary h k /\ String.isBoundary h (k + String.length s)
+  by grind [indexOfSliceFrom_first]
+
+-- Joining is determined by the empty sequence and what happens at push.
+-- The first *element*, not the first nonempty string, omits the separator.
+theorem joinLoop_done :
+  forall (xs : Array String) (sep : String) (i : Int) (n : Int) (acc : String).
+    0 <= i /\ i + n <= Array.length xs /\ n = 0 -> joinLoop xs sep i n acc = acc
+  by grind [joinLoop]
+
+theorem joinLoop_push :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array String) (x : String) (sep : String) (i : Int) (acc : String).
+    0 <= i /\ 0 < n /\ i + n = Array.length xs + 1 ->
+    joinLoop (Array.push xs x) sep i n acc =
+      String.append
+        (case | Array.length xs = 0 -> joinLoop xs sep i (n - 1) acc
+              | otherwise -> String.append (joinLoop xs sep i (n - 1) acc) sep) x
+proof
+  induct_int n >= 0 with ih =>
+    by grind [joinLoop, joinLoop_done]
+qed
+
+theorem join_empty :
+  forall (xs : Array String) (sep : String). Array.length xs = 0 -> join xs sep = ""
+  by grind [join, joinLoop_done]
+
+theorem join_push :
+  forall (xs : Array String) (sep : String) (x : String).
+    join (Array.push xs x) sep =
+      (case | Array.length xs = 0 -> x
+            | otherwise -> String.append (String.append (join xs sep) sep) x)
+  by grind [join, joinLoop_push, joinLoop_done]
+
+theorem joinSlicesLoop_owned :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array String) (sep : String) (i : Int) (acc : String).
+    0 <= i /\ i + n <= Array.length xs ->
+    joinSlicesLoop xs sep i n acc = joinLoop xs sep i n acc
+proof
+  induct_int n >= 0 with ih =>
+    by grind [joinSlicesLoop, joinLoop]
+qed
+
+theorem joinSlices_owned :
+  forall (xs : Array String) (sep : String). joinSlices xs sep = join xs sep
+  by grind [joinSlices, join, joinSlicesLoop_owned]
+
+-- Ownership conversion changes neither the element count nor any value.
+theorem slicesToOwnedLoop_length :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array String) (i : Int) (acc : Array String).
+    0 <= i /\ i + n <= Array.length xs ->
+    Array.length (slicesToOwnedLoop xs i n acc) = Array.length acc + n
+proof
+  induct_int n >= 0 with ih =>
+    by grind [slicesToOwnedLoop]
+qed
+
+theorem slicesToOwnedLoop_get :
+  forall (n : Int). 0 <= n ->
+  forall (xs : Array String) (i : Int) (acc : Array String) (j : Int).
+    0 <= i /\ i + n <= Array.length xs /\ Array.length acc = i /\ 0 <= j /\ j < i + n ->
+    Array.get (slicesToOwnedLoop xs i n acc) j =
+      (case | j < i -> Array.get acc j | otherwise -> Array.get xs j)
+proof
+  induct_int n >= 0 with ih =>
+    by grind [slicesToOwnedLoop]
+qed
+
+theorem splitOwned_slices :
+  forall (s : String) (c : Char). splitOwned s c = split s c
+  by grind [splitOwned, split, slicesToOwnedLoop_length, slicesToOwnedLoop_get]
+
+theorem split_slices :
+  forall (s : String) (c : Char). split s c = Std.StrSlice.split s c
+  by grind [split]
+
+theorem split_nonempty :
+  forall (s : String) (c : Char). 0 < Array.length (split s c)
+  by grind [split, Std.StrSlice.split_nonempty]
+
+theorem splitOwned_nonempty :
+  forall (s : String) (c : Char). 0 < Array.length (splitOwned s c)
+  by grind [splitOwned_slices, split_nonempty]
+
+theorem join_split :
+  forall (s : String) (c : Char). join (split s c) (fromChar c) = s
+  by grind [split, fromChar, Std.StrSlice.split_join, join_push]
+
+theorem joinSlices_split :
+  forall (s : String) (c : Char). joinSlices (split s c) (fromChar c) = s
+  by grind [joinSlices_owned, join_split]
+
+theorem join_splitOwned :
+  forall (s : String) (c : Char). join (splitOwned s c) (fromChar c) = s
+  by grind [splitOwned_slices, join_split]

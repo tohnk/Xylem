@@ -7,6 +7,8 @@ core module Std.Sha256 exposing
   , test_sha256_vectors
   )
 
+import Std.Bytes
+
 -- Pure RFC 6234 / FIPS 180-4 SHA-256 implementation (zero traps, zero external dependencies).
 
 record ShaState =
@@ -19,18 +21,6 @@ record ShaState =
   , h6 : UInt32
   , h7 : UInt32
   }
-
-u32OfInt : Int -> UInt32
-u32OfInt n =
-  case UInt32.fromInt n
-    | Just u -> u
-    | Nothing -> 0u32
-
-byteOfInt : Int -> Byte
-byteOfInt n =
-  case Byte.fromInt n
-    | Just b -> b
-    | Nothing -> 0u8
 
 sha256K : Int -> UInt32
 sha256K i =
@@ -101,36 +91,35 @@ sha256K i =
     | 63 -> 0xc67178f2u32
     | _ -> 0u32
 
--- Virtual padded byte at index `idx` without allocating a copy of the entire message!
-paddedByteAt : &Array Byte -> Int -> Int -> UInt64 -> Int -> Byte
-paddedByteAt msg msgLen totalLen bitLen idx =
+-- Byte positions are local to a 64-byte block. A negative remainder
+-- means that the marker fell in the preceding block. Only real message
+-- indices are ever added to start; the virtual padded size need not fit Int.
+paddedByteAt : Slice Byte -> Int -> Int -> UInt64 -> Int -> Byte
+paddedByteAt msg start rem bitLen i =
   case
-    | idx < msgLen -> copy (Array.get msg idx)
-    | idx == msgLen -> 0x80u8
-    | idx >= totalLen - 8 ->
-      let shiftBits = (totalLen - 1 - idx) * 8
-          shifted = UInt64.lshr bitLen shiftBits
-          masked = UInt64.wrappingToInt (UInt64.bitAnd shifted 0xFFu64)
-      in byteOfInt masked
+    | i < rem -> copy (Slice.get msg (start + i))
+    | i == rem -> 0x80u8
+    | rem < 56 && i >= 56 ->
+      Byte.wrappingFromInt (UInt64.wrappingToInt (UInt64.lshr bitLen ((63 - i) * 8)))
     | otherwise -> 0u8
 
-loadWordBE : &Array Byte -> Int -> Int -> UInt64 -> Int -> UInt32
-loadWordBE msg msgLen totalLen bitLen off =
-  let b0 = u32OfInt (Byte.toInt (paddedByteAt msg msgLen totalLen bitLen off))
-      b1 = u32OfInt (Byte.toInt (paddedByteAt msg msgLen totalLen bitLen (off + 1)))
-      b2 = u32OfInt (Byte.toInt (paddedByteAt msg msgLen totalLen bitLen (off + 2)))
-      b3 = u32OfInt (Byte.toInt (paddedByteAt msg msgLen totalLen bitLen (off + 3)))
+loadWordBE : Slice Byte -> Int -> Int -> UInt64 -> Int -> UInt32
+loadWordBE msg start rem bitLen off =
+  let b0 = UInt32.wrappingFromInt (Byte.toInt (paddedByteAt msg start rem bitLen off))
+      b1 = UInt32.wrappingFromInt (Byte.toInt (paddedByteAt msg start rem bitLen (off + 1)))
+      b2 = UInt32.wrappingFromInt (Byte.toInt (paddedByteAt msg start rem bitLen (off + 2)))
+      b3 = UInt32.wrappingFromInt (Byte.toInt (paddedByteAt msg start rem bitLen (off + 3)))
   in UInt32.bitOr
        (UInt32.bitOr (UInt32.shl b0 24) (UInt32.shl b1 16))
        (UInt32.bitOr (UInt32.shl b2 8) b3)
 
-initWLoop : &Array Byte -> Int -> Int -> UInt64 -> Int -> Int -> Int -> Array UInt32 -> Array UInt32
-initWLoop msg msgLen totalLen bitLen blockOff i rem ws decreases rem =
+initWLoop : Slice Byte -> Int -> Int -> UInt64 -> Int -> Int -> Array UInt32 -> Array UInt32
+initWLoop msg start rem bitLen i n ws decreases n =
   case
-    | rem <= 0 -> ws
+    | n <= 0 -> ws
     | otherwise ->
-      let w = loadWordBE msg msgLen totalLen bitLen (blockOff + i * 4)
-      in initWLoop msg msgLen totalLen bitLen blockOff (i + 1) (rem - 1) (Array.set ws i w)
+      let w = loadWordBE msg start rem bitLen (i * 4)
+      in initWLoop msg start rem bitLen (i + 1) (n - 1) (Array.set ws i w)
 
 expandWLoop : Int -> Int -> Array UInt32 -> Array UInt32
 expandWLoop i rem ws decreases rem =
@@ -172,48 +161,53 @@ compressLoop ws i rem st decreases rem =
             }
       in compressLoop ws (i + 1) (rem - 1) next
 
--- Reuses a single pre-allocated 64-word scratch buffer `ws` in place across all blocks (zero per-block heap allocs).
-blocksLoop : &Array Byte -> Int -> Int -> UInt64 -> Int -> Int -> Array UInt32 -> ShaState -> ShaState
-blocksLoop msg msgLen totalLen bitLen blockOff remBlocks ws st decreases remBlocks =
-  case
-    | remBlocks <= 0 -> st
-    | otherwise ->
-      let w16 = initWLoop msg msgLen totalLen bitLen blockOff 0 16 ws
-          w64 = expandWLoop 16 48 w16
-          ShaState { h0 = a0, h1 = a1, h2 = a2, h3 = a3, h4 = a4, h5 = a5, h6 = a6, h7 = a7 } = st
-          ShaState { h0 = b0, h1 = b1, h2 = b2, h3 = b3, h4 = b4, h5 = b5, h6 = b6, h7 = b7 } =
-            compressLoop &w64 0 64 (ShaState { h0 = a0, h1 = a1, h2 = a2, h3 = a3, h4 = a4, h5 = a5, h6 = a6, h7 = a7 })
-          st2 = ShaState
-            { h0 = UInt32.wrappingAdd a0 b0
-            , h1 = UInt32.wrappingAdd a1 b1
-            , h2 = UInt32.wrappingAdd a2 b2
-            , h3 = UInt32.wrappingAdd a3 b3
-            , h4 = UInt32.wrappingAdd a4 b4
-            , h5 = UInt32.wrappingAdd a5 b5
-            , h6 = UInt32.wrappingAdd a6 b6
-            , h7 = UInt32.wrappingAdd a7 b7
-            }
-      in blocksLoop msg msgLen totalLen bitLen (blockOff + 64) (remBlocks - 1) w64 st2
+feedForward : ShaState -> ShaState -> ShaState
+feedForward st result =
+  let ShaState { h0 = a0, h1 = a1, h2 = a2, h3 = a3, h4 = a4, h5 = a5, h6 = a6, h7 = a7 } = st
+      ShaState { h0 = b0, h1 = b1, h2 = b2, h3 = b3, h4 = b4, h5 = b5, h6 = b6, h7 = b7 } = result
+  in ShaState
+      { h0 = UInt32.wrappingAdd a0 b0
+      , h1 = UInt32.wrappingAdd a1 b1
+      , h2 = UInt32.wrappingAdd a2 b2
+      , h3 = UInt32.wrappingAdd a3 b3
+      , h4 = UInt32.wrappingAdd a4 b4
+      , h5 = UInt32.wrappingAdd a5 b5
+      , h6 = UInt32.wrappingAdd a6 b6
+      , h7 = UInt32.wrappingAdd a7 b7
+      }
 
-pushWordBE : Array Byte -> UInt32 -> Array Byte
-pushWordBE acc w =
-  let b0 = byteOfInt (UInt32.toInt (UInt32.bitAnd (UInt32.lshr w 24) 0xFFu32))
-      b1 = byteOfInt (UInt32.toInt (UInt32.bitAnd (UInt32.lshr w 16) 0xFFu32))
-      b2 = byteOfInt (UInt32.toInt (UInt32.bitAnd (UInt32.lshr w 8) 0xFFu32))
-      b3 = byteOfInt (UInt32.toInt (UInt32.bitAnd w 0xFFu32))
-      acc = Array.push acc b0
-      acc = Array.push acc b1
-      acc = Array.push acc b2
-  in Array.push acc b3
+-- One 64-word scratch buffer for every block, including padding.
+-- 56..63 bytes leave no room for the length field; consume the suffix
+-- without advancing the real offset past the end of the input.
+blocksLoop : Slice Byte -> Int -> Int -> Bool -> UInt64 -> Array UInt32 -> ShaState -> ShaState
+blocksLoop msg start rem lengthOnly bitLen ws st decreases rem =
+  let count = case
+        | lengthOnly -> -1
+        | otherwise -> rem
+      w16 = initWLoop msg start count bitLen 0 16 ws
+      w64 = expandWLoop 16 48 w16
+      result = compressLoop &w64 0 64 (copy &st)
+      st2 = feedForward st result
+  in case
+    | rem >= 64 -> blocksLoop msg (start + 64) (rem - 64) False bitLen w64 st2
+    | rem >= 56 -> blocksLoop msg start 0 True bitLen w64 st2
+    | otherwise -> st2
 
-hashBytes : &Array Byte -> Array Byte
-hashBytes msg =
-  let msgLen = Array.length msg
-      remAfter9 = (msgLen + 9) % 64
-      totalLen = case
-        | remAfter9 == 0 -> msgLen + 9
-        | otherwise -> msgLen + 9 + (64 - remAfter9)
-      numBlocks = totalLen / 64
+writeDigest : ShaState -> Array Byte
+writeDigest st =
+  let ShaState { h0, h1, h2, h3, h4, h5, h6, h7 } = st
+      out = Bytes.pushU32BE [] h0
+      out = Bytes.pushU32BE out h1
+      out = Bytes.pushU32BE out h2
+      out = Bytes.pushU32BE out h3
+      out = Bytes.pushU32BE out h4
+      out = Bytes.pushU32BE out h5
+      out = Bytes.pushU32BE out h6
+  in Bytes.pushU32BE out h7
+
+hashSlice : Slice Byte -> Array Byte
+hashSlice msg =
+  let msgLen = Slice.len msg
       bitLen = UInt64.wrappingMul (UInt64.wrappingFromInt msgLen) 8u64
       initSt = ShaState
         { h0 = 0x6a09e667u32
@@ -226,53 +220,16 @@ hashBytes msg =
         , h7 = 0x5be0cd19u32
         }
       scratch = Array.replicate 64 0u32
-      ShaState { h0, h1, h2, h3, h4, h5, h6, h7 } =
-        blocksLoop msg msgLen totalLen bitLen 0 numBlocks scratch initSt
-      out = pushWordBE [] h0
-      out = pushWordBE out h1
-      out = pushWordBE out h2
-      out = pushWordBE out h3
-      out = pushWordBE out h4
-      out = pushWordBE out h5
-      out = pushWordBE out h6
-  in pushWordBE out h7
+  in writeDigest (blocksLoop msg 0 msgLen False bitLen scratch initSt)
 
-strToBytesLoop : StrSlice -> Int -> Int -> Array Byte -> Array Byte
-strToBytesLoop sv i rem acc decreases rem =
-  case
-    | rem <= 0 -> acc
-    | otherwise -> strToBytesLoop sv (i + 1) (rem - 1) (Array.push acc (StrSlice.byteAt sv i))
+hashBytes : &Array Byte -> Array Byte
+hashBytes msg = hashSlice (Array.asSlice msg)
 
 hashString : &String -> Array Byte
-hashString s =
-  let sv = String.asSlice s
-      bs = strToBytesLoop sv 0 (StrSlice.len sv) []
-  in hashBytes &bs
-
-hexNib : Int -> Byte
-hexNib n =
-  case
-    | n < 10 -> byteOfInt (48 + n)
-    | otherwise -> byteOfInt (87 + n)
-
-toHexLoop : &Array Byte -> Int -> Int -> Array Byte -> Array Byte
-toHexLoop bs i rem acc decreases rem =
-  case
-    | rem <= 0 -> acc
-    | otherwise ->
-      let v = Byte.toInt (copy (Array.get bs i))
-          hi = v / 16
-          lo = v % 16
-          acc = Array.push acc (hexNib hi)
-          acc = Array.push acc (hexNib lo)
-      in toHexLoop bs (i + 1) (rem - 1) acc
+hashString s = hashSlice (String.asBytes s)
 
 toHex : &Array Byte -> String
-toHex bs =
-  let hexBytes = toHexLoop bs 0 (Array.length bs) []
-  in case String.fromUtf8 hexBytes
-    | Ok s -> s
-    | Err _ -> ""
+toHex bs = Bytes.toHex (Array.asSlice bs)
 
 hashBytesHex : &Array Byte -> String
 hashBytesHex bs =

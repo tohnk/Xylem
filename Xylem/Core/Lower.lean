@@ -2873,6 +2873,30 @@ def lowerVecUpdate (dim idx : Nat) (vec val : Atom) (todo : List Nat) (done : Li
       let (body, s2) := lowerVecUpdate dim idx vec val rest (.var c .float32 :: done) s1
       (.letVal c .float32 (.unary (.vecProj dim i) vec .float32) body, s2)
 
+/-- Branch on a condition exactly once. Only non-atoms need a temporary. -/
+def lowerGuardChoice (ty : Ty) (test yes no : CoreExpr) (st : MonoState) : CoreExpr × MonoState :=
+  match test with
+  | .atom a => (.caseBool a yes no ty, st)
+  | other =>
+    let (tmp, next) := freshName "_g" st
+    (.letVal tmp .bool other (.caseBool (.var tmp .bool) yes no ty), next)
+
+/-- Compile the tail first so the false continuation is available to each
+    preceding test. The generated IR still tests guards in source order. -/
+def lowerGuardBlock (lower : TExpr → MonoState → Except LowerError (CoreExpr × MonoState))
+    (ty : Ty) (gs : List TGuardBranch) (st : MonoState) : Except LowerError (CoreExpr × MonoState) := do
+  match gs.reverse with
+  | [] => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "internal error: empty guard block" }
+  | last :: earlier =>
+    let base ← lower last.body st
+    earlier.foldlM (fun (no, cur) g => do
+      match g.cond with
+      | none => lower g.body cur
+      | some c =>
+        let (test, next) ← lower c cur
+        let (yes, final) ← lower g.body next
+        return lowerGuardChoice ty test yes no final) base
+
 mutual
   /-- Monomorphize a top-level function `fnName` at concrete `concreteArgs`, rejecting polymorphic recursion. -/
   def specializeFn (fuel : Nat) (pctx : ProgramCtx) (fnName : String)
@@ -3057,32 +3081,8 @@ mutual
             let ((bO, wB), s2) := ensureBorrowed atO s1
             return ((bO, fun k => wO (wB k)), s2)
 
-      let lowerGuards (gEnv : RenameEnv) (resTy : Ty) (gs : List TGuardBranch)
-          (gSt : MonoState) : Except LowerError (CoreExpr × MonoState) := do
-        match gs.reverse with
-        | [] => throw { span := Span.point { offset := 0, line := 1, col := 1 }, message := "internal error: empty guard block" }
-        | last :: earlier =>
-          let (lastBody, st0) <- lowerExpr fuel' pctx fnSubst tyMap gEnv last.body gSt
-          let mut acc := lastBody
-          let mut curSt := st0
-          for g in earlier do
-            match g.cond with
-            | none =>
-              let (b, st1) <- lowerExpr fuel' pctx fnSubst tyMap gEnv g.body curSt
-              acc := b
-              curSt := st1
-            | some condExpr =>
-              let (coreCond, st1) <- lowerExpr fuel' pctx fnSubst tyMap gEnv condExpr curSt
-              let (coreThen, st2) <- lowerExpr fuel' pctx fnSubst tyMap gEnv g.body st1
-              match coreCond with
-              | .atom a =>
-                acc := .caseBool a coreThen acc resTy
-                curSt := st2
-              | other =>
-                let (tmp, st3) := freshName "_g" st2
-                acc := .letVal tmp .bool other (.caseBool (.var tmp .bool) coreThen acc resTy)
-                curSt := st3
-          return (acc, curSt)
+      let lowerGuards (gEnv : RenameEnv) :=
+        lowerGuardBlock (lowerExpr fuel' pctx fnSubst tyMap gEnv)
 
       match e with
       | .intLit n _ => return (.atom (.intLit n), st)

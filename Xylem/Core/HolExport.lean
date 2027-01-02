@@ -894,7 +894,7 @@ private def allocFlatBinders (entries : List (Option String × HolTy))
     ([], env, avoid)
 
 /-- Validate that a guard list ends in `otherwise` (`cond = none`) and has no earlier `otherwise`. -/
-private def checkGuardsExhaustive (gs : List TGuardBranch) : Except String Unit :=
+def checkGuardsExhaustive (gs : List TGuardBranch) : Except String Unit :=
   match gs.reverse with
   | [] => .error "HOL export: empty guard block"
   | last :: earlier =>
@@ -1431,6 +1431,21 @@ def makerResultMessage : String :=
 def strictMakerValueMessage : String :=
   "`no_traps_in_core` does not allow handing over a function that can return something different on each call (it creates a container, or looks outside the program) when the receiving code was only proved free of traps for functions that always return the same result (do that work first and pass the result in)"
 
+/-- The last (unconditional) body is the default of the nested conditionals.
+    Keep this fold separate from recursion into subexpressions: all siblings
+    use the same fuel, environment and binder names. -/
+def translateGuardBlock (term : TExpr → Except String HolTerm) (gs : List TGuardBranch) : Except String HolTerm := do
+  checkGuardsExhaustive gs
+  match gs.reverse with
+  | [] => .error "HOL export: empty guard block"
+  | last :: earlier =>
+    let lastH ← term last.body
+    earlier.foldlM (fun acc g => do
+      let bH ← term g.body
+      match g.cond with
+      | some c => return .ite (← term c) bH acc
+      | none => return bH) lastH
+
 /-- Translate a `TExpr` into a pure functional, lifetime-erased `HolTerm` (fail-closed!).
     `used` tracks all active outer binder names so every newly introduced inner binder
     is alpha-renamed fresh and can NEVER capture free variables inside `env`. -/
@@ -1439,20 +1454,8 @@ def texprToHol (fuel : Nat) (tm : TModule) (env : List (String × HolTerm))
   match fuel with
   | 0 => .error "HOL export: expression translation depth exceeded"
   | fuel' + 1 =>
-    let translateGuards (gEnv : List (String × HolTerm)) (gUsed : List String)
-        (gs : List TGuardBranch) : Except String HolTerm := do
-      checkGuardsExhaustive gs
-      match gs.reverse with
-      | [] => .error "HOL export: empty guard block"
-      | last :: earlier => do
-        let lastH <- texprToHol fuel' tm gEnv gUsed last.body
-        earlier.foldlM (fun acc g => do
-          let bH <- texprToHol fuel' tm gEnv gUsed g.body
-          match g.cond with
-          | some c => do
-            let cH <- texprToHol fuel' tm gEnv gUsed c
-            .ok (.ite cH bH acc)
-          | none => .ok bH) lastH
+    let translateGuards (gEnv : List (String × HolTerm)) (gUsed : List String) :=
+      translateGuardBlock (texprToHol fuel' tm gEnv gUsed)
     let translateArmBody (armEnv : List (String × HolTerm)) (armUsed : List String)
         (arm : TCaseArm) : Except String HolTerm :=
       match arm.body with
@@ -1938,6 +1941,28 @@ structure VCContext extends HolExportOpts where
   entryAdts : List HolAdtDef := []
   recursive : String -> String -> Except TotalityError Bool
 
+/-- Opposite direction to `translateGuardBlock`: a condition is evaluated
+    before it may be assumed true in the body or false in the remaining arms. -/
+def guardVCStep (term : TExpr → Except String HolTerm)
+    (walk : List HolTerm → TExpr → Except String (List RawVC))
+    (acc : List RawVC × List HolTerm) (g : TGuardBranch) :
+    Except String (List RawVC × List HolTerm) := do
+  let (vcs, path) := acc
+  match g.cond with
+  | none => return (vcs ++ (← walk path g.body), path)
+  | some c =>
+    let cH ← term c
+    let cVCs ← walk path c
+    let bVCs ← walk (path ++ [cH]) g.body
+    return (vcs ++ cVCs ++ bVCs, path ++ [.not cH])
+
+def guardBlockVCs (term : TExpr → Except String HolTerm)
+    (walk : List HolTerm → TExpr → Except String (List RawVC))
+    (path : List HolTerm) (gs : List TGuardBranch) : Except String (List RawVC) := do
+  checkGuardsExhaustive gs
+  let (vcs, _) ← gs.foldlM (guardVCStep term walk) ([], path)
+  return vcs
+
 /-- Collect VCs across a `TExpr` under `HolExportOpts`:
     - When `opts.emitTrapVcs = true`: emits all trap-freedom, `decreases`, and local/upstream `requires` VCs.
     - When `opts.emitTrapVcs = false`: skips automatic trap VCs (default `no_traps_in_core = false`) while
@@ -1958,25 +1983,9 @@ def collectExprVCsAux (opts : VCContext) (fuel : Nat) (tm : TModule) (caller : T
         let vs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds env allBinders extraBinders pathHyps x
         .ok (acc ++ vs)) []
     let walkGuards (gEnv : List (String × HolTerm)) (gAll : List (String × HolTy))
-        (gExtra : List (String × HolTy)) (gHyps : List HolTerm) (gs : List TGuardBranch) :
-        Except String (List RawVC) := do
-      checkGuardsExhaustive gs
-      let gUsed := gAll.map Prod.fst
-      let (gVCs, _) <-
-        gs.foldlM
-          (fun (acc : List RawVC × List HolTerm) g => do
-            let (vcs, curHyps) := acc
-            match g.cond with
-            | none => do
-              let bVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds gEnv gAll gExtra curHyps g.body
-              .ok (vcs ++ bVCs, curHyps)
-            | some c => do
-              let cH <- texprToHol 128 tm gEnv gUsed c
-              let cVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds gEnv gAll gExtra curHyps c
-              let bVCs <- collectExprVCsAux opts fuel' tm caller callerDecH preconds gEnv gAll gExtra (curHyps ++ [cH]) g.body
-              .ok (vcs ++ cVCs ++ bVCs, curHyps ++ [.not cH]))
-          ([], gHyps)
-      .ok gVCs
+        (gExtra : List (String × HolTy)) (gHyps : List HolTerm) (gs : List TGuardBranch) :=
+      guardBlockVCs (texprToHol 128 tm gEnv (gAll.map Prod.fst))
+        (collectExprVCsAux opts fuel' tm caller callerDecH preconds gEnv gAll gExtra) gHyps gs
     let walkArm (aEnv : List (String × HolTerm)) (aAll : List (String × HolTy))
         (aExtra : List (String × HolTy)) (aHyps : List HolTerm) (arm : TCaseArm) :
         Except String (List RawVC) :=

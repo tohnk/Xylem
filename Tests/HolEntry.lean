@@ -92,13 +92,57 @@ private def bytes : IO Unit := do
       "forall (x : Byte). Byte.toInt (x * 2u8) = Byte.toInt x * 2"] do
     check (fn "x") s!"theorem bad : {claim}\n  by grind" "theorem `bad`"
 
+/-- Reaching the first matching body ends the search. Trap sites inside a
+    test, its right operand, later tests and nested bodies have different paths. -/
+private def guards : IO (List (String × String × EvalResult)) := do
+  let mut cases := []
+  let program (x : Int) (arms : String) := r#"core module Main exposing (main)
+record State = { x : Int }
+step : &State -> Int
+step s =
+  case
+    | "# ++ arms ++ "\nmain : Int\nmain = step &(State { x = " ++ toString x ++ " })\n"
+  let inc := "s.x >= Int.maxValue -> s.x\n    | otherwise -> s.x + 1"
+  let nested := r#"s.x == Int.maxValue -> 7
+    | s.x + 1 <= 0 ->
+      case
+        | s.x == Int.minValue -> 9
+        | otherwise -> s.x - 1
+    | s.x >= 0 -> s.x + 1
+    | otherwise -> 23"#
+  let both := "s.x != Int.maxValue && s.x + 1 > 0 -> 1\n    | otherwise -> 2"
+  let either := "not (s.x == Int.minValue || s.x - 1 < 0) -> 1\n    | otherwise -> 2"
+  for (name, x, body, expected) in [
+      ("saturate", i64Max, inc, i64Max), ("increment", i64Max - 1, inc, i64Max),
+      ("first_hit", i64Max, nested, 7), ("nested_hit", i64Min, nested, 9),
+      ("nested_default", -1, nested, -2), ("later_hit", 0, nested, 1),
+      ("skip_and", i64Max, both, 2), ("skip_or", i64Min, either, 2)] do
+    let src := program x body
+    check src
+    cases := ("guard_" ++ name, src, EvalResult.ok (.int expected)) :: cases
+  for (name, x, body) in [
+      ("right_and", i64Max, both.replace "!=" "=="), ("right_or", i64Min, either.replace "==" "!="),
+      ("body", i64Max, inc.replace ">=" ">"), ("test", i64Max, inc.replace "s.x >=" "s.x + 1 >="),
+      ("later_test", i64Max, nested.replace "== Int.maxValue" "== 5"),
+      ("nested_body", i64Min, nested.replace "== Int.minValue" "== 5")] do
+    let src := program x body
+    check src "" "step_int_overflow"
+    cases := ("guard_trap_" ++ name, src, EvalResult.trap .intOverflow) :: cases
+  -- Wrong results that do not trap are caught by behavior proofs, not strict mode.
+  let claim := "theorem maximum : main = 7\n  by grind [main, step]"
+  check (program i64Max nested) claim
+  let changed := program i64Max (nested.replace "-> 7" "-> 6")
+  check changed
+  check changed claim "theorem `maximum`"
+  return cases
+
 /-- Use Lean integers as an independent oracle for a family of programs. Check
     strict VCs and a behavior theorem (and its off-by-one mutant) on the very
     same sources that run in the interpreter and both native configurations. -/
 def test : IO (List (String × String × EvalResult)) := do
   records
   bytes
-  let mut cases := []
+  let mut cases ← guards
   for (i, (expr, expected)) in [
       ("(s.item.x - s.other) * 3", (13 - 7 : Int) * 3),
       ("(s.item.x + s.other) * (s.other - s.item.x)", (13 + 7 : Int) * (7 - 13)),

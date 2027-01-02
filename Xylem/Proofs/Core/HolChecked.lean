@@ -140,7 +140,8 @@ private def Agrees (env : ValEnv) (t : HolTerm) (result : EvalResult) :=
 
 private theorem bounds {t : HolTerm} {n : Int} (h : Holds env (.inI64 t)) (hn : number env t = some n) :
     i64Min ≤ n ∧ n ≤ i64Max := by
-  simpa [HolTerm.inI64, Holds, hn, show number env (.intLit i64Min) = some i64Min from rfl,
+  rw [HolTerm.inI64, holds_and] at h
+  simpa [Holds, truth, hn, show number env (.intLit i64Min) = some i64Min from rfl,
     show number env (.intLit i64Max) = some i64Max from rfl] using h
 
 private theorem step {op : Op} {a b : HolTerm} {x y : EvalResult}
@@ -178,6 +179,39 @@ private theorem tree_sound (inputs : Inputs L env roots) (bound : e.Bound adts r
     simp only [Calc.goals, List.forall_mem_append, List.forall_mem_singleton] at vcs
     exact step (il bound.1 vcs.1.1) (ir bound.2 vcs.1.2) vcs.2
 
+abbrev OnPath (env : ValEnv) (path : List HolTerm) := ∀ h ∈ path, Holds env h
+
+def Valid (env : ValEnv) (gs : List RawVC) :=
+  ∀ g ∈ gs, OnPath env g.hyps → Holds env g.prop
+
+theorem valid_append {a b : List RawVC} :
+    Valid env (a ++ b) ↔ Valid env a ∧ Valid env b := List.forall_mem_append
+
+theorem valid_of_entry (inputs : Inputs L env roots) {gs : List RawVC}
+    (valid : Valid env (gs.map (RawVC.withEntryFields adts roots))) : Valid env gs := by
+  intro g hg onPath
+  apply valid _ (List.mem_map_of_mem hg)
+  simp only [OnPath, RawVC.withEntryFields, List.forall_mem_append]
+  exact ⟨entryFieldHyps_sound inputs _, onPath⟩
+
+theorem calc_sound (inputs : Inputs L env roots) (bound : e.Bound adts roots env locals σ)
+    (onPath : OnPath env path) (valid : Valid env (e.goals σ extra path)) :
+    ∃ n, number env (e.term σ) = some n ∧ e.run locals = .ok (.int n) ∧ inI64Range n := by
+  apply tree_sound extra path inputs bound
+  intro g hg
+  apply valid _ hg
+  have hyps : g.hyps = path := by
+    clear valid bound
+    induction e with
+    | lit | localInt => simp [Calc.goals] at hg
+    | bin op l r sp il ir =>
+      simp only [Calc.goals, List.mem_append, List.mem_singleton] at hg
+      rcases hg with (h | h) | rfl
+      · exact il h
+      · exact ir h
+      · rfl
+  exact hyps ▸ onPath
+
 /-- For every such typed tree, **if** the emitted raw obligations, including
     their generated entry-field assumptions, hold in this environment, the
     checked operations do not trap and return the exact exported integer.
@@ -195,20 +229,6 @@ theorem export_sound (strict : ctx.emitTrapVcs = true) (depth : e.depth ≤ 128)
   rw [goals_generated ctx caller dec pre binders extra path strict (by omega) depth] at generated
   cases translated
   cases generated
-  apply tree_sound extra path inputs bound
-  intro g hg
-  apply valid _ (List.mem_map_of_mem hg)
-  have hyps : g.hyps = path := by
-    clear valid depth bound
-    induction e with
-    | lit | localInt => simp [Calc.goals] at hg
-    | bin op l r sp il ir =>
-      simp only [Calc.goals, List.mem_append, List.mem_singleton] at hg
-      rcases hg with (h | h) | rfl
-      · exact il h
-      · exact ir h
-      · rfl
-  simp only [RawVC.withEntryFields, List.forall_mem_append]
-  exact ⟨entryFieldHyps_sound inputs _, hyps ▸ onPath⟩
+  exact calc_sound extra path inputs bound onPath (valid_of_entry inputs valid)
 
 end Xylem.Proofs.Core.HolChecked

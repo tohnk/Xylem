@@ -105,12 +105,32 @@ def number (env : ValEnv) : HolTerm → Option Int
     let .int n ← read env t | none
     return n
 
-def Holds (env : ValEnv) : HolTerm → Prop
-  | .and a b => Holds env a ∧ Holds env b
-  | .le a b => ∃ m n, number env a = some m ∧ number env b = some n ∧ m ≤ n
-  | .app (.const "Float.isFinite" _) t => ∃ f, read env t = some (.float f) ∧ (!f.isNaN && !f.isInf)
-  | .app (.const "Float32.isFinite" _) t => ∃ f, read env t = some (.float32 f) ∧ (!f.isNaN && !f.isInf)
-  | _ => False
+/-- Undefined is distinct from false: in particular `not` must not turn an
+    unsupported proposition into a usable path assumption. `and` and `or`
+    need only the operands that determine their value. -/
+def truth (env : ValEnv) : HolTerm → Option Bool
+  | .boolLit b => some b
+  | .eq a b => do return (← number env a) == (← number env b)
+  | .lt a b => do return (← number env a) < (← number env b)
+  | .le a b => do return (← number env a) ≤ (← number env b)
+  | .not p => (!·) <$> truth env p
+  | .and a b => do if ← truth env a then truth env b else some false
+  | .or a b => do if ← truth env a then some true else truth env b
+  | .app (.const "Float.isFinite" _) t => do
+    let .float f ← read env t | none
+    return !f.isNaN && !f.isInf
+  | .app (.const "Float32.isFinite" _) t => do
+    let .float32 f ← read env t | none
+    return !f.isNaN && !f.isInf
+  | _ => none
+
+def Holds (env : ValEnv) (t : HolTerm) : Prop := truth env t = some true
+
+theorem holds_and {a b : HolTerm} : Holds env (.and a b) ↔ Holds env a ∧ Holds env b := by
+  unfold Holds
+  cases h : truth env a with
+  | none => simp [truth, h]
+  | some v => cases v <;> simp [truth, h]
 
 theorem number_of_read {t : HolTerm} {n : Int} (h : read env t = some (.int n)) : number env t = some n := by
   induction t using number.induct <;> first | (cases h; done) | simp [number, h]
@@ -125,16 +145,17 @@ theorem entryFieldFact_sound {L : Layout p adts} {t fact : HolTerm} {ht : HolTy}
     cases hty with
     | int n r =>
       have e := number_of_read (n := n) he
-      simpa [HolTerm.inI64, Holds, e, show number env (.intLit i64Min) = some i64Min from rfl, show number env (.intLit i64Max) = some i64Max from rfl, inI64Range] using r
+      rw [HolTerm.inI64, holds_and]
+      simpa [Holds, truth, e, show number env (.intLit i64Min) = some i64Min from rfl, show number env (.intLit i64Max) = some i64Max from rfl, inI64Range] using r
   · cases L.byte rel
     cases hty with
-    | byte n r => simp [HolTerm.inByte, HolTerm.byteToInt, Holds, number, he, unbox]; omega
+    | byte n r => rw [HolTerm.inByte, holds_and]; simp [HolTerm.byteToInt, Holds, truth, number, he, unbox] <;> omega
   · cases L.float rel
     cases hty with
-    | float f r => exact ⟨f, he, r⟩
+    | float f r => simp [HolTerm.isFinite, Holds, truth, he, unbox, r]
   · cases L.float32 rel
     cases hty with
-    | float32 f r => exact ⟨f, he, r⟩
+    | float32 f r => simp [HolTerm.isFinite32, Holds, truth, he, unbox, r]
 
 theorem entryFieldHyps_sound {L : Layout p adts} (hIn : Inputs L env roots) (terms : List HolTerm) :
     ∀ fact ∈ entryFieldHyps adts roots terms, Holds env fact := by

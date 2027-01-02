@@ -21,6 +21,14 @@ Proof counts and trap coverage are useful regression indicators, not goals
 in isolation. Keep the policy that every declared proof must check, even in a
 sketch. Don't add surface language or runtime features just to fill a backlog.
 
+### Campaign 61–75
+
+| Rounds | Focus |
+|---|---|
+| 61–65 | Relate integer comparisons, short circuiting, ordered guards and the paths on generated obligations to checked evaluation. Test skipped and reached traps. |
+| 66–70 | Identify which imported interfaces a check observes. Narrow invalidation only where clean and incremental verification agree, including diagnostics and rejected proofs. |
+| 71–75 | Inspect Snake recordings by input and tick, seek from derived checkpoints and render historical states without replaying effects. Compare against ordinary replay. |
+
 ### Campaign 46–60 (completed)
 
 | Rounds | Focus |
@@ -126,8 +134,41 @@ a native machine execution.
   `splitLoop_join` and `splitLoop_nonempty` went from 891/783/574 ms to
   20/90/23 ms. No proof, deadline or kernel requirement was relaxed.
 
-Next formal target: guards and their path conditions. The session worker below
-uses the new record and arithmetic support.
+### Guarded checked arithmetic (rounds 61–65)
+
+- **61–62 · Conditions.** [The partial interpretation](Xylem/Proofs/Core/HolEntry.lean)
+  distinguishes an unsupported formula from a false one. [Lean checks](Xylem/Proofs/Core/HolConditions.lean)
+  all six `Int` comparisons on checked arithmetic trees, Boolean literals,
+  `not`, `&&` and `||`. The right operand needs a safety proof only on the
+  path that evaluates it. The left operand cannot assume its own result.
+- **63 · First match.** [Ordered guards](Xylem/Proofs/Core/HolGuards.lean)
+  with nested bodies returning `Int` connect the **reverse** production
+  `ite` fold and the **forward** production VC walk. Each later condition
+  inherits all earlier failures, including the path into `otherwise`. No
+  limit on siblings in this proof; expression depth is bounded as before.
+- **64 · IR.** [Guard lowering](Xylem/Proofs/Core/GuardLower.lean) connects
+  those results to the actual `lowerExpr` and `evalExpr`. It handles both
+  atomic tests and computed conditions that need a fresh temporary. This is
+  compositional: besides typed inputs, alias agreement and semantic validity
+  of the generated VCs, it requires that lowering the individual tests and
+  leaves preserves successful results under the extra temporary bindings.
+  It does **not** assume preservation for the guard block itself.
+- **65 · Worked instance.** [A saturating increment](Xylem/Proofs/Core/GuardIncrement.lean)
+  discharges those premises for `case | x >= 9223372036854775807 -> x |
+  otherwise -> x + 1` on **every** signed 64-bit input. Lean proves translation
+  and lowering succeed, the actual obligation is valid, and the HOL result and
+  IR evaluation both give the saturated value. Starts at a typed body, not
+  source text. No claim about the full kernel, structural patterns, calls,
+  drop/reuse transformations or LLVM.
+
+[CI regressions](Tests/HolEntry.lean) include 14 more differential cases
+(optimized native and sanitizer builds against the interpreter) and a wrong
+but trap-free behavior mutation. Separately, run
+`python3 scripts/check_arithmetic.py --guards` to compare strict clean and
+session checks and interpreter execution to checked Python operations. Of
+672 generated programs, 492 returned the predicted value; 180 overflowed
+(48 in a right operand, 36 in a guarded body, 24 in a later condition, 72
+in the fallback). No discrepancies.
 
 ### Engineering decisions and backlog
 

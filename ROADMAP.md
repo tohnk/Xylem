@@ -1017,6 +1017,21 @@ include interleaved sessions, malformed journals, stale completions, replay of a
 pending live command, and changes that pass trap checks but break behavior. This
 is not proof of the format layer or of live network or tool orchestration.
 
+### Checkpoint: keeping offline search bounded
+
+The hosted runner hit the three-second discovery limit on four previously
+passing proofs. Replaying their stored proofs was inexpensive. Try constructor
+equations, array observations of the base case, and checked builder layouts
+before expanding both sides of an equality. Split single-record arguments when
+a length proof needs a field-by-field layout. For read-after-write, reduce an
+inner record once before the observer projects it several times. Each step
+still checks the guards and the entire proposed proof in the original context.
+
+In one local comparison the four searches went from 1,425 to 95 ms
+(`civilFromDays_exact`), 1,475 to 16 ms (`filterLoop_prepend`), 1,016 to
+111 ms (`readU64LE_push`) and 1,040 to 177 ms (`writeDigest_length`).
+These are individual timings, not thresholds. No timeout or CI changes.
+
 ### Structural benchmark
 
 Run `.lake/build/bin/xylem_test hammerplan` after the build above. The

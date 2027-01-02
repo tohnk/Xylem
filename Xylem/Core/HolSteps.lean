@@ -661,6 +661,35 @@ private def fieldCases (thy : HolTheory) (goal : HolTerm) : Nat → List HolTerm
       fieldCases thy goal n (p :: ctx) (<- Thm.trans eq step)
     Thm.byCases c (<- branch c) (<- branch c.not)
 
+/-- Reduce an inner record update before an observer copies the record
+    into each of its projections. Give the remaining named helpers one
+    step after exposing each call. Discharge all unfolding conditions
+    in the original context. -/
+private def observeUpdate (thy : HolTheory) (ctx : List HolTerm) (defs : List String)
+    (lhs : HolTerm) : Except String (HolTerm × Thm) := do
+  let some reader := headName? lhs | throw "no observer"
+  let [writer] := (termConstRefsChecked [] 96 lhs).eraseDups.filter (fun n => n != reader && defs.contains n)
+    | throw "not a single update"
+  let helpers := defs.filter fun n => n != reader && n != writer
+  unless defs.contains reader && !helpers.isEmpty do throw "no helper"
+  let some arg := (collectSubterms 48 lhs []).find? fun term =>
+    headName? term == some writer && (holTermTy? 64 term).any (· matches .adt ..)
+    | throw "not a record argument"
+  let expand (name : String) (t : HolTerm) := do
+    let (a, ha) <- unfoldTermWithProof 48 thy [name] t
+    let (b, hb) <- reduceTermWithProof 48 thy a
+    let (c, hc) <- unfoldTermWithProof 48 thy helpers b
+    -- The first pass can simplify the helper to a concrete index;
+    -- the second decides a branch guarded by that index.
+    let (d, hd) <- reduce thy ctx c
+    let (e, he) <- reduce thy ctx d
+    let th <- Thm.trans (<- Thm.trans (<- Thm.trans ha hb) hc) (<- Thm.trans hd he)
+    return (e, <- dischargeExtraHyps ctx th)
+  let (.ctorApp .., inner) <- expand writer arg | throw "unresolved update"
+  let (l, rw) <- rewriteTermWithThms 48 ctx [inner] false lhs
+  let (out, h) <- expand reader l
+  return (out, <- Thm.trans rw h)
+
 /-- `budget` bounds branch depth separately from introductions and rewrites.
     An unfolding or rewrite is always transported back to the original goal. -/
 private def solve (thy : HolTheory) (lemmas : List Thm) :
@@ -718,6 +747,10 @@ private def solve (thy : HolTheory) (lemmas : List Thm) :
       if (findFirstIteCond 48 goal).isNone then
         if let .ok h := close ctx goal then return h
       if !defs.isEmpty then
+        if let .eq lhs rhs@(.ctorApp ..) := goal then
+          if defs.length >= 3 then
+            if let .ok (value, proof) := observeUpdate thy ctx defs lhs then
+              if let .ok rest := next [] hyps (.eq value rhs) then return <- Thm.trans proof rest
         let unfoldOne : Conversion := fun t => do
           let (u, hu) <- unfoldTermWithProof 48 thy defs t
           -- Strict preconditions can mention a derived size such as

@@ -65,6 +65,16 @@ private def lengthHint? : HolTerm → Option Int
   | .eq (.app (.const "Array.length" _) _) (.intLit n) => some n
   | _ => none
 
+/-- Equations exposing a builder as a sequence of pushes. Use these at
+    the *consumer*, before unfolding the implementation of the builder. -/
+private def pushLaws (t : HammerTarget) (builders : List String) : List String :=
+  let laws := t.provedThms.filter fun (_, th) =>
+    match (HolSteps.conclusion 32 th.concl).2 with
+    | .eq lhs (.app (.app (.const "Array.push" _) _) _) =>
+      (HolSteps.headName? lhs).any builders.contains
+    | _ => false
+  (laws.take 3).map Prod.fst
+
 /-- Retain the one-line fast path at every node. Try `exact` before unfolding
     definitions, so a published lemma can stand in for its implementation. -/
 private def direct (t : HammerTarget) : Option Solved := do
@@ -141,10 +151,37 @@ private def direct (t : HammerTarget) : Option Solved := do
           if !laws.isEmpty && defs.length <= 3 && !HolSteps.hasRecursiveDef t.theory defs then
             if let some answer := tactic (formatTacticCall "grind" (defs ++ (laws.take 3).map Prod.fst)) then
               return answer
+  -- A successful search in a premise can supply the bounds needed by
+  -- a consumer (e.g. recombining two string slices). Keep the searched
+  -- value opaque and use the corresponding constructor characterization.
+  if HolSteps.stringEquation t.goal then
+    let (ps, body) := peelImps 8 (peelForalls 16 t.goal).2
+    for p in ps do
+      let .eq call@(.app ..) (.ctorApp _ ctor ..) := p | continue
+      let some head := HolSteps.headName? call | continue
+      let laws := t.provedThms.filter fun (_, h) =>
+        match (HolSteps.conclusion 32 h.concl).2 with
+        | .eq (.eq l (.ctorApp _ c ..)) _ => c == ctor && HolSteps.headName? l == some head
+        | _ => false
+      let fixed := termConstRefsChecked [] 96 p
+      let defs := (termConstRefsChecked [] 96 body).eraseDups.filter fun f =>
+        !fixed.contains f && (t.theory.findDef f).isSome
+      if !laws.isEmpty && defs.length == 1 && !HolSteps.hasRecursiveDef t.theory defs then
+        if let some answer := tactic (formatTacticCall "grind" (defs ++ (laws.take 2).map Prod.fst)) then return answer
   -- Read-after-update laws often return a constructor or observe a
   -- projected field. Try the calls on the left together, adding a
   -- shared helper only if it isn't already named in the premises.
   if let .eq lhs rhs := (HolSteps.conclusion 32 t.goal).2 then
+    -- When the result names a continuation and the premises already
+    -- describe other calls, expand only the helper(s) absent from the
+    -- statement. Inlining either continuation can duplicate case trees.
+    if rhs matches .app .. then
+      if let some d := (HolSteps.headName? lhs).bind t.theory.findDef then
+        let fixed := termConstRefsChecked [] 96 t.goal
+        let (seen, missing) := ((termConstRefsChecked [] 96 d.body).eraseDups.filter fun n =>
+          (t.theory.findDef n).isSome).partition fixed.contains
+        if seen.length >= 2 && missing.length == 1 && !HolSteps.hasRecursiveDef t.theory (d.name :: missing) then
+          if let some answer := tactic (formatTacticCall "grind" (d.name :: missing)) then return answer
     let projection := lhs matches .app (.app (.const "Array.get" _) (.matchCtor ..)) _
     if projection || (rhs matches .ctorApp ..) then
       let calls := (termConstRefsChecked [] 96 lhs).eraseDups.filterMap t.theory.findDef
@@ -154,10 +191,25 @@ private def direct (t : HammerTarget) : Option Solved := do
       -- transition equations (or induction on the input state).
       if let [d] := calls then
         if !projection then
-          let helpers := (termConstRefsChecked [] 96 d.body).eraseDups.filter fun n => (t.theory.findDef n).isSome
-          if !helpers.isEmpty && helpers.length <= 2 && !HolSteps.hasRecursiveDef t.theory (d.name :: helpers) then
+          let refs := (termConstRefsChecked [] 96 d.body).eraseDups
+          -- A constructor can depend on sizes supplied by an opaque
+          -- dependency. Instantiate its closed equations, not the code
+          -- calculating the other fields.
+          let constants := t.provedThms.filter fun (_, h) =>
+            match h.concl with
+            | .eq l (.intLit _) => (HolSteps.headName? l).any refs.contains
+            | _ => false
+          if !constants.isEmpty && !HolSteps.hasRecursiveDef t.theory [d.name] then
+            if let some answer := tactic (formatTacticCall "grind" (d.name :: (constants.take 4).map Prod.fst)) then
+              return answer
+          let helpers := refs.filter fun n => (t.theory.findDef n).isSome
+          if helpers.length <= 2 && !HolSteps.hasRecursiveDef t.theory (d.name :: helpers) then
             if let some answer := tactic (formatTacticCall "grind" (d.name :: helpers)) then return answer
       if (calls.length == 2 || (projection && calls.length == 1)) && !HolSteps.hasRecursiveDef t.theory names then
+        if let [reader, writer] := calls then
+          let layouts := pushLaws t [writer.name]
+          if !layouts.isEmpty then
+            if let some answer := tactic (formatTacticCall "grind" (reader.name :: layouts)) then return answer
         let shared := match calls with
           | [f, g] =>
             let refs := termConstRefsChecked [] 96 g.body
@@ -540,31 +592,50 @@ private def unfoldOne (s : Focus) (next : Next) : Search Solved := do
     let proof <- next { s with target := { t with goal }, unfolded := name :: s.unfolded }
     block t (s!"unfold {name}\n" ++ proof.asSteps goal)
 
-/-- For a pointwise observation of a recursive array builder with a
-    lower-bounded counter, try a single induction step before unfolding
-    helper calls at every index. `strongInduction` replays the full block. -/
+/-- A one-tactic branch still spends a search node. `block` checks the
+    entire proposed induction, including the instantiated tactic. -/
+private def grindLeaf (names : List String) : Next := fun _ => do
+  let remaining <- get
+  guard (remaining > 0)
+  set (remaining - 1)
+  pure (.tactic (formatTacticCall "grind" names))
+
+/-- For an array built from a record's fields, expose the record before
+    applying layout equations. Otherwise none of the pushes are visible. -/
+private def recordLength (s : Focus) : Search Solved := do
+  let t := s.target
+  let .forall v ty@(.adt n _) body := t.goal | failure
+  let .eq (.app (.const "Array.length" _) (.app (.const producer _) (.var w _))) _ := body | failure
+  guard (v == w && (t.theory.findAdt n).any (·.ctors.length == 1))
+  let d <- need (t.theory.findDef producer)
+  let laws := pushLaws t (termConstRefsChecked [] 96 d.body)
+  guard (!laws.isEmpty && !HolSteps.hasRecursiveDef t.theory [producer])
+  inductionOn s (grindLeaf (producer :: laws)) v ty body
+
+/-- A pointwise observation of a recursive builder or a comparison
+    involving its output may only need the array laws of a *different*
+    helper at the base case. Keep the recursive step to one unfolding. -/
 private def arrayInduction (s : Focus) : Search Solved := do
   let t := s.target
   let .forall v .int (.imp (.le _ (.var _ .int)) body) := t.goal | failure
-  let .eq (.app (.app (.const "Array.get" _) xs) _) _ := (HolSteps.conclusion 32 body).2 | failure
-  let some name := HolSteps.headName? xs | failure
-  guard (HolSteps.hasRecursiveDef t.theory [name] && (freeVarNames 128 xs).contains v)
-  -- The worker may append several elements via a helper. Try its
-  -- checked push equation before expanding the per-element computation.
+  let .eq lhs _ := (HolSteps.conclusion 32 body).2 | failure
+  let refs := (termConstRefsChecked [] 96 lhs).eraseDups
+  let [name] := refs.filter (fun n => HolSteps.hasRecursiveDef t.theory [n]) | failure
+  guard ((freeVarNames 128 lhs).contains v)
   let worker <- need (t.theory.findDef name)
-  let deps := termConstRefsChecked [] 96 worker.body
-  let pushes := t.provedThms.filter fun (_, th) =>
-    match (HolSteps.conclusion 32 th.concl).2 with
-    | .eq lhs (.app (.app (.const "Array.push" _) _) _) =>
-      (HolSteps.headName? lhs).any fun n => n != name && deps.contains n
-    | _ => false
-  let hints := (pushes.take 3).map Prod.fst
-  tryEach (if hints.isEmpty then [[]] else [[], hints]) fun laws => strongInduction s fun _ => do
-    -- The proposed one-tactic leaf also spends a search node.
-    let remaining <- get
-    guard (remaining > 0)
-    set (remaining - 1)
-    pure (.tactic (formatTacticCall "grind" (name :: laws)))
+  let deps := (termConstRefsChecked [] 96 worker.body).filter (· != name)
+  let directRead := (observation? body) == some ("Array.get", name)
+  if directRead then
+    if let some done <- optional (strongInduction s (grindLeaf [name])) then return done
+    let pushes := pushLaws t deps
+    if !pushes.isEmpty then
+      if let some done <- optional (strongInduction s (grindLeaf (name :: pushes))) then return done
+  let read := refs.contains "Array.get" || (HolSteps.arrayLhs? body).isSome
+  guard (read || refs.contains "Array.length")
+  let hints := t.provedThms.filter fun (_, h) => (observation? h.concl).any fun (op, helper) =>
+    (op == "Array.length" || read) && deps.contains helper
+  guard (!hints.isEmpty)
+  strongInduction s (grindLeaf (name :: (hints.take 4).map Prod.fst))
 
 /-- A loop splitting a concatenated input can expose both a suffix
     equation for the worker and a first-step equation for its wrapper.
@@ -584,11 +655,7 @@ private def splitInduction (s : Focus) : Search Solved := do
     | .eq l _ => HolSteps.headName? l == some worker && (termConstRefsChecked [] 96 l).all deps.contains
     | _ => false
   guard (!laws.isEmpty)
-  strongInduction s fun _ => do
-    let remaining <- get
-    guard (remaining > 0)
-    set (remaining - 1)
-    pure (.tactic (formatTacticCall "grind" (worker :: (laws.take 4).map Prod.fst)))
+  strongInduction s (grindLeaf (worker :: (laws.take 4).map Prod.fst))
 
 private def search : Nat -> Focus -> Search Solved
   | 0, _ => failure
@@ -598,6 +665,7 @@ private def search : Nat -> Focus -> Search Solved
     set (remaining - 1)
     let t := s.target
     if depth > 0 && remaining > 1 then
+      if let some done <- optional (recordLength s) then return done
       if let some done <- optional (arrayInduction s) then return done
       if let some done <- optional (splitInduction s) then return done
     if let some done := direct t then return done
